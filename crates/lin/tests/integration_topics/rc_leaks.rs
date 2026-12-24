@@ -12452,3 +12452,25 @@ print(swapper(3))
         }
     }
 }
+
+// A sum held in a record field and reached through a `T`, or read as an `AnyVal`, is boxed: the box
+// was never released.
+#[test]
+fn test_reading_a_sum_field_as_a_boxed_value_does_not_leak_per_call() {
+    let bodies = [
+        "y[\"f\"][\"n\"] = 7",
+        "y[\"d\"][\"g\"][\"n\"] = 7",
+        "print(toString(y[\"f\"]))",
+        "val a: AnyVal = y[\"f\"]\n  print(toString(a))",
+    ];
+    for (index, body) in bodies.iter().enumerate() {
+        assert_no_per_call_leak(
+            |n| {
+                format!(
+                    "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nimport {{ for, range }} from \"std/iter\"\ntype S = {{ \"t\": \"a\", \"n\": Int32 }} | {{ \"t\": \"b\", \"n\": Int32 }}\ntype H = {{ \"f\": S, \"d\": {{ \"g\": S }} }}\nval poke = <T>(x: T): Null =>\n  var y = x\n  {body}\n  return null\nval h: H = {{ \"f\": {{ \"t\": \"a\", \"n\": 1 }}, \"d\": {{ \"g\": {{ \"t\": \"b\", \"n\": 2 }} }} }}\nrange(0, {n}).for(i => poke(h))\nprint(toString(h))\n"
+                )
+            },
+            &format!("sum_field_boxed_read_{index}"),
+        );
+    }
+}

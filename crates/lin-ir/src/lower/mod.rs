@@ -1575,6 +1575,17 @@ impl FuncBuilder {
             ),
             "the lowerer emitted RC: {instr:?}"
         );
+        // A nullable record narrowed into a record of another layout is taken as its own record first,
+        // which is the same pointer, so that it converts as that record does.
+        if let Instruction::Coerce { dst, src, from_ty, to_ty } = &instr {
+            if let Some(member) = coerce::narrowed_record_member(from_ty, to_ty) {
+                let (dst, src, from_ty, to_ty) = (*dst, *src, from_ty.clone(), to_ty.clone());
+                let narrowed = self.alloc_temp(member.clone());
+                self.emit(Instruction::Coerce { dst: narrowed, src, from_ty, to_ty: member.clone() });
+                self.emit(Instruction::Coerce { dst, src: narrowed, from_ty: member, to_ty });
+                return;
+            }
+        }
         // PERFORMANCE.md § Nullable sums: an intrinsic / dynamic type test dispatches on its operands' boxed
         // (`TaggedVal*`) form, but a `S | Null` operand is a raw nullable `*SumNode`. Box it (a fresh
         // +1 materialized map, or the null box) for the duration of the scope.

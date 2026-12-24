@@ -13302,3 +13302,194 @@ range(0, 2).for(i =>
         ]
     );
 }
+
+#[test]
+fn test_a_nullable_record_field_converted_into_a_wider_union_is_boxed() {
+    let src = r##"
+import { print } from "std/io"
+type R = { "f": Int32 }
+type A = { "g": R | Null }
+type B = { "g": R | Null | Boolean }
+type C = { "g": R | Null | String, "z": Int32 }
+type D = { "z": Int32, "g": R | Null }
+type Nested = { "o": A | Null }
+type Wider = { "o": B | Null }
+val f = (a: A, d: D, n: Nested): Null =>
+  val b: B = a
+  val c: C = d
+  val w: Wider = n
+  print("${b} ${c["g"]} ${c["z"]} ${w}")
+  return null
+val a: A = { "g": { "f": 31 } }
+val d: D = { "z": 1, "g": { "f": 2 } }
+f(a, d, { "o": a })
+f({ "g": null }, { "z": 3, "g": null }, { "o": null })
+print(a)
+"##;
+    let expected = r##"{"g": {"f": 31}} {"f": 2} 1 {"o": {"g": {"f": 31}}}
+{"g": null} null 3 {"o": null}
+{"g": {"f": 31}}"##;
+    assert_eq!(run(src).join("\n"), expected);
+}
+
+// A list of a recursive record holds it the same however the type is reached: by name inside the record's own
+// declaration, or written out outside it (#1266).
+#[test]
+fn test_a_list_of_a_recursive_record_holds_variables_put_straight_into_a_field() {
+    let src = r#"import { print } from "std/io"
+type D = { "kids": D[] | Null, "n": Int32 }
+type E = { "m": { String: E } | Null, "l": E[], "n": Int32 }
+type F = { "kids": F[] | String, "n": Int32 }
+val leaf: D = { "kids": null, "n": 1 }
+val root: D = { "kids": [leaf], "n": 0 }
+print(root)
+val mk = (d: D): D => { "kids": [d, d], "n": d["n"] + 1 }
+val built = mk(mk(leaf))
+print(built)
+val k = built["kids"]
+if k != null then print(k[0]["n"])
+root["kids"] = [mk(leaf)]
+print(root)
+val e: E = { "m": null, "l": [], "n": 1 }
+val r: E = { "m": { "a": e }, "l": [e], "n": 0 }
+print(r)
+val f: F = { "kids": "none", "n": 1 }
+val g: F = { "kids": [f], "n": 0 }
+print(g)
+"#;
+    assert_union_case(src, &[
+        r#"{"kids": [{"kids": null, "n": 1}], "n": 0}"#,
+        r#"{"kids": [{"kids": [{"kids": null, "n": 1}, {"kids": null, "n": 1}], "n": 2}, {"kids": [{"kids": null, "n": 1}, {"kids": null, "n": 1}], "n": 2}], "n": 3}"#,
+        "2",
+        r#"{"kids": [{"kids": [{"kids": null, "n": 1}, {"kids": null, "n": 1}], "n": 2}], "n": 0}"#,
+        r#"{"m": {"a": {"m": null, "l": [], "n": 1}}, "l": [{"m": null, "l": [], "n": 1}], "n": 0}"#,
+        r#"{"kids": [{"kids": "none", "n": 1}], "n": 0}"#,
+    ]);
+}
+
+#[test]
+fn test_a_returned_map_of_a_recursive_record_put_into_a_field_keeps_its_reference() {
+    let src = r#"import { print } from "std/io"
+type D = { "c": { String: D }, "n": Int32 }
+val e: D = { "c": {}, "n": 1 }
+val cont = (x: D): { String: D } => { "a": x }
+val wrap = (cs: { String: D }): D => { "c": cs, "n": 0 }
+val root: D = { "c": cont(e), "n": 0 }
+print(root)
+print(wrap(cont(e)))
+"#;
+    let row = r#"{"c": {"a": {"c": {}, "n": 1}}, "n": 0}"#;
+    assert_union_case(src, &[row, row]);
+}
+
+#[test]
+fn test_a_literal_in_a_recursive_slot_is_not_made_a_read_only_static_record() {
+    let out = run(
+        r#"import { print } from "std/io"
+type D = { "in": E[] | Int32 }
+type One = { "t": "one", "d": D }
+type Two = { "t": "two", "v": Int32 }
+type E = One | Two
+val write = (s: E): Null => s["d"]["in"] = 5
+val once = (): Null =>
+  val a: E = { "t": "one", "d": { "in": 1 } }
+  write(a)
+  print(a)
+once()
+once()
+"#,
+    );
+    assert_eq!(out, [r#"{"t": "one", "d": {"in": 5}}"#, r#"{"t": "one", "d": {"in": 5}}"#]);
+}
+
+// #1278: a literal in a slot of a recursive record type takes the declared layout, so a read through
+// that type is the same record and not a converted copy.
+#[test]
+fn test_a_literal_in_a_recursive_record_slot_is_shared_in_every_position() {
+    let src = r#"import { print } from "std/io"
+type D = { "n": Int32, "in": D[] | Int32 }
+type H = { "f": D, "l": D[], "m": { String: D }, "t": [D, Int32], "s": D, "x": Int32 }
+val set = (d: D): Null => d["in"] = 5
+val run = (): Null =>
+  val h: H = { ...{ "x": 1 }, "f": { "n": 1, "in": 1 }, "l": [{ "n": 2, "in": 1 }], "m": { "${"k"}": { "n": 3, "in": 1 } }, "t": [{ "n": 4, "in": 1 }, 0], "s": { "n": 5, "in": 1 } }
+  set(h["f"])
+  val l = h["l"][0]
+  if l != null then set(l)
+  val m = h["m"]["k"]
+  if m != null then set(m)
+  set(h["t"][0])
+  val s = h["s"]
+  set(s)
+  print(h["f"])
+  print(h["l"])
+  print(h["m"])
+  print(h["t"])
+  print(h["s"])
+  return null
+val box: { "w": D } = { "w": { "n": 0, "in": 1 } }
+set(box["w"])
+print(box)
+run()
+"#;
+    let want = [
+        r#"{"w": {"n": 0, "in": 5}}"#,
+        r#"{"n": 1, "in": 5}"#,
+        r#"[{"n": 2, "in": 5}]"#,
+        r#"{"k": {"n": 3, "in": 5}}"#,
+        r#"[{"n": 4, "in": 5}, 0]"#,
+        r#"{"n": 5, "in": 5}"#,
+    ];
+    assert_eq!(run_asan_case(src, false, false).expect("build"), want, "plain build");
+    // No leak detector: a boxed recursive record held in a local list or tuple is not released.
+    if let Some(ins) = run_asan_case(src, true, false) {
+        assert_eq!(ins, want, "ASan");
+    }
+}
+
+fn nested_sum_literal_prog(n: u32) -> String {
+    format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type D = {{ "o": {{ "z": 1 | 2 }}, "n": 1 | 2, "in": E[] | Int32 }}
+type One = {{ "t": "one", "d": D }}
+type Two = {{ "t": "two", "v": Int32 }}
+type E = One | Two
+val wd = (d: D): Null =>
+  d["o"]["z"] = 2
+  d["n"] = 2
+  d["in"] = 5
+  return null
+val write = (s: E): Null =>
+  val d = s["d"]
+  if d != null then wd(d)
+  return null
+val once = (i: Int32): Null =>
+  val a: E = {{ "t": "one", "d": {{ "o": {{ "z": 1 }}, "n": 1, "in": 1 }} }}
+  write(a)
+  if i == 0 then print(a)
+  return null
+range(0, {n}).for(once)
+"#)
+}
+
+#[test]
+fn test_a_literal_nested_in_a_recursive_sum_is_written_through_its_declared_type() {
+    assert_union_case(&nested_sum_literal_prog(3), &[r#"{"t": "one", "d": {"o": {"z": 2}, "n": 2, "in": 5}}"#]);
+    assert_no_per_call_leak(nested_sum_literal_prog, "nested_sum_literal");
+}
+
+#[test]
+fn test_narrower_values_in_a_recursive_record_literal_are_widened_to_the_declared_fields() {
+    let src = r#"import { print } from "std/io"
+type D = { "a": Int64, "b": Float64, "c": Int32 | Null, "in": D[] | Int32 }
+val a: Int8 = 3
+val b: Int32 = 4
+val c: Int32 = 2000000000
+val box: { "w": D } = { "w": { "a": a, "b": b, "c": c, "in": 1 } }
+val d = box["w"]
+print(d["a"] + 9000000000)
+print(d["b"] * 1.5)
+d["c"] = null
+print(box)
+"#;
+    assert_union_case(src, &["9000000003", "6.0", r#"{"w": {"a": 3, "b": 4.0, "c": null, "in": 1}}"#]);
+}

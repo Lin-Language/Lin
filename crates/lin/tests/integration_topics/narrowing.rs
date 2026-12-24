@@ -1712,6 +1712,17 @@ fn test_a_field_of_an_anyval_is_not_typed_where_nothing_proves_it() {
     }
 }
 
+#[test]
+fn test_a_write_of_a_wider_value_through_an_is_name_is_refused_for_a_type_recursive_through_a_list() {
+    for children in ["S[] | Int32", "{ String: S } | Int32", "S[]"] {
+        let src = format!(
+            "type S = {{ \"t\": \"s\", \"f\": Null | \"a\", \"k\": {children} }}\ntype W = {{ \"t\": \"s\", \"f\": Null | \"a\" | Boolean, \"k\": {children} }}\nval f = (u: S): Null =>\n  match u\n    is W => u[\"f\"] = true\n    else => null\n  return null\n"
+        );
+        let (ok, out) = check_source(&src);
+        assert!(!ok && out.contains("got Boolean"), "{children}: {out}");
+    }
+}
+
 // A value declared with exactly the target type is shared, however recursive the type is.
 #[test]
 fn test_a_recursive_value_of_exactly_the_tested_type_is_shared() {
@@ -1836,4 +1847,140 @@ u.push({ "f": "b" })
 print("${s}")
 "#);
     assert_eq!(out, vec![r#"[{"f": 1}, {"f": "b"}]"#]);
+}
+
+#[test]
+fn test_a_field_read_from_a_type_parameter_is_taken_at_the_type_it_is_given() {
+    let src = r##"
+import { print } from "std/io"
+import { toString } from "std/string"
+type N6 = { "f": String }
+type N9 = { "g": N6 | Int32 }
+type M = { "a": N9 }
+val tested = <X>(x: X): String =>
+  if x is N9 then
+    val r: N6 | Int32 = x["g"]
+    return toString(r)
+  return "no"
+val nested = <X>(x: X): String =>
+  if x is M then
+    val r: N6 | Int32 = x["a"]["g"]
+    return toString(r)
+  return "no"
+val aliased = <X>(x: X): String =>
+  val y = x
+  if y is N9 then
+    val r: N6 | Int32 = y["g"]
+    return toString(r)
+  return "no"
+val passed = <X>(x: X): String =>
+  val show = (r: N6 | Int32): String => toString(r)
+  if x is N9 then return show(x["g"])
+  return "no"
+val returned = <X>(x: X): N6 | Int32 =>
+  if x is N9 then return x["g"]
+  return 0
+val untested = <X>(x: X): String =>
+  val r: N6 = x["g"]
+  r["f"] = "w"
+  return toString(x)
+val g = (u: AnyVal, deep: AnyVal): Null =>
+  print(tested(u))
+  print(nested(deep))
+  print(aliased(u))
+  print(passed(u))
+  print(toString(returned(u)))
+  return null
+g({ "g": { "f": "d" } }, { "a": { "g": { "f": "n" } } })
+val typed = { "g": { "f": "s" } }
+print(untested(typed))
+"##;
+    let expected = r##"{"f": "d"}
+{"f": "n"}
+{"f": "d"}
+{"f": "d"}
+{"f": "d"}
+{"g": {"f": "w"}}"##;
+    assert_eq!(run(src).join("\n"), expected);
+}
+
+// #1279: a nullable record narrowed by `is` and bound to a record laid out otherwise is converted,
+// not read through the other layout.
+#[test]
+fn test_a_narrowed_nullable_record_is_copied_into_another_record_type() {
+    let out = run(r##"
+import { print } from "std/io"
+import { toString } from "std/string"
+type S = { "f": "b" | String }
+type N = { "f": "b" }
+type T = { "f": Int32 | String, "k": S[] }
+type M = { "f": Int32, "k": S[] }
+val s: S = { "f": "b" }
+val show = (c: N): Null => print(c["f"])
+val f = (u: S | Null): Null =>
+  if u is N then
+    val c: N = u
+    print(c["f"])
+    show(u)
+  if u is N && toString(u) != "" then
+    val d: N = u
+    print(d["f"])
+  match u
+    is N =>
+      val e: N = u
+      print(e["f"])
+    else => print("none")
+  if !(u is N) then return null
+  val last: N = u
+  print(last["f"])
+  return null
+val g = (u: T | Null): Null =>
+  if u is M then
+    val c: M = u
+    print(toString(c))
+  return null
+f(s)
+f(null)
+g({ "f": 1, "k": [] })
+"##);
+    assert_eq!(
+        out,
+        ["b", "b", "b", "b", "b", "none", r#"{"f": 1, "k": []}"#]
+    );
+}
+
+#[test]
+fn test_a_narrowed_record_is_bound_passed_and_returned_from_any_union() {
+    let binds: String = ["String", "Int32", "E", "O"]
+        .iter()
+        .map(|other| {
+            format!(
+                "val from{other} = (u: S | {other}): Null =>\n  if u is N then\n    val c: N = u\n    print(c[\"f\"])\n    pass(u)\n  return null\nfrom{other}(s)\n"
+            )
+        })
+        .collect();
+    let out = run(&format!(
+        r#"
+import {{ print }} from "std/io"
+type O = {{ "o": Int32 }}
+type E = {{ "type": "error", "message": String }}
+type S = {{ "f": "b" | String }}
+type N = {{ "f": "b" }}
+val s: S = {{ "f": "b" }}
+val pass = (c: N): Null => print(c["f"])
+{binds}
+val fromAny = (u: AnyVal): Null =>
+  if u is N then
+    val c: N = u
+    print(c["f"])
+    pass(u)
+  return null
+fromAny(s)
+val back = (u: S | Null): N =>
+  if u is N then return u
+  return {{ "f": "b" }}
+pass(back(s))
+"#
+    ));
+    assert_eq!(out, vec!["b"; 11]);
 }

@@ -63,6 +63,8 @@ pub enum ExactKind {
     /// instruction that may change its container (a store through it, or a call that may write the heap): the store
     /// frees the value the view points at.
     ViewClobbered,
+    /// A `var` cell pointer is retained, released, cloned or produced as if it were a value.
+    CellAsValue,
 }
 
 impl ExactKind {
@@ -74,6 +76,7 @@ impl ExactKind {
             ExactKind::UseAfterRelease => "exact-use-after-release",
             ExactKind::PathDependent => "exact-path-dependent",
             ExactKind::ViewClobbered => "exact-view-clobbered",
+            ExactKind::CellAsValue => "exact-cell-as-value",
         }
     }
 }
@@ -158,8 +161,49 @@ pub fn verify_module_with_coverage(module: &LinModule) -> (Vec<ExactViolation>, 
     let stores = Stores::build(module, &writes);
     for func in &module.functions {
         verify_fn(func, &writes, &stores, &mut out, &mut cov);
+        verify_cells(func, &mut out);
     }
     (out, cov)
+}
+
+/// A `var` cell is a handle to shared storage, not a value of its content type: nothing may take or drop
+/// a reference to it through the value operations (codegen counts cells itself), and only `MakeCell`,
+/// `EnvCapture` and joins of those produce one. The temps have the content's `AnyVal` type, so the
+/// counting model does not see what is done to them.
+fn verify_cells(func: &LinFunction, out: &mut Vec<ExactViolation>) {
+    let instructions = || func.blocks.iter().flat_map(|b| b.instructions.iter().map(move |i| (b.id, i)));
+    let mut cells: HashSet<Temp> = HashSet::new();
+    for (_, i) in instructions() {
+        match i {
+            Instruction::MakeCell { dst, .. } => {
+                cells.insert(*dst);
+            }
+            Instruction::CellGet { cell, .. } | Instruction::CellSet { cell, .. } | Instruction::FreeCell { cell, .. } => {
+                cells.insert(*cell);
+            }
+            Instruction::MakeClosure { captures, capture_kinds, .. } => {
+                cells.extend(captures.iter().zip(capture_kinds).filter(|(_, k)| matches!(k, CaptureRelease::Cell(_))).map(|(t, _)| *t));
+            }
+            _ => {}
+        }
+    }
+    for (block, i) in instructions() {
+        let misused = match i {
+            Instruction::Retain { val, .. } | Instruction::Release { val, .. } => Some(*val),
+            Instruction::CloneBox { src, .. } if cells.contains(src) => Some(*src),
+            Instruction::MakeCell { .. } | Instruction::EnvCapture { .. } | Instruction::Copy { .. } | Instruction::Phi { .. } => None,
+            _ => crate::liveness::instr_use_def(i).1.first().copied(),
+        };
+        if let Some(temp) = misused.filter(|t| cells.contains(t)) {
+            out.push(ExactViolation {
+                func: fname(func),
+                block: block.0,
+                temp,
+                kind: ExactKind::CellAsValue,
+                detail: format!("t{} is a `var` cell used as a value: {i:?}", temp.0),
+            });
+        }
+    }
 }
 
 /// What a frame still owns when an instruction unwinds: release `temp` (a member of the alias class that is live
@@ -1365,7 +1409,7 @@ pub(crate) fn open_object_key_ty(ty: &Type) -> bool {
 /// boxed map, and codegen's `unbox_tagged_val_to_type` PROJECTS it into a fresh +1 sealed struct (a generic wrapper `{ "v": T }`
 /// instantiated with a record, #354). It is not a borrowed interior pointer, whatever the object/map convention says.
 pub(crate) fn open_object_sealed_read(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
-    matches!(obj_ty, Type::Object { sealed: false, .. })
+    matches!(obj_ty, Type::Object { .. }) && !crate::lower::is_sealed_scalar_repr(obj_ty)
         && open_object_key_ty(key_ty)
         && (crate::lower::is_sealed_scalar_repr(result_ty) || crate::lower::is_nullable_sealed_record(result_ty))
 }

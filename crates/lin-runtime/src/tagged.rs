@@ -1548,7 +1548,7 @@ pub unsafe extern "C" fn lin_tagged_drop_value(tag: u64, payload: u64) {
 #[no_mangle]
 pub unsafe extern "C" fn lin_tagged_drop_payload(p: *const u8) {
     let tv = p as *const TaggedVal;
-    if (*tv).tag > TAG_FLOAT64 {
+    if !tv.is_null() && (*tv).tag > TAG_FLOAT64 {
         release_payload(tv);
     }
 }

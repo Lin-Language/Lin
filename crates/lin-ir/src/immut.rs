@@ -903,6 +903,31 @@ struct TRef {
     ty: Type,
 }
 
+/// Records hold exactly their own fields, so two record types can describe one object only when they name
+/// the same fields and no field is of a different machine type in each.
+fn may_be_one_object(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(k, x)| {
+            b.get(k).is_some_and(|y| match (machine_type(x), machine_type(y)) {
+                (Some(x), Some(y)) => x == y,
+                _ => true,
+            })
+        })
+}
+
+/// The kind of value a field of type `ty` holds, where the type alone settles it. An integer literal does
+/// not: it is stored as whichever integer type the slot declares.
+fn machine_type(ty: &Type) -> Option<std::mem::Discriminant<Type>> {
+    let ty = match ty {
+        Type::StrLit(_) => &Type::Str,
+        Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32
+        | Type::UInt64 | Type::Float32 | Type::Float64 | Type::Str | Type::Array(_) | Type::Object { .. } => ty,
+        Type::FixedArray(_) => return machine_type(&Type::Array(Box::new(Type::Null))),
+        _ => return None,
+    };
+    Some(std::mem::discriminant(ty))
+}
+
 fn is_dyn_ty(ty: &Type) -> bool {
     match ty {
         Type::TypeVar(_) => true,
@@ -1726,6 +1751,27 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
         for l in held {
             let r = st.find(l);
             class_taint.entry(r).or_insert(Taint { reason, site: site.clone(), via: via.clone() });
+        }
+    }
+    // A record's static type does not fix the layout of the object behind it: a literal keeps its own narrower
+    // layout in a wider slot, and a recursive record is spelled by name or by body. A write through one reaches
+    // every record layout that could describe the same object.
+    let written: Vec<(IndexMap<String, Type>, Taint)> = (0..st.layouts.len())
+        .filter_map(|l| {
+            let r = st.find(l);
+            let t = class_taint.get(&r)?;
+            State::fields_of(&st.layouts[l].ty).map(|f| (f, t.clone()))
+        })
+        .collect();
+    for l in 0..st.layouts.len() {
+        let r = st.find(l);
+        if class_taint.contains_key(&r) {
+            continue;
+        }
+        let Some(fields) = State::fields_of(&st.layouts[l].ty) else { continue };
+        if let Some((_, t)) = written.iter().find(|(w, _)| may_be_one_object(w, &fields)) {
+            let via = "may be the object written under another type".to_string();
+            class_taint.insert(r, Taint { via, ..t.clone() });
         }
     }
     let dyn_held: HashSet<usize> = st.boxes[DYN].contents.clone();

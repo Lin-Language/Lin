@@ -1,11 +1,12 @@
-//! List element reads of a union type whose box never leaves the function, so codegen can read the
-//! element into stack storage instead of allocating a box for it.
+//! Union-typed values whose box never leaves the function, so codegen can hold them in stack storage
+//! instead of allocating a box: element reads, and values boxed on the way into a join.
 
 use std::collections::{HashMap, HashSet};
 
 use lin_check::types::Type;
 
 use crate::ir::*;
+use crate::liveness::Liveness;
 use crate::liveness::{instr_use_def, terminator_uses};
 use crate::repr::Repr;
 
@@ -50,6 +51,149 @@ pub fn elem_scratch_temps(func: &LinFunction) -> HashSet<Temp> {
     let at: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     defs.retain(|&temp, &mut def| released_on_every_path(func, &at, temp, def));
     defs.into_keys().collect()
+}
+
+/// The values of each join (`Phi`, and the `Copy`/`Bind` aliases around it) that can live in stack
+/// storage: every value that may flow in is boxed here or is `Null`, every use only reads the box, and
+/// no value is boxed while an earlier one from the same stack slot is still to be read.
+pub fn join_scratch_temps(func: &LinFunction) -> HashSet<Temp> {
+    enum Def {
+        Boxes,
+        Nothing,
+        Joins(Vec<Temp>),
+    }
+    let mut defs: HashMap<Temp, (Def, usize, usize)> = HashMap::new();
+    let mut joins = false;
+    for (b, block) in func.blocks.iter().enumerate() {
+        for (i, instr) in block.instructions.iter().enumerate() {
+            let (dst, def) = match instr {
+                Instruction::Phi { dst, ty, incomings } if is_union(ty) => {
+                    joins = true;
+                    (*dst, Def::Joins(incomings.iter().map(|(t, _)| *t).collect()))
+                }
+                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => (*dst, Def::Joins(vec![*src])),
+                // The same box under a narrower or wider union.
+                Instruction::Coerce { dst, src, from_ty, to_ty } if is_union(from_ty) && is_union(to_ty) && is_plain_union(to_ty) => {
+                    (*dst, Def::Joins(vec![*src]))
+                }
+                Instruction::Const { dst, val: Const::Null } => (*dst, Def::Nothing),
+                Instruction::Coerce { dst, from_ty: Type::Null, to_ty, .. } if is_union(to_ty) => (*dst, Def::Nothing),
+                Instruction::Coerce { dst, src, from_ty, to_ty }
+                    if is_union(to_ty) && boxes_on_stack(from_ty) && !matches!(func.repr_of(*src), Repr::FlatBox { .. }) =>
+                {
+                    (*dst, Def::Boxes)
+                }
+                Instruction::Call { dst, callee: CallTarget::Named(name), ret_ty, .. }
+                    if in_registers(name).is_some() && is_union(ret_ty) =>
+                {
+                    (*dst, Def::Boxes)
+                }
+                _ => continue,
+            };
+            if matches!(func.repr_of(dst), Repr::Boxed(_) | Repr::Unknown) {
+                defs.insert(dst, (def, b, i));
+            }
+        }
+    }
+    if !joins {
+        return HashSet::new();
+    }
+
+    // Values that reach one another through a join stand or fall together.
+    let mut group: HashMap<Temp, Temp> = HashMap::new();
+    fn root(group: &mut HashMap<Temp, Temp>, t: Temp) -> Temp {
+        let parent = *group.get(&t).unwrap_or(&t);
+        if parent == t {
+            return t;
+        }
+        let r = root(group, parent);
+        group.insert(t, r);
+        r
+    }
+    let mut flows: HashMap<Temp, Vec<Temp>> = HashMap::new();
+    for (&dst, (def, ..)) in &defs {
+        if let Def::Joins(sources) = def {
+            for &src in sources {
+                flows.entry(src).or_default().push(dst);
+                let (a, b) = (root(&mut group, src), root(&mut group, dst));
+                group.insert(a, b);
+            }
+        }
+    }
+
+    let mut bad: HashSet<Temp> = HashSet::new();
+    for (def, ..) in defs.values() {
+        if let Def::Joins(sources) = def {
+            for src in sources {
+                if !defs.contains_key(src) {
+                    bad.insert(root(&mut group, *src));
+                }
+            }
+        }
+    }
+    for (temp, _) in &func.params {
+        bad.insert(root(&mut group, *temp));
+    }
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            for used in instr_use_def(instr).0 {
+                let joined = instr_use_def(instr).1.iter().any(|d| matches!(defs.get(d), Some((Def::Joins(_), ..))));
+                if !joined && !matches!(instr, Instruction::Retain { .. }) && !only_reads(instr, used) {
+                    bad.insert(root(&mut group, used));
+                }
+            }
+        }
+        if !matches!(block.terminator, Terminator::Switch { .. }) {
+            for used in terminator_uses(&block.terminator) {
+                bad.insert(root(&mut group, used));
+            }
+        }
+    }
+
+    let liveness = Liveness::compute(func);
+    let has_join: HashSet<Temp> = flows.values().flatten().map(|&t| root(&mut group, t)).collect();
+    for (&temp, (def, b, i)) in &defs {
+        if !matches!(def, Def::Boxes) {
+            continue;
+        }
+        // Every temp that may come to point at this value's slot.
+        let mut holders = vec![temp];
+        let mut seen: HashSet<Temp> = HashSet::from([temp]);
+        while let Some(t) = holders.pop() {
+            for &next in flows.get(&t).into_iter().flatten() {
+                if seen.insert(next) {
+                    holders.push(next);
+                }
+            }
+        }
+        if seen.iter().any(|&t| liveness.is_live_before(func.blocks[*b].id, *i, t)) {
+            bad.insert(root(&mut group, temp));
+        }
+    }
+
+    defs.keys()
+        .copied()
+        .filter(|&t| {
+            let r = root(&mut group, t);
+            has_join.contains(&r) && !bad.contains(&r)
+        })
+        .collect()
+}
+
+/// A union, or `AnyVal`, that a box enters unchanged: nothing in it has a form other than its box.
+fn is_plain_union(ty: &Type) -> bool {
+    ty.is_any_val()
+        || matches!(ty, Type::Union(members) if members.iter().all(|m| matches!(m, Type::Null | Type::Str | Type::StrLit(_)) || boxes_on_stack_scalar(m)))
+}
+
+fn boxes_on_stack_scalar(ty: &Type) -> bool {
+    matches!(ty, Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::Float64)
+}
+
+/// Whether a value of type `ty` is boxed by writing its tag and word, with no allocation beyond the box.
+fn boxes_on_stack(ty: &Type) -> bool {
+    boxes_on_stack_scalar(ty)
+        || matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::Map { .. } | Type::Object { sealed: false, .. })
 }
 
 /// The reader that returns in registers what the runtime call `name` returns in a box.
