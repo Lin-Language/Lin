@@ -3919,9 +3919,22 @@ fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
 /// object, or a record of another layout, is read as a map.
 fn slot_takes_record(slot: Option<&Type>, vty: &Type) -> bool {
     !slot.is_some_and(|s| match (crate::repr::sealed_fields(s), crate::repr::sealed_fields(vty)) {
-        (Some(a), Some(b)) => !Type::same_layout(a, b),
+        (Some(a), Some(b)) => a.len() != b.len() || !a.iter().all(|(k, t)| b.get(k).is_some_and(|u| stored(t).layout_eq(&stored(u)))),
         _ => matches!(s, Type::Object { .. }),
     })
+}
+
+/// `ty` as it is stored: a literal type, at any depth of a record, is held as its base type.
+fn stored(ty: &Type) -> Type {
+    match ty {
+        Type::StrLit(_) => Type::Str,
+        Type::Object { fields, sealed, name } => Type::Object {
+            fields: fields.iter().map(|(k, t)| (k.clone(), stored(t))).collect(),
+            sealed: *sealed,
+            name: name.clone(),
+        },
+        _ => ty.int_lit_storage().unwrap_or_else(|| ty.clone()),
+    }
 }
 
 /// The value a boxed object or map slot stores for `t`. A sealed record is boxed by pointer (`TAG_RECORD`) when
