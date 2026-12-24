@@ -2457,3 +2457,27 @@ fn test_lone_integer_to_string_at_every_width() {
     }
     assert_eq!(run(&src), want);
 }
+
+#[test]
+fn test_padding_with_one_byte_and_longer_fills_counts_code_points() {
+    let out = run(r#"import { print } from "std/io"
+import { padStart, padEnd } from "std/string"
+print("[${padStart("42", 5, "0")}][${padEnd("hi", 5, ".")}][${padStart("x", 3)}]")
+print("[${padStart("ü€", 5, "-")}][${padEnd("日本", 4, " ")}]")
+print("[${padStart("x", 6, "ab")}][${padEnd("x", 6, "abc")}]")
+print("[${padStart("x", 4, "é")}][${padEnd("x", 6, "€→")}][${padStart("ü", 4, "日本")}]")
+print("[${padStart("abcdef", 3, ".")}][${padEnd("abc", 3, "é")}][${padStart("abc", -1, "0")}][${padEnd("", 0, "ab")}]")
+print("[${padStart("", 3, "0")}][${padEnd("a", 4, "")}]")
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "[00042][hi...][  x]",
+            "[---ü€][日本  ]",
+            "[ababax][xabcab]",
+            "[éééx][x€→€→€][日本日ü]",
+            "[abcdef][abc][abc][]",
+            "[000][a]",
+        ]
+    );
+}
