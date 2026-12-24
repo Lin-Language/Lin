@@ -95,15 +95,15 @@ unsafe fn clone_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
         for i in 0..len {
             let key_bits = *(*src).order.add(i);
             // Fetch the value slot for this ordered key.
-            let vsrc: *const TaggedVal = if is_int {
-                crate::map::lin_map_get_int(src, key_bits as i64)
+            let found = if is_int {
+                crate::map::map_value_int(src, key_bits as i64)
             } else {
-                crate::map::lin_map_get(src, key_bits as *const crate::string::LinString)
+                crate::map::map_value(src, key_bits as *const crate::string::LinString)
             };
-            if vsrc.is_null() {
+            let Some(vsrc) = found else {
                 continue; // key vanished — defensive, should not happen
-            }
-            let v = transfer_clone_value(&*vsrc);
+            };
+            let v = transfer_clone_value(&vsrc);
             // Insert into the destination map. For String maps, deep-clone the key; for Int maps
             // the key is a scalar (no RC).
             if is_int {
@@ -925,7 +925,7 @@ mod tests {
     // would be a cross-thread UAF (caught under ASan). Also exercises a SCALAR value (verbatim copy).
     #[test]
     fn clone_map_is_private_and_rc_balanced() {
-        use crate::map::{lin_map_alloc, lin_map_set, lin_map_get, lin_map_length, lin_map_release};
+        use crate::map::{lin_map_alloc, lin_map_set, map_value, lin_map_length, lin_map_release};
         use crate::string::{lin_string_from_bytes, lin_string_release, lin_string_eq, LinString};
         use crate::tagged::{TaggedVal, TAG_STR, TAG_INT64};
         unsafe {
@@ -950,17 +950,16 @@ mod tests {
             assert!(!dst.is_null() && dst != src);
             assert_eq!(lin_map_length(dst), 2);
             // The cloned string must be a PRIVATE copy: distinct pointer, same bytes, its own rc 1.
-            let got = lin_map_get(dst, kname);
-            assert!(!got.is_null());
-            assert_eq!((*got).tag, TAG_STR);
-            let ds = (*got).payload as *const LinString;
+            let got = map_value(dst, kname).unwrap();
+            assert_eq!(got.tag, TAG_STR);
+            let ds = got.payload as *const LinString;
             assert_ne!(ds, sval as *const LinString, "value string must be a private copy");
             assert!(lin_string_eq(ds, sval));
             assert_eq!((*ds).refcount, 1, "clone owns the sole +1 of its string");
             // The scalar value copies verbatim.
-            let gotn = lin_map_get(dst, kn);
-            assert_eq!((*gotn).tag, TAG_INT64);
-            assert_eq!((*gotn).payload, 42);
+            let gotn = map_value(dst, kn).unwrap();
+            assert_eq!(gotn.tag, TAG_INT64);
+            assert_eq!(gotn.payload, 42);
 
             // Drop the SOURCE: frees src's string. The clone's string is independent.
             lin_map_release(src);

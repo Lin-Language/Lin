@@ -4490,3 +4490,103 @@ print(root["children"].values().map(visit))
 "#);
     assert_eq!(out, ["[12]"]);
 }
+
+/// The kinds of value a map holds in its own layout, as a Lin function of `i` and as JSON.
+type ScalarKind = (&'static str, &'static str, fn(usize) -> serde_json::Value);
+
+const SCALAR_KINDS: [ScalarKind; 5] = [
+    ("Int32", "(i: Int32): Int32 => i", |i| serde_json::json!(i)),
+    ("Int64", "(i: Int64): Int64 => i * 10000000000", |i| serde_json::json!(i as u64 * 10_000_000_000)),
+    ("UInt8", "(i: Int64): UInt8 => toUInt8(i % 256)", |i| serde_json::json!(i % 256)),
+    ("Float64", "(i: Int32): Float64 => toFloat64(i) + 0.5", |i| serde_json::json!(i as f64 + 0.5)),
+    ("Boolean", "(i: Int32): Boolean => i % 3 == 0", |i| serde_json::json!(i % 3 == 0)),
+];
+
+/// Every operation that walks a map whose values share one type reads each key's own value.
+#[test]
+fn test_walking_a_map_of_one_value_type_reads_each_keys_own_value() {
+    for (ty, expr, json) in SCALAR_KINDS {
+        for size in [8, 9, 12, 1000] {
+            let path = std::env::temp_dir().join(format!("lin_map_walk_{}_{ty}_{size}.json", std::process::id()));
+            let out = run(&format!(
+                r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ toUInt8, toFloat64 }} from "std/number"
+import {{ readFile, writeJson }} from "std/fs"
+import {{ toJson, fromJson }} from "std/json"
+import {{ parse, stringify }} from "std/yaml"
+import {{ jq }} from "std/jq"
+import {{ entries, values, fromEntries }} from "std/object"
+import {{ async, await }} from "std/async"
+import {{ for, range }} from "std/iter"
+type Held = {{ String: {ty} }}
+val value = {expr}
+val m: {{ String: {ty} }} = {{}}
+val n: {{ Int32: {ty} }} = {{}}
+range(0, {size}).for(i =>
+  m["k${{toString(i)}}"] = value(i)
+  n[i] = value(i)
+)
+val show = (v: AnyVal): Null =>
+  writeJson("{path}", v, {{ "compact": true }})
+  print(readFile("{path}"))
+  print(toJson(v))
+  print(toString(v))
+  print(toJson(parse(stringify(v))))
+  print(toJson(jq(v, ".")))
+  print(toJson(await(async(() => v))))
+show(m)
+show(n)
+show({{ "a": m, "b": m }})
+show([m, m])
+show({{ "name": "x", "held": m, "list": [n] }})
+val nested: {{ String: {{ String: {ty} }} }} = {{}}
+range(0, 12).for(i => nested["o${{toString(i)}}"] = m)
+show(nested)
+val copy: {{ String: {ty} }} = fromEntries(entries(m))
+print(toString(copy == m))
+print(toJson(values(m)))
+val typed: {{ String: {ty} }} | Error = fromJson(Held, m)
+print(toJson(typed))
+print(toJson({{ ...m, "k0": m["k0"] }}))
+print(toString(nested == fromJson(AnyVal, nested)))
+"#,
+                path = path.display()
+            ));
+            let _ = fs::remove_file(&path);
+            let map = |prefix: &str| {
+                let entries = (0..size).map(|i| (format!("{prefix}{i}"), json(i)));
+                serde_json::Value::Object(entries.collect())
+            };
+            let (m, n) = (map("k"), map(""));
+            let nested: serde_json::Value =
+                serde_json::Value::Object((0..12).map(|i| (format!("o{i}"), m.clone())).collect());
+            let shown = [
+                m.clone(),
+                n.clone(),
+                serde_json::json!({ "a": m, "b": m }),
+                serde_json::json!([m, m]),
+                serde_json::json!({ "name": "x", "held": m, "list": [n] }),
+                nested,
+            ];
+            let mut expected: Vec<serde_json::Value> = Vec::new();
+            for value in &shown {
+                for way in 0..6 {
+                    // `jq` gives the list of its results.
+                    expected.push(if way == 4 { serde_json::json!([value]) } else { value.clone() });
+                }
+            }
+            expected.push(serde_json::json!(true));
+            expected.push(serde_json::Value::Array((0..size).map(json).collect()));
+            expected.push(m.clone());
+            expected.push(m.clone());
+            expected.push(serde_json::json!(true));
+            let lines: Vec<&String> = out.iter().filter(|line| !line.is_empty()).collect();
+            assert_eq!(lines.len(), expected.len(), "{ty} x {size}: {lines:?}");
+            for (at, (line, want)) in lines.iter().zip(&expected).enumerate() {
+                let got: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{ty} x {size} line {at}: {e}: {line}"));
+                assert!(got == *want, "{ty} x {size}, line {at}: {line}");
+            }
+        }
+    }
+}

@@ -471,7 +471,7 @@ unsafe fn validate_node(
         KIND_OBJECT => {
             let cx = Cx { strict_int: cx.strict_int && !cx.checking, ..cx };
             // Accept TAG_RECORD (sealed struct, Stage 6a) and TAG_MAP (map-backed structural types).
-            // Field lookup goes through lin_map_get_bytes for TAG_MAP (no temp LinString alloc).
+            // Field lookup goes through lin_map_get_bytes_into for TAG_MAP (no temp LinString alloc).
             if tag == TAG_MAP {
                 let map = (*(value as *const TaggedVal)).payload as *const crate::map::LinMap;
                 let nfields = desc.u32_at(node + 1) as usize;
@@ -483,11 +483,12 @@ unsafe fn validate_node(
                         let nullable = desc.u8_at(cur + 2 + klen) != 0;
                         let val_off = desc.u32_at(cur + 2 + klen + 1) as usize;
                         cur += 2 + klen + 1 + 4;
-                        let field = if map.is_null() {
-                            std::ptr::null()
+                        let found = if map.is_null() {
+                            None
                         } else {
-                            crate::map::lin_map_get_bytes(map, key.as_ptr(), key.len() as u32)
+                            crate::map::map_value_bytes(map, key.as_ptr(), key.len() as u32)
                         };
+                        let field: *const TaggedVal = found.as_ref().map_or(std::ptr::null(), |v| v);
                         let field_present = !field.is_null() && (*field).tag != TAG_NULL;
                         if !field_present {
                             // A key that is present with the value `null` satisfies an `AnyVal` field.
@@ -685,10 +686,10 @@ unsafe fn selects_variant(value: *const u8, desc: &Desc, node: usize) -> Option<
             continue;
         }
         let expected = desc.str_at(off + 3, desc.u16_at(off + 1) as usize);
-        let field = crate::map::lin_map_get_bytes(payload as *const LinMap, name.as_ptr(), name.len() as u32);
-        let holds = !field.is_null()
-            && (*field).tag == TAG_STR
-            && (*((*field).payload as *const crate::string::LinString)).as_str() == expected;
+        let field = crate::map::map_value_bytes(payload as *const LinMap, name.as_ptr(), name.len() as u32);
+        let holds = field.is_some_and(|field| {
+            field.tag == TAG_STR && (*(field.payload as *const crate::string::LinString)).as_str() == expected
+        });
         if !holds {
             return Some(false);
         }
@@ -768,7 +769,7 @@ fn int_tag(width: u8, signed: bool) -> u8 {
 
 /// Validate every value of a string-keyed `map` against the value node. Borrows keys and values
 /// straight out of the map (no per-entry allocation); each value is copied by value (16 bytes,
-/// no retain) because `lin_map_get`'s result may point into a small thread-local ring that a
+/// no retain) because `lin_map_get_into`'s result may point into a small thread-local ring that a
 /// nested lookup would overwrite.
 unsafe fn validate_map_values(
     map: *const LinMap,
@@ -794,11 +795,9 @@ unsafe fn validate_map_values(
     let len = (*map).len as usize;
     for i in 0..len {
         let key = *(*map).order.add(i) as *const crate::string::LinString;
-        let p = crate::map::lin_map_get(map, key);
-        if p.is_null() {
+        let Some(v) = crate::map::map_value(map, key) else {
             continue;
-        }
-        let v: TaggedVal = *p;
+        };
         let base_len = path.len();
         path.push('.');
         path.push_str((*key).as_str());
@@ -1093,11 +1092,9 @@ unsafe fn decode_map(
     let mut out: *mut LinMap = std::ptr::null_mut();
     for i in 0..len {
         let key = *(*src).order.add(i) as *mut crate::string::LinString;
-        let p = crate::map::lin_map_get(src, key);
-        if p.is_null() {
+        let Some(v) = crate::map::map_value(src, key) else {
             continue;
-        }
-        let v: TaggedVal = *p;
+        };
         let base_len = path.len();
         path.push('.');
         path.push_str((*key).as_str());
@@ -1115,9 +1112,7 @@ unsafe fn decode_map(
                     out = crate::map::lin_map_alloc(len as u32, KEY_KIND_STRING);
                     for j in 0..i {
                         let kj = *(*src).order.add(j) as *mut crate::string::LinString;
-                        let pj = crate::map::lin_map_get(src, kj);
-                        if !pj.is_null() {
-                            let vj: TaggedVal = *pj;
+                        if let Some(vj) = crate::map::map_value(src, kj) {
                             crate::map::map_store(out, kj, &vj);
                         }
                     }
@@ -1150,17 +1145,16 @@ unsafe fn validate_int_map(
             let src_unsigned = (*m).key_unsigned != 0;
             for i in 0..(*m).len as usize {
                 let bits = *(*m).order.add(i);
-                let p = crate::map::lin_map_get_int(m, bits as i64);
-                if p.is_null() {
+                let Some(v) = crate::map::map_value_int(m, bits as i64) else {
                     continue;
-                }
+                };
                 let k: i128 = if src_unsigned { bits as i128 } else { (bits as i64) as i128 };
                 let base_len = path.len();
                 let _ = write!(path, ".{}", k);
                 if !int_key_allowed(desc, n, k, lo, hi) {
                     return Err(format!("key out of range at {}", path));
                 }
-                validate(p as *const u8, desc, val_off, path, vcx)?;
+                validate(&v as *const TaggedVal as *const u8, desc, val_off, path, vcx)?;
                 path.truncate(base_len);
             }
             return Ok(());
@@ -1178,10 +1172,9 @@ unsafe fn validate_int_map(
     let len = if src.is_null() { 0 } else { (*src).len as usize };
     for i in 0..len {
         let key = *(*src).order.add(i) as *mut crate::string::LinString;
-        let p = crate::map::lin_map_get(src, key);
-        if p.is_null() {
+        let Some(v) = crate::map::map_value(src, key) else {
             continue;
-        }
+        };
         let ks = (*key).as_str();
         let base_len = path.len();
         path.push('.');
@@ -1195,7 +1188,7 @@ unsafe fn validate_int_map(
             }
             Some(_) => {}
         }
-        if let Err(e) = validate(p as *const u8, desc, val_off, path, vcx) {
+        if let Err(e) = validate(&v as *const TaggedVal as *const u8, desc, val_off, path, vcx) {
             result = Err(e);
             break;
         }
@@ -1245,11 +1238,9 @@ unsafe fn decode_int_map(
             let mut result: Result<(), String> = Ok(());
             for i in 0..(*m).len as usize {
                 let bits = *(*m).order.add(i);
-                let p = crate::map::lin_map_get_int(m, bits as i64);
-                if p.is_null() {
+                let Some(v) = crate::map::map_value_int(m, bits as i64) else {
                     continue;
-                }
-                let v: TaggedVal = *p;
+                };
                 let k: i128 = if src_unsigned { bits as i128 } else { (bits as i64) as i128 };
                 let base_len = path.len();
                 let _ = write!(path, ".{}", k);
@@ -1297,11 +1288,9 @@ unsafe fn decode_int_map(
     let mut result: Result<(), String> = Ok(());
     for i in 0..len {
         let key = *(*src).order.add(i) as *mut crate::string::LinString;
-        let p = crate::map::lin_map_get(src, key);
-        if p.is_null() {
+        let Some(v) = crate::map::map_value(src, key) else {
             continue;
-        }
-        let v: TaggedVal = *p;
+        };
         let ks = (*key).as_str();
         let base_len = path.len();
         path.push('.');
@@ -1502,11 +1491,12 @@ unsafe fn decode_object(
         let nullable = desc.u8_at(cur + 2 + klen) != 0;
         let val_off = desc.u32_at(cur + 2 + klen + 1) as usize;
         cur += 2 + klen + 1 + 4;
-        let field = if map.is_null() {
-            std::ptr::null()
+        let found = if map.is_null() {
+            None
         } else {
-            crate::map::lin_map_get_bytes(map, key.as_ptr(), key.len() as u32)
+            crate::map::map_value_bytes(map, key.as_ptr(), key.len() as u32)
         };
+        let field: *const TaggedVal = found.as_ref().map_or(std::ptr::null(), |v| v);
         if field.is_null() || (*field).tag == TAG_NULL {
             // A key present with `null` satisfies an `AnyVal` field (agrees with `is`).
             if nullable || (!field.is_null() && desc.u8_at(val_off) == KIND_JSON) { continue; }
@@ -1568,8 +1558,8 @@ pub(crate) unsafe fn is_error(value: *const u8) -> bool {
     }
     let (tag, payload) = tag_payload(value);
     if tag == TAG_MAP {
-        let field = crate::map::lin_map_get_bytes(payload as *const LinMap, b"message".as_ptr(), 7);
-        !field.is_null() && (*field).tag == TAG_STR
+        let field = crate::map::map_value_bytes(payload as *const LinMap, b"message".as_ptr(), 7);
+        field.is_some_and(|field| field.tag == TAG_STR)
     } else {
         let key = crate::string::StackStr::new(b"message");
         let field = crate::sealed::lin_record_get_field(payload as *const u8, key.as_ptr());

@@ -3168,7 +3168,7 @@ val x3 = m["a"]
 val x4 = m["a"]
 print(toString((x1 ?? 0) + (x2 ?? 0) + (x3 ?? 0) + (x4 ?? 0)))
 "#);
-    assert!(ir.matches("@lin_map_get(").count() < 5, "scalar-nullable map reads were not CSE'd:\n{}", ir);
+    assert!(ir.matches("@lin_map_get_into(").count() < 5, "scalar-nullable map reads were not CSE'd:\n{}", ir);
 }
 
 #[test]

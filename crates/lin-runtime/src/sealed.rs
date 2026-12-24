@@ -683,6 +683,9 @@ pub unsafe fn sealed_elem_payload_to_record_box(
     alloc_tagged(TAG_RECORD, sptr as u64) as *mut crate::tagged::TaggedVal
 }
 
+const NO_FIELD: crate::tagged::TaggedVal =
+    crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
+
 /// WRITE-direction inverse of `materialize_named_payload` (PERFORMANCE.md § Representation is determined by the type mechanism (i), the fail-safe
 /// boxed view): pack a keyed `LinObject`'s fields into the HEADER-LESS packed element `slot` of a
 /// 0xFE sealed-record array, via the array's NAMED descriptor.
@@ -714,7 +717,7 @@ pub unsafe fn sealed_elem_payload_to_record_box(
 ///   NKIND_SEALED row (the gate `Type::is_sealed_array_field_packable` admits nullable-record fields;
 ///   a self-recursive row points back at its own descriptor).
 /// Shared implementation: pack one field per descriptor entry using a caller-supplied lookup
-/// function `get_tv(key) -> *const TaggedVal` (borrowed interior pointer or null).
+/// function `get_tv(key) -> TaggedVal`, borrowed, null-tagged when the source has no such key.
 /// A nested record row filled from a `TAG_RECORD` source: SAME layout aliases it (retain, the slot owns a
 /// +1); a different layout (a reordered or wider record) is projected by name into a fresh struct.
 #[inline(never)]
@@ -735,7 +738,7 @@ unsafe fn pack_nested_record(p: *mut u8, tv: *const crate::tagged::TaggedVal, ne
 unsafe fn pack_named_payload_impl(
     slot: *mut u8,
     named_desc: *const u8,
-    get_tv: impl Fn(&'static str) -> *const crate::tagged::TaggedVal,
+    get_tv: impl Fn(&'static str) -> crate::tagged::TaggedVal,
 ) {
     if named_desc.is_null() {
         crate::fault::runtime_fault(
@@ -747,7 +750,7 @@ unsafe fn pack_named_payload_impl(
     for _ in 0..field_count {
         let (offset, nkind, nested, name, next) = read_named_field(named_desc, cur);
         cur = next;
-        pack_named_field(slot.add(offset as usize - SEALED_HEADER), nkind, nested, get_tv(name));
+        pack_named_field(slot.add(offset as usize - SEALED_HEADER), nkind, nested, &get_tv(name));
     }
 }
 
@@ -947,7 +950,7 @@ pub unsafe fn pack_named_payload_from_map(
     named_desc: *const u8,
 ) {
     pack_named_payload_impl(slot, named_desc, |name| {
-        crate::map::lin_map_get(map, field_name_key(name.as_bytes()))
+        crate::map::map_value(map, field_name_key(name.as_bytes())).unwrap_or(NO_FIELD)
     });
 }
 
@@ -1123,7 +1126,7 @@ pub unsafe fn record_from_fields(
             .get(i)
             .filter(|(k, _)| *k == name)
             .or_else(|| fields.iter().find(|(k, _)| *k == name))
-            .map_or(std::ptr::null(), |(_, tv)| tv as *const crate::tagged::TaggedVal)
+            .map_or(NO_FIELD, |(_, tv)| *tv)
     });
     for (_, tv) in fields {
         crate::tagged::release_tagged_payload_pub(tv);

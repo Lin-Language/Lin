@@ -164,8 +164,8 @@ const OBJ_ALLOC_FAMILY: &str = "lin_obj";
 // declaration or call below changes based on it. The convention summary, grounded in the runtime
 // semantics in `lin-runtime/src/`:
 //
-//   lin_map_get(borrow map, borrow key)           -> borrow   (interior pointer; caller must clone
-//                                                              before it escapes; rc_insert does)
+//   lin_map_get_into(borrow map, borrow key, out) -> borrow   (interior pointer or `out`; caller
+//                                                              must clone before it escapes)
 //   lin_map_set(inout map, own key, own val)       -> own/void (map mutated in place; key+val stored)
 //   lin_map_has / lin_map_eq / lin_string_eq(borrow, borrow) -> scalar
 //   lin_array_get(borrow arr, own i)              -> borrow   (borrowed element; the `_tagged`
@@ -258,7 +258,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub map_set: FunctionValue<'ctx>,
     /// Whether `check_map_writes` has replaced the map writers.
     map_writes_checked: bool,
-    pub map_get: FunctionValue<'ctx>,
+    pub map_get_into: FunctionValue<'ctx>,
     pub map_release: FunctionValue<'ctx>,
     /// `lin_union_force_to_map(tv: ptr) -> *LinMap` — normalise a union/AnyVal boxed source to a
     /// fresh owned +1 `LinMap` (handles TAG_MAP/TAG_RECORD/TAG_SUMNODE). Caller releases.
@@ -270,8 +270,8 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub map_set_int: FunctionValue<'ctx>,
     /// Byte-slice keyed map ops for substring-key fusion: avoids heap-allocating a temporary
     /// `LinString` when the substring is used only as a map key.
-    /// `lin_map_get_bytes(map, key_ptr, key_len)` / `lin_map_set_bytes(map, key_ptr, key_len, val)`
-    pub map_get_bytes: FunctionValue<'ctx>,
+    /// `lin_map_get_bytes_into(map, key_ptr, key_len, out)` / `lin_map_set_bytes(map, key_ptr, key_len, val)`
+    pub map_get_bytes_into: FunctionValue<'ctx>,
     pub map_set_bytes: FunctionValue<'ctx>,
     /// `lin_map_upsert_slot_bytes(map, key_ptr, key_len, value_tag) -> *mut u8`
     /// Get-or-insert slot, return raw pointer to the slot (`key@+0, value@+8`).
@@ -371,10 +371,10 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | lin_sumnode_release     | RC             | dec refcount + field walk + free — sumnode.rs:242 |
     /// | lin_map_alloc           | AllocatorNoRead| alloc map header, no meaningful arg ptr read — map.rs:631 |
     /// | lin_map_set             | Writer         | mutates map slots, keys, order array — map.rs:655 |
-    /// | lin_map_get             | Opaque         | writes thread-local GET_SCRATCH ring on homogeneous maps — map.rs:236 |
+    /// | lin_map_get_into        | Opaque         | writes the caller's `out` TaggedVal on homogeneous maps |
     /// | lin_map_release         | RC             | dec refcount + key/value release + free — map.rs:900 |
     /// | lin_union_force_to_map  | Opaque         | may allocate new LinMap, touches multiple arg types |
-    /// | lin_map_eq              | Opaque         | calls lin_map_get (writes TLS scratch) |
+    /// | lin_map_eq              | Opaque         | walks both maps |
     /// | lin_map_get_int_into    | Opaque         | writes the caller's `out` TaggedVal on homogeneous maps |
     /// | lin_map_set_int         | Writer         | mutates map slots — map.rs:710 |
     /// | lin_sealed_drop_at_zero | RC             | field walk + free (called from inline dec-to-zero path) — sealed.rs:275 |
@@ -574,15 +574,15 @@ impl<'ctx> RuntimeFns<'ctx> {
         // strictest sense but Writer is the dominant effect and more useful for optimization.
         let map_set = decl("lin_map_set", MemClass::Writer, module.add_function(
             "lin_map_set", void_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None));
-        // lin_map_get: writes thread-local GET_SCRATCH ring (other: write) → Opaque
-        let map_get = module.add_function(
-            "lin_map_get", ptr_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
+        // lin_map_get_into(map, key, out): rebuilds a homogeneous value into `out` → Opaque
+        let map_get_into = module.add_function(
+            "lin_map_get_into", ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None);
         let map_release = decl("lin_map_release", MemClass::RC, module.add_function(
             "lin_map_release", void_type.fn_type(&[ptr_type.into()], false), None));
         // lin_union_force_to_map: may allocate new LinMap, touches TAG_RECORD/MAP/SUMNODE → Opaque
         let map_force = module.add_function(
             "lin_union_force_to_map", ptr_type.fn_type(&[ptr_type.into()], false), None);
-        // lin_map_eq: calls lin_map_get internally (writes TLS scratch) → Opaque
+        // lin_map_eq: walks both maps → Opaque
         let map_eq = module.add_function(
             "lin_map_eq", i8_type.fn_type(&[ptr_type.into(), ptr_type.into()], false), None);
         // Int-keyed map entry points
@@ -591,11 +591,11 @@ impl<'ctx> RuntimeFns<'ctx> {
             "lin_map_get_int_into", ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), ptr_type.into()], false), None);
         let map_set_int = decl("lin_map_set_int", MemClass::Writer, module.add_function(
             "lin_map_set_int", void_type.fn_type(&[ptr_type.into(), i64_type.into(), ptr_type.into()], false), None));
-        // lin_map_get_bytes / lin_map_set_bytes: byte-slice keyed variants for substring-fusion.
-        // get_bytes: reads TLS scratch ring (homogeneous value_kind) → Opaque.
-        let map_get_bytes = module.add_function(
-            "lin_map_get_bytes",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into()], false), None);
+        // lin_map_get_bytes_into / lin_map_set_bytes: byte-slice keyed variants for substring-fusion.
+        // get_bytes: writes the caller's `out` → Opaque.
+        let map_get_bytes_into = module.add_function(
+            "lin_map_get_bytes_into",
+            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into(), ptr_type.into()], false), None);
         // set_bytes: Writer (mutates map slots; may alloc new LinString on insert).
         let map_set_bytes = decl("lin_map_set_bytes", MemClass::Writer, module.add_function(
             "lin_map_set_bytes",
@@ -755,13 +755,13 @@ impl<'ctx> RuntimeFns<'ctx> {
             sumnode_release,
             map_alloc,
             map_set,
-            map_get,
+            map_get_into,
             map_release,
             map_force,
             map_eq,
             map_get_int_into,
             map_set_int,
-            map_get_bytes,
+            map_get_bytes_into,
             map_set_bytes,
             map_upsert_slot_bytes,
             map_upsert_slot,

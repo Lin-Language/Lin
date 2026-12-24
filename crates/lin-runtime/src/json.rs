@@ -414,7 +414,7 @@ unsafe fn json_value(tv: *const u8) -> serde_json::Value {
             // Iterate in insertion order so toJson preserves key order.
             let smap = crate::json_serialize::map_entries(payload as *const crate::map::LinMap)
                 .into_iter()
-                .map(|(key, val)| (key.into_owned(), tagged_to_json(val as *const u8)))
+                .map(|(key, val)| (key.into_owned(), tagged_to_json(&val as *const TaggedVal as *const u8)))
                 .collect();
             serde_json::Value::Object(smap)
         }

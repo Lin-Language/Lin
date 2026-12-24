@@ -279,9 +279,11 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             // field, or an array of them, is projected the same way, so it too is owned. Gated on the VALUE's type
             // (`dobj_ty`), not the annotation (`obj_ty`): `val { next }: { ..unsealed.. } = node`
             // destructures a sealed `Node` struct, which the borrowed `FieldGet` reads correctly.
+            // A record field is read as `o["k"]` whatever the source: held as a map, the read returns a
+            // reference of its own, which the binding has to release.
             let boxed_record_src = matches!(dobj_ty, Type::Object { sealed: false, .. });
             for (field_name, binding_slot, field_ty) in fields {
-                if is_map || is_boxed || (boxed_record_src && (is_nullable_sealed_record(field_ty) || is_sealed_scalar_repr(field_ty) || is_sealed_scalar_array(field_ty))) {
+                if is_map || is_boxed || matches!(field_ty, Type::Object { .. }) || (boxed_record_src && (is_nullable_sealed_record(field_ty) || is_sealed_scalar_repr(field_ty) || is_sealed_scalar_array(field_ty))) {
                     let idx = TypedExpr::Index {
                         object: Box::new(TypedExpr::LocalGet {
                             slot: *obj_slot,
