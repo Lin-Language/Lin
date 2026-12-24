@@ -12277,3 +12277,70 @@ fn test_sort_of_a_scalar_list_leaves_the_input() {
     let body = ir_function(&ir, "show");
     assert!(body.contains("@lin_array_slice_as("), "the input was copied element by element:\n{body}");
 }
+
+const SEARCH_EXITS: &str = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { some, every, range, map } from "std/iter"
+import { push, pop, length } from "std/array"
+
+type P = { "name": String, "n": Int32 }
+
+val isLong = (s: String) => length([s]) == 1 && s != "w0"
+
+val main = (): Null =>
+  val words = range(0, 5).map(i => "w${toString(i)}")
+  val records: P[] = words.map((w): P => { "name": w, "n": 1 })
+  val any: AnyVal = words
+  val seen: String[] = []
+  val see = (s: String) => seen.push(s)
+  val first = words.some((w): Boolean =>
+    see(w)
+    return w == "w2")
+  print("${toString(first)} ${seen.join(",")}")
+  val all = words.every((w): Boolean =>
+    see(w)
+    return w != "w1")
+  print("${toString(all)} ${seen.join(",")}")
+  print("${toString(words.some(w => w == "no"))} ${toString(words.every(w => w != "no"))}")
+  print("${toString(records.some(p => p["name"] == "w3"))} ${toString(records.every(p => p["n"] == 1))} ${toString(records.every(p => p["name"] == "w0"))}")
+  print("${toString(words.some(isLong))} ${toString(words.every(isLong))}")
+  match any
+    is String[] => print("${toString(any.some(w => w == "w4"))} ${toString(any.every(w => w != "w0"))}")
+    else => print("no")
+  val empty: String[] = []
+  print("${toString(empty.some(w => w == "a"))} ${toString(empty.every(w => w == "a"))}")
+  val shrinking = range(0, 4).map(i => "s${toString(i)}")
+  val found = shrinking.some((w): Boolean =>
+    if w == "s0" then
+      shrinking.pop()
+    return w == "s2")
+  print(toString(found))
+
+main()
+"#;
+
+/// `some` and `every` leave their loop as soon as the predicate decides, with the same calls and answers.
+#[test]
+fn test_search_loops_leave_at_the_first_answer() {
+    let expected = [
+        "true w0,w1,w2",
+        "false w0,w1,w2,w0,w1",
+        "false true",
+        "true true false",
+        "true false",
+        "true false",
+        "false true",
+        "true",
+    ];
+    assert_eq!(run(SEARCH_EXITS), expected);
+    if let Some(asan) = run_asan_case_full(SEARCH_EXITS, None, true, true, true) {
+        assert_eq!(asan, expected);
+    }
+    let ir = build_ir(SEARCH_EXITS);
+    for name in ["some", "every"] {
+        let leaves = ir.lines().any(|l| {
+            l.contains("br i1") && l.contains(&format!("{name}_exit")) && l.contains(&format!("{name}_latch"))
+        });
+        assert!(leaves, "`{name}` carries its answer round the loop:\n{ir}");
+    }
+}

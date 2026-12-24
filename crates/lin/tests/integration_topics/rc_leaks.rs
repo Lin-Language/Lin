@@ -12922,3 +12922,28 @@ print("done ${xs[0]}")
         "sort_fault",
     );
 }
+
+#[test]
+fn test_a_search_that_leaves_early_releases_its_element() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { for, range, map, some, every } from "std/iter"
+import { toString } from "std/string"
+
+val words = range(0, 6).map(i => "w${toString(i)}")
+val any: AnyVal = words
+range(0, {N}).for(i =>
+  val built = words.map(w => "${w}x")
+  val a = built.some(w => w == "w2x")
+  val b = built.every(w => w != "w3x")
+  match any
+    is String[] => print("${toString(a)} ${toString(b)} ${toString(any.some(w => w == "w1"))}")
+    else => print("no")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "search_leaves_early",
+    )
+}

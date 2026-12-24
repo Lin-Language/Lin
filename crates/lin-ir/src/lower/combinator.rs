@@ -2827,6 +2827,14 @@ pub(crate) fn lower_zero_arg_while(
 /// `some(iterable, predicate)` → `true` if any element satisfies predicate, `false` otherwise.
 /// Short-circuits on the first match. Uses the same `smat_fd` direct-struct-pointer path as
 /// `for`/`while` when the source is a sealed-ptr array — avoids per-element materialization.
+/// The `Bool` a search loop leaves with: `ran_out` from its `header`, `settled` from `decided`, where
+/// the predicate answered.
+fn search_result([ran_out, settled]: [Temp; 2], header: BlockId, decided: BlockId, builder: &mut FuncBuilder) -> Temp {
+    let result = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Phi { dst: result, ty: Type::Bool, incomings: vec![(ran_out, header), (settled, decided)] });
+    result
+}
+
 pub(crate) fn lower_some(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     scoped(builder, |b| lower_some_step(args, b, ctx))
 }
@@ -2847,7 +2855,7 @@ fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lowe
         let elem_ty = read_elem_ty.clone();
         let len = source.len(&iterable_ty, builder);
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
-        let false_val = builder.const_temp(Const::Bool(false));
+        let [false_val, true_val] = [false, true].map(|b| builder.const_temp(Const::Bool(b)));
         let preheader = builder.current_block;
         let header = builder.alloc_block("some_header");
         let body_block = builder.alloc_block("some_body");
@@ -2855,36 +2863,22 @@ fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lowe
         let exit = builder.alloc_block("some_exit");
         let i = builder.alloc_temp(Type::Int64);
         let i_next = builder.alloc_temp(Type::Int64);
-        let found = builder.alloc_temp(Type::Bool);
-        let found_next = builder.alloc_temp(Type::Bool);
         builder.terminate(Terminator::Jump(header));
         builder.switch_to(header);
         builder.emit(Instruction::Phi {
             dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
         });
-        builder.emit(Instruction::Phi {
-            dst: found, ty: Type::Bool, incomings: vec![(false_val, preheader), (found_next, latch)],
-        });
         let cond_len = builder.alloc_temp(Type::Bool);
         builder.emit(Instruction::Binary {
             dst: cond_len, op: BinOp::Lt, lhs: i, rhs: len, operand_ty: Type::Int64, ty: Type::Bool,
         });
-        let not_found = builder.alloc_temp(Type::Bool);
-        builder.emit(Instruction::Unary { dst: not_found, op: UnaryOp::Not, operand: found, ty: Type::Bool });
-        let cond = builder.alloc_temp(Type::Bool);
-        builder.emit(Instruction::Binary {
-            dst: cond, op: BinOp::And, lhs: cond_len, rhs: not_found, operand_ty: Type::Bool, ty: Type::Bool,
-        });
-        builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
+        builder.terminate(Terminator::CondJump { cond: cond_len, then_block: body_block, else_block: exit });
         builder.switch_to(body_block);
         let elem = source.elem(&iterable_ty, &elem_ty, i, builder);
         let idx = narrow_loop_index(i, builder);
         let pred = call_body_direct(target, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &Type::Bool, builder);
         let back_block = builder.current_block;
-        builder.emit(Instruction::Binary {
-            dst: found_next, op: BinOp::Or, lhs: found, rhs: pred, operand_ty: Type::Bool, ty: Type::Bool,
-        });
-        builder.terminate(Terminator::Jump(latch));
+        builder.terminate(Terminator::CondJump { cond: pred, then_block: exit, else_block: latch });
         builder.switch_to(latch);
         let one = builder.const_temp(Const::Int(1, Type::Int64));
         builder.emit(Instruction::Binary {
@@ -2892,9 +2886,8 @@ fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lowe
         });
         builder.terminate(Terminator::Jump(header));
         builder.patch_phi_incoming(header, i, body_block, back_block);
-        builder.patch_phi_incoming(header, found, body_block, back_block);
         builder.switch_to(exit);
-        return found;
+        return search_result([false_val, true_val], header, back_block, builder);
     }
 
     // INLINE FAST PATH: literal lambda is spliced into the loop — no closure alloc, no
@@ -2918,7 +2911,7 @@ fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lowe
             let static_elem = iter_elem_type(&iterable_ty);
             let len = source.len(&iterable_ty, builder);
             let zero = builder.const_temp(Const::Int(0, Type::Int64));
-            let false_val = builder.const_temp(Const::Bool(false));
+            let [false_val, true_val] = [false, true].map(|b| builder.const_temp(Const::Bool(b)));
             let preheader = builder.current_block;
             let header = builder.alloc_block("some_header");
             let body_block = builder.alloc_block("some_body");
@@ -2926,31 +2919,17 @@ fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lowe
             let exit = builder.alloc_block("some_exit");
             let i = builder.alloc_temp(Type::Int64);
             let i_next = builder.alloc_temp(Type::Int64);
-            let found = builder.alloc_temp(Type::Bool);
-            let found_next = builder.alloc_temp(Type::Bool);
             builder.terminate(Terminator::Jump(header));
             builder.switch_to(header);
             builder.emit(Instruction::Phi {
                 dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
-            });
-            builder.emit(Instruction::Phi {
-                dst: found, ty: Type::Bool, incomings: vec![(false_val, preheader), (found_next, latch)],
             });
             let cond_len = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::Binary {
                 dst: cond_len, op: BinOp::Lt, lhs: i, rhs: len,
                 operand_ty: Type::Int64, ty: Type::Bool,
             });
-            let not_found = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::Unary {
-                dst: not_found, op: UnaryOp::Not, operand: found, ty: Type::Bool,
-            });
-            let cond = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::Binary {
-                dst: cond, op: BinOp::And, lhs: cond_len, rhs: not_found,
-                operand_ty: Type::Bool, ty: Type::Bool,
-            });
-            builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
+            builder.terminate(Terminator::CondJump { cond: cond_len, then_block: body_block, else_block: exit });
             builder.switch_to(body_block);
             let idx = narrow_loop_index(i, builder);
             // Bind element as packed view (no materialize). Any p["field"] inside the body lowers
@@ -2965,12 +2944,8 @@ fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lowe
                 d
             };
             // No element box to reclaim — the packed view never allocated a struct.
-            builder.emit(Instruction::Binary {
-                dst: found_next, op: BinOp::Or, lhs: found, rhs: pred,
-                operand_ty: Type::Bool, ty: Type::Bool,
-            });
             let back_block = builder.current_block;
-            builder.terminate(Terminator::Jump(latch));
+            builder.terminate(Terminator::CondJump { cond: pred, then_block: exit, else_block: latch });
             builder.switch_to(latch);
             let one = builder.const_temp(Const::Int(1, Type::Int64));
             builder.emit(Instruction::Binary {
@@ -2979,17 +2954,16 @@ fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lowe
             });
             builder.terminate(Terminator::Jump(header));
             builder.patch_phi_incoming(header, i, body_block, back_block);
-            builder.patch_phi_incoming(header, found, body_block, back_block);
             builder.switch_to(exit);
-            return found;
+            return search_result([false_val, true_val], header, back_block, builder);
         }
 
         let elem_ty = read_elem_ty.clone();
 
-        // Explicit loop structure so we can carry the Bool result through a phi.
+        // The loop leaves as soon as the predicate decides.
         let len = source.len(&iterable_ty, builder);
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
-        let false_val = builder.const_temp(Const::Bool(false));
+        let [false_val, true_val] = [false, true].map(|b| builder.const_temp(Const::Bool(b)));
 
         let start = skip_undecided_blocks(
             source, &iterable_ty, &elem_ty, len, &lam_params, &lam_body, true, builder, ctx,
@@ -3007,8 +2981,6 @@ fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lowe
 
         let i = builder.alloc_temp(Type::Int64);
         let i_next = builder.alloc_temp(Type::Int64);
-        let found = builder.alloc_temp(Type::Bool);
-        let found_next = builder.alloc_temp(Type::Bool);
 
         builder.terminate(Terminator::Jump(header));
 
@@ -3016,25 +2988,12 @@ fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lowe
         builder.emit(Instruction::Phi {
             dst: i, ty: Type::Int64, incomings: vec![(start, preheader), (i_next, latch)],
         });
-        builder.emit(Instruction::Phi {
-            dst: found, ty: Type::Bool, incomings: vec![(false_val, preheader), (found_next, latch)],
-        });
-        // Continue while i < len AND !found
         let cond_len = builder.alloc_temp(Type::Bool);
         builder.emit(Instruction::Binary {
             dst: cond_len, op: BinOp::Lt, lhs: i, rhs: len,
             operand_ty: Type::Int64, ty: Type::Bool,
         });
-        let not_found = builder.alloc_temp(Type::Bool);
-        builder.emit(Instruction::Unary {
-            dst: not_found, op: UnaryOp::Not, operand: found, ty: Type::Bool,
-        });
-        let cond = builder.alloc_temp(Type::Bool);
-        builder.emit(Instruction::Binary {
-            dst: cond, op: BinOp::And, lhs: cond_len, rhs: not_found,
-            operand_ty: Type::Bool, ty: Type::Bool,
-        });
-        builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
+        builder.terminate(Terminator::CondJump { cond: cond_len, then_block: body_block, else_block: exit });
 
         builder.switch_to(body_block);
         let elem = match skipped {
@@ -3051,17 +3010,8 @@ fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lowe
             builder.emit(Instruction::Coerce { dst: d, src: pred_raw, from_ty: pred_ty, to_ty: Type::Bool });
             d
         };
-        // Compute found_next = found || pred HERE (in back_block, after inline_lambda_body),
-        // NOT in `latch`. `latch` is allocated BEFORE inline_lambda_body runs, so its internal
-        // blocks (added during body lowering) may come AFTER `latch` in the builder's block list —
-        // codegen would then process `latch` before the block defining `pred`, causing "undefined
-        // rhs temp" on `pred`. Emitting found_next here ensures it's always defined before latch.
-        builder.emit(Instruction::Binary {
-            dst: found_next, op: BinOp::Or, lhs: found, rhs: pred,
-            operand_ty: Type::Bool, ty: Type::Bool,
-        });
         let back_block = builder.current_block;
-        builder.terminate(Terminator::Jump(latch));
+        builder.terminate(Terminator::CondJump { cond: pred, then_block: exit, else_block: latch });
 
         builder.switch_to(latch);
         let one = builder.const_temp(Const::Int(1, Type::Int64));
@@ -3071,10 +3021,9 @@ fn lower_some_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lowe
         });
         builder.terminate(Terminator::Jump(header));
         builder.patch_phi_incoming(header, i, body_block, back_block);
-        builder.patch_phi_incoming(header, found, body_block, back_block);
 
         builder.switch_to(exit);
-        return found;
+        return search_result([false_val, true_val], header, back_block, builder);
     }
 
     // Non-inline path: callback is a pre-compiled closure. Use a heap cell for the result.
@@ -3128,7 +3077,7 @@ fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Low
         let elem_ty = read_elem_ty.clone();
         let len = source.len(&iterable_ty, builder);
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
-        let true_val = builder.const_temp(Const::Bool(true));
+        let [false_val, true_val] = [false, true].map(|b| builder.const_temp(Const::Bool(b)));
         let preheader = builder.current_block;
         let header = builder.alloc_block("every_header");
         let body_block = builder.alloc_block("every_body");
@@ -3136,34 +3085,22 @@ fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Low
         let exit = builder.alloc_block("every_exit");
         let i = builder.alloc_temp(Type::Int64);
         let i_next = builder.alloc_temp(Type::Int64);
-        let all_match = builder.alloc_temp(Type::Bool);
-        let all_match_next = builder.alloc_temp(Type::Bool);
         builder.terminate(Terminator::Jump(header));
         builder.switch_to(header);
         builder.emit(Instruction::Phi {
             dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
         });
-        builder.emit(Instruction::Phi {
-            dst: all_match, ty: Type::Bool, incomings: vec![(true_val, preheader), (all_match_next, latch)],
-        });
         let cond_len = builder.alloc_temp(Type::Bool);
         builder.emit(Instruction::Binary {
             dst: cond_len, op: BinOp::Lt, lhs: i, rhs: len, operand_ty: Type::Int64, ty: Type::Bool,
         });
-        let cond = builder.alloc_temp(Type::Bool);
-        builder.emit(Instruction::Binary {
-            dst: cond, op: BinOp::And, lhs: cond_len, rhs: all_match, operand_ty: Type::Bool, ty: Type::Bool,
-        });
-        builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
+        builder.terminate(Terminator::CondJump { cond: cond_len, then_block: body_block, else_block: exit });
         builder.switch_to(body_block);
         let elem = source.elem(&iterable_ty, &elem_ty, i, builder);
         let idx = narrow_loop_index(i, builder);
         let pred = call_body_direct(target, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &Type::Bool, builder);
-        builder.emit(Instruction::Binary {
-            dst: all_match_next, op: BinOp::And, lhs: all_match, rhs: pred, operand_ty: Type::Bool, ty: Type::Bool,
-        });
         let back_block = builder.current_block;
-        builder.terminate(Terminator::Jump(latch));
+        builder.terminate(Terminator::CondJump { cond: pred, then_block: latch, else_block: exit });
         builder.switch_to(latch);
         let one = builder.const_temp(Const::Int(1, Type::Int64));
         builder.emit(Instruction::Binary {
@@ -3171,9 +3108,8 @@ fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Low
         });
         builder.terminate(Terminator::Jump(header));
         builder.patch_phi_incoming(header, i, body_block, back_block);
-        builder.patch_phi_incoming(header, all_match, body_block, back_block);
         builder.switch_to(exit);
-        return all_match;
+        return search_result([true_val, false_val], header, back_block, builder);
     }
 
     // INLINE FAST PATH: literal lambda spliced in. Loop while predicate holds (stop on first false).
@@ -3190,7 +3126,7 @@ fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Low
             let static_elem = iter_elem_type(&iterable_ty);
             let len = source.len(&iterable_ty, builder);
             let zero = builder.const_temp(Const::Int(0, Type::Int64));
-            let true_val = builder.const_temp(Const::Bool(true));
+            let [false_val, true_val] = [false, true].map(|b| builder.const_temp(Const::Bool(b)));
             let preheader = builder.current_block;
             let header = builder.alloc_block("every_header");
             let body_block = builder.alloc_block("every_body");
@@ -3198,27 +3134,17 @@ fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Low
             let exit = builder.alloc_block("every_exit");
             let i = builder.alloc_temp(Type::Int64);
             let i_next = builder.alloc_temp(Type::Int64);
-            let all_match = builder.alloc_temp(Type::Bool);
-            let all_match_next = builder.alloc_temp(Type::Bool);
             builder.terminate(Terminator::Jump(header));
             builder.switch_to(header);
             builder.emit(Instruction::Phi {
                 dst: i, ty: Type::Int64, incomings: vec![(zero, preheader), (i_next, latch)],
-            });
-            builder.emit(Instruction::Phi {
-                dst: all_match, ty: Type::Bool, incomings: vec![(true_val, preheader), (all_match_next, latch)],
             });
             let cond_len = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::Binary {
                 dst: cond_len, op: BinOp::Lt, lhs: i, rhs: len,
                 operand_ty: Type::Int64, ty: Type::Bool,
             });
-            let cond = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::Binary {
-                dst: cond, op: BinOp::And, lhs: cond_len, rhs: all_match,
-                operand_ty: Type::Bool, ty: Type::Bool,
-            });
-            builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
+            builder.terminate(Terminator::CondJump { cond: cond_len, then_block: body_block, else_block: exit });
             builder.switch_to(body_block);
             let idx = narrow_loop_index(i, builder);
             let (pred_raw, pred_ty) = inline_lambda_body_packed_view(
@@ -3230,12 +3156,8 @@ fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Low
                 builder.emit(Instruction::Coerce { dst: d, src: pred_raw, from_ty: pred_ty, to_ty: Type::Bool });
                 d
             };
-            builder.emit(Instruction::Binary {
-                dst: all_match_next, op: BinOp::And, lhs: all_match, rhs: pred,
-                operand_ty: Type::Bool, ty: Type::Bool,
-            });
             let back_block = builder.current_block;
-            builder.terminate(Terminator::Jump(latch));
+            builder.terminate(Terminator::CondJump { cond: pred, then_block: latch, else_block: exit });
             builder.switch_to(latch);
             let one = builder.const_temp(Const::Int(1, Type::Int64));
             builder.emit(Instruction::Binary {
@@ -3244,16 +3166,15 @@ fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Low
             });
             builder.terminate(Terminator::Jump(header));
             builder.patch_phi_incoming(header, i, body_block, back_block);
-            builder.patch_phi_incoming(header, all_match, body_block, back_block);
             builder.switch_to(exit);
-            return all_match;
+            return search_result([true_val, false_val], header, back_block, builder);
         }
 
         let elem_ty = read_elem_ty.clone();
 
         let len = source.len(&iterable_ty, builder);
         let zero = builder.const_temp(Const::Int(0, Type::Int64));
-        let true_val = builder.const_temp(Const::Bool(true));
+        let [false_val, true_val] = [false, true].map(|b| builder.const_temp(Const::Bool(b)));
 
         let start = skip_undecided_blocks(
             source, &iterable_ty, &elem_ty, len, &lam_params, &lam_body, false, builder, ctx,
@@ -3271,8 +3192,6 @@ fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Low
 
         let i = builder.alloc_temp(Type::Int64);
         let i_next = builder.alloc_temp(Type::Int64);
-        let all_match = builder.alloc_temp(Type::Bool);
-        let all_match_next = builder.alloc_temp(Type::Bool);
 
         builder.terminate(Terminator::Jump(header));
 
@@ -3280,21 +3199,12 @@ fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Low
         builder.emit(Instruction::Phi {
             dst: i, ty: Type::Int64, incomings: vec![(start, preheader), (i_next, latch)],
         });
-        builder.emit(Instruction::Phi {
-            dst: all_match, ty: Type::Bool, incomings: vec![(true_val, preheader), (all_match_next, latch)],
-        });
-        // Continue while i < len AND all_match
         let cond_len = builder.alloc_temp(Type::Bool);
         builder.emit(Instruction::Binary {
             dst: cond_len, op: BinOp::Lt, lhs: i, rhs: len,
             operand_ty: Type::Int64, ty: Type::Bool,
         });
-        let cond = builder.alloc_temp(Type::Bool);
-        builder.emit(Instruction::Binary {
-            dst: cond, op: BinOp::And, lhs: cond_len, rhs: all_match,
-            operand_ty: Type::Bool, ty: Type::Bool,
-        });
-        builder.terminate(Terminator::CondJump { cond, then_block: body_block, else_block: exit });
+        builder.terminate(Terminator::CondJump { cond: cond_len, then_block: body_block, else_block: exit });
 
         builder.switch_to(body_block);
         let elem = match skipped {
@@ -3311,17 +3221,8 @@ fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Low
             builder.emit(Instruction::Coerce { dst: d, src: pred_raw, from_ty: pred_ty, to_ty: Type::Bool });
             d
         };
-        // Compute all_match_next = all_match && pred HERE (in back_block, after inline_lambda_body),
-        // NOT in `latch`. `latch` is allocated before inline_lambda_body runs; blocks added during
-        // body lowering come AFTER `latch` in the builder's list — codegen would process `latch`
-        // before those blocks, leaving `pred` undefined. Emitting all_match_next here ensures it's
-        // always defined before latch. (Same fix as lower_some's found_next computation.)
-        builder.emit(Instruction::Binary {
-            dst: all_match_next, op: BinOp::And, lhs: all_match, rhs: pred,
-            operand_ty: Type::Bool, ty: Type::Bool,
-        });
         let back_block = builder.current_block;
-        builder.terminate(Terminator::Jump(latch));
+        builder.terminate(Terminator::CondJump { cond: pred, then_block: latch, else_block: exit });
 
         builder.switch_to(latch);
         let one = builder.const_temp(Const::Int(1, Type::Int64));
@@ -3331,10 +3232,9 @@ fn lower_every_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Low
         });
         builder.terminate(Terminator::Jump(header));
         builder.patch_phi_incoming(header, i, body_block, back_block);
-        builder.patch_phi_incoming(header, all_match, body_block, back_block);
 
         builder.switch_to(exit);
-        return all_match;
+        return search_result([true_val, false_val], header, back_block, builder);
     }
 
     // Non-inline path: use a MakeCell for the result (starts true, flipped to false on failure).
