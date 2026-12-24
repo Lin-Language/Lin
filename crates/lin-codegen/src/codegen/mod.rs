@@ -1806,7 +1806,7 @@ impl<'ctx> Codegen<'ctx> {
             // literal of that sum type is stored keep-packed (`TAG_SUMNODE`) instead of materialised to a
             // `LinMap`: the box is consumed only by the `MakeArray` move and its shell free.
             let kp_array_elem_coerce = lin_ir::array_form::keep_packed_literal_elems(func);
-            let const_arrays = Self::const_array_temps(func);
+            let const_lists = Self::const_list_temps(module, func);
             // A string literal boxed only to be compared (`Coerce` of a literal to a union whose sole
             // uses are `==`/`!=` operands and `FreeBoxShell`) is never materialised: the compare is
             // done inline against the literal (`emit_tagged_eq_str_literal`) and the shell free is a
@@ -3944,13 +3944,8 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, hdr.into());
                         }
                         Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
-                            if let Some(data) = const_arrays.get(dst) {
-                                let (tag, width) = if Self::is_flat_scalar(elem_ty) {
-                                    (self.flat_elem_tag(elem_ty), Self::flat_elem_bytes(elem_ty))
-                                } else {
-                                    (0xFF, 1)
-                                };
-                                temp_map.insert(*dst, self.const_array_global(tag, width, data).into());
+                            if let Some(list) = const_lists.get(dst) {
+                                temp_map.insert(*dst, self.const_list_global(list).into());
                                 continue;
                             }
                             let cap = i64_ty.const_int(elements.len().max(4) as u64, false);
