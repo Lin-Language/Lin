@@ -11097,3 +11097,44 @@ print(toString(row.filter(x => x).length()))
         assert_eq!(out, want);
     }
 }
+
+#[test]
+fn test_sort_by_text_keys_orders_by_byte_and_keeps_equal_keys_in_place() {
+    let source = r#"import { print } from "std/io"
+import { range, for, map, take } from "std/iter"
+import { toString, join } from "std/string"
+import { sort, sortBy, length } from "std/array"
+
+type R = { "k": String, "n": Int32 }
+val words = ["person-10", "person-1", "", "é", "e", "z", "person-2", "person-", "Person-1", "person-100", "日本", "日", "e", "abcdefgh", "abcdefg", "abcdefghi", "abcdefgh"]
+val rows: R[] = range(0, length(words)).map(i => { "k": words[i], "n": i })
+val show = (xs: R[]): String => xs.map(r => "${ r["k"] }/${ r["n"] }").join(" ")
+val byKey = rows.sortBy(r => r["k"])
+val byCompare = rows.sort((a, b) =>
+  if a["k"] < b["k"] then -1
+  else if a["k"] > b["k"] then 1
+  else 0)
+print(show(byKey))
+print(show(byKey) == show(byCompare))
+print(show(rows.sortBy(r => r["k"]).take(3)) == show(byCompare.take(3)))
+val many: R[] = range(0, 4000).map(i => { "k": "shared-prefix-${ (i * 7919) % 50 }", "n": i })
+val sorted = many.sortBy(r => r["k"])
+val expected = many.sort((a, b) =>
+  if a["k"] < b["k"] then -1
+  else if a["k"] > b["k"] then 1
+  else a["n"] - b["n"])
+print(show(sorted) == show(expected))
+print(show(many.sortBy(r => r["k"]).take(5)))
+"#;
+    let want = [
+        "/2 Person-1/8 abcdefg/14 abcdefgh/13 abcdefgh/16 abcdefghi/15 e/4 e/12 person-/7 person-1/1 person-10/0 person-100/9 person-2/6 z/5 é/3 日/11 日本/10",
+        "true",
+        "true",
+        "true",
+        "shared-prefix-0/0 shared-prefix-0/50 shared-prefix-0/100 shared-prefix-0/150 shared-prefix-0/200",
+    ];
+    assert_eq!(run(source), want);
+    if let Some(out) = run_asan_case_full(source, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
