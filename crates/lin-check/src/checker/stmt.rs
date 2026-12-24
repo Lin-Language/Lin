@@ -56,13 +56,14 @@ impl Checker {
         // Candidates are both value AND type exports of `path` (a typo'd `import { Vec2 }` should
         // still find the `export type Vec2` it meant).
         if help_lines.is_empty() {
-            let candidates: Vec<&str> = self
+            let mut candidates: Vec<&str> = self
                 .import_types
                 .keys()
                 .chain(self.import_type_decls.keys())
                 .filter(|(p, _)| p == path)
                 .map(|(_, n)| n.as_str())
                 .collect();
+            candidates.sort_unstable();
             if let Some(s) = lin_common::closest_match(name, candidates.into_iter(), 3) {
                 help_lines.push(format!("did you mean `{}`?", s));
             }

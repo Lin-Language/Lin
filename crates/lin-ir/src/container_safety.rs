@@ -250,7 +250,7 @@ mod tuple_args;
 
 struct Pass<'a> {
     main: &'a TypedModule,
-    imports: &'a HashMap<String, TypedModule>,
+    imports: &'a std::collections::BTreeMap<String, TypedModule>,
     index: RefCell<HashMap<String, Rc<ModIndex<'a>>>>,
     depth: Cell<usize>,
     copy_visiting: RefCell<HashSet<(usize, usize)>>,
@@ -1770,7 +1770,7 @@ pub(crate) struct NestedCheck<'a> {
 }
 
 impl<'a> NestedCheck<'a> {
-    pub(crate) fn new(main: &'a TypedModule, imports: &'a HashMap<String, TypedModule>) -> Self {
+    pub(crate) fn new(main: &'a TypedModule, imports: &'a std::collections::BTreeMap<String, TypedModule>) -> Self {
         set_decls(std::iter::once(main).chain(imports.values()));
         NestedCheck { pass: Pass { main, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), call_copies: RefCell::new(Vec::new()), rewritten: RefCell::new(Vec::new()), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) } }
     }
@@ -1824,7 +1824,7 @@ impl<'a> NestedCheck<'a> {
 /// Diagnostics for every call in `module` that passes a non-fresh array or map as a looser view of
 /// itself to a function that might write through it. `imports` holds the modules `module` imports,
 /// by import path.
-pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> Findings {
+pub fn check_module(module: &TypedModule, imports: &std::collections::BTreeMap<String, TypedModule>) -> Findings {
     set_decls(std::iter::once(module).chain(imports.values()));
     let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()), call_copies: RefCell::new(Vec::new()), rewritten: RefCell::new(Vec::new()) };
     let mut out = Vec::new();
@@ -1860,7 +1860,7 @@ enum ListCopy {
 }
 
 /// Check each such argument where the call makes it, as `a[0] = v` checks `v`. The argument keeps its type.
-pub fn insert_checks(module: &mut TypedModule, imports: &HashMap<String, TypedModule>, checks: &[RuntimeCheck]) {
+pub fn insert_checks(module: &mut TypedModule, imports: &std::collections::BTreeMap<String, TypedModule>, checks: &[RuntimeCheck]) {
     // The type a generic check is instantiated at may name any declared type.
     let declared: Vec<(String, Type)> = std::iter::once(&*module)
         .chain(imports.values())

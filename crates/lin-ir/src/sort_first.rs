@@ -32,7 +32,7 @@ struct Facts {
     rewritten: bool,
 }
 
-pub fn rewrite(module: &mut TypedModule, imports: &HashMap<String, TypedModule>, replaced: &ReplacedExports) {
+pub fn rewrite(module: &mut TypedModule, imports: &std::collections::BTreeMap<String, TypedModule>, replaced: &ReplacedExports) {
     let is_replaced = |path: &str, name: &str| replaced.get(path).is_some_and(|names| names.contains(name));
     if std::env::var_os("LIN_NO_SORT_FIRST").is_some() || is_replaced("std/array", "sortBy") {
         return;

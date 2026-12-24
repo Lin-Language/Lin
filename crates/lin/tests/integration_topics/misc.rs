@@ -3907,3 +3907,72 @@ fn bundled_toolchain_program_sees_its_arguments() {
     let _ = fs::remove_file(&bin);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "2 [\"one\", \"two words é\"]\n");
 }
+
+#[test]
+fn test_separate_builds_of_one_program_emit_the_same_ir() {
+    let ws = workspace_root();
+    let source = scratch("same_ir.lin");
+    let binary = scratch("same_ir");
+    let ir = scratch("same_ir.ll");
+    fs::write(
+        &source,
+        r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+var i = 0
+var a = 0
+var b = 0
+var c = 0
+val run = (n: Int32): Int32 =>
+  var d = 0
+  var e = 0
+  var f = 0
+  var g = 0
+  var h = 0
+  var k = 0
+  range(0, n).for(x =>
+    if x % 2 == 0 then
+      d = d + 1
+      e = e + 2
+      f = f + 3
+    else
+      g = g + 4
+      h = h + 5
+      k = k + 6
+  )
+  var j = 0
+  while j < n then
+    match j % 3
+      is 0 =>
+        d = d + e
+        f = f + g
+      else =>
+        h = h + k
+        e = e + d
+    j = j + 1
+
+  return d + e + f + g + h + k
+
+print("${run(10)}")
+"#,
+    )
+    .unwrap();
+    let build = || {
+        let out = lin_cmd()
+            .args(["build", source.to_str().unwrap(), "-o", binary.to_str().unwrap()])
+            .env("LIN_EMIT_IR", "1")
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        fs::read_to_string(&ir).expect("LLVM IR .ll not emitted")
+    };
+    let first = build();
+    for _ in 0..5 {
+        let next = build();
+        let differing = first.lines().zip(next.lines()).find(|(a, b)| a != b);
+        assert!(first == next, "two builds emitted different IR, first at {differing:?}");
+    }
+    for file in [source, binary, ir] {
+        let _ = fs::remove_file(file);
+    }
+}

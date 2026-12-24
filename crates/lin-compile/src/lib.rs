@@ -133,7 +133,7 @@ struct CheckedFrontEnd {
     source: String,
     module_name: String,
     typed_module: TypedModule,
-    imported_modules: HashMap<String, TypedModule>,
+    imported_modules: std::collections::BTreeMap<String, TypedModule>,
     import_order: Vec<String>,
     import_sources: HashMap<String, (String, String)>,
     /// The entry module's own canonical key (`./main`): the key a dependency's `import ".../main"`
@@ -178,7 +178,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
 
     // 3a. Pre-resolve imports so we know real export types before checking the main module.
     // `import_order` preserves DFS insertion order so codegen registers dependencies first.
-    let mut imported_modules: HashMap<String, TypedModule> = HashMap::new();
+    let mut imported_modules: std::collections::BTreeMap<String, TypedModule> = Default::default();
     let mut import_order: Vec<String> = Vec::new();
     // import_sources holds (abs_source_path, source_text) for user-defined (non-stdlib) imports only.
     let mut import_sources: HashMap<String, (String, String)> = HashMap::new();
@@ -278,7 +278,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
 fn emit_lambda_set_stats(
     module_name: &str,
     main: &lin_check::TypedModule,
-    imports: &HashMap<String, lin_check::TypedModule>,
+    imports: &std::collections::BTreeMap<String, lin_check::TypedModule>,
 ) {
     use lin_check::lambda_set_stats::{collect_module, Stats};
     let main_stats = collect_module(main);
@@ -888,7 +888,7 @@ fn with_stamp(payload: &[u8]) -> Vec<u8> {
 fn transitive_import_bases(
     ids: &[&str],
     graph: &ImportGraph,
-    cache: &HashMap<String, TypedModule>,
+    cache: &std::collections::BTreeMap<String, TypedModule>,
 ) -> std::collections::HashSet<u32> {
     let mut seen: std::collections::HashSet<&str> = ids.iter().copied().collect();
     let mut stack: Vec<&str> = ids.to_vec();
@@ -1047,7 +1047,7 @@ fn tag_of(identity: &str, root: &Path) -> String {
 /// (warnings), which callers may render.
 fn check_module_with_imports(
     ast_module: &Module,
-    imported_modules: &HashMap<String, TypedModule>,
+    imported_modules: &std::collections::BTreeMap<String, TypedModule>,
     lenient_json: bool,
     tag: &str,
     taken_bases: &std::collections::HashSet<u32>,
@@ -1127,7 +1127,7 @@ fn check_module_with_imports(
 /// to a fresh TypeVar — the seam that lets unannotated mutual recursion type-check.
 fn check_module_with_seeded_imports(
     ast_module: &Module,
-    imported_modules: &HashMap<String, TypedModule>,
+    imported_modules: &std::collections::BTreeMap<String, TypedModule>,
     seeded: &HashMap<(String, String), Type>,
     seeded_types: &HashMap<(String, String), (Vec<String>, Type)>,
     seeded_values: &std::collections::HashSet<(String, String)>,
@@ -1582,7 +1582,7 @@ fn pre_resolve_imports_from_ast(
     ast_module: &mut Module,
     base_dir: &Path,
     _entry_path: &Path,
-    cache: &mut HashMap<String, TypedModule>,
+    cache: &mut std::collections::BTreeMap<String, TypedModule>,
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
 ) -> Result<(), CompileError> {
@@ -1636,7 +1636,7 @@ fn module_cache_key(m: &LoadedModule, dep_hashes: &HashMap<String, String>) -> S
 fn resolve_singleton(
     identity: &str,
     graph: &ImportGraph,
-    cache: &mut HashMap<String, TypedModule>,
+    cache: &mut std::collections::BTreeMap<String, TypedModule>,
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
     dep_hashes: &mut HashMap<String, String>,
@@ -1684,7 +1684,7 @@ fn resolve_singleton(
 fn register_resolved(
     m: &LoadedModule,
     typed: TypedModule,
-    cache: &mut HashMap<String, TypedModule>,
+    cache: &mut std::collections::BTreeMap<String, TypedModule>,
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
 ) {
@@ -1758,7 +1758,7 @@ fn emit_ownership_shadow_report(module: &lin_ir::LinModule, source: &str) {
 fn check_scc(
     scc: &[String],
     graph: &ImportGraph,
-    cache: &mut HashMap<String, TypedModule>,
+    cache: &mut std::collections::BTreeMap<String, TypedModule>,
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
     dep_hashes: &mut HashMap<String, String>,
@@ -3051,7 +3051,7 @@ fn immutability_facts(
     staged: &[(&String, lin_ir::LinModule)],
     entry: &lin_ir::LinModule,
     typed_module: &TypedModule,
-    imported_modules: &HashMap<String, TypedModule>,
+    imported_modules: &std::collections::BTreeMap<String, TypedModule>,
     import_sources: &HashMap<String, (String, String)>,
     source_path: &Path,
     source: &str,

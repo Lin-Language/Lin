@@ -755,7 +755,7 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         path: &str,
         module: &TypedModule,
-        imports: &HashMap<String, TypedModule>,
+        imports: &std::collections::BTreeMap<String, TypedModule>,
         // ADR-036: export names of THIS module that a test `replace` overrides. Their bodies are
         // not emitted here; the main module supplies the canonical symbol instead.
         replaced_exports: &std::collections::HashSet<String>,
@@ -1520,7 +1520,10 @@ impl<'ctx> Codegen<'ctx> {
             "an immutable global slot is stored by more than one GlobalValSet"
         );
         for f in &module.functions {
-            for t in f.temp_types.values() {
+            // Two records may share a name; the first registered is the one kept.
+            let mut temps: Vec<_> = f.temp_types.iter().collect();
+            temps.sort_unstable_by_key(|(t, _)| t.0);
+            for (_, t) in temps {
                 self.register_named_records(t, 0);
             }
         }
