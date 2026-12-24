@@ -55,6 +55,7 @@ pub mod array;
 pub mod elem_read;
 pub mod async_rt;
 pub mod compiled_cache;
+pub mod copy_memo;
 pub mod csv;
 pub mod decode;
 pub mod entry_once;

@@ -883,6 +883,37 @@ unsafe fn make_node_read_only(node: *mut u8) {
     });
 }
 
+/// Marks a node copied from a sum of another layout, and every node copied with it, read-only. A node
+/// reached twice, as in a value that contains itself, is marked once.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_mark_copy(node: *mut u8) {
+    use crate::sumnode::VariantSlot;
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if node.is_null() || !seen.insert(node as usize) {
+            continue;
+        }
+        *((node as *mut u32).add(1)) |= crate::sealed::READ_ONLY_BIT;
+        let desc = *((node.add(8)) as *const *const u8);
+        crate::sumnode::for_each_variant_slot(node, desc, false, |slot| match slot {
+            VariantSlot::Child(p) => pending.push(*p),
+            VariantSlot::Sealed(p) if is_copy(*p) => make_read_only(*p),
+            VariantSlot::Array(p) if is_copy(*p) => make_array_read_only(*p as *mut LinArray),
+            VariantSlot::Tagged(value) if (*value).tag == crate::tagged::TAG_SUMNODE => {
+                pending.push((*value).payload as *mut u8)
+            }
+            VariantSlot::Tagged(value) if (*value).tag == TAG_RECORD && is_copy((*value).payload as *const u8) => {
+                make_read_only((*value).payload as *mut u8)
+            }
+            VariantSlot::Tagged(value) if (*value).tag == TAG_ARRAY && is_copy((*value).payload as *const u8) => {
+                make_array_read_only((*value).payload as *mut LinArray)
+            }
+            _ => {}
+        });
+    }
+}
+
 /// `lin_view_as` for a type holding lists of records.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_view_records(value: *const u8, layout: *const Layout) -> *mut u8 {
