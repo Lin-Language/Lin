@@ -1404,13 +1404,9 @@ pub(crate) fn narrowed_record_member(from: &Type, to: &Type) -> Option<Type> {
 /// differ (box concrete → union, or unbox union → concrete). Returns the (possibly new)
 /// temp; a no-op when representations match.
 pub(crate) fn coerce_to_slot_type(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
-    // A `Null`-typed value PRODUCED by an instruction (a call returning `Null`, a narrowed read) flowing into a
-    // `S | Null` / `R | Null` slot: the slot's physical form is a raw nullable pointer, so widen it explicitly (the
-    // conversion yields the null pointer) rather than letting the merge join a boxed-`Null` producer with the nullable
-    // class (#470). A `Const Null` already inherits the slot's class and needs no coerce.
-    let null_into_nullable_ptr = matches!(value_ty, Type::Null)
-        && (is_nullable_sum(slot_ty) || is_nullable_sealed_record(slot_ty))
-        && !builder.is_const_def(t);
+    // A `S | Null` / `R | Null` slot holds a raw nullable pointer. A `null` entering one, a literal included, takes
+    // the slot's type: everything that reads the name goes by the type of the value it holds (#470).
+    let null_into_nullable_ptr = matches!(value_ty, Type::Null) && (is_nullable_sum(slot_ty) || is_nullable_sealed_record(slot_ty));
     // The pointer is unchanged, but a temp left typed as the bare record is boxed as one by codegen
     // while lowering, going by the slot's type, takes it for a value that is already boxed or null.
     let record_into_nullable_ptr = !is_union_ty(value_ty)
