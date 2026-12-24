@@ -296,6 +296,28 @@ macro_rules! parse_fns {
     )*};
 }
 
+/// Each `lin_parse_<ty>_field` parses part `index` of `split(s, delimiter)` without building it, for
+/// an index in range.
+macro_rules! parse_field_fns {
+    ($($field:ident, $core:ident, $ty:ty;)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "C" fn $field(s: *const LinString, delimiter: *const LinString, index: i64) -> $ty {
+            $core(crate::string::split_field(s, delimiter, index))
+        }
+    )*};
+}
+
+parse_field_fns! {
+    lin_parse_int32_field, parse_i32, i32;
+    lin_parse_int64_field, parse_i64, i64;
+    lin_parse_uint8_field, parse_u8, u8;
+    lin_parse_uint16_field, parse_u16, u16;
+    lin_parse_uint32_field, parse_u32, u32;
+    lin_parse_uint64_field, parse_u64, u64;
+    lin_parse_float32_field, parse_f32, f32;
+    lin_parse_float64_field, parse_f64, f64;
+}
+
 parse_fns! {
     lin_parse_uint8, lin_parse_uint8_range, parse_u8, u8;
     lin_parse_uint16, lin_parse_uint16_range, parse_u16, u16;

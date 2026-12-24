@@ -49,6 +49,7 @@ pub fn run(
         crate::json_source_fuse::run(module);
     }
     crate::elem_field_fuse::run(module);
+    crate::split_fields::run(module);
     crate::box_shell::resolve_guarded_shell_frees(module, import_ret_alias, true);
     let stats = crate::rc_insert::run(module, import_ret_alias, true);
     if !stats.untaken.is_empty() {
@@ -81,6 +82,7 @@ pub fn run(
         crate::substr_map_fuse::run(module);
     }
     crate::parse_range_fuse::run(module);
+    crate::split_fields::fuse_parse(module);
     crate::char_fuse::run(module);
     if passes.getset_map_fuse {
         crate::getset_map_fuse::run(module);

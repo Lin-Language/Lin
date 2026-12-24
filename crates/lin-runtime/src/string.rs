@@ -2056,6 +2056,73 @@ pub unsafe extern "C" fn lin_string_pad_end(s: *const LinString, pad: *const Lin
     string_pad(s, pad, needed, true)
 }
 
+/// Call `part` with each part of `split(st, delim)` in order, until it returns false.
+#[inline(always)]
+fn split_parts<'a>(st: &'a str, delim: &str, mut part: impl FnMut(&'a str) -> bool) {
+    if delim.is_empty() {
+        // Each whole UTF-8 sequence, never a broken byte; `"".split("")` is `[]`, where Rust's
+        // `str::split("")` also matches at both ends.
+        for (i, c) in st.char_indices() {
+            if !part(&st[i..i + c.len_utf8()]) {
+                return;
+            }
+        }
+    } else if let [byte] = delim.as_bytes() {
+        let mut from = 0;
+        for at in memchr::memchr_iter(*byte, st.as_bytes()) {
+            if !part(&st[from..at]) {
+                return;
+            }
+            from = at + 1;
+        }
+        part(&st[from..]);
+    } else {
+        for p in st.split(delim) {
+            if !part(p) {
+                return;
+            }
+        }
+    }
+}
+
+/// Part `index` of `split(s, delimiter)`, which the caller has checked is in range.
+pub(crate) unsafe fn split_field<'a>(s: *const LinString, delimiter: *const LinString, index: i64) -> &'a str {
+    let mut left = index;
+    let mut found = "";
+    split_parts((*s).as_str(), (*delimiter).as_str(), |p| {
+        if left == 0 {
+            found = p;
+        }
+        left -= 1;
+        left >= 0
+    });
+    found
+}
+
+/// `length(split(s, delimiter))`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_string_field_count(s: *const LinString, delimiter: *const LinString) -> i64 {
+    let (st, delim) = ((*s).as_str(), (*delimiter).as_str());
+    match delim.as_bytes() {
+        [byte] => memchr::memchr_iter(*byte, st.as_bytes()).count() as i64 + 1,
+        _ => {
+            let mut n = 0;
+            split_parts(st, delim, |_| {
+                n += 1;
+                true
+            });
+            n
+        }
+    }
+}
+
+/// `split(s, delimiter)[index]` without the list, for an index in range.
+#[no_mangle]
+pub unsafe extern "C" fn lin_string_field(s: *const LinString, delimiter: *const LinString, index: i64) -> *mut LinString {
+    let part = split_field(s, delimiter, index);
+    lin_string_from_bytes(part.as_ptr(), part.len() as u32)
+}
+
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter: *const LinString) -> *mut crate::array::LinArray {
     use crate::array::{lin_array_alloc, lin_array_push};
@@ -2071,25 +2138,10 @@ pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter:
         // leaks the string on array release.
         lin_array_push(arr, cell, TAG_STR);
     };
-    if delim.is_empty() {
-        // Empty delimiter (Go `strings.Split(s, "")` semantics): split into Unicode code points.
-        // Rust's `str::split("")` also matches at both ends and would yield leading/trailing "".
-        // `"".split("")` is `[]`; each piece is a whole UTF-8 sequence, never a broken byte.
-        for (i, c) in st.char_indices() {
-            push_part(&st[i..i + c.len_utf8()]);
-        }
-    } else if let [byte] = delim.as_bytes() {
-        let mut from = 0;
-        for at in memchr::memchr_iter(*byte, st.as_bytes()) {
-            push_part(&st[from..at]);
-            from = at + 1;
-        }
-        push_part(&st[from..]);
-    } else {
-        for part in st.split(delim) {
-            push_part(part);
-        }
-    }
+    split_parts(st, delim, |part| {
+        push_part(part);
+        true
+    });
     arr
 }
 

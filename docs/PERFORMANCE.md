@@ -660,6 +660,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 
 | Technique | Where | Introduced | Effect |
 |---|---|---|---|
+| **A split read only by field.** `val f = line.split(",")` measured and read only at constant indexes (also `val [a, b] = ...`) builds no list and only the fields read; a field only parsed is parsed in place | `lin-ir/src/split_fields.rs` | | 4 fields, 2 parsed: 1216 to 622 instructions a line (Rust 704) |
 | **Cached string hash.** The FNV-1a hash lives in the `LinString` header (shared between runtime and literal emitter); codegen loads it and hash-gates `memcmp` | runtime, codegen, `lin-common` | `94b3ca7b`, `9ddcf6b6` | RAPTOR −25% |
 | **Cached ASCII state** in the hash word makes `charCode`/`at`/`length`/`slice` O(1) on ASCII strings (amortised, tracked for several strings) | runtime `string.rs` | #620, `b61d8c79`, `92c0f79e` | |
 | **Position cache for non-ASCII strings.** A string over 64 bytes keeps, per thread, its codepoint count and the last index looked up, so `length` is O(1) after the first call and `charCode`/`at`/`substring` cost the distance moved: an indexing loop is linear (590 ns to 15 ns a character at 11,000 characters). | runtime `string.rs` | | |
