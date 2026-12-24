@@ -3,6 +3,177 @@
 All notable changes to Lin are documented here.
 ## [2.1.0](https://github.com/Lin-Language/Lin/compare/v2.0.3...v2.1.0) - 2026-12-24
 
+2.1.0 is mostly about correctness and speed. Many cases where a write was silently lost, a value was read as the wrong type, or a program crashed are fixed. Some programs that 2.0.3 accepted are now refused, or stop with an error: see "What you may have to change".
+
+### What's new
+
+- `pop`, `removeAt` and `insertAt` in `std/array` change a list in place. `pop` and `removeAt` return the removed item, or `null` if there is none.
+
+  ```lin
+  val xs = [1, 3]
+  xs.insertAt(1, 2)   // xs is [1, 2, 3]
+  ```
+
+- `tryMap` in `std/iter` is `map` for a function that can fail. It stops at the first error and returns it. Build the error with `error("...")`.
+
+  ```lin
+  val stops = ids.tryMap(id => if id < 0 then error("bad id") else load(id))   // Stop[] | Error
+  ```
+
+- `contains` in `std/array` tells whether a list holds a value.
+- `flatten` and `findMap` work on streams, and `while` over a stream no longer stops the compiler.
+- `match` and `is` work on list and map types written out, such as `is Int32[]`.
+- `lin run` now says when a program was killed, for example `the program crashed: segmentation fault (signal 11)`.
+- The compiler warns when data from `readJson`, `fetchJson` and similar is tested with `is` for a float type.
+
+### Fixed
+
+- `args()` returns the command line in programs built with the bundled toolchain (an installed Lin on Linux). It was always empty.
+- Functions of the same name in different modules are kept apart. Before, a program could call the wrong one, crash or fail to link, and a module could not export a function with the name of one it imports. A constant shared between modules that import each other keeps its declared type.
+- Records whose types refer to each other are stored the same way however the type is written, so a change made through a list, map or field reaches the original record. This includes a record stored in a map whose values are of the record's own type: before, later writes to it were lost.
+- A value written into a nested record that was stored through `AnyVal` now reaches the record. Before, the write could be lost.
+- A typed list or map stored in an `AnyVal` keeps its element type: adding a value of another type stops with an error instead of storing something else.
+- Printing or converting to JSON a value that contains itself gives an error instead of a crash.
+- Destructuring a field that holds a record of a self-referring type (`val { g } = h`) no longer leaks memory.
+- `lin fmt` keeps brackets that matter, in types such as `((Int32) => Null) | Null` and `(A | B) & C`, and around functions and conditions. Before, it could change what a program means or write code that doesn't parse.
+
+### What you may have to change
+
+**An operator can't end a line.** Before, an indented next line was ignored. Only `&&` and `||` may start a continuation line, and none may end one.
+
+```lin
+val same = price ==    // error: `==` ends the line, so it has no right-hand side
+  tax
+```
+
+**A write that would only reach a copy is refused** in more places. Here `set` would change a list copied from the tuple; before, the write was silently lost.
+
+```lin
+val set = (l: Int32[]) => l[0] = 9
+val t: [Int32, Int32] = [1, 2]
+set(t)    // error: the write would not reach `t`
+```
+
+**`AnyVal` must be checked before it is used as a nested list**, as it already had to be before use as a record. Use `if v is T` or `T.fromJson(v)`.
+
+```lin
+val cfg: AnyVal = [[1]]
+val rows: Int32[][] = cfg    // error: expected Int32[][], got AnyVal
+```
+
+**An `AnyVal` can't be called.**
+
+```lin
+val f: AnyVal = 1
+f()    // error: cannot call non-function type AnyVal
+```
+
+**`is` on a list or tuple type checks every element.** Before, any list passed.
+
+```lin
+type Ints = Int32[]
+val a: AnyVal = ["a"]
+print(a is Ints)    // false
+```
+
+**A parameter with no type takes it from the first use.**
+
+```lin
+val show = (x) => print(x)
+show(1)
+show(2.5)    // error: `x` took its type, Int32, from its first use
+```
+
+**Ordering an `AnyVal` needs two numbers or two strings.**
+
+```lin
+val o: AnyVal = {}
+print(o["missing"] < 5)    // runtime error: cannot order Null against Int32
+```
+
+**A function that uses a module-level `var` can't run on another thread**, even when it gets there through another name.
+
+```lin
+var n = 0
+val bump = () => n = n + 1
+val t = bump
+t.async()    // error: uses module-level `var n`, which every thread shares
+```
+
+**Each step of a list chain finishes before the next starts**, when the order can be seen.
+
+```lin
+val step = (name: String, x: Int32): Int32 =>
+  print("${name} ${x}")
+  return x
+
+[1, 2].map(x => step("a", x)).map(x => step("b", x))
+// a 1, a 2, b 1, b 2   (before: a 1, b 1, a 2, b 2)
+```
+
+**A record keeps its own field order, and is shared rather than copied**, so writes through another name now reach it.
+
+```lin
+val a = { "y": 2, "x": 1 }
+val p: { "x": Int32, "y": Int32 } = a
+p["x"] = 9
+print(a)    // {"y": 2, "x": 9}   (before: {"y": 2, "x": 1})
+```
+
+**`concat` of two lists of one type now has that type**, not `AnyVal`.
+
+```lin
+import { concat } from "std/iter"
+
+val r = [1].concat([2])
+val s: String = r    // error: expected String, got Int32[]
+```
+
+**A write that may be silently lost is now reported.** A value of a tagged union that was tested to be one record type, and then handed through a call (`map`, `filter`, `reduce`, a generic function, a closure), may be a copy. Writing to what comes back may change only the copy. The compiler now warns about it; the program still builds and behaves as before. Write through the name you tested, or make your own copy with `{ ...value }`. A write the compiler can see is certainly lost is still an error. The compiler also warns when a record is copied into a list or map of a tagged union and then written to through its old name, because the copy doesn't change.
+
+```lin
+type L = { "k": "l", "n": Int32 }
+type R = { "k": "r", "u": Int32 }
+
+val go = (g: L | R) =>
+  match g
+    is R =>
+      val e = [g].map(x => x)
+      e[0]["u"] = 2    // warning: this write may go to a copy
+    else => print("l")
+```
+
+Smaller changes:
+
+- A list of records that refer to each other refuses `null` or a record of the wrong shape added through `AnyVal`, as other lists of records do. Before, it was accepted and read back as 0.
+- `datetime.parseIso` reads `.5` as 500 ms (before: 5 ms).
+- `std/csv` `stringifyRecords` now uses the `columns` option, which had no effect before.
+- `unique` compares values, like `==`, rather than printed text.
+- A `slice` that starts before the beginning of a list starts at 0 (before: an empty list).
+- A value converted to a literal type such as `"a" | "b"` is checked when the program runs.
+- Storing a value of the wrong type through an `AnyVal` name stops the program, instead of storing something else.
+- What `is` proves under `&&`, `||` or in a `match` arm no longer applies afterwards.
+- Writing to what `fromJson` returns no longer changes the value it was decoded from.
+- A generic function that receives an `AnyVal` as its type `T` checks it when the program runs.
+- A function that takes or returns a record, stored where a wider record type is expected, converts the record instead of losing or gaining values.
+
+### Faster
+
+The RAPTOR benchmark, which loads the national rail timetable and plans journeys, takes 2.7 s instead of 4.1 s: twice as fast to load and prepare, and 15% faster to query.
+
+- Building a string by appending to it takes linear time instead of copying it at every step.
+- List chains (`map`, `filter`, `reduce`, `flatMap`, `zip`, `some`, `find`) mostly run as one loop without building the lists in between. Examples: `flatMap().reduce()` 78 ms to 2 ms; `zip().map().sum()` 85 ms to 1.4 ms.
+- Sorting by a whole-number key is faster, `sortBy` followed by `take` only sorts what it needs, and searching number lists is much faster.
+- Maps: reading then writing the same key looks it up once, and counting in maps inside maps runs 35% fewer instructions.
+- Strings: indexing non-ASCII text is no longer quadratic; `contains`, `indexOf`, `replace`, `padStart` and regular expressions are faster. Loops over a range that read a string with `charCode(i)` or `at(i)` are four to five times cheaper for plain ASCII, and `contains` and `indexOf` on short text take about 40% less time.
+- `fromJson` decodes into typed records; 2.0.3 converted the data again on every use.
+- Parsed objects with many fields are looked up through an index.
+- `toString`, `toJson`, `std/time` and CSV writing are faster, and streaming lines of a file is about five times faster.
+- Loading a large CSV file with `recordRows` takes about 40% fewer instructions.
+- Type-checking programs with types that refer to each other is much faster (one real program: 58 s to 0.4 s).
+- Recursive functions and functions passed a capturing lambda are compiled more tightly.
+- Very long functions build faster: one with 400 record statements takes 1.6 s instead of 5.2 s.
+
 ### Bug Fixes
 
 - Count the iterations of a stepped range so it cannot overflow
