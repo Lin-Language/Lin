@@ -2457,3 +2457,45 @@ fn test_lone_integer_to_string_at_every_width() {
     }
     assert_eq!(run(&src), want);
 }
+
+/// A pattern searched often enough gets a second form for ASCII text; its answers, and those for
+/// the non-ASCII text that follows, are the first form's.
+#[test]
+fn test_regex_answers_do_not_change_as_a_pattern_is_searched() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { compile, isMatch, find, findAll, replaceAll, split } from "std/regex"
+
+val re = compile("(?i)(\\w+)\\s(k\\d)\\b")
+if re is Error then print("bad")
+else
+  val show = (s: String): String =>
+    val m = re.find(s)
+    val first = if m == null then "none" else "${m["groups"]} ${m["start"]} ${m["end"]}"
+    return "${re.isMatch(s)} ${first} ${re.replaceAll(s, "$2=$1é")} ${re.split(s)} ${re.findAll(s).for(x => x)}"
+  val ascii = "- ab K1, cd k2x ef K3"
+  val wide = "é héllo\u{00a0}k١ ab K1"
+  val before = [show(ascii), show(wide)]
+  range(0, 2000).for(i => re.isMatch(ascii))
+  print("${before[0] == show(ascii)} ${before[1] == show(wide)}")
+  print(before[0])
+  print(before[1])
+"#);
+    assert_eq!(out[0], "true true");
+    assert!(out[1].starts_with(r#"true ["ab K1", "ab", "K1"] 2 7 - K1=abé, cd k2x K3=efé"#), "{}", out[1]);
+    assert!(out[2].starts_with(r#"true ["héllo k١", "héllo", "k١"]"#) || out[2].starts_with("true [\"héllo\u{a0}k١\""), "{}", out[2]);
+}
+
+#[test]
+fn test_hex_encode_and_code_points() {
+    let out = run(r#"import { print } from "std/io"
+import { hexEncode } from "std/encoding"
+import { fromCodePoints } from "std/string"
+
+print(hexEncode([0, 15, 16, 127, 128, 255]))
+print("[${hexEncode([])}]")
+print(fromCodePoints([76, 105, 110, 0, 127]))
+print("[${fromCodePoints([])}] ${fromCodePoints([104, 233, 128512, -1, 55296, 33])}")
+"#);
+    assert_eq!(out, ["000f107f80ff", "[]", "Lin\u{0}\u{7f}", "[] hé😀!"]);
+}
