@@ -15818,3 +15818,42 @@ fn test_deeply_nested_unions_in_different_orders_compile_quickly() {
     assert_eq!(run(&src), ["99"]);
     assert!(started.elapsed() < std::time::Duration::from_secs(60), "took {:?}", started.elapsed());
 }
+
+/// #1301: a literal nested in a tuple type that refers to itself takes that type.
+#[test]
+fn test_a_nested_literal_takes_a_self_referencing_tuple_type() {
+    let out = run(r#"import { print } from "std/io"
+type T = [Int32, T | Null]
+type A = [Int32, B | Null]
+type B = [String, A | Null]
+val t: T = [1, [2, null]]
+val u: T = [1, [2, [3, null]]]
+val push = (x: T): T => [0, x]
+val ts: T[] = [[4, [5, null]], [6, null]]
+val a: A = [1, ["b", [2, null]]]
+type R = { "t": T | Null }
+val r: R = { "t": [7, [8, null]] }
+print(t)
+print(u)
+print(push([9, null]))
+print(push([8, [7, null]]))
+print(ts)
+print(a)
+print(r)
+val next = u[1]
+if next != null then print(next)
+"#);
+    assert_eq!(
+        out,
+        [
+            "[1, [2, null]]",
+            "[1, [2, [3, null]]]",
+            "[0, [9, null]]",
+            "[0, [8, [7, null]]]",
+            "[[4, [5, null]], [6, null]]",
+            r#"[1, ["b", [2, null]]]"#,
+            r#"{"t": [7, [8, null]]}"#,
+            "[2, [3, null]]",
+        ]
+    );
+}

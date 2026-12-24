@@ -957,6 +957,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | A fused `flatMap` whose callback builds its list, under a fold | 10x slower (23 to 230 ms) | The fused engine allocates each inner list; the plain `flatMap` pushes literal elements. Written-out lists are now spliced. |
 | 64-byte function alignment for the runtime library (`-align-all-functions=6`, as generated code has) | Over 95 benchmarks a median -0.3% against a -0.7% control; `micro_string_literal_eq` 14–21% slower (controls within 4%); binaries about 10 KB larger | Runtime hot functions move 5–10% on where they land in a cache line (`lin_string_append`); aligning their starts only changes which program is unlucky. |
 | Setting a new string's ASCII state in `replaceAll`/`toUpper`, to save `length` its scan | Not built | The state is part of the cached hash word, so setting it at creation costs a full hash, more than the scan. |
+| Faster list growth (4x instead of 2x, or a capacity hint) | Not built. The class counter's `memcpy` is 14% of instructions but not time: 48 ms now, 47 with 4x, 49 with a hint (Rust 30). Only one very large list gains: 10M pushes 15 to 11 ms (4x) or 8 (hint), peak memory 119 to 72 or 47 MB | 10M pushes spread over lists of 1k or 100k do not change (18 to 19 ms, 10 ms). mimalloc's `realloc` never grew a buffer in place (every one of 80,000, 1,500, 22 and 48,000 growths moved, up to 64 MB), so each growth is a copy. If memory matters, use 4x only above a few MB. |
 
 ---
 

@@ -169,7 +169,7 @@ fn index_key_mentions(key: &IndexKey, name: &str) -> bool {
 /// narrowing: we only narrow when the assigned value type is NON-null (strictly more specific than
 /// the nullable map-read type `V | Null`). Conservative — anything we can't prove non-null is
 /// treated as possibly-null and not narrowed.
-fn type_mentions_null(ty: &Type) -> bool {
+pub(super) fn type_mentions_null(ty: &Type) -> bool {
     match ty {
         Type::Null => true,
         Type::Union(variants) => variants.iter().any(|t| matches!(t, Type::Null)),
@@ -1338,8 +1338,8 @@ impl Checker {
             let plain_count = elements.iter().filter(|e| matches!(e, ArrayElement::Expr(_))).count();
             if let Some(member) = variants
                 .iter()
+                .map(|v| self.written_out(v.clone()))
                 .find(|v| matches!(v, Type::FixedArray(ts) if ts.len() == plain_count))
-                .cloned()
             {
                 return self.check_expr(expr, &member);
             }
@@ -5957,6 +5957,7 @@ impl Checker {
             let w_ty = typed_obj.ty();
             let v_ty = typed_value.ty();
             self.drop_facts_hit_by_write(&w_ty, w_key.as_deref(), &v_ty, span);
+            self.end_anyval_narrowings_hit_by_write(&w_ty, w_key.as_deref(), &v_ty, span);
         }
         if let (Some(base), Some(k)) = (place_path_of_expr(object), index_key_of_expr(key)) {
             let path = PlacePath::Index(Box::new(base), k);
