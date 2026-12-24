@@ -1274,16 +1274,11 @@ pub(crate) fn nullable_sum_slot_ty(sum_ty: &Type) -> Type {
     }
 }
 
-/// Whether both are sum nodes and `to` lays its nodes out differently, so a `from` enters it as a
-/// node of its own.
-pub(crate) fn sum_relayout(from: &Type, to: &Type) -> bool {
-    let sum = |t: &Type| crate::repr::sum_type_eligible(t) || is_nullable_sum(t);
-    sum(from) && sum(to) && !Type::same_sum_tags(from, to)
-}
-
 /// Whether a `from` value going into a `to` slot must be a copy the slot owns.
 pub(crate) fn needs_own_copy(from: &Type, to: &Type) -> bool {
-    crate::map_copy::map_record_copy(from, to).is_some() || sum_relayout(from, to)
+    crate::map_copy::map_record_copy(from, to).is_some()
+        || crate::map_copy::sum_relayout(from, to)
+        || crate::map_copy::sum_list_relayout(from, to).is_some()
 }
 
 /// `t`, or a copy of it where it is a record going into other field types.
@@ -1291,6 +1286,9 @@ pub(crate) fn copy_map_record(t: Temp, value_ty: &Type, slot_ty: &Type, builder:
     if !needs_own_copy(value_ty, slot_ty) {
         return t;
     }
+    // A field's type may spell a recursive sum one level expanded, which only its canonical form
+    // shows to be a node.
+    let slot_ty = &Type::sum_canon(slot_ty);
     let dst = builder.alloc_temp(slot_ty.clone());
     builder.emit(Instruction::Coerce { dst, src: t, from_ty: value_ty.clone(), to_ty: slot_ty.clone() });
     dst

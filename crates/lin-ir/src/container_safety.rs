@@ -1784,7 +1784,7 @@ pub fn insert_checks(module: &mut TypedModule, imports: &HashMap<String, TypedMo
         // inline the body.
         if let TypedExpr::Function { body, ret_type, .. } = e {
             let from = body.ty();
-            if crate::map_copy::map_record_copy(&from, ret_type).is_some() {
+            if crate::lower::needs_own_copy(&from, ret_type) {
                 let span = body.span();
                 let value = std::mem::replace(body.as_mut(), TypedExpr::NullLit(span));
                 **body = TypedExpr::Coerce { expr: Box::new(value), from, to: ret_type.clone(), span };
@@ -1796,7 +1796,7 @@ pub fn insert_checks(module: &mut TypedModule, imports: &HashMap<String, TypedMo
         if let Type::Function { params, ret, .. } = func.ty() {
             for (a, p) in args.iter_mut().zip(&params) {
                 let from = a.ty();
-                if matches!(p, Type::TypeVar(n) if *n != u32::MAX) && *p == *ret && crate::map_copy::map_record_copy(&from, result_type).is_some() {
+                if matches!(p, Type::TypeVar(n) if *n != u32::MAX) && *p == *ret && crate::lower::needs_own_copy(&from, result_type) {
                     let span = a.span();
                     let value = std::mem::replace(a, TypedExpr::NullLit(span));
                     *a = TypedExpr::Coerce { expr: Box::new(value), from, to: result_type.clone(), span };

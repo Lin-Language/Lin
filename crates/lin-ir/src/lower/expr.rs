@@ -2211,7 +2211,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     let ety = e.ty();
                     let t = match (position, ty) {
                         (Some(slot), _) => super::coerce::copy_map_record(t, &ety, slot, builder),
-                        (None, Type::Array(element)) if super::coerce::sum_relayout(&ety, element) => {
+                        (None, Type::Array(element)) if crate::map_copy::sum_relayout(&ety, element) => {
                             super::coerce::copy_map_record(t, &ety, element, builder)
                         }
                         _ => t,

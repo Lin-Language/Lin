@@ -784,8 +784,19 @@ impl<'ctx> Codegen<'ctx> {
         let held = self.builder.struct_gep(env_struct_ty, env, 1, "fnc_inner_p");
         self.builder.store(held, inner);
 
-        let nodes: Vec<Option<PointerValue<'ctx>>> = copy.params.iter().map(|g| g.as_ref().map(|g| self.map_copy_nodes(g))).collect();
-        let ret_node = copy.ret.as_ref().map(|g| self.map_copy_nodes(g));
+        use lin_ir::map_copy::ValueCopy;
+        let nodes: Vec<Option<PointerValue<'ctx>>> = copy
+            .params
+            .iter()
+            .map(|c| match c {
+                Some(ValueCopy::Records(g)) => Some(self.map_copy_nodes(g)),
+                _ => None,
+            })
+            .collect();
+        let ret_node = match &copy.ret {
+            Some(ValueCopy::Records(g)) => Some(self.map_copy_nodes(g)),
+            _ => None,
+        };
         let name = format!("{}__fn_copy_{}", self.ir_anon_prefix, self.closure_count);
         self.closure_count += 1;
         let wrapper = self.module.add_function(&name, ptr_ty.fn_type(&vec![ptr_ty.into(); given + 1], false), None);
@@ -815,13 +826,25 @@ impl<'ctx> Codegen<'ctx> {
                     made.push(copied);
                     args.push(copied.into());
                 }
-                None => args.push(arg.into()),
+                None => match &copy.params[i] {
+                    Some(ValueCopy::Sum(to)) => {
+                        let copied = self.sum_box_copy(arg.into(), to);
+                        made.push(copied);
+                        args.push(copied.into());
+                    }
+                    _ => args.push(arg.into()),
+                },
             }
         }
         let call_ty = ptr_ty.fn_type(&vec![ptr_ty.into(); given + 1], false);
         let mut result = self.builder.indirect_call(call_ty, fn_ptr, &args, "fnc_call").try_as_basic_value().unwrap_basic();
         if let Some(node) = ret_node {
             let copied = self.builder.call(copy_fn, &[result.into(), node.into()], "fnc_ret").try_as_basic_value().unwrap_basic();
+            self.builder.call(release, &[result.into()], "");
+            result = copied;
+        }
+        if let Some(ValueCopy::Sum(to)) = &copy.ret {
+            let copied = self.sum_box_copy(result, to);
             self.builder.call(release, &[result.into()], "");
             result = copied;
         }

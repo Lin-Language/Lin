@@ -3349,6 +3349,18 @@ impl<'ctx> Codegen<'ctx> {
         sum_ty: &Type,
         _llvm_fn: inkwell::values::FunctionValue<'ctx>,
     ) -> BasicValueEnum<'ctx> {
+        self.sumnode_from_boxed(src, src_ty, sum_ty, false)
+    }
+
+    /// [`Codegen::sumnode_project_from_boxed`]. Where the box holds a node of another layout the
+    /// result is a copy, which refuses writes unless it is the slot's `own`.
+    pub(crate) fn sumnode_from_boxed(
+        &mut self,
+        src: BasicValueEnum<'ctx>,
+        src_ty: &Type,
+        sum_ty: &Type,
+        own: bool,
+    ) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         // KEEP-PACKED-THROUGH-RECORD-FIELDS fast path: when `src` is a BOXED union/AnyVal value (so it
         // is a `TaggedVal*`), its payload MAY be a keep-packed `*SumNode` (TAG_SUMNODE — the cursor
@@ -3402,8 +3414,10 @@ impl<'ctx> Codegen<'ctx> {
             if other_bb != proj_bb {
                 self.builder.position_at_end(other_bb);
                 let copy = self.sumnode_copy(node, sum_ty);
-                let mark = self.get_or_declare_fn("lin_sumnode_mark_copy", self.context.void_type().fn_type(&[ptr_ty.into()], false));
-                self.builder.call(mark, &[copy.into()], "");
+                if !own {
+                    let mark = self.get_or_declare_fn("lin_sumnode_mark_copy", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                    self.builder.call(mark, &[copy.into()], "");
+                }
                 copied = Some((copy, self.builder.get_insert_block().unwrap()));
                 self.builder.unconditional_branch(merge_bb);
             }

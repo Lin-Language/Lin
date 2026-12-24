@@ -937,9 +937,9 @@ val w = t[0]
 /// Ways a local function takes as they stand only at the top level of a module.
 const TOP_LEVEL: &[&str] = &["destrparam"];
 
-/// A recursive sum declared after its records is a node, and these ways give a copy of it that
-/// faults on a write.
-const READ_ONLY_NODE: &[&str] = &["async"];
+/// The checker refuses these where a recursive sum declared after its records is a node: a write
+/// through a binding annotated with the type `is` narrowed it to.
+const REFUSED_NODE: &[&str] = &["async"];
 
 /// Name, types, source binding, and whether the families are sums, whose write needs an `is`.
 const FAMILIES: &[(&str, &str, &str, bool)] = &[
@@ -1004,7 +1004,7 @@ import { async, await } from "std/async"
         let mut together = head.clone();
         let mut expected = Vec::new();
         for &(name, way) in WAYS {
-            if family.ends_with("records-first") && READ_ONLY_NODE.contains(&name) {
+            if family.ends_with("records-first") && REFUSED_NODE.contains(&name) {
                 continue;
             }
             if TOP_LEVEL.contains(&name) {

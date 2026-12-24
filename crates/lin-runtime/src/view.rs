@@ -792,6 +792,32 @@ pub unsafe extern "C-unwind" fn lin_record_copy_list(arr: *mut LinArray, node: *
     copy
 }
 
+/// A new list of the sum nodes of `arr`, each made again by `copy`, which takes a boxed node and
+/// returns a box of the new one. `arr` is borrowed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_sum_copy_list(
+    arr: *mut LinArray,
+    copy: unsafe extern "C-unwind" fn(*const u8) -> *mut u8,
+) -> *mut LinArray {
+    if arr.is_null() {
+        return arr;
+    }
+    let list = shallow_list(arr);
+    crate::copy_memo::lin_copy_begin();
+    for i in 0..(*list).len as usize {
+        let slot = (*list).data.add(i) as *mut TaggedVal;
+        let value = std::ptr::read(slot);
+        if matches!(value.tag, TAG_SUMNODE | TAG_MAP | TAG_RECORD) {
+            let new = copy(&value as *const TaggedVal as *const u8);
+            std::ptr::write(slot, std::ptr::read(new as *const TaggedVal));
+            lin_tagged_free_box(new);
+            release_tagged_payload_pub(&value);
+        }
+    }
+    crate::copy_memo::lin_copy_end();
+    list
+}
+
 /// [`lin_record_copy_map`] for a boxed value: any other value than a record held as a map is itself.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_record_copy_boxed(value: *const u8, node: *const CopyNode) -> *mut u8 {

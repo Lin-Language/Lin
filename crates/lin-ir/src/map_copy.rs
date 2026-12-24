@@ -47,13 +47,53 @@ pub fn map_record_copy(from: &Type, to: &Type) -> Option<CopyGraph> {
     Some(merged(graph))
 }
 
+/// Whether both are sum nodes and `to` lays its nodes out differently, so a `from` enters it as a
+/// node of its own.
+pub fn sum_relayout(from: &Type, to: &Type) -> bool {
+    let (from, to) = (Type::sum_canon(from), Type::sum_canon(to));
+    Type::sum_type_or_null(&from) && Type::sum_type_or_null(&to) && !Type::same_sum_tags(&from, &to)
+}
+
+/// The element sum of `to`, when a list of `from`'s elements has to be made again to be a `to`.
+pub fn sum_list_relayout<'a>(from: &Type, to: &'a Type) -> Option<&'a Type> {
+    match (from, to) {
+        (Type::Array(from), Type::Array(to)) if sum_relayout(from, to) => Some(to),
+        _ => None,
+    }
+}
+
+/// Whether `from` is a union of the records of `to` and of others, as `a ?? b` of two sums is, so
+/// that a node taken out of it into `to` may be of the other layout.
+pub fn merges_sums(from: &Type, to: &Type) -> bool {
+    let records = |t: &Type| match unfolded(t) {
+        Type::Union(members) => {
+            let members = flat_members(&members);
+            let others = members.iter().filter(|m| !matches!(m, Type::Null)).map(unfolded);
+            others.map(|m| matches!(m, Type::Object { .. }).then_some(1)).sum::<Option<usize>>()
+        }
+        _ => None,
+    };
+    Type::sum_type_or_null(to)
+        && !Type::sum_type_or_null(from)
+        && !from.contains_type_var()
+        && records(from).zip(records(to)).is_some_and(|(from, to)| from > to)
+}
+
 /// What a function value taken at another function type copies on the way through a call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionCopy {
     /// Per argument of the type it is taken at, the copy the function is handed.
-    pub params: Vec<Option<CopyGraph>>,
+    pub params: Vec<Option<ValueCopy>>,
     /// The copy the caller is handed.
-    pub ret: Option<CopyGraph>,
+    pub ret: Option<ValueCopy>,
+}
+
+/// How one value passed through a function is copied.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ValueCopy {
+    Records(CopyGraph),
+    /// A sum node, made again in the layout of this sum.
+    Sum(Type),
 }
 
 /// The copies a `from` function value makes when it is called as a `to`, or `None` where it is the
@@ -68,9 +108,10 @@ pub fn function_copy(from: &Type, to: &Type) -> Option<FunctionCopy> {
     };
     let record = |from: &Type, to: &Type| match from {
         Type::Array(_) | Type::FixedArray(_) => None,
-        _ => map_record_copy(from, to),
+        _ if sum_relayout(from, to) => Some(ValueCopy::Sum(to.clone())),
+        _ => map_record_copy(from, to).map(ValueCopy::Records),
     };
-    let params: Vec<Option<CopyGraph>> = given.iter().enumerate().map(|(i, g)| have.get(i).and_then(|h| record(g, h))).collect();
+    let params: Vec<Option<ValueCopy>> = given.iter().enumerate().map(|(i, g)| have.get(i).and_then(|h| record(g, h))).collect();
     let ret = record(made, wanted);
     (ret.is_some() || params.iter().any(Option::is_some)).then_some(FunctionCopy { params, ret })
 }
