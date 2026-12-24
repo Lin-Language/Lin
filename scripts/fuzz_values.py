@@ -24,6 +24,7 @@ import json
 import os
 import random
 import re
+import resource
 import shutil
 import subprocess
 import sys
@@ -6011,6 +6012,151 @@ def mutual_case(rng):
     return {"code": imports + MUTUAL_TYPES + other + "\n".join(lines) + "\n", "expect": [(out, False)]}
 
 
+# ---------------------------------------------------------------- cycle
+
+
+def cycle_case(rng):
+    """Values that contain themselves through a list, a map and a field, then grown, written, held in
+    wider types and tested. Only scalars are printed."""
+    mutual = rng.random() < 0.6
+    kinds = ["A", "B"] if mutual else ["A"]
+    other_of = {"A": "B", "B": "A"} if mutual else {"A": "A"}
+    decls = "".join('type %s = { "n": Int32, "f": %s | Null, "l": %s[], "m": { String: %s } }\n' % (k, o, o, o)
+                    for k, o in other_of.items()) + 'type Other = { "o": Int32 }\n'
+    lines, out, funcs = [], [], []
+    count = [0]
+    names = []  # (name, kind, object)
+
+    def name(stem):
+        count[0] += 1
+        return "%s%d" % (stem, count[0])
+
+    def of(kind):
+        return [x for x in names if x[1] == kind]
+
+    def make(kind):
+        have = of(other_of[kind])
+        v, k = name("v"), rng.randint(1, 99)
+        f = rng.choice(have) if have and rng.random() < 0.4 else None
+        items = [rng.choice(have) for _ in range(rng.randint(0, 2))] if have else []
+        entries = {"k%d" % i: rng.choice(have) for i in range(rng.randint(0, 2))} if have else {}
+        m = "{ %s }" % ", ".join('"%s": %s' % (key, x[0]) for key, x in entries.items()) if entries else "{}"
+        lines.append('val %s: %s = { "n": %d, "f": %s, "l": [%s], "m": %s }' % (
+            v, kind, k, f[0] if f else "null", ", ".join(x[0] for x in items), m))
+        names.append((v, kind, {"n": k, "f": f[2] if f else None, "l": [x[2] for x in items],
+                                "m": {key: x[2] for key, x in entries.items()}}))
+
+    for _ in range(rng.randint(2, 5)):
+        make(rng.choice(kinds))
+
+    def walk(steps):
+        """(expression, kind, object) for a record reachable from a name."""
+        expr, kind, obj = rng.choice(names)
+        for _ in range(steps):
+            options = [('["l"][%d]' % i, x) for i, x in enumerate(obj["l"])]
+            options += [('["m"]["%s"]' % key, x) for key, x in obj["m"].items()]
+            if obj["f"] is not None:
+                options.append(('["f"]', obj["f"]))
+            if not options:
+                break
+            step, obj = rng.choice(options)
+            expr, kind = expr + step, other_of[kind]
+        return expr, kind, obj
+
+    def statements(t, kind, obj, allow_call):
+        have = of(other_of[kind])
+        how = rng.choice(["int", "push", "push", "key", "link", "pop", "read", "read", "clear"])
+        if how == "int":
+            k = obj["n"] = rng.randint(100, 999)
+            return ['%s["n"] = %d' % (t, k)]
+        if how == "push" and have and len(obj["l"]) < 4:
+            x = rng.choice(have)
+            obj["l"].append(x[2])
+            return ['%s["l"].push(%s)' % (t, x[0])]
+        if how == "key" and have:
+            x, key = rng.choice(have), "k%d" % rng.randint(0, 3)
+            obj["m"][key] = x[2]
+            return ['%s["m"]["%s"] = %s' % (t, key, x[0])]
+        if how == "link" and have:
+            x = rng.choice(have)
+            obj["f"] = x[2]
+            return ['%s["f"] = %s' % (t, x[0])]
+        if how == "pop" and obj["l"]:
+            obj["l"].pop()
+            return ['%s["l"].pop()' % t]
+        if how == "clear":
+            obj["f"] = None
+            return ['%s["f"] = null' % t]
+        out.append(str(obj["n"]))
+        out.append(str(len(obj["l"])))
+        return ['print(toString(%s["n"]))' % t, 'print(toString(%s["l"].length()))' % t]
+
+    for _ in range(rng.randint(6, 20)):
+        form = rng.choice(["op", "op", "op", "wide", "wide", "test", "call", "make"])
+        if form == "make":
+            make(rng.choice(kinds))
+            continue
+        expr, kind, obj = walk(rng.randint(0, 3))
+        t = name("t")
+        body = []
+        if form == "op":
+            body += statements(t, kind, obj, True)
+        elif form == "call":
+            f = name("g")
+            declared = rng.choice([kind, kind + " | Null", kind + " | Other"])
+            inner = statements("p", kind, obj, False)
+            test = "p != null" if "Null" in declared else "p is %s" % kind if "Other" in declared else None
+            fn = ["val %s = (p: %s): Null =>" % (f, declared)]
+            fn += ["  if %s then" % test] + ["    " + l for l in inner] if test else ["  " + l for l in inner]
+            lines.extend(fn + ["  return null"])
+            body.append("%s(%s)" % (f, t))
+        else:
+            wide = rng.choice(["%s | Null", "%s | Other", "%s | Int32"] + (["AnyVal"] if form == "test" else [])) 
+            wide = wide % kind if "%" in wide else wide
+            where = rng.choice(["list", "map", "field", "tuple", "push", "maplist", "param"])
+            w = name("w")
+            if where == "list":
+                body.append("val %s: (%s)[] = [%s]" % (w, wide, t))
+                slot = "%s[0]" % w
+            elif where == "push":
+                body += ["val %s: (%s)[] = []" % (w, wide), "%s.push(%s)" % (w, t)]
+                slot = "%s[0]" % w
+            elif where == "map":
+                body.append('val %s: { String: %s } = { "k": %s }' % (w, wide, t))
+                slot = '%s["k"]' % w
+            elif where == "field":
+                body.append('val %s: { "t": %s } = { "t": %s }' % (w, wide, t))
+                slot = '%s["t"]' % w
+            elif where == "maplist":
+                g = name("h")
+                body += ['val %s: { String: (%s)[] } = { "k": [%s] }' % (w, wide, t), 'val %s = %s["k"]' % (g, w)]
+                slot = "%s[0]" % g
+            elif where == "tuple":
+                body.append("val %s: [%s, Int32] = [%s, 1]" % (w, wide, t))
+                slot = "%s[0]" % w
+            else:
+                body.append("val %s: %s = %s" % (w, wide, t))
+                slot = w
+            u = name("u")
+            body += ["val %s = %s" % (u, slot), "if %s is %s then" % (u, kind)]
+            inner = ['print("is")'] if form == "test" else None
+            if inner:
+                out.append("is")
+            else:
+                inner = statements(u, kind, obj, False)
+            body += ["  " + l for l in inner]
+        lines.extend(["val %s = %s" % (t, expr), "if %s != null then" % t] + ["  " + l for l in body])
+
+    for expr, kind, obj in list(names):
+        lines.append('print("${%s["n"]} ${%s["l"].length()}")' % (expr, expr))
+        out.append("%d %d" % (obj["n"], len(obj["l"])))
+    if rng.random() < 0.6:
+        lines = ["val main = (): Null =>"] + ["  " + l for l in lines] + ["  return null", "main()"]
+    imports = ('import { print } from "std/io"\nimport { toString } from "std/string"\n'
+               'import { push, length, pop } from "std/array"\n')
+    return {"code": imports + decls + "\n".join(lines) + "\n", "expect": [(out, False)]}
+
+
 # ---------------------------------------------------------------- borrow
 
 def borrow_case(rng):
@@ -7809,7 +7955,7 @@ def writes_case(rng):
 
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case, "hold": hold_case, "closures": closure_case, "walk": walk_case, "build": build_case, "matrix": matrix_case, "narrow": narrow_case, "inner": inner_case, "literal": literal_case, "escape": escape_case, "retype": retype_case, "slices": slices_case, "defaults": defaults_case, "chains": chains_case, "tuples": tuples_case, "mutual": mutual_case, "borrow": borrow_case, "order": order_case, "grow": grow_case, "unionfirst": unionfirst_case, "elem": elem_case, "chainval": chainval_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case, "hold": hold_case, "closures": closure_case, "walk": walk_case, "build": build_case, "matrix": matrix_case, "narrow": narrow_case, "inner": inner_case, "literal": literal_case, "escape": escape_case, "retype": retype_case, "slices": slices_case, "defaults": defaults_case, "chains": chains_case, "tuples": tuples_case, "mutual": mutual_case, "borrow": borrow_case, "order": order_case, "grow": grow_case, "cycle": cycle_case, "unionfirst": unionfirst_case, "elem": elem_case, "chainval": chainval_case}
 
 
 def arranged(case, keep):
@@ -7863,6 +8009,216 @@ def broke(returncode, log):
     """Whether a failed build is the compiler's fault: a type error never says any of these."""
     return returncode < 0 or any(sign in log for sign in (
         "panicked", "LLVM", "Build failed", "internal component", "compiler bug", "undefined symbol", "undefined reference"))
+
+
+# ---------------------------------------------------------------- chained reads
+#
+# Every family's programs end with reads of what they hold: one path read as a chain (field, index,
+# `.at`, field, through lists, maps and tuples) and one step at a time. The two must agree.
+
+SCALARS = {"Int32", "Int64", "UInt32", "UInt8", "Float64", "String", "Boolean"}
+
+
+def parse_type(text):
+    """("scalar",) | ("name", n) | ("record", {key: t}) | ("map", t) | ("list", t) | ("tuple", [t]) |
+    ("union", [t]) | ("null",) | ("other",)"""
+    tokens = re.findall(r'"[^"]*"|\w+|\[\]|[{}\[\]:,|()&]|=>|\S', text)
+    pos = 0
+
+    def peek():
+        return tokens[pos] if pos < len(tokens) else None
+
+    def take():
+        nonlocal pos
+        pos += 1
+        return tokens[pos - 1]
+
+    def union():
+        arms = [postfix()]
+        while peek() == "|":
+            take()
+            arms.append(postfix())
+        return arms[0] if len(arms) == 1 else ("union", arms)
+
+    def postfix():
+        t = atom()
+        while peek() == "[]":
+            take()
+            t = ("list", t)
+        return t
+
+    def atom():
+        head = take()
+        if head == "{":
+            fields, mapped = {}, None
+            while peek() != "}":
+                key = take()
+                take()
+                if key.startswith('"'):
+                    fields[key[1:-1]] = union()
+                else:
+                    mapped = union()
+                if peek() == ",":
+                    take()
+            take()
+            return ("map", mapped) if mapped else ("record", fields)
+        if head == "[":
+            items = []
+            while peek() != "]":
+                items.append(union())
+                if peek() == ",":
+                    take()
+            take()
+            return ("tuple", items)
+        if head == "(":
+            t = union()
+            if take() != ")":
+                raise ValueError(text)
+            return t
+        if head == "Null":
+            return ("null",)
+        if head in SCALARS or head.startswith('"') or head.isdigit():
+            return ("scalar",)
+        if re.match(r"\w+$", head):
+            return ("name", head)
+        raise ValueError(text)
+
+    t = union()
+    if pos != len(tokens):
+        raise ValueError(text)
+    return t
+
+
+def read_paths(t, types, depth):
+    """Paths from a value of type t down to a scalar: [(step, ...)]."""
+    seen = 0
+    while t[0] == "name" and t[1] in types and seen < 8:
+        t, seen = types[t[1]], seen + 1
+    if t[0] == "scalar":
+        return [()]
+    if depth == 0:
+        return []
+    found = []
+    if t[0] == "record":
+        for key, v in t[1].items():
+            found += [(("field", '"%s"' % key),) + p for p in read_paths(v, types, depth - 1)]
+    elif t[0] == "map":
+        for key in ("k", "k0", "a"):
+            found += [(("field", '"%s"' % key),) + p for p in read_paths(t[1], types, depth - 1)]
+    elif t[0] == "list":
+        for how in ("index", "at"):
+            found += [((how, 0),) + p for p in read_paths(t[1], types, depth - 1)]
+    elif t[0] == "tuple":
+        for i, v in enumerate(t[1]):
+            found += [(("tuple", i),) + p for p in read_paths(v, types, depth - 1)]
+    elif t[0] == "union":
+        for arm in t[1]:
+            found += read_paths(arm, types, depth)
+    return found
+
+
+def step_text(expr, step):
+    how, key = step
+    return "%s.at(%s)" % (expr, key) if how == "at" else "%s[%s]" % (expr, key)
+
+
+def probe_blocks(text, rng):
+    """(insert position, indent, [block lines]) or None."""
+    lines = text.rstrip("\n").split("\n")
+    types = {}
+    for line in lines:
+        m = re.match(r"(?:export )?type (\w+) = (.*)$", line)
+        if m:
+            try:
+                types[m.group(1)] = parse_type(m.group(2))
+            except (ValueError, IndexError):
+                pass
+    position, indent = len(lines), ""
+    if "val main = (): " in text:
+        returns = [i for i, l in enumerate(lines) if re.match(r"  return (null|0)$", l)]
+        if not returns:
+            return None
+        position, indent = returns[-1], "  "
+    start = next((i for i, l in enumerate(lines) if l.startswith("val main = (): ")), 0) if indent else 0
+    candidates = []
+    for line in lines[start:position]:
+        m = re.match(r"%s(?:val|var) (\w+): (.+?) = " % indent, line)
+        # #1352: indexing a name initialised with null does not build.
+        if not m or line.endswith("= null"):
+            continue
+        try:
+            t = parse_type(m.group(2))
+        except (ValueError, IndexError):
+            continue
+        candidates += [(m.group(1), p) for p in read_paths(t, types, 4) if len(p) >= 2]
+    if not candidates:
+        return None
+    rng.shuffle(candidates)
+    blocks = []
+    for name, path in sorted(candidates[:8] + sorted(candidates[8:], key=lambda c: len(c[1]))[:8], key=lambda c: c[0]):
+        n = len(blocks)
+        chain, expr, stepped = name, name, []
+        for k, step in enumerate(path):
+            chain = step_text(chain, step)
+            stepped.append("val q%d_%d = %s" % (n, k, step_text(expr, step)))
+            expr = "q%d_%d" % (n, k)
+        # An index past the end faults, so it is read only where the list has the element.
+        guards = []
+        prefix = name
+        for k, step in enumerate(path):
+            if step[0] == "index":
+                guards.append("if (%s.at(0)) != null then" % prefix)
+            prefix = step_text(prefix, step)
+        body = ['print("#p %d c ${toString(%s)}")' % (n, chain)] + stepped + ['print("#p %d s ${toString(%s)}")' % (n, expr)]
+        for guard in reversed(guards):
+            body = [guard] + ["  " + l for l in body]
+        blocks.append([indent + l + " //@q%d" % n for l in ["if true then"] + ["  " + b for b in body]])
+    return position, blocks
+
+
+def add_probes(runner, text, tag):
+    """The program with the chained reads the checker accepts, or None."""
+    found = probe_blocks(text, random.Random(text))
+    if not found:
+        return None
+    position, blocks = found
+    while blocks:
+        lines = text.rstrip("\n").split("\n")
+        taken = {name for l in lines if l.startswith("import {") for name in re.findall(r"\w+", l.split("}")[0])[1:]}
+        imports = ['import { %s } from "%s"' % (n, m) for n, m in
+                   (("print", "std/io"), ("toString", "std/string"), ("at", "std/array")) if n not in taken]
+        inserted = [l for block in blocks for l in block]
+        probed = "\n".join(imports + lines[:position] + inserted + lines[position:]) + "\n"
+        refused, _ = runner.refused(probed, tag)
+        if not refused:
+            return probed
+        source = probed.split("\n")
+        dropped = {int(m.group(1)) for n in refused if n <= len(source)
+                   for m in [re.search(r"//@q(\d+)$", source[n - 1])] if m}
+        if not dropped:
+            return None
+        blocks = [b for b in blocks if int(b[0].rsplit("@q", 1)[1]) not in dropped]
+    return None
+
+
+def split_probes(got):
+    """(the program's own lines, a description of the first chain that disagrees or None)"""
+    own, reads = [], {}
+    for line in got:
+        m = re.match(r"#p (\d+) ([cs]) (.*)$", line)
+        if not m:
+            own.append(line)
+            continue
+        reads.setdefault(int(m.group(1)), {})[m.group(2)] = m.group(3)
+    for n, pair in sorted(reads.items()):
+        if pair.get("c") != pair.get("s"):
+            return own, "chain %d read %r, step by step %r" % (n, pair.get("c"), pair.get("s"))
+    return own, None
+
+
+def limit_memory():
+    """A program that loops while allocating stops at 4 GiB and does not take the machine's memory."""
+    resource.setrlimit(resource.RLIMIT_AS, (4 << 30, 4 << 30))
 
 
 class Runner:
@@ -7935,11 +8291,12 @@ class Runner:
                     return "rejected", log[:800]
                 try:
                     run = subprocess.run([out], env=dict(self.env, ASAN_OPTIONS="detect_leaks=1"), capture_output=True,
-                                         text=True, errors="replace", timeout=20)
+                                         text=True, errors="replace", timeout=20,
+                                         preexec_fn=None if self.args.asan else limit_memory)
                 except subprocess.TimeoutExpired:
                     return "run-timeout", ""
                 os.remove(out)
-                got = run.stdout.split("\n")[:-1]
+                got, disagreement = split_probes(run.stdout.split("\n")[:-1])
                 if as_json:
                     got = [canonical(line) for line in got]
                 detail = "%s: exit %d\n%s\n--- stderr\n%s\n--- expected\n%s" % (
@@ -7955,6 +8312,8 @@ class Runner:
                     continue
                 if not any(got == lines and (run.returncode != 0) == fault for lines, fault in expect):
                     return ("fault" if run.returncode else "wrong"), detail
+                if disagreement:
+                    return "chain", disagreement + "\n" + detail
                 if run.returncode and not faults_ok and "AnyVal" not in run.stderr and "out of bounds" not in run.stderr:
                     return "fault-without-anyval", detail
             return "ok", ""
@@ -8117,6 +8476,7 @@ def main():
     parser.add_argument("--start", type=int, default=0, help="index of the first program")
     parser.add_argument("--count", type=int, default=100)
     parser.add_argument("--jobs", type=int, default=8)
+    parser.add_argument("--no-chains", action="store_true", help="leave out the chained reads at the end of each program")
     parser.add_argument("--asan", action="store_true", help="build the programs with AddressSanitizer")
     parser.add_argument("--shrink", type=int, default=40, help="how many failures to shrink")
     parser.add_argument("--out", required=True, help="directory for work files and failing programs")
@@ -8194,6 +8554,9 @@ def main():
             return index, family, "skip-known-" + "-".join(case["known"](keep)), "", ""
         files = dict(case["files"], **{"a.lin": text}) if "build" in case else case.get("files")
         faults_ok = case.get("faults_ok", False)
+        if not args.no_chains and not files:
+            probed = add_probes(runner, text, "chains-%d" % index)
+            text = probed or text
         kind, detail = runner.check(text, expect, str(index), as_json, files, faults_ok)
         if ref and kind not in ("ok", "rejected") and ref.check(text, expect, "ref-%d" % index, as_json, files, faults_ok)[0] == "ok":
             kind += "+ref-ok"
