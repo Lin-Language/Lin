@@ -15234,7 +15234,7 @@ print(y)
     );
 }
 
-/// A recursive record with a field no sealed record holds (`D[] | Null`) is a map, so a
+/// A recursive record with a field no sealed record holds (`D[] | D`) is a map, so a
 /// `D | Null` field elsewhere is not a record pointer, however the two are declared (#1308).
 #[test]
 fn test_reference_to_a_boxed_recursive_record_in_either_declaration_order() {
@@ -15249,7 +15249,7 @@ fn test_reference_to_a_boxed_recursive_record_in_either_declaration_order() {
             "B" => r#"{ "back": null }"#,
             _ => r#"[{ "back": null }, 0]"#,
         };
-        for kids in ["D[] | Null", "D[] | String"] {
+        for kids in ["D[] | D | Null", "D[] | Null"] {
             let none = if kids.ends_with("Null") { "null" } else { r#""none""# };
             let b = r#"type B = { "back": D | Null }"#.to_string();
             let d = format!(r#"type D = {{ "n": Int32, "links": {holder}, "kids": {kids} }}"#);
@@ -15278,7 +15278,7 @@ fn test_three_mutually_recursive_records_with_a_boxed_one_in_every_order() {
     let decls = [
         r#"type A = { "b": B | Null, "n": Int32 }"#,
         r#"type B = { "c": C | Null, "n": Int32 }"#,
-        r#"type C = { "a": A | Null, "all": A[] | Null, "n": Int32 }"#,
+        r#"type C = { "a": A | Null, "all": A[] | A | Null, "n": Int32 }"#,
     ];
     for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
         let types = order.map(|i| decls[i]).join("\n");
@@ -15323,7 +15323,7 @@ fn test_reference_to_an_imported_boxed_recursive_record() {
     fs::write(
         dir.join("m.lin"),
         r#"export type B = { "back": D | Null }
-export type D = { "n": Int32, "links": B[], "kids": D[] | Null }
+export type D = { "n": Int32, "links": B[], "kids": D[] | D | Null }
 export val make = (): D =>
   val a: D = { "n": 5, "links": [], "kids": null }
   return { "n": 1, "links": [{ "back": a }], "kids": null }
@@ -15587,4 +15587,76 @@ print(k["c"][0]["n"])
     ));
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out, ["2", "8"]);
+}
+
+/// #1319: a list or map field that may be absent does not make a recursive record a map, and the
+/// container in the field stays the one that was stored.
+#[test]
+fn test_optional_lists_in_a_recursive_record_share_their_container() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { push, length } from "std/array"
+
+type D = { "v": Int32, "kids": D[] | Null, "by": { String: D } | Null, "alt": D[] | String }
+
+val leaf: D = { "v": 1, "kids": null, "by": null, "alt": "none" }
+val list: D[] = [leaf]
+val m: { String: D } = { "a": leaf }
+val t: D = { "v": 2, "kids": list, "by": m, "alt": list }
+list.push({ "v": 3, "kids": null, "by": null, "alt": "x" })
+val k = t["kids"]
+if k != null then
+  print(k.length())
+  k.push(leaf)
+  k[0]["v"] = 7
+print("${list.length()} ${leaf["v"]}")
+m["b"] = leaf
+val by = t["by"]
+if by != null then
+  by["c"] = leaf
+  print(by["b"])
+print(m["c"])
+t["kids"] = null
+print(t["kids"])
+val any: AnyVal = leaf
+if any is D then print("is D")
+print({ "v": 1, "kids": [1], "by": null, "alt": "" } is D)
+val back = D.fromJson(leaf)
+if back is Error then print(back) else print(back)
+"#,
+    );
+    let seven = r#"{"v": 7, "kids": null, "by": null, "alt": "none"}"#;
+    assert_eq!(out, ["2", "3 7", seven, seven, "null", "is D", "false", seven]);
+}
+
+#[test]
+fn test_an_untyped_write_into_an_optional_list_field_is_checked() {
+    for (write, field) in [(r#"any["kids"] = "text""#, "kids"), (r#"any["kids"][0]["v"] = "text""#, "v")] {
+        let err = run_expecting_fault(&format!(
+            r#"import {{ print }} from "std/io"
+type D = {{ "v": Int32, "kids": D[] | Null }}
+val d: D = {{ "v": 1, "kids": [{{ "v": 2, "kids": null }}] }}
+val any: AnyVal = d
+{write}
+print(d)
+"#
+        ));
+        assert!(err.contains(&format!("record field `{field}` is not of the field's type")), "{err}");
+    }
+}
+
+#[test]
+fn test_a_long_chain_through_an_optional_list_field_is_released() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+
+type D = { "v": Int32, "next": D[] | Null }
+
+var head: D = { "v": 0, "next": null }
+range(1, 200000).for(i => head = { "v": i, "next": [head] })
+print(head["v"])
+"#,
+    );
+    assert_eq!(out, ["199999"]);
 }

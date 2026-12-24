@@ -871,7 +871,7 @@ impl Type {
     /// `is_sealed_tagged_field` for a type already known not to satisfy `is_sealed_field_legacy`
     /// (the legacy gate recurses through every nested sum, so it is not asked twice).
     fn is_sealed_tagged_field_unless_legacy(&self) -> bool {
-        if self.mentions_generic_or_named() {
+        if self.slot_form_unknown() {
             return false;
         }
         matches!(
@@ -886,6 +886,17 @@ impl Type {
                 | Type::Null
                 | Type::Object { .. }
         )
+    }
+
+    /// Whether a tagged slot cannot hold a `self` because its form is not known from the type: it
+    /// mentions a generic parameter, or a `Named` record outside a list or map. A list or map is one
+    /// runtime object whatever it holds, so `D[] | Null` fits a slot although `D` is only a name.
+    fn slot_form_unknown(&self) -> bool {
+        match self {
+            Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } => self.mentions_generic(),
+            Type::Union(members) => members.iter().any(Type::slot_form_unknown),
+            _ => self.mentions_generic_or_named(),
+        }
     }
 
     /// True when `AnyVal` appears anywhere in `self`'s structure.
@@ -908,22 +919,28 @@ impl Type {
     /// True when `self` mentions a generic `TypeVar` (any index except the `AnyVal` marker
     /// `u32::MAX`) or a `Named` cycle-breaker, anywhere in its structure.
     pub fn mentions_generic_or_named(&self) -> bool {
-        match self {
-            Type::TypeVar(n) => *n != u32::MAX,
-            Type::Named(_) => true,
-            Type::Array(inner)
-            | Type::Iterator(inner)
-            | Type::Stream(inner)
-            | Type::Shared(inner)
-            | Type::Promise(inner) => inner.mentions_generic_or_named(),
-            Type::FixedArray(elems) | Type::Union(elems) | Type::Opaque(_, elems) => elems.iter().any(|t| t.mentions_generic_or_named()),
-            Type::Object { fields, .. } => fields.values().any(|t| t.mentions_generic_or_named()),
-            Type::Map { key, value, .. } => key.mentions_generic_or_named() || value.mentions_generic_or_named(),
-            Type::Function { params, ret, .. } => {
-                params.iter().any(|t| t.mentions_generic_or_named()) || ret.mentions_generic_or_named()
+        self.any_type(&|t| matches!(t, Type::Named(_)) || matches!(t, Type::TypeVar(n) if *n != u32::MAX))
+    }
+
+    fn mentions_generic(&self) -> bool {
+        self.any_type(&|t| matches!(t, Type::TypeVar(n) if *n != u32::MAX))
+    }
+
+    /// Whether `found` holds for `self` or any type written inside it.
+    fn any_type(&self, found: &dyn Fn(&Type) -> bool) -> bool {
+        found(self)
+            || match self {
+                Type::Array(inner)
+                | Type::Iterator(inner)
+                | Type::Stream(inner)
+                | Type::Shared(inner)
+                | Type::Promise(inner) => inner.any_type(found),
+                Type::FixedArray(elems) | Type::Union(elems) | Type::Opaque(_, elems) => elems.iter().any(|t| t.any_type(found)),
+                Type::Object { fields, .. } => fields.values().any(|t| t.any_type(found)),
+                Type::Map { key, value, .. } => key.any_type(found) || value.any_type(found),
+                Type::Function { params, ret, .. } => params.iter().any(|t| t.any_type(found)) || ret.any_type(found),
+                _ => false,
             }
-            _ => false,
-        }
     }
 
     /// True when two record field lists have the SAME PHYSICAL LAYOUT: the same names, and per field
@@ -1327,7 +1344,7 @@ impl Type {
                         }
                         continue;
                     }
-                    if !fty.is_sealed_field_legacy() && !is_recursive_child && !(sum_tagged_fields_enabled() && fty.is_sealed_tagged_field() && !fty.mentions_any_val()) {
+                    if !fty.is_sealed_field_legacy() && !is_recursive_child && !(sum_tagged_fields_enabled() && fty.is_sealed_tagged_field() && !fty.mentions_any_val() && !fty.mentions_generic_or_named()) {
                         return None;
                     }
                 }
