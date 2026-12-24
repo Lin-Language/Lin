@@ -139,15 +139,15 @@ fn run_fn(func: &mut LinFunction, parsers: &HashMap<FuncId, FieldParse>) {
                             (in_place, text, JsonSource::Text)
                         }
                     };
-                    let instructions = &mut func.blocks[at].instructions;
+                    let block = &mut func.blocks[at];
                     if let Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { source, .. }, args, .. } =
-                        &mut instructions[i]
+                        &mut block.instructions[i]
                     {
                         *source = from;
                         args[0] = argument;
                     }
                     i = i + in_place.len();
-                    instructions.splice(read..=read, in_place);
+                    block.splice_instructions(read..=read, in_place);
                     fused.push(tree);
                     continue;
                 }
@@ -159,7 +159,7 @@ fn run_fn(func: &mut LinFunction, parsers: &HashMap<FuncId, FieldParse>) {
         return;
     }
     for block in &mut func.blocks {
-        block.instructions.retain(|instr| {
+        block.retain_instructions(|instr| {
             !matches!(instr, Instruction::Release { val, .. } | Instruction::DebugDeclare { temp: val, .. } if fused.contains(val))
         });
     }

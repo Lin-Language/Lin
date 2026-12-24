@@ -3907,3 +3907,85 @@ fn bundled_toolchain_program_sees_its_arguments() {
     let _ = fs::remove_file(&bin);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "2 [\"one\", \"two words é\"]\n");
 }
+
+/// The fault in `body` is reported at `line`:`column` of the program.
+fn assert_fault_at(body: &str, line: u32, column: u32) {
+    let stderr = run_expecting_fault(body);
+    let expected = format!(":{line}:{column}: Runtime error: array index 3 out of bounds (len 3)");
+    assert!(stderr.contains(&expected), "expected {expected}\n{stderr}");
+}
+
+#[test]
+fn test_fault_position_after_a_fused_json_read() {
+    let path = scratch("fault_position.json");
+    fs::write(&path, r#"{"n": 1}"#).unwrap();
+    let source = r#"import { print } from "std/io"
+import { readJson } from "std/fs"
+type C = { "n": Int32 }
+val go = (path: String, ys: Int32[], i: Int32): Int32 =>
+  val c = C.fromJson(readJson(path))
+  val b = ys[i]
+  val d = ys[i + 1]
+  if c is Error then return b
+  return b + d + c["n"]
+print(go("PATH", [1, 2, 3], 2))
+"#
+    .replace("PATH", path.to_str().unwrap());
+    assert_fault_at(&source, 7, 13);
+}
+
+#[test]
+fn test_fault_position_after_a_fused_substring_parse() {
+    assert_fault_at(
+        r#"import { print } from "std/io"
+import { substring } from "std/string"
+import { parseInt32 } from "std/number"
+val go = (s: String, ys: Int32[], i: Int32): Int32 =>
+  val n = s.substring(0, 2).parseInt32()
+  val b = ys[i]
+  val d = ys[i + 1]
+  if n is Error then return b
+  return b + d + n
+print(go("12ab", [1, 2, 3], 2))
+"#,
+        7,
+        13,
+    );
+}
+
+#[test]
+fn test_fault_position_after_a_boxed_twin_of_a_union_parameter() {
+    assert_fault_at(
+        r#"import { print } from "std/io"
+val go = (x: Int32 | Error, ys: Int32[], i: Int32): Int32 =>
+  val zs: (Int32 | Error)[] = [x]
+  val d = ys[i + 1]
+  return d
+print(go(1, [1, 2, 3], 2))
+"#,
+        4,
+        13,
+    );
+}
+
+#[test]
+fn test_fault_position_before_a_narrowed_value_is_returned_again() {
+    assert_fault_at(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+val pick = (s: String): String | Error =>
+  if s == "" then return { "type": "error", "message": "empty" }
+  return s
+val go = (s: String, ys: Int32[], i: Int32): String | Error =>
+  val v = pick(s)
+  match v
+    is Error =>
+      val d = ys[i + 1] + 0
+      return v
+    else => return "no"
+print(toString(go("", [1, 2, 3], 2)))
+"#,
+        10,
+        17,
+    );
+}

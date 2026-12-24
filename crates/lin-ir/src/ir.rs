@@ -846,10 +846,46 @@ pub struct BasicBlock {
     /// span of `instructions[i]`, or `None` for synthetic instructions with no source location).
     /// Populated by the lowerer (`emit`) so the codegen DWARF pass can attach statement-granularity
     /// `DILocation`s in `--debug` builds. Purely additive debug metadata: it MUST be kept in lockstep
-    /// with `instructions` whenever an instruction is inserted/removed (the lowerer's `emit` plus the
-    /// RC-elision `remove` and escape `retain` sites do this). It never affects IR semantics or
-    /// non-debug codegen; if it is out of sync or empty the DWARF pass simply emits fewer locations.
+    /// with `instructions` whenever an instruction is inserted/removed (use `insert_instruction` and
+    /// its siblings); fault messages take their file:line:col from it. It never affects IR
+    /// semantics. It is either empty or as long as `instructions`, which `LIN_VERIFY_RC` checks.
     pub instr_spans: Vec<Option<lin_common::Span>>,
+}
+
+impl BasicBlock {
+    fn align_spans(&mut self) {
+        self.instr_spans.resize(self.instructions.len(), None);
+    }
+
+    pub fn insert_instruction(&mut self, at: usize, instr: Instruction, span: Option<lin_common::Span>) {
+        self.align_spans();
+        self.instructions.insert(at, instr);
+        self.instr_spans.insert(at, span);
+    }
+
+    pub fn remove_instruction(&mut self, at: usize) -> Instruction {
+        self.align_spans();
+        self.instr_spans.remove(at);
+        self.instructions.remove(at)
+    }
+
+    pub fn retain_instructions(&mut self, mut keep: impl FnMut(&Instruction) -> bool) {
+        self.align_spans();
+        let kept: Vec<bool> = self.instructions.iter().map(&mut keep).collect();
+        let mut flags = kept.iter();
+        self.instructions.retain(|_| *flags.next().unwrap());
+        let mut flags = kept.iter();
+        self.instr_spans.retain(|_| *flags.next().unwrap());
+    }
+
+    /// Replace the instructions in `range`; the replacements take the span of its first one.
+    pub fn splice_instructions(&mut self, range: std::ops::RangeInclusive<usize>, with: Vec<Instruction>) {
+        self.align_spans();
+        let span = self.instr_spans[*range.start()];
+        let spans = vec![span; with.len()];
+        self.instr_spans.splice(range.clone(), spans);
+        self.instructions.splice(range, with);
+    }
 }
 
 /// A compiled Lin function in flat IR form.

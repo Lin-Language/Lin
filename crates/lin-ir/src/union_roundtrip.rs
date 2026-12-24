@@ -58,7 +58,7 @@ fn run_function(func: &mut LinFunction) {
         }
         drop_at.sort_unstable();
         for j in drop_at.into_iter().rev() {
-            block.instructions.remove(j);
+            block.remove_instruction(j);
         }
     }
 }
