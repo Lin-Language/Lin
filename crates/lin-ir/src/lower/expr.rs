@@ -1991,6 +1991,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let v = retagged_v.as_ref().unwrap_or(v);
                         let entered = match ty {
                             Type::Map { value, .. } => entering_slot(v, value),
+                            Type::Object { fields, .. } => fields.get(k).and_then(|slot| literal_entering_slot(v, slot)),
                             _ => None,
                         };
                         let v = entered.as_ref().unwrap_or(v);

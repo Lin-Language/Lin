@@ -196,6 +196,7 @@ impl<'ctx> Codegen<'ctx> {
                 // does the descriptor of a nullable record.
                 let nested = if Self::nullable_sealed_record_type(fty).is_some() || (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
                     && (matches!(fty, Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. }) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
+                    || Self::nullable_sealed_record_type(fty).is_some()
                 {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -2160,6 +2161,15 @@ impl<'ctx> Codegen<'ctx> {
                         let rec_box = self.builder.call(self.rt.record_get_field, &[(*sealed_ptr).into(), key_str.into()], "sproj_rgf")
                             .try_as_basic_value().unwrap_basic();
                         (rec_box, any, true)
+                    }
+                    // The same for a nullable one, `null` staying the null pointer.
+                    FieldSlot::Ptr(PtrSlot::Sealed) if self.named_nullable_record(fty).is_some() => {
+                        let (rn, rf) = self.named_nullable_record(fty).expect("just tested");
+                        let rec_box = self.builder.call(self.rt.record_get_field, &[(*sealed_ptr).into(), key_str.into()], "sproj_rgf_o")
+                            .try_as_basic_value().unwrap_basic();
+                        let child = self.project_named_nullable_field(rec_box, &rn, &rf);
+                        self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+                        (child, fty.clone(), true)
                     }
                     FieldSlot::Ptr(PtrSlot::Sealed) if Self::sealed_fields(fty).is_some() => {
                         // A NESTED packed record: the source's nested struct may have a different layout
