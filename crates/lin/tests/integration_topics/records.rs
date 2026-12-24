@@ -14356,3 +14356,46 @@ print("stored")
         assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{value}: {err}");
     }
 }
+
+const LITERAL_SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type D = { "one": "x", "o": "p" | Null, "n": 3, "l": "q"[], "m": { String: "r" } }
+val any = (v: AnyVal): AnyVal => v
+val d: D = { "one": "x", "o": null, "n": 3, "l": ["q"], "m": {} }
+"#;
+
+/// #1290: a write through AnyVal or a generic is held to a literal type.
+#[test]
+fn test_a_value_that_is_not_the_literal_faults_through_any_val() {
+    let writes = [
+        "any(d)[\"one\"] = \"z\"",
+        "any(d)[\"o\"] = \"z\"",
+        "any(d)[\"n\"] = 7",
+        "push(any(d)[\"l\"], \"z\")",
+        "any(d)[\"m\"][\"k\"] = \"z\"",
+        "val poke = <T>(x: T): Null =>\n  var y = x\n  y[\"one\"] = \"z\"\n  return null\npoke(d)",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{LITERAL_SLOTS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+#[test]
+fn test_the_literal_is_written_through_any_val() {
+    let out = run(&format!(
+        r#"{LITERAL_SLOTS}
+any(d)["one"] = "x"
+any(d)["o"] = "p"
+any(d)["n"] = 3
+push(any(d)["l"], "q")
+any(d)["m"]["k"] = "r"
+print(d)
+any(d)["o"] = null
+print(d["o"] == null)
+"#
+    ));
+    assert_eq!(out, vec![r#"{"one": "x", "o": "p", "n": 3, "l": ["q", "q"], "m": {"k": "r"}}"#, "true"]);
+}

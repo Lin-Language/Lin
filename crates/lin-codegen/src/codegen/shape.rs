@@ -108,7 +108,7 @@ impl<'ctx> Codegen<'ctx> {
                 (if records == 1 { record } else { null }).into(),
                 self.context.i64_type().const_int(Self::type_identity(ty), false).into(),
                 (if records == 1 { slots } else { null }).into(),
-                (if records > 1 { self.shape_schema(ty) } else { null }).into(),
+                (if records > 1 || accepts & bits::LITERAL != 0 { self.shape_schema(ty) } else { null }).into(),
                 null.into(),
             ],
             false,

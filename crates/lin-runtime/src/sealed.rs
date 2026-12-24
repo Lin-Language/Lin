@@ -1500,7 +1500,8 @@ unsafe fn same_slots_assuming(
             }
             continue;
         }
-        if !same_slots_assuming(na, nb, typed, assumed) {
+        // Only a record row's nested slot is a descriptor: a literal type's row holds its shape.
+        if ka == lin_common::tags::NKIND_SEALED && !same_slots_assuming(na, nb, typed, assumed) {
             return false;
         }
     }

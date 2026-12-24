@@ -155,6 +155,12 @@ impl<'ctx> Codegen<'ctx> {
     /// `nested_named_desc_ptr` is the nested record's NamedDesc (only for `NKIND_SEALED`; NULL else),
     /// making materialize recurse. Cached by the field (name, offset, kind) sequence so identical
     /// record types share one descriptor. Never NULL — a sealed array always carries a named desc.
+    /// Whether `fty` is a literal type, or a union of integer literals, held in a slot of the type that
+    /// stores it, so that its row states the values it takes.
+    fn is_literal_slot(fty: &Type) -> bool {
+        matches!(fty, Type::StrLit(_) | Type::IntLit(_)) || (matches!(fty, Type::Union(_)) && fty.int_lit_storage().is_some())
+    }
+
     pub(crate) fn sealed_named_descriptor(&mut self, fields: &indexmap::IndexMap<String, Type>) -> inkwell::values::PointerValue<'ctx> {
         self.sealed_named_descriptor_of(fields, None)
     }
@@ -193,7 +199,7 @@ impl<'ctx> Codegen<'ctx> {
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
                 // silently inherit the first's nested layout).
                 // A list, map or union row carries the field's shape, so its type is part of the key.
-                let nested = if (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
+                let nested = if Self::is_literal_slot(fty) || (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
                     && (matches!(fty, Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. }) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
                 {
                     use std::hash::{Hash, Hasher};
@@ -257,6 +263,7 @@ impl<'ctx> Codegen<'ctx> {
             let shape = match fty {
                 Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } => self.shape_of(fty),
                 Type::Union(_) if Self::field_slot(fty).is_tagged() => self.shape_of(fty),
+                _ if Self::is_literal_slot(fty) => self.shape_of(fty),
                 _ => None,
             };
             nested_ptrs.push(Some(shape.unwrap_or_else(|| ptr_ty.const_null())));
