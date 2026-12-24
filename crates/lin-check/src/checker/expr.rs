@@ -571,6 +571,41 @@ impl Checker {
         }
     }
 
+    /// Converts the tuples a function body yields to its declared list, at each branch: the join of the
+    /// branches would hide that they are tuples.
+    pub(super) fn tuple_tails_as_list(&self, body: &mut TypedExpr, declared: &Type) {
+        let slot = self.resolve_named_body(declared).unwrap_or_else(|| declared.clone());
+        match body {
+            TypedExpr::If { then_br, else_br, result_type, .. } => {
+                self.tuple_tails_as_list(then_br, declared);
+                self.tuple_tails_as_list(else_br, declared);
+                if matches!(slot, Type::Array(_)) && self.types_compatible(result_type, &slot) {
+                    *result_type = slot;
+                }
+            }
+            TypedExpr::Match { arms, result_type, .. } => {
+                for arm in arms {
+                    self.tuple_tails_as_list(&mut arm.body, declared);
+                }
+                if matches!(slot, Type::Array(_)) && self.types_compatible(result_type, &slot) {
+                    *result_type = slot;
+                }
+            }
+            TypedExpr::Block { expr, ty, .. } => {
+                self.tuple_tails_as_list(expr, declared);
+                *ty = expr.ty();
+            }
+            leaf => {
+                let from = leaf.ty();
+                if let Some(list) = crate::compat::list_slot_for(&from, &slot) {
+                    let span = leaf.span();
+                    let value = std::mem::replace(leaf, TypedExpr::NullLit(span));
+                    *leaf = TypedExpr::Coerce { expr: Box::new(value), from, to: list.clone(), span };
+                }
+            }
+        }
+    }
+
     /// `value` (an `AnyVal`) converted to `target` after checking all of it.
     pub(super) fn shape_checked(&mut self, value: TypedExpr, target: &Type) -> Result<TypedExpr, Diagnostic> {
         let span = value.span();

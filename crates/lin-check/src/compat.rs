@@ -9,6 +9,26 @@ pub fn is_compatible(value_type: &Type, target_type: &Type) -> bool {
     is_compatible_env(value_type, target_type, None, false, &mut 0)
 }
 
+/// The list a tuple of type `from` becomes when stored in `slot` (spec 5.3): `slot` itself, or the member
+/// of a union that takes it. A union with a member for the tuple itself keeps the tuple.
+pub fn list_slot_for<'a>(from: &Type, slot: &'a Type) -> Option<&'a Type> {
+    if !matches!(from, Type::FixedArray(_)) {
+        return None;
+    }
+    match slot {
+        Type::Array(_) => Some(slot),
+        Type::Union(members) => {
+            let takes = |m: &&Type| is_compatible(from, m);
+            if members.iter().filter(|m| matches!(m, Type::FixedArray(_))).any(|m| takes(&m)) {
+                return None;
+            }
+            let lists = || members.iter().filter(|m| matches!(m, Type::Array(_)));
+            lists().find(takes).or_else(|| lists().next())
+        }
+        _ => None,
+    }
+}
+
 /// Env-aware compatibility check that can unfold Named types one level.
 ///
 /// `lenient_json` controls the `AnyVal` (`TypeVar(u32::MAX)`) → concrete-target direction

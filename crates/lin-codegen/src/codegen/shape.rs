@@ -84,8 +84,10 @@ impl<'ctx> Codegen<'ctx> {
                         if fields.values().any(Self::holds_container) {
                             accepts |= bits::UNDESCRIBED | bits::OPAQUE;
                         }
-                        // An inferred literal type binds no later write; a declared record does.
-                        if matches!(member, Type::Object { sealed: true, .. }) {
+                        // Unsealed though it could have been packed is a literal written for an `AnyVal`,
+                        // which binds no write.
+                        let layout_boxed = !fields.values().all(|f| f.is_sealed_field() && !f.mentions_generic_or_named());
+                        if matches!(member, Type::Object { sealed: true, .. }) || layout_boxed {
                             slots = self.slot_table(fields.iter().map(|(k, t)| (Some(k.as_str()), t)));
                         }
                     }
@@ -108,7 +110,7 @@ impl<'ctx> Codegen<'ctx> {
                 (if records == 1 { record } else { null }).into(),
                 self.context.i64_type().const_int(Self::type_identity(ty), false).into(),
                 (if records == 1 { slots } else { null }).into(),
-                (if records > 1 { self.shape_schema(ty) } else { null }).into(),
+                (if records > 1 || accepts & bits::LITERAL != 0 { self.shape_schema(ty) } else { null }).into(),
                 null.into(),
             ],
             false,
