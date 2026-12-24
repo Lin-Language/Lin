@@ -968,13 +968,13 @@ impl Checker {
         }
     }
 
-    /// The sum `name` was narrowed out of beside other members, where `target` can hold that sum's node:
-    /// storing the variant would take a copy of it out, and a write through `target` must reach the node.
-    fn whole_sum_for(&self, name: &str, target: &Type) -> Option<Type> {
+    /// Where `name` was narrowed to some of the two or more records of its declared union: that union,
+    /// and the members the tests left with the records they ruled out put back.
+    pub(crate) fn narrowed_out_of_records(&self, name: &str) -> Option<(Type, Vec<Type>)> {
         let info = self.env.lookup(name)?;
         let declared = info.declared_ty.as_ref()?;
         let members = self.flat_union_members(declared);
-        let records: Vec<Type> = members.iter().filter(|m| matches!(m, Type::Object { .. })).cloned().collect();
+        let records: Vec<Type> = members.into_iter().filter(|m| matches!(m, Type::Object { .. })).collect();
         if records.len() < 2 {
             return None;
         }
@@ -984,18 +984,26 @@ impl Checker {
         if tested == 0 || tested == records.len() {
             return None;
         }
+        let others = narrowed.into_iter().filter(|m| !is_record(m));
+        let whole = records.iter().cloned().chain(others).collect();
+        Some((declared.clone(), whole))
+    }
+
+    /// The sum `name` was narrowed out of beside other members, where `target` can hold that sum's node:
+    /// storing the variant would take a copy of it out, and a write through `target` must reach the node.
+    fn whole_sum_for(&self, name: &str, target: &Type) -> Option<Type> {
+        let (declared, whole) = self.narrowed_out_of_records(name)?;
         // The slot holds the declared type, so a target that takes all of it is given the slot as it is.
         // Otherwise the records the tests ruled out come back and the rest stays.
         if target.is_any_val() {
-            return self.types_compatible(declared, target).then(|| declared.clone());
+            return self.types_compatible(&declared, target).then_some(declared);
         }
+        let members = self.flat_union_members(&declared);
         let slots = self.flat_union_members(target);
         let holds = |all: &[Type]| all.iter().all(|m| slots.iter().any(|s| self.same_spelled_out(s, m)));
         if holds(&members) {
-            return Some(declared.clone());
+            return Some(declared);
         }
-        let others = narrowed.into_iter().filter(|m| !is_record(m));
-        let whole: Vec<Type> = records.iter().cloned().chain(others).collect();
         holds(&whole).then(|| Type::flatten_union(whole))
     }
 

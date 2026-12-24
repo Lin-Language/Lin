@@ -13921,3 +13921,49 @@ print(h)
         }
     }
 }
+
+/// A generic call given a tested variant and another of the sum's variants takes the whole sum, in
+/// either argument order, and a write through its result reaches the original (#1326).
+#[test]
+fn test_a_generic_call_given_two_variants_of_a_sum_takes_the_sum() {
+    let sum = "type T = L | R\n";
+    let variant = "type R = { \"type\": \"r\", \"u\": Int32 }\n";
+    for decls in [[sum, variant], [variant, sum]] {
+        for other in ["| Null", "| Int32", "| Error", ""] {
+            // Beside another boxed member the sum is read out as a copy, so only the others are written.
+            let write = if other == "| Null" || other.is_empty() { "  if w is R then w[\"u\"] = w[\"u\"] + 1\n" } else { "" };
+            let u = if write.is_empty() { 1 } else { 2 };
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+type L = {{ "type": "l", "n": Int32 }}
+{}{}val choose = <E>(a: E, b: E): E => a
+val both = <E>(a: E, b: E): E[] => [a, b]
+val h: T {other} = {{ "type": "r", "u": 1 }}
+val g = h
+if g is R then
+  val o: L = {{ "type": "l", "n": 2 }}
+  val w = choose(g, {{ "type": "l", "n": 3 }})
+{}  val xs = both(g, {{ "type": "l", "n": 3 }})
+  print(xs)
+  print(choose({{ "type": "l", "n": 3 }}, g))
+  print(both(o, g))
+  print(choose(g, o))
+print(h)
+"#,
+                decls[0], decls[1], write
+            );
+            assert_eq!(
+                run(&src),
+                vec![
+                    format!(r#"[{{"type": "r", "u": {u}}}, {{"type": "l", "n": 3}}]"#).as_str(),
+                    r#"{"type": "l", "n": 3}"#,
+                    format!(r#"[{{"type": "l", "n": 2}}, {{"type": "r", "u": {u}}}]"#).as_str(),
+                    format!(r#"{{"type": "r", "u": {u}}}"#).as_str(),
+                    format!(r#"{{"type": "r", "u": {u}}}"#).as_str(),
+                ],
+                "{src}"
+            );
+            run_asan_case(&src, true, true);
+        }
+    }
+}
