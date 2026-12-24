@@ -13257,3 +13257,48 @@ print("${out}")
         ]
     );
 }
+
+#[test]
+fn a_default_still_applies_to_a_field_that_can_hold_null() {
+    // Nullable through an alias, a type parameter or `AnyVal`, and keys a map does not hold.
+    let out = run(
+        r#"
+import { print } from "std/io"
+import { push } from "std/array"
+import { range, for } from "std/iter"
+type M = String | Null
+type R = { "any": AnyVal, "m": M, "u": Int32 | String | Null, "f": Float64, "w": UInt64, "o": { "a": Int32 }, "list": Int32[], "map": { String: Int32 }, "lit": "yes" }
+type Box<T> = { "v": T }
+val full: R = { "any": null, "m": null, "u": null, "f": 1.5, "w": 18446744073709551615, "o": { "a": 1 }, "list": [1], "map": { "a": 1 }, "lit": "yes" }
+val get = <T>(b: Box<T> | Null, d: T): T => b["v"] ?? d
+val show = (r: R | Null): Null =>
+  val o = r["o"] ?? { "a": -1 }
+  val list = r["list"] ?? []
+  val map = r["map"] ?? {}
+  o["a"] = o["a"] + 10
+  list.push(2)
+  map["b"] = 2
+  print("${r["any"] ?? "d1"} ${r["m"] ?? "d2"} ${r["u"] ?? "d3"} ${r["f"] ?? 0} ${r["w"] ?? 0} ${o} ${list} ${map} ${r["lit"] ?? "no"} ${r["o"]["a"] ?? -5} ${r["list"] ?? [9]}")
+  return null
+show(full)
+show(null)
+val bs: { String: Box<String | Null> } = { "a": { "v": null }, "b": { "v": "x" } }
+print("${get(bs["a"], "dd")} ${get(bs["b"], "dd")} ${get(bs["c"], "dd")}")
+val maps: { String: { String: Int32 } } = { "a": { "x": 1 } }
+range(0, 2).for(i =>
+  val inner = if i == 0 then maps["a"] else maps["zz"]
+  print("${inner["x"] ?? -1} ${inner["missing"] ?? -2} ${maps["a"]["missing"] ?? -3} ${maps["zz"]["x"] ?? -4} ${full["map"]["missing"] ?? -5}")
+)
+"#,
+    );
+    assert_eq!(
+        out,
+        [
+            r#"d1 d2 d3 1.5 18446744073709551615 {"a": 11} [1, 2] {"a": 1, "b": 2} yes 11 [1, 2]"#,
+            r#"d1 d2 d3 0.0 0 {"a": 9} [2] {"b": 2} no -5 [9]"#,
+            r#"dd x dd"#,
+            r#"1 -2 -3 -4 -5"#,
+            r#"-1 -2 -3 -4 -5"#,
+        ]
+    );
+}
