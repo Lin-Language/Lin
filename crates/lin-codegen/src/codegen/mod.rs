@@ -3095,16 +3095,14 @@ impl<'ctx> Codegen<'ctx> {
                                             // first) would declare it `ptr`-returning; the later
                                             // definition reuses that decl via `get_function` but emits
                                             // a `{ i1, i64 }` body → "return type does not match".
-                                            // EXCLUDE `lin_*` runtime intrinsics: those use their
-                                            // native Rust ABI (a nullable scalar is returned BOXED as a
-                                            // `ptr`, e.g. `lin_try_parse_uint32: *mut u8`), NOT the
-                                            // Lin-internal flat-union convention.
+                                            // `has_pair_abi` leaves out the other runtime symbols,
+                                            // which return a union as a boxed `ptr`.
                                             let fn_ty = if matches!(ret_ty, Type::Null | Type::Never) {
                                                 void_ty.fn_type(&param_types, false)
-                                            } else if Self::flat_box_scalar_type(ret_ty).is_some() && !name.starts_with("lin_") {
+                                            } else if Self::flat_box_scalar_type(ret_ty).is_some() && lin_ir::repr::has_pair_abi(name) {
                                                 self.fb_struct_type().fn_type(&param_types, false)
                                             } else if Self::flat_union_scalar_type(ret_ty).is_some()
-                                                && !name.starts_with("lin_")
+                                                && lin_ir::repr::has_pair_abi(name)
                                             {
                                                 self.flat_union_struct_type().fn_type(&param_types, false)
                                             } else {

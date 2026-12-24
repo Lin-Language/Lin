@@ -286,7 +286,11 @@ pub unsafe extern "C" fn lin_decimal_to_string(d: *const u8) -> *mut LinString {
 
 /// `toInt64(d)` — `Int64 | Error` (Error if non-integer OR out of range). Boxed TaggedVal.
 #[no_mangle]
-pub unsafe extern "C" fn lin_decimal_to_int64(d: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_pair_decimal_to_int64(d: *const u8) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(decimal_to_int64_boxed(d), crate::tagged::TAG_INT64)
+}
+
+unsafe fn decimal_to_int64_boxed(d: *const u8) -> *mut u8 {
     use rust_decimal::prelude::ToPrimitive;
     match borrow(d) {
         Some(x) => {

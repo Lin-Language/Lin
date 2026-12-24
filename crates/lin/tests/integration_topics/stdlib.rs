@@ -4133,3 +4133,124 @@ print("${f(1.5, 2i64)}")
         assert!(!body.contains(call), "a conversion is a call:\n{body}");
     }
 }
+
+// A runtime function declared `Scalar | Null` or `Scalar | Error` returns a register pair, not a box
+// (`lin_ir::repr::has_pair_abi`): the result still behaves wherever it is stored or tested.
+#[test]
+fn test_runtime_union_results_returned_as_pairs() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+import { tryParseInt32, tryParseInt64, tryParseUInt8, tryParseUInt16, tryParseUInt32, tryParseUInt64, tryParseFloat32, tryParseFloat64, parseFloat64, parseFloat32 } from "std/number"
+import { fromIso, parse } from "std/time"
+
+val texts = ["0", "-0", "+5", "42", " 42 ", "\t-7\n", "007", "255", "256", "65535", "65536", "4294967295", "4294967296", "2147483647", "2147483648", "-2147483648", "9223372036854775807", "-9223372036854775808", "18446744073709551615", "18446744073709551616", "3.5", " -0.25e3 ", "1e400", "-1e400", "nan", "NaN", "inf", " inf ", "-inf", "infinity", "", " ", "abc", "1 2", "12abc", ".5", "5.", "1_0"]
+
+val show = (s: String): String =>
+  "[${s}] ${toString(tryParseInt32(s))} ${toString(tryParseInt64(s))} ${toString(tryParseUInt8(s))} ${toString(tryParseUInt16(s))} ${toString(tryParseUInt32(s))} ${toString(tryParseUInt64(s))} ${toString(tryParseFloat32(s))} ${toString(tryParseFloat64(s))} ${toString(parseFloat64(s))} ${toString(parseFloat32(s))}"
+
+texts.for(s => print(show(s)))
+
+var keep: Int32 | Null = null
+val run = (s: String): Null =>
+  val n = tryParseInt32(s)
+  val held: Int32 | String | Null = n
+  val list = [tryParseInt32(s), tryParseInt32("x"), tryParseInt32("9")]
+  val wide: AnyVal = tryParseInt64(s)
+  val f = () => n
+  keep = tryParseInt32(s)
+  val m: { String: Float64 | Null } = {}
+  m["a"] = tryParseFloat64(s)
+  val d = tryParseUInt8(s) ?? 3
+  val eq = tryParseInt32(s) == 42
+  val ne = tryParseInt32(s) != null
+  val is32 = if tryParseInt32(s) is Int32 then "int" else "null"
+  val got = match tryParseUInt32(s)
+    is Null => "none"
+    else => "some"
+  print("${toString(held)} ${toString(list)} ${toString(wide)} ${toString(f())} ${toString(keep)} ${toString(m)} ${toString(d)} ${toString(eq)} ${toString(ne)} ${is32} ${got}")
+  return null
+
+["42", "x", "-1", "300"].for(s => run(s))
+print(toString(range(0, 5).map(i => tryParseInt32("${i}") ?? -1)))
+val collected: (Int64 | Null)[] = []
+["1", "no"].for(s => push(collected, tryParseInt64(s)))
+print(toString(collected))
+
+val t = fromIso("2024-01-02T03:04:05Z")
+print(toString(t))
+val bad = fromIso("nonsense")
+print(toString(bad))
+val both = (s: String): Null =>
+  val r = fromIso(s)
+  val stored: AnyVal = r
+  val all = [r, fromIso(s)]
+  val g = () => r
+  val text = match r
+    is Int64 => "ms ${toString(r)}"
+    else => "err ${r["message"]}"
+  print("${text} | ${toString(stored)} | ${toString(all)} | ${toString(g())} | ${toString(r == 0)} ${toString(r is Int64)}")
+  return null
+both("1970-01-01T00:00:01Z")
+both("bad")
+print(toString(parse("2024-03-04", "%Y-%m-%d")))
+"##;
+    let want = vec![
+        r#"[0] 0 0 0 0 0 0 0.0 0.0 0.0 0.0"#,
+        r#"[-0] 0 0 null null null null -0.0 -0.0 -0.0 -0.0"#,
+        r#"[+5] 5 5 5 5 5 5 5.0 5.0 5.0 5.0"#,
+        r#"[42] 42 42 42 42 42 42 42.0 42.0 42.0 42.0"#,
+        r#"[ 42 ] 42 42 42 42 42 42 42.0 42.0 42.0 42.0"#,
+        r#"[	-7"#,
+        r#"] -7 -7 null null null null -7.0 -7.0 -7.0 -7.0"#,
+        r#"[007] 7 7 7 7 7 7 7.0 7.0 7.0 7.0"#,
+        r#"[255] 255 255 255 255 255 255 255.0 255.0 255.0 255.0"#,
+        r#"[256] 256 256 null 256 256 256 256.0 256.0 256.0 256.0"#,
+        r#"[65535] 65535 65535 null 65535 65535 65535 65535.0 65535.0 65535.0 65535.0"#,
+        r#"[65536] 65536 65536 null null 65536 65536 65536.0 65536.0 65536.0 65536.0"#,
+        r#"[4294967295] null 4294967295 null null 4294967295 4294967295 4294967300.0 4294967295.0 4294967295.0 4294967300.0"#,
+        r#"[4294967296] null 4294967296 null null null 4294967296 4294967300.0 4294967296.0 4294967296.0 4294967300.0"#,
+        r#"[2147483647] 2147483647 2147483647 null null 2147483647 2147483647 2147483600.0 2147483647.0 2147483647.0 2147483600.0"#,
+        r#"[2147483648] null 2147483648 null null 2147483648 2147483648 2147483600.0 2147483648.0 2147483648.0 2147483600.0"#,
+        r#"[-2147483648] -2147483648 -2147483648 null null null null -2147483600.0 -2147483648.0 -2147483648.0 -2147483600.0"#,
+        r#"[9223372036854775807] null 9223372036854775807 null null null 9223372036854775807 9223372000000000000 9223372036854776000 9223372036854776000 9223372000000000000"#,
+        r#"[-9223372036854775808] null -9223372036854775808 null null null null -9223372000000000000 -9223372036854776000 -9223372036854776000 -9223372000000000000"#,
+        r#"[18446744073709551615] null null null null null 18446744073709551615 18446744000000000000 18446744073709552000 18446744073709552000 18446744000000000000"#,
+        r#"[18446744073709551616] null null null null null null 18446744000000000000 18446744073709552000 18446744073709552000 18446744000000000000"#,
+        r#"[3.5] null null null null null null 3.5 3.5 3.5 3.5"#,
+        r#"[ -0.25e3 ] null null null null null null -250.0 -250.0 -250.0 -250.0"#,
+        r#"[1e400] null null null null null null inf inf inf inf"#,
+        r#"[-1e400] null null null null null null -inf -inf -inf -inf"#,
+        r#"[nan] null null null null null null NaN NaN NaN NaN"#,
+        r#"[NaN] null null null null null null NaN NaN NaN NaN"#,
+        r#"[inf] null null null null null null inf inf inf inf"#,
+        r#"[ inf ] null null null null null null inf inf inf inf"#,
+        r#"[-inf] null null null null null null -inf -inf -inf -inf"#,
+        r#"[infinity] null null null null null null inf inf inf inf"#,
+        r#"[] null null null null null null null null 0.0 0.0"#,
+        r#"[ ] null null null null null null null null 0.0 0.0"#,
+        r#"[abc] null null null null null null null null 0.0 0.0"#,
+        r#"[1 2] null null null null null null null null 0.0 0.0"#,
+        r#"[12abc] null null null null null null null null 0.0 0.0"#,
+        r#"[.5] null null null null null null 0.5 0.5 0.5 0.5"#,
+        r#"[5.] null null null null null null 5.0 5.0 5.0 5.0"#,
+        r#"[1_0] null null null null null null null null 0.0 0.0"#,
+        r#"42 [42, null, 9] 42 42 42 {"a": 42.0} 42 true true int some"#,
+        r#"null [null, null, 9] null null null {"a": null} 3 false false null none"#,
+        r#"-1 [-1, null, 9] -1 -1 -1 {"a": -1.0} 3 false true int none"#,
+        r#"300 [300, null, 9] 300 300 300 {"a": 300.0} 3 false true int some"#,
+        r#"[0, 1, 2, 3, 4]"#,
+        r#"[1, null]"#,
+        r#"1704164645000"#,
+        r#"{"type": "error", "message": "invalid ISO 8601 datetime: "nonsense""}"#,
+        r#"ms 1000 | 1000 | [1000, 1000] | 1000 | false true"#,
+        r#"err invalid ISO 8601 datetime: "bad" | {"type": "error", "message": "invalid ISO 8601 datetime: "bad""} | [{"type": "error", "message": "invalid ISO 8601 datetime: "bad""}, {"type": "error", "message": "invalid ISO 8601 datetime: "bad""}] | {"type": "error", "message": "invalid ISO 8601 datetime: "bad""} | false false"#,
+        r#"1709510400000"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}

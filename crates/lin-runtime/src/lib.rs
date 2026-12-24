@@ -81,6 +81,7 @@ pub mod math;
 pub mod memory;
 pub mod net;
 pub mod number;
+pub mod pair;
 pub mod path;
 pub mod shared;
 pub mod process;

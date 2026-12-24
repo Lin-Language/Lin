@@ -2006,7 +2006,7 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_decimal_scale",
     "lin_decimal_cmp",
     "lin_decimal_to_string",
-    "lin_decimal_to_int64",
+    "lin_pair_decimal_to_int64",
     "lin_decimal_to_float64",
     "lin_bignum_add",
     "lin_bignum_sub",
@@ -2020,7 +2020,7 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_bignum_cmp",
     "lin_bignum_sign",
     "lin_bignum_to_string",
-    "lin_bignum_to_int64",
+    "lin_pair_bignum_to_int64",
     "lin_bignum_to_float64",
     // `lin_jq_query` (jq.rs) and `lin_yaml_stringify` / `lin_yaml_stringify_all` (yaml.rs) read their input with
     // `tagged_to_json`, which walks the value and only releases the temporaries it made itself

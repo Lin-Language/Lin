@@ -224,7 +224,11 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             for b in bindings {
                 if let Type::Function { params, ret, .. } = &b.ty {
                     if b.valid {
-                        ctx.import_fn_slots.insert(b.slot, (b.name.clone(), params.clone()));
+                        let symbol = match path.as_str() {
+                            "lin-runtime" => super::runtime_ffi::runtime_symbol(&b.name, ret),
+                            _ => b.name.clone(),
+                        };
+                        ctx.import_fn_slots.insert(b.slot, (symbol, params.clone()));
                         if path == "lin-runtime" {
                             let rec = super::runtime_ffi::record_return_target(ret);
                             super::runtime_ffi::check_runtime_decl(&b.name, params.len(), rec.is_some(), *span);

@@ -105,16 +105,16 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     // `make_exec_result` / `lin_box_int64` / `lin_box_int32` of a new value, or `make_error_tagged`
     "lin_process_exec",
     "lin_process_shell",
-    "lin_process_spawn",
-    "lin_process_read_stdout",
+    "lin_pair_process_spawn",
+    "lin_pair_process_read_stdout",
     "lin_http_fetch_with",
     "lin_template_render",
     "lin_template_render_path",
     "lin_box_sumnode",
-    "lin_udp_send_to",
+    "lin_pair_udp_send_to",
     "lin_udp_recv",
     "lin_udp_recv_from",
-    "lin_tcp_send",
+    "lin_pair_tcp_send",
     "lin_tcp_recv",
     "lin_decimal_add",
     "lin_decimal_sub",
@@ -125,7 +125,7 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     "lin_decimal_abs",
     "lin_decimal_round",
     "lin_decimal_set_scale",
-    "lin_decimal_to_int64",
+    "lin_pair_decimal_to_int64",
     "lin_bignum_add",
     "lin_bignum_sub",
     "lin_bignum_mul",
@@ -135,7 +135,7 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     "lin_bignum_modpow",
     "lin_bignum_neg",
     "lin_bignum_abs",
-    "lin_bignum_to_int64",
+    "lin_pair_bignum_to_int64",
 ];
 
 /// Can a value of this type BE a `TaggedVal` shell? Only a boxed union / `AnyVal` can; a string, array, record or

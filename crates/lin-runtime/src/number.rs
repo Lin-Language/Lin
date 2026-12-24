@@ -1,4 +1,12 @@
+use crate::pair::Nullable;
 use crate::string::LinString;
+
+/// `st.trim().parse()`, with the trim run only for a text that does not parse as it stands. A float
+/// with whitespace around it never does, so the value is the same either way.
+#[inline(always)]
+fn parse_trimmed<T: std::str::FromStr>(st: &str) -> Result<T, T::Err> {
+    st.parse::<T>().or_else(|_| st.trim().parse::<T>())
+}
 
 /// Value of an all-ASCII-digit byte string of 1..=18 digits (no sign, no whitespace), which is the
 /// overwhelmingly common input and cannot overflow `u64`/`i64`. Anything else returns `None` and takes
@@ -45,7 +53,7 @@ pub extern "C-unwind" fn lin_parse_int32_range(s: *const LinString, start: i32, 
 }
 
 fn parse_f64(st: &str) -> f64 {
-    st.trim().parse::<f64>().unwrap_or(0.0)
+    parse_trimmed::<f64>(st).unwrap_or(0.0)
 }
 
 #[no_mangle]
@@ -195,31 +203,27 @@ pub extern "C" fn lin_f64_from_bits(u: u64) -> f64 {
     f64::from_bits(u)
 }
 
-/// Single-pass `tryParseInt32`: validate + parse `s` in ONE scan, returning a boxed `Int32 | Null`
-/// TaggedVal (a null pointer is the `Null` arm; a small int routes through the immortal box cache).
+/// Single-pass `tryParseInt32`: validate + parse `s` in ONE scan, returning `Int32 | Null`.
 /// Replaces the `if lin_is_int32(s) then lin_parse_int32(s)` two-scan idiom in std/number.
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_try_parse_int32(s: *const LinString) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_pair_try_parse_int32(s: *const LinString) -> Nullable {
     if let Some(v) = digits_of(s) {
         if v <= i32::MAX as u64 {
-            return crate::tagged::lin_box_int32(v as i32);
+            return Nullable::some(v);
         }
     }
-    let st = (*s).as_str();
-    match st.trim().parse::<i32>() {
-        Ok(n) => crate::tagged::lin_box_int32(n),
-        Err(_) => std::ptr::null_mut(),
+    match (*s).as_str().trim().parse::<i32>() {
+        Ok(n) => Nullable::some(n as i64 as u64),
+        Err(_) => Nullable::NULL,
     }
 }
 
-/// Single-pass `tryParseFloat64`: validate + parse in ONE scan, returning a boxed `Float64 | Null`
-/// (null pointer = `Null`). Replaces the `lin_is_float64` + `lin_parse_float64` two-scan idiom.
+/// Single-pass `tryParseFloat64`: validate + parse in ONE scan, returning `Float64 | Null`. Replaces the `lin_is_float64` + `lin_parse_float64` two-scan idiom.
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_try_parse_float64(s: *const LinString) -> *mut u8 {
-    let st = (*s).as_str();
-    match st.trim().parse::<f64>() {
-        Ok(f) => crate::tagged::lin_box_float64(f),
-        Err(_) => std::ptr::null_mut(),
+pub unsafe extern "C-unwind" fn lin_pair_try_parse_float64(s: *const LinString) -> Nullable {
+    match parse_trimmed::<f64>((*s).as_str()) {
+        Ok(f) => Nullable::some(f.to_bits()),
+        Err(_) => Nullable::NULL,
     }
 }
 
@@ -273,7 +277,7 @@ fn parse_i64(st: &str) -> i64 {
 }
 
 fn parse_f32(st: &str) -> f32 {
-    st.trim().parse::<f32>().unwrap_or(0.0)
+    parse_trimmed::<f32>(st).unwrap_or(0.0)
 }
 
 /// Each `lin_parse_<ty>` takes a string; its `_range` twin parses the codepoint substring
@@ -302,60 +306,56 @@ parse_fns! {
 }
 
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_try_parse_uint8(s: *const LinString) -> *mut u8 {
-    let st = (*s).as_str();
-    match st.trim().parse::<u8>() {
-        Ok(n) => crate::tagged::lin_box_int32(n as i32),
-        Err(_) => std::ptr::null_mut(),
+pub unsafe extern "C-unwind" fn lin_pair_try_parse_uint8(s: *const LinString) -> Nullable {
+    match (*s).as_str().trim().parse::<u8>() {
+        Ok(n) => Nullable::some(n as u64),
+        Err(_) => Nullable::NULL,
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_try_parse_uint16(s: *const LinString) -> *mut u8 {
-    let st = (*s).as_str();
-    match st.trim().parse::<u16>() {
-        Ok(n) => crate::tagged::lin_box_int32(n as i32),
-        Err(_) => std::ptr::null_mut(),
+pub unsafe extern "C-unwind" fn lin_pair_try_parse_uint16(s: *const LinString) -> Nullable {
+    match (*s).as_str().trim().parse::<u16>() {
+        Ok(n) => Nullable::some(n as u64),
+        Err(_) => Nullable::NULL,
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_try_parse_uint32(s: *const LinString) -> *mut u8 {
-    let st = (*s).as_str();
-    match st.trim().parse::<u32>() {
-        // UInt32 values that fit in i32 range use the int32 box; larger values use int64.
-        Ok(n) => crate::tagged::lin_box_int64(n as i64),
-        Err(_) => std::ptr::null_mut(),
+pub unsafe extern "C-unwind" fn lin_pair_try_parse_uint32(s: *const LinString) -> Nullable {
+    match (*s).as_str().trim().parse::<u32>() {
+        Ok(n) => Nullable::some(n as u64),
+        Err(_) => Nullable::NULL,
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_try_parse_uint64(s: *const LinString) -> *mut u8 {
-    let st = (*s).as_str();
-    match st.trim().parse::<u64>() {
-        Ok(n) => crate::tagged::lin_box_uint64(n),
-        Err(_) => std::ptr::null_mut(),
-    }
-}
-
-#[no_mangle]
-pub unsafe extern "C-unwind" fn lin_try_parse_int64(s: *const LinString) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_pair_try_parse_uint64(s: *const LinString) -> Nullable {
     if let Some(v) = digits_of(s) {
-        return crate::tagged::lin_box_int64(v as i64);
+        return Nullable::some(v);
     }
-    let st = (*s).as_str();
-    match st.trim().parse::<i64>() {
-        Ok(n) => crate::tagged::lin_box_int64(n),
-        Err(_) => std::ptr::null_mut(),
+    match (*s).as_str().trim().parse::<u64>() {
+        Ok(n) => Nullable::some(n),
+        Err(_) => Nullable::NULL,
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_try_parse_float32(s: *const LinString) -> *mut u8 {
-    let st = (*s).as_str();
-    match st.trim().parse::<f32>() {
-        Ok(f) => crate::tagged::lin_box_float64(f as f64),
-        Err(_) => std::ptr::null_mut(),
+pub unsafe extern "C-unwind" fn lin_pair_try_parse_int64(s: *const LinString) -> Nullable {
+    if let Some(v) = digits_of(s) {
+        return Nullable::some(v);
+    }
+    match (*s).as_str().trim().parse::<i64>() {
+        Ok(n) => Nullable::some(n as u64),
+        Err(_) => Nullable::NULL,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_pair_try_parse_float32(s: *const LinString) -> Nullable {
+    match parse_trimmed::<f32>((*s).as_str()) {
+        Ok(f) => Nullable::some((f as f64).to_bits()),
+        Err(_) => Nullable::NULL,
     }
 }
 

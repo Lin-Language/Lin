@@ -94,6 +94,16 @@ pub(crate) fn check_runtime_decl(name: &str, declared_args: usize, takes_descs: 
     }
 }
 
+/// The symbol a `lin-runtime` decl links to: one declared with a result that has a register form
+/// is defined by the runtime as `lin_pair_*`, returning that form.
+pub(crate) fn runtime_symbol(name: &str, ret: &Type) -> String {
+    let pair = crate::repr::flat_nullable_scalar(ret).is_some() || crate::flat_box::flat_box_scalar(ret).is_some();
+    match name.strip_prefix("lin_") {
+        Some(rest) if pair => format!("lin_pair_{rest}"),
+        _ => name.to_string(),
+    }
+}
+
 /// A converted decl (one in `runtime_record_ret_slots`) reached other than by a direct, complete
 /// call: its hidden descriptor args would be missing, so the runtime would read garbage. Report it
 /// as a lowering error (no stdlib code does this; it guards future wrappers).

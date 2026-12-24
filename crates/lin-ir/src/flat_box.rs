@@ -38,7 +38,7 @@ fn is_object(t: &Type) -> bool {
 fn callee_has_lin_abi(callee: &CallTarget) -> bool {
     match callee {
         CallTarget::Direct(_) => true,
-        CallTarget::Named(n) => !n.starts_with("lin_"),
+        CallTarget::Named(n) => crate::repr::has_pair_abi(n),
         CallTarget::Indirect(_) => false,
     }
 }
