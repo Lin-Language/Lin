@@ -99,7 +99,7 @@ impl<'ctx> Codegen<'ctx> {
         let tagged = if Self::field_slot(fty).is_tagged() {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            format!("{}", fty).hash(&mut h);
+            format!("{}", fty.by_name()).hash(&mut h);
             format!("~{:x}", h.finish())
         } else {
             String::new()
@@ -3448,7 +3448,7 @@ impl<'ctx> Codegen<'ctx> {
     /// target and every read would fall to the slow materialise-and-reproject path (#429).
     /// `erase_lambda_sets` already strips those names (it is what the monomorphization key uses).
     fn sum_layout_key(sum_ty: &Type) -> String {
-        format!("{:?}", sum_ty.erase_lambda_sets())
+        format!("{:?}", sum_ty.by_name().erase_lambda_sets())
     }
 
     pub(crate) fn sum_layout_hash(sum_ty: &Type) -> u64 {

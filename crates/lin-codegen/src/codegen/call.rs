@@ -1001,7 +1001,7 @@ impl<'ctx> Codegen<'ctx> {
 
     fn closure_sig_key(t: &Type) -> String {
         match Self::sealed_fields(t) {
-            Some(f) => format!("{{{}}}", f.iter().map(|(k, ft)| format!("{k}:{}", Self::closure_sig_key(ft))).collect::<Vec<_>>().join(",")),
+            Some(f) => format!("{{{}}}", f.iter().map(|(k, ft)| format!("{k}:{}", Self::closure_sig_key(&ft.by_name()))).collect::<Vec<_>>().join(",")),
             None => format!("{:?}", if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() }),
         }
     }

@@ -979,12 +979,12 @@ impl Type {
             let chosen = if others.is_empty() {
                 first
             } else {
-                let key = x.order_free_hash();
+                let key = x.by_name().order_free_hash();
                 std::iter::once(i)
                     .filter(|&j| j == first || others.contains(&j))
                     .chain(std::iter::once(first))
                     .chain(others.iter().copied())
-                    .find(|&j| ys[j].order_free_hash() == key)
+                    .find(|&j| ys[j].by_name().order_free_hash() == key)
                     .unwrap_or(first)
             };
             taken[chosen] = true;
