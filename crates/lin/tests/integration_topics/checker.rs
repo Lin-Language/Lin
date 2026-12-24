@@ -6535,6 +6535,50 @@ val f = (x: R | { "c": Int32 }): String =>
     assert!(!ok && errors.contains("Argument 1 has type R | {"), "{errors}");
 }
 
+const NARROWED_ANYVAL: &str = r#"import { print } from "std/io"
+type P = { "k": "p", "n": Int32, "in": { "s": String } }
+val x: AnyVal = { "k": "p", "n": 1, "in": { "s": "a" } }
+val other: AnyVal = x
+"#;
+
+/// #1302: a write through any `AnyVal` name that may not fit what a test proved of an `AnyVal`
+/// ends the narrowing, and the error for a later use names the write.
+#[test]
+fn test_a_write_that_does_not_fit_ends_an_anyval_narrowing() {
+    for write in ["other[\"n\"] = \"zz\"", "x[\"n\"] = null", "x[\"k\"] = \"zz\"", "other[\"in\"][\"s\"] = 5"] {
+        for body in [
+            format!("if x is P then\n  {write}\n  val y: P = x\n  print(y)\n"),
+            format!("match x\n  is P =>\n    {write}\n    val y: P = x\n    print(y)\n  else => print(0)\n"),
+        ] {
+            // Inside the arm `x` is a `P`, so a write through `x` is checked against `P` itself.
+            if body.starts_with("match") && write.starts_with("x[") {
+                continue;
+            }
+            let (ok, errors) = check_source(&format!("{NARROWED_ANYVAL}{body}"));
+            assert!(!ok && errors.contains("Expected type P, got AnyVal"), "{body}\n{errors}");
+        }
+    }
+    let (ok, errors) = check_source(&format!("{NARROWED_ANYVAL}if x is P then\n  other[\"n\"] = \"zz\"\n  val y: P = x\n  print(y)\n"));
+    assert!(!ok && errors.contains("the earlier check no longer holds"), "{errors}");
+}
+
+#[test]
+fn test_a_write_that_fits_keeps_an_anyval_narrowing() {
+    let out = run(&format!(
+        r#"{NARROWED_ANYVAL}if x is P then
+  other["n"] = 2
+  other["extra"] = "zz"
+  val y: P = x
+  print(y["n"])
+if x is P then
+  val y: P = x
+  other["n"] = "zz"
+  print(y["n"])
+"#
+    ));
+    assert_eq!(out, ["2", "2"]);
+}
+
 #[test]
 fn test_two_names_for_one_recursive_record_are_one_type() {
     let out = run(
