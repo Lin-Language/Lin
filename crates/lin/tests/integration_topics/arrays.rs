@@ -12147,8 +12147,8 @@ fn test_resizing_one_list_keeps_the_elision_of_others() {
 }
 
 const SORT_BY_COLUMNS: &str = r#"import { print } from "std/io"
-import { toString, join, length } from "std/string"
-import { sortBy, push } from "std/array"
+import { toString, join } from "std/string"
+import { sortBy, push, length } from "std/array"
 import { range, map, for, take } from "std/iter"
 
 type P = { "id": Int32, "name": String, "age": Int32, "big": Int64, "score": Float64, "done": Boolean, "maybe": Int32 | Null }
@@ -12165,24 +12165,24 @@ val make = (n: Int32): P[] =>
     val maybe: Int32 | Null = if i % 4 == 0 then null else i % 3
     return { "id": i, "name": names[(i * 5) % 6], "age": ages[(i * 3) % 5], "big": big + 9007199254740992, "score": scores[(i * 7) % 6], "done": i % 2 == 0, "maybe": maybe })
 
-val show = (xs: P[]): String => xs.map(p => toString(p.id)).join(",")
+val show = (xs: P[]): String => xs.map(p => toString(p["id"])).join(",")
 
-val byName = (p: P) => [p.name, -p.age]
-val byDone = (p: P) => [!p.done, p.age]
-val byFresh = (p: P) => ["n${toString(p.age % 3)}", p.name]
-val byMixed = (p: P) => [p.big, p.score]
-val byScore = (p: P) => [-p.score, p.id % 3]
-val byMaybe = (p: P) => [p.maybe, p.name]
+val byName = (p: P) => [p["name"], -p["age"]]
+val byDone = (p: P) => [!p["done"], p["age"]]
+val byFresh = (p: P) => ["n${toString(p["age"] % 3)}", p["name"]]
+val byMixed = (p: P) => [p["big"], p["score"]]
+val byScore = (p: P) => [-p["score"], p["id"] % 3]
+val byMaybe = (p: P) => [p["maybe"], p["name"]]
 
 val check = (n: Int32) =>
   val xs = make(n)
-  print("${show(xs.sortBy(p => [p.name, -p.age]))} ${show(xs.sortBy(byName))}")
-  print("${show(xs.sortBy(p => [!p.done, p.age]))} ${show(xs.sortBy(byDone))}")
-  print("${show(xs.sortBy(p => ["n${toString(p.age % 3)}", p.name]))} ${show(xs.sortBy(byFresh))}")
-  print("${show(xs.sortBy(p => [p.big, p.score]))} ${show(xs.sortBy(byMixed))}")
-  print("${show(xs.sortBy(p => [-p.score, p.id % 3]))} ${show(xs.sortBy(byScore))}")
-  print("${show(xs.sortBy(p => [p.maybe, p.name]))} ${show(xs.sortBy(byMaybe))}")
-  print("${show(xs.sortBy(p => [p.name, -p.age]).take(2))} ${show(xs.sortBy(byName).take(2))}")
+  print("${show(xs.sortBy(p => [p["name"], -p["age"]]))} ${show(xs.sortBy(byName))}")
+  print("${show(xs.sortBy(p => [!p["done"], p["age"]]))} ${show(xs.sortBy(byDone))}")
+  print("${show(xs.sortBy(p => ["n${toString(p["age"] % 3)}", p["name"]]))} ${show(xs.sortBy(byFresh))}")
+  print("${show(xs.sortBy(p => [p["big"], p["score"]]))} ${show(xs.sortBy(byMixed))}")
+  print("${show(xs.sortBy(p => [-p["score"], p["id"] % 3]))} ${show(xs.sortBy(byScore))}")
+  print("${show(xs.sortBy(p => [p["maybe"], p["name"]]))} ${show(xs.sortBy(byMaybe))}")
+  print("${show(xs.sortBy(p => [p["name"], -p["age"]]).take(2))} ${show(xs.sortBy(byName).take(2))}")
 
 check(0)
 check(1)
@@ -12192,11 +12192,11 @@ var calls: Int32 = 0
 val writes = make(8)
 val order = writes.sortBy(p =>
   calls = calls + 1
-  print("key ${toString(p.id)}")
-  val before = p.name
-  p["name"] = "w${toString(7 - p.id)}"
-  writes[(p.id + 1) % 8] = writes[p.id]
-  return [before, p.name])
+  print("key ${toString(p["id"])}")
+  val before = p["name"]
+  p["name"] = "w${toString(7 - p["id"])}"
+  writes[(p["id"] + 1) % 8] = writes[p["id"]]
+  return [before, p["name"]])
 print("${toString(calls)} ${show(order)} ${show(writes)}")
 "#;
 

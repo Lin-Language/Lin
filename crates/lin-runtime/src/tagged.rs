@@ -1290,6 +1290,23 @@ impl<'a> Column<'a> {
         }
     }
 
+    /// A number for each part that orders as the parts do, and whether equal numbers mean equal
+    /// parts. `None` for a column with no such number.
+    fn heads(&self) -> Option<(Vec<u64>, bool)> {
+        const SIGN: u64 = 1 << 63;
+        match self {
+            Column::Int32(k) => Some((k.iter().map(|&v| v as i64 as u64 ^ SIGN).collect(), true)),
+            Column::Int64(k) => Some((k.iter().map(|&v| v as u64 ^ SIGN).collect(), true)),
+            Column::Float64(k) => Some((k.iter().map(|&v| float_head(v)).collect(), true)),
+            Column::Text(k) => Some((k.iter().map(|t| t.head).collect(), false)),
+            Column::Tagged(k) => k
+                .iter()
+                .map(|v| (v.tag == TAG_BOOL).then_some(u64::from(v.payload & 0xFF != 0)))
+                .collect::<Option<Vec<_>>>()
+                .map(|heads| (heads, true)),
+        }
+    }
+
     /// As `lin_tagged_sort_cmp` orders the two parts.
     #[inline]
     fn cmp(&self, a: usize, b: usize) -> std::cmp::Ordering {
@@ -1309,6 +1326,48 @@ impl<'a> Column<'a> {
     }
 }
 
+/// A float's bits, ordered as `sort_cmp_floats` orders the floats.
+fn float_head(v: f64) -> u64 {
+    if v.is_nan() {
+        return u64::MAX;
+    }
+    let bits = if v == 0.0 { 0 } else { v.to_bits() };
+    if bits >> 63 == 0 {
+        bits | 1 << 63
+    } else {
+        !bits
+    }
+}
+
+/// The positions `0..n` in key order, ties by position, all of them or the first `part`. Each position
+/// is sorted beside a number from its first column, which decides most comparisons.
+unsafe fn order_columns(columns: &[Column], n: usize, part: usize) -> Vec<u32> {
+    let (heads, exact) = columns.first().and_then(Column::heads).unwrap_or_else(|| (vec![0; n], false));
+    let rest = &columns[usize::from(exact).min(columns.len())..];
+    let cmp = |a: &(u64, u32), b: &(u64, u32)| {
+        if a.0 != b.0 {
+            return a.0.cmp(&b.0);
+        }
+        for column in rest {
+            let order = column.cmp(a.1 as usize, b.1 as usize);
+            if order.is_ne() {
+                return order;
+            }
+        }
+        std::cmp::Ordering::Equal
+    };
+    let mut keyed: Vec<(u64, u32)> = heads.into_iter().zip(0..n as u32).collect();
+    if part < n {
+        let total = |a: &(u64, u32), b: &(u64, u32)| cmp(a, b).then(a.1.cmp(&b.1));
+        keyed.select_nth_unstable_by(part, total);
+        keyed.truncate(part);
+        keyed.sort_unstable_by(total);
+    } else {
+        keyed.sort_by(cmp);
+    }
+    keyed.into_iter().map(|(_, i)| i).collect()
+}
+
 /// `lin_sort_perm_first` of keys held as one list per part. `elements` is the length of the list being
 /// sorted: a key function that removed elements leaves indexes that must still fault.
 #[no_mangle]
@@ -1325,20 +1384,9 @@ pub unsafe extern "C-unwind" fn lin_sort_columns(
         crate::fault::runtime_fault("sortBy: too many elements to sort");
     }
     let parts: Vec<Column> = parts.into_iter().map(|p| Column::new(p, n)).collect();
-    let cmp = |a: usize, b: usize| {
-        parts.iter().map(|c| c.cmp(a, b)).find(|o| o.is_ne()).unwrap_or(std::cmp::Ordering::Equal)
-    };
     let part = if count >= 0 && (count as usize) < n / 4 && (elements as usize) >= n { count as usize } else { n };
     // `sort_by` may panic on a comparator that is not a total order; a panic must not cross the C ABI.
-    let order = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if part < n {
-            first_in_order(n, part, &cmp)
-        } else {
-            let mut order: Vec<u32> = (0..n as u32).collect();
-            order.sort_by(|&a, &b| cmp(a as usize, b as usize));
-            order
-        }
-    }));
+    let order = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| order_columns(&parts, n, part)));
     let Ok(order) = order else { crate::fault::runtime_fault("sortBy: keys are not totally ordered") };
     let out = crate::array::lin_flat_array_alloc_i32(order.len() as u64);
     for i in order {
@@ -2749,6 +2797,16 @@ mod sort_order_tests {
                 lin_flat_array_push_f64(a, k);
             }
             assert_eq!(perm(a), vec![6, 2, 3, 0, 4, 1, 5]);
+        }
+    }
+
+    #[test]
+    fn float_heads_order_as_the_floats() {
+        let floats = [f64::NEG_INFINITY, -1.5, -0.0, 0.0, f64::MIN_POSITIVE, 1.5, f64::INFINITY, f64::NAN, -f64::NAN];
+        for a in floats {
+            for b in floats {
+                assert_eq!(float_head(a).cmp(&float_head(b)), sort_cmp_floats(a, b), "{a} {b}");
+            }
         }
     }
 

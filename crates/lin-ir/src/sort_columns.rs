@@ -118,13 +118,22 @@ fn column_type(list: &Type, index: usize, part: &Type) -> Option<Type> {
     let column = match held {
         // Each part keeps the type it has.
         _ if held.is_any_val() => part,
-        Type::Union(members) if members.contains(part) => held,
+        // Boxed as it is into a union's list, so a column of its own type orders the same.
+        Type::Union(members) if members.contains(part) => part,
         Type::Union(_) => return None,
         // Converted on the way into the list, so converted on the way into the column.
         _ if held == part || (held.is_numeric() && part.is_numeric()) => held,
         _ => return None,
     };
     is_column_type(column).then(|| column.clone())
+}
+
+/// A part without the boxing into its list's union.
+fn unboxed(part: &TypedExpr) -> &TypedExpr {
+    match part {
+        TypedExpr::Coerce { expr, from, to: Type::Union(members), .. } if members.contains(from) => expr,
+        other => other,
+    }
 }
 
 /// The key list at the end of a key function's body.
@@ -165,7 +174,7 @@ fn columns_of(expr: &mut TypedExpr, facts: &Facts) -> Option<Vec<Type>> {
     if elements.is_empty() || !spreads.is_empty() {
         return None;
     }
-    elements.iter().enumerate().map(|(i, e)| column_type(ty, i, &e.ty())).collect()
+    elements.iter().enumerate().map(|(i, e)| column_type(ty, i, &unboxed(e).ty())).collect()
 }
 
 /// Replace the key list by one push per column, and call the column sort.
@@ -185,6 +194,7 @@ fn split(call: &mut TypedExpr, columns: Vec<Type>, facts: &mut Facts) {
     let tail = take_tail(body, &mut statements);
     let TypedExpr::MakeArray { elements, .. } = tail else { return };
     for ((element, ty), slot) in elements.into_iter().zip(&columns).zip(&parts) {
+        let element = unboxed(&element).clone();
         let from = element.ty();
         let value = if from == *ty {
             element
