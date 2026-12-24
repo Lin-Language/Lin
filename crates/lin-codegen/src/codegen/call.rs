@@ -1219,6 +1219,125 @@ impl<'ctx> Codegen<'ctx> {
         self.closure_sig_id(params, ret)
     }
 
+    /// Call a closure through the boxed ABI, `(env, TaggedVal*...) -> TaggedVal*`, and take the result
+    /// as `ret_ty`.
+    pub(crate) fn boxed_closure_call(
+        &mut self,
+        fn_ptr: PointerValue<'ctx>,
+        env_ptr: BasicValueEnum<'ctx>,
+        arg_vals: &[BasicMetadataValueEnum<'ctx>],
+        arg_tys: &[Type],
+        callee_ty: &Type,
+        ret_ty: &Type,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        // Uniform boxed closure-call ABI: env_ptr + one boxed
+        // TaggedVal* (ptr) per argument. EVERY function value
+        // (capture-less named fn, capturing closure, partial
+        // application) is stored as a boxed-ABI wrapper that
+        // declares all params `ptr` and unboxes them, so each
+        // arg MUST arrive boxed. The IR only boxes args up to
+        // the value's *declared* arity (an opaque `Function`
+        // declares ONE param), so a multi-arg call through such
+        // a value reaches here with later args still concrete —
+        // box them so the all-ptr wrapper ABI agrees (otherwise
+        // raw bits are reinterpreted as a ptr → garbage /
+        // misaligned deref — the wrapper-ABI bug). Already-boxed
+        // union/AnyVal args pass through (no double-box).
+        let mut fn_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
+        let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
+        let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
+        let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
+        for (ai, (av, arg_ty)) in arg_vals.iter().zip(arg_tys).enumerate() {
+            let boxed = self.box_arg_for_closure_abi(*av, arg_ty, Self::closure_param_ty(callee_ty, ai));
+            if Self::is_scalar_boxed_by_abi(arg_ty) { scalar_arg_shells.push(boxed); }
+            else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(arg_ty) { owned_arg_boxes.push(boxed); }
+            fn_param_types.push(ptr_ty.into());
+            call_args.push(boxed.into());
+        }
+        // Closures use the uniform boxed ABI (return ptr,
+        // except void). Call with ptr return, then unbox to ret_ty.
+        let returns_void = matches!(ret_ty, Type::Null | Type::Never);
+        let fn_ty = if returns_void {
+            self.context.void_type().fn_type(&fn_param_types, false)
+        } else {
+            ptr_ty.fn_type(&fn_param_types, false)
+        };
+        let call = self.with_arg_boxes_unwind(&scalar_arg_shells, &owned_arg_boxes, |cg| cg.builder.indirect_call(fn_ty, fn_ptr, &call_args, "ir_ind"));
+        if returns_void {
+            self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
+            self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
+            ptr_ty.const_null().into()
+        } else {
+            let boxed = call.try_as_basic_value().unwrap_basic();
+            self.free_arg_shells_if_distinct(&scalar_arg_shells, boxed);
+            self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, boxed);
+            if Self::is_union_type(ret_ty) { boxed }
+            else {
+                let r = self.unbox_tagged_val_to_type(boxed, ret_ty);
+                self.free_indirect_ret_shell(boxed, ret_ty);
+                r
+            }
+        }
+    }
+
+    /// [`Self::boxed_closure_call`] of the closure at `cls`, as a call of a cold function.
+    pub(crate) fn outlined_boxed_closure_call(
+        &mut self,
+        cls: PointerValue<'ctx>,
+        arg_vals: &[BasicMetadataValueEnum<'ctx>],
+        arg_tys: &[Type],
+        callee_ty: &Type,
+        ret_ty: &Type,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let key = format!("{callee_ty:?}|{arg_tys:?}|{ret_ty:?}");
+        let helper = match self.boxed_closure_calls.get(&key) {
+            Some(f) => *f,
+            None => {
+                let mut tys: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
+                tys.extend(arg_vals.iter().filter_map(|a| Self::metadata_value_type(a)).map(BasicMetadataTypeEnum::from));
+                let returns_void = matches!(ret_ty, Type::Null | Type::Never);
+                let fn_ty = if returns_void {
+                    self.context.void_type().fn_type(&tys, false)
+                } else {
+                    self.llvm_type(ret_ty).fn_type(&tys, false)
+                };
+                let name = format!("__cls_boxed_{}", self.boxed_closure_calls.len());
+                let f = self.module.add_function(&name, fn_ty, Some(inkwell::module::Linkage::Internal));
+                self.mark_user_fn_nounwind(f);
+                self.add_fn_attrs(f, &["noinline", "cold"]);
+                let saved_block = self.builder.get_insert_block();
+                let saved_dbg = self.enter_helper_fn_dbg();
+                let entry = self.context.append_basic_block(f, "entry");
+                self.builder.position_at_end(entry);
+                let cls_ty = self.closure_struct_type();
+                let cls_arg = f.get_first_param().unwrap().into_pointer_value();
+                let fn_gep = self.builder.struct_gep(cls_ty, cls_arg, 2, "fp");
+                let fn_ptr = self.builder.load(ptr_ty, fn_gep, "fnp").into_pointer_value();
+                let env_gep = self.builder.struct_gep(cls_ty, cls_arg, 3, "ep");
+                let env_ptr = self.builder.load(ptr_ty, env_gep, "envp");
+                let params: Vec<BasicMetadataValueEnum> = f.get_param_iter().skip(1).map(Into::into).collect();
+                let result = self.boxed_closure_call(fn_ptr, env_ptr, &params, arg_tys, callee_ty, ret_ty);
+                if returns_void {
+                    self.builder.r#return(None);
+                } else {
+                    self.builder.r#return(Some(&result));
+                }
+                if let Some(sb) = saved_block {
+                    self.builder.position_at_end(sb);
+                }
+                self.leave_helper_fn_dbg(saved_dbg);
+                self.boxed_closure_calls.insert(key, f);
+                f
+            }
+        };
+        let mut args: Vec<BasicMetadataValueEnum> = vec![cls.into()];
+        args.extend_from_slice(arg_vals);
+        let call = self.builder.call(helper, &args, "boxed_call");
+        call.try_as_basic_value().basic().unwrap_or_else(|| ptr_ty.const_null().into())
+    }
+
     /// Store the capture-descriptor pointer at closure offset 40 (`lin_closure_release` reads it
     /// to release owning captures). `desc` is null when the closure has no owning captures.
     pub(crate) fn store_capture_descriptor(&mut self, cls_mem: PointerValue<'ctx>, desc: PointerValue<'ctx>) {
