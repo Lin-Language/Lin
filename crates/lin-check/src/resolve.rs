@@ -25,6 +25,16 @@ pub fn resolve_type_spanned(
     resolve_type_inner(type_expr, env, &mut std::collections::HashSet::new())
 }
 
+/// [`resolve_type_spanned`] inside the declarations named by `visiting`, which stay `Named`.
+pub(crate) fn resolve_type_spanned_within(
+    type_expr: &TypeExpr,
+    env: &TypeEnv,
+    visiting: &mut std::collections::HashSet<String>,
+) -> Result<Type, (Span, String, Option<String>)> {
+    start_expansion(env);
+    resolve_type_inner(type_expr, env, visiting)
+}
+
 /// Most type nodes one expansion may unfold (COMPILER.md § Type size limit).
 pub(crate) const TYPE_SIZE_LIMIT: usize = 1_000_000;
 
@@ -678,7 +688,7 @@ fn resolve_named_cycle(
                 if decl.params.is_empty() {
                     visiting.insert(name.to_string());
                     visiting.insert(key.clone());
-                    let expanded = expand_named_body(&decl.body.clone(), env, visiting)?;
+                    let expanded = expand_named_body(&decl.unfolds_from().clone(), env, visiting)?;
                     visiting.remove(name);
                     visiting.remove(&key);
                     // PERFORMANCE.md § Nullable sums / #163: remember which discriminants the alias really has, so
