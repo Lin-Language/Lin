@@ -40,7 +40,7 @@ impl Checker {
             _ => return None,
         };
         let members: Vec<Type> = all.iter().map(resolved).filter(|m| selects(m)).collect();
-        if members.iter().any(|m| self.same_spelled_out(m, &target, &mut Vec::new())) {
+        if members.iter().any(|m| self.same_spelled_out(m, &target)) {
             return None;
         }
         let tag_differs = |m: &Type| {
@@ -318,7 +318,7 @@ impl Checker {
         let (held, want) = (held.get(field)?, wanted.get(field)?);
         let narrower = resolved(want);
         let scalar = narrower.is_numeric() || matches!(narrower, Type::Bool | Type::Str | Type::StrLit(_) | Type::IntLit(_));
-        (self.same_spelled_out(held, want, &mut Vec::new()) || (scalar && !written)).then(|| (held.clone(), want.clone()))
+        (self.same_spelled_out(held, want) || (scalar && !written)).then(|| (held.clone(), want.clone()))
     }
 
     fn field_in_place(&self, copy: &NarrowCopy, field: &str, written: bool) -> bool {
