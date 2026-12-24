@@ -936,6 +936,28 @@ unsafe fn write_parts(mut dst: *mut u8, kinds: *const u8, vals: *const u64, slot
     }
 }
 
+/// The length of `n`'s decimal form, for generated code that appends it.
+#[no_mangle]
+pub extern "C" fn lin_dec_len_u64(n: u64) -> u64 {
+    dec_len_u64(n) as u64
+}
+
+#[no_mangle]
+pub extern "C" fn lin_dec_len_i64(n: i64) -> u64 {
+    dec_len_i64(n) as u64
+}
+
+/// Write the `len`-byte decimal form of `n` at `dst`, `len` being its `lin_dec_len_*`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_dec_write_u64(dst: *mut u8, len: u64, n: u64) {
+    write_u64_at(dst, len as usize, n)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_dec_write_i64(dst: *mut u8, len: u64, n: i64) {
+    write_i64_at(dst, len as usize, n)
+}
+
 /// Concatenate `n` typed parts in a single allocation. `kinds[i]` is a `PART_*` tag and `vals[i]`
 /// the part's raw 64 bits: a borrowed `*const LinString`, an `i64`/`u64`, `f64` bits, `f32` bits
 /// in the low half, or a bool. Scalars render exactly as their `toString`.
