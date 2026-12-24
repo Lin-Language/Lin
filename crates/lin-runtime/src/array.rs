@@ -1076,11 +1076,12 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_get_ptr(arr: *const LinArra
     *slot
 }
 
-/// The slot holding element `idx` of a pointer-backed record list, or null for any other list or
-/// an index outside it.
+/// The slot holding element `idx` of a pointer-backed record list that may be written, or null for
+/// any other list or an index outside it.
 #[no_mangle]
 pub unsafe extern "C" fn lin_record_list_slot(arr: *const LinArray, idx: i64) -> *const *mut u8 {
-    if arr.is_null() || (*arr).elem_tag != SEALED_PTR_ARRAY_TAG || idx < 0 || idx >= (*arr).len as i64 {
+    let writable = !arr.is_null() && (*arr).elem_tag == SEALED_PTR_ARRAY_TAG && (*arr)._pad3[2] & !FIXED_LENGTH == 0;
+    if !writable || idx < 0 || idx >= (*arr).len as i64 {
         return std::ptr::null();
     }
     ((*arr).data as *const *mut u8).add(idx as usize)

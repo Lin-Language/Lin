@@ -133,9 +133,10 @@ pub(crate) fn plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Reuse> {
     out
 }
 
-/// A record literal that may be written into `source`, a record its fields are read from.
+/// A record literal that may be written into a record that dies at this build.
 pub(crate) struct RecordReuse {
-    pub(crate) source: lir::Temp,
+    /// A record the fields are read from; `None` for the one the result replaces in its list.
+    pub(crate) source: Option<lir::Temp>,
     pub(crate) reuse: Reuse,
     /// Fields that are given the value they already hold.
     pub(crate) unchanged: HashSet<String>,
@@ -147,9 +148,23 @@ fn is_scalar(ty: Option<&Type>) -> bool {
     ty.is_some_and(|t| t.is_numeric() || matches!(t, Type::Bool | Type::Null))
 }
 
+/// The result of a field read straight out of a list element.
+fn element_read(ins: &Instruction) -> Option<lir::Temp> {
+    match ins {
+        Instruction::SealedArrayFieldGet { dst, .. } | Instruction::BoxedArrayFieldGet { dst, .. } => Some(*dst),
+        _ => None,
+    }
+}
+
 /// Every heap value that may point into the record `reach` names: its fields, and theirs.
-fn views_of(func: &lir::LinFunction, reach: &HashSet<lir::Temp>) -> HashSet<lir::Temp> {
-    let mut views = HashSet::new();
+fn views_of(func: &lir::LinFunction, reach: &HashSet<lir::Temp>, elements: bool) -> HashSet<lir::Temp> {
+    let mut views: HashSet<lir::Temp> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| element_read(i).filter(|_| elements))
+        .filter(|dst| !is_scalar(func.temp_types.get(dst)))
+        .collect();
     loop {
         let before = views.len();
         for ins in func.blocks.iter().flat_map(|b| &b.instructions) {
@@ -189,7 +204,8 @@ pub(crate) fn record_plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Record
             _ => None,
         })
         .collect();
-    if reads.is_empty() {
+    let element_reads: HashSet<lir::Temp> = func.blocks.iter().flat_map(|b| &b.instructions).filter_map(element_read).collect();
+    if reads.is_empty() && element_reads.is_empty() {
         return out;
     }
     let source: HashMap<lir::Temp, lir::Temp> = func.blocks.iter().flat_map(|b| &b.instructions).filter_map(alias_step).collect();
@@ -201,31 +217,44 @@ pub(crate) fn record_plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Record
                 continue;
             }
             let Type::Object { fields: layout, .. } = ty else { continue };
-            let Some((x, _)) = fields.iter().filter_map(|(_, t)| reads.get(t)).find(|(x, _)| {
+            let record = fields.iter().filter_map(|(_, t)| reads.get(t)).map(|(x, _)| *x).find(|x| {
                 func.repr_of(*x).is_packed_pointer()
                     && matches!(func.temp_types.get(x), Some(Type::Object { fields: of, .. }) if Type::same_layout(of, layout))
-            }) else {
-                continue;
-            };
-            let x = *x;
-            let ty = func.temp_types.get(&x);
-            let same = |t: lir::Temp| func.temp_types.get(&t) == ty;
-            let root = root_of(x, &source, same);
-            let origin = root_of(x, &source, |_| true);
-            let members = members_of(func, root, same);
+            });
             let mut joins = HashSet::new();
-            let (releases, slot) = follow(func, block, at + 1, *dst, &members, &mut joins, |t| Some(t) == ty);
-            let accumulator = match slot {
-                None => releases > 0,
-                Some(Slot::BoxCell(_) | Slot::BoxGlobal(_) | Slot::MapEntry { .. }) => false,
-                Some(Slot::TailParam(_) | Slot::Element { .. }) => true,
-                Some(_) => !func.params.iter().any(|(t, _)| *t == root),
+            let (releases, slot, reach) = match record {
+                Some(x) => {
+                    let ty = func.temp_types.get(&x);
+                    let same = |t: lir::Temp| func.temp_types.get(&t) == ty;
+                    let root = root_of(x, &source, same);
+                    let origin = root_of(x, &source, |_| true);
+                    let members = members_of(func, root, same);
+                    let (releases, slot) = follow(func, block, at + 1, *dst, &members, &mut joins, |t| Some(t) == ty);
+                    let accumulator = match slot {
+                        None => releases > 0,
+                        Some(Slot::BoxCell(_) | Slot::BoxGlobal(_) | Slot::MapEntry { .. }) => false,
+                        Some(Slot::TailParam(_) | Slot::Element { .. }) => true,
+                        Some(_) => !func.params.iter().any(|(t, _)| *t == root),
+                    };
+                    if !accumulator {
+                        continue;
+                    }
+                    (releases, slot, reach_of(func, origin, &joins))
+                }
+                // Reading an element's fields takes no record out of the list, so the one the result
+                // overwrites is looked for in the list.
+                None => {
+                    if !fields.iter().any(|(_, t)| element_reads.contains(t)) {
+                        continue;
+                    }
+                    let (_, slot) = follow(func, block, at + 1, *dst, &[], &mut joins, |_| false);
+                    if !matches!(slot, Some(Slot::Element { .. })) {
+                        continue;
+                    }
+                    (0, slot, HashSet::new())
+                }
             };
-            if !accumulator {
-                continue;
-            }
-            let reach = reach_of(func, origin, &joins);
-            let views = views_of(func, &reach);
+            let views = views_of(func, &reach, matches!(slot, Some(Slot::Element { .. })));
             let old = |t: &lir::Temp| reach.contains(t) || views.contains(t);
             let liveness = liveness.get_or_insert_with(|| Liveness::compute(func));
             let read = fields.iter().any(|(_, t)| reach.contains(t))
@@ -267,7 +296,7 @@ pub(crate) fn record_plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Record
                 .map(|(_, (key, _))| key.clone())
                 .collect();
             let views = fields.iter().map(|(_, t)| *t).filter(|t| views.contains(t)).collect();
-            out.insert(*dst, RecordReuse { source: x, reuse: Reuse { releases, slot }, unchanged, views });
+            out.insert(*dst, RecordReuse { source: record, reuse: Reuse { releases, slot }, unchanged, views });
         }
     }
     out
@@ -612,6 +641,24 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
+    /// The record a list slot holds, null when there is no such slot.
+    pub(crate) fn record_in_slot(&mut self, slot: PointerValue<'ctx>) -> PointerValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let from = self.builder.get_insert_block().unwrap();
+        let held_bb = self.context.append_basic_block(llvm_fn, "rec_elem");
+        let done_bb = self.context.append_basic_block(llvm_fn, "rec_elem_done");
+        let missing = self.builder.build_is_null(slot, "rec_no_elem").unwrap();
+        self.builder.conditional_branch(missing, done_bb, held_bb);
+        self.builder.position_at_end(held_bb);
+        let held = self.builder.load(ptr_ty, slot, "rec_elem_v").into_pointer_value();
+        self.builder.unconditional_branch(done_bb);
+        self.builder.position_at_end(done_bb);
+        let phi = self.builder.phi(ptr_ty, "rec_old");
+        phi.add_incoming(&[(&ptr_ty.const_null(), from), (&held, held_bb)]);
+        phi.as_basic_value().into_pointer_value()
+    }
+
     /// Write the fields into `target.old` if it is a heap record of this layout that nothing else
     /// holds, else build a new record. Either way the result carries one reference of its own.
     pub(crate) fn record_reuse_or_build(
@@ -702,37 +749,47 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let tagged_ty = i64_ty.array_type(2);
         let written = |name: &String| fields.contains_key(name) && !unchanged.contains(name);
+        // A box that may point into the record is copied out of it before any slot changes.
+        let vals: Vec<_> = field_vals
+            .iter()
+            .filter(|f| written(&f.0))
+            .map(|(name, val, val_ty, owned)| {
+                let fty = &fields[name];
+                let mut val = *val;
+                let boxed_view = views.contains(name.as_str()) && !*owned && val.is_pointer_value() && Self::is_union_type(val_ty);
+                if boxed_view {
+                    let out = self.entry_alloca(tagged_ty, "rec_view");
+                    let was = self.builder.load(tagged_ty, val.into_pointer_value(), "rec_view_v");
+                    self.builder.store(out, was);
+                    val = out.into();
+                }
+                (name, fty.clone(), val, val_ty.clone(), *owned)
+            })
+            .collect();
         let mut olds = Vec::new();
-        let mut vals = Vec::new();
-        for (name, val, val_ty, owned) in field_vals.iter().filter(|f| written(&f.0)) {
-            let fty = &fields[name];
+        let mut stores = Vec::new();
+        for (name, fty, val, val_ty, owned) in vals {
             let (offset, _) = Self::sealed_field_layout(fields, name);
             let p = unsafe { self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "rec_set_p") };
-            let slot = Self::field_slot(fty);
-            let mut val = *val;
+            let slot = Self::field_slot(&fty);
             match slot {
                 FieldSlot::Scalar => {}
                 FieldSlot::Tagged => {
                     let copy = self.entry_alloca(tagged_ty, "rec_old");
                     let was = self.builder.load(tagged_ty, p, "rec_old_v");
                     self.builder.store(copy, was);
+                    // A tagged store drops what the slot holds.
+                    self.builder.store(p, tagged_ty.const_zero());
                     olds.push((fty.clone(), slot, copy.into()));
-                    // A box that may point into the record is copied out of it.
-                    if views.contains(name.as_str()) && !*owned && val.is_pointer_value() && Self::is_union_type(val_ty) {
-                        let out = self.entry_alloca(tagged_ty, "rec_view");
-                        let was = self.builder.load(tagged_ty, val.into_pointer_value(), "rec_view_v");
-                        self.builder.store(out, was);
-                        val = out.into();
-                    }
                 }
                 FieldSlot::Ptr(_) => {
                     let was = self.builder.load(ptr_ty, p, "rec_old_p");
                     olds.push((fty.clone(), slot, was));
                 }
             }
-            vals.push((p, fty.clone(), val, val_ty.clone(), *owned));
+            stores.push((p, fty, val, val_ty, owned));
         }
-        for (p, fty, val, val_ty, owned) in vals {
+        for (p, fty, val, val_ty, owned) in stores {
             self.store_field_slot(p, &fty, val, &val_ty, SlotStore { owned, replace_old: false, raw_nullable_record: false });
         }
         for (fty, slot, was) in olds {

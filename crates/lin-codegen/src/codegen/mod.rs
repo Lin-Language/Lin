@@ -3424,6 +3424,8 @@ impl<'ctx> Codegen<'ctx> {
                                 let target = match &plan.slot {
                                     None => Some((null, i32_ty.const_int(plan.releases as u64, false))),
                                     Some(string_append::Slot::Cell(cell)) => pointer(cell).map(|p| (p, with_slot)),
+                                    // (only a record is stored into a list this way)
+                                    Some(string_append::Slot::Element { .. }) => None,
                                     Some(string_append::Slot::BoxCell(cell)) => pointer(cell).map(|p| {
                                         let boxed = self.builder.load(ptr_ty, p, "append_box").into_pointer_value();
                                         self.found_string_slot("lin_tagged_string_slot", &[boxed.into()], with_slot)
@@ -3793,8 +3795,12 @@ impl<'ctx> Codegen<'ctx> {
                                         self.sealed_construct_into(dest, sf, &field_vals)
                                     } else {
                                         let reuse = record_reuses.get(dst).and_then(|plan| {
-                                            let old = temp_map.get(&plan.source).filter(|v| v.is_pointer_value())?.into_pointer_value();
-                                            let (slot, expected) = self.overwritten_slot(func, &plan.reuse, func.temp_types.get(&plan.source)?, &temp_map, &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset))?;
+                                            let record = match plan.source {
+                                                Some(x) => Some(temp_map.get(&x).filter(|v| v.is_pointer_value())?.into_pointer_value()),
+                                                None => None,
+                                            };
+                                            let (slot, expected) = self.overwritten_slot(func, &plan.reuse, ty, &temp_map, &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset))?;
+                                            let old = record.unwrap_or_else(|| self.record_in_slot(slot));
                                             let views: std::collections::HashSet<&str> = fields.iter().filter(|(_, t)| plan.views.contains(t)).map(|(k, _)| k.as_str()).collect();
                                             Some((RecordTarget { old, slot, expected }, plan, views))
                                         });

@@ -16538,7 +16538,7 @@ print("failed ${failed}")
 #[test]
 fn test_a_spread_of_a_dying_record_reads_every_old_value_before_writing() {
     let src = r#"import { print } from "std/io"
-import { range, reduce } from "std/iter"
+import { range, reduce, for } from "std/iter"
 
 type S = { "a": String, "b": String, "n": Int64, "xs": Int32[], "o": String | Null }
 
@@ -16641,7 +16641,7 @@ print("${w["n"]} ${w["extra"]} ${small["n"]}")
 #[test]
 fn test_a_spread_accumulator_is_not_allocated_each_step() {
     let src = r#"import { print } from "std/io"
-import { range, reduce } from "std/iter"
+import { range, reduce, for } from "std/iter"
 
 type S = { "n": Int64, "hits": Int64, "name": String }
 
