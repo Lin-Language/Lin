@@ -3006,6 +3006,13 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 }
                                 CallTarget::Named(name)
+                                    if string_index::CharRead::unchecked(name).is_some()
+                                        && string_index::CharRead::accepts(&arg_vals) =>
+                                {
+                                    let read = string_index::CharRead::unchecked(name).expect("guarded");
+                                    self.emit_ascii_read(read, &arg_vals)
+                                }
+                                CallTarget::Named(name)
                                     if string_index::CharRead::of(name).is_some()
                                         && string_index::CharRead::accepts(&arg_vals) =>
                                 {

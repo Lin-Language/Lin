@@ -1842,3 +1842,39 @@ show("${{"ab".repeat(40)}}é")
         .collect();
     assert_eq!(run(&source), expected);
 }
+
+/// A `range` loop that reads a string by its own element is run without per-read tests where the
+/// range is inside an all-ASCII string; every other string and range answers as the tested read does.
+#[test]
+fn test_string_reads_in_a_range_loop() {
+    let output = run(r#"import { print } from "std/io"
+import { charCode, at } from "std/string"
+import { range, for, reduce, filter, map } from "std/iter"
+import { length } from "std/array"
+
+val sum = (s: String, from: Int32, to: Int32): Int32 =>
+  return range(from, to).reduce(0, (a, i) => a * 3 % 10000 + s.charCode(i))
+
+val text = (s: String): String =>
+  var out = ""
+  range(0, s.length()).for(i => if s.at(i) != "," then out = "${out}${s.at(i)}")
+  return out
+
+val growing = (): String =>
+  var s = "ab"
+  var out = ""
+  range(0, 5).for(i =>
+    out = "${out}${s.charCode(i)};"
+    s = "${s}c"
+  )
+  return out
+
+val long = range(0, 100).reduce("", (a, i) => "${a}x,")
+print("${sum("abc", 0, 3)} ${sum("abc", 0, 5)} ${sum("abc", -2, 2)} ${sum("abc", 2, 1)}")
+print("${sum("héllo", 0, 5)} ${sum("", 0, 2)} ${sum(long, 0, 200)} ${sum(long, 10, 12)}")
+print("${text("a,b,c")} ${text("é,€,😀")} ${text(long).length()}")
+print(growing())
+print("${range(0, 5).filter(i => "a-b-c".at(i) == "-").map(i => i * 10).reduce(0, (a, v) => a + v)}")
+"#);
+    assert_eq!(output, ["1266 1390 3926 0", "6122 -4 2000 404", "abc é€😀 100", "97;98;99;99;99;", "40"]);
+}

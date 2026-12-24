@@ -1349,6 +1349,18 @@ pub unsafe extern "C-unwind" fn lin_string_char_code(s: *const LinString, index:
     st.chars().nth(idx as usize).map(|c| c as i32).unwrap_or(-1)
 }
 
+/// Whether every index in `start..end` can be read straight from the string's bytes: it is all ASCII
+/// and the range is inside it. Scanning the string to find out is worth it when the loop asking reads
+/// a good part of it.
+#[no_mangle]
+pub unsafe extern "C" fn lin_string_ascii_covers(s: *const LinString, start: i32, end: i32) -> bool {
+    let len = (*s).len as usize;
+    if start < 0 || end <= start || end as usize > len {
+        return false;
+    }
+    LinString::is_ascii_cached(s, (end - start) as usize >= len / 4) == Some(true)
+}
+
 /// Return the raw UTF-8 BYTE at byte index `index` (0..len), or -1 if OOB / negative.
 /// O(1) — a direct indexed load from the string's byte buffer (same byte-index space as
 /// `lin_string_char_at`). This is the primitive that makes Lin-side string scanning viable:
