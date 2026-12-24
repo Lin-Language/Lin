@@ -12,8 +12,8 @@ pub(crate) enum FieldSource<'a, 'ctx> {
     Offsets { obj: BasicValueEnum<'ctx>, src_fields: &'a indexmap::IndexMap<String, Type> },
     /// A boxed `TAG_RECORD` whose layout is only known at run time (by-name runtime readers).
     ByName { sealed_ptr: inkwell::values::PointerValue<'ctx> },
-    /// A `LinMap*` / boxed object read through `getter` (`lin_map_get` / `lin_object_get`).
-    Map { container: BasicValueEnum<'ctx>, getter: inkwell::values::FunctionValue<'ctx> },
+    /// A `LinMap*` read through `lin_map_get_into`.
+    Map { container: BasicValueEnum<'ctx> },
 }
 /// Where a sealed record's sum-typed fields are headed when it is materialized to a map: see
 /// `sealed_materialize_to_map_opt`.
@@ -1741,18 +1741,16 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
-    /// Emit the sealed-projection field loop reading from a raw `container` (`LinObject*` or
-    /// `LinMap*`) via `getter` (`lin_object_get` / `lin_map_get`, both `(container, key) -> BORROWED
-    /// TaggedVal*`). Per-field RC is the borrowed-interior model (`already_owned=false` ⇒
-    /// `sealed_construct` retains heap fields); returns the fresh +1 sealed struct. The CALLER owns
-    /// `container` and releases it after (the borrowed reads are consumed by `sealed_construct` first).
+    /// Emit the sealed-projection field loop reading from the `LinMap*` `container`. Per-field RC
+    /// is the borrowed model (`already_owned=false` ⇒ `sealed_construct` retains heap fields);
+    /// returns the fresh +1 sealed struct. The CALLER owns `container` and releases it after (the
+    /// borrowed reads are consumed by `sealed_construct` first).
     fn emit_sealed_proj_loop(
         &mut self,
         container: BasicValueEnum<'ctx>,
-        getter: inkwell::values::FunctionValue<'ctx>,
         target_fields: &indexmap::IndexMap<String, Type>,
     ) -> BasicValueEnum<'ctx> {
-        self.project_fields(&FieldSource::Map { container, getter }, target_fields)
+        self.project_fields(&FieldSource::Map { container }, target_fields)
     }
 
     /// The sum a payload field of type `fty` holds, if it holds one.
@@ -1803,7 +1801,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(put, &[source.into(), desc.into(), node.into()], "");
         for (name, fty, child) in deferred {
             let key = self.compile_string_lit(name).into_pointer_value();
-            let value = self.builder.call(self.rt.map_get, &[map.into(), key.into()], "fill_get")
+            let value = self.emit_map_get(map, key, "fill_get")
                 .try_as_basic_value().unwrap_basic().into_pointer_value();
             let tag = self.builder.call(self.rt.get_tag, &[value.into()], "fill_tag")
                 .try_as_basic_value().unwrap_basic().into_int_value();
@@ -2232,9 +2230,9 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
             // A `LinMap*` / boxed object: the entry is a BORROWED interior `TaggedVal*`.
-            FieldSource::Map { container, getter } => {
+            FieldSource::Map { container } => {
                 let key_str = self.compile_string_lit(k).into_pointer_value();
-                let tagged = self.builder.call(*getter, &[(*container).into(), key_str.into()], "sealed_proj_get")
+                let tagged = self.emit_map_get(*container, key_str, "sealed_proj_get")
                     .try_as_basic_value().unwrap_basic();
                 if Self::sealed_array_elem(fty).is_some() {
                     let packed = self.sealed_array_project_owned(tagged, &any, fty, false);
@@ -2446,7 +2444,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.position_at_end(map_bb);
             let cmap = self.builder.call(self.rt.map_force, &[src.into()], "sproj_cmap")
                 .try_as_basic_value().unwrap_basic();
-            let map_result = self.emit_sealed_proj_loop(cmap, self.rt.map_get, target_fields);
+            let map_result = self.emit_sealed_proj_loop(cmap, target_fields);
             self.builder.call(self.rt.map_release, &[cmap.into()], "");
             let map_exit = self.builder.get_insert_block().unwrap();
             self.builder.unconditional_branch(merge_bb);
@@ -2465,7 +2463,7 @@ impl<'ctx> Codegen<'ctx> {
         }
 
         // Non-union source: a concrete raw `LinMap*`. Borrowed per-field reads, no copy, no release.
-        self.project_fields(&FieldSource::Map { container: src, getter: self.rt.map_get }, target_fields)
+        self.project_fields(&FieldSource::Map { container: src }, target_fields)
     }
 
     /// Project a WIDER `LinMap*` into a FRESH `LinMap*` with exactly `target_fields`.
@@ -2474,7 +2472,7 @@ impl<'ctx> Codegen<'ctx> {
     /// ignored; the result is a fresh +1 independent owned `LinMap*`.
     ///
     /// RC contract per field:
-    /// - `lin_map_get` returns a BORROWED interior `TaggedVal*` pointer (do NOT release).
+    /// - `lin_map_get_into` returns a BORROWED interior `TaggedVal*` pointer (do NOT release).
     /// - `lin_map_set` copies the 16-byte `TaggedVal` and RETAINS the inner payload (+1).
     /// - No extra per-field cleanup is needed; `map_set` handles retention.
     /// Stage 6b Phase 2: was `boxed_object_project` building a `LinObject*`.
@@ -2492,10 +2490,7 @@ impl<'ctx> Codegen<'ctx> {
         for k in target_fields.keys() {
             let key_str = self.compile_string_lit(k).into_pointer_value();
             // Borrow the entry from the source map (interior ptr, never release).
-            let entry = self.builder.call(
-                self.rt.map_get,
-                &[src.into(), key_str.into()],
-                "anon_proj_get",
+            let entry = self.emit_map_get(src, key_str, "anon_proj_get",
             ).try_as_basic_value().unwrap_basic();
             // map_set copies the TaggedVal and retains the inner.
             self.builder.call(
@@ -3744,7 +3739,7 @@ impl<'ctx> Codegen<'ctx> {
         // Read the discriminant string value (boxed) for the switch.
         let dk = self.compile_string_lit(&disc_key).into_pointer_value();
         // Phase 2: container is now LinMap* (materializer returns LinMap*). Use map_get.
-        let disc_box = self.builder.call(self.rt.map_get, &[container.into(), dk.into()], "sumnode_pfb_disc").try_as_basic_value().unwrap_basic();
+        let disc_box = self.emit_map_get(container, dk, "sumnode_pfb_disc").try_as_basic_value().unwrap_basic();
         let mut variant_info: Vec<(String, indexmap::IndexMap<String, Type>)> = Vec::new();
         let mut variant_full: Vec<indexmap::IndexMap<String, Type>> = Vec::new();
         for v in &variants {
@@ -3803,11 +3798,9 @@ impl<'ctx> Codegen<'ctx> {
                             continue;
                         }
                     }
-                    // Fetch, tag-check and consume each field in ONE step. `lin_map_get` on a same-tag
-                    // map returns a pointer into an 8-entry thread-local scratch ring, so the result
-                    // must be used before the 9th later read overwrites it (never batch the gets).
+                    // Each field is read into a slot of its own call site.
                     let key_str = self.compile_string_lit(k).into_pointer_value();
-                    let tagged = self.builder.call(self.rt.map_get, &[container.into(), key_str.into()], "sumnode_pfb_get").try_as_basic_value().unwrap_basic();
+                    let tagged = self.emit_map_get(container, key_str, "sumnode_pfb_get").try_as_basic_value().unwrap_basic();
                     let is_recursive = self_name.as_deref().is_some_and(|n| Self::is_sum_recursive_child(fty, n));
                     let is_nullable_child = self_name.as_deref().is_some_and(|n| Self::is_sum_nullable_child(fty, n));
                     if is_recursive {
@@ -3870,8 +3863,7 @@ impl<'ctx> Codegen<'ctx> {
                         fresh_records.push(child);
                         child
                     } else if Self::field_slot(fty).is_tagged() {
-                        // The map entry may be a pointer into a thread-local scratch ring that later reads
-                        // overwrite: take an owned copy for the construct to copy from.
+                        // The entry is borrowed: take an owned copy for the construct to copy from.
                         let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
                         let owned = self.builder.call(clone_fn, &[tagged.into()], "sumnode_pfb_tclone").try_as_basic_value().unwrap_basic();
                         fresh_tagged.push(owned);

@@ -70,16 +70,15 @@ unsafe fn header_value_string(name: &str, v: *const TaggedVal) -> Result<Option<
 /// record, and a header record literal such as `{ "Content-Type": "application/json" }` stays a
 /// record. A missing or `null` `headers` sends no extra headers.
 unsafe fn opts_headers(opts: *const TaggedVal) -> Result<Vec<(String, String)>, String> {
-    use crate::map::{lin_map_get, lin_map_get_bytes, lin_map_release, LinMap, KEY_KIND_STRING};
+    use crate::map::{map_value, map_value_bytes, lin_map_release, LinMap, KEY_KIND_STRING};
     use crate::tagged::TAG_NULL;
     let Some((omap, omap_owned)) = crate::server::response_to_map(opts) else {
         return Ok(Vec::new());
     };
-    let htv = lin_map_get_bytes(omap, b"headers".as_ptr(), 7);
-    let result = if htv.is_null() || (*htv).tag == TAG_NULL {
-        Ok(Vec::new())
-    } else {
-        match crate::server::response_to_map(htv) {
+    let htv = map_value_bytes(omap, b"headers".as_ptr(), 7).filter(|htv| htv.tag != TAG_NULL);
+    let result = match htv {
+        None => Ok(Vec::new()),
+        Some(htv) => match crate::server::response_to_map(&htv) {
             None => Err("options.headers must be a { String: String } map".to_string()),
             Some((hmap, hmap_owned)) => {
                 let mut out = Vec::new();
@@ -107,7 +106,8 @@ unsafe fn opts_headers(opts: *const TaggedVal) -> Result<Vec<(String, String)>, 
                             err = Some(format!("duplicate header \"{name}\" (header names are case-insensitive)"));
                             break;
                         }
-                        match header_value_string(&name, lin_map_get(hmap, key)) {
+                        let value = map_value(hmap, key);
+                        match header_value_string(&name, value.as_ref().map_or(std::ptr::null(), |value| value)) {
                             Ok(Some(v)) => out.push((name, v)),
                             Ok(None) => {}
                             Err(e) => {
@@ -175,7 +175,7 @@ pub unsafe extern "C-unwind" fn lin_http_fetch_with(
     };
 
     // Read opts fields from the options object via descriptor-walk (no intermediate LinMap).
-    // TAG_MAP: use lin_map_get_bytes. TAG_RECORD: use lin_record_get_field (box_field_value walk).
+    // TAG_MAP: use lin_map_get_bytes_into. TAG_RECORD: use lin_record_get_field (box_field_value walk).
     // Helper: read a TAG_STR field from opts by name. Returns owned box (must lin_tagged_release)
     // or null.
     unsafe fn opts_get_str_field(
@@ -188,10 +188,10 @@ pub unsafe extern "C-unwind" fn lin_http_fetch_with(
             TAG_MAP => {
                 let map = (*tv).payload as *const crate::map::LinMap;
                 if map.is_null() { return std::ptr::null_mut(); }
-                let got = crate::map::lin_map_get_bytes(map, key_bytes.as_ptr(), key_bytes.len() as u32);
-                if got.is_null() || (*got).tag != TAG_STR { return std::ptr::null_mut(); }
+                let found = crate::map::map_value_bytes(map, key_bytes.as_ptr(), key_bytes.len() as u32);
+                let Some(got) = found.filter(|got| got.tag == TAG_STR) else { return std::ptr::null_mut() };
                 // Borrow-intern: retain the string and build an owned box so caller can release uniformly.
-                let s = (*got).payload as *mut u8;
+                let s = got.payload as *mut u8;
                 crate::memory::lin_rc_retain(s as *mut u32);
                 crate::tagged::alloc_tagged(TAG_STR, s as u64)
             }

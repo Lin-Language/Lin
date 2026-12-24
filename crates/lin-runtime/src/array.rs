@@ -4164,7 +4164,7 @@ unsafe fn unique_sealed_typed(arr: *const LinArray) -> Option<*mut LinArray> {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 {
     use crate::tagged::*;
-    use crate::map::{lin_map_alloc, lin_map_get_int, map_store_int, lin_map_release, KEY_KIND_INT};
+    use crate::map::{lin_map_alloc, map_value_int, map_store_int, lin_map_release, KEY_KIND_INT};
     
     if arr_box.is_null() {
         let out = lin_array_alloc(4);
@@ -4198,7 +4198,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
                 let data = (*arr).data as *const i32;
                 for i in 0..len as usize {
                     let v = *data.add(i) as i64;
-                    if lin_map_get_int(seen, v).is_null() {
+                    if map_value_int(seen, v).is_none() {
                         map_store_int(seen, v, &true_tv);
                         lin_flat_array_push_i32(out, v as i32);
                     }
@@ -4208,7 +4208,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
                 let data = (*arr).data as *const i64;
                 for i in 0..len as usize {
                     let v = *data.add(i);
-                    if lin_map_get_int(seen, v).is_null() {
+                    if map_value_int(seen, v).is_none() {
                         map_store_int(seen, v, &true_tv);
                         lin_flat_array_push_i64(out, v);
                     }
@@ -4218,7 +4218,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
                 let data = (*arr).data as *const u32;
                 for i in 0..len as usize {
                     let v = *data.add(i) as i64;
-                    if lin_map_get_int(seen, v).is_null() {
+                    if map_value_int(seen, v).is_none() {
                         map_store_int(seen, v, &true_tv);
                         lin_flat_array_push_u32(out, v as u32);
                     }
@@ -4228,7 +4228,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
                 let data = (*arr).data as *const u64;
                 for i in 0..len as usize {
                     let v = *data.add(i) as i64;
-                    if lin_map_get_int(seen, v).is_null() {
+                    if map_value_int(seen, v).is_none() {
                         map_store_int(seen, v, &true_tv);
                         lin_flat_array_push_u64(out, *data.add(i));
                     }

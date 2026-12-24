@@ -138,7 +138,10 @@ pub fn join_scratch_temps(func: &LinFunction) -> HashSet<Temp> {
         for instr in &block.instructions {
             for used in instr_use_def(instr).0 {
                 let joined = instr_use_def(instr).1.iter().any(|d| matches!(defs.get(d), Some((Def::Joins(_), ..))));
-                if !joined && !matches!(instr, Instruction::Retain { .. }) && !only_reads(instr, used) {
+                // A callee may hand a box back as its result, so a joined box stays on the heap
+                // when it is passed to a call.
+                let call = matches!(instr, Instruction::Call { .. } | Instruction::CallIntrinsic { .. });
+                if !joined && !matches!(instr, Instruction::Retain { .. }) && (call || !only_reads(instr, used)) {
                     bad.insert(root(&mut group, used));
                 }
             }
@@ -246,6 +249,11 @@ fn is_union(ty: &Type) -> bool {
     matches!(ty, Type::Union(_)) || ty.is_any_val()
 }
 
+/// Whether a box converted to `ty` yields a value of its own, never the box again.
+fn leaves_the_box(ty: &Type) -> bool {
+    boxes_on_stack(ty) || matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar)
+}
+
 /// Whether `instr` leaves the box `t` where it is: it reads it, copies out of it, or ends its life.
 fn only_reads(instr: &Instruction, t: Temp) -> bool {
     match instr {
@@ -259,8 +267,10 @@ fn only_reads(instr: &Instruction, t: Temp) -> bool {
         | Instruction::FreeBoxShell { .. }
         | Instruction::CallIntrinsic { .. } => true,
         Instruction::Call { callee, .. } => !matches!(callee, CallTarget::Indirect(c) if *c == t),
-        Instruction::Unbox { result_ty, .. } => !is_union(result_ty),
-        Instruction::Coerce { to_ty, .. } => !is_union(to_ty),
+        // A conversion reads the box only when its result is a value of its own: a union or a type
+        // variable may be the same box.
+        Instruction::Unbox { result_ty, .. } => leaves_the_box(result_ty),
+        Instruction::Coerce { to_ty, .. } => leaves_the_box(to_ty),
         Instruction::FieldGet { object, .. } => *object == t,
         Instruction::Index { object, key, .. } => *object == t && *key != t,
         _ => false,

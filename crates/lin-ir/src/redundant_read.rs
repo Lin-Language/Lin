@@ -136,6 +136,7 @@ fn run_fn(func: &mut LinFunction, writes: Option<&crate::rc_elide::Writes>) {
         }
     }
 
+    let facts = crate::rc_insert::Facts::new(func);
     for (bi, block) in func.blocks.iter().enumerate() {
         let mut avail: AvailMap = HashMap::new();
         // Records read out of maps: ended by any write, so kept apart from `avail`.
@@ -277,7 +278,7 @@ fn run_fn(func: &mut LinFunction, writes: Option<&crate::rc_elide::Writes>) {
                         replacements.push((bi, ii, *dst, avail_read.dst));
                         alias_map.insert(*dst, alias_root(avail_read.dst, &alias_map));
                     } else {
-                        let immutable = writes.is_some_and(|w| w.immutable_value(obj_ty) && crate::rc_insert::immutable_pinned(func, w, *object));
+                        let immutable = writes.is_some_and(|w| w.immutable_value(obj_ty) && crate::rc_insert::immutable_pinned(&facts, w, *object));
                         avail.insert(map_key, AvailRead { dst: *dst, obj: *object, key: read_key.clone(), immutable });
                         source_map.insert(*dst, (obj_root, read_key));
                         alias_map.insert(*dst, *dst);
@@ -466,6 +467,7 @@ fn run_fn(func: &mut LinFunction, writes: Option<&crate::rc_elide::Writes>) {
     }
 
     // Apply replacements: substitute second Index/FieldGet with Copy.
+    drop(facts);
     // Process in reverse order within each block so indices don't shift.
     replacements.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
     for (bi, ii, old_dst, new_src) in replacements {

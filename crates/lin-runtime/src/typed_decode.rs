@@ -168,11 +168,10 @@ unsafe fn struct_of(
     let out = crate::sealed::lin_sealed_alloc(l.extra as usize, l.b, l.a);
     let partial = crate::sealed::Partial(out);
     for field in layout_children(layout) {
-        let entry = crate::map::lin_map_get(source, field.key);
-        if entry.is_null() || (*entry).tag == TAG_NULL {
+        let Some(entry) = crate::map::map_value(source, field.key).filter(|entry| entry.tag != TAG_NULL) else {
             continue;
-        }
-        let new = stored(entry, field.layout);
+        };
+        let new = stored(&entry, field.layout);
         let boxed = crate::deep::Boxed(new);
         if let Some((offset, nkind, nested)) = crate::sealed::record_find_field(l.a, key_bytes(field.key)) {
             crate::sealed::pack_named_field(out.add(offset as usize), nkind, nested, new as *const TaggedVal);
@@ -210,13 +209,15 @@ unsafe fn typed_entries(value: *const TaggedVal, layout: *const Layout) -> *mut 
             } else {
                 layout_children(layout).iter().find(|c| key_bytes(c.key) == key_bytes(text)).map_or(std::ptr::null(), |c| c.layout)
             };
-            let new = typed_value(crate::map::lin_map_get(source, text), part);
+            let entry = crate::map::map_value(source, text);
+            let new = typed_value(entry.as_ref().map_or(std::ptr::null(), |entry| entry), part);
             crate::map::lin_map_set(out, text, new as *const TaggedVal);
             lin_tagged_release(new);
         } else {
             let number = (*key).payload as i64;
             let part = if l.kind == MAP { layout_children(layout)[0].layout } else { std::ptr::null() };
-            let new = typed_value(crate::map::lin_map_get_int(source, number), part);
+            let entry = crate::map::map_value_int(source, number);
+            let new = typed_value(entry.as_ref().map_or(std::ptr::null(), |entry| entry), part);
             crate::map::lin_map_set_int(out, number, new as *const TaggedVal);
             lin_tagged_release(new);
         }

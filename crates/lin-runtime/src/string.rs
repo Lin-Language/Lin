@@ -7,7 +7,7 @@ use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLO
 /// Runtime string representation: reference-counted, UTF-8.
 /// Layout: refcount (u32) | len (u32) | hash (u64) | data ([u8; len])
 ///
-/// `hash` stores the cached FNV-1a hash of the string bytes (the same value `lin_map_get`
+/// `hash` stores the cached FNV-1a hash of the string bytes (the same value `lin_map_get_into`
 /// needs). A zero `hash` means "not yet computed"; on first use the hash is computed and
 /// stored. Immortal string literals (emitted by codegen as constant globals) have their hash
 /// precomputed at compile time into the constant struct. Because immortal strings are immutable
@@ -2496,16 +2496,16 @@ unsafe fn push_display_map(out: &mut String, map: *const crate::map::LinMap) {
                 if i > 0 { out.push_str(", "); }
                 out.push('"');
                 let raw = *(*map).order.add(i);
-                let val_ptr: *const TaggedVal = if is_int {
+                let value = if is_int {
                     out.push_str(&crate::map::fmt_int_map_key(map, raw));
-                    crate::map::lin_map_get_int(map, raw as i64)
+                    crate::map::map_value_int(map, raw as i64)
                 } else {
                     let key_ptr = raw as *const crate::string::LinString;
                     if !key_ptr.is_null() { out.push_str((*key_ptr).as_str()); }
-                    crate::map::lin_map_get(map, key_ptr)
+                    crate::map::map_value(map, key_ptr)
                 };
                 out.push_str("\": ");
-                push_display_value(out, val_ptr);
+                push_display_value(out, value.as_ref().map_or(std::ptr::null(), |value| value));
             }
         }
         out.push('}');
@@ -2970,22 +2970,22 @@ unsafe fn push_json_map(out: &mut String, map: *const crate::map::LinMap) {
             for i in 0..len {
                 if i > 0 { out.push(','); }
                 let raw = *(*map).order.add(i);
-                let val_ptr: *const TaggedVal = if is_int {
+                let value = if is_int {
                     // Integer keys never need JSON escaping — write the digits directly
                     // into `out` wrapped in quotes, avoiding a per-entry heap allocation.
                     use std::fmt::Write as _;
                     out.push('"');
                     if (*map).key_unsigned != 0 { let _ = write!(out, "{}", raw); } else { let _ = write!(out, "{}", raw as i64); }
                     out.push('"');
-                    crate::map::lin_map_get_int(map, raw as i64)
+                    crate::map::map_value_int(map, raw as i64)
                 } else {
                     let key_ptr = raw as *const crate::string::LinString;
                     let key_str = if key_ptr.is_null() { "" } else { (*key_ptr).as_str() };
                     push_json_escaped(out, key_str);
-                    crate::map::lin_map_get(map, key_ptr)
+                    crate::map::map_value(map, key_ptr)
                 };
                 out.push(':');
-                push_json_value(out, val_ptr);
+                push_json_value(out, value.as_ref().map_or(std::ptr::null(), |value| value));
             }
         }
         out.push('}');
@@ -3388,7 +3388,7 @@ mod hash_cache_tests {
 
     #[test]
     fn map_lookup_fills_key_hash_cache() {
-        use crate::map::{lin_map_alloc, lin_map_get, lin_map_release, lin_map_set, KEY_KIND_STRING};
+        use crate::map::{lin_map_alloc, lin_map_release, lin_map_set, map_value, KEY_KIND_STRING};
         use crate::tagged::{TaggedVal, TAG_INT32};
         unsafe {
             let m = lin_map_alloc(0, KEY_KIND_STRING);
@@ -3396,7 +3396,7 @@ mod hash_cache_tests {
             lin_map_set(m, other, &TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: 1 });
             let k = lin_string_from_bytes(b"cached".as_ptr(), 6);
             LinString::store_hash(k, 0);
-            let _ = lin_map_get(m, k);
+            let _ = map_value(m, k);
             assert_ne!(LinString::load_hash(k), 0, "lookup must write the computed hash back into the key");
             lin_string_release(k);
             lin_string_release(other);

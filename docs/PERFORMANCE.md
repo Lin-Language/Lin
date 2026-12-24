@@ -991,36 +991,44 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 
 ### Lin and Rust, 2026-12-24
 
-Master `aa4154cd4`, `RUNS=5`, each cell the lower of two passes, min wall-clock ms. Lin and Rust ran one after the other
-on the same machine with nothing else running (1-minute load 2 to 6). The table is in
+Lin 2.1.0 (master `6d84c0a34`), `RUNS=5`, each cell the lower of two passes, min wall-clock ms. Lin and Rust ran one after
+the other on the same machine with nothing else running (1-minute load 1 to 6). The table is in
 `benchmarks/compare/results/2026-12-24.txt`.
 
 | Workload | Lin | Rust | Lin / Rust |
 |---|---:|---:|---:|
-| dijkstra | 124 | 947 | 0.13 |
-| interp | 940 | 831 | 1.13 |
-| parallel | 541 | 542 | 1.00 |
-| records | 1630 | 1618 | 1.01 |
-| nbody | 861 | 919 | 0.94 |
-| knucleotide | 753 | 1225 | 0.61 |
-| binarytrees | 1104 | 1414 | 0.78 |
-| revcomp | 666 | 674 | 0.99 |
-| closures | 788 | 740 | 1.06 |
-| optres | 776 | 749 | 1.04 |
-| bytecode | 905 | 914 | 0.99 |
-| analytics | 548 | 888 | 0.62 |
-| csvparse | 940 | 1192 | 0.79 |
-| hashjoin | 1104 | 1166 | 0.95 |
-| lists | 506 | 563 | 0.90 |
+| dijkstra | 125 | 758 | 0.16 |
+| interp | 868 | 826 | 1.05 |
+| parallel | 546 | 541 | 1.01 |
+| records | 1563 | 1493 | 1.05 |
+| nbody | 708 | 754 | 0.94 |
+| knucleotide | 654 | 1308 | 0.50 |
+| binarytrees | 976 | 1433 | 0.68 |
+| revcomp | 667 | 676 | 0.99 |
+| closures | 787 | 707 | 1.11 |
+| optres | 777 | 749 | 1.04 |
+| bytecode | 1034 | 883 | 1.17 |
+| analytics | 545 | 873 | 0.62 |
+| csvparse | 935 | 1155 | 0.81 |
+| hashjoin | 1100 | 1168 | 0.94 |
+| lists | 570 | 619 | 0.92 |
 
-Rust's time divided by Lin's, geometric mean: 1.11 over the 13 workloads the table below uses for its first mean, 1.11 with
-`lists`, 1.26 with `lists` and `dijkstra`. `pipeline` (42 against 3667) and `recursion` (68 against 1288) are left out for the reason given below.
+Rust's time divided by Lin's, geometric mean: 1.12 over the 13 workloads the table below uses for its first mean, 1.12 with
+`lists`, 1.25 with `lists` and `dijkstra`. `pipeline` (42 against 3567) and `recursion` (68 against 1203) are left out for the reason given below.
 
-`records` read 1398 ms on `459ad6f0` (2026-12-23) and 1630 on `aa4154cd4`: not a change in the generated loop, which has
-the same 170 instructions per two iterations in both (callgrind totals within 1%); it moved from offset 32 to 16 mod 64.
+Some workloads run at more than one speed with the same code, so a single pass can be 15% off. In nine interleaved runs on
+the quiet machine, three compilers from this week all gave 800 to 980 ms on `csvparse` and 1490 to 1840 on `records`. Six builds of
+`bytecode` gave 880 to 1140.
 
-`revcomp` runs at one of two speeds: 517 or 668 ms on `459ad6f0` on 2026-12-23, and 666 on both `459ad6f0` and this
-master on 2026-12-24, so the difference from the table below is not a change in the compiler. The cause is not known.
+RAPTOR, min of eight interleaved runs, ms, the same journeys from all three:
+
+| Phase | Lin 2.1.0 | Lin 2.0.3 | Rust |
+|---|---:|---:|---:|
+| load | 694 | 1440 | 889 |
+| prepare | 335 | 668 | 417 |
+| group queries | 426 | 490 | 736 |
+| range queries | 1220 | 1455 | 2016 |
+| total | 2685 | 4135 | 4129 |
 
 ### Input and output, Lin and Rust, 2026-12-24
 

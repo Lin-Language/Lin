@@ -191,7 +191,8 @@ pub unsafe extern "C" fn lin_sumnode_get_field(node: *mut u8, key: *const crate:
     if m.is_null() {
         return std::ptr::null_mut();
     }
-    let r = crate::tagged::lin_tagged_clone(crate::map::lin_map_get(m, key) as *const u8);
+    let found = crate::map::map_value(m, key);
+    let r = crate::tagged::lin_tagged_clone(found.as_ref().map_or(std::ptr::null(), |v| v as *const _ as *const u8));
     crate::map::lin_map_release(m);
     r
 }

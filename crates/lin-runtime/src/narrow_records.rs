@@ -70,11 +70,9 @@ unsafe fn can_become_record(value: *const TaggedVal, layout: *const Layout, dept
                 && (*map).read_only & crate::map::MAP_READ_ONLY == 0
                 && (*map).len as usize == fields.len()
                 && fields.iter().all(|field| {
-                    let entry = crate::map::lin_map_get(map, field.key);
-                    if entry.is_null() {
+                    let Some(held) = crate::map::map_value(map, field.key) else {
                         return false;
-                    }
-                    let held = std::ptr::read(entry);
+                    };
                     can_be_field(&held, field.layout, depth + 1)
                 })
         }
@@ -139,7 +137,7 @@ unsafe fn take_record(value: *const TaggedVal, layout: *const Layout) -> *mut u8
             });
             continue;
         }
-        let held = std::ptr::read(crate::map::lin_map_get((*value).payload as *const LinMap, field.key));
+        let held = crate::map::map_value((*value).payload as *const LinMap, field.key).unwrap_unchecked();
         if held.tag == TAG_NULL {
             continue;
         }
@@ -221,16 +219,22 @@ unsafe fn convert(value: *const TaggedVal, layout: *const Layout, depth: u32) {
                 for i in 0..(*keys).len as i64 {
                     let key = lin_array_get_tagged(keys, i);
                     if (*key).tag == TAG_STR {
-                        convert(crate::map::lin_map_get(map, (*key).payload as *const _), part, depth + 1);
+                        if let Some(entry) = crate::map::map_value(map, (*key).payload as *const _) {
+                            convert(&entry, part, depth + 1);
+                        }
                     } else {
-                        convert(crate::map::lin_map_get_int(map, (*key).payload as i64), part, depth + 1);
+                        if let Some(entry) = crate::map::map_value_int(map, (*key).payload as i64) {
+                            convert(&entry, part, depth + 1);
+                        }
                     }
                     lin_tagged_release(key as *mut u8);
                 }
                 crate::array::lin_array_release(keys);
             } else {
                 for field in layout_children(layout) {
-                    convert(crate::map::lin_map_get(map, field.key), field.layout, depth + 1);
+                    if let Some(entry) = crate::map::map_value(map, field.key) {
+                        convert(&entry, field.layout, depth + 1);
+                    }
                 }
             }
         }

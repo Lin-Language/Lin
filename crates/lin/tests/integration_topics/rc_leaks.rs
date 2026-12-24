@@ -12922,3 +12922,136 @@ print("done ${xs[0]}")
         "sort_fault",
     );
 }
+
+/// A fold takes a reference of its own to a seed the function goes on using.
+#[test]
+fn test_a_fold_leaves_the_seed_it_starts_from() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce } from "std/iter"
+type R = { "n": Int64, "name": String }
+val go = (): Null =>
+  var v0: R = { "n": 0, "name": "s ${1}" }
+  v0 = { ...v0, "n": v0["n"] + 1 }
+  val v1 = range(0, 1).reduce(v0, (acc: R, t): R => { ...acc, "n": acc["n"] + 1 })
+  print("${v0} ${v1}")
+go()
+"#;
+    let expected = vec![r#"{"n": 1, "name": "s 1"} {"n": 2, "name": "s 1"}"#];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// The same for every shape of accumulator and seed, also under AddressSanitizer with leak detection.
+#[test]
+fn test_fold_seeds_of_every_shape_survive_the_fold() {
+    let src = include_str!("../reduce_seed/reduce-seed.test.lin");
+    let out = run(src);
+    assert!(out.iter().any(|l| l.contains("8 passed")), "{out:?}");
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert!(out.iter().any(|l| l.contains("8 passed")), "{out:?}");
+    }
+}
+
+#[test]
+fn test_destructuring_a_record_field_held_as_a_map_does_not_leak() {
+    for bind in ["val { g } = h", "val { g, ...rest } = h"] {
+        assert_no_per_call_leak(
+            |n| {
+                format!(
+                    r#"import {{ for, range }} from "std/iter"
+type S = {{ "k": "a", "v": Int32, "one": S | String | Null }}
+type H = {{ "g": S }}
+val once = (): Null =>
+  val leaf: S = {{ "k": "a", "v": 5, "one": null }}
+  val h: H = {{ "g": leaf }}
+  {bind}
+  if g["v"] != 5 then once()
+  return null
+range(0, {n}).for(i => once())
+"#
+                )
+            },
+            "destructured_map_record",
+        );
+    }
+}
+
+#[test]
+fn test_destructuring_a_sum_field_does_not_leak() {
+    for (ty, shape) in [("S", "{ \"g\": S }"), ("S | Null", "{ \"g\": S | Null }")] {
+        assert_no_per_call_leak(
+            |n| {
+                format!(
+                    r#"import {{ for, range }} from "std/iter"
+type A = {{ "k": "a", "v": Int32 }}
+type B = {{ "k": "b", "l": S | Null }}
+type S = A | B
+val once = (): Null =>
+  val made: {ty} = {{ "k": "a", "v": 5 }}
+  val h: {shape} = {{ "g": made }}
+  val {{ g }} = h
+  return null
+range(0, {n}).for(i => once())
+"#
+                )
+            },
+            "destructured_sum",
+        );
+    }
+}
+
+const TRY_MAP_SRC: &str = r#"import { print } from "std/io"
+import { tryMap, range, map, for, take, count } from "std/iter"
+import { contains } from "std/array"
+type R = { "n": Int32, "s": String }
+val boom = (s: String): Error => { "type": "error", "message": "bad ${s}" }
+val run = (stop: Int32): Null =>
+  val xs = range(0, 6).map(n => "s${n}")
+  val rs = range(0, 6).map((n): R => { "n": n, "s": "r${n}" })
+  val a = xs.tryMap((x, i) => if i == stop then boom(x) else "${x}!")
+  val b = rs.tryMap(r => if r["n"] == stop then boom(r["s"]) else r)
+  val c = range(0, 6).tryMap(n => if n == stop then boom("${n}") else { "n": n, "s": "i${n}" })
+  val d = count(0).take(6).tryMap(n => if n == stop then boom("${n}") else "c${n}")
+  val e = [rs.contains({ "n": stop, "s": "r${stop}" }), xs.contains("s${stop}")]
+range(0, {N}).for(i =>
+  run(3)
+  run(0)
+  run(9)
+)
+print("done")
+"#;
+
+#[test]
+fn test_try_map_releases_what_it_collected_before_an_error() {
+    let src = |n: u32| TRY_MAP_SRC.replace("{N}", &n.to_string());
+    if let Some(out) = run_asan_case(&src(3), true, true) {
+        assert_eq!(out, vec!["done"]);
+    }
+    assert_no_per_call_leak(src, "try_map");
+}
+
+#[test]
+fn test_fault_in_a_try_map_callback_releases_everything() {
+    assert_no_per_call_leak(
+        |n| {
+            r#"import { print } from "std/io"
+import { tryMap, range, map, for } from "std/iter"
+import { async, await } from "std/async"
+val run = (): Int32 =>
+  val xs = range(0, 5).map(i => "s${i}")
+  val r = xs.tryMap((x, i) => if i == 3 then "${xs[9]}" else "${x}!")
+  print(r)
+  return 0
+range(0, {N}).for(i =>
+  val r = await(async(() => run()))
+  return if !(r is Error) then print("no fault")
+)
+print("done")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "try_map_fault",
+    );
+}
