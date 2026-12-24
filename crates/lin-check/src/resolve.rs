@@ -31,6 +31,9 @@ pub(crate) const TYPE_SIZE_LIMIT: usize = 1_000_000;
 pub(crate) const TYPE_TOO_LARGE: &str = "this type is too large to check: written out in full it has too many parts, \
 which happens when several types refer to each other";
 
+pub(crate) const TYPE_TOO_LARGE_HELP: &str = "make fewer of these types name each other, or declare a field that refers to \
+one of them as `AnyVal`";
+
 /// A new count for a new expansion. A type that has already passed the limit keeps every later one failing, so
 /// the module stops without unfolding it again.
 fn start_expansion(env: &TypeEnv) {

@@ -5796,6 +5796,7 @@ fn test_mutually_recursive_types_past_the_size_limit_are_an_error() {
     let (ok, errors) = check_source(&types_naming_the_next_two(10));
     assert!(!ok && errors.contains("this type is too large to check"), "{errors}");
     assert_eq!(errors.matches("Error:").count(), 1, "{errors}");
+    assert!(errors.contains("make fewer of these types name each other"), "{errors}");
 }
 
 /// Each source fails to check, saying `hint`.

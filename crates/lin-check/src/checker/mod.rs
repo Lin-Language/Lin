@@ -1164,6 +1164,9 @@ impl Checker {
             });
             self.diagnostics.push(Diagnostic::error(span.unwrap_or(module.span), crate::resolve::TYPE_TOO_LARGE.to_string()));
         }
+        for diagnostic in self.diagnostics.iter_mut().filter(|d| d.message == crate::resolve::TYPE_TOO_LARGE) {
+            diagnostic.help = Some(crate::resolve::TYPE_TOO_LARGE_HELP.to_string());
+        }
         Some(std::mem::take(&mut self.diagnostics))
     }
 
