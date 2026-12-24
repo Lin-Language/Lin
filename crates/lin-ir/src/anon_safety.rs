@@ -282,7 +282,7 @@ pub fn conversion_copies(from: &Type, to: &Type) -> bool {
 fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     use crate::lower::ConvKind;
     if Type::same_child_storage(from, to) || !matches!(from, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::Map { .. } | Type::TypeVar(_)) {
-        return false;
+        return crate::map_copy::tuple_relayout(from, to);
     }
     let (f, t) = (unfolded(&non_null(from)), unfolded(&non_null(to)));
     if depth > 8 || t.is_any_val() {

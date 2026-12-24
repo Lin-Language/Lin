@@ -487,6 +487,11 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(graph) = lin_ir::map_copy::map_record_copy(from_ty, to_ty) {
             return self.compile_map_copy(val, from_ty, to_ty, &graph);
         }
+        if let (Type::FixedArray(from), Type::FixedArray(to)) = (from_ty, to_ty) {
+            if lin_ir::map_copy::tuple_relayout(from_ty, to_ty) {
+                return self.tuple_reprojected(val, from, to);
+            }
+        }
         if let Some(element) = lin_ir::map_copy::sum_list_relayout(from_ty, to_ty) {
             return self.compile_sum_list_copy(val, element);
         }

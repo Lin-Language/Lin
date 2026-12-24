@@ -3973,7 +3973,7 @@ fn slot_takes_record(slot: Option<&Type>, vty: &Type) -> bool {
 }
 
 /// `ty` as it is stored: a literal type, at any depth of a record, is held as its base type.
-fn stored(ty: &Type) -> Type {
+pub(crate) fn stored(ty: &Type) -> Type {
     match ty {
         Type::StrLit(_) => Type::Str,
         Type::Object { fields, sealed, name } => Type::Object {

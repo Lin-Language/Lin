@@ -1282,6 +1282,7 @@ pub(crate) fn needs_own_copy(from: &Type, to: &Type) -> bool {
     crate::map_copy::map_record_copy(from, to).is_some()
         || crate::map_copy::sum_relayout(from, to)
         || crate::map_copy::sum_list_relayout(from, to).is_some()
+        || crate::map_copy::tuple_relayout(from, to)
 }
 
 /// `t`, or a copy of it where it is a record going into other field types.

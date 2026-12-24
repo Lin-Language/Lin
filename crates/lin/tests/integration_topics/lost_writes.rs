@@ -1117,3 +1117,64 @@ type L = { "type": "l", "n": Int32 }
         assert_eq!(run(&program), vec![r#"{"type": "r", "u": 2, "next": null}"#.to_string()], "{program}");
     }
 }
+
+#[test]
+fn a_concat_bound_to_a_list_of_other_field_types_leaves_the_source() {
+    let families = [
+        ("type S = { \"k\": \"a\", \"v\": Int32 }\ntype T = { \"k\": \"a\", \"v\": Int32 | String }", "{ \"k\": \"a\", \"v\": 5 }"),
+        (
+            "type S = { \"k\": \"a\", \"v\": Int32, \"one\": S | String | Null }\ntype T = { \"k\": \"a\", \"v\": Int32 | String, \"one\": T | String | Null }",
+            "{ \"k\": \"a\", \"v\": 5, \"one\": null }",
+        ),
+    ];
+    let binds = [
+        "val ws: T[] = xs.concat(xs)",
+        "val ts: T[] = []\nval ws: T[] = xs.concat(ts)",
+        "val ts: T[] = []\nval ws: T[] = ts.concat(xs)",
+        "val id = (l: T[]): T[] => l\nval ws = id(xs.concat(xs))",
+        "val h: { \"f\": T[] } = { \"f\": xs.concat(xs) }\nval ws = h[\"f\"]",
+    ];
+    for (types, leaf) in families {
+        for bind in binds {
+            let program = format!(
+                "import {{ print }} from \"std/io\"\nimport {{ concat }} from \"std/iter\"\n{types}\nval leaf: S = {leaf}\nval xs: S[] = [leaf]\n{bind}\nval w = ws[0]\nw[\"v\"] = \"text\"\nprint(\"${{ws[0][\"v\"]}} ${{leaf[\"v\"] + 1}} ${{xs[0][\"v\"] + 1}}\")\n"
+            );
+            assert_eq!(run(&program), vec!["text 6 6"], "{program}");
+        }
+    }
+}
+
+#[test]
+fn a_tuple_bound_to_a_tuple_of_other_record_types_is_a_copy_that_takes_writes() {
+    let types = [
+        "type R = { \"n\": Int32 }\ntype W = { \"n\": Int32, \"s\": String }\nval a: W = { \"n\": 1, \"s\": \"s\" }",
+        "type R = { \"n\": Int32 | String, \"l\": Int32[] }\ntype W = { \"s\": String, \"l\": Int32[], \"n\": Int32 }\nval a: W = { \"n\": 1, \"l\": [1], \"s\": \"s\" }",
+    ];
+    let binds = [
+        "val v: [W, Int32] = [a, 2]\nval u: [R, Int32] = v",
+        "val u: [R, Int32] = [a, 2]",
+        "val f = (): [W, Int32] => [a, 2]\nval u: [R, Int32] = f()",
+        "val v: [W | Null, Int32] = [a, 2]\nval u: [R | Null, Int32] = v",
+        "val v: [[W, Int32], Int32] = [[a, 2], 3]\nval n: [[R, Int32], Int32] = v\nval u = n[0]",
+    ];
+    for (types, bind) in types.iter().flat_map(|types| binds.iter().map(move |bind| (types, bind))) {
+        let program = format!(
+            "import {{ print }} from \"std/io\"\n{types}\n{bind}\nval h = u[0]\nif h is R then h[\"n\"] = 9\nval g = u[0]\nif g is R then print(\"${{g[\"n\"]}} ${{a[\"n\"]}}\")\n"
+        );
+        assert_eq!(run(&program), vec!["9 1"], "{program}");
+    }
+}
+
+#[test]
+fn a_write_into_a_record_inside_a_tuple_passed_as_a_narrower_tuple_is_refused() {
+    let program = "import { print } from \"std/io\"\ntype R = { \"n\": Int32 }\ntype W = { \"n\": Int32, \"s\": String }\nval w = (p: [R, Int32]): Null =>\n  p[0][\"n\"] = 9\n  return null\nval v: [W, Int32] = [{ \"n\": 1, \"s\": \"s\" }, 2]\nw(v)\nprint(v[0][\"n\"])\n";
+    let (ok, errors) = check(program);
+    assert!(!ok && errors.contains("that write would not reach `v`"), "{errors}");
+    assert!(errors.contains("declare the parameter with its type (`p: [W, Int32]`)"), "{errors}");
+}
+
+#[test]
+fn a_tuple_whose_records_differ_only_by_a_literal_type_is_shared() {
+    let program = "import { print } from \"std/io\"\ntype R = { \"n\": Int32, \"k\": String, \"m\": Int32 }\ntype W = { \"n\": Int32, \"k\": \"a\", \"m\": 1 | 2 }\nval f = (p: [R, Int32]): Null =>\n  p[0][\"n\"] = 9\n  return null\nval v: [W, Int32] = [{ \"n\": 1, \"k\": \"a\", \"m\": 1 }, 2]\nf(v)\nprint(v[0][\"n\"])\n";
+    assert_eq!(run(program), vec!["9"]);
+}

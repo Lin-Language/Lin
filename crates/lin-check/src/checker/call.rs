@@ -2965,6 +2965,20 @@ impl Checker {
             }
         }
         let is_empty_literal = |e: &Expr| matches!(e, Expr::Array(els, _, _) if els.is_empty());
+        // A list of records typed otherwise is converted as a spread of it would be, so that the
+        // result holds no record that a write through its own type could change the source's.
+        if let Some(Type::Array(want)) = expected_list.as_ref().filter(|t| !t.contains_type_var()) {
+            for typed in typed_args.iter_mut() {
+                let from = typed.ty();
+                let Type::Array(elem) = &from else { continue };
+                if elem != want && !elem.contains_type_var() && crate::compat::is_compatible_env(elem, want, Some(&self.env), false, &mut 0) {
+                    let span = typed.span();
+                    let value = std::mem::replace(typed, TypedExpr::NullLit(span));
+                    let to = Type::Array(want.clone());
+                    *typed = TypedExpr::Coerce { span, from: from.clone(), to, expr: Box::new(value) };
+                }
+            }
+        }
         let elem_of = |e: &Expr, t: Type| match t {
             Type::Array(elem) if !is_empty_literal(e) => Some(Some(*elem)),
             Type::Array(_) => Some(None),

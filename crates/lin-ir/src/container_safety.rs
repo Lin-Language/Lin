@@ -742,7 +742,7 @@ impl<'a> Pass<'a> {
     /// An argument that the call converts to a copy of the caller's record, handed to a function that
     /// writes through the parameter: the write would land on the copy.
     fn check_copy_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
-        let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::Map { .. } | Type::TypeVar(_) | Type::Function { .. });
+        let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::TypeVar(_) | Type::Function { .. });
         if !aggregate(&arg.ty()) {
             return;
         }
@@ -849,7 +849,11 @@ impl<'a> Pass<'a> {
             } else {
                 (
                     format!("{name} is called here with a {w}, but it takes a `{h}`, which holds exactly its own fields, so each call {may_pass} it a copy"),
-                    format!("declare the parameter with an inline record type (`{p}: {inline}`), which shares the caller's record", p = wr.param, inline = inline_type(h)),
+                    if matches!(h, Type::FixedArray(_)) {
+                        format!("declare the parameter with the caller's type (`{p}: {w}`), which shares the caller's tuple", p = wr.param)
+                    } else {
+                        format!("declare the parameter with an inline record type (`{p}: {inline}`), which shares the caller's record", p = wr.param, inline = inline_type(h))
+                    },
                 )
             };
             out.push(
@@ -965,6 +969,8 @@ impl<'a> Pass<'a> {
             format!("put a copy of your own into the union (`{{ ...{copy_of} }}`), or give the union a member that types {who}'s fields as they are, which shares it")
         } else if sum {
             format!("a sum value is its own node, not the `{origin}` record it was built from, so no parameter of the sum type can share {who}: take the variant where the function writes (`{pname}: {origin}`), or build the sum first (`val sum: {declared} = {copy_of}`), pass that and read the result from `sum`")
+        } else if matches!(declared, Type::FixedArray(_)) {
+            format!("To change {who}, declare the parameter with its type (`{pname}: {origin}`), which shares it; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that")
         } else {
             let (differs, inline, left_out) = record_difference(&origin, &declared);
             let differs = if differs.is_empty() { String::new() } else { format!("`{declared}` differs from `{origin}` in {}. ", differs.join(", ")) };
