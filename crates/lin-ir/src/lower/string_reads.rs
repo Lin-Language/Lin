@@ -5,12 +5,16 @@
 //! loop runs, one test of the range before the loop answers for every read, so the loop is lowered
 //! twice: with reads that load the byte and nothing else, and as written.
 
+use std::collections::HashSet;
+
 use lin_check::typed_ir::{for_each_child_mut, TypedExpr, TypedStmt};
+
+use crate::monomorphize::collect_local_slots_expr;
 
 use super::packed_source::node_count;
 use super::*;
 
-/// The largest callbacks worth emitting twice.
+/// The most nodes of callbacks and initial value worth emitting twice.
 const MAX_DUPLICATED_NODES: usize = 48;
 
 const WRAPPERS: [(&str, &str); 2] =
@@ -31,17 +35,24 @@ fn ascii_read(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Option
     WRAPPERS.iter().find(|(read, _)| read == symbol).map(|(_, ascii)| *ascii)
 }
 
-/// Whether the string in `slot` is bound before the loop and stays the same value throughout.
-fn unchanging(slot: usize, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
-    !ctx.global_var_slots.contains(&slot)
+/// Whether `slot` holds one string from before the loop to its end: it is stored as a `String`, which
+/// a read's narrowed type does not show, it is bound outside the callback, and nothing assigns it.
+fn unchanging(slot: usize, inner: &HashSet<usize>, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    let stored = match builder.slots.get(&slot) {
+        Some(temp) => builder.temp_types.get(temp),
+        None => ctx.global_val_slots.get(&slot),
+    };
+    matches!(stored, Some(Type::Str))
+        && !inner.contains(&slot)
+        && !ctx.global_var_slots.contains(&slot)
         && !ctx.mutable_cell_slots.contains(&slot)
-        && (builder.slots.contains_key(&slot) || ctx.global_val_slots.contains_key(&slot))
 }
 
 /// Points each read `s.f(index)` in `e` at its unchecked form, and records `s`.
 fn retarget(
     e: &mut TypedExpr,
     index: usize,
+    inner: &HashSet<usize>,
     reads: &mut Vec<(usize, TypedExpr)>,
     fresh: &mut Vec<(usize, &'static str)>,
     builder: &FuncBuilder,
@@ -50,7 +61,7 @@ fn retarget(
     if let TypedExpr::Call { func, args, partial: false, .. } = e {
         if let [string @ TypedExpr::LocalGet { slot, .. }, TypedExpr::LocalGet { slot: at, .. }] = args.as_slice() {
             let slot = *slot;
-            if *at == index && matches!(string.ty(), Type::Str) && unchanging(slot, builder, ctx) {
+            if *at == index && matches!(string.ty(), Type::Str) && unchanging(slot, inner, builder, ctx) {
                 if let Some(ascii) = ascii_read(func, builder, ctx) {
                     if !reads.iter().any(|(s, _)| *s == slot) {
                         reads.push((slot, string.clone()));
@@ -63,7 +74,7 @@ fn retarget(
             }
         }
     }
-    for_each_child_mut(e, &mut |c| retarget(c, index, reads, fresh, builder, ctx));
+    for_each_child_mut(e, &mut |c| retarget(c, index, inner, reads, fresh, builder, ctx));
 }
 
 pub(crate) fn version_over_string_reads(
@@ -81,6 +92,8 @@ pub(crate) fn version_over_string_reads(
     // Down the chain to the `range`: the callback applied to it is the one that sees its elements.
     let mut source = &args[0];
     let mut depth = 0;
+    let mut copied = vec![callback];
+    copied.extend((name == "lin_reduce").then(|| &args[1]));
     let (start, end) = loop {
         match range_for_bounds(source, builder, ctx) {
             Some((start, end, None)) => break (start.clone(), end.clone()),
@@ -93,21 +106,28 @@ pub(crate) fn version_over_string_reads(
             return None;
         }
         (callback, element) = (&inner[1], 0);
+        copied.push(callback);
         source = &inner[0];
         depth += 1;
     };
     if matches!(&start, TypedExpr::LocalGet { slot, .. } if ctx.string_read_ranges.contains(slot)) {
         return None;
     }
-    let TypedExpr::Function { params, body, .. } = callback else { return None };
+    let TypedExpr::Function { params, .. } = callback else { return None };
     let index = params.get(element)?.slot;
-    if node_count(body)? > MAX_DUPLICATED_NODES {
+    let nodes = copied.into_iter().map(|e| match e {
+        TypedExpr::Function { body, .. } => node_count(body),
+        other => node_count(other),
+    });
+    if nodes.sum::<Option<usize>>()? > MAX_DUPLICATED_NODES {
         return None;
     }
     let mut ascii_callback = callback.clone();
     let (mut reads, mut fresh) = (Vec::new(), Vec::new());
-    let TypedExpr::Function { body, .. } = &mut ascii_callback else { unreachable!("matched above") };
-    retarget(body, index, &mut reads, &mut fresh, builder, ctx);
+    let TypedExpr::Function { params, body, .. } = &mut ascii_callback else { unreachable!("matched above") };
+    let mut inner: HashSet<usize> = params.iter().map(|p| p.slot).collect();
+    collect_local_slots_expr(body, &mut inner);
+    retarget(body, index, &inner, &mut reads, &mut fresh, builder, ctx);
     if reads.is_empty() {
         return None;
     }

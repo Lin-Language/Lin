@@ -1876,7 +1876,7 @@ fn collect_local_slots(func: &TypedExpr, out: &mut std::collections::HashSet<usi
     }
 }
 
-fn collect_local_slots_expr(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
+pub(crate) fn collect_local_slots_expr(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
     match expr {
         TypedExpr::Function { params, body, .. } => {
             for p in params { out.insert(p.slot); }

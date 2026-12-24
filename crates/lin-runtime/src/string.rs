@@ -1354,8 +1354,12 @@ pub unsafe extern "C-unwind" fn lin_string_char_code(s: *const LinString, index:
 /// a good part of it.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_ascii_covers(s: *const LinString, start: i32, end: i32) -> bool {
+    // An empty range reads nothing, and the string may be a `val` not yet initialised.
+    if start < 0 || end <= start || s.is_null() {
+        return false;
+    }
     let len = (*s).len as usize;
-    if start < 0 || end <= start || end as usize > len {
+    if end as usize > len {
         return false;
     }
     LinString::is_ascii_cached(s, (end - start) as usize >= len / 4) == Some(true)

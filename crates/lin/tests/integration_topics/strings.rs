@@ -1878,3 +1878,101 @@ print("${range(0, 5).filter(i => "a-b-c".at(i) == "-").map(i => i * 10).reduce(0
 "#);
     assert_eq!(output, ["1266 1390 3926 0", "6122 -4 2000 404", "abc é€😀 100", "97;98;99;99;99;", "40"]);
 }
+
+/// The test before a `range` loop reads the string, so it may only name a variable stored as a
+/// `String`: one narrowed inside the callback can hold anything before the loop.
+#[test]
+fn test_string_reads_narrowed_inside_the_loop() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, reduce, for, map, filter } from "std/iter"
+val nul = (s: String | Null, n: Int32): Int32 =>
+  return range(0, n).reduce(0, (acc, i) => if s != null then acc + s.charCode(i) else acc + 1)
+val other = (s: String | Int32, n: Int32): Int32 =>
+  return range(0, n).reduce(0, (acc, i) => if s is String then acc + s.charCode(i) else acc + 1)
+print(toString(nul("abc", 3)))
+print(toString(nul(null, 5)))
+print(toString(other("abc", 3)))
+print(toString(other(7, 5)))
+"#);
+    assert_eq!(output, ["294", "5", "294", "5"]);
+}
+
+/// The same for a captured union, a string bound in the callback and a `match` arm.
+#[test]
+fn test_string_reads_of_captured_and_callback_bound_strings() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, reduce, for, map, filter } from "std/iter"
+val run = (s: String | Null, t: String | Int32, n: Int32): Null =>
+  val inner = () => range(0, n).reduce(0, (acc, i) => if s != null then acc + s.charCode(i) else acc + 1)
+  print(toString(inner()))
+  range(0, n).for(i =>
+    if t is String then print(t.at(i))
+  )
+  val joined = range(0, n).reduce("", (acc, i) =>
+    val u = s ?? "xyz"
+    return "${acc}${u.charCode(i)};"
+  )
+  print(joined)
+  val matched = range(0, n).reduce(0, (acc, i) =>
+    match t
+      is String => acc + t.charCode(i)
+      else => acc + 1
+  )
+  print(toString(matched))
+run("abc", "de", 3)
+run(null, 4, 3)
+"#);
+    assert_eq!(output, ["294", "d", "e", "97;98;99;", "200", "3", "120;121;122;", "3"]);
+}
+
+/// The same for a module-level `String | Null`.
+#[test]
+fn test_string_reads_of_a_global_union() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, reduce, for, map, filter } from "std/iter"
+val mk = (x: Int32): String | Null => if x > 0 then "hello" else null
+val g: String | Null = mk(0)
+val h: String | Null = mk(1)
+val f = (n: Int32): Int32 =>
+  return range(0, n).reduce(0, (acc, i) => if g != null then acc + g.charCode(i) else acc + 1)
+val k = (n: Int32): Int32 =>
+  return range(0, n).reduce(0, (acc, i) => if h != null then acc + h.charCode(i) else acc + 1)
+print(toString(f(5)))
+print(toString(k(5)))
+"#);
+    assert_eq!(output, ["5", "532"]);
+}
+
+/// A function run by a `val`'s own initialiser loops over nothing and must not look at it.
+#[test]
+fn test_empty_range_reads_no_uninitialised_string() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, reduce, for, map, filter } from "std/iter"
+val late: String = build(0)
+val build = (n: Int32): String =>
+  val seen = range(0, n).reduce(0, (acc, i) => acc + late.charCode(i))
+  return "abc${seen}"
+print(late)
+"#);
+    assert_eq!(output, ["abc0"]);
+}
+
+/// An accumulator read by the element is a different string at each step.
+#[test]
+fn test_string_reads_of_an_accumulator() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, reduce, for, map, filter } from "std/iter"
+val run = (n: Int32): Null =>
+  val folded = range(0, n).reduce("abc", (s, i) => "${s}${s.charCode(i)}")
+  print(folded)
+  val xs = range(0, n).filter(i => "a-b".at(i) == "-").map(i => i + 1)
+  print(toString(xs))
+run(3)
+"#);
+    assert_eq!(output, ["abc979899", "[2]"]);
+}
