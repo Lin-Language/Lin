@@ -172,10 +172,17 @@ fn float_payload(tag: u8, f: f64) -> u64 {
     }
 }
 
+/// Whether `value` is already a number of the one numeric type `shape` accepts.
+#[inline(always)]
+fn is_the_shapes_number(shape: &Shape, value: &TaggedVal) -> bool {
+    value.tag != TAG_NULL && value.tag as u32 == shape.number && shape.accepts & bits::RECURSIVE == 0 && shape.schema.is_null()
+}
+
 /// Check `value` against `shape`, converting it where a typed reader needs another representation.
 /// The value is borrowed.
+#[inline]
 pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conformed {
-    if shape.is_null() {
+    if shape.is_null() || is_the_shapes_number(&*shape, value) {
         return Ok(None);
     }
     if !matches!(value.tag, TAG_ARRAY | TAG_MAP | TAG_RECORD) {
