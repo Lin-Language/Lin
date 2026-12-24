@@ -120,7 +120,7 @@ unsafe fn array_layout() -> Layout {
 /// A new list header: no stride and no free bytes in front of `data`.
 #[inline(always)]
 unsafe fn alloc_header() -> *mut LinArray {
-    let arr = alloc(array_layout()) as *mut LinArray;
+    let arr = crate::alloc_object(array_layout()) as *mut LinArray;
     if arr.is_null() {
         std::alloc::handle_alloc_error(array_layout());
     }
@@ -187,7 +187,7 @@ pub unsafe extern "C" fn lin_array_alloc(initial_cap: u64) -> *mut LinArray {
     // A tagged list keeps its element shape here (`shape`).
     (*ptr).elem_named_desc = std::ptr::null();
     let elem_layout = array_elem_layout(cap);
-    (*ptr).data = alloc(elem_layout) as *mut LinArrayElem;
+    (*ptr).data = crate::alloc_object(elem_layout) as *mut LinArrayElem;
     ptr
 }
 
@@ -3834,7 +3834,7 @@ macro_rules! flat_small_int {
                 std::mem::size_of::<$t>() * cap as usize,
                 std::mem::align_of::<$t>(),
             );
-            (*ptr).data = alloc(data_layout) as *mut LinArrayElem;
+            (*ptr).data = crate::alloc_object(data_layout) as *mut LinArrayElem;
             ptr
         }
 

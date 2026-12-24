@@ -369,7 +369,7 @@ pub extern "C" fn lin_sumnode_alloc(size: usize, desc: *const u8) -> *mut u8 {
         // Zeroed so any unwritten padding/field/payload bytes (incl. heap-field ptr slots that codegen
         // has not yet stored) are deterministic NULL; the allocator zeroes small blocks inline and skips
         // fresh pages, which beats a separate out-of-line memset call.
-        let ptr = alloc_zeroed(layout);
+        let ptr = crate::alloc_object_zeroed(layout);
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }

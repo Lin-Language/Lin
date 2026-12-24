@@ -45,6 +45,45 @@ unsafe impl std::alloc::GlobalAlloc for FastMiMalloc {
     }
 }
 
+/// A new block for a heap object, aligned to 8 at most. Under mimalloc a small one is taken straight
+/// from its small-block entry point, without the layers `std::alloc::alloc` goes through. Null when
+/// memory is out.
+///
+/// # Safety
+/// As `std::alloc::alloc`.
+#[inline(always)]
+pub(crate) unsafe fn alloc_object(layout: std::alloc::Layout) -> *mut u8 {
+    debug_assert!(layout.align() <= 8);
+    #[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
+    if layout.size() <= MI_SMALL_SIZE_MAX {
+        return mi_malloc_small(layout.size()).cast();
+    }
+    std::alloc::alloc(layout)
+}
+
+/// [`alloc_object`] with the block zeroed.
+///
+/// # Safety
+/// As `std::alloc::alloc_zeroed`.
+#[inline(always)]
+pub(crate) unsafe fn alloc_object_zeroed(layout: std::alloc::Layout) -> *mut u8 {
+    debug_assert!(layout.align() <= 8);
+    #[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
+    if layout.size() <= MI_SMALL_SIZE_MAX {
+        return mi_zalloc_small(layout.size()).cast();
+    }
+    std::alloc::alloc_zeroed(layout)
+}
+
+#[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
+const MI_SMALL_SIZE_MAX: usize = 128 * std::mem::size_of::<*const u8>();
+
+#[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
+extern "C" {
+    fn mi_malloc_small(size: usize) -> *mut std::ffi::c_void;
+    fn mi_zalloc_small(size: usize) -> *mut std::ffi::c_void;
+}
+
 #[cfg(feature = "leak-count")]
 pub mod leak_count;
 #[cfg(feature = "leak-count")]

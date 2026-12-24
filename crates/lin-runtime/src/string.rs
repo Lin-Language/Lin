@@ -749,7 +749,7 @@ const HEADER_ALIGN: usize = std::mem::align_of::<u64>();
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_alloc(len: u32) -> *mut LinString {
     let layout = Layout::from_size_align_unchecked(HEADER_SIZE + len as usize, HEADER_ALIGN);
-    let ptr = alloc_zeroed(layout) as *mut LinString;
+    let ptr = crate::alloc_object_zeroed(layout) as *mut LinString;
     (*ptr).refcount = 1;
     (*ptr).len = len;
     ptr
@@ -759,7 +759,7 @@ pub unsafe extern "C" fn lin_string_alloc(len: u32) -> *mut LinString {
 #[inline]
 unsafe fn string_alloc_uninit(len: u32) -> *mut LinString {
     let layout = Layout::from_size_align_unchecked(HEADER_SIZE + len as usize, HEADER_ALIGN);
-    let ptr = std::alloc::alloc(layout) as *mut LinString;
+    let ptr = crate::alloc_object(layout) as *mut LinString;
     if ptr.is_null() {
         std::alloc::handle_alloc_error(layout);
     }

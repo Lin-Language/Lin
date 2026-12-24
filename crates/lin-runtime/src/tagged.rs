@@ -144,7 +144,7 @@ pub unsafe fn is_cached_box_pub(p: *const u8) -> bool {
 
 pub unsafe fn alloc_tagged(tag: u8, payload: u64) -> *mut u8 {
     let layout = Layout::new::<TaggedVal>();
-    let ptr = alloc(layout);
+    let ptr = crate::alloc_object(layout);
     if ptr.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
