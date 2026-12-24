@@ -21,8 +21,69 @@ pub fn resolve_type_spanned(
     type_expr: &TypeExpr,
     env: &TypeEnv,
 ) -> Result<Type, (Span, String, Option<String>)> {
+    let written = resolve_declared_body(type_expr, env)?;
+    Ok(unfold_written_slots(type_expr, written, env))
+}
+
+/// The body of a `type` declaration as written. A use of the declared name unfolds it.
+pub fn resolve_declared_body(
+    type_expr: &TypeExpr,
+    env: &TypeEnv,
+) -> Result<Type, (Span, String, Option<String>)> {
     start_expansion(env);
     resolve_type_inner(type_expr, env, &mut std::collections::HashSet::new())
+}
+
+/// An inline annotation gives a field or element of a union that refers to itself the type a declared
+/// record would, so that both hold the same record.
+pub(crate) fn unfold_written_slots(written: &TypeExpr, ty: Type, env: &TypeEnv) -> Type {
+    fn slot(written: &TypeExpr, ty: Type, env: &TypeEnv) -> Type {
+        match written {
+            TypeExpr::Object(..) | TypeExpr::Array(..) | TypeExpr::FixedArray(..) | TypeExpr::IndexSig(..) => {
+                unfold_written_slots(written, ty, env)
+            }
+            _ if Type::sum_type_or_null(&ty) && names_a_type(&ty) => {
+                expand_declaration(&ty, env, &mut Default::default()).unwrap_or(ty)
+            }
+            _ => unfold_written_slots(written, ty, env),
+        }
+    }
+    match (written, ty) {
+        (TypeExpr::Object(fields, _), Type::Object { fields: mut types, sealed, name }) => {
+            for (key, written) in fields {
+                if let Some(t) = types.get_mut(key) {
+                    *t = slot(written, t.clone(), env);
+                }
+            }
+            Type::Object { fields: types, sealed, name }
+        }
+        (TypeExpr::Array(element, _), Type::Array(t)) => Type::Array(Box::new(slot(element, *t, env))),
+        (TypeExpr::FixedArray(elements, _), Type::FixedArray(types)) => {
+            Type::FixedArray(elements.iter().zip(types).map(|(w, t)| slot(w, t, env)).collect())
+        }
+        (TypeExpr::IndexSig(_, value, _), Type::Map { key, value: t, name }) => {
+            Type::Map { key, value: Box::new(slot(value, *t, env)), name }
+        }
+        (TypeExpr::Function(params, ret, _), Type::Function { params: types, ret: r, required, lset, opaque }) => {
+            Type::Function {
+                params: params.iter().zip(types).map(|(w, t)| unfold_written_slots(w, t, env)).collect(),
+                ret: Box::new(unfold_written_slots(ret, *r, env)),
+                required,
+                lset,
+                opaque,
+            }
+        }
+        (_, ty) => ty,
+    }
+}
+
+fn names_a_type(ty: &Type) -> bool {
+    match ty {
+        Type::Named(_) => true,
+        Type::Union(members) => members.iter().any(names_a_type),
+        Type::Object { fields, .. } => fields.values().any(names_a_type),
+        _ => false,
+    }
 }
 
 /// Most type nodes one expansion may unfold (COMPILER.md § Type size limit).

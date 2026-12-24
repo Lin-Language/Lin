@@ -287,6 +287,15 @@ impl Checker {
         type_ann: &lin_parse::ast::TypeExpr,
         env: &crate::env::TypeEnv,
     ) -> Result<Type, String> {
+        let written = self.resolve_written_with_number(type_ann, env)?;
+        Ok(crate::resolve::unfold_written_slots(type_ann, written, env))
+    }
+
+    fn resolve_written_with_number(
+        &mut self,
+        type_ann: &lin_parse::ast::TypeExpr,
+        env: &crate::env::TypeEnv,
+    ) -> Result<Type, String> {
         use lin_parse::ast::TypeExpr;
         match type_ann {
             TypeExpr::Named(name, _) if name == "Number" => {
@@ -295,26 +304,26 @@ impl Checker {
                 Ok(Type::TypeVar(id))
             }
             TypeExpr::Array(inner, _) => {
-                Ok(Type::Array(Box::new(self.resolve_type_with_number_in(inner, env)?)))
+                Ok(Type::Array(Box::new(self.resolve_written_with_number(inner, env)?)))
             }
             TypeExpr::FixedArray(types, _) => Ok(Type::FixedArray(
-                types.iter().map(|t| self.resolve_type_with_number_in(t, env)).collect::<Result<_, _>>()?,
+                types.iter().map(|t| self.resolve_written_with_number(t, env)).collect::<Result<_, _>>()?,
             )),
             TypeExpr::Union(types, _) | TypeExpr::TaggedUnion(types, _) => {
                 let resolved: Result<Vec<Type>, String> =
-                    types.iter().map(|t| self.resolve_type_with_number_in(t, env)).collect();
+                    types.iter().map(|t| self.resolve_written_with_number(t, env)).collect();
                 Ok(Type::flatten_union(resolved?))
             }
             TypeExpr::Function(params, ret, _) => {
                 let param_types: Result<Vec<Type>, String> =
-                    params.iter().map(|p| self.resolve_type_with_number_in(p, env).map(|t| t)).collect();
-                let ret_type = self.resolve_type_with_number_in(ret, env)?;
+                    params.iter().map(|p| self.resolve_written_with_number(p, env).map(|t| t)).collect();
+                let ret_type = self.resolve_written_with_number(ret, env)?;
                 Ok(Type::func(param_types?, ret_type))
             }
             TypeExpr::Object(fields, _) => {
                 let mut resolved = indexmap::IndexMap::new();
                 for (key, te) in fields {
-                    resolved.insert(key.clone(), self.resolve_type_with_number_in(te, env)?);
+                    resolved.insert(key.clone(), self.resolve_written_with_number(te, env)?);
                 }
                 // Inline (anonymous) object annotation → packed (stage 7 / D2, decision 2).
                 Ok(Type::object_sealing(resolved))
@@ -323,7 +332,7 @@ impl Checker {
             // resolve through the standard path. A `Number` nested inside a generic type ARGUMENT is
             // not lowered to a constrained var here (a documented first-cut limitation); it would
             // resolve via the standard resolver where `Number` is still unknown.
-            _ => resolve_type(type_ann, env),
+            _ => crate::resolve::resolve_declared_body(type_ann, env).map_err(|(_, m, _)| m),
         }
     }
 

@@ -1686,13 +1686,13 @@ impl Checker {
             if let Some(h) = help { d.with_help(h) } else { d }
         };
         if params.is_empty() {
-            resolve_type_spanned(body, &self.env).map_err(map_resolve_err)
+            crate::resolve::resolve_declared_body(body, &self.env).map_err(map_resolve_err)
         } else {
             let mut scratch = self.env.clone();
             for param in params {
                 scratch.define_type(param.clone(), Vec::new(), Type::Named(param.clone()));
             }
-            resolve_type_spanned(body, &scratch).map_err(map_resolve_err)
+            crate::resolve::resolve_declared_body(body, &scratch).map_err(map_resolve_err)
         }
     }
 
