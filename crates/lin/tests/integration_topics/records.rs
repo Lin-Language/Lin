@@ -16533,3 +16533,52 @@ print("failed ${failed}")
     let out = run(src);
     assert!(out.iter().any(|l| l == "read 5") && out.iter().any(|l| l == "failed 1"), "{out:?}");
 }
+
+/// #1361: a list stored in a recursive record through `AnyVal` holds records afterwards, so a write
+/// through a typed chain, or through a `val` of an element, reaches it.
+#[test]
+fn test_a_typed_write_reaches_a_recursive_list_stored_through_anyval() {
+    let src = r#"import { print } from "std/io"
+type R = { "a": Int32, "kids": R[] }
+val put = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val peek = (x: AnyVal): AnyVal => x["kids"][0]["kids"][0]["a"]
+
+val r: R = { "a": 0, "kids": [] }
+val w: AnyVal = [{ "a": 1, "kids": [{ "a": 4, "kids": [] }] }]
+put(r, w)
+r["kids"][0]["a"] = 8
+print(r["kids"][0]["a"])
+r["kids"][0]["kids"][0]["a"] = 9
+print(peek(r))
+val first = r["kids"][0]
+first["a"] = 11
+print(r["kids"][0]["a"])
+print(w)
+"#;
+    assert_eq!(run(src), vec!["8", "9", "11", r#"[{"a": 11, "kids": [{"a": 9, "kids": []}]}]"#]);
+}
+
+/// #1361: the same with the types declared the other way round and `null` members, spelled with the
+/// element type written out and named.
+#[test]
+fn test_a_typed_write_reaches_a_stored_recursive_list_with_null_members() {
+    let head = r#"import { print } from "std/io"
+val put = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val peek = (x: AnyVal): AnyVal => x["kids"][1]["kids"][1]["a"]
+
+val w: AnyVal = [null, { "kids": [null, { "kids": [], "a": 4 }], "a": 1 }]
+"#;
+    let top = r#"val r: Node = { "kids": [], "a": 0 }
+put(r, w)
+val first = r["kids"][1]
+if first != null then
+  first["a"] = 8
+"#;
+    let written_out = format!(
+        "{head}type Node = {{ \"kids\": (Node | Null)[], \"a\": Int32 }}\n{top}  val second = first[\"kids\"][1]\n  if second != null then\n    second[\"a\"] = 9\nprint(peek(r))\nprint(w)\n"
+    );
+    assert_eq!(run(&written_out), vec!["9", r#"[null, {"kids": [null, {"kids": [], "a": 9}], "a": 8}]"#]);
+    let named = format!("{head}type Node = {{ \"kids\": Child[], \"a\": Int32 }}\ntype Child = Node | Null\n{top}print(peek(r))\nprint(w)\n");
+    assert_eq!(run(&named), vec!["4", r#"[null, {"kids": [null, {"kids": [], "a": 4}], "a": 8}]"#]);
+}
+
