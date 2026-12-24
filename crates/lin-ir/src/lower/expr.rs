@@ -1226,7 +1226,11 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
         builder.checked_read_temps.insert(result);
     }
     if matches!(expr, TypedExpr::LocalGet { slot, .. } if ctx.record_pointer_slots.contains(slot)) {
-        builder.record_pointer_temps.insert(result);
+        // The mark is a temp's, and the arm for any other storage reads the same list.
+        let pointers = builder.alloc_temp(expr.ty());
+        builder.emit(Instruction::Copy { dst: pointers, src: result });
+        builder.record_pointer_temps.insert(pointers);
+        return pointers;
     }
     result
 }
