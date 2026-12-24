@@ -1477,7 +1477,7 @@ fn int_str_cache() -> &'static IntStrCache {
 
 // Immortal one-byte ASCII strings for `charAt`/`at`: same safety contract as `IntStrCache`
 // (immortal refcount, immutable, never freed, benign to share across threads, hash precomputed).
-struct AsciiStrCache([*mut LinString; 128]);
+struct AsciiStrCache([*mut LinString; 128], *mut LinString);
 // SAFETY: every pointer targets an immortal, immutable LinString; nothing writes or frees them.
 unsafe impl Sync for AsciiStrCache {}
 unsafe impl Send for AsciiStrCache {}
@@ -1486,6 +1486,13 @@ static ASCII_STR_CACHE: OnceLock<AsciiStrCache> = OnceLock::new();
 
 #[cold]
 fn build_ascii_str_cache() -> AsciiStrCache {
+    // SAFETY: as below, with no bytes to fill.
+    let empty = unsafe {
+        let ptr = lin_string_alloc(0);
+        (*ptr).refcount = IMMORTAL_RC;
+        LinString::store_hash(ptr, string_hash_word(&[]));
+        ptr
+    };
     let mut a = [std::ptr::null_mut(); 128];
     for (i, slot) in a.iter_mut().enumerate() {
         // SAFETY: lin_string_alloc returns a fresh, owned LinString of the right size.
@@ -1497,13 +1504,24 @@ fn build_ascii_str_cache() -> AsciiStrCache {
             *slot = ptr;
         }
     }
-    AsciiStrCache(a)
+    AsciiStrCache(a, empty)
 }
 
 /// The shared immortal one-character string for ASCII byte `b` (`b < 128`).
 #[inline]
 fn ascii_char_str(b: u8) -> *mut LinString {
     ASCII_STR_CACHE.get_or_init(|| immortal_scope(build_ascii_str_cache)).0[(b & 0x7f) as usize]
+}
+
+/// A string of `bytes`, which are UTF-8: the shared immortal one for no bytes or one ASCII
+/// character, else a new one with a ref for the caller.
+#[inline]
+pub(crate) unsafe fn text_string(bytes: &[u8]) -> *mut LinString {
+    match *bytes {
+        [] => ASCII_STR_CACHE.get_or_init(|| immortal_scope(build_ascii_str_cache)).1,
+        [byte] if byte < 128 => ascii_char_str(byte),
+        _ => lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32),
+    }
 }
 
 #[no_mangle]
@@ -2162,7 +2180,7 @@ pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter:
     let delim = (*delimiter).as_str();
     let arr = lin_array_alloc(4);
     let push_part = |part: &str| {
-        let part_str = lin_string_from_bytes(part.as_ptr(), part.len() as u32);
+        let part_str = text_string(part.as_bytes());
         let cell = &part_str as *const *mut LinString as *const u8;
         // Tag each element TAG_STR (not 0/TAG_NULL): the array owns the fresh string.
         // A wrong tag makes generic iteration (for/map) read the element as null and
