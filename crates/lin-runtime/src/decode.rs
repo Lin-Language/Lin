@@ -1191,7 +1191,7 @@ unsafe fn validate_int_map(
     if tag == TAG_MAP {
         let m = payload as *const LinMap;
         if !m.is_null() && (*m).len != 0 && (*m).key_kind != KEY_KIND_STRING {
-            let src_unsigned = (*m).key_unsigned != 0;
+            let src_unsigned = (*m).key_unsigned();
             for i in 0..(*m).len as usize {
                 let bits = *(*m).order.add(i);
                 let Some(v) = crate::map::map_value_int(m, bits as i64) else {
@@ -1288,7 +1288,7 @@ unsafe fn decode_int_map(
     if tag == TAG_MAP {
         let m = payload as *const LinMap;
         if !m.is_null() && (*m).len != 0 && (*m).key_kind != KEY_KIND_STRING {
-            let src_unsigned = (*m).key_unsigned != 0;
+            let src_unsigned = (*m).key_unsigned();
             let out = crate::map::lin_map_alloc((*m).len, kind_flags);
             let mut result: Result<(), String> = Ok(());
             for i in 0..(*m).len as usize {

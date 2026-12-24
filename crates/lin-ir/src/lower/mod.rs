@@ -214,6 +214,9 @@ pub fn lower_entry_module_with_imports(
                 if is_std_spec(n, "std/array", "at", module.spec_origins.get(slot)) {
                     ctx.at_spec_slots.insert(*slot);
                 }
+                if is_std_spec(n, "std/object", "omit", module.spec_origins.get(slot)) {
+                    ctx.omit_spec_slots.insert(*slot);
+                }
                 if is_std_spec(n, "std/object", "keys", module.spec_origins.get(slot)) {
                     ctx.keys_spec_slots.insert(*slot);
                 }
@@ -889,6 +892,9 @@ pub fn lower_import_module_with_imports(
             if is_std_spec(name, "std/array", "at", module.spec_origins.get(slot)) {
                 ctx.at_spec_slots.insert(*slot);
             }
+            if is_std_spec(name, "std/object", "omit", module.spec_origins.get(slot)) {
+                ctx.omit_spec_slots.insert(*slot);
+            }
             if is_std_spec(name, "std/object", "keys", module.spec_origins.get(slot)) {
                 ctx.keys_spec_slots.insert(*slot);
             }
@@ -1216,6 +1222,7 @@ pub(crate) struct LowerCtx {
     from_entries_spec_slots: std::collections::HashSet<usize>,
     values_spec_slots: std::collections::HashSet<usize>,
     keys_spec_slots: std::collections::HashSet<usize>,
+    omit_spec_slots: std::collections::HashSet<usize>,
     at_spec_slots: std::collections::HashSet<usize>,
     /// The `values(m)` and `keys(m)` calls, by span, whose loop may read `m` itself
     /// ([`mark_map_walk`]).
@@ -1376,6 +1383,7 @@ impl LowerCtx {
             from_entries_spec_slots: Default::default(),
             values_spec_slots: Default::default(),
             keys_spec_slots: Default::default(),
+            omit_spec_slots: Default::default(),
             at_spec_slots: Default::default(),
             map_walks: Default::default(),
             flat_producer_spec_slots: std::collections::HashSet::new(),

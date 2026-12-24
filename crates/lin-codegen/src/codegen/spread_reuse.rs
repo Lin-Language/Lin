@@ -60,6 +60,8 @@ fn spread_build(func: &lir::LinFunction, ins: &Instruction) -> Option<(lir::Temp
             let [list, other] = args.as_slice() else { return None };
             return Some((*dst, *list, vec![*other]));
         }
+        // An `omit` cuts its map down; the other argument names the keys.
+        Instruction::CallIntrinsic { dst, intrinsic: lir::Intrinsic::MapOmit, args, .. } => (*dst, args[0], vec![args[1]]),
         // A `take`, `drop` or `slice` cuts its list down; the other arguments are its bounds.
         Instruction::CallIntrinsic { dst, intrinsic, args, .. } if is_one_range(intrinsic) => (*dst, args[0], Vec::new()),
         _ => return None,
@@ -102,9 +104,10 @@ pub(crate) fn plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Reuse> {
             let (releases, slot) =
                 follow(func, block, at + 1, result, &members, &mut joins, |t| Some(t) == ty);
             let slot = slot.filter(|s| !matches!(s, Slot::BoxCell(_) | Slot::BoxGlobal(_)));
-            let cut = matches!(ins, Instruction::CallIntrinsic { intrinsic, .. } if is_one_range(intrinsic));
+            let cut = matches!(ins, Instruction::CallIntrinsic { intrinsic, .. }
+                if is_one_range(intrinsic) || matches!(intrinsic, lir::Intrinsic::MapOmit));
             let accumulator = match slot {
-                // A list cut down needs only to be dead after this.
+                // A list or map cut down needs only to be dead after this.
                 None if cut => releases > 0,
                 // With no variable to overwrite, only a loop's or branch's merged value is one.
                 None => releases > 0
@@ -573,6 +576,34 @@ impl<'ctx> Codegen<'ctx> {
         let records = self.sealed_array_project_owned(list, ret_ty, ret_ty, true);
         self.builder.call(self.rt.array_release, &[list.into()], "");
         Some(records)
+    }
+
+    /// `omit(map, keys)`, in `map` itself when `plan` allows and the runtime finds nothing else
+    /// holding it.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compile_map_omit(
+        &mut self,
+        func: &lir::LinFunction,
+        args: &[lir::Temp],
+        plan: Option<&Reuse>,
+        temps: &mut HashMap<lir::Temp, BasicValueEnum<'ctx>>,
+        globals: &mut HashMap<usize, GlobalValue<'ctx>>,
+        params: (&[PointerValue<'ctx>], &[Option<PointerValue<'ctx>>], usize),
+    ) -> Option<BasicValueEnum<'ctx>> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let [map, keys] = args else { return None };
+        let src = *temps.get(map)?;
+        let (slot, expected) = plan
+            .and_then(|p| self.overwritten_slot(func, p, func.temp_types.get(map)?, temps, globals, params))
+            .unwrap_or_else(|| (ptr_ty.const_null(), i32_ty.const_zero()));
+        let keys = *temps.get(keys)?;
+        let f = self.get_or_declare_fn(
+            "lin_map_omit",
+            ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into()], false),
+        );
+        let call = self.builder.call(f, &[src.into(), keys.into(), expected.into(), slot.into()], "map_omit");
+        Some(call.try_as_basic_value().unwrap_basic())
     }
 
     /// `append(list, item)` or `concat(a, b)`, extending the first list when `plan` allows and the

@@ -270,6 +270,7 @@ fn intrinsic_ret_is_heap(intr: &Intrinsic) -> bool {
             | ArrayAllocateFilled
             | ListCopy
             | ListWindows
+            | MapOmit
             | ListReversed
             | ListJoined { .. }
             | ListView { .. }

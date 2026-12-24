@@ -221,7 +221,7 @@ unsafe fn view_map<N>(
 
 pub(crate) unsafe fn copy_map(map: *mut LinMap) -> *mut LinMap {
     let key_kind = (*map).key_kind
-        | if (*map).key_unsigned != 0 { crate::map::KEY_FLAG_UNSIGNED } else { 0 };
+        | if (*map).key_unsigned() { crate::map::KEY_FLAG_UNSIGNED } else { 0 };
     let out = crate::map::lin_map_alloc((*map).len, key_kind);
     crate::map::lin_map_merge(out, map);
     crate::map::lin_map_release(map);

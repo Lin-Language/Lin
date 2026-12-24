@@ -4847,3 +4847,232 @@ inlined()
         ]
     );
 }
+
+/// `omit` on a map that dies at the call removes the keys in it. Everything here prints what copying
+/// the map would: aliases, values read out before, keys removed while the map is walked, and order
+/// kept through removals from both ends and the middle.
+#[test]
+fn test_omit_removes_in_place_only_what_nothing_else_can_see() {
+    let src = r#"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+import { keys, omit, entries } from "std/object"
+import { length, push } from "std/array"
+
+type R = { "n": Int32 }
+type C = { "m": { String: Int32 }, "hits": Int32 }
+
+val make = (n: Int32): { String: Int32 } =>
+  val m: { String: Int32 } = {}
+  range(0, n).for(i => m["k${i}"] = i)
+  return m
+
+var a = make(20)
+range(0, 7).for(i => a = a.omit(["k${i * 2}"]))
+a = a.omit(a.keys().reduce([], (acc: String[], k) => if k == "k19" || k == "k1" then [...acc, k] else acc))
+a["z"] = 1
+print("${a}")
+
+val c: C = { "m": make(5), "hits": 0 }
+c["m"] = c["m"].omit(["k0"])
+c["m"]["new"] = 9
+print("${c}")
+
+var s: C = { "m": make(5), "hits": 0 }
+range(0, 3).for(i => s = { ...s, "m": s["m"].omit(["k${i}"]) })
+print("${s}")
+
+val folded = range(0, 3).reduce(make(6), (m: { String: Int32 }, i) => m.omit(["k${i}"]))
+print("${folded}")
+
+val drain = (m: { String: Int32 }, i: Int32): { String: Int32 } =>
+  if i == 3 then return m
+  return drain(m.omit(["k${i}"]), i + 1)
+val start = make(5)
+print("${drain(start, 0)} ${start}")
+
+val records = (): Null =>
+  var m: { String: R } = {}
+  range(0, 5).for(i => m["k${i}"] = { "n": i })
+  val old = m["k0"]
+  val alias = m
+  m = m.omit(["k0"])
+  if old != null then print("${old["n"]} ${m} ${alias}")
+  val held = m["k1"]
+  m = m.omit(["k1"])
+  if held != null then print("${held["n"]} ${m}")
+records()
+
+val strings = (): Null =>
+  var m: { String: String } = {}
+  range(0, 5).for(i => m["k${i}"] = "v${i}")
+  val old = m["k0"]
+  m = m.omit(["k0", "nothing", "k0"])
+  print("${old} ${m} ${m["k3"]}")
+  var xs: { String: Int32[] } = { "a": [1], "b": [2] }
+  val kept = xs["a"]
+  xs = xs.omit(["a"])
+  print("${kept} ${xs}")
+strings()
+
+val walks = (): Null =>
+  var m = make(4)
+  var seen = ""
+  m.keys().for(k =>
+    m = m.omit([k])
+    seen = "${seen} ${k}:${length(m.keys())}")
+  print(seen)
+  m = make(4)
+  seen = ""
+  m.entries(([k, v]) =>
+    m = m.omit([k])
+    seen = "${seen} ${k}=${v}:${length(m.keys())}")
+  print(seen)
+  val h: C = { "m": make(4), "hits": 0 }
+  seen = ""
+  h["m"].keys().for(k =>
+    h["m"] = h["m"].omit([k, "k3"])
+    seen = "${seen} ${k}:${length(h["m"].keys())}")
+  print(seen)
+walks()
+
+val churn = (): Null =>
+  var m: { String: Int32 } = {}
+  var total = 0
+  range(0, 5000).for(i =>
+    m["k${i}"] = i
+    if length(m.keys()) > 50 then m = m.omit([m.keys()[0]])
+    if i % 7 == 0 then
+      val k = "k${i - 20}"
+      val v = m[k]
+      if v != null then
+        m = m.omit([k])
+        m[k] = v
+    if i % 11 == 0 then m = m.omit(["k${i - 30}", "k${i}"])
+  )
+  val ks = m.keys()
+  ks.for(k => total = total + (m[k] ?? 0))
+  print("${length(ks)} ${total} ${ks[0]} ${ks[length(ks) - 1]}")
+churn()
+"#;
+    let expected = [
+        r#"{"k3": 3, "k5": 5, "k7": 7, "k9": 9, "k11": 11, "k13": 13, "k14": 14, "k15": 15, "k16": 16, "k17": 17, "k18": 18, "z": 1}"#,
+        r#"{"m": {"k1": 1, "k2": 2, "k3": 3, "k4": 4, "new": 9}, "hits": 0}"#,
+        r#"{"m": {"k3": 3, "k4": 4}, "hits": 0}"#,
+        r#"{"k3": 3, "k4": 4, "k5": 5}"#,
+        r#"{"k3": 3, "k4": 4} {"k0": 0, "k1": 1, "k2": 2, "k3": 3, "k4": 4}"#,
+        r#"0 {"k1": {"n": 1}, "k2": {"n": 2}, "k3": {"n": 3}, "k4": {"n": 4}} {"k0": {"n": 0}, "k1": {"n": 1}, "k2": {"n": 2}, "k3": {"n": 3}, "k4": {"n": 4}}"#,
+        r#"1 {"k2": {"n": 2}, "k3": {"n": 3}, "k4": {"n": 4}}"#,
+        r#"v0 {"k1": "v1", "k2": "v2", "k3": "v3", "k4": "v4"} v3"#,
+        r#"[1] {"b": [2]}"#,
+        r#" k0:3 k1:2 k2:1 k3:0"#,
+        r#" k0=0:3 k1=1:2 k2=2:1 k3=3:0"#,
+        r#" k0:2 k1:1 k2:0 k3:0"#,
+        r#"50 248546 k4946 k4999"#,
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// Maps reached through a frozen list, a top-level `val`, a literal, a captured `var`, another
+/// thread's result, with more keys than are compared one by one.
+#[test]
+fn test_omit_keeps_frozen_shared_constant_and_captured_maps() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { omit, keys } from "std/object"
+import { length } from "std/array"
+import { async, await, frozen } from "std/async"
+
+val make = (): { String: Int32 | Null } => { "a": 1, "b": null, "c": 3 }
+
+val constant = make()
+var x = constant
+x = x.omit(["a"])
+print("${x} ${constant}")
+
+val cold: { String: Int32 }[] = frozen([{ "a": 1, "b": 2 }])
+val thaw = (): Null =>
+  var m = cold[0]
+  m = m.omit(["a"])
+  print("${m} ${cold[0]}")
+thaw()
+
+val literal = (): Null =>
+  range(0, 2).for(i =>
+    var m: { String: Int32 } = { "a": 1, "b": 2 }
+    m = m.omit(["b"])
+    m["n"] = i
+    print(m))
+literal()
+
+val captured = (): Null =>
+  var m = make()
+  val read = (): String => "${m}"
+  m = m.omit(["a"])
+  print(read())
+captured()
+
+val got = await(async(() => make()))
+var there = if got is { String: Int32 | Null } then got else make()
+val before = there
+there = there.omit(["c"])
+print("${there} ${before}")
+
+val many = (): Null =>
+  var m: { String: String } = {}
+  range(0, 30).for(i => m["k${i}"] = "v${i}")
+  val names = range(0, 30).map(i => "k${i}")
+  val old = m
+  m = m.omit(names.filter(n => n != "k7" && n != "k29"))
+  m = m.omit([])
+  print("${m} ${length(old.keys())}")
+  m = m.omit(m.keys())
+  m["again"] = "yes"
+  print("${m} ${m.keys()[0]}")
+many()
+"#;
+    let src = src.replace("range, for, map }", "range, for, map, filter }");
+    let expected = [
+        r#"{"b": null, "c": 3} {"a": 1, "b": null, "c": 3}"#,
+        r#"{"b": 2} {"a": 1, "b": 2}"#,
+        r#"{"a": 1, "n": 0}"#,
+        r#"{"a": 1, "n": 1}"#,
+        r#"{"b": null, "c": 3}"#,
+        r#"{"a": 1, "b": null} {"a": 1, "b": null, "c": 3}"#,
+        r#"{"k7": "v7", "k29": "v29"} 30"#,
+        r#"{"again": "yes"} again"#,
+    ];
+    assert_eq!(run(&src), expected);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// An eviction loop: the first key is read without listing the keys, and removing it allocates no map.
+#[test]
+fn test_omit_of_the_first_key_allocates_nothing_that_grows_with_the_map() {
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { omit, keys } from "std/object"
+
+var m: { String: Int32 } = {}
+range(0, 200).for(i => m["k${i}"] = i)
+range(200, 3200).for(i =>
+  m = m.omit([m.keys()[0]])
+  m["k${i}"] = i)
+print("${m.keys()[0]} ${m.keys()[199]}")
+"#;
+    assert_eq!(run(src), vec!["k3000 k3199"]);
+    assert!(build_ir(src).contains("@lin_map_key_at("), "the keys are listed");
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(src, "omit_front", &[]) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    let big = src.replace("3200", "30200");
+    let (live_big, total_big) = leak_counts_with_leak_runtime_env(&big, "omit_front_big", &[]).unwrap();
+    assert_eq!(live, live_big, "maps or keys leaked");
+    // A key, and the list of one key handed to `omit`, per step.
+    assert!(total_big < total + 27_000 * 4, "a map per step: {total} -> {total_big}");
+}

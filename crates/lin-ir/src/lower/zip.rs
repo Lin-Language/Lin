@@ -300,6 +300,34 @@ pub(crate) fn map_walk_source<'a>(e: &'a TypedExpr, ctx: &LowerCtx) -> Option<(&
     (is_keys && (key.is_integer() || *key == Type::Str)).then_some((map, true))
 }
 
+/// `keys(m)[i]` over a String-keyed map, read from the map without building the list of its keys.
+pub(crate) fn lower_key_at(
+    object: &TypedExpr,
+    key: &TypedExpr,
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let (map, true) = map_walk_source(object, ctx)? else { return None };
+    let string_keys = matches!(map.ty(), Type::Map { key, .. } if *key == Type::Str);
+    let index_ty = key.ty();
+    if !string_keys || *result_type != Type::Str || !index_ty.is_integer() || index_ty == Type::UInt64 {
+        return None;
+    }
+    let map = lower_expr(map, builder, ctx);
+    let at = lower_expr(key, builder, ctx);
+    let wide = builder.alloc_temp(Type::Int64);
+    builder.emit(Instruction::Coerce { dst: wide, src: at, from_ty: index_ty, to_ty: Type::Int64 });
+    let dst = builder.alloc_temp(Type::Str);
+    builder.emit(Instruction::Call {
+        dst,
+        callee: CallTarget::Named("lin_map_key_at".to_string()),
+        args: vec![map, wide],
+        ret_ty: Type::Str,
+    });
+    Some(dst)
+}
+
 fn values_map_arg<'a>(func: &TypedExpr, args: &'a [TypedExpr], ctx: &LowerCtx) -> Option<&'a TypedExpr> {
     let is_values = matches!(func, TypedExpr::LocalGet { slot, .. } if ctx.values_spec_slots.contains(slot))
         || other_library_callee(func, ctx).is_some_and(|sym| sym.split('$').next() == Some("std_object_values"));

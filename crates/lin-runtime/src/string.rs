@@ -3276,7 +3276,7 @@ unsafe fn push_json_map(out: &mut String, map: *const crate::map::LinMap) {
                     // into `out` wrapped in quotes, avoiding a per-entry heap allocation.
                     use std::fmt::Write as _;
                     out.push('"');
-                    if (*map).key_unsigned != 0 { let _ = write!(out, "{}", raw); } else { let _ = write!(out, "{}", raw as i64); }
+                    if (*map).key_unsigned() { let _ = write!(out, "{}", raw); } else { let _ = write!(out, "{}", raw as i64); }
                     out.push('"');
                     crate::map::map_value_int(map, raw as i64)
                 } else {
