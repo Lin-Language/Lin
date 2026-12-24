@@ -238,11 +238,19 @@ fn stmt_types(s: &mut TypedStmt) {
 
 /// A read out of a union-typed receiver (`node["kind"]` over a sum, a field present in every
 /// variant) gets its union result from the variants, not from one declared slot, so codegen hands
-/// back the boxed union. It keeps that type and is converted explicitly.
+/// back the boxed union. It keeps that type and is converted explicitly. A record or list read that way is
+/// the value itself under either spelling, so it takes the erased type with no conversion.
 fn union_receiver_read(e: &TypedExpr) -> bool {
+    fn scalar(ty: &Type) -> bool {
+        match ty {
+            Type::Union(members) => members.iter().all(scalar),
+            Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::Named(_) => false,
+            _ => true,
+        }
+    }
     match e {
         TypedExpr::Index { object, result_type, .. } | TypedExpr::FieldGet { object, result_type, .. } => {
-            matches!(object.ty(), Type::Union(_)) && erase_type(result_type) != *result_type
+            matches!(object.ty(), Type::Union(_)) && scalar(result_type) && erase_type(result_type) != *result_type
         }
         _ => false,
     }

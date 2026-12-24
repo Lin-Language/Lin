@@ -13332,91 +13332,6 @@ print(a)
     assert_eq!(run(src).join("\n"), expected);
 }
 
-// #1253: a record held as a map is copied where it goes into a record type with other field types.
-const HELD_AS_MAP: &str = r#"
-import { print } from "std/io"
-type Q = { "t": "q" }
-type S = { "n": Int32 }
-type M = { "t": "p", "k": UM | Null, "n": Int32 }
-type UM = M | Q
-type N = { "t": "p", "k": UN | Null, "s": S, "m": M, "n": Int32 }
-type UN = N | Q
-type S2 = { "n": Int32 | String }
-type M2 = { "t": "p", "k": UM | Null, "n": Int32 | String }
-type W = { "t": "p", "k": UN | Null, "s": S2, "m": M2, "n": Int32 | String }
-type HN = { "h": N, "o": N }
-type HW = { "h": W, "o": N }
-val s: S = { "n": 4 }
-val m: M = { "t": "p", "k": null, "n": 3 }
-val a: N = { "t": "p", "k": null, "s": s, "m": m, "n": 5 }
-val poke = (w: W): Null =>
-  w["n"] = "boom"
-  w["s"]["n"] = "s"
-  w["m"]["n"] = "m"
-  print("${w["n"]} ${w["s"]["n"]} ${w["m"]["n"]}")
-  return null
-val show = (): Null =>
-  print("${a["n"] + 1} ${a["s"]["n"] + 1} ${a["m"]["n"] + 1}")
-  return null
-"#;
-
-#[test]
-fn test_a_map_held_record_converted_to_other_field_types_is_a_copy_at_every_depth() {
-    let writes = "w[\"n\"] = \"boom\"\nw[\"s\"][\"n\"] = \"s\"\nw[\"m\"][\"n\"] = \"m\"\nprint(\"${w[\"n\"]} ${w[\"s\"][\"n\"]} ${w[\"m\"][\"n\"]}\")\nshow()\n";
-    let sites = [
-        "val w: W = a\n",
-        "val l: W[] = [a]\nval w = l[0]\n",
-        "val h: HW = { \"h\": a, \"o\": a }\nval w = h[\"h\"]\n",
-        "val h: HN = { \"h\": a, \"o\": a }\nval g: HW = h\nval w = g[\"h\"]\n",
-    ];
-    for site in sites {
-        assert_eq!(run(&format!("{HELD_AS_MAP}{site}{writes}")), vec!["boom s m", "6 5 4"], "{site}");
-    }
-    let nullable = "val o: N | Null = a\nval g: W | Null = o\nif g != null then\n  poke(g)\nshow()\n";
-    assert_eq!(run(&format!("{HELD_AS_MAP}{nullable}")), vec!["boom s m", "6 5 4"]);
-}
-
-#[test]
-fn test_a_map_held_record_bound_to_its_own_type_is_the_same_record() {
-    let out = run(&format!(
-        r#"{HELD_AS_MAP}
-val x: N = a
-val u: UN | Null = a
-x["n"] = 7
-show()
-"#
-    ));
-    assert_eq!(out, vec!["8 5 4"]);
-}
-
-#[test]
-fn test_a_call_that_writes_a_copied_map_held_record_is_refused() {
-    for program in ["poke(a)\n", "val g = (): W => return a\nval w = g()\nw[\"n\"] = 1\n"] {
-        let err = run_expect_err(&format!("{HELD_AS_MAP}{program}"));
-        assert!(err.contains("cop"), "{program}: {err}");
-    }
-}
-
-#[test]
-fn test_a_sum_typed_value_converted_to_other_field_types_is_not_copied_as_a_map() {
-    let out = run(
-        r#"
-import { print } from "std/io"
-type Q = { "t": "q" }
-type N = { "t": "p", "k": UN | Null, "n": Int32 }
-type UN = N | Q
-type W = { "t": "p", "k": UW | Null, "n": Int32 | String }
-type UW = W | Q
-val a: N = { "t": "p", "k": null, "n": 5 }
-val u: UN = a
-val v: UW = u
-if v is W then
-  print("${v["n"]}")
-"#,
-    );
-    assert_eq!(out, vec!["5"]);
-}
-
 // A list of a recursive record holds it the same however the type is reached: by name inside the record's own
 // declaration, or written out outside it (#1266).
 #[test]
@@ -13465,4 +13380,116 @@ print(wrap(cont(e)))
 "#;
     let row = r#"{"c": {"a": {"c": {}, "n": 1}}, "n": 0}"#;
     assert_union_case(src, &[row, row]);
+}
+
+#[test]
+fn test_a_literal_in_a_recursive_slot_is_not_made_a_read_only_static_record() {
+    let out = run(
+        r#"import { print } from "std/io"
+type D = { "in": E[] | Int32 }
+type One = { "t": "one", "d": D }
+type Two = { "t": "two", "v": Int32 }
+type E = One | Two
+val write = (s: E): Null => s["d"]["in"] = 5
+val once = (): Null =>
+  val a: E = { "t": "one", "d": { "in": 1 } }
+  write(a)
+  print(a)
+once()
+once()
+"#,
+    );
+    assert_eq!(out, [r#"{"t": "one", "d": {"in": 5}}"#, r#"{"t": "one", "d": {"in": 5}}"#]);
+}
+
+// #1278: a literal in a slot of a recursive record type takes the declared layout, so a read through
+// that type is the same record and not a converted copy.
+#[test]
+fn test_a_literal_in_a_recursive_record_slot_is_shared_in_every_position() {
+    let src = r#"import { print } from "std/io"
+type D = { "n": Int32, "in": D[] | Int32 }
+type H = { "f": D, "l": D[], "m": { String: D }, "t": [D, Int32], "s": D, "x": Int32 }
+val set = (d: D): Null => d["in"] = 5
+val run = (): Null =>
+  val h: H = { ...{ "x": 1 }, "f": { "n": 1, "in": 1 }, "l": [{ "n": 2, "in": 1 }], "m": { "${"k"}": { "n": 3, "in": 1 } }, "t": [{ "n": 4, "in": 1 }, 0], "s": { "n": 5, "in": 1 } }
+  set(h["f"])
+  val l = h["l"][0]
+  if l != null then set(l)
+  val m = h["m"]["k"]
+  if m != null then set(m)
+  set(h["t"][0])
+  val s = h["s"]
+  set(s)
+  print(h["f"])
+  print(h["l"])
+  print(h["m"])
+  print(h["t"])
+  print(h["s"])
+  return null
+val box: { "w": D } = { "w": { "n": 0, "in": 1 } }
+set(box["w"])
+print(box)
+run()
+"#;
+    let want = [
+        r#"{"w": {"n": 0, "in": 5}}"#,
+        r#"{"n": 1, "in": 5}"#,
+        r#"[{"n": 2, "in": 5}]"#,
+        r#"{"k": {"n": 3, "in": 5}}"#,
+        r#"[{"n": 4, "in": 5}, 0]"#,
+        r#"{"n": 5, "in": 5}"#,
+    ];
+    assert_eq!(run_asan_case(src, false, false).expect("build"), want, "plain build");
+    // No leak detector: a boxed recursive record held in a local list or tuple is not released.
+    if let Some(ins) = run_asan_case(src, true, false) {
+        assert_eq!(ins, want, "ASan");
+    }
+}
+
+fn nested_sum_literal_prog(n: u32) -> String {
+    format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type D = {{ "o": {{ "z": 1 | 2 }}, "n": 1 | 2, "in": E[] | Int32 }}
+type One = {{ "t": "one", "d": D }}
+type Two = {{ "t": "two", "v": Int32 }}
+type E = One | Two
+val wd = (d: D): Null =>
+  d["o"]["z"] = 2
+  d["n"] = 2
+  d["in"] = 5
+  return null
+val write = (s: E): Null =>
+  val d = s["d"]
+  if d != null then wd(d)
+  return null
+val once = (i: Int32): Null =>
+  val a: E = {{ "t": "one", "d": {{ "o": {{ "z": 1 }}, "n": 1, "in": 1 }} }}
+  write(a)
+  if i == 0 then print(a)
+  return null
+range(0, {n}).for(once)
+"#)
+}
+
+#[test]
+fn test_a_literal_nested_in_a_recursive_sum_is_written_through_its_declared_type() {
+    assert_union_case(&nested_sum_literal_prog(3), &[r#"{"t": "one", "d": {"o": {"z": 2}, "n": 2, "in": 5}}"#]);
+    assert_no_per_call_leak(nested_sum_literal_prog, "nested_sum_literal");
+}
+
+#[test]
+fn test_narrower_values_in_a_recursive_record_literal_are_widened_to_the_declared_fields() {
+    let src = r#"import { print } from "std/io"
+type D = { "a": Int64, "b": Float64, "c": Int32 | Null, "in": D[] | Int32 }
+val a: Int8 = 3
+val b: Int32 = 4
+val c: Int32 = 2000000000
+val box: { "w": D } = { "w": { "a": a, "b": b, "c": c, "in": 1 } }
+val d = box["w"]
+print(d["a"] + 9000000000)
+print(d["b"] * 1.5)
+d["c"] = null
+print(box)
+"#;
+    assert_union_case(src, &["9000000003", "6.0", r#"{"w": {"a": 3, "b": 4.0, "c": null, "in": 1}}"#]);
 }

@@ -1748,7 +1748,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 Some(re) => (lower_expr(re, builder, ctx), re.ty()),
                 None => (lower_expr(expr, builder, ctx), from.clone()),
             };
-            let src = super::coerce::copy_map_record(src, &from_ty, to, builder);
             let dst = builder.alloc_temp(to.clone());
             builder.emit(Instruction::Coerce {
                 dst,
@@ -1999,10 +1998,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let target = match ty {
                             Type::Object { fields, .. } => fields.get(k),
                             _ => None,
-                        };
-                        let t = match target {
-                            Some(field_ty) => super::coerce::copy_map_record(t, &vty, field_ty, builder),
-                            None => t,
                         };
                         let t = coerce_tuple_field_to_flat(t, &vty, target, builder);
                         let slot = match ty {
@@ -3783,6 +3778,15 @@ fn lower_block_with_local_fns(
 fn differently_typed_record_field(object: &TypedExpr, field: &str, result_type: &Type) -> Option<Type> {
     let obj_ty = object.ty();
     let stored = Type::sealed_fields(&obj_ty)?.get(field)?.clone();
+    // A raw sum node read as a boxed value is boxed: a new box, which the conversion owns.
+    if crate::repr::sum_type_eligible(&stored)
+        && !stored.is_sealed_tagged_field()
+        && matches!(result_type, Type::TypeVar(_) | Type::Union(_))
+        && !crate::repr::sum_type_eligible(result_type)
+        && !is_nullable_sum(result_type)
+    {
+        return Some(stored);
+    }
     let (from, to) = match (&stored, result_type) {
         (Type::Array(from), Type::Array(to)) => (from.as_ref(), to.as_ref()),
         (from, to) => (from, to),
@@ -3868,9 +3872,22 @@ fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
 /// object, or a record of another layout, is read as a map.
 fn slot_takes_record(slot: Option<&Type>, vty: &Type) -> bool {
     !slot.is_some_and(|s| match (crate::repr::sealed_fields(s), crate::repr::sealed_fields(vty)) {
-        (Some(a), Some(b)) => !Type::same_layout(a, b),
+        (Some(a), Some(b)) => a.len() != b.len() || !a.iter().all(|(k, t)| b.get(k).is_some_and(|u| stored(t).layout_eq(&stored(u)))),
         _ => matches!(s, Type::Object { .. }),
     })
+}
+
+/// `ty` as it is stored: a literal type, at any depth of a record, is held as its base type.
+fn stored(ty: &Type) -> Type {
+    match ty {
+        Type::StrLit(_) => Type::Str,
+        Type::Object { fields, sealed, name } => Type::Object {
+            fields: fields.iter().map(|(k, t)| (k.clone(), stored(t))).collect(),
+            sealed: *sealed,
+            name: name.clone(),
+        },
+        _ => ty.int_lit_storage().unwrap_or_else(|| ty.clone()),
+    }
 }
 
 /// The value a boxed object or map slot stores for `t`. A sealed record is boxed by pointer (`TAG_RECORD`) when
