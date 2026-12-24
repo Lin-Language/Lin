@@ -4478,3 +4478,41 @@ readStream("{path}").recordRows().for(r => r["k"])
     // A box for each row and the program around the loop; a map for each row is four more.
     assert!(total < 6000, "{total} allocations for 2000 rows");
 }
+
+/// A thunk's captures are copied for its thread when it is spawned, so the row it was given can be
+/// filled again while the task runs.
+#[test]
+fn test_csv_rows_handled_by_async_tasks() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.csv").display().to_string();
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ writeFile }} from "std/fs"
+import {{ readStream }} from "std/stream"
+import {{ recordRows }} from "std/csv"
+import {{ join }} from "std/string"
+import {{ push, length }} from "std/array"
+import {{ for, range, map, filter }} from "std/iter"
+import {{ async, await, frozen }} from "std/async"
+
+writeFile("{path}", "k,v\n${{range(0, 2000).map(i => "key${{i}},value${{i}}").join("\n")}}\n")
+
+val tasks: Promise<String>[] = []
+readStream("{path}").recordRows().for(r => tasks.push(async(() => "${{r["k"] ?? ""}},${{r["v"] ?? ""}}")))
+val seen = tasks.map(t => await(t))
+print("${{length(seen)}} ${{length(range(0, 2000).filter(i => seen[i] == "key${{i}},value${{i}}"))}}")
+
+val held: Promise<{{ String: String }}>[] = []
+readStream("{path}").recordRows().for(r => held.push(async(() => r)))
+val back = held.map(t => await(t))
+val sameValue = (row: {{ String: String }} | Error, i: Int32): Boolean =>
+  return if row is Error then false else row["v"] == "value${{i}}"
+print("${{length(range(0, 2000).filter(i => sameValue(back[i], i)))}}")
+"#
+    );
+    let expected = vec!["2000 2000".to_string(), "2000".to_string()];
+    assert_eq!(run(&src), expected);
+    if let Some(lines) = run_asan_case(&src, true, true) {
+        assert_eq!(lines, expected);
+    }
+}
