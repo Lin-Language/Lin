@@ -661,3 +661,63 @@ type R = { "t": Tree | Null }
     let nested = format!("{types}val v: {{ \"o\": {inline} }} = {{ \"o\": {literal} }}\n{}", write("v[\"o\"][\"t\"]"));
     assert_eq!(run(&nested), vec![format!("{{\"o\": {written}}}")], "{nested}");
 }
+
+/// A record passed out of a union that may hold it as a sum's node may be copied, whatever else the
+/// union holds, and the call says so.
+#[test]
+fn test_a_variant_passed_out_of_a_union_holding_a_sum_and_more_warns() {
+    for other in ["Int32", "String", "Int32[]", "{ String: Int32 }", "Other"] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+type Leaf = {{ "type": "leaf", "n": Int32 }}
+type Node = {{ "type": "node", "f0": {{ String: Int32 }}, "n": Int32 }}
+type Tree = Leaf | Node
+type Other = {{ "q": Int32 }}
+val v: {{ "t": Tree | {other} }} = {{ "t": {{ "type": "node", "f0": {{ "c": 6 }}, "n": 3 }} }}
+val set = (x: Node): Null => x["n"] = 37
+val g = v["t"]
+if g is Node then set(g)
+print(v)
+"#
+        );
+        let (_, warnings) = check_source(&src);
+        assert!(warnings.contains("may pass a copy of `g`"), "{other}: {warnings}");
+    }
+}
+
+/// A record in a `T | Null` union whose variant holds a literal-union field is the sum's node or a
+/// record, by how it was made: a write after narrowing may reach it, so it warns and is not refused.
+#[test]
+fn test_a_write_to_a_narrowed_nullable_sum_variant_with_a_literal_field_is_warned_about() {
+    let forms = [
+        "  val m: R[] = [g]\n  val d = m[0]\n  d[\"u\"] = NEW\n",
+        "  val m: { String: R } = { \"k\": g }\n  val d = m[\"k\"]\n  if d != null then\n    d[\"u\"] = NEW\n",
+        "  set(g)\n",
+        "  val a: AnyVal = g\n  a[\"u\"] = NEW\n",
+    ];
+    for (field, old, new, printed) in
+        [("1 | 2", "2", "1", "1"), ("\"x\" | \"y\"", "\"y\"", "\"x\"", "x")]
+    {
+        for form in forms {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+type R = {{ "type": "r", "u": {field}, "next": T | Null }}
+type L = {{ "type": "l", "n": Int32 }}
+type T = L | R
+val set = (r: R): Null => r["u"] = {new}
+val h: (T | Null)[] = [{{ "type": "r", "u": {old}, "next": null }}]
+val g = h[0]
+if g is R then
+{}  print(g["u"])
+val last = h[0]
+if last is R then
+  print(last["u"])
+"#,
+                form.replace("NEW", new)
+            );
+            let (ok, text) = check(&src);
+            assert!(ok && text.contains("may"), "expected a warning only for:\n{src}\ngot: {text}");
+            assert_eq!(run(&src), &[printed, printed], "{src}");
+        }
+    }
+}
