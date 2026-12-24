@@ -421,6 +421,9 @@ pub unsafe extern "C-unwind" fn lin_list_remove_at(arr: *mut LinArray, idx: i64)
     if arr.is_null() {
         return;
     }
+    if (*arr)._pad3[2] == FIXED_LENGTH {
+        crate::fault::runtime_fault("Runtime error: cannot shorten a tuple: its length is fixed. Store it under a list type (`val list: T[] = t`) to get a list of its own")
+    }
     if (*arr)._pad3[2] != 0 {
         crate::view::fault_read_only();
     }

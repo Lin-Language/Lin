@@ -11888,3 +11888,185 @@ fn test_a_function_value_that_grows_a_tuple_faults() {
         assert!(stderr.contains("cannot grow a tuple"), "{ty}: {stderr}");
     }
 }
+
+const LIST_REMOVE_INSERT_SRC: &str = r##"import { print } from "std/io"
+import { range, for, map, filter, reduce, some, find, drop } from "std/iter"
+import { toString } from "std/string"
+import { length, push, pop, removeAt, insertAt, arrayAllocateFilled } from "std/array"
+import { async, await, frozen } from "std/async"
+
+type R = { "n": Int32, "s": String }
+type P = { "n": Int32, "f": Float64 }
+type S = { "type": "a", "s": String } | { "type": "b", "n": Int32[] }
+type U = String | Int32 | Int32[]
+
+val exercise = <T>(make: (Int32) => T): String =>
+  var xs: T[] = []
+  range(0, 8).for(i => push(xs, make(i)))
+  val held = xs
+  val a = xs.pop()
+  val b = xs.removeAt(0)
+  val c = xs.removeAt(2)
+  val d = xs.removeAt(-2)
+  val none = xs.removeAt(99)
+  val out = "${toString(a)} ${toString(b)} ${toString(c)} ${toString(d)} ${toString(none)}"
+  xs.insertAt(0, make(10))
+  xs.insertAt(2, make(11))
+  xs.insertAt(length(xs), make(12))
+  xs.insertAt(-1, make(13))
+  xs.insertAt(0, xs[3])
+  xs.insertAt(2, xs[0])
+  range(0, 3).for(i => xs = xs.drop(1))
+  xs.insertAt(0, make(14))
+  xs.insertAt(0, make(15))
+  val e = xs.removeAt(0)
+  val f = xs.removeAt(1)
+  val g = xs.pop()
+  range(0, 40).for(i => push(xs, make(20 + i)))
+  range(0, 42).for(i => xs.removeAt(0))
+  xs.insertAt(0, make(16))
+  var drained = ""
+  range(0, 8).for(i => drained = "${drained}${toString(xs.pop())};")
+  return "${out} ${toString(e)} ${toString(f)} ${toString(g)} ${drained} ${toString(xs)} ${toString(held)}"
+
+val word = (i: Int32): String => "w${i}"
+val number = (i: Int32): Float64 => i * 1.5
+val whole = (i: Int32): Int32 => i
+val flag = (i: Int32): Boolean => i % 3 == 0
+val record = (i: Int32): R => { "n": i, "s": "r${i}" }
+val point = (i: Int32): P => { "n": i, "f": i * 0.5 }
+val sum = (i: Int32): S => if i % 2 == 0 then { "type": "a", "s": "w${i}" } else { "type": "b", "n": [i] }
+val union = (i: Int32): U => if i % 3 == 0 then "u${i}" else if i % 3 == 1 then i else [i]
+val nested = (i: Int32): String[] => ["n${i}"]
+val nullable = (i: Int32): String | Null => if i % 2 == 0 then "v${i}" else null
+val loose = (i: Int32): AnyVal => if i % 2 == 0 then "x${i}" else { "k": i }
+
+val drained = (): Null =>
+  val xs: Int32[] = []
+  range(0, 100).for(i => push(xs, i))
+  var total = 0
+  var i = 0
+  range(0, 200).for(n =>
+    if i < length(xs) then
+      total = total + xs[i] + (if xs.pop() is Int32 then 1 else 0)
+      i = i + 1
+  )
+  print("${total} ${i} ${length(xs)}")
+  return null
+
+val elided = (): Null =>
+  val fixed = arrayAllocateFilled(6, 7)
+  fixed.pop()
+  fixed.removeAt(0)
+  var total = 0
+  range(0, length(fixed)).for(i => total = total + fixed[i])
+  print("${total} ${length(fixed)}")
+  return null
+
+val shared: String[] = frozen(["f", "g"])
+
+val main = (): Null =>
+  print(exercise(word))
+  print(exercise(number))
+  print(exercise(whole))
+  print(exercise(flag))
+  print(exercise(record))
+  print(exercise(point))
+  print(exercise(sum))
+  print(exercise(union))
+  print(exercise(nested))
+  print(exercise(nullable))
+  print(exercise(loose))
+  drained()
+  elided()
+  val job = async(() =>
+    val mine: R[] = [record(1), record(2), record(3)]
+    mine.insertAt(1, record(4))
+    val last = mine.pop()
+    return "${toString(last)} ${toString(mine)}")
+  val r = job.await()
+  print(if r is Error then "error" else r)
+  return null
+
+main()
+"##;
+
+const LIST_REMOVE_INSERT_OUT: &str = r##"w7 w0 w3 w5 null w15 w1 w12 w59;w58;w57;w56;w16;null;null;null; [] ["w2", "w10", "w2", "w1", "w11", "w2", "w4", "w6", "w13", "w12"]
+10.5 0.0 4.5 7.5 null 22.5 1.5 18.0 88.5;87.0;85.5;84.0;24.0;null;null;null; [] [3.0, 15.0, 3.0, 1.5, 16.5, 3.0, 6.0, 9.0, 19.5, 18.0]
+7 0 3 5 null 15 1 12 59;58;57;56;16;null;null;null; [] [2, 10, 2, 1, 11, 2, 4, 6, 13, 12]
+false true true false null true false true false;false;true;false;false;null;null;null; [] [false, false, false, false, false, false, false, true, false, true]
+{"n": 7, "s": "r7"} {"n": 0, "s": "r0"} {"n": 3, "s": "r3"} {"n": 5, "s": "r5"} null {"n": 15, "s": "r15"} {"n": 1, "s": "r1"} {"n": 12, "s": "r12"} {"n": 59, "s": "r59"};{"n": 58, "s": "r58"};{"n": 57, "s": "r57"};{"n": 56, "s": "r56"};{"n": 16, "s": "r16"};null;null;null; [] [{"n": 2, "s": "r2"}, {"n": 10, "s": "r10"}, {"n": 2, "s": "r2"}, {"n": 1, "s": "r1"}, {"n": 11, "s": "r11"}, {"n": 2, "s": "r2"}, {"n": 4, "s": "r4"}, {"n": 6, "s": "r6"}, {"n": 13, "s": "r13"}, {"n": 12, "s": "r12"}]
+{"n": 7, "f": 3.5} {"n": 0, "f": 0.0} {"n": 3, "f": 1.5} {"n": 5, "f": 2.5} null {"n": 15, "f": 7.5} {"n": 1, "f": 0.5} {"n": 12, "f": 6.0} {"n": 59, "f": 29.5};{"n": 58, "f": 29.0};{"n": 57, "f": 28.5};{"n": 56, "f": 28.0};{"n": 16, "f": 8.0};null;null;null; [] [{"n": 2, "f": 1.0}, {"n": 10, "f": 5.0}, {"n": 2, "f": 1.0}, {"n": 1, "f": 0.5}, {"n": 11, "f": 5.5}, {"n": 2, "f": 1.0}, {"n": 4, "f": 2.0}, {"n": 6, "f": 3.0}, {"n": 13, "f": 6.5}, {"n": 12, "f": 6.0}]
+{"type": "b", "n": [7]} {"type": "a", "s": "w0"} {"type": "b", "n": [3]} {"type": "b", "n": [5]} null {"type": "b", "n": [15]} {"type": "b", "n": [1]} {"type": "a", "s": "w12"} {"type": "b", "n": [59]};{"type": "a", "s": "w58"};{"type": "b", "n": [57]};{"type": "a", "s": "w56"};{"type": "a", "s": "w16"};null;null;null; [] [{"type": "a", "s": "w2"}, {"type": "a", "s": "w10"}, {"type": "a", "s": "w2"}, {"type": "b", "n": [1]}, {"type": "b", "n": [11]}, {"type": "a", "s": "w2"}, {"type": "a", "s": "w4"}, {"type": "a", "s": "w6"}, {"type": "b", "n": [13]}, {"type": "a", "s": "w12"}]
+7 u0 u3 [5] null u15 1 u12 [59];58;u57;[56];16;null;null;null; [] [[2], 10, [2], 1, [11], [2], 4, "u6", 13, "u12"]
+["n7"] ["n0"] ["n3"] ["n5"] null ["n15"] ["n1"] ["n12"] ["n59"];["n58"];["n57"];["n56"];["n16"];null;null;null; [] [["n2"], ["n10"], ["n2"], ["n1"], ["n11"], ["n2"], ["n4"], ["n6"], ["n13"], ["n12"]]
+null v0 null null null null null v12 null;v58;null;v56;v16;null;null;null; [] ["v2", "v10", "v2", null, null, "v2", "v4", "v6", null, "v12"]
+{"k": 7} x0 {"k": 3} {"k": 5} null {"k": 15} {"k": 1} x12 {"k": 59};x58;{"k": 57};x56;x16;null;null;null; [] ["x2", "x10", "x2", {"k": 1}, {"k": 11}, "x2", "x4", "x6", {"k": 13}, "x12"]
+1275 50 50
+28 4
+{"n": 3, "s": "r3"} [{"n": 1, "s": "r1"}, {"n": 4, "s": "r4"}, {"n": 2, "s": "r2"}]"##;
+
+/// `pop`, `removeAt` and `insertAt` over every element representation, with and without free slots in
+/// front of the elements.
+#[test]
+fn test_pop_remove_at_and_insert_at_over_every_element_kind() {
+    let expected: Vec<&str> = LIST_REMOVE_INSERT_OUT.lines().collect();
+    assert_eq!(run_rc_exact(LIST_REMOVE_INSERT_SRC), expected);
+    if let Some(out) = run_asan_case(LIST_REMOVE_INSERT_SRC, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_a_list_shortened_by_the_callback_walking_it_is_not_read_past_its_end() {
+    let mut src = String::from(
+        "import { print } from \"std/io\"\nimport { range, for, map, filter, reduce, some, find, flatMap, takeWhile, zipWith } from \"std/iter\"\nimport { toString } from \"std/string\"\nimport { length, push, pop, sort, partition, minBy } from \"std/array\"\nimport { async, await } from \"std/async\"\n\nval eight = (): String[] =>\n  val xs: String[] = []\n  range(0, 8).for(i => push(xs, \"w${i}\"))\n  return xs\n\n",
+    );
+    let walks = [
+        "a.for(x =>\n      a.pop()\n      return null)",
+        "a.map(x =>\n      a.pop()\n      return x)",
+        "a.filter(x =>\n      a.pop()\n      return true)",
+        "a.reduce(0, (n, x) =>\n      a.pop()\n      return n)",
+        "a.some(x =>\n      a.pop()\n      return false)",
+        "a.find(x =>\n      a.pop()\n      return false)",
+        "a.flatMap(x =>\n      a.pop()\n      return [x, x])",
+        "a.takeWhile(x =>\n      a.pop()\n      return true)",
+        "a.partition(x =>\n      a.pop()\n      return true)",
+        "a.minBy(x =>\n      a.pop()\n      return 1)",
+        "a.zipWith(a, (x, y) =>\n      a.pop()\n      return x)",
+    ];
+    for (i, walk) in walks.iter().enumerate() {
+        src += &format!("val walk{i} = (): Null =>\n  val r = await(async(() =>\n    val a = eight()\n    {walk}\n    return 0))\n  print(if r is Error then r[\"message\"] else \"stopped\")\n  return null\n\n");
+    }
+    src += "val main = (): Null =>\n";
+    for i in 0..walks.len() {
+        src += &format!("  walk{i}()\n");
+    }
+    src += "  return null\n\nmain()\n";
+    let expected = vec!["Runtime error: array index 4 out of bounds (len 4)"; walks.len()];
+    assert_eq!(run(&src), expected);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_insert_at_outside_the_list_faults() {
+    for (at, len) in [(2, 1), (-3, 1)] {
+        let src = format!(
+            "import {{ insertAt }} from \"std/array\"\nval main = (): Null =>\n  val xs = [\"a\"]\n  xs.insertAt({at}, \"b\")\n  return null\n\nmain()\n"
+        );
+        let stderr = run_expecting_fault(&src);
+        assert!(stderr.contains(&format!("array index {at} out of bounds (len {len})")), "{stderr}");
+    }
+}
+
+#[test]
+fn test_removing_from_and_inserting_into_a_tuple_is_refused() {
+    let err = run_expect_err(
+        "import { pop, removeAt, insertAt } from \"std/array\"\nval main = (): Null =>\n  val t: [String, String] = [\"a\", \"b\"]\n  t.pop()\n  t.removeAt(0)\n  t.insertAt(0, \"c\")\n  return null\n\nmain()\n",
+    );
+    for message in ["'pop' removes from", "'removeAt' removes from", "'insertAt' adds to"] {
+        assert!(err.contains(message), "{message}: {err}");
+    }
+}
