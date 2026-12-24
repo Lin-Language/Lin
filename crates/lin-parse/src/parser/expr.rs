@@ -97,6 +97,10 @@ impl Parser {
         ) {
             return operand(self);
         }
+        if matches!(self.tokens.get(self.pos).map(|t| &t.kind), None | Some(TokenKind::Eof)) {
+            self.diagnostics.push(Diagnostic::error(op_span, format!("something is missing after `{op}`")));
+            return Expr::NullLit(op_span);
+        }
         let help = if op == "&&" || op == "||" {
             format!("put the right-hand side on the same line, or begin the next line with `{op}`")
         } else {
