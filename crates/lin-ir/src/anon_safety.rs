@@ -1110,15 +1110,20 @@ impl Walker<'_> {
         }
     }
 
+    /// What reading `slot` at type `ty` gives.
+    fn local(&self, slot: usize, ty: &Type) -> Kind {
+        match self.env.get(&slot) {
+            Some(k) => k.clone(),
+            None => match self.decl.and_then(|d| d.get(&slot)) {
+                Some(d) if d != ty && conversion_copies(d, ty) => Kind::Copied(ty.clone(), d.clone(), String::new()),
+                _ => Kind::Plain,
+            },
+        }
+    }
+
     fn eval_inner(&mut self, e: &TypedExpr) -> Kind {
         match e {
-            TypedExpr::LocalGet { slot, ty, .. } => match self.env.get(slot) {
-                Some(k) => k.clone(),
-                None => match self.decl.and_then(|d| d.get(slot)) {
-                    Some(d) if d != ty && conversion_copies(d, ty) => Kind::Copied(ty.clone(), d.clone(), String::new()),
-                    _ => Kind::Plain,
-                },
-            },
+            TypedExpr::LocalGet { slot, ty, .. } => self.local(*slot, ty),
             TypedExpr::FieldGet { object, field, result_type, .. } => {
                 let k = self.eval(object);
                 self.project(k, Some(field), result_type)
@@ -1180,7 +1185,11 @@ impl Walker<'_> {
                 let mut element_view: Option<(Type, Kind)> = None;
                 let mut element_tv: Option<u32> = None;
                 let mut ret_copied: Option<Kind> = None;
-                let mut given: Option<(Type, Type)> = None;
+                // A copy named among the arguments, known before a callback to its left is walked.
+                let mut given: Option<(Type, Type)> = args.iter().find_map(|a| match strip_coerce(a) {
+                    TypedExpr::LocalGet { slot, ty, .. } => copy_held(&self.local(*slot, ty)),
+                    _ => None,
+                });
                 let mut makes_own = false;
                 for (i, a) in args.iter().enumerate() {
                     // A callback beside a copy, taking a value of its type, is taken to be handed it.
@@ -1379,7 +1388,12 @@ impl Walker<'_> {
                     }
                 }
                 // A generic callee may hand back what it was given, as itself or inside what it builds.
-                let generic = matches!(func.ty(), Type::Function { ref ret, .. } if ret.contains_type_var());
+                // A call's own type is instantiated; the callee's declaration says whether it is generic.
+                let declared = match strip_coerce(func) {
+                    TypedExpr::LocalGet { slot, .. } => self.decl.and_then(|d| d.get(slot)).cloned(),
+                    _ => None,
+                };
+                let generic = matches!(declared.unwrap_or_else(|| func.ty()), Type::Function { ref ret, .. } if ret.contains_type_var());
                 if let (true, false, Some((p, l))) = (generic && self.decl.is_some(), makes_own, given) {
                     let copy = Kind::Copied(p.clone(), l, FLOWED_COPY.to_string());
                     if let Some(k) = kind_holding(&result_ty, &copy, &p, 0) {

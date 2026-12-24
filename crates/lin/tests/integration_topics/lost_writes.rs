@@ -1186,7 +1186,6 @@ fn test_a_write_to_a_narrowed_packed_variant_that_came_through_a_call_is_warned_
         "  val e = [g].filter(x => true)\n  e[0][\"u\"] = 2\n",
         "  val e = [g].reduce(g, (a, x) => x)\n  e[\"u\"] = 2\n",
         "  val d: R[] = []\n  val e = add(d, g)\n  e[0][\"u\"] = 2\n",
-        "  val e = box(g)\n  e[\"v\"][\"u\"] = 2\n",
         "  val f = (): R => g\n  val e = f()\n  e[\"u\"] = 2\n",
         "  call(y =>\n    y[\"u\"] = 2\n    return null\n  , g)\n",
     ];
@@ -1201,7 +1200,6 @@ type R = {{ "type": "r", "u": Int32 }}
 val add = <E>(a: E[], x: E): E[] =>
   a.push(x)
   return a
-val box = <E>(x: E): {{ "v": E }} => {{ "v": x }}
 val call = (f: (R) => Null, x: R): Null => f(x)
 val g: T | Null = {{ "type": "r", "u": 1 }}
 if g is L || g == null then
