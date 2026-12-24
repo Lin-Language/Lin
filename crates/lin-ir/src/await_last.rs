@@ -6,48 +6,59 @@
 //! The await is usually a call to a specialisation of `std/async`'s `await`, recognised by its body.
 
 use crate::ir::*;
-use lin_check::types::Type;
 use std::collections::HashMap;
 
 pub fn run(module: &mut LinModule) {
-    let wrappers: HashMap<FuncId, Type> = module.functions.iter().filter_map(wrapper_ret).collect();
+    let wrappers: HashMap<FuncId, usize> =
+        module.functions.iter().enumerate().filter(|(_, f)| is_wrapper(f)).map(|(i, f)| (f.id, i)).collect();
+    let mut next = module.functions.iter().map(|f| f.id.0 + 1).max().unwrap_or(0);
+    // The wrapper that takes the value, made once per specialisation: the caller's call keeps its
+    // signature.
+    let mut taking: HashMap<FuncId, FuncId> = HashMap::new();
+    let mut added: Vec<(usize, FuncId)> = Vec::new();
     for func in &mut module.functions {
         for block in &mut func.blocks {
             for i in 1..block.instructions.len() {
                 let Instruction::Release { val, .. } = block.instructions[i] else { continue };
-                let await_last = |dst, ret_ty| Instruction::CallIntrinsic {
-                    dst,
-                    intrinsic: Intrinsic::AwaitLast,
-                    args: vec![val],
-                    ret_ty,
-                };
-                let replaced = match &block.instructions[i - 1] {
-                    Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::Await, args, ret_ty }
+                match &mut block.instructions[i - 1] {
+                    Instruction::CallIntrinsic { dst, intrinsic: intrinsic @ Intrinsic::Await, args, .. }
                         if args[..] == [val] && *dst != val =>
                     {
-                        await_last(*dst, ret_ty.clone())
+                        *intrinsic = Intrinsic::AwaitLast;
                     }
-                    Instruction::Call { dst, callee: CallTarget::Direct(f), args, ret_ty }
-                        if args[..] == [val] && *dst != val && wrappers.get(f) == Some(ret_ty) =>
-                    {
-                        await_last(*dst, ret_ty.clone())
+                    Instruction::Call { dst, callee: CallTarget::Direct(f), args, .. } if args[..] == [val] && *dst != val => {
+                        let Some(&at) = wrappers.get(f) else { continue };
+                        *f = *taking.entry(*f).or_insert_with(|| {
+                            added.push((at, FuncId(next)));
+                            next += 1;
+                            FuncId(next - 1)
+                        });
                     }
-                    _ => continue,
-                };
-                block.instructions[i - 1] = replaced;
+                    _ => {}
+                }
             }
         }
     }
+    for (at, id) in added {
+        let mut copy = module.functions[at].clone();
+        copy.id = id;
+        copy.name = copy.name.map(|n| format!("{n}$last"));
+        for instr in copy.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+            if let Instruction::CallIntrinsic { intrinsic: intrinsic @ Intrinsic::Await, .. } = instr {
+                *intrinsic = Intrinsic::AwaitLast;
+            }
+        }
+        module.functions.push(copy);
+    }
 }
 
-/// The id and result type of a function that only awaits its one parameter.
-fn wrapper_ret(func: &LinFunction) -> Option<(FuncId, Type)> {
-    let ([(param, _)], [block]) = (&func.params[..], &func.blocks[..]) else { return None };
+/// Whether a function only awaits its one parameter.
+fn is_wrapper(func: &LinFunction) -> bool {
+    let ([(param, _)], [block]) = (&func.params[..], &func.blocks[..]) else { return false };
     let mut body = block.instructions.iter().filter(|i| !matches!(i, Instruction::DebugDeclare { .. }));
-    let (Some(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::Await, args, ret_ty }), None) = (body.next(), body.next())
+    let (Some(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::Await, args, .. }), None) = (body.next(), body.next())
     else {
-        return None;
+        return false;
     };
-    let returned = matches!(block.terminator, Terminator::Return(Some(t)) if t == *dst);
-    (args[..] == [*param] && returned).then(|| (func.id, ret_ty.clone()))
+    args[..] == [*param] && matches!(block.terminator, Terminator::Return(Some(t)) if t == *dst)
 }
