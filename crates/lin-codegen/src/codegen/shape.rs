@@ -87,8 +87,21 @@ impl<'ctx> Codegen<'ctx> {
                         // Unsealed though it could have been packed is a literal written for an `AnyVal`,
                         // which binds no write.
                         let layout_boxed = !fields.values().all(|f| f.is_sealed_field() && !f.mentions_generic_or_named());
-                        if matches!(member, Type::Object { sealed: true, .. }) || layout_boxed {
+                        if matches!(member, Type::Object { sealed: true, .. }) {
                             slots = self.slot_table(fields.iter().map(|(k, t)| (Some(k.as_str()), t)));
+                        } else if layout_boxed {
+                            // An inferred `null` or `{}` says nothing of what the field may later
+                            // hold, and an inferred record field may be cleared.
+                            let inferred: Vec<(&str, Type)> = fields
+                                .iter()
+                                .filter_map(|(k, t)| match t {
+                                    Type::Null => None,
+                                    Type::Object { fields, .. } if fields.is_empty() => None,
+                                    Type::Object { .. } => Some((k.as_str(), Type::Union(vec![t.clone(), Type::Null]))),
+                                    _ => Some((k.as_str(), t.clone())),
+                                })
+                                .collect();
+                            slots = self.slot_table(inferred.iter().map(|(k, t)| (Some(*k), t)));
                         }
                     }
                 }

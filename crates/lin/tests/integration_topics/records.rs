@@ -15913,3 +15913,19 @@ print(b)
 "#);
     assert_eq!(out, vec![r#"{"l": null, "u": 1}"#]);
 }
+
+#[test]
+fn test_an_inferred_null_or_empty_field_of_a_record_holding_a_recursive_value_takes_any_value() {
+    let out = run(r#"
+import { print } from "std/io"
+type T = { "v": Int32, "l": T | Null }
+val t: T = { "v": 1, "l": null }
+val any = (v: AnyVal): AnyVal => v
+val x = { "a": null, "m": {}, "o": { "q": 1 }, "t": t }
+any(x)["a"] = 7
+any(x)["m"] = "s"
+any(x)["o"] = null
+print(x)
+"#);
+    assert_eq!(out, vec![r#"{"a": 7, "m": "s", "o": null, "t": {"v": 1, "l": null}}"#]);
+}
