@@ -914,6 +914,14 @@ impl Checker {
         }
     }
 
+    /// The variant an `if` test named of the sum variable `name`, where that says more than its type.
+    pub(crate) fn tested_variant(&self, name: &str) -> Option<Type> {
+        let info = self.env.lookup(name)?;
+        let hint = self.index_narrowings.iter().rev().find(|n| matches!(&n.path, PlacePath::Root(r) if r == name))?;
+        (hint.dropped.is_none() && matches!(hint.ty, Type::Object { .. } | Type::Union(_)) && hint.ty != info.ty)
+            .then(|| hint.ty.clone())
+    }
+
     /// The variant an `if` test named of the sum variable `name`, where `target` takes that variant
     /// but not the whole sum. The variable stays typed as the sum (one node); a use as the variant
     /// converts it, as in a `match ... is` arm.

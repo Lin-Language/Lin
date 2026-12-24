@@ -1056,6 +1056,9 @@ pub unsafe fn alloc_sealed_struct_from_map(
     named_desc: *const u8,
     heap_desc: *const u8,
 ) -> *mut u8 {
+    let Some(_open) = crate::deep::open(map as usize, named_desc as usize) else {
+        crate::fault::runtime_fault(crate::deep::CYCLIC_COPY)
+    };
     let size = struct_size_from_named_desc(named_desc);
     let sptr = lin_sealed_alloc(size, heap_desc, named_desc);
     // Verify that our dynamically-reconstructed size matches what lin_sealed_alloc stored in the
@@ -1065,8 +1068,19 @@ pub unsafe fn alloc_sealed_struct_from_map(
         size,
         "sealed alloc size mismatch: nkind_size_align reconstruction ({size}) != header stored size"
     );
-    pack_named_payload_from_map(sptr.add(SEALED_HEADER), map, named_desc);
+    let partial = Partial(sptr);
+    crate::deep::walk(|| pack_named_payload_from_map(sptr.add(SEALED_HEADER), map, named_desc));
+    std::mem::forget(partial);
     sptr
+}
+
+/// A record being built, released with the fields it has so far if a fault unwinds past it.
+pub(crate) struct Partial(pub(crate) *mut u8);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        unsafe { lin_sealed_release_self(self.0) }
+    }
 }
 
 /// The sealed record a `lin-runtime` FFI decl returns (PERFORMANCE.md § Runtime-built records), packed straight from its field

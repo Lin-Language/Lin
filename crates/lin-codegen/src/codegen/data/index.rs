@@ -2817,7 +2817,8 @@ impl<'ctx> Codegen<'ctx> {
             // 0xFE branch: inline stride path.
             self.builder.position_at_end(fe_b);
             let stride_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(32, false)], "sarr_fe_str_p") };
-            let stride = self.builder.load(i64_ty, stride_pp, "sarr_fe_stride").into_int_value();
+            let stride32 = self.builder.load(self.context.i32_type(), stride_pp, "sarr_fe_stride").into_int_value();
+            let stride = self.builder.int_z_extend(stride32, i64_ty, "sarr_fe_stride64");
             let elem_off_fe = self.builder.int_mul(actual, stride, "sarr_fe_eoff");
             let payload_off = field_off - Self::SEALED_HEADER;
             let byte_off_fe = self.builder.int_add(elem_off_fe, i64_ty.const_int(payload_off, false), "sarr_fe_boff");
