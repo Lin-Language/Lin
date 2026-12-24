@@ -368,7 +368,6 @@ val tryMap = <T, U>(arr: T[] | Iterator | Stream, f: (T, Int32) => U | Error): U
 ```
 
 Map each item with a function that can fail, stopping at the first `Error`.
-Build the error with `error("...")`.
 - **`arr`** — an Array, Iterator, or Stream of `T`.
 - **`f`** — `(item, index?) => U | Error`; `f` is not called again after returning an `Error`.
 - **Returns** a `U[]` of every result, or the first `Error`: `f`'s, or over a Stream a read fault.
@@ -382,7 +381,7 @@ Build the error with `error("...")`.
 **Example:**
 
 ```lin
-[1, 2, 3].tryMap(x => if x > 2 then error("too big: ${x}") else x)   // { "type": "error", "message": "too big: 3" }
+[1, 2, 3].tryMap(x => if x > 2 then { "type": "error", "message": "too big: ${x}" } else x)   // { "type": "error", "message": "too big: 3" }
 ```
 
 #### `tryMap`
