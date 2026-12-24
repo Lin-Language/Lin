@@ -1136,3 +1136,33 @@ print(get(-1))
     let stderr = String::from_utf8_lossy(&run_out.stderr);
     assert!(stderr.contains("out of bounds"), "expected an out-of-bounds fault, got stderr:\n{stderr}");
 }
+
+/// A dependent's cache key folds in each import's signature hash, so rebuilding unchanged sources
+/// must find every entry again: a signature of many exports serializes the same way each time.
+#[test]
+fn test_rebuilding_unchanged_modules_writes_no_new_cache_entries() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_cache_stable_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let lib: String = names.iter().map(|n| format!("export type T{n} = {{ \"{n}\": Int32 }}\nexport val {n} = (): Int32 => 1\n")).collect();
+    fs::write(dir.join("lib.lin"), lib).unwrap();
+    fs::write(dir.join("mid.lin"), "import { a, h } from \"./lib\"\nexport val both = (): Int32 => a() + h()\n").unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, "import { print } from \"std/io\"\nimport { both } from \"./mid\"\nprint(both())\n").unwrap();
+    let bin = dir.join("main_bin");
+    let entries = || {
+        assert!(lin_cmd().args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().unwrap().status.success());
+        let mut names: Vec<_> = fs::read_dir(dir.join(".lin-cache")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let first = entries();
+    assert!(!first.is_empty());
+    for _ in 0..3 {
+        assert_eq!(entries(), first);
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
