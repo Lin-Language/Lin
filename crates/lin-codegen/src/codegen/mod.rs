@@ -3282,10 +3282,10 @@ impl<'ctx> Codegen<'ctx> {
                                             };
 
                                             // With a typed arm the boxed path is the rare one, and inline it
-                                            // costs the typed call registers. A program that can unwind keeps
+                                            // costs the typed call registers. A program with unwind cleanup keeps
                                             // it here, under this frame's cleanup.
                                             let outline = typed_arm.is_some()
-                                                && !self.uses_async
+                                                && !(self.uses_async && self.unwind_pads)
                                                 && self.debug_info.is_none()
                                                 && self.coverage.is_none();
                                             let boxed_result = if outline {
