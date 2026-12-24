@@ -487,6 +487,9 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(graph) = lin_ir::map_copy::map_record_copy(from_ty, to_ty) {
             return self.compile_map_copy(val, from_ty, to_ty, &graph);
         }
+        if let Some(copy) = lin_ir::map_copy::function_copy(from_ty, to_ty) {
+            return self.compile_function_copy(val.into_pointer_value(), &copy);
+        }
         // The conversion table (`lin_ir::conv::repr_conversions`) lists, in order, the repr-dependent
         // conversions whose static guard holds for this (source repr, from, to); an executor may still
         // decline on the LLVM value's shape, and the type-driven cascade is the final fallback.

@@ -47,6 +47,34 @@ pub fn map_record_copy(from: &Type, to: &Type) -> Option<CopyGraph> {
     Some(merged(graph))
 }
 
+/// What a function value taken at another function type copies on the way through a call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FunctionCopy {
+    /// Per argument of the type it is taken at, the copy the function is handed.
+    pub params: Vec<Option<CopyGraph>>,
+    /// The copy the caller is handed.
+    pub ret: Option<CopyGraph>,
+}
+
+/// The copies a `from` function value makes when it is called as a `to`, or `None` where it is the
+/// same value. A function's arguments are not traced, so each one typed differently is copied.
+pub fn function_copy(from: &Type, to: &Type) -> Option<FunctionCopy> {
+    let (
+        Type::Function { params: have, ret: made, opaque: false, .. },
+        Type::Function { params: given, ret: wanted, opaque: false, .. },
+    ) = (from, to)
+    else {
+        return None;
+    };
+    let record = |from: &Type, to: &Type| match from {
+        Type::Array(_) | Type::FixedArray(_) => None,
+        _ => map_record_copy(from, to),
+    };
+    let params: Vec<Option<CopyGraph>> = given.iter().enumerate().map(|(i, g)| have.get(i).and_then(|h| record(g, h))).collect();
+    let ret = record(made, wanted);
+    (ret.is_some() || params.iter().any(Option::is_some)).then_some(FunctionCopy { params, ret })
+}
+
 /// `graph` with the nodes that copy alike made one. A record reached by two spellings of its type has
 /// a node for each, and the copy tells the records it has already made by their node.
 fn merged(graph: CopyGraph) -> CopyGraph {
