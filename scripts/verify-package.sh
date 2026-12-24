@@ -71,6 +71,12 @@ import { expect, toBe, test, suite, run } from "std/test"
 run(suite("package smoke", [test("adds", () => [expect(1 + 1).toBe(2)])]))
 EOF
 
+cat > "$work/proj/args.lin" <<'EOF'
+import { args, print } from "std/io"
+
+print(args())
+EOF
+
 # Build, run and test with `lin` (any path, incl. a symlink) in an environment with nothing on PATH.
 exercise() {
   local label="$1" lin="$2"
@@ -83,6 +89,10 @@ exercise() {
   local out
   out="$(env -i PATH=/nonexistent HOME="$work/home" "$work/proj/hello-$label")" || fail "[$label] built program failed"
   case "$out" in *STATIC*LIN*) ;; *) fail "[$label] unexpected program output: $out" ;; esac
+  ( cd "$work/proj" && env -i PATH=/nonexistent HOME="$work/home" "$lin" build args.lin -o "args-$label" ) \
+    || fail "[$label] lin build of args.lin failed"
+  out="$(env -i PATH=/nonexistent "$work/proj/args-$label" one "two words")" || fail "[$label] args program failed"
+  [ "$out" = '["one", "two words"]' ] || fail "[$label] args() returned $out for two arguments"
   ( cd "$work/proj" && env -i PATH=/nonexistent HOME="$work/home" "$lin" test smoke.test.lin ) \
     || fail "[$label] lin test failed"
 }

@@ -2,4 +2,4 @@ f2: lin_obj_alloc=2
 f3: lin_obj_alloc=2
 f4: lin_obj_alloc=2
 f6: lin_obj_alloc=2
-main: lin_box_str=1 lin_closure_release=4 lin_panic=2 lin_string_build_n=1 lin_string_build_parts=1 lin_string_release=3 lin_tagged_free_box=1
+main: lin_args_init=1 lin_box_str=1 lin_closure_release=4 lin_panic=2 lin_string_build_n=1 lin_string_build_parts=1 lin_string_release=3 lin_tagged_free_box=1

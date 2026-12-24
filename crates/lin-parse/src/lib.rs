@@ -1,5 +1,7 @@
 pub mod ast;
 pub mod formatter;
+#[cfg(test)]
+mod formatter_combinations;
 pub mod parser;
 pub mod return_check;
 
