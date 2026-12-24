@@ -77,6 +77,8 @@ val calculate = (x: Int32): Int32 =>
 
 A logical line may continue on the next line when the continuation begins with `&&` or `||`. The continuation must be indented at least one level deeper than the start of the line; any deeper indent is acceptable. Multiple stacked continuations are allowed.
 
+A line may not end with a binary operator: outside `()`, `[]` and `{}`, the right-hand side must be on the operator's line, and leaving it for the next line is a parse error. Inside those delimiters line breaks are free.
+
 ```txt
 val isAdultBob = person["age"] >= 18
   && person["name"] == "Bob"
