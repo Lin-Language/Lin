@@ -694,7 +694,7 @@ either({ "body": "[" })
         r#"{"type": "error", "message": "expected String at $.tags[0]", "path": "$.tags[0]"}"#,
         r#"{"type": "error", "message": "trailing characters at line 1 column 23"}"#,
         r#"{"type": "error", "message": "EOF while parsing a value at line 1 column 7"}"#,
-        r#"{"message": "m", "type": "error"}"#,
+        r#"{"type": "error", "message": "m"}"#,
         r#"{"type": "error", "message": "expected an object at $", "path": "$"}"#,
         r#"{"type": "error", "message": "EOF while parsing a value at line 1 column 0"}"#,
         r#"{"v": 1}"#,
