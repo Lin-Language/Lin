@@ -681,6 +681,10 @@ pub(crate) fn try_lower_sealed_literal(
             let v = entered.as_ref().unwrap_or(v);
             let t = lower_expr(v, builder, ctx);
             let vty = v.ty();
+            let t = match target_fields.get(k) {
+                Some(ft) => copy_map_record(t, &vty, ft, builder),
+                None => t,
+            };
             // #224: a BOXED (union / AnyVal) value flowing into a raw nullable-record slot (`m: M | Null`
             // filled by `if c then {..} else null`, whose type is the anonymous union) must be
             // PROJECTED to the raw `*sealed M` / null first — storing the box pointer in the slot made
@@ -1246,6 +1250,19 @@ pub(crate) fn nullable_sum_slot_ty(sum_ty: &Type) -> Type {
     }
 }
 
+/// `t`, or a copy of it where it is a record held as a map going into other field types.
+pub(crate) fn copy_map_record(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
+    let Some(graph) = crate::map_copy::map_record_copy(value_ty, slot_ty) else { return t };
+    let dst = builder.alloc_temp(value_ty.clone());
+    builder.emit(Instruction::CallIntrinsic {
+        dst,
+        intrinsic: Intrinsic::MapRecordCopy { graph: Box::new(graph) },
+        args: vec![t],
+        ret_ty: value_ty.clone(),
+    });
+    dst
+}
+
 /// True when `from` and `to` are BOTH UNSEALED OBJECTS with DIFFERENT field sets
 /// (D3b anon-slot widen): both are physically `LinObject*` but different shapes — the
 /// source is WIDER (or merely different) and the slot must project-copy to sever sharing.
@@ -1353,6 +1370,7 @@ pub(crate) fn narrowed_record_member(from: &Type, to: &Type) -> Option<Type> {
 /// differ (box concrete → union, or unbox union → concrete). Returns the (possibly new)
 /// temp; a no-op when representations match.
 pub(crate) fn coerce_to_slot_type(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
+    let t = copy_map_record(t, value_ty, slot_ty, builder);
     // A `Null`-typed value PRODUCED by an instruction (a call returning `Null`, a narrowed read) flowing into a
     // `S | Null` / `R | Null` slot: the slot's physical form is a raw nullable pointer, so widen it explicitly (the
     // conversion yields the null pointer) rather than letting the merge join a boxed-`Null` producer with the nullable

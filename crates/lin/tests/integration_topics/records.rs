@@ -14425,3 +14425,386 @@ print("stored")
         assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{value}: {err}");
     }
 }
+
+// #1253: a record held as a map is copied where it goes into a record type with other field types.
+const HELD_AS_MAP: &str = r#"
+import { print } from "std/io"
+type Q = { "t": "q" }
+type S = { "n": Int32 }
+type M = { "t": "p", "k": UM | Null, "n": Int32 }
+type UM = M | Q
+type N = { "t": "p", "k": UN | Null, "s": S, "m": M, "n": Int32 }
+type UN = N | Q
+type S2 = { "n": Int32 | String }
+type M2 = { "t": "p", "k": UM | Null, "n": Int32 | String }
+type W = { "t": "p", "k": UN | Null, "s": S2, "m": M2, "n": Int32 | String }
+type HN = { "h": N, "o": N }
+type HW = { "h": W, "o": N }
+val s: S = { "n": 4 }
+val m: M = { "t": "p", "k": null, "n": 3 }
+val a: N = { "t": "p", "k": null, "s": s, "m": m, "n": 5 }
+val poke = (w: W): Null =>
+  w["n"] = "boom"
+  w["s"]["n"] = "s"
+  w["m"]["n"] = "m"
+  print("${w["n"]} ${w["s"]["n"]} ${w["m"]["n"]}")
+  return null
+val show = (): Null =>
+  print("${a["n"] + 1} ${a["s"]["n"] + 1} ${a["m"]["n"] + 1}")
+  return null
+"#;
+
+#[test]
+fn test_a_map_held_record_converted_to_other_field_types_is_a_copy_at_every_depth() {
+    let writes = "w[\"n\"] = \"boom\"\nw[\"s\"][\"n\"] = \"s\"\nw[\"m\"][\"n\"] = \"m\"\nprint(\"${w[\"n\"]} ${w[\"s\"][\"n\"]} ${w[\"m\"][\"n\"]}\")\nshow()\n";
+    let sites = [
+        "val w: W = a\n",
+        "val l: W[] = [a]\nval w = l[0]\n",
+        "val h: HW = { \"h\": a, \"o\": a }\nval w = h[\"h\"]\n",
+        "val h: HN = { \"h\": a, \"o\": a }\nval g: HW = h\nval w = g[\"h\"]\n",
+    ];
+    for site in sites {
+        assert_eq!(run(&format!("{HELD_AS_MAP}{site}{writes}")), vec!["boom s m", "6 5 4"], "{site}");
+    }
+    let nullable = "val o: N | Null = a\nval g: W | Null = o\nif g != null then\n  poke(g)\nshow()\n";
+    assert_eq!(run(&format!("{HELD_AS_MAP}{nullable}")), vec!["boom s m", "6 5 4"]);
+}
+
+#[test]
+fn test_a_map_held_record_bound_to_its_own_type_is_the_same_record() {
+    let out = run(&format!(
+        r#"{HELD_AS_MAP}
+val x: N = a
+val u: UN | Null = a
+x["n"] = 7
+show()
+"#
+    ));
+    assert_eq!(out, vec!["8 5 4"]);
+}
+
+// Literal field types are erased from the types of expressions but not from the bodies of names: the
+// two spellings are one record type.
+#[test]
+fn test_a_map_held_record_with_literal_fields_is_the_same_record_however_its_type_is_spelled() {
+    for tag in [r#""x" | "y""#, "1 | 2", "Tag", r#"("x" | "y")[]"#, r#""x" | "y" | Null"#] {
+        let value = match tag {
+            "1 | 2" => "1",
+            r#"("x" | "y")[]"# => r#"["x"]"#,
+            _ => r#""x""#,
+        };
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type Tag = "x" | "y"
+type E = {{ "n": Int32, "tag": {tag}, "in": E[] | E | String }}
+val write = (e: E): Null =>
+  val l = e["in"]
+  match l
+    is E =>
+      val k: E = l
+      k["n"] = 31
+    else => null
+val e: E = {{ "n": 2, "tag": {value}, "in": {{ "n": 3, "tag": {value}, "in": "end" }} }}
+write(e)
+match e["in"]
+  is E => print(e["n"])
+  else => print("other")
+val l = e["in"]
+match l
+  is E => print(l["n"])
+  else => print("other")
+"#
+        ));
+        assert_eq!(out, vec!["2", "31"], "{tag}");
+    }
+}
+
+#[test]
+fn test_a_map_held_record_converted_from_a_literal_field_to_its_base_type_is_a_copy() {
+    let out = run(r#"
+import { print } from "std/io"
+type D = { "n": Int32, "tag": "x" | "y", "in": D | Int32 }
+type W = { "n": Int32, "tag": String, "in": W | Int32 }
+val d: D = { "n": 1, "tag": "x", "in": 2 }
+val w: W = d
+w["tag"] = "zz"
+print(d["tag"])
+print(w["tag"])
+"#);
+    assert_eq!(out, vec!["x", "zz"]);
+}
+
+#[test]
+fn test_a_call_that_writes_a_copied_map_held_record_is_refused() {
+    for program in ["poke(a)\n", "val g = (): W => return a\nval w = g()\nw[\"n\"] = 1\n"] {
+        let err = run_expect_err(&format!("{HELD_AS_MAP}{program}"));
+        assert!(err.contains("cop"), "{program}: {err}");
+    }
+}
+
+#[test]
+fn test_a_sum_typed_value_converted_to_other_field_types_is_not_copied_as_a_map() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type Q = { "t": "q" }
+type N = { "t": "p", "k": UN | Null, "n": Int32 }
+type UN = N | Q
+type W = { "t": "p", "k": UW | Null, "n": Int32 | String }
+type UW = W | Q
+val a: N = { "t": "p", "k": null, "n": 5 }
+val u: UN = a
+val v: UW = u
+if v is W then
+  print("${v["n"]}")
+"#,
+    );
+    assert_eq!(out, vec!["5"]);
+}
+
+// A sum's variants are not records held as maps: a variant going into the sum, `Sum | Null` or
+// `Sum | String` keeps every field, wherever it is put.
+#[test]
+fn test_a_variant_converted_into_its_sum_keeps_every_field() {
+    let out = run(r#"
+import { print } from "std/io"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "left": Tree | Null, "n": Int32 }
+type Tree = Leaf | Node
+val leaf: Tree = { "type": "leaf", "n": 3 }
+val v: Node = { "type": "node", "left": leaf, "n": 1 }
+val field: { "t": Tree | Null } = { "t": { "type": "node", "left": leaf, "n": 1 } }
+val nested: { "a": { "t": Tree } } = { "a": { "t": { "type": "node", "left": { "type": "node", "left": leaf, "n": 2 }, "n": 1 } } }
+val other: { "t": Tree | String } = { "t": v }
+val tup: [Tree | Null, Int32] = [v, 0]
+val list: { "t": Tree | Null }[] = [{ "t": { "type": "node", "left": leaf, "n": 1 } }]
+val map: { String: { "t": Tree | Null } } = { "k": { "t": v } }
+val give = (): { "t": Tree | Null } => { "t": { "type": "node", "left": leaf, "n": 1 } }
+val take = (c: { "t": Tree | Null }): Null => print(c)
+val spread: { "t": Tree | Null } = { ...field }
+print(field)
+print(nested)
+print(other)
+print(tup)
+print(list)
+print(map)
+print(give())
+take({ "t": v })
+print(spread)
+"#);
+    let node = r#"{"type": "node", "left": {"type": "leaf", "n": 3}, "n": 1}"#;
+    let inner = r#"{"type": "node", "left": {"type": "leaf", "n": 3}, "n": 2}"#;
+    let held = format!(r#"{{"t": {node}}}"#);
+    assert_eq!(
+        out,
+        [
+            held.clone(),
+            format!(r#"{{"a": {{"t": {{"type": "node", "left": {inner}, "n": 1}}}}}}"#),
+            held.clone(),
+            format!("[{node}, 0]"),
+            format!("[{held}]"),
+            format!(r#"{{"k": {held}}}"#),
+            held.clone(),
+            held.clone(),
+            held,
+        ]
+    );
+}
+
+// A record that reaches itself only through `| Null` is packed, not held as a map.
+#[test]
+fn test_a_packed_self_referencing_record_converted_to_other_field_types_is_converted_at_every_depth() {
+    for (from, to, value, shown) in [
+        (r#""s": String, "#, "", r#""s": "x", "#, ""),
+        (r#""t": "x" | "y", "#, r#""t": String, "#, r#""t": "x", "#, r#""t": "x", "#),
+        (r#""t": 1 | 2, "#, r#""t": Int32, "#, r#""t": 1, "#, r#""t": 1, "#),
+        (r#""t": Int32, "#, r#""t": Int32 | String, "#, r#""t": 1, "#, r#""t": 1, "#),
+    ] {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, {from}"in": D | Null }}
+type W = {{ "n": Int32, {to}"in": W | Null }}
+val d: D = {{ "n": 1, {value}"in": {{ "n": 2, {value}"in": null }} }}
+val h: {{ "h": W }} = {{ "h": d }}
+val w = h["h"]
+w["n"] = 77
+val i = w["in"]
+if i != null then
+  val s: W = i
+  s["n"] = 88
+print(w)
+"#
+        ));
+        let expected = format!(r#"{{"n": 77, {shown}"in": {{"n": 88, {shown}"in": null}}}}"#);
+        if shown.is_empty() {
+            assert!(out[0].starts_with(r#"{"n": 77, "#) && out[0].contains(r#""n": 88"#), "{out:?}");
+        } else {
+            assert_eq!(out, vec![expected], "{from}");
+        }
+    }
+}
+
+#[test]
+fn test_a_map_held_record_converted_through_every_holder_is_a_copy_only_when_its_fields_change() {
+    for (holder, value) in [("{N} | Int32", "7"), ("[{N}, Int32] | Int32", "7")] {
+        for (from, to, copied) in [("Int32", "Int32", false), ("Int32", "Int32 | String", true)] {
+            let field = |name: &str| holder.replace("{N}", name);
+            let out = run(&format!(
+                r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, "x": {from}, "in": {} }}
+type W = {{ "n": Int32, "x": {to}, "in": {} }}
+val d: D = {{ "n": 1, "x": 1, "in": {value} }}
+val h: {{ "h": W }} = {{ "h": d }}
+val w = h["h"]
+w["n"] = 77
+print(w["n"])
+print(d["n"])
+"#,
+                field("D"),
+                field("W"),
+            ));
+            assert_eq!(out, vec!["77", if copied { "1" } else { "77" }], "{holder} {from} {to}");
+        }
+    }
+}
+
+#[test]
+fn test_a_callee_that_only_reads_takes_a_map_held_record_of_other_field_types() {
+    let out = run(r#"
+import { print } from "std/io"
+type D = { "n": Int32, "x": "x" | "y", "in": D | Int32 }
+type W = { "n": Int32, "x": String, "in": W | Int32 }
+val show = (w: W): Null =>
+  print("${w["n"]} ${w["x"]}")
+  return null
+val d: D = { "n": 1, "x": "x", "in": 7 }
+show(d)
+"#);
+    assert_eq!(out, vec!["1 x"]);
+}
+
+#[test]
+fn test_a_refused_call_on_a_map_held_record_names_the_differing_field_and_a_type_that_shares() {
+    let program = |param: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, "x": "x" | "y", "in": D | Int32 }}
+type W = {{ "n": Int32, "x": String, "in": W | Int32 }}
+val poke = (w: {param}): Null =>
+  w["n"] = 77
+  return null
+val d: D = {{ "n": 1, "x": "x", "in": 7 }}
+poke(d)
+print(d["n"])
+"#
+        )
+    };
+    let err = run_expect_err(&program("W"));
+    assert!(err.contains("differs from `D` in `x`, `in`") && err.contains(r#"`w: { "n": Int32, "x": String }`"#), "{err}");
+    assert_eq!(run(&program(r#"{ "n": Int32, "x": String }"#)), vec!["77"]);
+}
+
+// Each way a record can hold itself: the copy holds itself the same way, and the source is left alone.
+// It is read through `AnyVal`, as `is` walks a value without end where it holds itself, and the
+// references are broken again at the end, as a record that contains itself is never freed.
+#[test]
+fn test_a_map_held_record_that_contains_itself_is_copied_keeping_its_identity() {
+    for (holder, store, read) in [
+        ("{N} | Int32", r#"d["s"] = d"#, r#"["s"]"#),
+        ("{N} | String | Null", r#"d["s"] = d"#, r#"["s"]"#),
+    ] {
+        let d_holder = holder.replace("{N}", "D");
+        let w_holder = holder.replace("{N}", "W");
+        let end = if holder.ends_with("Null") { "null" } else { "7" };
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, "x": Int32, "s": {d_holder}, "in": D | Int32 }}
+type W = {{ "n": Int32, "x": Int32 | String, "s": {w_holder}, "in": W | Int32 }}
+val d: D = {{ "n": 1, "x": 2, "s": {end}, "in": 7 }}
+{store}
+val w: W = d
+val v: W = d
+w["n"] = 9
+val a: AnyVal = w
+val b: AnyVal = v
+print("${{a{read}["n"]}} ${{d["n"]}} ${{b{read}["n"]}}")
+a["s"] = {end}
+b["s"] = {end}
+d["s"] = {end}
+"#
+        ));
+        assert_eq!(out, vec!["9 1 1"], "{holder} {store}");
+    }
+}
+
+// A tagged union inside a map-held record is held to the other type's spelling of it, also where it
+// is the only thing that differs and where it holds itself.
+#[test]
+fn test_a_tagged_union_inside_a_map_held_record_is_copied_to_a_wider_type() {
+    for leaf in ["Int32", "Null"] {
+        for (build, expected) in [
+            (r#"val x: S = { "k": "a", "n": 1, "in": { "k": "b" } }
+val h: H = { "g": x }"#, "1"),
+            (r#"val x: S = { "k": "a", "n": 1, "in": { "k": "b" } }
+val y: S = { "k": "a", "n": 2, "in": x }
+val h: H = { "g": y }"#, "2"),
+            (r#"val x: S = { "k": "a", "n": 1, "in": { "k": "b" } }
+if x is A then x["in"] = x
+val h: H = { "g": x }"#, "1"),
+        ] {
+            for holder in ["S", "S | Null"] {
+                let wide = holder.replace('S', "T");
+                let out = run(&format!(
+                    r#"
+import {{ print }} from "std/io"
+type A = {{ "k": "a", "n": Int32, "in": S | {leaf} }}
+type S = A | {{ "k": "b" }}
+type TA = {{ "k": "a", "n": Int32 | String, "in": T | {leaf} }}
+type T = TA | {{ "k": "b" }}
+type H = {{ "g": {holder} }}
+type HT = {{ "g": {wide} }}
+{build}
+val w: HT = h
+val g = w["g"]
+if g is TA then g["n"] = "text"
+val o = h["g"]
+if o is A then print(o["n"])
+if g is TA then print(g["n"])
+"#
+                ));
+                assert_eq!(out, vec![expected, "text"], "{leaf} {holder} {build}");
+            }
+        }
+    }
+}
+
+// Read through `AnyVal`: `is` walks a shared record once for every path to it.
+#[test]
+fn test_a_map_held_record_shared_along_many_paths_is_copied_once() {
+    for leaf in ["", r#""x": Int32 | String, "#] {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, "x": Int32, "l": D | Int32, "r": D | Int32 }}
+type W = {{ "n": Int32, {leaf}"l": W | Int32, "r": W | Int32 }}
+val build = (depth: Int32): D =>
+  if depth == 0 then return {{ "n": 0, "x": 0, "l": 0, "r": 0 }}
+  val below = build(depth - 1)
+  return {{ "n": depth, "x": 0, "l": below, "r": below }}
+val d: D = build(25)
+val w: W = d
+val a: AnyVal = w
+a["l"]["n"] = 99
+print("${{a["r"]["n"]}}")
+val c: AnyVal = d
+print("${{c["l"]["n"]}}")
+"#
+        ));
+        assert_eq!(out, vec!["99", "24"], "{leaf}");
+    }
+}
