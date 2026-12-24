@@ -14143,3 +14143,126 @@ print(d["k"])
         ]
     );
 }
+
+/// A recursive record with a field no sealed record holds (`D[] | Null`) is a map, so a
+/// `D | Null` field elsewhere is not a record pointer, however the two are declared (#1308).
+#[test]
+fn test_reference_to_a_boxed_recursive_record_in_either_declaration_order() {
+    let holders = [
+        ("B[]", r#"[{ "back": a }]"#, r#"b["links"][0]["back"]"#),
+        ("[B, Int32]", r#"[{ "back": a }, 1]"#, r#"b["links"][0]["back"]"#),
+        ("B", r#"{ "back": a }"#, r#"b["links"]["back"]"#),
+    ];
+    for (holder, value, read) in holders {
+        let empty = match holder {
+            "B[]" => "[]",
+            "B" => r#"{ "back": null }"#,
+            _ => r#"[{ "back": null }, 0]"#,
+        };
+        for kids in ["D[] | Null", "D[] | String"] {
+            let none = if kids.ends_with("Null") { "null" } else { r#""none""# };
+            let b = r#"type B = { "back": D | Null }"#.to_string();
+            let d = format!(r#"type D = {{ "n": Int32, "links": {holder}, "kids": {kids} }}"#);
+            let inline = d.replace("B", r#"{ "back": D | Null }"#);
+            for decls in [format!("{b}\n{d}"), format!("{d}\n{b}"), inline] {
+                let out = run(&format!(
+                    r#"import {{ print }} from "std/io"
+{decls}
+val a: D = {{ "n": 5, "links": {empty}, "kids": {none} }}
+val b: D = {{ "n": 1, "links": {value}, "kids": {none} }}
+val back = {read}
+if back != null then
+  back["n"] = 9
+  print("${{back["n"]}} ${{a["n"]}}")
+else print("lost")
+"#
+                ));
+                assert_eq!(out, ["9 9"], "{decls}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_three_mutually_recursive_records_with_a_boxed_one_in_every_order() {
+    let decls = [
+        r#"type A = { "b": B | Null, "n": Int32 }"#,
+        r#"type B = { "c": C | Null, "n": Int32 }"#,
+        r#"type C = { "a": A | Null, "all": A[] | Null, "n": Int32 }"#,
+    ];
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let types = order.map(|i| decls[i]).join("\n");
+        let out = run(&format!(
+            r#"import {{ print }} from "std/io"
+{types}
+val a: A = {{ "b": null, "n": 1 }}
+val c: C = {{ "a": a, "all": [a], "n": 3 }}
+val b: B = {{ "c": c, "n": 2 }}
+val top: A = {{ "b": b, "n": 4 }}
+val x = top["b"]
+if x != null then
+  val y = x["c"]
+  if y != null then
+    val z = y["a"]
+    if z != null then z["n"] = 9
+    else print("lost a")
+  else print("lost c")
+else print("lost b")
+print(a["n"])
+print(top)
+"#
+        ));
+        assert_eq!(
+            out,
+            [
+                "9",
+                r#"{"b": {"c": {"a": {"b": null, "n": 9}, "all": [{"b": null, "n": 9}], "n": 3}, "n": 2}, "n": 4}"#
+            ],
+            "{types}"
+        );
+    }
+}
+
+/// The boxed record is declared in an imported module, which the second build reads from the cache.
+#[test]
+fn test_reference_to_an_imported_boxed_recursive_record() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_boxed_rec_{}", id));
+    let _ = fs::create_dir_all(&dir);
+    fs::write(
+        dir.join("m.lin"),
+        r#"export type B = { "back": D | Null }
+export type D = { "n": Int32, "links": B[], "kids": D[] | Null }
+export val make = (): D =>
+  val a: D = { "n": 5, "links": [], "kids": null }
+  return { "n": 1, "links": [{ "back": a }], "kids": null }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.lin"),
+        r#"import { print } from "std/io"
+import { make, D } from "./m"
+type H = { "h": D | Null }
+val h: H = { "h": make() }
+print(h)
+"#,
+    )
+    .unwrap();
+    let bin = dir.join("main");
+    for _ in 0..2 {
+        let build = lin_cmd()
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        let out = Command::new(&bin).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            r#"{"h": {"n": 1, "links": [{"back": {"n": 5, "links": [], "kids": null}}], "kids": null}}"#
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
