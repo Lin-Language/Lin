@@ -1247,8 +1247,8 @@ impl Checker {
             let plain_count = elements.iter().filter(|e| matches!(e, ArrayElement::Expr(_))).count();
             if let Some(member) = variants
                 .iter()
+                .map(|v| self.written_out(v.clone()))
                 .find(|v| matches!(v, Type::FixedArray(ts) if ts.len() == plain_count))
-                .cloned()
             {
                 return self.check_expr(expr, &member);
             }
