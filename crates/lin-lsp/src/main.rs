@@ -1100,7 +1100,7 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
     // are distinguished exactly as `lin check` distinguishes them (#211, #268).
     checker.set_module_tag_avoiding(Type::module_tag_for("<buffer>"), imported.values().map(|m| m.generic_tv_base));
     checker.import_module_tags = imported.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
-    checker.seed_foreign_decls(imported.values().flat_map(|m| m.decls.iter()));
+    checker.seed_foreign_decls(imported.values().map(|m| m.as_ref()));
     register_imports(&mut checker, &imported);
     // Record every expression's type so dot completion can type any receiver (`f(x).▮`).
     checker.record_expr_types = true;
@@ -1448,7 +1448,7 @@ fn pre_resolve_imports_in(
             let mut checker = Checker::new();
             checker.set_module_tag_avoiding(tag, cache.values().map(|m| m.generic_tv_base));
             checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
-            checker.seed_foreign_decls(cache.values().flat_map(|m| m.decls.iter()));
+            checker.seed_foreign_decls(cache.values().map(|m| m.as_ref()));
             register_imports(&mut checker, cache);
             // Trusted stdlib modules legitimately reference `lin_*` intrinsics (ADR-032); allow
             // them here so resolving an imported `std/...` dependency doesn't spuriously error.
