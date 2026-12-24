@@ -1433,7 +1433,18 @@ pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
 /// [`named_desc_same`]; with `typed`, the caller's static types already relate the two records, so
 /// only where the fields are matters and a tagged slot, which describes itself, always agrees.
 unsafe fn same_slots(a: *const u8, b: *const u8, typed: bool) -> bool {
-    if a == b {
+    same_slots_assuming(a, b, typed, &mut Vec::new())
+}
+
+/// `assumed` holds the pairs being compared further out: descriptors of mutually recursive records
+/// form a cycle, and a pair met again agrees unless some other row of the cycle differs.
+unsafe fn same_slots_assuming(
+    a: *const u8,
+    b: *const u8,
+    typed: bool,
+    assumed: &mut Vec<(*const u8, *const u8)>,
+) -> bool {
+    if a == b || assumed.contains(&(a, b)) {
         return true;
     }
     if a.is_null() || b.is_null() {
@@ -1492,8 +1503,13 @@ unsafe fn same_slots(a: *const u8, b: *const u8, typed: bool) -> bool {
         if na != nb && !(na.is_null() && nb.is_null()) && (na.is_null() || nb.is_null() || na == a || nb == b) {
             return false;
         }
-        if na != nb && !na.is_null() && !nb.is_null() && na != a && nb != b && !same_slots(na, nb, typed) {
-            return false;
+        if na != nb && !na.is_null() && !nb.is_null() && na != a && nb != b {
+            assumed.push((a, b));
+            let same = same_slots_assuming(na, nb, typed, assumed);
+            assumed.pop();
+            if !same {
+                return false;
+            }
         }
     }
     true

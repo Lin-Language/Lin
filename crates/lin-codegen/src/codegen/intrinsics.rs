@@ -2501,7 +2501,7 @@ impl<'a> DescEncoder<'a> {
                     let kb = key.as_bytes();
                     self.put_u16(kb.len() as u16);
                     self.buf.extend_from_slice(kb);
-                    let nullable = field_is_nullable(vty);
+                    let nullable = field_is_nullable(vty, self.named, &mut Vec::new());
                     self.put_u8(if nullable { 1 } else { 0 });
                     value_slots.push((self.reserve_u32(), vty.clone()));
                 }
@@ -2541,11 +2541,16 @@ impl<'a> DescEncoder<'a> {
 }
 
 /// A target object FIELD is "nullable" (its absence in the AnyVal is allowed) when its type
-/// includes `Null` — mirrors the object compatibility rule in `lin-check/src/compat.rs`.
-fn field_is_nullable(t: &Type) -> bool {
+/// includes `Null`, possibly through an alias — mirrors the object compatibility rule in
+/// `lin-check/src/compat.rs`.
+fn field_is_nullable(t: &Type, named: &std::collections::HashMap<String, Type>, seen: &mut Vec<String>) -> bool {
     match t {
         Type::Null => true,
-        Type::Union(variants) => variants.iter().any(field_is_nullable),
+        Type::Union(variants) => variants.iter().any(|v| field_is_nullable(v, named, seen)),
+        Type::Named(n) if !seen.contains(n) => {
+            seen.push(n.clone());
+            named.get(n).is_some_and(|body| field_is_nullable(body, named, seen))
+        }
         _ => false,
     }
 }
