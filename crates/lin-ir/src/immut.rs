@@ -743,8 +743,10 @@ impl<'a> State<'a> {
                     self.escape(t);
                     return;
                 }
+                // Arguments given to a `t` reach the function typed `s`.
                 for (a, b) in p1.iter().zip(p2.iter()) {
                     self.flow(a, b, false);
+                    self.flow(b, a, false);
                 }
                 for extra in p1.iter().skip(p2.len()).chain(p2.iter().skip(p1.len())) {
                     self.escape(extra);

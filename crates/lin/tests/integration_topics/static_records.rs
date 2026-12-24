@@ -275,3 +275,27 @@ fn test_static_record_through_union_typed_slots_reads_like_a_heap_record() {
     }
     assert_eq!(run_env(STATIC_RECORD_IN_UNION_SLOTS, &[("LIN_NO_IMMUT", "1")]), want);
 }
+
+/// #1328: a function value taken at a narrower parameter type is given the caller's records, so a
+/// write it makes counts against their layout.
+#[test]
+fn test_a_record_written_only_through_a_function_value_is_not_frozen() {
+    let head = r##"import { print } from "std/io"
+type R = { "n": Int32 }
+type W = { "n": Int32, "s": String }
+val w = (p: R | String): Null =>
+  if p is R then p["n"] = 9
+  return null
+val box = { "f": w }
+val v: W = { "n": 1, "s": "s" }
+val run = (f: (W) => Null): Null => f(v)
+"##;
+    for call in [
+        "run(box[\"f\"])",
+        "run(w)",
+        "val h: { \"g\": (W) => Null } = { \"g\": box[\"f\"] }\nh[\"g\"](v)",
+        "val fs: ((W) => Null)[] = [w]\nfs[0](v)",
+    ] {
+        assert_eq!(run(&format!("{head}{call}\nprint(v[\"n\"])\n")), vec!["9"], "{call}");
+    }
+}
