@@ -1184,6 +1184,9 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
     if matches!(expr, TypedExpr::LocalGet { slot, .. } if ctx.checked_source_slots.contains(slot)) {
         builder.checked_read_temps.insert(result);
     }
+    if matches!(expr, TypedExpr::LocalGet { slot, .. } if ctx.record_pointer_slots.contains(slot)) {
+        builder.record_pointer_temps.insert(result);
+    }
     result
 }
 
@@ -1725,6 +1728,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::Coerce { expr, from, to, .. } => {
+            super::call::note_widened_params(expr, from, to, builder, ctx);
             // CONSTRUCTION fast path (sealed-records Stage 1): a Coerce of an object LITERAL into a
             // sealed scalar record `{ … }: T` constructs the packed struct DIRECTLY (each scalar
             // field stored by offset), instead of building a boxed LinObject and then projecting
@@ -1748,7 +1752,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 Some(re) => (lower_expr(re, builder, ctx), re.ty()),
                 None => (lower_expr(expr, builder, ctx), from.clone()),
             };
-            let src = super::coerce::copy_map_record(src, &from_ty, to, builder);
             let dst = builder.alloc_temp(to.clone());
             builder.emit(Instruction::Coerce {
                 dst,
@@ -2210,9 +2213,17 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     }
                     let t = lower_expr(e, builder, ctx);
                     let ety = e.ty();
-                    let t = match position {
-                        Some(slot) => super::coerce::copy_map_record(t, &ety, slot, builder),
-                        None => t,
+                    let slot = match ty {
+                        Type::Array(element) if crate::map_copy::sum_relayout(&ety, element) => Some(element.as_ref()),
+                        _ => position,
+                    };
+                    // A value is converted once: what follows sees the type the copy has.
+                    let (t, ety) = match slot {
+                        Some(slot) => {
+                            let copy = super::coerce::copy_map_record(t, &ety, slot, builder);
+                            if copy == t { (t, ety) } else { (copy, slot.clone()) }
+                        }
+                        None => (t, ety),
                     };
                     // A SEALED-record element coerced into a BOXED `LinObject` element (the heap-field
                     // `Trip[]` branch: `elem_ty` is the unsealed Object form) is MATERIALIZED by
@@ -3149,7 +3160,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let copied_box;
             let copy_to = slot_type(obj_ty, key)
                 .or(record_field)
-                .filter(|slot| crate::map_copy::map_record_copy(&value.ty(), slot).is_some());
+                .filter(|slot| super::coerce::needs_own_copy(&value.ty(), slot));
             let value: &Box<TypedExpr> = match copy_to {
                 Some(slot) => {
                     copied_box = Box::new(TypedExpr::Coerce { expr: value.clone(), from: value.ty(), to: slot.clone(), span: value.span() });

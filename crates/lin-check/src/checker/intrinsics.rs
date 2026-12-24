@@ -40,6 +40,22 @@ impl Checker {
                 ], Type::Null),
         );
 
+        // removeAt / pop: (T[], Int32) => Null, releasing the element at the position if there is one
+        self.define_intrinsic(
+            "lin_list_remove_at",
+            Type::func(vec![Type::Array(Box::new(Type::TypeVar(9204))), Type::Int32], Type::Null),
+        );
+        // insertAt: the position an index names (a fault outside the list), then the just-pushed
+        // element moved to it
+        self.define_intrinsic(
+            "lin_list_insert_index",
+            Type::func(vec![Type::Array(Box::new(Type::TypeVar(9205))), Type::Int32], Type::Int32),
+        );
+        self.define_intrinsic(
+            "lin_list_move_last",
+            Type::func(vec![Type::Array(Box::new(Type::TypeVar(9206))), Type::Int32], Type::Null),
+        );
+
         // set: (T[], Int32, T) => Null — in-place array element mutation
         self.define_intrinsic(
             "lin_array_set",

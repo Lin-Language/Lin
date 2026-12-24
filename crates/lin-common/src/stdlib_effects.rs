@@ -25,6 +25,9 @@ const fn e(module: &'static str, name: &'static str, writes: &'static [usize], k
 const EFFECTS: &[Effect] = &[
     e("std/array", "push", &[0], &[1]),
     e("std/array", "set", &[0], &[2]),
+    e("std/array", "pop", &[0], &[]),
+    e("std/array", "removeAt", &[0], &[]),
+    e("std/array", "insertAt", &[0], &[2]),
     e("std/array", "arrayAllocateFilled", &[], &[1]),
     e("std/array", "append", &[], &[1]),
     e("std/array", "prepend", &[], &[1]),

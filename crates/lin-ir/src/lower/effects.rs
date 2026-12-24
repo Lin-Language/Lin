@@ -457,7 +457,7 @@ impl Walk<'_> {
 
     fn intrinsic(&mut self, name: &str, args: &[TypedExpr]) {
         match name {
-            "lin_push" | "lin_array_set" | "lin_object_set" => {
+            "lin_push" | "lin_array_set" | "lin_object_set" | "lin_list_remove_at" | "lin_list_move_last" => {
                 if let Some(target) = args.first() {
                     self.write(target, &target.ty());
                 }
@@ -468,7 +468,8 @@ impl Walk<'_> {
             }
             "lin_array_allocate" | "lin_array_allocate_filled" | "lin_every" | "lin_filter" | "lin_find" | "lin_for"
             | "lin_iter" | "lin_keys" | "lin_length" | "lin_map" | "lin_range" | "lin_reduce" | "lin_some" | "lin_to_json"
-            | "lin_to_string" | "lin_value_key" | "lin_while" | "lin_map_entry_key" | "lin_map_entry_value" => {
+            | "lin_to_string" | "lin_value_key" | "lin_while" | "lin_map_entry_key" | "lin_map_entry_value"
+            | "lin_list_insert_index" => {
                 self.arguments(args, &[])
             }
             _ => self.everything(),

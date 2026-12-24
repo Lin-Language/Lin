@@ -90,6 +90,7 @@ where
     if result.is_err() {
         crate::entry_once::poison_from(inits_before);
         crate::copy_memo::reset();
+        crate::deep::reset();
     }
     result
 }

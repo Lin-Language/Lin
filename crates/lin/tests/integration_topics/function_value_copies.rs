@@ -3,7 +3,7 @@
 use super::*;
 
 const HEAD: &str = r#"import { print } from "std/io"
-import { for } from "std/iter"
+import { for, map } from "std/iter"
 type N = { "n": Int32 }
 type R = { "n": Int32, "s": String }
 val bump = (tag: String, r: N): Null =>
@@ -105,9 +105,146 @@ val fs: ((R) => Null)[] = [bump]
 fs[0](leaf)
 print(leaf["v"])
 val narrow = (made: (W) => Null): (R) => Null => made
-narrow(poke)(leaf)
-print(leaf["v"])
 "#
     ));
-    assert_eq!(out, ["5", "text", "6", "6"]);
+    assert_eq!(out, ["5", "text", "6"]);
+}
+
+#[test]
+fn test_a_write_to_a_copy_made_for_an_untraced_function_value_faults() {
+    let cases = [
+        "val o = { \"f\": bump1 }\no[\"f\"](w)\n",
+        "val fs = [bump1]\nfs[0](w)\n",
+        "val o = { \"f\": bump1 }\n[w].for(o[\"f\"])\n",
+        "val o = { \"f\": bump1 }\nval call = (f: (R) => Null, v: R): Null => f(v)\ncall(o[\"f\"], w)\n",
+        "val run = (f: (N) => Null, v: R): Null => f(v)\nrun(bump1, w)\n",
+        "val apply = (f: (N) => Null): Null => [w].for(f)\napply(bump1)\n",
+        "val apply = (f: (N) => Null, rs: R[]): Null => rs.for(f)\napply(bump1, [w])\n",
+        "val o = { \"f\": bump }\nval p = o[\"f\"](\"t\",)\np(w)\n",
+        "val nul = (r: N | Null): Null =>\n  if r is N then r[\"n\"] = 9\n  return null\nval o = { \"f\": nul }\no[\"f\"](w)\n",
+        "type P = { \"i\": N }\ntype Q = { \"i\": R }\nval deep = (p: P): Null =>\n  p[\"i\"][\"n\"] = 9\n  return null\nval q: Q = { \"i\": w }\nval o = { \"f\": deep }\no[\"f\"](q)\n",
+        "var kept: N[] = []\nval o = { \"f\": (r: N): Null =>\n  kept = [r]\n  return null\n }\no[\"f\"](w)\nprint(kept[0][\"n\"])\nkept[0][\"n\"] = 2\n",
+    ];
+    for body in cases {
+        let err = run_expecting_fault(&format!("{HEAD}{body}"));
+        assert!(err.contains("this record is a copy holding only `n`"), "{body}\n{err}");
+    }
+}
+
+#[test]
+fn test_a_write_to_a_copy_made_for_a_function_passed_through_a_parameter_faults() {
+    let err = run_expecting_fault(&format!(
+        "{BOUND}val narrow = (made: (W) => Null): (R) => Null => made\nnarrow(poke)(leaf)\n"
+    ));
+    assert!(err.contains("this record is a copy holding only `v`"), "{err}");
+}
+
+#[test]
+fn test_a_write_to_a_sum_node_copied_for_an_untraced_function_value_faults() {
+    let head = r#"import { print } from "std/io"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "n": Int32 }
+type Tree = Leaf | Node
+val set = (p: Tree): Null =>
+  if p is Node then p["n"] = 9
+  return null
+val read = (p: Tree): Null => print(p["n"])
+val v: Node = { "type": "node", "n": 1 }
+val run = (f: (Node) => Null): Null => f(v)
+"#;
+    let err = run_expecting_fault(&format!("{head}val o = {{ \"f\": set }}\nrun(o[\"f\"])\n"));
+    assert!(err.contains("this value is a copy"), "{err}");
+    assert_eq!(run(&format!("{head}val o = {{ \"f\": read }}\nrun(o[\"f\"])\n")), ["1"]);
+}
+
+#[test]
+fn test_a_lambda_that_writes_a_parameter_narrower_than_its_type_is_refused() {
+    let head = r#"type R = { "v": Int32 }
+type W = { "v": Int32 | String }
+val leaf: R = { "v": 5 }
+"#;
+    let write = "(w: W) =>\n  w[\"v\"] = \"text\"\n  return null\n";
+    for body in [
+        format!("val f: (R) => Null = {write}f(leaf)\n"),
+        format!("val call = (f: (R) => Null): Null => f(leaf)\ncall({write})\n"),
+    ] {
+        let (ok, err) = check_source(&format!("{head}{body}"));
+        assert!(!ok && err.contains("would not reach"), "{body}\n{err}");
+    }
+}
+
+#[test]
+fn test_a_function_value_that_only_reads_or_takes_the_record_itself_is_not_affected() {
+    let out = run(&format!(
+        r#"{HEAD}
+val read = (r: N): Int32 => r["n"]
+val either = (r: N | Int32): Null =>
+  if r is N then r["n"] = 7
+  return null
+val o = {{ "read": read, "either": either, "bump": bump1 }}
+print(o["read"](w))
+print([w].map(o["read"]))
+o["either"](w)
+print(w)
+val n: N = {{ "n": 3 }}
+o["bump"](n)
+[n].for(o["bump"])
+print(n)
+"#
+    ));
+    assert_eq!(out, vec!["1", "[1]", "{\"n\": 7, \"s\": \"x\"}", "{\"n\": 5}"]);
+}
+
+const READERS: &str = r#"import { print } from "std/io"
+import { map, filter, reduce, range } from "std/iter"
+type Person = { "name": String, "age": Int32 }
+type Aged = { "age": Int32 }
+val ageOf = (p: Aged): Int32 => p["age"]
+val adult = (p: Aged): Boolean => p["age"] > 40
+val apply = (f: (Aged) => Int32, ps: Person[]): Int32 => ps.map(p => f(p)).reduce(0, (a, b) => a + b)
+val people: Person[] = range(0, 100).map(i => { "name": "n${i}", "age": i % 90 })
+print(people.map(ageOf).reduce(0, (a, b) => a + b))
+print(people.filter(adult).reduce(0, (a, p) => a + p["age"]))
+print(apply(ageOf, people))
+"#;
+
+#[test]
+fn test_a_function_that_only_reads_a_narrower_record_costs_no_mark_and_stays_a_direct_call() {
+    assert_eq!(run(READERS), ["4050", "3185", "4050"]);
+    let ir = build_ir(READERS);
+    assert!(ir.contains("@\"apply$__cb"), "`apply` should call `ageOf` directly");
+    for reader in ["ageOf", "adult"] {
+        let start = ir.find(&format!("define ptr @__cls_wrapb_{reader}(")).expect("wrapper");
+        let body = &ir[start..start + ir[start..].find("\n}").unwrap()];
+        assert!(!body.contains("mark"), "{body}");
+    }
+}
+
+#[test]
+fn test_a_function_that_may_write_is_still_marked_beside_readers() {
+    let head = r#"import { print } from "std/io"
+import { map, for } from "std/iter"
+type N = { "n": Int32 }
+type R = { "n": Int32, "s": String }
+val w: R = { "n": 1, "s": "a" }
+val set = (p: N): Null =>
+  p["n"] = 9
+  return null
+val read = (p: N): Int32 => p["n"]
+val viaReader = (p: N): Null =>
+  print(read(p))
+  val o = { "f": set }
+  o["f"](p)
+  return null
+val keep = (p: N): N => p
+"#;
+    for body in [
+        "val o = { \"f\": viaReader }\no[\"f\"](w)\n",
+        "val run = (f: (R) => Null): Null => [w].for(f)\nrun(viaReader)\n",
+        "val local = (): Null =>\n  val read = (p: N): Null => p[\"n\"] = 9\n  val o = { \"f\": read }\n  o[\"f\"](w)\n  return null\nlocal()\n",
+        "val o = { \"f\": keep }\nval k = o[\"f\"](w)\nk[\"n\"] = 2\n",
+    ] {
+        let err = run_expecting_fault(&format!("{head}{body}"));
+        assert!(err.contains("copy"), "{body}\n{err}");
+    }
 }

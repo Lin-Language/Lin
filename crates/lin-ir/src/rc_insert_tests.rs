@@ -39,6 +39,7 @@ fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Ty
         tco_exact_slots: Vec::new(),
         consumed_global_slots: Vec::new(),
         alias_boxes: Default::default(),
+        borrowed_record_lists: Default::default(),
         ret_may_alias: false,
         rc_taken: Default::default(),
     }
@@ -64,7 +65,7 @@ fn run_one(mut f: LinFunction) -> LinFunction {
 
 /// The pass's output must satisfy the independent exact verifier.
 fn assert_exact_clean(f: &LinFunction) {
-    let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     let v = crate::rc_exact::verify_module(&m);
     assert!(v.is_empty(), "exact verifier: {v:?}\n{f:#?}");
 }
@@ -1140,7 +1141,7 @@ fn guarded_frees_against_an_indirect_call_result_are_resolved() {
         Type::Null,
     );
     f.repr = vec![crate::repr::Repr::boxed_opaque(); 8];
-    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     crate::box_shell::resolve_guarded_shell_frees(&mut m, &HashMap::new(), true);
     let ins = &m.functions[0].blocks[0].instructions;
     assert!(matches!(ins[3], Instruction::FreeBoxShell { val: Temp(2) }), "{ins:?}");
@@ -1351,7 +1352,7 @@ fn retains_around_call(callees: Vec<LinFunction>, parent_also_passed: bool) -> u
     );
     let mut functions = vec![caller];
     functions.extend(callees);
-    let m = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let m = LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     let writes = crate::rc_elide::Writes::build(&m);
     let mut f = m.functions[0].clone();
     let mut stats = Stats::default();
@@ -1424,7 +1425,7 @@ fn a_call_of_a_runtime_symbol_or_an_unresolved_name_pins_the_view() {
         t,
         Type::Int64,
     );
-    let m = LinModule { functions: vec![caller], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let m = LinModule { functions: vec![caller], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     let writes = crate::rc_elide::Writes::build(&m);
     let mut f = m.functions[0].clone();
     run_fn(&mut f, &mut Stats::default(), &crate::rc_insert::Env::default(), &writes);
@@ -1437,7 +1438,7 @@ fn a_named_call_to_a_name_two_functions_share_is_not_trusted() {
     let mut b = callee(2, vec![store_into_param(), const1()], 0);
     a.name = Some("dup".into());
     b.name = Some("dup".into());
-    let m = LinModule { functions: vec![a, b], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let m = LinModule { functions: vec![a, b], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     let w = crate::rc_elide::Writes::build(&m);
     let named = Instruction::Call { dst: Temp(5), callee: CallTarget::Named("dup".into()), args: vec![], ret_ty: Type::Int64 };
     assert!(!w.call_leaves_heap(&HashMap::new(), &named));
@@ -1452,14 +1453,14 @@ fn whole_program_heap_facts_follow_calls_across_modules_and_trust_leaf_runtime_s
     pure_fn.name = Some("pure".into());
     let mut writer = callee(2, vec![store_into_param(), const1()], 0);
     writer.name = Some("writer".into());
-    let a = LinModule { functions: vec![pure_fn, writer], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let a = LinModule { functions: vec![pure_fn, writer], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     // module B: `viaPure` calls module A's `pure`, `viaWriter` calls `writer`, `viaUnknown` calls an undefined symbol
     let call_named = |id: u32, n: &str| {
         let mut f = callee(id, vec![Instruction::Call { dst: Temp(5), callee: CallTarget::Named(n.into()), args: vec![Temp(0)], ret_ty: Type::Int64 }], 0);
         f.name = Some(format!("via_{n}"));
         f
     };
-    let b = LinModule { functions: vec![call_named(1, "pure"), call_named(2, "writer"), call_named(3, "nowhere")], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let b = LinModule { functions: vec![call_named(1, "pure"), call_named(2, "writer"), call_named(3, "nowhere")], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     let facts = crate::box_shell::heap_mutator_facts(&[&a, &b]);
     assert_eq!(facts[&key("pure")], false);
     assert_eq!(facts[&key("writer")], true);
@@ -1776,7 +1777,7 @@ fn a_returned_borrowed_union_parameter_is_a_new_box() {
 fn the_exact_verifier_flags_a_returned_borrowed_shell() {
     let u = Type::Union(vec![Type::Str, Type::Int32]);
     let f = returns_union_param(vec![Instruction::Retain { val: Temp(0), ty: u }], 0);
-    let m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     let v = crate::rc_exact::verify_module(&m);
     assert!(v.iter().any(|x| x.kind == crate::rc_exact::ExactKind::ConsumeUnowned && x.temp == Temp(0)), "{v:?}");
 }
@@ -1831,7 +1832,7 @@ fn the_exact_verifier_flags_a_view_used_after_a_call_that_may_change_its_contain
     // (as a read the insertion pass placed: the rule holds the pass's classes, not the lowerer's)
     let mut f = read_across_a_call(false);
     f.rc_taken.insert(Temp(2));
-    let m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     let v = crate::rc_exact::verify_module(&m);
     assert!(v.iter().any(|x| x.kind == crate::rc_exact::ExactKind::ViewClobbered && x.temp == Temp(2)), "{v:?}");
 }
@@ -1841,7 +1842,7 @@ fn the_exact_verifier_flags_a_view_used_after_a_call_that_may_change_its_contain
 #[test]
 fn a_clone_of_a_read_is_kept_across_a_call_that_may_change_the_container() {
     let f = run_one(read_across_a_call(true));
-    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     crate::rc_elide::elide_rc(&mut m, &HashMap::new());
     let f = &m.functions[0];
     assert_eq!(count_of(f, |i| matches!(i, Instruction::CloneBox { src: Temp(2), .. })), 1, "{f:#?}");
@@ -1873,7 +1874,7 @@ fn a_retained_field_read_live_across_a_call_in_a_loop_keeps_its_pair() {
         vec![(Temp(2), arr()), (Temp(3), Type::Null), (Temp(4), Type::Int64)],
         Type::Null,
     );
-    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     crate::rc_elide::elide_rc(&mut m, &HashMap::new());
     let f = &m.functions[0];
     assert_eq!(count_of(f, |i| matches!(i, Instruction::Retain { val: Temp(2), .. })), 1, "{f:#?}");
@@ -2296,7 +2297,7 @@ fn an_untaken_class_is_an_internal_compiler_error_naming_function_type_and_reaso
     assert_eq!(stats.reasons.get("not single-def"), Some(&1), "{:?}", stats.reasons);
     assert_eq!(untaken.len(), 1, "{untaken:?}");
     assert!(untaken[0].contains("function `walk`") && untaken[0].contains("(not single-def)"), "{untaken:?}");
-    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+    let mut m = LinModule { functions: vec![f], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
     let stats = crate::rc_insert::run(&mut m, &HashMap::new(), true);
     assert_eq!(stats.untaken.len(), 1, "an untaken class must be reported to the driver: {:?}", stats.untaken);
     let msg = crate::rc_insert::untaken_error(&stats.untaken);

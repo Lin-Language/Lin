@@ -2599,8 +2599,8 @@ impl<'ctx> Codegen<'ctx> {
         let ok_bb = self.context.append_basic_block(llvm_fn, "ro_ok");
         self.builder.conditional_branch(set, fault_bb, ok_bb);
         self.builder.position_at_end(fault_bb);
-        let fault = self.get_or_declare_fn("lin_fault_read_only_record", self.context.void_type().fn_type(&[], false));
-        self.builder.call(fault, &[], "");
+        let fault = self.get_or_declare_fn("lin_fault_read_only_record", self.context.void_type().fn_type(&[base.get_type().into()], false));
+        self.builder.call(fault, &[base.into()], "");
         self.builder.unreachable();
         self.builder.position_at_end(ok_bb);
     }
@@ -2673,7 +2673,7 @@ impl<'ctx> Codegen<'ctx> {
     /// - **0xFE inline** (only produced by the runtime `frozen()` repack): element payload at
     ///   `data + actual*stride + (field_off - SEALED_HEADER)`; stride is loaded from `arr+32`.
     ///
-    /// `arr_ty` is `Array(elem)`. LinArray layout: len u64 @ 8, data ptr @ 24, stride u64 @ 32.
+    /// `arr_ty` is `Array(elem)`. LinArray layout: len u64 @ 8, data ptr @ 24, stride u32 @ 32.
     /// Fetch the record `PREFETCH_DISTANCE` elements after `idx` into cache. Only a pointer-backed
     /// (0xFD) list has records to fetch; the element pointer is read only inside the list's length.
     /// A list shorter than `PREFETCH_MIN_LEN` stays in cache, where the hint only costs time.
@@ -2817,7 +2817,8 @@ impl<'ctx> Codegen<'ctx> {
             // 0xFE branch: inline stride path.
             self.builder.position_at_end(fe_b);
             let stride_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(32, false)], "sarr_fe_str_p") };
-            let stride = self.builder.load(i64_ty, stride_pp, "sarr_fe_stride").into_int_value();
+            let stride32 = self.builder.load(self.context.i32_type(), stride_pp, "sarr_fe_stride").into_int_value();
+            let stride = self.builder.int_z_extend(stride32, i64_ty, "sarr_fe_stride64");
             let elem_off_fe = self.builder.int_mul(actual, stride, "sarr_fe_eoff");
             let payload_off = field_off - Self::SEALED_HEADER;
             let byte_off_fe = self.builder.int_add(elem_off_fe, i64_ty.const_int(payload_off, false), "sarr_fe_boff");

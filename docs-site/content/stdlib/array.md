@@ -224,6 +224,60 @@ and the default never pollutes the element type. Subsumes the old `at`/`atOr` pa
 [10, 20, 30].at(9, "n/a")  // "n/a"              (independent default type -> Int32 | String)
 ```
 
+#### `pop`
+
+```lin
+val pop = <T>(arr: T[]): T | Null
+```
+
+Remove the last element of `arr` in place and return it.
+- **`arr`** — the array to mutate.
+- **Returns** the removed element, or `null` when `arr` is empty.
+
+**Example:**
+
+```lin
+val xs = [1, 2, 3]; xs.pop()   // 3, leaving [1, 2]
+```
+
+#### `removeAt`
+
+```lin
+val removeAt = <T>(arr: T[], index: Int32): T | Null
+```
+
+Remove the element at `index` of `arr` in place and return it, moving the later elements down one
+place. Takes time linear in the number of elements after `index`.
+- **`arr`** — the array to mutate.
+- **`index`** — the element to remove; a negative index counts from the end.
+- **Returns** the removed element, or `null`, leaving `arr` as it was, when `index` is out of bounds.
+
+**Example:**
+
+```lin
+val xs = [1, 2, 3]; xs.removeAt(0)   // 1, leaving [2, 3]
+```
+
+#### `insertAt`
+
+```lin
+val insertAt = <T>(arr: T[], index: Int32, item: T): Null
+```
+
+Put `item` into `arr` before the element at `index`, in place, moving the elements from there on up
+one place. Takes time linear in the number of elements after `index`.
+- **`arr`** — the array to mutate.
+- **`index`** — where `item` goes, from 0 to `length(arr)` (which appends); a negative index counts
+              from the end. Any other index is a runtime error.
+- **`item`** — the element to insert; must be assignable to `T`, and may be `null` only if `T` holds `null`.
+- **Returns** `null`.
+
+**Example:**
+
+```lin
+val xs = [1, 3]; xs.insertAt(1, 2)   // xs is [1, 2, 3]
+```
+
 #### `partition`
 
 ```lin

@@ -9074,15 +9074,17 @@ print("${length(d["m"]["z"])}")
 
 #[test]
 fn inline_param_forms_that_copy_stay_memory_safe() {
+    let lambda = "((a: { \"v\": Int32 | String }): Null =>\n  a[\"v\"] = 42\n  return null)(s)";
+    assert_rejected(&format!("{STRICT}\n{lambda}\n"), &["would not reach", "a[\"v\"]"]);
     for call in [
-        "((a: { \"v\": Int32 | String }): Null =>\n  a[\"v\"] = 42\n  return null)(s)",
         "val box = { \"fn\": f }\nbox[\"fn\"](s)",
         "val arr = [f]\narr[0](s)",
         "val mkf = () => f\nmkf()(s)",
         "val app = (h: ({ \"v\": Int32 | String }) => Null, x: Strict): Null => h(x)\napp(f, s)",
     ] {
         let body = format!("{STRICT}\n{call}\nprint(\"${{length(s[\"v\"])}}\")\n");
-        assert_eq!(run(&prog(&body)), vec!["5"], "{call}");
+        let err = run_expecting_fault(&prog(&body));
+        assert!(err.contains("this record is a copy holding only `v`"), "{call}\n{err}");
     }
 }
 
@@ -14991,6 +14993,198 @@ print(y)
     );
 }
 
+/// A chain of 200,000 untyped links, far more than a walk by recursion fits on one stack.
+const DEEP_CHAIN: &str = r#"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+type L = { "v": Int32, "next": L | Null }
+val build = (n: Int32): AnyVal =>
+  var c: AnyVal = { "v": 0, "next": null }
+  range(1, n).for(i =>
+    c = { "v": i, "next": c }
+  )
+  return c
+"#;
+
+/// #1313: dropping, writing, testing and converting a long chain do not overflow the stack.
+#[test]
+fn test_a_long_chain_is_dropped_written_tested_and_converted() {
+    let uses = [
+        ("val run = (): Null =>\n  val c = build(200000)\n  print(c[\"v\"])\n  return null\nrun()", "199999"),
+        (
+            "val put = (x: AnyVal): Null =>\n  x[\"next\"] = build(200000)\n  return null\nval l: L = { \"v\": 1, \"next\": null }\nput(l)\nprint(l[\"v\"])",
+            "1",
+        ),
+        ("val c = build(200000)\nif c is L then print(\"is\")", "is"),
+        ("val l = L.fromJson(build(200000))\nif l is L then print(l[\"v\"])", "199999"),
+        (
+            "type W = { \"v\": Int32, \"next\": AnyVal }\nval run = (): Null =>\n  var w: W = { \"v\": 0, \"next\": null }\n  range(1, 200000).for(i =>\n    w = { \"v\": i, \"next\": w }\n  )\n  print(w[\"v\"])\n  return null\nrun()",
+            "199999",
+        ),
+        (
+            "val run = (): Null =>\n  var c: AnyVal = []\n  range(1, 200000).for(i =>\n    c = [c]\n  )\n  return null\nrun()\nprint(\"dropped\")",
+            "dropped",
+        ),
+    ];
+    for (body, want) in uses {
+        assert_eq!(run(&format!("{DEEP_CHAIN}{body}\n")), [want], "{body}");
+    }
+}
+
+/// #1318: testing a value that holds itself ends.
+#[test]
+fn test_is_on_a_union_value_that_holds_itself_ends() {
+    let out = run(
+        r#"import { print } from "std/io"
+type A = { "n": Int32, "b": B | Null }
+type B = { "s": Int32, "a": A | Null }
+type Other = { "o": Int32 }
+val v1: B = { "s": 6, "a": null }
+val u: B | Other = v1
+v1["a"] = { "n": 1, "b": v1 }
+if u is B then print("is B")
+val w: AnyVal = v1
+if w is B then print("any is B")
+"#,
+    );
+    assert_eq!(out, ["is B", "any is B"]);
+}
+
+/// A copy of a map that holds itself cannot be made, so writing one into a record slot faults.
+#[test]
+fn test_a_map_that_holds_itself_is_not_copied_into_a_record() {
+    let err = run_expect_err(
+        r#"import { print } from "std/io"
+type L = { "v": Int32, "next": L | Null }
+val put = (x: AnyVal): Null =>
+  var c: AnyVal = { "v": 2, "next": null }
+  c["next"] = c
+  x["next"] = c
+  return null
+val l: L = { "v": 1, "next": null }
+put(l)
+print("stored")
+"#,
+    );
+    assert!(err.contains("contains itself") && !err.contains("stored\n"), "{err}");
+}
+
+/// A ring of `len` links, reached through `n - 1` more.
+const RING: &str = r#"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+import { async, await } from "std/async"
+type L = { "v": Int32, "next": L | Null }
+val ring = (n: Int32, len: Int32): AnyVal =>
+  val first: AnyVal = { "v": 0, "next": null }
+  var c = first
+  range(1, len).for(i =>
+    c = { "v": i, "next": c }
+  )
+  first["next"] = c
+  range(1, n).for(i =>
+    c = { "v": i, "next": c }
+  )
+  return c
+"#;
+
+#[test]
+fn test_a_ring_of_any_length_is_tested_and_refused_a_copy() {
+    for len in [1, 2, 13, 1000] {
+        let out = run(&format!(
+            r#"{RING}
+val c = ring(1, {len})
+if c is L then print("is")
+if L.fromJson(c) is L then print("decoded") else print("refused")
+"#
+        ));
+        assert_eq!(out, ["is", "refused"], "{len}");
+        let err = run_expect_err(&format!(
+            r#"{RING}
+val put = (x: AnyVal): Null =>
+  x["next"] = ring(1, {len})
+  return null
+val l: L = {{ "v": 1, "next": null }}
+put(l)
+"#
+        ));
+        assert!(err.contains("contains itself"), "{len}: {err}");
+    }
+}
+
+/// A fault raised many stacks into a walk reaches the async boundary with its message, and the next
+/// deep walk starts afresh.
+#[test]
+fn test_a_fault_deep_in_a_walk_is_caught_at_an_async_boundary() {
+    let out = run(&format!(
+        r#"{RING}
+val narrow = (c: AnyVal): Int32 =>
+  if c is L then
+    val l: L = c
+    return l["v"]
+  return 0
+val chain = (n: Int32): AnyVal =>
+  var c: AnyVal = {{ "v": 0, "next": null }}
+  range(1, n).for(i =>
+    c = {{ "v": i, "next": c }}
+  )
+  return c
+// A ring is never freed, so it is held where that is no leak.
+val held: AnyVal = ring(5000, 3)
+print(await(async(() => narrow(held))))
+print(narrow(chain(50000)))
+print(await(async(() => narrow(chain(50000)))))
+"#
+    ));
+    assert_eq!(
+        out,
+        [r#"{"type": "error", "message": "a value that contains itself cannot be copied into a record"}"#, "49999", "49999"]
+    );
+}
+
+#[test]
+fn test_a_fault_deep_in_a_walk_fails_one_std_test_case() {
+    let (passed, report) = run_test_human(&format!(
+        r#"{RING}
+import {{ expect, toBe, test, suite, run }} from "std/test"
+val narrow = (c: AnyVal): Int32 =>
+  if c is L then
+    val l: L = c
+    return l["v"]
+  return 0
+run([suite("deep", [
+  test("faults", () => return [expect(narrow(ring(5000, 3))).toBe(0)]),
+  test("after", () => return [expect(ring(5000, 3) is L).toBe(true)])
+])])
+"#
+    ));
+    assert!(!passed, "{report}");
+    assert!(report.contains("contains itself") && report.contains("1 failed, 1 passed"), "{report}");
+}
+
+/// With no address space left for another stack, a deep walk ends in a fault.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_no_memory_for_another_stack_is_a_fault() {
+    let fixture = write_test_fixture(&format!(
+        "{DEEP_CHAIN}val c = build(200000)\nif c is L then print(\"is\")\n"
+    ));
+    let bin = fixture.with_extension("bin");
+    // AddressSanitizer cannot start under an address-space limit.
+    let build = lin_cmd()
+        .env_remove("LIN_SANITIZE")
+        .args(["build", fixture.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let out = Command::new("sh").args(["-c", "ulimit -v 100000; exec \"$0\""]).arg(&bin).output().unwrap();
+    let _ = fs::remove_file(&fixture);
+    let _ = fs::remove_file(&bin);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(1) && stderr.contains("out of memory for the stack"), "{:?} {stderr}", out.status);
+}
+
 /// A recursive record with a field no sealed record holds (`D[] | Null`) is a map, so a
 /// `D | Null` field elsewhere is not a record pointer, however the two are declared (#1308).
 #[test]
@@ -15302,6 +15496,156 @@ if x is Node then
     print(d["m"])
 "#);
     assert_eq!(out, vec!["1", "a", "a"]);
+}
+
+#[test]
+fn test_a_step_that_borrows_each_record_keeps_the_ones_that_escape() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map, filter, reduce, some, every, find, while } from "std/iter"
+import { push, length } from "std/array"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+
+type R = { "name": String, "size": Int32, "tags": String[] }
+val make = (n: Int32): R[] =>
+  return range(0, n).map(i => { "name": "r${i}", "size": i, "tags": ["t${i}"] })
+
+val globals: R[] = make(4)
+var rebound: R[] = make(3)
+var last: R = { "name": "none", "size": 0, "tags": [] }
+
+val escapes = (rs: R[]): Null =>
+  val kept: R[] = []
+  rs.for(r => if r["size"] % 2 == 0 then kept.push(r))
+  print(kept.map(r => r["name"]))
+  rs.for(r => last = r)
+  print(last["name"])
+  print(rs.filter(r => r["size"] > 1))
+  print(rs.find(r => r["size"] == 2))
+  print(rs.map(r => r))
+  print(rs.map(r => r["name"]))
+  val thunks = rs.map(r => () => r["name"])
+  print(thunks.map(t => t()))
+  print(rs.reduce(rs[0], (best, r) => if r["size"] > best["size"] then r else best))
+  print(rs.some(r => r["name"] == "r1"))
+  print(rs.every(r => r["size"] >= 0))
+  var seen = ""
+  rs.while(r =>
+    seen = "${seen}${r["name"]}"
+    return r["size"] < 1)
+  print(seen)
+  print(rs.filter(r => r["size"] > 0).map(r => r["tags"]))
+  return null
+
+val first = (rs: R[], want: Int32): R | Null =>
+  var out: R | Null = null
+  rs.for(r => if r["size"] == want then out = r)
+  return out
+
+escapes(make(4))
+escapes(globals)
+print(first(make(3), 1))
+
+rebound.for(r =>
+  rebound = make(1)
+  print("${r["name"]}${r["tags"][0]}"))
+print(length(rebound))
+
+var held: R[] = make(3)
+held.for(r =>
+  val name = r["name"]
+  held = []
+  print("${name}${r["name"]}"))
+print(length(held))
+
+val shared: R[] = make(3)
+val drop = (i: Int32): Null =>
+  shared[i] = { "name": "new${i}", "size": 100 + i, "tags": [] }
+  return null
+shared.for(r =>
+  drop(r["size"] % 100)
+  print("${r["name"]}${r["tags"][0]}"))
+print(shared.map(r => r["name"]))
+
+val touched: R[] = make(3)
+touched.for(r =>
+  r["name"] = "${r["name"]}!"
+  print(r["name"]))
+print(touched.map(r => r["name"]))
+
+val sum = (rs: R[]): Int32 => rs.reduce(0, (a, r) => a + r["size"] + length(r["name"]))
+val p = async(() => sum(make(50)))
+print(await(p))
+
+val faulty = (rs: R[]): Int32 =>
+  return rs.reduce(0, (a, r) => a + length(r["tags"][r["size"]]))
+val q = async(() => faulty(make(3)))
+print(await(q))
+"#;
+    let want = [
+        "[\"r0\", \"r2\"]",
+        "r3",
+        "[{\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}, {\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}]",
+        "{\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}",
+        "[{\"name\": \"r0\", \"size\": 0, \"tags\": [\"t0\"]}, {\"name\": \"r1\", \"size\": 1, \"tags\": [\"t1\"]}, {\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}, {\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}]",
+        "[\"r0\", \"r1\", \"r2\", \"r3\"]",
+        "[\"r0\", \"r1\", \"r2\", \"r3\"]",
+        "{\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}",
+        "true",
+        "true",
+        "r0r1",
+        "[[\"t1\"], [\"t2\"], [\"t3\"]]",
+        "[\"r0\", \"r2\"]",
+        "r3",
+        "[{\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}, {\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}]",
+        "{\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}",
+        "[{\"name\": \"r0\", \"size\": 0, \"tags\": [\"t0\"]}, {\"name\": \"r1\", \"size\": 1, \"tags\": [\"t1\"]}, {\"name\": \"r2\", \"size\": 2, \"tags\": [\"t2\"]}, {\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}]",
+        "[\"r0\", \"r1\", \"r2\", \"r3\"]",
+        "[\"r0\", \"r1\", \"r2\", \"r3\"]",
+        "{\"name\": \"r3\", \"size\": 3, \"tags\": [\"t3\"]}",
+        "true",
+        "true",
+        "r0r1",
+        "[[\"t1\"], [\"t2\"], [\"t3\"]]",
+        "{\"name\": \"r1\", \"size\": 1, \"tags\": [\"t1\"]}",
+        "r0t0",
+        "r1t1",
+        "r2t2",
+        "1",
+        "r0r0",
+        "r1r1",
+        "r2r2",
+        "0",
+        "r0t0",
+        "r1t1",
+        "r2t2",
+        "[\"new0\", \"new1\", \"new2\"]",
+        "r0!",
+        "r1!",
+        "r2!",
+        "[\"r0!\", \"r1!\", \"r2!\"]",
+        "1365",
+        "{\"type\": \"error\", \"message\": \"Runtime error: array index 1 out of bounds (len 1)\"}",
+    ];
+    assert_eq!(run_rc_strict(src), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_read_only_step_over_a_record_list_takes_no_reference_per_record() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, reduce } from "std/iter"
+type R = { "size": Int32 }
+val size = (r: R): Int32 => r["size"]
+val total = (rs: R[]): Int32 => rs.reduce(0, (a, r) => a + size(r))
+print(toString(total(range(0, 10).map(i => { "size": i }))))
+"#,
+    );
+    assert!(ir.lines().any(|l| l.contains("rec_slot")), "no record was borrowed:\n{ir}");
 }
 
 #[test]
