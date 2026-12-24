@@ -12922,3 +12922,27 @@ print("done ${xs[0]}")
         "sort_fault",
     );
 }
+
+#[test]
+fn test_destructuring_a_record_field_held_as_a_map_does_not_leak() {
+    for bind in ["val { g } = h", "val { g, ...rest } = h"] {
+        assert_no_per_call_leak(
+            |n| {
+                format!(
+                    r#"import {{ for, range }} from "std/iter"
+type S = {{ "k": "a", "v": Int32, "one": S | String | Null }}
+type H = {{ "g": S }}
+val once = (): Null =>
+  val leaf: S = {{ "k": "a", "v": 5, "one": null }}
+  val h: H = {{ "g": leaf }}
+  {bind}
+  if g["v"] != 5 then once()
+  return null
+range(0, {n}).for(i => once())
+"#
+                )
+            },
+            "destructured_map_record",
+        );
+    }
+}
