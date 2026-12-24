@@ -1,3 +1,4 @@
+use super::super::builder_ext::BuilderExt;
 use super::super::rc::IMMORTAL_RC;
 use super::super::Codegen;
 use lin_check::types::Type;
@@ -16,7 +17,64 @@ pub(crate) enum ConstList {
     Str(String),
 }
 
+/// The `MakeArray` temps of a function whose contents are all constants.
+#[derive(Default)]
+pub(crate) struct ConstLists {
+    /// Lists nothing can write to: each is one immortal read-only global.
+    pub(crate) shared: HashMap<lir::Temp, ConstList>,
+    /// Large literals that may be written: each evaluation copies static data.
+    pub(crate) copied: HashMap<lir::Temp, ConstList>,
+    /// The lists held inside a `copied` one, which are made by copying it.
+    pub(crate) inside_copied: HashSet<lir::Temp>,
+}
+
+/// The values a literal must hold, counted through its lists, to be copied from static data.
+const COPY_MIN_VALUES: usize = 64;
+
+/// The instructions using each temp of a function, and the temps its terminators let go.
+#[derive(Default)]
+struct Uses<'m> {
+    of: HashMap<lir::Temp, Vec<&'m lir::Instruction>>,
+    escaping: HashSet<lir::Temp>,
+}
+
+impl<'m> Uses<'m> {
+    fn new(func: &'m lir::LinFunction) -> Self {
+        let mut uses = Uses::default();
+        for blk in &func.blocks {
+            for ins in &blk.instructions {
+                for used in lin_ir::liveness::instr_use_def(ins).0 {
+                    uses.of.entry(used).or_default().push(ins);
+                }
+            }
+            match &blk.terminator {
+                lir::Terminator::Return(Some(t)) => uses.escaping.extend([*t]),
+                lir::Terminator::CondJump { cond, .. } => uses.escaping.extend([*cond]),
+                lir::Terminator::Switch { val, .. } => uses.escaping.extend([*val]),
+                lir::Terminator::TailCall { args, .. } => uses.escaping.extend(args.iter().copied()),
+                _ => {}
+            }
+        }
+        uses
+    }
+}
+
+struct ReadScan<'m> {
+    module: &'m lir::LinModule,
+    functions: HashMap<lir::FuncId, &'m lir::LinFunction>,
+    uses: HashMap<lir::FuncId, std::rc::Rc<Uses<'m>>>,
+}
+
 impl ConstList {
+    /// The values it holds, counted through its lists.
+    fn values(&self) -> usize {
+        match self {
+            ConstList::Tagged(elements) => elements.iter().map(|e| 1 + e.values()).sum(),
+            ConstList::Flat { elem_ty, bytes } if Codegen::is_flat_scalar(elem_ty) => bytes.len() / Codegen::flat_elem_bytes(elem_ty),
+            _ => 0,
+        }
+    }
+
     /// The levels of lists held inside this one.
     fn depth(&self) -> u32 {
         match self {
@@ -28,14 +86,57 @@ impl ConstList {
     }
 }
 
+impl<'m> ReadScan<'m> {
+    fn uses(&mut self, func: &'m lir::LinFunction) -> std::rc::Rc<Uses<'m>> {
+        self.uses.entry(func.id).or_insert_with(|| std::rc::Rc::new(Uses::new(func))).clone()
+    }
+
+    /// Whether the list in `list`, holding `depth` levels of lists, is only ever read in `func` and
+    /// in the functions of this module it is passed to. `lists` are the literals of `func` still
+    /// thought static, which may hold it; `seen` ends recursion.
+    fn only_read(
+        &mut self,
+        func: &'m lir::LinFunction,
+        list: lir::Temp,
+        depth: u32,
+        lists: &HashMap<lir::Temp, ConstList>,
+        seen: &mut HashSet<(lir::FuncId, lir::Temp, u32)>,
+    ) -> bool {
+        if !seen.insert((func.id, list, depth)) {
+            return true;
+        }
+        let uses = self.uses(func);
+        !uses.escaping.contains(&list)
+            && uses.of.get(&list).into_iter().flatten().all(|&ins| match ins {
+                    lir::Instruction::Copy { dst, .. } | lir::Instruction::Bind { dst, .. } | lir::Instruction::Phi { dst, .. } => {
+                        self.only_read(func, *dst, depth, lists, seen)
+                    }
+                    lir::Instruction::Retain { .. } | lir::Instruction::Release { .. } => true,
+                    lir::Instruction::CallIntrinsic { intrinsic: lir::Intrinsic::Length, args, .. } => args.len() == 1,
+                    lir::Instruction::Index { dst, object, key, .. } => {
+                        *object == list && *key != list && (depth == 0 || self.only_read(func, *dst, depth - 1, lists, seen))
+                    }
+                    lir::Instruction::MakeArray { dst, spreads, .. } => spreads.is_empty() && lists.contains_key(dst),
+                    lir::Instruction::Call { callee: lir::CallTarget::Direct(id), args, .. } => {
+                        self.functions.get(id).copied().is_some_and(|callee| {
+                            callee.params.len() == args.len()
+                                && args.iter().zip(&callee.params).filter(|(a, _)| **a == list).all(|(_, (param, _))| {
+                                    self.only_read(callee, *param, depth, &HashMap::new(), seen)
+                                })
+                        })
+                    }
+                    _ => false,
+            })
+    }
+}
+
 impl<'ctx> Codegen<'ctx> {
-    /// `MakeArray` temps that build a list nothing can write to, mapped to its contents: empty, or
-    /// literal constants of a flat scalar element type, string literals, or further such lists. No
-    /// spreads, and every use of the value (followed through `Copy`/`Phi`, the lists read out of it,
-    /// and the parameters it is passed to in this module) only reads. Such a list is one immortal
-    /// read-only global instead of an allocation per evaluation (retain/release are no-ops on an
-    /// immortal refcount).
-    pub(crate) fn const_list_temps(module: &lir::LinModule, func: &lir::LinFunction) -> HashMap<lir::Temp, ConstList> {
+    /// The `MakeArray` temps of `func` that are empty, or hold literal constants of a flat scalar
+    /// element type, string literals, or further such lists, with no spreads. One whose every use
+    /// (followed through `Copy`/`Phi`, the lists read out of it, and the parameters it is passed to
+    /// in this module) only reads is one immortal read-only global instead of an allocation per
+    /// evaluation (retain/release are no-ops on an immortal refcount).
+    pub(crate) fn const_list_temps<'m>(module: &'m lir::LinModule, func: &'m lir::LinFunction) -> ConstLists {
         let mut consts: HashMap<lir::Temp, &lir::Const> = HashMap::new();
         for ins in func.blocks.iter().flat_map(|b| &b.instructions) {
             if let lir::Instruction::Const { dst, val } = ins {
@@ -78,80 +179,62 @@ impl<'ctx> Codegen<'ctx> {
                 children.push((*dst, held));
             }
         }
+        let candidates = lists.clone();
+        let mut scan = ReadScan {
+            module,
+            functions: module.functions.iter().map(|f| (f.id, f)).collect(),
+            uses: HashMap::new(),
+        };
         loop {
             let refused: Vec<lir::Temp> = children
                 .iter()
                 .filter(|(t, held)| {
                     lists.contains_key(t)
                         && (held.iter().any(|h| !lists.contains_key(h))
-                            || !Self::only_read(module, func, *t, lists[t].depth(), &lists, &mut HashSet::new()))
+                            || !scan.only_read(func, *t, lists[t].depth(), &lists, &mut HashSet::new()))
                 })
                 .map(|(t, _)| *t)
                 .collect();
             if refused.is_empty() {
-                return lists;
+                break;
             }
             for t in refused {
                 lists.remove(&t);
             }
         }
+        let mut result = ConstLists { shared: lists, ..ConstLists::default() };
+        if candidates.len() > result.shared.len() || candidates.values().any(|l| l.values() >= COPY_MIN_VALUES) {
+            Self::copied_lists(func, &candidates, &children, &mut scan, &mut result);
+        }
+        result
     }
 
-    /// Whether the list in `list`, holding `depth` levels of lists, is only ever read in `func` and
-    /// in the functions of this module it is passed to. `lists` are the literals of `func` still
-    /// thought static, which may hold it; `seen` ends recursion.
-    fn only_read(
-        module: &lir::LinModule,
-        func: &lir::LinFunction,
-        list: lir::Temp,
-        depth: u32,
-        lists: &HashMap<lir::Temp, ConstList>,
-        seen: &mut HashSet<(lir::FuncId, lir::Temp, u32)>,
-    ) -> bool {
-        if !seen.insert((func.id, list, depth)) {
-            return true;
-        }
-        for blk in &func.blocks {
-            for ins in &blk.instructions {
-                if !lin_ir::liveness::instr_use_def(ins).0.contains(&list) {
-                    continue;
-                }
-                let read = match ins {
-                    lir::Instruction::Copy { dst, .. } | lir::Instruction::Bind { dst, .. } | lir::Instruction::Phi { dst, .. } => {
-                        Self::only_read(module, func, *dst, depth, lists, seen)
-                    }
-                    lir::Instruction::Retain { .. } | lir::Instruction::Release { .. } => true,
-                    lir::Instruction::CallIntrinsic { intrinsic: lir::Intrinsic::Length, args, .. } => args.len() == 1,
-                    lir::Instruction::Index { dst, object, key, .. } => {
-                        *object == list && *key != list && (depth == 0 || Self::only_read(module, func, *dst, depth - 1, lists, seen))
-                    }
-                    lir::Instruction::MakeArray { dst, spreads, .. } => spreads.is_empty() && lists.contains_key(dst),
-                    lir::Instruction::Call { callee: lir::CallTarget::Direct(id), args, .. } => {
-                        module.functions.iter().find(|f| f.id == *id).is_some_and(|callee| {
-                            callee.params.len() == args.len()
-                                && args.iter().zip(&callee.params).filter(|(a, _)| **a == list).all(|(_, (param, _))| {
-                                    Self::only_read(module, callee, *param, depth, &HashMap::new(), seen)
-                                })
-                        })
-                    }
-                    _ => false,
-                };
-                if !read {
-                    return false;
-                }
-            }
-            let escapes = match &blk.terminator {
-                lir::Terminator::Return(Some(t)) => *t == list,
-                lir::Terminator::CondJump { cond, .. } => *cond == list,
-                lir::Terminator::Switch { val, .. } => *val == list,
-                lir::Terminator::TailCall { args, .. } => args.contains(&list),
-                _ => false,
-            };
-            if escapes {
-                return false;
+    /// Fill `result.copied` with the outermost large `candidates` whose inner lists have no other
+    /// holder, so one copy of static data builds the whole literal.
+    fn copied_lists<'m>(
+        func: &'m lir::LinFunction,
+        candidates: &HashMap<lir::Temp, ConstList>,
+        children: &[(lir::Temp, Vec<lir::Temp>)],
+        scan: &mut ReadScan<'m>,
+        result: &mut ConstLists,
+    ) {
+        let uses = scan.uses(func);
+        let held_once = |t: &lir::Temp| !uses.escaping.contains(t) && uses.of.get(t).is_some_and(|u| u.len() == 1);
+        // Lists are built before the lists that hold them.
+        let mut whole: HashSet<lir::Temp> = HashSet::new();
+        for (t, held) in children {
+            if held.iter().all(|h| whole.contains(h) && held_once(h)) {
+                whole.insert(*t);
             }
         }
-        true
+        for (t, held) in children.iter().rev() {
+            if result.inside_copied.contains(t) {
+                result.inside_copied.extend(held.iter().copied());
+            } else if whole.contains(t) && !result.shared.contains_key(t) && candidates[t].values() >= COPY_MIN_VALUES {
+                result.copied.insert(*t, candidates[t].clone());
+                result.inside_copied.extend(held.iter().copied());
+            }
+        }
     }
 
     /// The little-endian bytes of `elements`, when each is a literal constant of `elem_ty`.
@@ -170,6 +253,14 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         Some(bytes)
+    }
+
+    /// A new writable list of the contents of `list`.
+    pub(crate) fn copy_const_list(&mut self, list: &ConstList) -> inkwell::values::BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let copy = self.get_or_declare_fn("lin_array_copy_static", ptr_ty.fn_type(&[ptr_ty.into()], false));
+        let data = self.const_list_global(list);
+        self.builder.call(copy, &[data.into()], "ir_copy").try_as_basic_value().unwrap_basic()
     }
 
     /// The immortal global holding `list`, and everything in it.

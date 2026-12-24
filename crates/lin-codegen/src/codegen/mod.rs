@@ -3935,8 +3935,16 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, hdr.into());
                         }
                         Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
-                            if let Some(list) = const_lists.get(dst) {
+                            if let Some(list) = const_lists.shared.get(dst) {
                                 temp_map.insert(*dst, self.const_list_global(list).into());
+                                continue;
+                            }
+                            if let Some(list) = const_lists.copied.get(dst) {
+                                let copy = self.copy_const_list(list);
+                                temp_map.insert(*dst, copy);
+                                continue;
+                            }
+                            if const_lists.inside_copied.contains(dst) {
                                 continue;
                             }
                             let cap = i64_ty.const_int(elements.len().max(4) as u64, false);

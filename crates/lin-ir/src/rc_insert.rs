@@ -1428,6 +1428,47 @@ fn container_may_change_under(facts: &Facts, writes: &crate::rc_elide::Writes, l
     false
 }
 
+/// The instructions and terminators using each temp, in function order.
+struct UseSites<'f> {
+    instructions: HashMap<Temp, Vec<&'f Instruction>>,
+    terminators: HashMap<Temp, Vec<&'f Terminator>>,
+}
+
+impl<'f> UseSites<'f> {
+    fn new(func: &'f LinFunction) -> Self {
+        let mut sites = UseSites { instructions: HashMap::new(), terminators: HashMap::new() };
+        for b in &func.blocks {
+            for i in &b.instructions {
+                for t in crate::liveness::instr_use_def(i).0 {
+                    let of = sites.instructions.entry(t).or_default();
+                    if !of.last().is_some_and(|last| std::ptr::eq(*last, i)) {
+                        of.push(i);
+                    }
+                }
+            }
+            let used = match &b.terminator {
+                Terminator::Return(Some(t)) => vec![*t],
+                Terminator::CondJump { cond, .. } => vec![*cond],
+                Terminator::Switch { val, .. } => vec![*val],
+                Terminator::TailCall { args, .. } => args.clone(),
+                _ => Vec::new(),
+            };
+            for t in used {
+                sites.terminators.entry(t).or_default().push(&b.terminator);
+            }
+        }
+        sites
+    }
+
+    fn instructions(&self, t: Temp) -> &[&'f Instruction] {
+        self.instructions.get(&t).map_or(&[], Vec::as_slice)
+    }
+
+    fn terminators(&self, t: Temp) -> &[&'f Terminator] {
+        self.terminators.get(&t).map_or(&[], Vec::as_slice)
+    }
+}
+
 pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Writes) -> Cx<'a> {
     let fresh_merges = fresh_box_merges(func);
     let mut shelled = HashSet::new();
@@ -1475,6 +1516,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
             }
         }
     }
+    let sites = UseSites::new(func);
     let mut uf = Uf { parent: HashMap::new() };
     for b in &func.blocks {
         for i in &b.instructions {
@@ -1506,11 +1548,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
         if def_count.get(&dst) != Some(&1) || !is_union(func, dst) || !is_rc(func, src) {
             continue;
         }
-        for b in &func.blocks {
-            for i in &b.instructions {
-                if !crate::liveness::instr_use_def(i).0.contains(&dst) {
-                    continue;
-                }
+            for &i in sites.instructions(dst) {
                 if matches!(i, Instruction::Phi { .. }) {
                     continue;
                 }
@@ -1528,9 +1566,9 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
                     continue 'ubox;
                 }
             }
-            match &b.terminator {
-                Terminator::CondJump { cond: t, .. } | Terminator::Switch { val: t, .. } if *t == dst => continue 'ubox,
-                _ => {}
+        for t in sites.terminators(dst) {
+            if matches!(t, Terminator::CondJump { .. } | Terminator::Switch { .. }) {
+                continue 'ubox;
             }
         }
         ubox_payload.insert(dst, src);
@@ -1542,11 +1580,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
         if def_count.get(&dst) != Some(&1) {
             continue;
         }
-        for b in &func.blocks {
-            for i in &b.instructions {
-                if !crate::liveness::instr_use_def(i).0.contains(&dst) {
-                    continue;
-                }
+            for &i in sites.instructions(dst) {
                 let ok = match i {
                     // a call to a Lin function (never a runtime symbol, whose result may alias its
                     // argument) that is not a partial application; the callee only borrows the box
@@ -1568,16 +1602,8 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
                     continue 'cand;
                 }
             }
-            let term_uses = match &b.terminator {
-                Terminator::Return(Some(t)) => *t == dst,
-                Terminator::CondJump { cond, .. } => *cond == dst,
-                Terminator::Switch { val, .. } => *val == dst,
-                Terminator::TailCall { args, .. } => args.contains(&dst),
-                _ => false,
-            };
-            if term_uses {
-                continue 'cand;
-            }
+        if !sites.terminators(dst).is_empty() {
+            continue 'cand;
         }
         box_parent.insert(dst, src);
     }
@@ -1592,7 +1618,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
         let mut k = 0;
         while k < group.len() {
             let t = group[k];
-            for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            for &i in sites.instructions(t) {
                 if let Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } = i {
                     if *src == t && !group.contains(dst) {
                         group.push(*dst);
@@ -1605,11 +1631,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
             if def_count.get(&dst) != Some(&1) {
                 continue 'read;
             }
-            for b in &func.blocks {
-                for i in &b.instructions {
-                    if !crate::liveness::instr_use_def(i).0.contains(&dst) {
-                        continue;
-                    }
+                for &i in sites.instructions(dst) {
                     let ok = match i {
                         Instruction::Copy { dst: d, .. } | Instruction::Bind { dst: d, .. } => group.contains(d),
                         Instruction::CloneBox { src, .. } => *src == dst,
@@ -1648,17 +1670,9 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
                         continue 'read;
                     }
                 }
-                let term_uses = match &b.terminator {
-                    Terminator::Return(Some(t)) => *t == dst,
-                    Terminator::CondJump { cond, .. } => *cond == dst,
-                    Terminator::Switch { val, .. } => *val == dst,
-                    Terminator::TailCall { args, .. } => args.contains(&dst),
-                    _ => false,
-                };
-                if term_uses {
+                if !sites.terminators(dst).is_empty() {
                     continue 'read;
                 }
-            }
             // a phi operand
             let phi_use = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| *t == dst)));
             if phi_use {
@@ -2126,11 +2140,11 @@ pub fn record_literal_consumes_field(func: &LinFunction, dst: Temp, fields: &[(S
 /// The pass, the verifier and codegen all call this, so they cannot disagree.
 pub fn record_literal_field_moves(func: &LinFunction, dst: Temp, fields: &[(String, Temp)], i: usize) -> bool {
     let (field, t) = (&fields[i].0, fields[i].1);
+    let repr = func.repr_of(dst);
+    let Some(sf) = repr.packed_struct_fields() else { return false };
     if fields[i + 1..].iter().any(|(k, _)| k == field) {
         return false;
     }
-    let repr = func.repr_of(dst);
-    let Some(sf) = repr.packed_struct_fields() else { return false };
     let (Some(fty), Some(vty)) = (sf.get(field), func.temp_types.get(&t)) else { return false };
     let raw_record = |r: &crate::repr::Repr| r.packed_struct_fields().is_some();
     let same = |a: &indexmap::IndexMap<String, Type>, b: &indexmap::IndexMap<String, Type>| Type::same_layout(a, b);
