@@ -1169,3 +1169,9 @@ fn a_write_into_a_record_inside_a_tuple_passed_as_a_narrower_tuple_is_refused() 
     let (ok, errors) = check(program);
     assert!(!ok && errors.contains("that write would not reach `v`"), "{errors}");
 }
+
+#[test]
+fn a_tuple_whose_records_differ_only_by_a_literal_type_is_shared() {
+    let program = "import { print } from \"std/io\"\ntype R = { \"n\": Int32, \"k\": String, \"m\": Int32 }\ntype W = { \"n\": Int32, \"k\": \"a\", \"m\": 1 | 2 }\nval f = (p: [R, Int32]): Null =>\n  p[0][\"n\"] = 9\n  return null\nval v: [W, Int32] = [{ \"n\": 1, \"k\": \"a\", \"m\": 1 }, 2]\nf(v)\nprint(v[0][\"n\"])\n";
+    assert_eq!(run(program), vec!["9"]);
+}
