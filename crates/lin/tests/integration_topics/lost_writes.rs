@@ -1349,3 +1349,62 @@ fn a_nested_record_is_not_refused_over_a_write_that_is_only_possibly_lost() {
     let program = "import { print } from \"std/io\"\ntype D = { \"n\": Int32 }\nval write = (x: D): Null => x[\"n\"] = 9\nval call = (a: D, g: (D) => Null): Null => g({ \"n\": 2 })\nval f = (w: { \"in\": D }): Null => call(w[\"in\"], y => write(y))\nval d = { \"in\": { \"n\": 1, \"z\": 1 } }\nf(d)\nprint(d[\"in\"][\"n\"])\n";
     assert_eq!(run(program), vec!["1"]);
 }
+
+const COPIED: &str = "` was copied there, because it went into a tagged union";
+
+fn tagged(order: &str, body: &str) -> String {
+    let union = "type T = Leaf | Br\n";
+    let records = "type Leaf = { \"kind\": \"leaf\", \"n\": Int32 }\ntype Br = { \"kind\": \"br\", \"kids\": T[], \"m\": { String: T } }\n";
+    let types = if order == "first" { format!("{union}{records}") } else { format!("{records}{union}") };
+    format!("import {{ print }} from \"std/io\"\nimport {{ push, set, insertAt }} from \"std/array\"\nimport {{ for, range }} from \"std/iter\"\n{types}val go = (): Null =>\n  val b: Br = {{ \"kind\": \"br\", \"kids\": [], \"m\": {{}} }}\n  val xs: T[] = []\n  var l: Leaf = {{ \"kind\": \"leaf\", \"n\": 1 }}\n{body}\n  return null\ngo()\n")
+}
+
+#[test]
+fn a_write_to_a_record_copied_into_a_tagged_union_is_a_warning() {
+    let stores = [
+        ("xs.push(l)", "xs"),
+        ("push(xs, l)", "xs"),
+        ("xs.insertAt(0, l)", "xs"),
+        ("xs.push({ \"kind\": \"leaf\", \"n\": 0 })\n  xs.set(0, l)", "xs"),
+        ("xs.push({ \"kind\": \"leaf\", \"n\": 0 })\n  xs[0] = l", "xs"),
+        ("b[\"kids\"].push(l)", "b[\"kids\"]"),
+        ("val g: T[][] = [xs]\n  g[0].push(l)", "xs"),
+        ("b[\"m\"][\"a\"] = l", "b[\"m\"]"),
+        ("if 1 > 0 then xs.push(l)", "xs"),
+        ("range(0, 1).for(i => xs.push(l))", "xs"),
+    ];
+    for (store, read) in stores {
+        let program = tagged("last", &format!("  {store}\n  l[\"n\"] = 2\n  print({read})"));
+        let (ok, text) = check(&program);
+        assert!(ok && text.contains(COPIED), "{program}\n{text}");
+        // The warning is true: the stored value keeps what it held.
+        assert!(!run(&program)[0].contains("\"n\": 2"), "{program}");
+    }
+    // A store on one turn of a loop, the write on the next.
+    let program = tagged("last", "  range(0, 2).for(i =>\n    l[\"n\"] = i\n    xs.push(l))\n  print(xs)");
+    let (ok, text) = check(&program);
+    assert!(ok && text.contains(COPIED), "{program}\n{text}");
+}
+
+#[test]
+fn a_write_the_stored_record_sees_or_never_needed_to_is_not_warned_about() {
+    for (order, body) in [
+        // Nothing is written afterwards.
+        ("last", "  xs.push(l)\n  print(xs)"),
+        ("last", "  l[\"n\"] = 2\n  xs.push(l)\n  print(xs)"),
+        ("last", "  xs.push({ \"kind\": \"leaf\", \"n\": 1 })\n  l[\"n\"] = 2"),
+        ("last", "  val t: T = { \"kind\": \"leaf\", \"n\": 1 }\n  xs.push(t)\n  if t[\"kind\"] == \"leaf\" then t[\"n\"] = 2"),
+        ("last", "  range(0, 2).for(i =>\n    val f: Leaf = { \"kind\": \"leaf\", \"n\": 1 }\n    f[\"n\"] = i\n    xs.push(f))"),
+        ("last", "  xs.push(l)\n  l = { \"kind\": \"leaf\", \"n\": 1 }\n  l[\"n\"] = 2"),
+        // The record is shared: a recursive union named before its records stays boxed.
+        ("first", "  b[\"kids\"].push(l)\n  l[\"n\"] = 2"),
+        ("first", "  b[\"m\"][\"a\"] = l\n  l[\"n\"] = 2"),
+    ] {
+        let program = tagged(order, body);
+        let (ok, text) = check(&program);
+        assert!(ok && !text.contains(COPIED), "{program}\n{text}");
+    }
+    let untagged = "import { push } from \"std/array\"\ntype A = { \"n\": Int32 }\ntype B = { \"s\": String }\nval xs: (A | B)[] = []\nval a: A = { \"n\": 1 }\nxs.push(a)\na[\"n\"] = 2\n";
+    let (ok, text) = check(untagged);
+    assert!(ok && !text.contains(COPIED), "{text}");
+}

@@ -30,6 +30,7 @@ mod ops;
 mod alias_written;
 mod any_widening;
 mod seed_join;
+mod stored_copy;
 mod local_mix;
 mod param_use;
 mod pattern;
@@ -1004,6 +1005,7 @@ impl Checker {
             }
             if !self.lenient_json {
                 self.diagnostics.extend(json_float::warnings(&typed_module.statements));
+                self.diagnostics.extend(self.stored_copy_warnings(&typed_module.statements));
             }
             // Append a definition-site entry to `span_type_map` for every function/lambda
             // parameter, using the FINAL zonked type (so a parameter whose type was inferred from
