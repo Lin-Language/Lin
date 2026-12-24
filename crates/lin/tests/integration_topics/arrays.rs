@@ -11097,3 +11097,49 @@ print(toString(row.filter(x => x).length()))
         assert_eq!(out, want);
     }
 }
+
+// #1298: a tuple stored under a list type was the same array, so a push grew the tuple, and one of records was
+// read with the list's packed element layout and corrupted memory.
+#[test]
+fn test_a_tuple_stored_under_a_list_type_is_a_new_list() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+type A = { "n": Int32, "s": String }
+type P = { "t": [A, A] }
+type Q = { "t": A[] }
+val texts: [String, String] = ["a", "b"]
+val bound: String[] = texts
+bound[0] = "z"
+bound.push("c")
+var later: String[] = []
+later = texts
+later.push("d")
+val inField: { "t": String[] } = { "t": texts }
+inField["t"].push("e")
+val returned = (): String[] => texts
+val got = returned()
+got.push("f")
+val maybe: String[] | Null = texts
+if maybe != null then maybe.push("g")
+print("${bound} ${later} ${inField} ${got} ${maybe} ${texts}")
+val records: [A, A] = [{ "n": 1, "s": "one" }, { "n": 2, "s": "two" }]
+val list: A[] = records
+list[0]["n"] = 9
+list.push({ "n": 3, "s": "three" })
+print(list)
+print(records)
+val p: P = { "t": records }
+val q: Q = p
+q["t"].push({ "n": 4, "s": "four" })
+print(q)
+print(p)
+"#);
+    let records = "[{\"n\": 9, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}]";
+    assert_eq!(out, [
+        "[\"z\", \"b\", \"c\"] [\"a\", \"b\", \"d\"] {\"t\": [\"a\", \"b\", \"e\"]} [\"a\", \"b\", \"f\"] [\"a\", \"b\", \"g\"] [\"a\", \"b\"]".to_string(),
+        "[{\"n\": 9, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 3, \"s\": \"three\"}]".to_string(),
+        records.to_string(),
+        "{\"t\": [{\"n\": 9, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 4, \"s\": \"four\"}]}".to_string(),
+        format!("{{\"t\": {records}}}"),
+    ]);
+}

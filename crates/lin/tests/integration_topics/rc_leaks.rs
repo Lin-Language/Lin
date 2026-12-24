@@ -12569,3 +12569,16 @@ range(0, {n}).for(i =>
         "record_list_field_at_union_element",
     );
 }
+
+// #1298: the list made from a tuple is released.
+#[test]
+fn test_storing_a_tuple_under_a_list_type_does_not_leak() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nimport {{ for, range }} from \"std/iter\"\ntype A = {{ \"n\": Int32, \"s\": String }}\nval ret = (p: [String, String]): String[] => p\nval f = (i: Int32): Null =>\n  val p: [A, A] = [{{ \"n\": i, \"s\": \"x${{i}}\" }}, {{ \"n\": 2, \"s\": \"y\" }}]\n  val xs: A[] = p\n  xs.push({{ \"n\": 3, \"s\": \"z\" }})\n  val q: [String, String] = [\"a${{i}}\", \"b\"]\n  val ys: String[] = q\n  ys.push(\"c\")\n  val r: {{ \"t\": String[] }} = {{ \"t\": q }}\n  print(\"${{xs}} ${{ys}} ${{r}} ${{ret(q)}} ${{p}} ${{q}}\")\n  return null\nrange(0, {n}).for(f)\n"
+            )
+        },
+        "tuple_stored_under_a_list_type",
+    );
+}
