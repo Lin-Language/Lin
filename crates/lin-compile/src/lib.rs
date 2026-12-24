@@ -558,6 +558,10 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
             let copied = lin_ir::closure_spec::run(&mut ir_module, &callbacks, "");
             cg.set_copied_functions(copied);
         }
+        for ir in staged.iter_mut().map(|(_, m)| m).chain(std::iter::once(&mut ir_module)) {
+            lin_ir::unused_result::run(ir);
+            lin_ir::list_take::run(ir);
+        }
         // Coverage reports the functions that never ran, so it keeps every one.
         if !opts.coverage {
             let mut imports: Vec<&mut lin_ir::LinModule> = staged.iter_mut().map(|(_, m)| m).collect();

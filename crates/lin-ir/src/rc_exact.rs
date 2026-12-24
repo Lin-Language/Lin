@@ -1561,6 +1561,7 @@ fn store_target(instr: &Instruction) -> Option<Temp> {
         )
         .then(|| args.first().copied())
         .flatten(),
+        Instruction::Call { callee: CallTarget::Named(name), args, .. } if name == "lin_list_take" => args.first().copied(),
         _ => None,
     }
 }
