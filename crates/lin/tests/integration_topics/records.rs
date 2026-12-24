@@ -15171,3 +15171,28 @@ main()
     );
     assert_eq!(out, ["11", "11", "13", "300", "11"]);
 }
+
+/// The same direct call with a record that is only passed on: the caller's later read of it must see
+/// the write, not the value it read before (#1305).
+#[test]
+fn test_record_written_through_a_self_call_of_a_capturing_local_function_is_reread() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  var base: Int32 = 8
+  val f = (n: Int32, p: { "k": Int32 }): Int32 =>
+    if n == 0 then
+      p["k"] = p["k"] + base
+      return 0
+    val v = { "k": base, "x": "only passed on" }
+    val before = v["k"]
+    f(n - 1, v) + 0
+    return before * 100 + v["k"]
+  print(f(1, { "k": 1 }))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["816"]);
+}
