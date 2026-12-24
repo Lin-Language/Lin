@@ -111,8 +111,8 @@ pub struct CopyUse {
     pub write: Option<Reject>,
     /// The copy is (part of) the function's result.
     pub returned: bool,
-    /// How many containers of the result's own lie between the result and the copy, at the fewest:
-    /// none when the result is the copy.
+    /// How many lists of the result's own lie between the result and the copy, at the fewest: none
+    /// when the result is the copy.
     pub held_at: usize,
     /// The copy is stored into something that outlives the call.
     pub kept: bool,
@@ -152,7 +152,8 @@ impl CopyUse {
 fn copy_depth(k: &Kind) -> Option<usize> {
     match k {
         Kind::Copied(..) => Some(0),
-        Kind::Cell(fs) => fs.iter().filter_map(|(_, k)| copy_depth(k)).min().map(|d| d + 1),
+        // A record holding the copy counts as the copy.
+        Kind::Cell(fs) => fs.iter().any(|(_, k)| copy_depth(k).is_some()).then_some(0),
         Kind::Elems(k) => copy_depth(k).map(|d| d + 1),
         Kind::AtT(k) => copy_depth(k),
         _ => None,
