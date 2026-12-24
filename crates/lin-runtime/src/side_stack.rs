@@ -13,7 +13,7 @@ const GUARD: usize = 64 << 10;
 pub(crate) struct SideStack(*mut u8);
 
 impl SideStack {
-    pub(crate) fn new() -> SideStack {
+    pub(crate) fn mapped() -> SideStack {
         unsafe {
             let base = libc::mmap(
                 std::ptr::null_mut(),

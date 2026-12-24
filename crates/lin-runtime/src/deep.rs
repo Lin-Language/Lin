@@ -148,7 +148,7 @@ pub(crate) unsafe fn deeper() -> Level {
 #[inline(never)]
 pub(crate) unsafe fn on_new_stack<R>(level: impl FnOnce() -> R) -> R {
     let walk = state();
-    let stack = (*walk).spare.take().unwrap_or_else(SideStack::new);
+    let stack = (*walk).spare.take().unwrap_or_else(SideStack::mapped);
     // Restored also when a fault unwinds through, before the levels outside are counted off.
     let _before = Before { depth: (*walk).depth, continued: (*walk).continued, stack: Some(stack) };
     let stack = _before.stack.as_ref().unwrap_unchecked();
