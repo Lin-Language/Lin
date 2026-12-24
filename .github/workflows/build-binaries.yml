@@ -164,6 +164,12 @@ jobs:
           cp target/${{ matrix.target }}/release/lin-lsp dist/lin-lsp
           cp target/${{ matrix.target }}/release/liblin_runtime.a dist/liblin_runtime.a
           cp target/${{ matrix.target }}/release/liblin_runtime_shared.a dist/liblin_runtime_shared.a
+          # The DWARF is read by every system-linker build and copied into its program; fault messages do not
+          # come from it. The plain archive goes first: `lin` rejects a shared one older than it.
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            objcopy --strip-debug dist/liblin_runtime.a
+            objcopy --strip-debug dist/liblin_runtime_shared.a
+          fi
           files="lin lin-lsp liblin_runtime.a liblin_runtime_shared.a"
           if [ -d target/lin-toolchain ]; then
             cp -R target/lin-toolchain dist/toolchain
