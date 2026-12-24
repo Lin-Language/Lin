@@ -658,6 +658,7 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
     // A packed buffer where a tagged list is expected could not take the other values the type
     // allows, so it is copied too.
     if tag == 0xFF && changes.is_empty() {
+        settle_records(element_shape, arr);
         set_list_shape(arr, shape);
         stamp_elements(element_shape, shape, arr);
         return Ok(None);
@@ -673,10 +674,41 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
         let value = value.take();
         crate::array::lin_array_push_tagged(copy, &value as *const TaggedVal as *const u8);
     }
+    settle_records(element_shape, copy);
     set_list_shape(copy, shape);
     stamp_elements(element_shape, shape, copy);
     Ok(Some(owned))
 }
+
+/// In a list of a recursive record, make each map that only the list holds, with exactly the record's
+/// fields, that record. Typed code reads a record out of a map by copying it, so a write through the
+/// list would otherwise reach only the copy.
+unsafe fn settle_records(element: &Shape, arr: *mut LinArray) {
+    let desc = element.own;
+    if element.accepts & bits::RECURSIVE == 0 || desc.is_null() || (*arr).elem_tag != 0xFF || !may_repack(arr) {
+        return;
+    }
+    // A list reached again while its own elements are being made is left to the walk already on it.
+    let _met = crate::deep::met_scope();
+    let list = TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: arr as u64 };
+    if crate::deep::meet(&list, desc as usize, SETTLING).is_none() {
+        return;
+    }
+    for i in 0..(*arr).len as i64 {
+        let slot = (*arr).data.add(i as usize) as *mut TaggedVal;
+        if (*slot).tag != TAG_MAP || !becomes_record_unseen(arr, i, desc) {
+            continue;
+        }
+        // A map that cannot be made the record stays as it is.
+        if let Ok(Some(record)) = conform_record(desc, &*slot) {
+            let map = std::ptr::replace(slot, record.take());
+            release_tagged_payload_pub(&map);
+        }
+    }
+}
+
+/// The [`crate::deep::meet`] mode of [`settle_records`], apart from those of the checks.
+const SETTLING: u8 = 16;
 
 fn is_tuple(shape: &Shape) -> bool {
     shape.accepts & bits::TUPLE != 0 && !shape.slots.is_null()

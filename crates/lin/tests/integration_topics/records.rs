@@ -16293,3 +16293,51 @@ print(get(cyclic))
 "#;
     assert_eq!(run(src), vec!["9", "stored", "7"]);
 }
+
+/// #1361: a list stored in a recursive record through `AnyVal` holds records afterwards, so a write
+/// through a typed chain, or through a `val` of an element, reaches it.
+#[test]
+fn test_a_typed_write_reaches_a_recursive_list_stored_through_anyval() {
+    let src = r#"import { print } from "std/io"
+type R = { "a": Int32, "kids": R[] }
+val put = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val peek = (x: AnyVal): AnyVal => x["kids"][0]["kids"][0]["a"]
+
+val r: R = { "a": 0, "kids": [] }
+val w: AnyVal = [{ "a": 1, "kids": [{ "a": 4, "kids": [] }] }]
+put(r, w)
+r["kids"][0]["a"] = 8
+print(r["kids"][0]["a"])
+r["kids"][0]["kids"][0]["a"] = 9
+print(peek(r))
+val first = r["kids"][0]
+first["a"] = 11
+print(r["kids"][0]["a"])
+print(w)
+"#;
+    assert_eq!(run(src), vec!["8", "9", "11", r#"[{"a": 11, "kids": [{"a": 9, "kids": []}]}]"#]);
+}
+
+/// #1361: the same with the types declared the other way round, and with `null` members.
+#[test]
+fn test_a_typed_write_reaches_a_stored_recursive_list_with_null_members() {
+    let src = r#"import { print } from "std/io"
+type Node = { "kids": Child[], "a": Int32 }
+type Child = Node | Null
+val put = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val peek = (x: AnyVal): AnyVal => x["kids"][1]["kids"][1]["a"]
+
+val r: Node = { "kids": [], "a": 0 }
+val w: AnyVal = [null, { "kids": [null, { "kids": [], "a": 4 }], "a": 1 }]
+put(r, w)
+val first = r["kids"][1]
+if first != null then
+  first["a"] = 8
+  val second = first["kids"][1]
+  if second != null then
+    second["a"] = 9
+print(peek(r))
+print(w)
+"#;
+    assert_eq!(run(src), vec!["9", r#"[null, {"kids": [null, {"kids": [], "a": 9}], "a": 8}]"#]);
+}
