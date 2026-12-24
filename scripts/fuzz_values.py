@@ -3996,6 +3996,12 @@ def main():
         case = FAMILIES[family](random.Random("%d:%s:%d" % (args.seed, family, index)))
         keep = list(range(len(case.get("ops", []))))
         if "probe" in case:
+            if "known" in case and any(issue in KNOWN_OPEN for issue in case["known"](case["probe"])):
+                text = case["build"](case["probe"])[0]
+                broken = runner.compiles(text, str(index), None)
+                if broken:
+                    return index, family, "build-crash", broken, text
+                return index, family, "skip-known-" + "-".join(case["known"](case["probe"])), "", ""
             kind, detail, text = probe(case, case["probe"], str(index))[:3]
             if ref and kind not in ("ok", "rejected"):
                 if probe(case, case["probe"], "ref-%d" % index, ref)[0] == "ok":
