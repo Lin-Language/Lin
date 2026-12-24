@@ -12277,3 +12277,74 @@ fn test_sort_of_a_scalar_list_leaves_the_input() {
     let body = ir_function(&ir, "show");
     assert!(body.contains("@lin_array_slice_as("), "the input was copied element by element:\n{body}");
 }
+
+const SLICE_PASSED_ON: &str = r#"import { print } from "std/io"
+import { slice, length, push, set } from "std/array"
+import { range, map, reduce, for, take, drop, some, find } from "std/iter"
+type Ride = { "kind": "ride", "from": String }
+type Walk = { "kind": "walk", "minutes": Int32 }
+type Leg = Ride | Walk
+
+val walking = (legs: Leg[]): Int32 =>
+  legs.reduce(0, (total: Int32, leg: Leg) =>
+    match leg
+      is Walk => total + leg["minutes"]
+      else => total
+  )
+val twice = (ls: Leg[]): Int32 => walking(ls) + ls.length()
+val after = (legs: Leg[], i: Int32): Int32 => walking(legs.slice(i + 1, legs.length()))
+val before = (legs: Leg[], i: Int32): Int32 => 0 + twice(legs.slice(0, i))
+val named = (legs: Leg[], i: Int32): Int32 =>
+  val part = legs.drop(i)
+  return 0 + walking(part)
+val deeper = (xs: Int32[]): Int32 => if xs.length() == 0 then 0 else xs[0] + deeper(xs.drop(1))
+val looped = (xs: Int32[], acc: Int32): Int32 =>
+  if xs.length() == 0 then return acc
+  return looped(xs.drop(1), acc + xs[0])
+
+var held: Int32[][] = []
+val keeps = (ls: Int32[]): Int32 =>
+  held.push(ls)
+  return ls.length()
+val hands = (ls: Int32[]): Int32[] => ls
+val captures = (ls: Int32[]): (() => Int32) => () => ls[0]
+val writes = (ls: Int32[]): Int32 =>
+  set(ls, 0, 99)
+  return ls[0]
+
+val leg = (i: Int32): Leg => if i % 3 == 0 then { "kind": "ride", "from": "s${i}" } else { "kind": "walk", "minutes": i }
+val legs: Leg[] = range(0, 9).map(i => leg(i))
+range(-10, 11).for(i => print("${i} ${after(legs, i)} ${before(legs, i)} ${named(legs, i)}"))
+val numbers = range(0, 50).map(i => i)
+print("${deeper(numbers)} ${looped(numbers, 0)}")
+val kept = 0 + keeps(numbers.slice(1, 3))
+val handed = hands(numbers.slice(3, 5))
+val first = captures(numbers.slice(5, 7))
+val written = 0 + writes(numbers.slice(7, 9))
+numbers[1] = -1
+numbers[3] = -1
+numbers[5] = -1
+print("${kept} ${held} ${handed} ${first()} ${written} ${numbers[7]}")
+"#;
+
+/// A slice given to a function that keeps no hold of it is a view; one the function returns, stores,
+/// captures or writes is still a copy.
+#[test]
+fn test_a_slice_passed_to_a_function_that_only_reads_it() {
+    let program = SLICE_PASSED_ON;
+    let walks = |from: i64, to: i64| (from..to).filter(|i| i % 3 != 0).sum::<i64>();
+    let at = |i: i64| (if i < 0 { i + 9 } else { i }).clamp(0, 9);
+    let mut want: Vec<String> = (-10..11)
+        .map(|i| {
+            let part = at(i);
+            format!("{i} {} {} {}", walks(at(i + 1), 9), walks(0, part) + part, walks(i.clamp(0, 9), 9))
+        })
+        .collect();
+    want.push("1225 1225".to_string());
+    want.push("2 [[1, 2]] [3, 4] 5 99 7".to_string());
+    assert_eq!(run_rc_strict(program), want);
+    run_asan_case(program, true, true);
+    let ir = build_ir(program);
+    let views = ir.lines().filter(|l| l.contains("call ") && l.contains("@lin_list_view(")).count();
+    assert_eq!(views, 3, "views of after, before and named");
+}
