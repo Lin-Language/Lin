@@ -4696,9 +4696,9 @@ print("${q1(1).toString()}${q2(1).toString()}${q3(1).toString()}${q4(1).toString
 
 #[test]
 fn test_tagged_scrutinee_keeps_tagged_dispatch() {
-    // The other side of the gate: a genuinely BOXED scrutinee (a `String | Int32` union, and an
-    // object matched on shape) must keep using tag dispatch — the scalar fast path must not
-    // swallow it. Both the emitted IR shape and the observable narrowing are pinned.
+    // The other side of the gate: a genuinely BOXED scrutinee (a `String | Int32` union) must keep
+    // using tag dispatch, while an object pattern over a typed record reads the field slot. Both the
+    // emitted IR shape and the observable narrowing are pinned.
     let src = r#"
 import { print } from "std/io"
 type Shape = { "kind": String, "n": Int32 }
@@ -4724,8 +4724,8 @@ print("${shape({ "kind": "a", "n": 1 })}${shape({ "kind": "b", "n": 1 })}${shape
     );
     let shape = ir_function(&ir, "shape");
     assert!(
-        shape.contains("@lin_value_field_is_str") && !shape.contains("@lin_box_str") && !shape.contains("@lin_tagged_eq"),
-        "an object-shape match tests the field inline without boxing the literal:\n{shape}"
+        !shape.contains("@lin_value_field_is_str") && !shape.contains("@lin_box_") && !shape.contains("@lin_tagged_eq"),
+        "a typed record's literal field is compared where it is:\n{shape}"
     );
     let out = run(src);
     assert_eq!(out, vec!["str-hi int-7 str int", "AB?"]);
