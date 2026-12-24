@@ -1183,6 +1183,15 @@ unsafe fn byte_slice_alloc(s: *const LinString, start: usize, end: usize) -> *mu
 /// indices coincide. With non-negative bounds only the prefix up to `end` is scanned.
 #[inline]
 unsafe fn codepoint_slice_range(s: *const LinString, start: i32, end: i32) -> (usize, usize, bool) {
+    if start >= 0 && end >= start && end as u32 <= (*s).len && LinString::is_ascii_cached(s, false) == Some(true) {
+        return (start as usize, end as usize, true);
+    }
+    codepoint_slice_range_scan(s, start, end)
+}
+
+/// [`codepoint_slice_range`] for a string not known to be ASCII, or indices that need resolving.
+#[inline(never)]
+unsafe fn codepoint_slice_range_scan(s: *const LinString, start: i32, end: i32) -> (usize, usize, bool) {
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
     let nonneg = start >= 0 && end >= 0;
     let scan_len = if nonneg { (end as usize).min(bytes.len()) } else { bytes.len() };
@@ -3543,6 +3552,24 @@ mod shared_cursor_tests {
             let bytes = c.encode_utf8(&mut buf).as_bytes();
             assert_eq!(decode_at(bytes, 0, bytes.len()), Some(c));
             assert_eq!(decode_at(&bytes[..bytes.len() - 1], 0, bytes.len()), None);
+        }
+    }
+
+    /// A string already known to be ASCII answers as one that is not yet known, at every pair of
+    /// indices, out of range and reversed ones included.
+    #[test]
+    fn a_known_ascii_string_slices_as_an_unknown_one() {
+        let want = "12 + 345";
+        unsafe {
+            let known = make(want);
+            for start in -10..11 {
+                for end in -10..11 {
+                    let unknown = lin_string_from_bytes(want.as_ptr(), want.len() as u32);
+                    assert_eq!(codepoint_slice_str(known, start, end), codepoint_slice_str(unknown, start, end), "{start} {end}");
+                    lin_string_release(unknown);
+                }
+            }
+            lin_string_release(known);
         }
     }
 
