@@ -12783,6 +12783,8 @@ fn test_a_part_of_a_list_something_else_holds_is_copied() {
         ("a second name", "  val xs = range(0, 4).map(i => i)\n  val other = xs\n  print(xs.drop(1).every(b =>\n    other.push(b + 10)\n    return true\n  ))\n  print(xs)\n"),
         ("passed on", "  val xs = range(0, 4).map(i => i)\n  hold(xs)\n  print(xs.drop(1).every(b => poke(b)))\n  print(xs)\n"),
         ("stored", "  val xs = range(0, 4).map(i => i)\n  val box = { \"list\": xs }\n  print(xs.drop(1).every(b =>\n    box[\"list\"].push(b + 10)\n    return true\n  ))\n  print(xs)\n"),
+        ("captured by a writer", "  val xs = range(0, 4).map(i => i)\n  val w = (b: Int32): Boolean =>\n    xs.push(b + 10)\n    return true\n  val rules = [w]\n  print(xs.drop(1).every(b => rules[0](b)))\n  print(xs)\n"),
+        ("a var the callback assigns", "  var xs = range(0, 4).map(i => i)\n  val w = (b: Int32): Boolean =>\n    xs = [b]\n    return true\n  val rules = [w]\n  print(xs.drop(1).every(b => rules[0](b)))\n  print(xs)\n"),
         ("a parameter", "  print(walk(range(0, 4).map(i => i)))\n"),
         ("a top-level list", "  print(kept.drop(1).every(b => poke(b)))\n  print(kept)\n"),
     ];
