@@ -292,6 +292,10 @@ pub enum Intrinsic {
         boxed: bool,
         target: Box<Type>,
     },
+    /// With `[copy, source]`: mark the record `copy`, converted to `target` from `source` for a call
+    /// through a function value, so that a write to it faults. With no arguments: only that the
+    /// program converts to `target` this way, which a function value's wrapper does.
+    MarkCallCopy { target: Box<Type> },
     /// Fault unless the `AnyVal` argument has the shape of `target`. Changes nothing.
     CheckShape {
         target: Box<Type>,
@@ -1005,6 +1009,9 @@ pub struct LinModule {
     pub heap_facts: Option<std::sync::Arc<HashMap<String, bool>>>,
     /// The whole-program immutability facts (`immut::analyze`), set before the pass pipeline runs. `None` (a module
     /// lowered on its own, `LIN_NO_IMMUT`) means no layout is known immutable.
+    /// The parameters that only read a converted copy (`monomorphize::reading_params`), by function
+    /// and position.
+    pub reading_params: Vec<(FuncId, usize)>,
     pub immutable: Option<std::sync::Arc<crate::immut::Facts>>,
 }
 
@@ -1118,6 +1125,16 @@ pub struct CopiedRecords {
     any: bool,
     /// A target holds a list of numbers or booleans, which a view may copy too.
     flat_lists: bool,
+    /// The records a call through a function value may copy.
+    call_copies: std::collections::HashSet<Vec<String>>,
+    /// A call through a function value may copy a record into a sum's node.
+    sum_call_copies: bool,
+}
+
+fn sorted_names<'a>(fields: impl Iterator<Item = &'a String>) -> Vec<String> {
+    let mut names: Vec<String> = fields.cloned().collect();
+    names.sort_unstable();
+    names
 }
 
 impl CopiedRecords {
@@ -1125,6 +1142,10 @@ impl CopiedRecords {
         let mut found = CopiedRecords::default();
         for (target, named) in view_targets(modules) {
             found.add_target(target, named);
+        }
+        for i in modules.iter().flat_map(|m| &m.functions).flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
+            let Instruction::CallIntrinsic { intrinsic: Intrinsic::MarkCallCopy { target }, .. } = i else { continue };
+            found.add_call_copy(target);
         }
         found
     }
@@ -1136,6 +1157,28 @@ impl CopiedRecords {
 
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty() && !self.any && !self.flat_lists
+    }
+
+    /// Record that a function value converts wider records to `target` by copying.
+    pub fn add_call_copy(&mut self, target: &Type) {
+        self.add_target(target, &[]);
+        match crate::anon_safety::param_copy_target(target) {
+            Some(Type::Object { fields, .. }) => {
+                self.call_copies.insert(sorted_names(fields.keys()));
+            }
+            Some(_) => self.sum_call_copies = true,
+            None => {}
+        }
+    }
+
+    /// Whether a function value's wrapper must mark the copy it converts to a record of these fields.
+    pub fn marks_call_copies<'a>(&self, fields: impl Iterator<Item = &'a String>) -> bool {
+        !self.call_copies.is_empty() && self.call_copies.contains(&sorted_names(fields))
+    }
+
+    /// Whether a function value's wrapper must mark the sum node it converts its argument to.
+    pub fn marks_sum_call_copies(&self) -> bool {
+        self.sum_call_copies
     }
 
     pub fn may_copy_flat_lists(&self) -> bool {

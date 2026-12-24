@@ -487,6 +487,9 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(graph) = lin_ir::map_copy::map_record_copy(from_ty, to_ty) {
             return self.compile_map_copy(val, from_ty, to_ty, &graph);
         }
+        if let Some(element) = lin_ir::map_copy::sum_list_relayout(from_ty, to_ty) {
+            return self.compile_sum_list_copy(val, element);
+        }
         if let Some(copy) = lin_ir::map_copy::function_copy(from_ty, to_ty) {
             return self.compile_function_copy(val.into_pointer_value(), &copy);
         }
@@ -529,6 +532,39 @@ impl<'ctx> Codegen<'ctx> {
             }
             _ => copied,
         }
+    }
+
+    fn compile_sum_list_copy(&mut self, val: BasicValueEnum<'ctx>, element: &Type) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let name = format!("lin_sumlist_elem_{:x}", Self::sum_layout_hash(element));
+        let copier = match self.module.get_function(&name) {
+            Some(copier) => copier,
+            None => {
+                let saved_block = self.builder.get_insert_block().unwrap();
+                let saved_dbg = self.enter_helper_fn_dbg();
+                let copier = self.module.add_function(&name, ptr_ty.fn_type(&[ptr_ty.into()], false), None);
+                copier.set_linkage(inkwell::module::Linkage::Internal);
+                let entry = self.context.append_basic_block(copier, "entry");
+                self.builder.position_at_end(entry);
+                let boxed = self.sum_box_copy(copier.get_nth_param(0).unwrap(), element);
+                self.builder.r#return(Some(&boxed));
+                self.builder.position_at_end(saved_block);
+                self.leave_helper_fn_dbg(saved_dbg);
+                copier
+            }
+        };
+        let copy = self.get_or_declare_fn("lin_sum_copy_list", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let copier = copier.as_global_value().as_pointer_value();
+        self.builder.call(copy, &[val.into(), copier.into()], "sum_copy_list").try_as_basic_value().unwrap_basic()
+    }
+
+    /// A box of a new node of `sum` holding what the boxed node `value` holds.
+    pub(crate) fn sum_box_copy(&mut self, value: BasicValueEnum<'ctx>, sum: &Type) -> BasicValueEnum<'ctx> {
+        let sum = Self::nullable_sum_type(sum).unwrap_or_else(|| sum.clone());
+        let node = self.sumnode_from_boxed(value, &Type::TypeVar(u32::MAX), &sum, true);
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let boxer = self.get_or_declare_fn("lin_box_sumnode", ptr_ty.fn_type(&[ptr_ty.into()], false));
+        self.builder.call(boxer, &[node.into()], "sum_box_copy").try_as_basic_value().unwrap_basic()
     }
 
     fn exec_repr_conv(
@@ -1079,6 +1115,9 @@ impl<'ctx> Codegen<'ctx> {
                 return node;
             }
         }
+        if lin_ir::map_copy::merges_sums(from_ty, to_ty) {
+            return self.sumnode_from_boxed(val, from_ty, to_ty, true);
+        }
         // KEEP-PACKED-THROUGH-RECORD-FIELDS read-back is centralized in `sumnode_project_from_boxed`:
         // for a BOXED union/AnyVal source it tag-dispatches (TAG_SUMNODE → unwrap the kept-packed
         // `*SumNode` zero-copy; TAG_MAP → project a fresh node), and for a raw `LinMap*` (a
@@ -1223,6 +1262,9 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         if let (Type::FixedArray(_), Type::Array(_)) = (from, to) {
+            return true;
+        }
+        if lin_ir::conv_plan(from, to) == Some(lin_ir::ConvKind::NestedArrayReproject) {
             return true;
         }
         match (Self::sealed_array_elem(from), Self::sealed_array_elem(to)) {

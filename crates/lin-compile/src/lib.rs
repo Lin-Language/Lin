@@ -139,6 +139,8 @@ struct CheckedFrontEnd {
     entry_key: String,
     /// Non-error diagnostics (warnings) produced while checking the main module.
     warnings: Vec<lin_common::Diagnostic>,
+    /// `Findings::call_copies` of every module.
+    call_copies: Vec<lin_check::types::Type>,
 }
 
 /// Run the shared front end: read source, lex+parse, recursively resolve+type-check imports,
@@ -222,13 +224,15 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     // A non-fresh array or map passed as a looser view of itself must not be written through. Judged
     // after checking and before the integer-literal erasure, which would hide that `(1 | 2)[]` and
     // `(1 | 2 | 3)[]` differ. The standard library is trusted.
-    let (mut view_findings, checks) = lin_ir::container_safety::check_module(&typed_module, &imported_modules);
+    let lin_ir::container_safety::Findings { diagnostics: mut view_findings, checks, mut call_copies } =
+        lin_ir::container_safety::check_module(&typed_module, &imported_modules);
     let mut import_checks = Vec::new();
     for (key, (abs, _)) in &import_sources {
         if let Some(m) = imported_modules.get(key) {
-            let (found, checks) = lin_ir::container_safety::check_module(m, &imported_modules);
-            view_findings.extend(found.into_iter().map(|d| d.with_file(abs.clone())));
-            import_checks.push((key.clone(), checks));
+            let found = lin_ir::container_safety::check_module(m, &imported_modules);
+            view_findings.extend(found.diagnostics.into_iter().map(|d| d.with_file(abs.clone())));
+            import_checks.push((key.clone(), found.checks));
+            call_copies.extend(found.call_copies);
         }
     }
     let (view_warnings, view_errors): (Vec<_>, Vec<_>) =
@@ -262,6 +266,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         import_sources,
         entry_key,
         warnings: check_warnings,
+        call_copies,
     })
 }
 
@@ -356,6 +361,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         module_name,
         mut typed_module,
         mut imported_modules,
+        call_copies,
         import_order,
         import_sources,
         entry_key,
@@ -587,8 +593,10 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         }
         if lin_ir::ir::program_reads_views(&modules) {
             cg.set_checked_map_writes();
-            cg.set_copied_records(lin_ir::ir::CopiedRecords::of(&modules));
         }
+        let mut copied = lin_ir::ir::CopiedRecords::of(&modules);
+        call_copies.iter().for_each(|t| copied.add_call_copy(t));
+        cg.set_copied_records(copied);
         // A fault is only caught (and so only needs its frames' cleanup) where the program really spawns an
         // async boundary, not merely where a library that could is imported.
         cg.set_unwind_pads(force_pads || lin_ir::ir::program_spawns_threads(&std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect::<Vec<_>>()));

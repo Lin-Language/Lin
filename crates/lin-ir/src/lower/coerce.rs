@@ -705,9 +705,12 @@ pub(crate) fn try_lower_sealed_literal(
             let v = entered.as_ref().unwrap_or(v);
             let t = lower_expr(v, builder, ctx);
             let vty = v.ty();
-            let t = match target_fields.get(k) {
-                Some(ft) => copy_map_record(t, &vty, ft, builder),
-                None => t,
+            let (t, vty) = match target_fields.get(k) {
+                Some(ft) => {
+                    let copy = copy_map_record(t, &vty, ft, builder);
+                    if copy == t { (t, vty) } else { (copy, ft.clone()) }
+                }
+                None => (t, vty),
             };
             // #224: a BOXED (union / AnyVal) value flowing into a raw nullable-record slot (`m: M | Null`
             // filled by `if c then {..} else null`, whose type is the anonymous union) must be
@@ -1274,11 +1277,21 @@ pub(crate) fn nullable_sum_slot_ty(sum_ty: &Type) -> Type {
     }
 }
 
-/// `t`, or a copy of it where it is a record held as a map going into other field types.
+/// Whether a `from` value going into a `to` slot must be a copy the slot owns.
+pub(crate) fn needs_own_copy(from: &Type, to: &Type) -> bool {
+    crate::map_copy::map_record_copy(from, to).is_some()
+        || crate::map_copy::sum_relayout(from, to)
+        || crate::map_copy::sum_list_relayout(from, to).is_some()
+}
+
+/// `t`, or a copy of it where it is a record going into other field types.
 pub(crate) fn copy_map_record(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
-    if crate::map_copy::map_record_copy(value_ty, slot_ty).is_none() {
+    if !needs_own_copy(value_ty, slot_ty) {
         return t;
     }
+    // A field's type may spell a recursive sum one level expanded, which only its canonical form
+    // shows to be a node.
+    let slot_ty = &Type::sum_canon(slot_ty);
     let dst = builder.alloc_temp(slot_ty.clone());
     builder.emit(Instruction::Coerce { dst, src: t, from_ty: value_ty.clone(), to_ty: slot_ty.clone() });
     dst
@@ -1472,7 +1485,7 @@ pub(crate) fn coerce_if_branch(raw: Temp, value_ty: &Type, result_type: &Type, b
             && !crate::repr::sum_type_eligible(value_ty)
             && !matches!(value_ty, Type::Null)
             && type_repr_differs(value_ty, result_type));
-    if !converts && is_union_ty(result_type) && is_union_ty(value_ty) && crate::map_copy::map_record_copy(value_ty, result_type).is_none() {
+    if !converts && is_union_ty(result_type) && is_union_ty(value_ty) && !needs_own_copy(value_ty, result_type) {
         return raw;
     }
     coerce_to_slot_type(raw, value_ty, result_type, builder)

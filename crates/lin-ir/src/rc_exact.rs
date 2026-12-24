@@ -2243,7 +2243,7 @@ pub(crate) mod tests {
     fn run(f: &LinFunction) -> Vec<ExactViolation> {
         let mut out = Vec::new();
         let mut cov = Coverage::default();
-        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
         let writes = crate::rc_elide::Writes::build(&m);
         verify_fn(f, &writes, &Stores::build(&m, &writes), &mut out, &mut cov);
         out
@@ -2280,7 +2280,7 @@ pub(crate) mod tests {
             f.name = Some(format!("f{id}"));
             f
         };
-        let m = LinModule { functions: vec![caller.clone(), callee(1, &[0]), callee(2, &[0, 1])], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+        let m = LinModule { functions: vec![caller.clone(), callee(1, &[0]), callee(2, &[0, 1])], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
         let writes = crate::rc_elide::Writes::build(&m);
         let (mut out, mut cov) = (Vec::new(), Coverage::default());
         verify_fn(&caller, &writes, &Stores::build(&m, &writes), &mut out, &mut cov);
@@ -2564,7 +2564,7 @@ pub(crate) mod tests {
     }
 
     fn unwind_sets(f: &LinFunction) -> HashMap<(BlockId, usize), Vec<UnwindRelease>> {
-        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+        let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() };
         unwind_cleanup_sets(&m).into_iter().map(|((_, b, i), v)| ((b, i), v)).collect()
     }
 
@@ -2621,7 +2621,7 @@ pub(crate) mod tests {
     }
 
     fn module_of(f: &LinFunction) -> LinModule {
-        LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() }
+        LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() }
     }
 
     #[test]

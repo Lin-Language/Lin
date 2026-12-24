@@ -9,6 +9,41 @@ use super::*;
 /// (non-union, non-void) return type, the closure is compiled to return that concrete type
 /// (so an AST-compiled higher-order callee receives a raw value), bypassing the uniform
 /// boxed-return ABI.
+pub(crate) fn mark_call_copy(args: Vec<Temp>, target: &Type, builder: &mut FuncBuilder) {
+    let dst = builder.alloc_temp(Type::Null);
+    builder.emit(Instruction::CallIntrinsic {
+        dst,
+        intrinsic: Intrinsic::MarkCallCopy { target: Box::new(target.clone()) },
+        args,
+        ret_ty: Type::Null,
+    });
+}
+
+/// Where a function value taking a record is given as one taking a wider record, its wrapper converts
+/// each argument by copying. A `source` function known only to read the copy needs no mark, and nor
+/// does one that never writes a copy whose fields are only typed differently: whoever it hands that
+/// copy to holds a value of its own.
+pub(crate) fn note_widened_params(source: &TypedExpr, from: &Type, to: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
+    let (Type::Function { params: takes, .. }, Type::Function { params: given, .. }) = (from, to) else { return };
+    let mut source = source;
+    while let TypedExpr::Coerce { expr, .. } = source {
+        source = expr;
+    }
+    for (i, (take_ty, give)) in takes.iter().zip(given).enumerate() {
+        let unwritten = match source {
+            TypedExpr::LocalGet { slot, .. } => ctx.unwritten_params.get(&(*slot, i)).copied(),
+            _ => None,
+        };
+        if unwritten == Some(true) || (unwritten.is_some() && !crate::anon_safety::drops_fields(give, take_ty)) {
+            continue;
+        }
+        let Some(take) = crate::anon_safety::param_copy_target(take_ty) else { continue };
+        if crate::anon_safety::conversion_copies(give, &take) {
+            mark_call_copy(Vec::new(), &take, builder);
+        }
+    }
+}
+
 pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, only_reads: bool, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     if let (TypedExpr::Function { name, params, body, ret_type, captures, thread_bound, .. },
             Some(Type::Function { params: cb_params, ret: cb_ret, .. })) = (a, param_ty)
@@ -73,10 +108,11 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, only_reads:
     let t = lower_expr(a, builder, ctx);
     // A callee that keeps or writes what it is given gets a value of its own where the slot's
     // fields are typed differently.
-    let t = match param_ty {
-        Some(p) if crate::map_copy::map_record_copy(&a.ty(), p).is_some() && !only_reads => super::coerce::copy_map_record(t, &a.ty(), p, builder),
-        _ => t,
-    };
+    if let Some(p) = param_ty {
+        if super::coerce::needs_own_copy(&a.ty(), p) && !only_reads {
+            return super::coerce::copy_map_record(t, &a.ty(), p, builder);
+        }
+    }
     let coerced = lower_coerce_arg(t, &a.ty(), param_ty, builder);
     coerced
 }
@@ -157,6 +193,9 @@ pub(crate) fn lower_call_arg_tracked(
         .filter(|p| p.is_any_val() && matches!(a, TypedExpr::MakeObject { .. }))
         .and_then(|p| super::coerce::retag_for_slot(a, p));
     let a = retagged.as_ref().unwrap_or(a);
+    if let Some(p) = param_ty {
+        note_widened_params(a, &a.ty(), p, builder, ctx);
+    }
     // Sealed record literal → `Named` param: construct the sealed struct directly (see helper).
     // Checked BEFORE the boxed-shell branch below, which would otherwise box the literal as AnyVal.
     if let Some(t) = try_lower_sealed_literal_into_named(a, param_ty, builder, ctx) {
@@ -620,7 +659,22 @@ fn lower_value_call(
             // Indirect call through a closure value: the callee is not a known synchronous
             // combinator, so cb_idx is None (no safe captured-cell context — conservative).
             let only_reads = ctx.effects.only_reads(func, i);
-                    let arg = lower_call_arg_tracked(a, param_tys.get(i), i, None, only_reads, builder, ctx);
+            let arg = lower_call_arg_tracked(a, param_tys.get(i), i, None, only_reads, builder, ctx);
+            // A record someone else holds, converted for the call: a write to the copy is lost.
+            if let Some(param_ty) = param_tys.get(i).and_then(crate::anon_safety::param_copy_target) {
+                let param_ty = &param_ty;
+                let mut held = a;
+                while let TypedExpr::Coerce { expr, .. } = held {
+                    held = expr;
+                }
+                if matches!(held, TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. })
+                    && crate::anon_safety::conversion_copies(&crate::anon_safety::non_null(&held.ty()), param_ty)
+                {
+                    if let Some(source) = builder.coerce_source(arg) {
+                        mark_call_copy(vec![arg, source], param_ty, builder);
+                    }
+                }
+            }
             // D3b: indirect (stored-closure) call with a WIDER unsealed object arg — project into
             // a fresh narrower copy so extra fields are not visible inside the callee and the
             // caller's mutation can't affect the closure's copy after the call.

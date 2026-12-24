@@ -790,6 +790,32 @@ pub unsafe extern "C-unwind" fn lin_record_copy_list(arr: *mut LinArray, node: *
     copy
 }
 
+/// A new list of the sum nodes of `arr`, each made again by `copy`, which takes a boxed node and
+/// returns a box of the new one. `arr` is borrowed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_sum_copy_list(
+    arr: *mut LinArray,
+    copy: unsafe extern "C-unwind" fn(*const u8) -> *mut u8,
+) -> *mut LinArray {
+    if arr.is_null() {
+        return arr;
+    }
+    let list = shallow_list(arr);
+    crate::copy_memo::lin_copy_begin();
+    for i in 0..(*list).len as usize {
+        let slot = (*list).data.add(i) as *mut TaggedVal;
+        let value = std::ptr::read(slot);
+        if matches!(value.tag, TAG_SUMNODE | TAG_MAP | TAG_RECORD) {
+            let new = copy(&value as *const TaggedVal as *const u8);
+            std::ptr::write(slot, std::ptr::read(new as *const TaggedVal));
+            lin_tagged_free_box(new);
+            release_tagged_payload_pub(&value);
+        }
+    }
+    crate::copy_memo::lin_copy_end();
+    list
+}
+
 /// [`lin_record_copy_map`] for a boxed value: any other value than a record held as a map is itself.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_record_copy_boxed(value: *const u8, node: *const CopyNode) -> *mut u8 {
@@ -1279,10 +1305,93 @@ pub(crate) fn fault_read_only_record() -> ! {
     crate::fault::runtime_fault(READ_ONLY_RECORD)
 }
 
+#[cold]
+pub(crate) unsafe fn fault_read_only_record_at(record: *const u8) -> ! {
+    if crate::sealed::header_flags(record) & crate::sealed::CALL_COPY_BIT == 0 {
+        fault_read_only_record()
+    }
+    let kept = crate::sealed::record_field_names(record);
+    crate::fault::runtime_fault(&format!(
+        "Runtime error: this record is a copy holding only {kept}, made because a wider record was passed through a \
+         function value to a narrower parameter, so the write would not reach the original. To change the original, \
+         declare the parameter with the wider type, or an inline record type on a function called by name; to change a \
+         copy, make it first (`val copy: T = value`) and pass that"
+    ))
+}
+
+#[cold]
+pub(crate) unsafe fn fault_read_only_node(node: *const u8) -> ! {
+    if crate::sealed::header_flags(node) & crate::sealed::CALL_COPY_BIT == 0 {
+        fault_read_only_record()
+    }
+    crate::fault::runtime_fault(
+        "Runtime error: this value is a copy, made because a record was passed through a function value to a \
+         parameter of a sum type, so the write would not reach the original. To change the original, declare the \
+         parameter with the record's type; to change a copy, make it first and pass that",
+    )
+}
+
 /// The fault of a store that generated code makes into a read-only record.
 #[no_mangle]
-pub extern "C-unwind" fn lin_fault_read_only_record() {
-    fault_read_only_record()
+pub unsafe extern "C-unwind" fn lin_fault_read_only_record(record: *const u8) {
+    fault_read_only_record_at(record)
+}
+
+/// Mark the sum node `copy`, converted from `source` to call a function value, if it is a copy.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_mark_call_copy(copy: *mut u8, source: *const u8) {
+    if copy.is_null() || copy as *const u8 == source {
+        return;
+    }
+    make_node_read_only(copy);
+    *((copy as *mut u32).add(1)) |= crate::sealed::CALL_COPY_BIT;
+}
+
+/// [`lin_sumnode_mark_call_copy`] for a node converted out of the boxed argument `source`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_mark_boxed_call_copy(copy: *mut u8, source: *const u8) {
+    let source = source as *const crate::tagged::TaggedVal;
+    if !source.is_null() && (*source).tag != crate::tagged::TAG_NULL {
+        lin_sumnode_mark_call_copy(copy, (*source).payload as *const u8);
+    }
+}
+
+/// Mark `copy`, made from the record `source` to call a function value, if it is a copy at all.
+/// `source` is null where the record converted was not a struct.
+#[no_mangle]
+pub unsafe extern "C" fn lin_record_mark_call_copy(copy: *mut u8, source: *const u8) {
+    if copy.is_null() || copy as *const u8 == source {
+        return;
+    }
+    make_read_only(copy);
+    mark_call_copies(copy);
+}
+
+/// Give `record`, and each record copied with it, the fault that names a call.
+unsafe fn mark_call_copies(record: *mut u8) {
+    *((record as *mut u32).add(1)) |= crate::sealed::CALL_COPY_BIT;
+    let desc = *((record.add(8)) as *const *const u8);
+    crate::sealed::for_each_slot(record, desc, 0, |slot| {
+        if let crate::sealed::Slot::Ptr(crate::sealed::PtrKind::Sealed, p) = slot {
+            if is_copy(*p) {
+                mark_call_copies(*p);
+            }
+        }
+    });
+}
+
+/// [`lin_record_mark_call_copy`] for a record converted out of the boxed argument `source`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_record_mark_boxed_call_copy(copy: *mut u8, source: *const u8) {
+    let source = source as *const crate::tagged::TaggedVal;
+    if source.is_null() {
+        return;
+    }
+    match (*source).tag {
+        TAG_RECORD => lin_record_mark_call_copy(copy, (*source).payload as *const u8),
+        TAG_MAP => lin_record_mark_call_copy(copy, std::ptr::null()),
+        _ => {}
+    }
 }
 
 /// Mark a record that a conversion made by copying, so that a write to it faults rather than being
