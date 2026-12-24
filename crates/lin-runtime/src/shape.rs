@@ -1111,6 +1111,11 @@ pub unsafe extern "C" fn lin_value_field_settled(value: *const TaggedVal, key: *
         }
         TAG_RECORD => {
             let record = (*value).payload as *const u8;
+            let desc = *(record.add(16) as *const *const u8);
+            // A field held as a number, a Boolean or a string is left alone, and reading it would box it.
+            if crate::sealed::record_find_field(desc, (*key).as_str().as_bytes()).is_some_and(|(_, nkind, _)| is_plain_kind(nkind)) {
+                return true;
+            }
             let found = crate::sealed::record_get_field_bytes(record, (*key).as_str().as_bytes());
             if found.is_null() {
                 return true;

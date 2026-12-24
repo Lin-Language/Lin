@@ -26,6 +26,18 @@ pub(super) struct MemberTest {
     others: Option<Vec<TypedPattern>>,
 }
 
+/// Keeps the kind test only of the fields `other` declares at another type, the only ones whose kind
+/// tells the two apart.
+fn telling<'a>(shape: Vec<(&'a String, Option<Type>)>, own: &Fields, others: &[&Fields]) -> Vec<(&'a String, Option<Type>)> {
+    shape
+        .into_iter()
+        .map(|(key, kind)| {
+            let differs = others.iter().any(|o| o.get(key.as_str()).is_some_and(|t| *t != own[key.as_str()]));
+            (key, kind.filter(|_| differs))
+        })
+        .collect()
+}
+
 /// The fields a record of type `fields` always carries, each with the kind to test where one test
 /// tells it.
 fn shape(fields: &Fields) -> Vec<(&String, Option<Type>)> {
@@ -119,7 +131,9 @@ pub(super) fn member_test(scrut_ty: &Type, target: &Type, named_defs: &[(String,
         return None;
     }
     let wanted = resolve_object_fields(target, named_defs).filter(|f| !f.is_empty())?;
-    let wanted_shape = shape(wanted);
+    let records: Vec<&Fields> =
+        scrut.iter().filter_map(|m| if let Type::Object { fields, .. } = m { Some(fields) } else { None }).collect();
+    let wanted_shape = telling(shape(wanted), wanted, &records);
     let others = (|| {
         if holds_literal(target, named_defs, &mut Vec::new()) {
             return None;
@@ -137,13 +151,15 @@ pub(super) fn member_test(scrut_ty: &Type, target: &Type, named_defs: &[(String,
                     {
                         continue;
                     }
-                    let other = if literal { tagged_shape(fields) } else { shape(fields) };
+                    let other = if literal { tagged_shape(fields) } else { telling(shape(fields), fields, &[wanted]) };
                     // Every value shaped like `wanted` would look like this member too.
                     let implied = |(key, kind): &(&String, Option<Type>)| wanted_shape.iter().any(|(k, held)| k == key && (kind.is_none() || kind == held));
-                    if other.iter().all(implied) {
+                    // The test of `wanted`'s fields has already passed for the implied ones.
+                    let rest: Vec<_> = other.into_iter().filter(|field| !implied(field)).collect();
+                    if rest.is_empty() {
                         return None;
                     }
-                    others.push(pattern(&other));
+                    others.push(pattern(&rest));
                 }
                 Type::Null | Type::Bool | Type::Str | Type::StrLit(_) | Type::IntLit(_) | Type::Array(_) | Type::FixedArray(_) => {}
                 other if other.is_numeric() => {}
@@ -152,7 +168,19 @@ pub(super) fn member_test(scrut_ty: &Type, target: &Type, named_defs: &[(String,
         }
         Some(others)
     })();
-    Some(MemberTest { keys: wanted.keys().cloned().collect(), wanted: pattern(&wanted_shape), others })
+    // A walk changes nothing under a field `wanted` declares a scalar. A tagged member can hold
+    // another type there (#1310).
+    let tagged = scrut.iter().any(|m| holds_literal(m, named_defs, &mut Vec::new()));
+    let scalar = |t: &Type| t.is_numeric() || matches!(t, Type::Bool | Type::Str | Type::Null);
+    let keys = wanted.iter().filter(|(_, t)| tagged || !scalar(t)).map(|(key, _)| key.clone()).collect();
+    // A field every record member requires is there, so only its kind can be in question. One test
+    // stays, to refuse the members that are not records.
+    let guaranteed = |key: &str| records.iter().all(|fields| fields.get(key).is_some_and(|t| !admits_absence(t)));
+    let mut tested: Vec<_> = wanted_shape.iter().filter(|(key, kind)| kind.is_some() || !guaranteed(key)).cloned().collect();
+    if tested.is_empty() {
+        tested.extend(wanted_shape.first().cloned());
+    }
+    Some(MemberTest { keys, wanted: pattern(&tested), others })
 }
 
 fn shallow(test: &TypedPattern, scrut: Temp, scrut_ty: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
