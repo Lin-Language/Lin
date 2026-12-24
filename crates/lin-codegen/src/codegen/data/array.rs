@@ -577,6 +577,7 @@ impl<'ctx> Codegen<'ctx> {
             // would deref the box header as the inner handle.
             Type::TypeVar(_) | Type::Union(_) | Type::Promise(_) | Type::Shared(_) | Type::Stream(_) | Type::Opaque(..) =>
                 self.push_tagged_val(arr, val, val_ty),
+            Type::Named(_) => self.push_tagged_val(arr, val, val_ty),
             _ => {
                 let tag_val = Self::type_tag(val_ty);
                 let tag = i8_ty.const_int(tag_val as u64, false);
