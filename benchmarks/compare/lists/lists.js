@@ -1,4 +1,5 @@
-// lists.js — everyday list and iteration operations over numbers, strings and records.
+// lists.js — everyday list and iteration operations over numbers, strings and records,
+// and in-place edits of lists.
 // Prints "RESULT=<int>". See lists.lin for the definition. All intermediates are < 2^53.
 const REPS = 570;
 const SHORTS = 1000;
@@ -8,6 +9,10 @@ const ROUNDS = 88;
 const PARTICLES = 50000;
 const PRODUCTS = 20000;
 const SHORT_RECORDS = 1000;
+const EDIT_REPS = 100;
+const EDITS = 4;
+const SORTED = 1000;
+const QUEUE = 3000;
 const SYLLABLES = ["ka", "lo", "mi", "ne", "ru", "sa", "ti", "vo"];
 
 let state = 4321;
@@ -293,6 +298,99 @@ const labels = (rows, salt) => {
   return text.length * 100 + text.charCodeAt(salt % text.length);
 };
 
+// Stacks, edits by index and queues
+
+const brackets = (xs, salt) => {
+  const open = [];
+  let matched = 0;
+  let unmatched = 0;
+  for (const x of xs) {
+    const token = (x + salt) % 6;
+    if (token < 3) open.push(token);
+    else if (open.pop() === token - 3) matched++;
+    else unmatched++;
+  }
+  return matched * 10000 + open.length * 100 + unmatched;
+};
+
+const undo = (xs, salt) => {
+  const history = [];
+  let total = 0;
+  for (const x of xs) {
+    if ((x + salt) % 4 === 0) {
+      const last = history.pop();
+      if (last !== undefined) total -= last;
+    } else {
+      history.push(x);
+      total += x;
+    }
+  }
+  const top = history.pop() ?? 0;
+  return (total + top * 7 + history.length) % 1000003;
+};
+
+// Removes and reinserts EDITS items by index, then drops one.
+const editList = (work, salt, bump) => {
+  for (let k = 0; k < EDITS; k++) {
+    const [item] = work.splice((salt + k * 5) % work.length, 1);
+    work.splice((salt * 3 + k * 7) % work.length, 0, bump(item, k));
+  }
+  work.splice(salt % work.length, 1);
+  return work;
+};
+
+const same = (item) => item;
+
+const editNumbers = (xs, salt) => {
+  const work = editList(xs.slice(), salt, (item, k) => item + k);
+  return work[0] + work[salt % work.length] * 3 + work[work.length >> 1] * 7;
+};
+
+const editWords = (ws, salt) => {
+  const work = editList(ws.slice(), salt, same);
+  return (
+    work[0].charCodeAt(1) +
+    work[salt % work.length].charCodeAt(3) * 128 +
+    work[work.length >> 1].charCodeAt(5) * 16384
+  );
+};
+
+const editParticles = (rows, salt) => {
+  const work = editList(rows.slice(), salt, same);
+  const at = salt % work.length;
+  return (work[0].id + work[at].x * 3 + work[work.length >> 1].id * 7) % 1000003;
+};
+
+const lowerBound = (xs, item) => {
+  let lo = 0;
+  let hi = xs.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] < item) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
+};
+
+const sortedInsert = (xs, salt) => {
+  const sorted = [];
+  for (let i = 0; i < SORTED; i++) {
+    const item = (xs[i] * 7 + salt + i) % 10000;
+    sorted.splice(lowerBound(sorted, item), 0, item);
+  }
+  return sorted[0] + sorted[SORTED / 2] * 3 + sorted[salt % SORTED] * 7 + sorted[SORTED - 1] * 11;
+};
+
+const drain = (xs, salt) => {
+  const queue = xs.slice(salt, salt + QUEUE);
+  let acc = 0;
+  for (let i = 0; i < QUEUE; i++) {
+    const item = queue.shift();
+    acc = (acc + item * ((i % 7) + 1)) % 1000003;
+  }
+  return acc;
+};
+
 const shorts = Array.from({ length: SHORTS }, () => {
   const n = 8 + draw(9);
   return Array.from({ length: n }, () => draw(1000));
@@ -371,6 +469,19 @@ for (let r = 0; r < ROUNDS; r++) {
   check = mix(check, searchProducts(productsByPrice, salt));
   check = mix(check, byCategory(products, salt));
   check = mix(check, labels(productsByPrice, salt));
+}
+
+const shortWords = Array.from({ length: SHORTS }, (_, g) => words.slice(g, g + 8 + (g % 9)));
+for (let r = 0; r < EDIT_REPS; r++) {
+  const salt = draw(1000);
+
+  check = shorts.reduce((h, xs) => mix(h, brackets(xs, salt)), check);
+  check = mix(check, undo(numbers, salt));
+  check = shorts.reduce((h, xs) => mix(h, editNumbers(xs, salt)), check);
+  check = shortWords.reduce((h, ws) => mix(h, editWords(ws, salt)), check);
+  check = shortParticles.reduce((h, rows) => mix(h, editParticles(rows, salt)), check);
+  check = mix(check, sortedInsert(numbers, salt));
+  check = mix(check, drain(numbers, salt));
 }
 
 console.log(`RESULT=${check}`);

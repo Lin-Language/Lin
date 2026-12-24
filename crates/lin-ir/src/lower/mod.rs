@@ -1802,12 +1802,6 @@ impl FuncBuilder {
         dst
     }
 
-    /// Is `t` a freshly materialised constant (a `Null` literal)? A value that is not (a parameter, a slot read) carries its
-    /// own count in the exact ownership model.
-    fn is_const_def(&self, t: Temp) -> bool {
-        self.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Const { dst, .. } if *dst == t))
-    }
-
     /// Snapshot the plain SSA var-slot → (temp, type) bindings before lowering a branch. Excludes
     /// heap-cell slots (their `slots` entry is a stable cell pointer — reassignment goes through
     /// the cell, not by rebinding the slot) and global var slots (read/written through the module

@@ -5859,7 +5859,10 @@ values are unaffected by the `start` record, so the schema version is unchanged.
 **Runtime faults and crashes.** Each test body runs inside a fault boundary (the same one
 `async` thunks use). A runtime fault in a body (array index out of bounds, division by zero, a
 non-exhaustive `match`, ...) fails only that test: it is reported with its name and the fault
-message as `runtime fault: <message>`, and the remaining tests still run. If the test binary is
+message as `runtime fault: <message>`, and the remaining tests still run. What the stopped test held
+(its values, and any stream among them) is released when the test process ends, not before; a
+`withLock` lock the fault passed through is released at once. A socket or other descriptor number is
+never closed for you, fault or not. If the test binary is
 killed by a signal (a segfault, an abort), `lin test` reports it, naming the signal and, from the
 last `start` marker, the test that was running:
 
