@@ -3374,6 +3374,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 Type::Object { .. } if Type::sealed_fields(&obj_ty).is_none() => {
                     crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty)
                 }
+                // A container known only at run time holds boxes, whatever it turns out to be.
+                Type::TypeVar(_) | Type::Union(_) if !crate::repr::sum_type_eligible(&obj_ty) && !is_nullable_sum(&obj_ty) => {
+                    crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty)
+                }
                 _ => false,
             };
             let orig_val = (val_temp, val_ty.clone());

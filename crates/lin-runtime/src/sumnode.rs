@@ -215,6 +215,11 @@ unsafe fn projector_of(node: *const u8) -> Option<unsafe extern "C-unwind" fn(*m
     }
 }
 
+/// Whether `node` is of the sum type `projector` builds.
+pub(crate) unsafe fn is_projected_by(node: *const u8, projector: *const u8) -> bool {
+    projector_of(node).is_some_and(|f| f as usize == projector as usize)
+}
+
 /// Write a field that has no in-place slot writer (the discriminant, a sum-typed child, a field the
 /// variant table does not describe) by rebuilding the node: materialise it to a map, set the key,
 /// project the map back to a node, and move the result over `node`. A write that leaves the value

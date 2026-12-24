@@ -6138,3 +6138,93 @@ print("${{toString(s)}} ${{toString(opt)}} ${{toString(h)}}")
         assert!(stderr.contains("Runtime error"), "{value}: {stderr}");
     }
 }
+
+#[test]
+fn test_a_sum_field_takes_a_value_of_its_sum_written_dynamically() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "s": String }
+type C = { "k": "c", "n": Int32 }
+type S = A | B
+type Wider = B | C
+type R = { "f": S }
+"#;
+    let out = run(&format!(
+        r#"{prelude}val put = <T>(x: T): Null =>
+  var y = x
+  y["f"] = {{ "k": "b", "s": "lit" }}
+  return null
+val viaAny = (x: AnyVal, v: AnyVal): Null =>
+  x["f"] = v
+  return null
+val byKey = (x: AnyVal, k: String, v: S): Null =>
+  x[k] = v
+  return null
+val r: R = {{ "f": {{ "k": "a", "n": 1 }} }}
+put(r)
+print(toString(r))
+viaAny(r, {{ "k": "a", "n": 2 }})
+print(toString(r))
+val s: S = {{ "k": "b", "s": "node" }}
+viaAny(r, s)
+print(toString(r))
+val t: S = {{ "k": "a", "n": 3 }}
+byKey(r, "f", t)
+print(toString(r))
+val w: Wider = {{ "k": "b", "s": "wider" }}
+viaAny(r, w)
+print(toString(r))
+"#
+    ));
+    assert_eq!(
+        out,
+        [
+            "{\"f\": {\"k\": \"b\", \"s\": \"lit\"}}",
+            "{\"f\": {\"k\": \"a\", \"n\": 2}}",
+            "{\"f\": {\"k\": \"b\", \"s\": \"node\"}}",
+            "{\"f\": {\"k\": \"a\", \"n\": 3}}",
+            "{\"f\": {\"k\": \"b\", \"s\": \"wider\"}}",
+        ]
+    );
+    for value in ["null", "1", "{ \"k\": \"c\", \"n\": 1 }", "{ \"k\": \"a\", \"n\": \"x\" }"] {
+        let stderr = run_expect_err(&format!(
+            "{prelude}val viaAny = (x: AnyVal, v: AnyVal): Null =>\n  x[\"f\"] = v\n  return null\nval r: R = {{ \"f\": {{ \"k\": \"a\", \"n\": 1 }} }}\nviaAny(r, {value})\nprint(toString(r))\n"
+        ));
+        assert!(stderr.contains("Runtime error") || stderr.contains("Type error"), "{value}: {stderr}");
+    }
+}
+
+#[test]
+fn test_a_typed_sum_written_into_a_dynamic_container_is_boxed() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "s": String }
+type S = A | B
+type R = { "l": S[], "n": S[][], "m": { String: S }, "t": [S, Int32] }
+val viaAny = (x: AnyVal, w: S): Null =>
+  x["l"][0] = w
+  x["n"][0][0] = w
+  x["m"]["x"] = w
+  x["t"][0] = w
+  return null
+val viaT = <T>(x: T, w: S | Null): Null =>
+  var y = x
+  y["l"][0] = w
+  y["n"][0][0] = w
+  y["m"]["x"] = w
+  y["t"][0] = w
+  return null
+val mk = (): R => { "l": [{ "k": "a", "n": 1 }], "n": [[{ "k": "a", "n": 2 }]], "m": { "x": { "k": "a", "n": 3 } }, "t": [{ "k": "a", "n": 4 }, 5] }
+val w: S = { "k": "b", "s": "w" }
+val a = mk()
+viaAny(a, w)
+print(toString(a))
+val b = mk()
+viaT(b, w)
+print(toString(b))
+"#);
+    let written = "{\"l\": [{\"k\": \"b\", \"s\": \"w\"}], \"n\": [[{\"k\": \"b\", \"s\": \"w\"}]], \"m\": {\"x\": {\"k\": \"b\", \"s\": \"w\"}}, \"t\": [{\"k\": \"b\", \"s\": \"w\"}, 5]}";
+    assert_eq!(out, [written, written]);
+}
