@@ -988,6 +988,12 @@ A function used **as a value** (stored in a record or array, returned, passed to
 given a function-type annotation) takes exactly its declared fields: a record with exactly those fields is shared,
 and a wider one is projected into a copy.
 
+A function may also be used as one that takes a narrower record or sum than its own: each call through that type
+passes a copy. Where the function is known and writes that parameter, the binding (a `val` or `var`, an assignment,
+a field, an element, a `return` or an argument) is a compile error, as the call would be. A function that cannot be
+traced there (one received as a parameter, read out of a record or list, or chosen at run time from a `var`) is
+accepted: its writes reach the copy, so the caller's value is unchanged.
+
 The parameter and a *different* record cannot be mixed where a write might follow, because the result would be
 a copy and the write would not reach the caller. These are compile errors with their own help text:
 
