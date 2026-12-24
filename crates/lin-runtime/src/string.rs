@@ -3932,8 +3932,6 @@ mod json_quote_tests {
         out
     }
 
-    /// Every ASCII byte and characters of each width, at every offset of texts either side of the short
-    /// path, of one block and of two, with a second byte to escape further on.
     #[test]
     fn writes_a_plain_key_of_any_length() {
         for len in 0..=SHORT_STRING * 3 {
@@ -3947,6 +3945,8 @@ mod json_quote_tests {
         }
     }
 
+    /// Every ASCII byte and characters of each width, at every offset of texts either side of the short
+    /// path, of one block and of two, with a second byte to escape further on.
     #[test]
     fn agrees_with_escaping_byte_by_byte() {
         let specials: Vec<String> = (0u8..0x80)
