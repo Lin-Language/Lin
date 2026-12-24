@@ -188,6 +188,8 @@ pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conforme
     if !matches!(value.tag, TAG_ARRAY | TAG_MAP | TAG_RECORD) {
         return conform_level(shape, value);
     }
+    // One store is one conversion, however many parts of it convert.
+    let _copies = crate::decode::CopiesScope::start();
     crate::deep::walk(|| conform_level(shape, value))
 }
 
@@ -215,8 +217,10 @@ unsafe fn conform_level(shape: *const Shape, value: &TaggedVal) -> Conformed {
             return Ok(None);
         }
         // A recursive type has no nested shape to convert by, so the descriptor converts the value.
-        let Some(converted) = crate::decode::with_whole_floats_converted(value, shape.schema) else {
-            return Err(Misfit::Value(None));
+        let converted = match crate::decode::with_whole_floats_converted(value, shape.schema) {
+            Ok(Some(converted)) => converted,
+            Ok(None) => return Err(Misfit::Value(None)),
+            Err(wrong) => return Err(Misfit::Value(Some(wrong))),
         };
         let taken = *(converted as *const TaggedVal);
         lin_tagged_free_box(converted);
@@ -637,8 +641,16 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
         }
         return Ok(Some(owned));
     }
-    if is_record_array(arr) {
-        return Ok(None);
+    let packed_records = is_record_array(arr);
+    if packed_records {
+        let held = (*arr).elem_named_desc;
+        if !held.is_null() && (held == element_shape.record || held == element_shape.own) {
+            return Ok(None);
+        }
+        // A list of records of another layout is shared as it is when every value in it can be read.
+        if !element_shape.record.is_null() && records_read_as(arr, element_shape.record)? {
+            return Ok(None);
+        }
     }
     let mut changes = Vec::new();
     for i in 0..len {
@@ -646,6 +658,9 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
         if let Some(new) = conform(shape, &value.0)? {
             changes.push((i, new));
         }
+    }
+    if packed_records && changes.is_empty() {
+        return Ok(None);
     }
     // A packed buffer where a tagged list is expected could not take the other values the type
     // allows, so it is copied too.
@@ -817,6 +832,54 @@ unsafe fn record_fits(source: *const u8, desc: *const u8) -> Result<bool, Misfit
         lin_tagged_release(field);
     });
     verdict
+}
+
+/// Whether every field a `desc` record reads is in the record `source` as a value of its type, so
+/// that `source` can be shared whatever its layout and whatever else it holds.
+unsafe fn reads_as(source: *const u8, desc: *const u8) -> Result<bool, Misfit> {
+    use lin_common::tags::NKIND_SEALED;
+    if *(source.add(16) as *const *const u8) == desc {
+        return Ok(true);
+    }
+    let Some(_open) = crate::deep::open(source as usize, desc as usize) else {
+        return Ok(true);
+    };
+    let mut verdict = Ok(true);
+    crate::sealed::record_walk_fields(desc, |name, _, nkind, nested| {
+        if !matches!(verdict, Ok(true)) {
+            return;
+        }
+        let (declared, field) = crate::sealed::record_get_field_found(source, name);
+        if !declared {
+            verdict = Ok(false);
+            return;
+        }
+        let null = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+        let value = if field.is_null() { &null } else { &*(field as *const TaggedVal) };
+        let read = if nkind == NKIND_SEALED && value.tag == TAG_RECORD && !nested.is_null() {
+            reads_as(value.payload as *const u8, nested)
+        } else {
+            conform_row(desc, name, nkind, nested, value).map(|converted| converted.is_none())
+        };
+        verdict = read.map_err(|e| match e {
+            Misfit::Value(detail) | Misfit::Field(_, detail) => {
+                Misfit::Field(String::from_utf8_lossy(name).into_owned(), detail)
+            }
+        });
+        lin_tagged_release(field);
+    });
+    verdict
+}
+
+/// [`reads_as`] for every record of the record list `arr`.
+unsafe fn records_read_as(arr: *const LinArray, desc: *const u8) -> Result<bool, Misfit> {
+    for i in 0..(*arr).len as i64 {
+        let value = element(arr, i);
+        if value.0.tag != TAG_RECORD || !reads_as(value.0.payload as *const u8, desc)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// [`record_fits`] for every record of the record list `arr`.

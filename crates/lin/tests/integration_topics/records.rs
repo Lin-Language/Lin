@@ -16345,3 +16345,98 @@ if m is R then
 "#);
     assert_eq!(out, vec!["null", "5"]);
 }
+
+/// #1355: a packed record list written through `AnyVal` into a list whose element type is not a
+/// plain record is held to that type, as one written into a `P[]` is.
+#[test]
+fn test_a_packed_record_list_is_checked_against_any_element_type() {
+    let program = |slot: &str, value: &str| {
+        format!(
+            r#"import {{ print }} from "std/io"
+type P = {{ "a": Int32 }}
+type R = {{ "a": Int32, "kids": R[] }}
+type Q = {{ "a": Float64, "kids": Q[] }}
+type H = {{ "k": {slot} }}
+val put = (x: AnyVal, v: AnyVal): Null => x["k"] = v
+val h: H = {{ "k": [] }}
+val q: Q = {{ "a": {value}, "kids": [] }}
+q["kids"] = [q]
+val qs: Q[] = [q]
+put(h, qs)
+val x = h["k"][0]
+if x is P then print(x["a"])
+"#
+        )
+    };
+    for slot in ["R[]", "(R | Null)[]", "(P | Null)[]", "(P | Int32)[]"] {
+        let fault = run_expecting_fault(&program(slot, "4.5"));
+        assert!(fault.contains("not of the field's type"), "{slot}: {fault}");
+    }
+    for slot in ["(P | Null)[]", "(P | Int32)[]"] {
+        let held = program(slot, "4.0").replace("q[\"kids\"] = [q]\n", "");
+        assert_eq!(run(&held), vec!["4"], "{slot}");
+    }
+}
+
+/// #1355: a record list whose values the slot's type can all read stays the one list, however its
+/// records are laid out.
+#[test]
+fn test_a_wider_record_list_that_fits_stays_shared() {
+    for slot in ["(P | Null)[]", "(P | Int32)[]"] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+type P = {{ "n": Int32 }}
+type W = {{ "a": String, "n": Int32 }}
+type H = {{ "k": {slot} }}
+val put = (x: AnyVal, v: AnyVal): Null => x["k"] = v
+val w: W = {{ "a": "first", "n": 7 }}
+val ws: W[] = [w]
+val h: H = {{ "k": [] }}
+put(h, ws)
+val x = h["k"][0]
+if x is P then print(x["n"])
+w["n"] = 8
+print(h)
+"#
+        );
+        assert_eq!(run(&src), vec!["7", r#"{"k": [{"a": "first", "n": 8}]}"#], "{slot}");
+        run_asan_case(&src, true, true);
+    }
+}
+
+/// #1311: converting whole floats for a recursive slot converts a shared value once, so it stays
+/// shared, and a value that holds itself still does.
+#[test]
+fn test_converting_for_a_recursive_slot_keeps_sharing_and_cycles() {
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type R = { "a": Int32, "kids": R[] }
+val put = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val poke = (x: AnyVal): Null => x["kids"][0]["kids"][0]["a"] = 9
+val peek = (x: AnyVal): AnyVal => x["kids"][1]["kids"][0]["a"]
+
+val shared: R = { "a": 0, "kids": [] }
+val child: AnyVal = { "a": 4.0, "kids": [] }
+val p: AnyVal = { "a": 1, "kids": [child] }
+val q: AnyVal = { "a": 2, "kids": [child] }
+put(shared, [p, q])
+poke(shared)
+print(peek(shared))
+
+val deep: R = { "a": 0, "kids": [] }
+var tree: AnyVal = { "a": 4.0, "kids": [] }
+range(0, 40).for(i => tree = { "a": 4.0, "kids": [tree, tree] })
+put(deep, [tree])
+print("stored")
+
+val cyclic: R = { "a": 0, "kids": [] }
+val node: AnyVal = { "a": 4.0, "kids": [] }
+node["kids"] = [node]
+put(cyclic, [node])
+val set = (x: AnyVal): Null => x["kids"][0]["kids"][0]["kids"][0]["a"] = 7
+set(cyclic)
+val get = (x: AnyVal): AnyVal => x["kids"][0]["a"]
+print(get(cyclic))
+"#;
+    assert_eq!(run(src), vec!["9", "stored", "7"]);
+}
