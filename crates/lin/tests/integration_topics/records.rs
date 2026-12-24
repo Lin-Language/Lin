@@ -14345,3 +14345,49 @@ print(zip({ "address": null }))
     let body = ir_function(&ir, "zip");
     assert!(!body.contains("rcret") && !body.contains("srel_"), "an intermediate record was counted:\n{body}");
 }
+
+// #1255: a record field takes a whole float into an integer field where an `AnyVal` is converted.
+#[test]
+fn test_whole_floats_in_a_converted_anyval_record_list_are_integers() {
+    let out = run(r#"
+import { print } from "std/io"
+type T = { "f": Int32, "g": UInt8, "h": Int64 }
+type In = { "t": T }
+val v: AnyVal = { "f": 7.0, "g": 200.0, "h": -5.0 }
+val a: AnyVal = [v]
+val u: T[] = a
+print("${u[0]["f"] + 1} ${u}")
+val n: AnyVal = [{ "t": v }]
+val ins: In[] = n
+print(ins)
+print(a)
+type R = { "a": Int32, "kids": R[] }
+val rr: AnyVal = [{ "a": 4.0, "kids": [{ "a": 5.0, "kids": [] }] }]
+val rs: R[] = rr
+print(rs[0]["kids"][0]["a"] + 1)
+print(rs)
+"#);
+    assert_eq!(out, vec![
+        r#"8 [{"f": 7, "g": 200, "h": -5}]"#,
+        r#"[{"t": {"f": 7, "g": 200, "h": -5}}]"#,
+        r#"[{"f": 7.0, "g": 200.0, "h": -5.0}]"#,
+        "6",
+        r#"[{"a": 4, "kids": [{"a": 5, "kids": []}]}]"#,
+    ]);
+}
+
+// #1311: a slot of a self-referencing type converts what is stored into it through `AnyVal`, as
+// other slots do.
+#[test]
+fn test_a_whole_float_written_through_anyval_into_a_recursive_slot_is_converted() {
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "a": Int32, "kids": R[] }
+val put = (x: AnyVal): Null => x["kids"] = [{ "a": 4.0, "kids": [] }]
+val z: R = { "a": 1, "kids": [] }
+put(z)
+print(z["kids"][0]["a"] + 1)
+print(z)
+"#);
+    assert_eq!(out, vec!["5", r#"{"a": 1, "kids": [{"a": 4, "kids": []}]}"#]);
+}

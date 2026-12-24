@@ -18,7 +18,7 @@ use crate::tagged::*;
 pub(crate) struct Owned(pub(crate) TaggedVal);
 
 impl Owned {
-    fn new(tag: u8, payload: u64) -> Owned {
+    pub(crate) fn new(tag: u8, payload: u64) -> Owned {
         Owned(TaggedVal { tag, _pad: [0; 7], payload })
     }
 

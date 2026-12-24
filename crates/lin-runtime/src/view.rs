@@ -455,6 +455,15 @@ pub unsafe extern "C-unwind" fn lin_list_convert(value: *const u8, target: *cons
     if held.is_null() || target.is_null() || (*held).tag != TAG_ARRAY || (*held).payload == 0 || (*target).list.is_null() {
         return lin_tagged_clone(value);
     }
+    if crate::decode::take_whole_float() {
+        if let Some(converted) = integral(&*held, target, 0) {
+            let converted = converted.take();
+            let boxed = alloc_tagged(converted.tag, converted.payload);
+            let out = lin_list_convert(boxed, target);
+            lin_tagged_release(boxed as *mut u8);
+            return out;
+        }
+    }
     let arr = (*held).payload as *mut LinArray;
     let element = (*target).list;
     let fits = match (*arr).elem_tag {
@@ -486,6 +495,80 @@ pub unsafe extern "C-unwind" fn lin_list_convert(value: *const u8, target: *cons
         });
     }
     copy_list(arr, |v| unsafe { narrow_containers(v, element, 1) })
+}
+
+unsafe fn shallow_map(map: *mut LinMap) -> *mut LinMap {
+    let copy = crate::map::lin_map_alloc_like(map);
+    crate::map::lin_map_merge(copy, map);
+    copy
+}
+
+/// `value`, checked to be of `shape`, with every whole float that stands where an integer is wanted
+/// made one: a copy of each list and map on the way to such a float, or `None` when there is none.
+unsafe fn integral(value: &TaggedVal, shape: *const Shape, depth: u32) -> Option<crate::shape::Owned> {
+    if shape.is_null() || depth > MAX_DEPTH {
+        return None;
+    }
+    let shape = &*shape;
+    match value.tag {
+        TAG_FLOAT32 | TAG_FLOAT64 if shape.number != 0 => crate::shape::conform(shape, value).ok().flatten(),
+        TAG_ARRAY if !shape.list.is_null() && (*(value.payload as *const LinArray)).elem_tag == 0xFF => {
+            let arr = value.payload as *const LinArray;
+            let slot = |i: usize| &*((*arr).data.add(i) as *const TaggedVal);
+            let changes: Vec<_> = (0..(*arr).len as usize)
+                .filter_map(|i| integral(slot(i), shape.list, depth + 1).map(|new| (i, new)))
+                .collect();
+            if changes.is_empty() {
+                return None;
+            }
+            let out = lin_array_alloc((*arr).len.max(4));
+            let mut changes = changes.into_iter().peekable();
+            for i in 0..(*arr).len as usize {
+                let new = changes.next_if(|(at, _)| *at == i);
+                let element = new.as_ref().map_or(slot(i), |(_, new)| &new.0);
+                lin_push_dyn(out, element);
+            }
+            Some(crate::shape::Owned::new(TAG_ARRAY, out as u64))
+        }
+        TAG_MAP if !shape.record.is_null() => {
+            let map = value.payload as *mut LinMap;
+            let mut changes = Vec::new();
+            crate::sealed::record_walk_fields(shape.record, |name, _, nkind, nested| {
+                let key = crate::sealed::field_name_key(name);
+                let found = crate::map::lin_map_get(map, key);
+                if found.is_null() {
+                    return;
+                }
+                let field = std::ptr::read(found);
+                let new = match nkind {
+                    NKIND_INT8 | NKIND_INT16 | NKIND_INT32 | NKIND_INT64 | NKIND_UINT8 | NKIND_UINT16 | NKIND_UINT32 | NKIND_UINT64
+                        if matches!(field.tag, TAG_FLOAT32 | TAG_FLOAT64) =>
+                    {
+                        crate::shape::conform_field(nkind, nested, &field).ok().flatten()
+                    }
+                    NKIND_SEALED => {
+                        let mut inner = *shape;
+                        inner.record = nested;
+                        integral(&field, &inner, depth + 1)
+                    }
+                    NKIND_ARRAY | NKIND_TAGGED => integral(&field, nested as *const Shape, depth + 1),
+                    _ => None,
+                };
+                if let Some(new) = new {
+                    changes.push((key, new));
+                }
+            });
+            if changes.is_empty() {
+                return None;
+            }
+            let out = shallow_map(map);
+            for (key, new) in &changes {
+                crate::map::map_store(out, *key, &new.0);
+            }
+            Some(crate::shape::Owned::new(TAG_MAP, out as u64))
+        }
+        _ => None,
+    }
 }
 
 /// Make every whole float of `value`, a copy of a record held as a map, an integer where the record

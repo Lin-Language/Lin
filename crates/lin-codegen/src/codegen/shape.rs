@@ -87,6 +87,12 @@ impl<'ctx> Codegen<'ctx> {
                         }
                     }
                 }
+                Type::Named(name) if Type::named_record_fields(name).is_some() => {
+                    accepts |= bits::OBJECT;
+                    records += 1;
+                    let fields = Type::named_record_fields(name).unwrap();
+                    record = self.sealed_named_descriptor(&fields);
+                }
                 Type::Function { .. } => accepts |= bits::FUNCTION,
                 Type::TypeVar(_) => return None,
                 _ => return Some(self.undescribed_shape(ty, true)),
