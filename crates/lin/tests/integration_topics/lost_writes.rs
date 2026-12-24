@@ -1096,3 +1096,29 @@ print(l)
     let expected = format!(r#"[{{"t": {{"type": "node", "f0": {v2}, "f1": {{"k0": {leaf}}}, "f2": 1, "n": 7}}}}]"#);
     assert_eq!(run(program), vec![expected], "{program}");
 }
+
+#[test]
+fn a_concat_bound_to_a_list_of_other_field_types_leaves_the_source() {
+    let families = [
+        ("type S = { \"k\": \"a\", \"v\": Int32 }\ntype T = { \"k\": \"a\", \"v\": Int32 | String }", "{ \"k\": \"a\", \"v\": 5 }"),
+        (
+            "type S = { \"k\": \"a\", \"v\": Int32, \"one\": S | String | Null }\ntype T = { \"k\": \"a\", \"v\": Int32 | String, \"one\": T | String | Null }",
+            "{ \"k\": \"a\", \"v\": 5, \"one\": null }",
+        ),
+    ];
+    let binds = [
+        "val ws: T[] = xs.concat(xs)",
+        "val ts: T[] = []\nval ws: T[] = xs.concat(ts)",
+        "val ts: T[] = []\nval ws: T[] = ts.concat(xs)",
+        "val id = (l: T[]): T[] => l\nval ws = id(xs.concat(xs))",
+        "val h: { \"f\": T[] } = { \"f\": xs.concat(xs) }\nval ws = h[\"f\"]",
+    ];
+    for (types, leaf) in families {
+        for bind in binds {
+            let program = format!(
+                "import {{ print }} from \"std/io\"\nimport {{ concat }} from \"std/iter\"\n{types}\nval leaf: S = {leaf}\nval xs: S[] = [leaf]\n{bind}\nval w = ws[0]\nw[\"v\"] = \"text\"\nprint(\"${{ws[0][\"v\"]}} ${{leaf[\"v\"] + 1}} ${{xs[0][\"v\"] + 1}}\")\n"
+            );
+            assert_eq!(run(&program), vec!["text 6 6"], "{program}");
+        }
+    }
+}
