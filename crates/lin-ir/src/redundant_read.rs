@@ -735,6 +735,8 @@ fn intrinsic_may_mutate(intrinsic: &Intrinsic) -> bool {
             | Intrinsic::ObjectSet
             | Intrinsic::ObjectSetDyn
             | Intrinsic::ArraySetDyn
+            | Intrinsic::ListRemoveAt
+            | Intrinsic::ListMoveLast
             | Intrinsic::FlatArrayPush(_)
             | Intrinsic::FlatArrayWrite(_)
             | Intrinsic::FlatArraySetLen

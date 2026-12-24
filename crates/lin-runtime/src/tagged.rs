@@ -1625,9 +1625,9 @@ unsafe fn release_payload(tv: *const TaggedVal) {
         // KEEP-PACKED sum node in a record-field slot: dispatch to the SumNode self-release (reads
         // its own size from the header), NOT lin_object_release (which would read the SumNode's
         // offset-4 size as a LinObject len → type-confusion). The matching retain bumps offset-0 RC.
-        TAG_SUMNODE => crate::sumnode::lin_sumnode_release_self(payload as *mut u8),
+        TAG_SUMNODE => crate::deep::release(crate::deep::Release::SumNode(payload as *mut u8)),
         // Stage 6a: TAG_RECORD wraps a sealed-struct by-pointer (same header shape as a SumNode).
-        TAG_RECORD => crate::sealed::lin_sealed_release_self(payload as *mut u8),
+        TAG_RECORD => crate::deep::release(crate::deep::Release::Record(payload as *mut u8)),
         // A boxed function OWNS its closure reference, like a boxed string/array: `lin_tagged_clone`
         // retains it, so the owning release must drop it (#422). An alias box (`lin_box_function`
         // over a borrowed closure) is freed shell-only with `lin_tagged_free_box`, never here.
@@ -1736,8 +1736,8 @@ unsafe fn release_tagged_payload_cold(tv: &TaggedVal) {
         TAG_STR => crate::string::lin_string_release(payload as *mut crate::string::LinString),
         TAG_ARRAY => crate::array::lin_array_release(payload as *mut crate::array::LinArray),
         TAG_MAP => crate::map::lin_map_release(payload as *mut crate::map::LinMap),
-        TAG_SUMNODE => crate::sumnode::lin_sumnode_release_self(payload as *mut u8),
-        TAG_RECORD => crate::sealed::lin_sealed_release_self(payload as *mut u8),
+        TAG_SUMNODE => crate::deep::release(crate::deep::Release::SumNode(payload as *mut u8)),
+        TAG_RECORD => crate::deep::release(crate::deep::Release::Record(payload as *mut u8)),
         TAG_FUNCTION => crate::memory::lin_closure_release(payload as *mut u8),
         TAG_SHARED => crate::shared::lin_shared_release_box(payload as *const u8),
         TAG_PROMISE => crate::async_rt::lin_promise_release(payload as *const u8),

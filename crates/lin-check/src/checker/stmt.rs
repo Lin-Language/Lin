@@ -569,7 +569,7 @@ impl Checker {
                             if let Some(arg) = sort_key_fn_arg(path, &binding.name) {
                                 self.sort_key_slots.insert(slot, arg);
                             }
-                            if path == "std/array" && binding.name == "push" {
+                            if path == "std/array" && matches!(binding.name.as_str(), "push" | "insertAt") {
                                 self.std_push_slots.insert(slot);
                             }
                             import_slots.push(ImportSlot {
@@ -634,7 +634,7 @@ impl Checker {
                     if let Some(arg) = sort_key_fn_arg(path, &binding.name) {
                         self.sort_key_slots.insert(slot, arg);
                     }
-                    if path == "std/array" && binding.name == "push" {
+                    if path == "std/array" && matches!(binding.name.as_str(), "push" | "insertAt") {
                         self.std_push_slots.insert(slot);
                     }
                     if path.starts_with("std/") && !matches!(ty, Type::TypeVar(_)) {

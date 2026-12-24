@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { toString } from "std/string"
 import { frozen } from "std/async"
-import { indexOf, reverse, push, length, partition, zip, unique, chunk, compact, sort, sortBy, sum, product, min, max, minBy, maxBy, append, prepend, scan, groupBy, countBy, arrayAllocate, arrayAllocateFilled, set, at, slice, binarySearch, lowerBound, upperBound, bisectLeft, bisectRight, searchBy, insertSorted, countInRange, findIndex, findLast, findLastIndex, dedupBy } from "std/array"
+import { indexOf, reverse, push, length, partition, zip, unique, chunk, compact, sort, sortBy, sum, product, min, max, minBy, maxBy, append, prepend, scan, groupBy, countBy, arrayAllocate, arrayAllocateFilled, set, at, slice, binarySearch, lowerBound, upperBound, bisectLeft, bisectRight, searchBy, insertSorted, countInRange, findIndex, findLast, findLastIndex, dedupBy, pop, removeAt, insertAt } from "std/array"
 import { map, filter, reduce, find, some, every, flatMap, concat, range, for, take, drop, takeWhile, dropWhile, flatten, iterOf } from "std/iter"
 
 type UniqueRec = { "name": String, "score": Int32 }
@@ -2518,6 +2518,74 @@ val s = suite("std/array", [
     return [
       expect(a[0]).toBe(-7),
       expect(a[1]).toBe(3)
+    ]
+  ),
+
+  test("pop removes and returns the last element", () =>
+    val xs: String[] = ["a", "b"]
+    val first = xs.pop()
+    val second = xs.pop()
+    return [
+      expect(first).toBe("b"),
+      expect(second).toBe("a"),
+      expect(xs.pop()).toBe(null),
+      expect(xs).toBe([])
+    ]
+  ),
+
+  test("pop returns the element itself", () =>
+    val xs: SortPerson[] = [{ "first": "a", "last": "b", "active": true, "scores": [] }]
+    val held = xs[0]
+    val popped = xs.pop()
+    if popped != null then
+      popped["scores"].push(1)
+    return [
+      expect(held["scores"]).toBe([1])
+    ]
+  ),
+
+  test("removeAt closes the gap and counts a negative index from the end", () =>
+    val xs: Int32[] = [
+      1,
+      2,
+      3,
+      4,
+      5
+    ]
+    val middle = xs.removeAt(2)
+    val front = xs.removeAt(0)
+    val back = xs.removeAt(-2)
+    return [
+      expect([middle, front, back]).toBe([3, 1, 4]),
+      expect(xs).toBe([2, 5])
+    ]
+  ),
+
+  test("removeAt out of range leaves the list unchanged", () =>
+    val xs: Int32[] = [1, 2]
+    val empty: Int32[] = []
+    return [
+      expect([xs.removeAt(2), xs.removeAt(-3), empty.removeAt(0)]).toBe([null, null, null]),
+      expect(xs).toBe([1, 2])
+    ]
+  ),
+
+  test("insertAt puts the item before the index", () =>
+    val xs: Int32[] = [2, 4]
+    xs.insertAt(0, 1)
+    xs.insertAt(2, 3)
+    xs.insertAt(4, 6)
+    xs.insertAt(-1, 5)
+    return [
+      expect(xs).toBe([1, 2, 3, 4, 5, 6])
+    ]
+  ),
+
+  test("insertAt of one of the list's own elements", () =>
+    val xs: String[] = ["a", "b"]
+    xs.insertAt(0, xs[1])
+    return [
+      expect(xs).toBe(["b", "a", "b"])
     ]
   )
 ])

@@ -14991,6 +14991,198 @@ print(y)
     );
 }
 
+/// A chain of 200,000 untyped links, far more than a walk by recursion fits on one stack.
+const DEEP_CHAIN: &str = r#"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+type L = { "v": Int32, "next": L | Null }
+val build = (n: Int32): AnyVal =>
+  var c: AnyVal = { "v": 0, "next": null }
+  range(1, n).for(i =>
+    c = { "v": i, "next": c }
+  )
+  return c
+"#;
+
+/// #1313: dropping, writing, testing and converting a long chain do not overflow the stack.
+#[test]
+fn test_a_long_chain_is_dropped_written_tested_and_converted() {
+    let uses = [
+        ("val run = (): Null =>\n  val c = build(200000)\n  print(c[\"v\"])\n  return null\nrun()", "199999"),
+        (
+            "val put = (x: AnyVal): Null =>\n  x[\"next\"] = build(200000)\n  return null\nval l: L = { \"v\": 1, \"next\": null }\nput(l)\nprint(l[\"v\"])",
+            "1",
+        ),
+        ("val c = build(200000)\nif c is L then print(\"is\")", "is"),
+        ("val l = L.fromJson(build(200000))\nif l is L then print(l[\"v\"])", "199999"),
+        (
+            "type W = { \"v\": Int32, \"next\": AnyVal }\nval run = (): Null =>\n  var w: W = { \"v\": 0, \"next\": null }\n  range(1, 200000).for(i =>\n    w = { \"v\": i, \"next\": w }\n  )\n  print(w[\"v\"])\n  return null\nrun()",
+            "199999",
+        ),
+        (
+            "val run = (): Null =>\n  var c: AnyVal = []\n  range(1, 200000).for(i =>\n    c = [c]\n  )\n  return null\nrun()\nprint(\"dropped\")",
+            "dropped",
+        ),
+    ];
+    for (body, want) in uses {
+        assert_eq!(run(&format!("{DEEP_CHAIN}{body}\n")), [want], "{body}");
+    }
+}
+
+/// #1318: testing a value that holds itself ends.
+#[test]
+fn test_is_on_a_union_value_that_holds_itself_ends() {
+    let out = run(
+        r#"import { print } from "std/io"
+type A = { "n": Int32, "b": B | Null }
+type B = { "s": Int32, "a": A | Null }
+type Other = { "o": Int32 }
+val v1: B = { "s": 6, "a": null }
+val u: B | Other = v1
+v1["a"] = { "n": 1, "b": v1 }
+if u is B then print("is B")
+val w: AnyVal = v1
+if w is B then print("any is B")
+"#,
+    );
+    assert_eq!(out, ["is B", "any is B"]);
+}
+
+/// A copy of a map that holds itself cannot be made, so writing one into a record slot faults.
+#[test]
+fn test_a_map_that_holds_itself_is_not_copied_into_a_record() {
+    let err = run_expect_err(
+        r#"import { print } from "std/io"
+type L = { "v": Int32, "next": L | Null }
+val put = (x: AnyVal): Null =>
+  var c: AnyVal = { "v": 2, "next": null }
+  c["next"] = c
+  x["next"] = c
+  return null
+val l: L = { "v": 1, "next": null }
+put(l)
+print("stored")
+"#,
+    );
+    assert!(err.contains("contains itself") && !err.contains("stored\n"), "{err}");
+}
+
+/// A ring of `len` links, reached through `n - 1` more.
+const RING: &str = r#"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+import { async, await } from "std/async"
+type L = { "v": Int32, "next": L | Null }
+val ring = (n: Int32, len: Int32): AnyVal =>
+  val first: AnyVal = { "v": 0, "next": null }
+  var c = first
+  range(1, len).for(i =>
+    c = { "v": i, "next": c }
+  )
+  first["next"] = c
+  range(1, n).for(i =>
+    c = { "v": i, "next": c }
+  )
+  return c
+"#;
+
+#[test]
+fn test_a_ring_of_any_length_is_tested_and_refused_a_copy() {
+    for len in [1, 2, 13, 1000] {
+        let out = run(&format!(
+            r#"{RING}
+val c = ring(1, {len})
+if c is L then print("is")
+if L.fromJson(c) is L then print("decoded") else print("refused")
+"#
+        ));
+        assert_eq!(out, ["is", "refused"], "{len}");
+        let err = run_expect_err(&format!(
+            r#"{RING}
+val put = (x: AnyVal): Null =>
+  x["next"] = ring(1, {len})
+  return null
+val l: L = {{ "v": 1, "next": null }}
+put(l)
+"#
+        ));
+        assert!(err.contains("contains itself"), "{len}: {err}");
+    }
+}
+
+/// A fault raised many stacks into a walk reaches the async boundary with its message, and the next
+/// deep walk starts afresh.
+#[test]
+fn test_a_fault_deep_in_a_walk_is_caught_at_an_async_boundary() {
+    let out = run(&format!(
+        r#"{RING}
+val narrow = (c: AnyVal): Int32 =>
+  if c is L then
+    val l: L = c
+    return l["v"]
+  return 0
+val chain = (n: Int32): AnyVal =>
+  var c: AnyVal = {{ "v": 0, "next": null }}
+  range(1, n).for(i =>
+    c = {{ "v": i, "next": c }}
+  )
+  return c
+// A ring is never freed, so it is held where that is no leak.
+val held: AnyVal = ring(5000, 3)
+print(await(async(() => narrow(held))))
+print(narrow(chain(50000)))
+print(await(async(() => narrow(chain(50000)))))
+"#
+    ));
+    assert_eq!(
+        out,
+        [r#"{"type": "error", "message": "a value that contains itself cannot be copied into a record"}"#, "49999", "49999"]
+    );
+}
+
+#[test]
+fn test_a_fault_deep_in_a_walk_fails_one_std_test_case() {
+    let (passed, report) = run_test_human(&format!(
+        r#"{RING}
+import {{ expect, toBe, test, suite, run }} from "std/test"
+val narrow = (c: AnyVal): Int32 =>
+  if c is L then
+    val l: L = c
+    return l["v"]
+  return 0
+run([suite("deep", [
+  test("faults", () => return [expect(narrow(ring(5000, 3))).toBe(0)]),
+  test("after", () => return [expect(ring(5000, 3) is L).toBe(true)])
+])])
+"#
+    ));
+    assert!(!passed, "{report}");
+    assert!(report.contains("contains itself") && report.contains("1 failed, 1 passed"), "{report}");
+}
+
+/// With no address space left for another stack, a deep walk ends in a fault.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_no_memory_for_another_stack_is_a_fault() {
+    let fixture = write_test_fixture(&format!(
+        "{DEEP_CHAIN}val c = build(200000)\nif c is L then print(\"is\")\n"
+    ));
+    let bin = fixture.with_extension("bin");
+    // AddressSanitizer cannot start under an address-space limit.
+    let build = lin_cmd()
+        .env_remove("LIN_SANITIZE")
+        .args(["build", fixture.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(workspace_root())
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let out = Command::new("sh").args(["-c", "ulimit -v 100000; exec \"$0\""]).arg(&bin).output().unwrap();
+    let _ = fs::remove_file(&fixture);
+    let _ = fs::remove_file(&bin);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(1) && stderr.contains("out of memory for the stack"), "{:?} {stderr}", out.status);
+}
+
 /// A recursive record with a field no sealed record holds (`D[] | Null`) is a map, so a
 /// `D | Null` field elsewhere is not a record pointer, however the two are declared (#1308).
 #[test]
