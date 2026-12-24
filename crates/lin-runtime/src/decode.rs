@@ -284,6 +284,9 @@ unsafe fn validate_node(
                     if f.fract() != 0.0 || !f.is_finite() {
                         return Err(format!("expected an integer at {}, got a non-integral number", path));
                     }
+                    if cx.checking {
+                        WHOLE_FLOAT.with(|seen| seen.set(true));
+                    }
                     f as i128
                 }
                 _ => num_as_i128(tag, payload),
@@ -1609,6 +1612,16 @@ pub(crate) unsafe fn settle_deferred(matched: bool) {
     }
 }
 
+thread_local! {
+    static WHOLE_FLOAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last check of an `AnyVal` accepted a float where an integer is wanted, which the
+/// conversion that follows it has to make an integer.
+pub(crate) fn take_whole_float() -> bool {
+    WHOLE_FLOAT.with(|seen| seen.replace(false))
+}
+
 /// Fault unless the `AnyVal` in `value` has the shape of the descriptor `desc`, naming the path of
 /// the first part that does not. A value of the wrong kind altogether is left to the conversion's own
 /// check where it has one (`lin_anyval_expect`).
@@ -1621,6 +1634,7 @@ pub unsafe extern "C-unwind" fn lin_anyval_check(value: *const u8, desc: *const 
         return;
     }
     let cx = Cx { is_mode: false, in_map: false, strict_int: true, checking: true, plan: std::ptr::null_mut(), cyclic: false };
+    take_whole_float();
     let mut path = String::from("$");
     if let Err(problem) = validate(value, &desc, 0, &mut path, cx) {
         drop(path);

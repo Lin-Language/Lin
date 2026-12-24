@@ -10694,7 +10694,7 @@ val p: P = { "a": 1 }
 val v: AnyVal = p
 v["a"] = "one"
 "#);
-    assert!(kind.contains("record field `a`") && kind.contains("`T.fromJson(value)`"), "{kind}");
+    assert!(kind.contains("record field `a`") && kind.contains("it takes Int32, not a String"), "{kind}");
 }
 
 // A local bound to a nested record of a record parameter is the caller's record, also when the
@@ -15343,4 +15343,236 @@ if x is Node then
     print(d["m"])
 "#);
     assert_eq!(out, vec!["1", "a", "a"]);
+}
+
+// #1255: a record field takes a whole float into an integer field where an `AnyVal` is converted.
+#[test]
+fn test_whole_floats_in_a_converted_anyval_record_list_are_integers() {
+    let out = run(r#"
+import { print } from "std/io"
+type T = { "f": Int32, "g": UInt8, "h": Int64 }
+type In = { "t": T }
+val v: AnyVal = { "f": 7.0, "g": 200.0, "h": -5.0 }
+val a: AnyVal = [v]
+val u: T[] = a
+print("${u[0]["f"] + 1} ${u}")
+val n: AnyVal = [{ "t": v }]
+val ins: In[] = n
+print(ins)
+print(a)
+type R = { "a": Int32, "kids": R[] }
+val rr: AnyVal = [{ "a": 4.0, "kids": [{ "a": 5.0, "kids": [] }] }]
+val rs: R[] = rr
+print(rs[0]["kids"][0]["a"] + 1)
+print(rs)
+"#);
+    assert_eq!(out, vec![
+        r#"8 [{"f": 7, "g": 200, "h": -5}]"#,
+        r#"[{"t": {"f": 7, "g": 200, "h": -5}}]"#,
+        r#"[{"f": 7.0, "g": 200.0, "h": -5.0}]"#,
+        "6",
+        r#"[{"a": 4, "kids": [{"a": 5, "kids": []}]}]"#,
+    ]);
+}
+
+// #1285: a tuple position of a self-referencing record type converts what goes into it at every depth.
+#[test]
+fn test_a_self_referencing_record_put_into_a_tuple_position_is_converted_at_every_depth() {
+    let out = run(r#"
+import { print } from "std/io"
+type D = { "n": Int32, "x": String, "in": D | Null }
+type W = { "n": Int32, "in": W | Null }
+val d: D = { "n": 1, "x": "x", "in": { "n": 2, "x": "y", "in": null } }
+val a: [D, Int32] = [d, 1]
+val t: [W, Int32] = a
+val i = t[0]["in"]
+if i != null then
+  val s: W = i
+  s["in"] = { "n": 3, "in": null }
+  print(s)
+print(d)
+val mk = (v: D): [W, Int32] => [v, 2]
+print(mk(d)[0])
+val l: [W, Int32][] = [[d, 3]]
+print(l[0][0])
+d["in"] = d
+val cyc = mk(d)
+val c = cyc[0]["in"]
+if c != null then print(c["n"])
+d["in"] = null
+"#);
+    let w = r#"{"n": 1, "in": {"n": 2, "in": null}}"#;
+    assert_eq!(out, vec![
+        r#"{"n": 2, "in": {"n": 3, "in": null}}"#,
+        r#"{"n": 1, "x": "x", "in": {"n": 2, "x": "y", "in": null}}"#,
+        w,
+        w,
+        "1",
+    ]);
+}
+
+// Two records that differ only inside a nullable record field are two layouts.
+#[test]
+fn test_records_differing_only_inside_a_nullable_field_are_not_read_as_one() {
+    let out = run(r#"
+import { print } from "std/io"
+type P = { "x": String, "n": Int32 }
+type Q = { "n": Int32 }
+type H = { "p": P | Null }
+type G = { "p": Q | Null }
+val h: H = { "p": { "x": "z", "n": 5 } }
+val gs: [G, Int32] = [h, 1]
+val gp = gs[0]["p"]
+if gp != null then print(gp["n"])
+val g: G = h
+print(g)
+print(h)
+"#);
+    assert_eq!(out, vec!["5", r#"{"p": {"n": 5}}"#, r#"{"p": {"x": "z", "n": 5}}"#]);
+}
+
+/// A local function that captures calls itself directly from the adapter that fills a default, with
+/// its env as the first argument: a write to the default record must be seen (#1305).
+#[test]
+fn test_writing_a_record_default_of_a_capturing_local_function() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  val base: Int32 = 8
+  var step: Int32 = 100
+  val body = (a: Int32, p: { "k": Int32 } = { "k": 3 }): Int32 =>
+    p["k"] = p["k"] + base
+    return p["k"]
+  val other = (a: Int32, b: Int32 = base, p: { "k": Int32 } = { "k": 5 }): Int32 =>
+    p["k"] = p["k"] + b
+    return p["k"]
+  val count = (n: Int32, p: { "n": Int32 } = { "n": 0 }): Int32 =>
+    p["n"] = p["n"] + step
+    return if n == 0 then p["n"] else count(n - 1, p) + 0
+  print(body(1))
+  print(body(1))
+  print(other(1))
+  print(count(2))
+  val g = body
+  print(g(1))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["11", "11", "13", "300", "11"]);
+}
+
+/// The same direct call with a record that is only passed on: the caller's later read of it must see
+/// the write, not the value it read before (#1305).
+#[test]
+fn test_record_written_through_a_self_call_of_a_capturing_local_function_is_reread() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  var base: Int32 = 8
+  val f = (n: Int32, p: { "k": Int32 }): Int32 =>
+    if n == 0 then
+      p["k"] = p["k"] + base
+      return 0
+    val v = { "k": base, "x": "only passed on" }
+    val before = v["k"]
+    f(n - 1, v) + 0
+    return before * 100 + v["k"]
+  print(f(1, { "k": 1 }))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["816"]);
+}
+
+/// The same with constant fields, where the record became a constant and the write faulted (#1305).
+#[test]
+fn test_writing_a_constant_record_passed_through_a_self_call_does_not_fault() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  var base: Int32 = 8
+  val f = (n: Int32, p: { "k": Int32 }): Int32 =>
+    if n == 0 then
+      p["k"] = p["k"] + base
+      return 0
+    val v = { "k": 3, "x": "only passed on" }
+    val before = v["k"]
+    f(n - 1, v) + 0
+    return before * 100 + v["k"]
+  print(f(1, { "k": 1 }))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["311"]);
+}
+
+/// A record stored into a recursive type is that record, whichever type is declared first: a write
+/// through either name is seen through the other.
+#[test]
+fn test_a_record_stored_into_a_mutually_recursive_type_is_shared() {
+    // The slot, its empty value, the record wrapped for it, the read and the test on what was read.
+    let slots = [
+        ("B | Null", "null", "v", "h[\"c\"]", "got != null"),
+        ("B", "spare", "v", "h[\"c\"]", "true"),
+        ("B[]", "[]", "[v]", "h[\"c\"][0]", "true"),
+        ("(B | Null)[]", "[]", "[v]", "h[\"c\"][0]", "got != null"),
+        ("{ String: B }", "{}", "{ \"k\": v }", "h[\"c\"][\"k\"]", "got != null"),
+        ("B | String", "\"t\"", "v", "h[\"c\"]", "got is B"),
+    ];
+    let a = |slot: &str| format!("type A = {{ \"n\": Int32, \"c\": {slot} }}");
+    let b = "type B = { \"n\": Int32, \"back\": A | Null }";
+    for (slot, empty, wrapped, read, guard) in slots {
+        for decls in [format!("{}\n{b}", a(slot)), format!("{b}\n{}", a(slot))] {
+            for make in [
+                format!("val h: A = {{ \"n\": 0, \"c\": {wrapped} }}"),
+                format!("val h: A = {{ \"n\": 0, \"c\": {empty} }}\nh[\"c\"] = {wrapped}"),
+                format!("val h: A = {{ \"n\": 0, \"c\": idg({wrapped}) }}"),
+            ] {
+                // A generic call in a `(B | Null)[]` slot is refused: the list is typed `B[]`.
+                if slot == "(B | Null)[]" && make.contains("idg(") {
+                    continue;
+                }
+                let make = make.replace("h[\"c\"] = { \"k\": v }", "h[\"c\"][\"k\"] = v");
+                let src = format!(
+                    "import {{ print }} from \"std/io\"\n{decls}\nval idg = <T>(x: T): T => x\nval spare: B = {{ \"n\": 9, \"back\": null }}\nval v: B = {{ \"n\": 1, \"back\": null }}\n{make}\nval check = (): Null =>\n  v[\"n\"] = 2\n  val got = {read}\n  if {guard} then\n    print(got[\"n\"])\n    got[\"n\"] = 3\n  print(v[\"n\"])\n  return null\ncheck()\n"
+                );
+                assert_eq!(run(&src), ["2", "3"], "{src}");
+            }
+        }
+    }
+}
+
+/// The same for types imported from another module.
+#[test]
+fn test_a_record_stored_into_an_imported_recursive_type_is_shared() {
+    let dir = std::env::temp_dir().join(format!("lin_recursive_imported_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.lin"),
+        "export type A = { \"n\": Int32, \"c\": B | Null }\nexport type B = { \"n\": Int32, \"c\": A[] }\n",
+    )
+    .unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ A, B }} from "{}/lib"
+val v: B = {{ "n": 1, "c": [] }}
+val h: A = {{ "n": 0, "c": v }}
+val w: A = {{ "n": 4, "c": null }}
+val k: B = {{ "n": 5, "c": [w] }}
+v["n"] = 2
+w["n"] = 8
+val got = h["c"]
+if got != null then print(got["n"])
+print(k["c"][0]["n"])
+"#,
+        dir.to_str().unwrap()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out, ["2", "8"]);
 }
