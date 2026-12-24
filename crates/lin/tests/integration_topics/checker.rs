@@ -6278,3 +6278,18 @@ fn test_a_difference_inside_two_recursive_types_is_still_refused() {
         }
     }
 }
+
+/// Whether `D` fits `X` is first asked while `D` fits `W` is assumed; `D` does not fit `W`, so the
+/// answer reached then must not be used again.
+#[test]
+fn test_a_success_resting_on_a_failed_comparison_is_not_remembered() {
+    let source = |bad: &str| {
+        format!(
+            "type D = {{ \"a\": D | Null, \"bad\": Int32 }}\ntype W = {{ \"a\": X | Null, \"bad\": {bad} }}\ntype X = {{ \"a\": W | Null, \"bad\": Int32 }}\nval f = (d: D): W | X => d\n"
+        )
+    };
+    let (ok, out) = check_source(&source("Int32"));
+    assert!(ok, "{out}");
+    let (ok, out) = check_source(&source("String"));
+    assert!(!ok && out.contains("got D"), "{out}");
+}
