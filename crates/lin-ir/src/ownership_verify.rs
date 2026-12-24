@@ -97,6 +97,9 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         BoxSum => IntrinsicConv::new(vec![Borrow], Own),
         // lin_sealed_return(record): copies a stack record or retains the record.
         ReturnRecord => IntrinsicConv::new(vec![Borrow], Own),
+        // A new box, or the parsed tree; `JsonUnhold` rewrites the box it borrows.
+        JsonHold { .. } => IntrinsicConv::new(vec![Borrow], Own),
+        JsonUnhold => IntrinsicConv::new(vec![Borrow], Own),
         // lin_object_has(obj, key) -> bool: read-only membership test. CONFIDENT.
         ObjectHas => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // lin_object_eq(a, b) -> i8: deep structural equality, reads both. ret is a scalar bool

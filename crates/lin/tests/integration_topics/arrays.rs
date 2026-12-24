@@ -12768,3 +12768,449 @@ go()
         assert_eq!(out, expected);
     }
 }
+
+const STATIC_LIST_HEAD: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { push, length, contains, sort } from "std/array"
+"#;
+
+fn holds_static_list(source: &str) -> bool {
+    let ir = build_ir(source);
+    ir.contains("@__imm_list") || ir.contains("@__imm_arr_2_")
+}
+
+#[test]
+fn test_list_literals_of_lists_and_strings_that_are_only_read_are_static_data() {
+    let cases: [(&str, &str); 6] = [
+        (
+            r#"val f = (x: Int32): Int32 =>
+  var total = 0
+  [[1, 0], [-1, 0], [0, 1], [0, -1]].for(d =>
+    total = total + x + d[0] * 3 + d[1]
+  )
+  return total
+print(toString([f(1), f(2)]))"#,
+            "[4, 8]",
+        ),
+        (
+            r#"val known = (word: String): Boolean => ["GET", "PUT"].contains(word)
+print(toString([known("PUT"), known("POST"), known("GET")]))"#,
+            "[true, false, true]",
+        ),
+        (
+            r#"val pick = (out: String[], i: Int32): Null =>
+  val words = ["zero", "one", "two"]
+  out.push(words[i])
+val out: String[] = []
+range(0, 3).for(i => pick(out, i))
+out.push("three")
+print(toString(out))"#,
+            r#"["zero", "one", "two", "three"]"#,
+        ),
+        (
+            r#"val last = (rows: Int32[][], i: Int32): Int32 => rows[i][rows[i].length() - 1]
+val f = (i: Int32): Int32 =>
+  val rows = [[1], [2, 3], []]
+  return last(rows, i) + rows.length()
+print(toString([f(0), f(1)]))"#,
+            "[4, 6]",
+        ),
+        (
+            r#"val f = (i: Int32): Int32 =>
+  val deep = [[[1, 2], [3]], [[4]]]
+  return deep[i][0][0] + deep[0][1].length()
+print(toString([f(0), f(1)]))"#,
+            "[2, 5]",
+        ),
+        (
+            r#"val f = (flag: Boolean): String =>
+  val names = if flag then ["a", "b"] else ["c"]
+  return names[names.length() - 1]
+print("${f(true)}${f(false)}")"#,
+            "bc",
+        ),
+    ];
+    for (body, expected) in cases {
+        let source = format!("{STATIC_LIST_HEAD}{body}\n");
+        assert_eq!(run(&source), vec![expected], "{body}");
+        assert!(holds_static_list(&source), "not static: {body}");
+    }
+}
+
+#[test]
+fn test_list_literals_that_may_be_written_are_built_on_every_evaluation() {
+    let cases: [(&str, &str); 12] = [
+        (
+            r#"val f = (n: Int32): Null =>
+  [[1], [2]].for(d =>
+    d.push(n)
+    print(toString(d))
+  )
+f(7)
+f(8)"#,
+            "[1, 7]|[2, 7]|[1, 8]|[2, 8]",
+        ),
+        (
+            r#"val f = (): Null =>
+  [[1], [2]].for(d =>
+    d[0] = d[0] + 10
+    print(toString(d))
+  )
+f()
+f()"#,
+            "[11]|[12]|[11]|[12]",
+        ),
+        (
+            r#"val f = (n: Int32): Null =>
+  val [a, b] = [[1], [2]]
+  a.push(n)
+  print(toString([a, b]))
+f(7)
+f(8)"#,
+            "[[1, 7], [2]]|[[1, 8], [2]]",
+        ),
+        (
+            r#"val make = (): String[][] => [["a"], ["b"]]
+val first = make()
+first[0].push("c")
+print(toString([first, make()]))"#,
+            r#"[[["a", "c"], ["b"]], [["a"], ["b"]]]"#,
+        ),
+        (
+            r#"val head = (): Int32[] =>
+  val rows = [[1], [2]]
+  return rows[0]
+val first = head()
+first.push(3)
+print(toString([first, head()]))"#,
+            "[[1, 3], [1]]",
+        ),
+        (
+            r#"val f = (): Null =>
+  var kept: Int32[] = []
+  [[1], [2]].for(d =>
+    kept = d
+  )
+  kept.push(3)
+  print(toString(kept))
+f()
+f()"#,
+            "[2, 3]|[2, 3]",
+        ),
+        (
+            r#"val f = (): Null =>
+  val rows = [[1], [2]]
+  val grow = (): Null =>
+    rows[0].push(3)
+  grow()
+  print(toString(rows))
+f()
+f()"#,
+            "[[1, 3], [2]]|[[1, 3], [2]]",
+        ),
+        (
+            r#"val f = (): Null =>
+  val box: Int32[][] = []
+  [[1], [2]].for(d => box.push(d))
+  box[0].push(9)
+  print(toString(box))
+f()
+f()"#,
+            "[[1, 9], [2]]|[[1, 9], [2]]",
+        ),
+        (
+            r#"val visit = (g: (Int32[]) => Null): Null =>
+  [[1], [2]].for(d => g(d))
+val grow = (d: Int32[]): Null =>
+  d.push(5)
+  print(toString(d))
+visit(grow)
+visit(grow)"#,
+            "[1, 5]|[2, 5]|[1, 5]|[2, 5]",
+        ),
+        (
+            r#"val grow = (rows: Int32[][], n: Int32): Null =>
+  if n > 0 then
+    rows[0].push(n)
+    grow(rows, n - 1)
+val f = (): Null =>
+  val rows = [[0]]
+  grow(rows, 2)
+  print(toString(rows))
+f()
+f()"#,
+            "[[0, 2, 1]]|[[0, 2, 1]]",
+        ),
+        (
+            r#"val f = (s: String): Null =>
+  val words = ["b", "a"]
+  words.push(s)
+  words[0] = "c"
+  print(toString(words))
+f("x")
+f("y")"#,
+            r#"["c", "a", "x"]|["c", "a", "y"]"#,
+        ),
+        (
+            r#"val f = (): Null =>
+  val words = ["b", "a"]
+  val sorted = words.sort((x, y) => if x < y then -1 else 1)
+  print(toString([words, sorted]))
+f()
+f()"#,
+            r#"[["b", "a"], ["a", "b"]]|[["b", "a"], ["a", "b"]]"#,
+        ),
+    ];
+    for (body, expected) in cases {
+        let source = format!("{STATIC_LIST_HEAD}{body}\n");
+        assert_eq!(run(&source).join("|"), expected, "{body}");
+        assert!(!holds_static_list(&source), "static: {body}");
+    }
+}
+
+#[test]
+fn test_static_lists_are_read_by_other_threads() {
+    let out = run(r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { range, map, reduce } from "std/iter"
+import { toString } from "std/string"
+val sum = (from: Int32): Int32 =>
+  val rows = [[1, 2], [3, 4]]
+  return range(from, from + 1000).reduce(0, (acc, i) => acc + rows[i % 2][(i / 2) % 2])
+val jobs = range(0, 4).map(i => async(() => sum(i)))
+print(toString(jobs.map(await)))
+"#);
+    assert_eq!(out, vec!["[2500, 2500, 2500, 2500]"]);
+}
+
+const PART_IMPORTS: &str = r#"import { print } from "std/io"
+import { range, map, filter, for, reduce, some, every, find, findMap, take, drop } from "std/iter"
+import { push, length, sort, slice } from "std/array"
+"#;
+
+fn part_views(src: &str) -> usize {
+    build_ir(src).matches("call ptr @lin_list_view(").count()
+}
+
+/// A list nothing else can reach cannot be written by a function the callback calls, whatever it is,
+/// so a part of it is read where it is.
+#[test]
+fn test_a_part_of_a_list_nothing_else_holds_is_not_copied() {
+    let src = format!(
+        r#"{PART_IMPORTS}val best = (rules: ((Int32, Int32) => Boolean)[], xs: Int32[]): Null =>
+  val sorted = xs.sort((a, b) => a - b)
+  print(sorted.filter((a, i) => !sorted.drop(i + 1).some(b => rules.every(r => r(a, b)))))
+  print(sorted.filter((a, i) => sorted.take(i).every(b => rules.every(r => r(b, a)))))
+  print(range(0, sorted.length()).map(i => sorted.slice(i, i + 3).reduce(0, (t, b) => if rules.every(r => r(i, b)) then t + b else t)))
+  print(range(0, 3).map(i => sorted.drop(i).find(b => rules.every(r => r(i, b)))))
+  print(range(0, 3).map(i => sorted.drop(i).findMap(b => if rules.every(r => r(i, b)) then b * 2 else null)))
+  range(0, 2).for(i => sorted.slice(-2).for(b => print(rules.every(r => r(i, b)))))
+  print(range(0, 2).map(i => sorted.drop(i).map(b => if rules.every(r => r(i, b)) then b else 0)))
+  print(range(0, 2).map(i => sorted.drop(i).filter(b => rules.every(r => r(i, b)))))
+
+best([(a, b) => a < b, (a, b) => b % 2 == 0], [5, 2, 8, 1, 4])
+"#
+    );
+    let expected = [
+        "[8]",
+        "[1, 2, 4, 8]",
+        "[6, 6, 12, 8, 8]",
+        "[2, 2, 4]",
+        "[4, 4, 8]",
+        "false",
+        "true",
+        "false",
+        "true",
+        "[[0, 2, 4, 0, 8], [2, 4, 0, 8]]",
+        "[[2, 4, 8], [2, 4, 8]]",
+    ];
+    assert!(part_views(&src) >= 8, "a part is copied: {} views", part_views(&src));
+    assert_eq!(run(&src), expected);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// Where something else can reach the list, the callback may write it, and the part is a copy made
+/// before the loop began.
+#[test]
+fn test_a_part_of_a_list_something_else_holds_is_copied() {
+    let cases = [
+        ("written by its name", "  val xs = range(0, 4).map(i => i)\n  val grow = (b: Int32): Boolean =>\n    xs.push(b + 10)\n    return false\n  print(xs.drop(1).some(grow))\n  print(xs)\n"),
+        ("a second name", "  val xs = range(0, 4).map(i => i)\n  val other = xs\n  print(xs.drop(1).every(b =>\n    other.push(b + 10)\n    return true\n  ))\n  print(xs)\n"),
+        ("passed on", "  val xs = range(0, 4).map(i => i)\n  hold(xs)\n  print(xs.drop(1).every(b => poke(b)))\n  print(xs)\n"),
+        ("stored", "  val xs = range(0, 4).map(i => i)\n  val box = { \"list\": xs }\n  print(xs.drop(1).every(b =>\n    box[\"list\"].push(b + 10)\n    return true\n  ))\n  print(xs)\n"),
+        ("captured by a writer", "  val xs = range(0, 4).map(i => i)\n  val w = (b: Int32): Boolean =>\n    xs.push(b + 10)\n    return true\n  val rules = [w]\n  print(xs.drop(1).every(b => rules[0](b)))\n  print(xs)\n"),
+        ("a var the callback assigns", "  var xs = range(0, 4).map(i => i)\n  val w = (b: Int32): Boolean =>\n    xs = [b]\n    return true\n  val rules = [w]\n  print(xs.drop(1).every(b => rules[0](b)))\n  print(xs)\n"),
+        ("a default argument", "  val xs = range(0, 4).map(i => i)\n  val w = (b: Int32, into: Int32[] = xs): Boolean =>\n    into.push(b + 10)\n    return true\n  print(xs.drop(1).every(b => w(b)))\n  print(xs)\n"),
+        ("a parameter", "  print(walk(range(0, 4).map(i => i)))\n"),
+        ("a top-level list", "  print(kept.drop(1).every(b => poke(b)))\n  print(kept)\n"),
+    ];
+    for (name, body) in cases {
+        let src = format!(
+            r#"{PART_IMPORTS}var held: Int32[] = []
+val kept = range(0, 4).map(i => i)
+val hold = (xs: Int32[]): Null =>
+  held = xs
+  return null
+val poke = (b: Int32): Boolean =>
+  if held.length() > 0 && held.length() < 9 then held.push(b + 10)
+  if kept.length() < 9 then kept.push(b + 20)
+  return true
+val walk = (xs: Int32[]): Boolean =>
+  held = xs
+  val all = xs.drop(1).every(b => poke(b))
+  print(xs)
+  return all
+val go = (): Null =>
+{body}
+go()
+"#
+        );
+        assert_eq!(part_views(&src), 0, "{name}");
+        let out = run(&src);
+        assert!(out.iter().all(|line| !line.contains("20, 30")), "{name}: {out:?}");
+        if let Some(asan) = run_asan_case(&src, true, true) {
+            assert_eq!(asan, out, "{name}");
+        }
+    }
+}
+
+/// A variable replaced while a part of its list is walked leaves the elements where they were.
+#[test]
+fn test_a_part_outlives_the_variable_that_held_its_list() {
+    let src = format!(
+        r#"{PART_IMPORTS}val go = (): Null =>
+  var xs = range(0, 6).map(i => "s${{i}}")
+  print(xs.drop(2).every(b =>
+    xs = []
+    print(b)
+    return true
+  ))
+  print(xs)
+  xs = range(0, 6).map(i => "t${{i}}")
+  val tail = xs.drop(4)
+  xs = []
+  print(tail)
+
+go()
+"#
+    );
+    let expected = ["s2", "s3", "s4", "s5", "true", "[]", r#"["t4", "t5"]"#];
+    assert_eq!(run(&src), expected);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// A write to a record through an element of the list reads back the same from a part of it.
+#[test]
+fn test_a_record_written_through_a_part_of_a_private_list_is_the_lists_own() {
+    let src = format!(
+        r#"{PART_IMPORTS}type P = {{ "n": Int32 }}
+val go = (touch: (P) => Null): Null =>
+  val xs = range(0, 4).map(i => {{ "n": i }})
+  xs.drop(1).for(p => touch(p))
+  print(xs.drop(2).map(p =>
+    touch(xs[3])
+    return p["n"]
+  ))
+  print(xs)
+
+go(p =>
+  p["n"] = p["n"] + 100
+  return null
+)
+"#
+    );
+    let out = run(&src);
+    assert_eq!(out, [r#"[102, 303]"#, r#"[{"n": 0}, {"n": 101}, {"n": 102}, {"n": 303}]"#]);
+    if let Some(asan) = run_asan_case(&src, true, true) {
+        assert_eq!(asan, out);
+    }
+}
+
+fn literal_of(rows: usize, row: impl Fn(usize) -> String) -> String {
+    format!("[{}]", (0..rows).map(row).collect::<Vec<_>>().join(", "))
+}
+
+#[test]
+fn test_large_written_literals_are_fresh_copies_of_static_data() {
+    let ints = literal_of(40, |i| format!("[{i}, {}]", i + 1));
+    let strings = literal_of(40, |i| format!("[\"a{i}\", \"b{i}\"]"));
+    let flat = literal_of(70, |i| i.to_string());
+    let deep = literal_of(12, |i| format!("[[{i}.5, 2.0], [], [3.0, 4.0]]"));
+    let cases = [
+        (
+            format!(
+                r#"val f = (n: Int32): Null =>
+  val rows = {ints}
+  rows[1].push(n)
+  rows[0][0] = n
+  rows.push([n])
+  print(toString([rows[0], rows[1], rows[39], rows[40], [rows.length()]]))
+f(7)
+f(8)"#
+            ),
+            "[[7, 1], [1, 2, 7], [39, 40], [7], [41]]|[[8, 1], [1, 2, 8], [39, 40], [8], [41]]",
+        ),
+        (
+            format!(
+                r#"val rows = {strings}
+rows[39][0] = "x${{rows[39][0]}}"
+rows[0].push("y")
+print(toString([rows[0], rows[39], ["${{rows.length()}}"]]))"#
+            ),
+            r#"[["a0", "b0", "y"], ["xa39", "b39"], ["40"]]"#,
+        ),
+        (
+            format!(
+                r#"val f = (n: Int32): Null =>
+  val xs = {flat}
+  xs.push(n)
+  xs[0] = n
+  print(toString([xs[0], xs[69], xs[70], xs.length()]))
+f(7)
+f(8)"#
+            ),
+            "[7, 69, 7, 71]|[8, 69, 8, 71]",
+        ),
+        (
+            format!(
+                r#"val f = (): Null =>
+  val cube = {deep}
+  cube[11][0].push(1.0)
+  cube[11][1].push(2.0)
+  print(toString([cube[0], cube[11]]))
+f()
+f()"#
+            ),
+            "[[[0.5, 2.0], [], [3.0, 4.0]], [[11.5, 2.0, 1.0], [2.0], [3.0, 4.0]]]|\
+             [[[0.5, 2.0], [], [3.0, 4.0]], [[11.5, 2.0, 1.0], [2.0], [3.0, 4.0]]]",
+        ),
+    ];
+    for (body, expected) in &cases {
+        let source = format!("{STATIC_LIST_HEAD}{body}\n");
+        assert_eq!(run(&source).join("|"), *expected, "{body}");
+        assert!(build_ir(&source).contains("@lin_array_copy_static"), "not copied: {body}");
+    }
+}
+
+#[test]
+fn test_an_inner_list_held_elsewhere_stays_shared_with_a_large_literal() {
+    let rest = literal_of(70, |i| format!("[{i}]"));
+    let source = format!(
+        r#"{STATIC_LIST_HEAD}val f = (): Null =>
+  val first = [1]
+  val rows = [first, first]
+  val more = {rest}
+  rows[0].push(2)
+  more[0].push(3)
+  print(toString([first, rows[1], more[0]]))
+f()
+f()
+"#
+    );
+    assert_eq!(run(&source).join("|"), "[[1, 2], [1, 2], [0, 3]]|[[1, 2], [1, 2], [0, 3]]");
+}

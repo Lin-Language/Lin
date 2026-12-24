@@ -8,14 +8,20 @@
 //! The string may be parsed here or by a function that only reads it out of its argument and parses
 //! it, as `parseBody` does; the read is then done in place of the call.
 //!
+//! When the tree is also tested with `is` before the decode, it is held instead: `JsonHold` checks
+//! the text and keeps it, the tests read the held form, and the decode parses the text into `T`.
+//! Only tests the held form answers are taken. A use reached only when a test is true may be of any
+//! kind, and is given the parsed tree by `JsonUnhold`.
+//!
 //! A target that holds no record or list is left alone: it has no storage to parse into.
 //!
 //! Gates: `PassSet::json_source_fuse` (off when `readJson` is mocked by `replace`) and
 //! `LIN_NO_JSON_SOURCE_FUSE=1`.
 
 use crate::ir::*;
+use crate::rc_exact::successors;
 use lin_check::types::Type;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 const READ_JSON: &str = "std_fs_readJson";
 const PARSE_JSON: &str = "lin_parse_json";
@@ -155,6 +161,7 @@ fn run_fn(func: &mut LinFunction, parsers: &HashMap<FuncId, FieldParse>) {
             i += 1;
         }
     }
+    hold_tested(func, parsers);
     if fused.is_empty() {
         return;
     }
@@ -163,6 +170,187 @@ fn run_fn(func: &mut LinFunction, parsers: &HashMap<FuncId, FieldParse>) {
             !matches!(instr, Instruction::Release { val, .. } | Instruction::DebugDeclare { temp: val, .. } if fused.contains(val))
         });
     }
+}
+
+/// Whether the held form of a document answers `instr` as its tree does.
+fn answered_by_held(instr: &Instruction) -> Option<Temp> {
+    match instr {
+        Instruction::HasPattern { val, pattern, .. } => {
+            let names_fields = !pattern.required_fields.is_empty() || !pattern.str_fields.is_empty();
+            (!pattern.by_type && names_fields).then_some(*val)
+        }
+        Instruction::IsType { val, ty, .. } => {
+            (ty.is_numeric() || matches!(ty, Type::Str | Type::Null | Type::Bool)).then_some(*val)
+        }
+        _ => None,
+    }
+}
+
+/// Which blocks are reached from the entry without entering `avoid`.
+fn reached(func: &LinFunction, from: &[BlockId], avoid: BlockId) -> HashSet<BlockId> {
+    let blocks: HashMap<BlockId, &BasicBlock> = func.blocks.iter().map(|b| (b.id, b)).collect();
+    let mut seen = HashSet::new();
+    let mut work = from.to_vec();
+    while let Some(id) = work.pop() {
+        if id != avoid && seen.insert(id) {
+            work.extend(successors(&blocks[&id].terminator));
+        }
+    }
+    seen
+}
+
+/// A parse to hold: where it is, what it produced and its one decode.
+struct Held {
+    parse: (usize, usize),
+    tree: Temp,
+    decode: (usize, usize),
+    /// The fields the tests name.
+    names: Vec<String>,
+    /// Uses that need the tree: a block and the index in it (the length for the terminator).
+    unhold: Vec<(usize, usize)>,
+}
+
+fn find_held(func: &LinFunction, parse: (usize, usize), tree: Temp) -> Option<Held> {
+    let entry = func.blocks.first()?.id;
+    let mut predecessors: HashMap<BlockId, usize> = HashMap::new();
+    for block in &func.blocks {
+        for next in successors(&block.terminator) {
+            *predecessors.entry(next).or_insert(0) += 1;
+        }
+    }
+
+    // The blocks only a true test of the tree leads to.
+    let mut when_true: HashSet<BlockId> = HashSet::new();
+    let mut tests = 0;
+    let mut names: Vec<String> = Vec::new();
+    let all: HashSet<BlockId> = func.blocks.iter().map(|b| b.id).collect();
+    for block in &func.blocks {
+        let Terminator::CondJump { cond, then_block, else_block } = &block.terminator else { continue };
+        let tested = block.instructions.iter().any(|i| {
+            matches!(i, Instruction::HasPattern { dst, val, .. } | Instruction::IsType { dst, val, .. } if dst == cond && *val == tree)
+        });
+        if tested && then_block != else_block && predecessors.get(then_block) == Some(&1) {
+            let others = reached(func, &[entry], *then_block);
+            when_true.extend(all.difference(&others));
+        }
+    }
+
+    let mut decode = None;
+    let mut unhold = Vec::new();
+    for (b, block) in func.blocks.iter().enumerate() {
+        for (i, instr) in block.instructions.iter().enumerate() {
+            if matches!(instr, Instruction::Release { val, .. } | Instruction::DebugDeclare { temp: val, .. } if *val == tree)
+                || !crate::liveness::instr_use_def(instr).0.contains(&tree)
+            {
+                continue;
+            }
+            if answered_by_held(instr) == Some(tree) {
+                tests += 1;
+                if let Instruction::HasPattern { pattern, .. } = instr {
+                    names.extend(pattern.required_fields.iter().cloned());
+                    names.extend(pattern.str_fields.iter().map(|(name, _)| name.clone()));
+                    names.extend(pattern.string_fields.iter().cloned());
+                }
+            } else if matches!(instr, Instruction::Phi { .. }) {
+                return None;
+            } else if when_true.contains(&block.id) {
+                unhold.push((b, i));
+            } else {
+                let Instruction::CallIntrinsic {
+                    intrinsic: Intrinsic::FromJson { target, view: false, tested: false, source: JsonSource::Value, .. },
+                    ..
+                } = instr
+                else {
+                    return None;
+                };
+                if !parsed_directly(target) || decode.replace((b, i)).is_some() {
+                    return None;
+                }
+            }
+        }
+        if crate::liveness::terminator_uses(&block.terminator).contains(&tree) {
+            if !when_true.contains(&block.id) {
+                return None;
+            }
+            unhold.push((b, block.instructions.len()));
+        }
+    }
+    let decode = decode?;
+    // A decode that repeats would parse the text each time.
+    let again = reached(func, &successors(&func.blocks[decode.0].terminator), func.blocks[parse.0].id);
+    let repeats = decode.0 != parse.0 && again.contains(&func.blocks[decode.0].id);
+    names.sort();
+    names.dedup();
+    // A name with a NUL could be the entry that holds the text.
+    let fits = tests > 0 && !repeats && names.iter().all(|name| !name.contains('\0'));
+    fits.then_some(Held { parse, tree, decode, names, unhold })
+}
+
+/// Holds the text of every parse whose tree is only tested and decoded.
+fn hold_tested(func: &mut LinFunction, parsers: &HashMap<FuncId, FieldParse>) {
+    let mut found = Vec::new();
+    for (b, block) in func.blocks.iter().enumerate() {
+        for (i, instr) in block.instructions.iter().enumerate() {
+            let Instruction::Call { dst, callee, args, .. } = instr else { continue };
+            if args.len() != 1 {
+                continue;
+            }
+            let parses = match callee {
+                CallTarget::Named(name) => name == READ_JSON || name == PARSE_JSON,
+                CallTarget::Direct(id) => parsers.contains_key(id),
+                _ => false,
+            };
+            if parses {
+                found.extend(find_held(func, (b, i), *dst));
+            }
+        }
+    }
+    // Each rewrite moves only instructions after the ones it changes, so take them last first.
+    for held in found.into_iter().rev() {
+        hold(func, held, parsers);
+    }
+}
+
+fn hold(func: &mut LinFunction, held: Held, parsers: &HashMap<FuncId, FieldParse>) {
+    let (b, i) = held.decode;
+    if let Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { source, .. }, .. } =
+        &mut func.blocks[b].instructions[i]
+    {
+        *source = JsonSource::Held;
+    }
+    let mut unhold = held.unhold;
+    unhold.sort_unstable();
+    for (b, i) in unhold.into_iter().rev() {
+        let dst = Temp(func.temp_count);
+        func.temp_count += 1;
+        func.temp_types.insert(dst, Type::Null);
+        let call = Instruction::CallIntrinsic {
+            dst,
+            intrinsic: Intrinsic::JsonUnhold,
+            args: vec![held.tree],
+            ret_ty: Type::Null,
+        };
+        let block = &mut func.blocks[b];
+        let span = block.instr_spans.get(i).copied().flatten();
+        block.insert_instruction(i, call, span);
+    }
+    let (b, i) = held.parse;
+    let Instruction::Call { dst, callee, args, ret_ty } = func.blocks[b].instructions[i].clone() else { return };
+    let (mut in_place, argument, file) = match callee {
+        CallTarget::Direct(id) => {
+            let (in_place, text) = read_in_place(func, &parsers[&id], args[0]);
+            (in_place, text, false)
+        }
+        CallTarget::Named(name) => (Vec::new(), args[0], name == READ_JSON),
+        _ => return,
+    };
+    in_place.push(Instruction::CallIntrinsic {
+        dst,
+        intrinsic: Intrinsic::JsonHold { file, names: held.names },
+        args: vec![argument],
+        ret_ty,
+    });
+    func.blocks[b].splice_instructions(i..=i, in_place);
 }
 
 /// For a decode at `at`, the index of the call that parsed its value, what it parsed and its result.

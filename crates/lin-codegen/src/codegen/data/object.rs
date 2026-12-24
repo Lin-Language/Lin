@@ -979,7 +979,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 _ => return None,
             };
-            key.push_str(&format!("|{name}={}", inkwell::values::AnyValue::print_to_string(&member)));
+            key.push_str(&format!("|{name}={:?}", inkwell::values::AsValueRef::as_value_ref(&member)));
             members.push(member);
             offset = at + size;
         }

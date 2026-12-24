@@ -1,18 +1,96 @@
 /// HTTP fetch intrinsics for compiled Lin programs.
-use crate::fs::resolve_lin_str;
-use crate::map::lin_map_alloc;
+use crate::fs::{make_string, resolve_lin_str};
+use crate::map::{lin_map_alloc, map_store, LinMap};
 use crate::string::lin_string_release;
 use crate::tagged::{TAG_INT32, TAG_STR};
 use crate::tagged::TaggedVal;
 
+/// The largest response body a Lin `String` can hold with an `Int32` length.
+const MAX_BODY_BYTES: u64 = i32::MAX as u64;
+
+/// Response headers that describe the connection rather than the response.
+const HOP_BY_HOP_HEADERS: [&str; 8] = [
+    "connection", "keep-alive", "proxy-authenticate", "proxy-connection", "te", "trailer", "transfer-encoding", "upgrade",
+];
+
+/// The agent that keeps connections open between requests. Only requests that are safe to send
+/// twice use it: the server may close an idle connection as the request is written, and only such
+/// a request can then be sent again.
+fn pooled_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| ureq::AgentBuilder::new().max_idle_connections(64).max_idle_connections_per_host(32).build())
+}
+
+fn request(method: &str, url: &str, has_body: bool) -> ureq::Request {
+    if !has_body && matches!(method, "GET" | "HEAD" | "OPTIONS") {
+        pooled_agent().request(method, url)
+    } else {
+        ureq::request(method, url)
+    }
+}
+
+/// The `{ String: String }` map of a response's headers, given in wire order with lowercased names
+/// and repeated headers already joined. A `Content-Length` that does not describe `body_len` (the
+/// body is decoded as UTF-8) is left out.
+unsafe fn response_headers(headers: &[(String, String)], body_len: Option<usize>) -> *mut LinMap {
+    let map = lin_map_alloc(headers.len().max(1) as u32, 0);
+    for (name, value) in headers {
+        if value.is_empty() || HOP_BY_HOP_HEADERS.contains(&name.as_str()) {
+            continue;
+        }
+        if name == "content-length" && body_len.is_some_and(|len| value.parse() != Ok(len)) {
+            continue;
+        }
+        let key = make_string(name);
+        let text = make_string(value);
+        let mut tv: TaggedVal = std::mem::zeroed();
+        tv.tag = TAG_STR;
+        tv.payload = text as u64;
+        map_store(map, key, &tv);
+        lin_string_release(key);
+        lin_string_release(text);
+    }
+    map
+}
+
+fn read_body(reader: impl std::io::Read, limit: u64) -> Result<String, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("failed to read the response body: {e}"))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("response body is larger than {limit} bytes"));
+    }
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    })
+}
+
 /// An `HttpResponse | Error` success value (PERFORMANCE.md § Runtime-built records): `{ status, headers, body }` in the caller's
-/// sealed `HttpResponse` layout, boxed as `TAG_RECORD`. `headers` is an empty `{ String: String }`.
-unsafe fn make_response_object(status: u16, body: &str, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
+/// sealed `HttpResponse` layout, boxed as `TAG_RECORD`.
+unsafe fn make_response_object(resp: ureq::Response, is_head: bool, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     use crate::sealed::fv;
+    let status = resp.status();
+    // The headers are read before the body, which consumes the response.
+    let names = resp.headers_names();
+    let mut seen = std::collections::HashSet::new();
+    let kept: Vec<(String, String)> = names
+        .iter()
+        .filter(|name| seen.insert(name.as_str()))
+        .map(|name| (name.clone(), resp.all(name).join(", ")))
+        .collect();
+    let body = match read_body(resp.into_reader(), MAX_BODY_BYTES) {
+        Ok(body) => body,
+        Err(e) => return make_error_object(&e),
+    };
+    let headers = response_headers(&kept, (!is_head).then_some(body.len()));
     let fields = [
         ("status", fv::int32(status as i32)),
-        ("headers", fv::map(lin_map_alloc(1, 0))),
-        ("body", fv::str(body)),
+        ("headers", fv::map(headers)),
+        ("body", fv::str(&body)),
     ];
     crate::sealed::boxed_record_from_fields(&fields, named_desc, heap_desc)
 }
@@ -142,16 +220,8 @@ pub unsafe extern "C-unwind" fn lin_http_fetch(url: *const u8, named_desc: *cons
         Some(s) => s,
         None => return make_error_object("invalid URL"),
     };
-    match ureq::get(&url_str).call() {
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.into_string().unwrap_or_default();
-            make_response_object(status, &body, named_desc, heap_desc)
-        }
-        Err(ureq::Error::Status(code, resp)) => {
-            let body = resp.into_string().unwrap_or_default();
-            make_response_object(code, &body, named_desc, heap_desc)
-        }
+    match request("GET", &url_str, false).call() {
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => make_response_object(resp, false, named_desc, heap_desc),
         Err(e) => make_error_object(&e.to_string()),
     }
 }
@@ -259,7 +329,7 @@ pub unsafe extern "C-unwind" fn lin_http_fetch_with(
         Err(e) => return make_error_object(&e),
     };
 
-    let mut req = ureq::request(&method, &url_str);
+    let mut req = request(&method, &url_str, body_str.is_some());
     for (name, value) in &headers {
         req = req.set(name, value);
     }
@@ -270,15 +340,18 @@ pub unsafe extern "C-unwind" fn lin_http_fetch_with(
     };
 
     match result {
-        Ok(resp) => {
-            let status = resp.status();
-            let body = resp.into_string().unwrap_or_default();
-            make_response_object(status, &body, named_desc, heap_desc)
-        }
-        Err(ureq::Error::Status(code, resp)) => {
-            let body = resp.into_string().unwrap_or_default();
-            make_response_object(code, &body, named_desc, heap_desc)
-        }
+        Ok(resp) | Err(ureq::Error::Status(_, resp)) => make_response_object(resp, method == "HEAD", named_desc, heap_desc),
         Err(e) => make_error_object(&e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_body;
+
+    #[test]
+    fn a_body_over_the_limit_is_an_error() {
+        assert_eq!(read_body(&b"abcd"[..], 4).as_deref(), Ok("abcd"));
+        assert!(read_body(&b"abcde"[..], 4).is_err());
     }
 }

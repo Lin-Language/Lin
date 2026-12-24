@@ -464,7 +464,7 @@ interpreter (COMPILER.md § Design notes).
 ## ADR-029: `is <RecordType>` checks field types
 
 **Decision.** `x is R` for a record type succeeds only when the value has `R`'s fields with the right types
-(extra fields allowed), so the narrowed binding is sound. `is Error` tests the error discriminant;
+(extra fields allowed), so the narrowed binding is sound. `is Error` tests the error discriminant and that `message` is a `String`;
 `has { … }` and inline object patterns test presence and values.
 
 ## ADR-030: Errors are values; `await` and `Promise<T>`

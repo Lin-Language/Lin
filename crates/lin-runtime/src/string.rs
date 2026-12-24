@@ -2332,17 +2332,31 @@ unsafe fn string_pad(s: *const LinString, pad: *const LinString, needed: i32, at
     let text = (*s).as_str().as_bytes();
     let pad = (*pad).as_str();
     let needed = needed.max(0) as usize;
-    let pad_chars = count_codepoints(pad.as_bytes()).max(1);
-    let partial = needed % pad_chars;
-    let partial_bytes = pad.char_indices().nth(partial).map_or(0, |(i, _)| i);
-    let fill = (needed / pad_chars) * pad.len() + partial_bytes;
+    // A one-byte pad, the usual one, needs no code point counting and fills without a copy per character.
+    let byte = match *pad.as_bytes() {
+        [byte] => Some(byte),
+        _ => None,
+    };
+    let fill = if byte.is_some() {
+        needed
+    } else {
+        let pad_chars = count_codepoints(pad.as_bytes()).max(1);
+        let partial_bytes = pad.char_indices().nth(needed % pad_chars).map_or(0, |(i, _)| i);
+        (needed / pad_chars) * pad.len() + partial_bytes
+    };
     let total = u32::try_from(fill + text.len()).expect("padded string is too long");
     let out = string_alloc_uninit(total);
     let buf = std::slice::from_raw_parts_mut((*out).data.as_mut_ptr(), total as usize);
     let (fill_at, text_at) = if at_end { (text.len(), 0) } else { (0, fill) };
     buf[text_at..text_at + text.len()].copy_from_slice(text);
-    for chunk in buf[fill_at..fill_at + fill].chunks_mut(pad.len().max(1)) {
-        chunk.copy_from_slice(&pad.as_bytes()[..chunk.len()]);
+    let filled = &mut buf[fill_at..fill_at + fill];
+    match byte {
+        Some(byte) => filled.fill(byte),
+        None => {
+            for chunk in filled.chunks_mut(pad.len().max(1)) {
+                chunk.copy_from_slice(&pad.as_bytes()[..chunk.len()]);
+            }
+        }
     }
     out
 }

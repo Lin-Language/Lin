@@ -414,6 +414,29 @@ impl<'ctx> Codegen<'ctx> {
             }
             all_present = phi.as_basic_value().into_int_value();
         }
+        if !pattern.string_fields.is_empty() {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let entry = self.builder.get_insert_block().unwrap();
+            let check = self.context.append_basic_block(llvm_fn, "has_strings");
+            let done = self.context.append_basic_block(llvm_fn, "has_strings_done");
+            self.builder.conditional_branch(all_present, check, done);
+            self.builder.position_at_end(check);
+            let mut strings = bool_ty.const_int(1, false);
+            for field in &pattern.string_fields {
+                let key_str = self.compile_string_lit(field).into_pointer_value();
+                let is_fn = self.get_or_declare_fn("lin_value_field_is_string",
+                    i8_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                let hit = self.builder.call(is_fn, &[val.into(), key_str.into()], "ir_has_string").try_as_basic_value().unwrap_basic().into_int_value();
+                let hit = self.builder.int_truncate_or_bit_cast(hit, bool_ty, "has_string_b");
+                strings = self.builder.and(strings, hit, "has_acc");
+            }
+            let check_exit = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(done);
+            self.builder.position_at_end(done);
+            let phi = self.builder.phi(bool_ty, "has_strings_phi");
+            phi.add_incoming(&[(&bool_ty.const_zero(), entry), (&strings, check_exit)]);
+            all_present = phi.as_basic_value().into_int_value();
+        }
         match probe_bb {
             Some((entry_bb, merge)) => {
                 let probe_exit = self.builder.get_insert_block().unwrap();
