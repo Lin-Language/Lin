@@ -1233,7 +1233,14 @@ unsafe fn cursor_range(s: *const LinString, start: i32, end: i32, scan_len: usiz
 /// The text of the codepoint substring `[start, end)` of `s`, borrowed from `s`: the bytes
 /// `lin_string_slice` would copy, without the copy.
 pub(crate) unsafe fn codepoint_slice_str<'a>(s: *const LinString, start: i32, end: i32) -> &'a str {
-    let (b0, b1, _) = codepoint_slice_range(s, start, end);
+    // In a string known to be ASCII, bounds inside it are the byte range itself.
+    let inside = 0 <= start && start <= end && end as u32 <= (*s).len;
+    let (b0, b1) = if inside && LinString::is_ascii_cached(s, false) == Some(true) {
+        (start as usize, end as usize)
+    } else {
+        let (b0, b1, _) = codepoint_slice_range(s, start, end);
+        (b0, b1)
+    };
     std::str::from_utf8_unchecked(std::slice::from_raw_parts((*s).data.as_ptr().add(b0), b1 - b0))
 }
 
@@ -3661,6 +3668,24 @@ mod cursor_tests {
             for (s, _) in strings {
                 lin_string_release(s);
             }
+        }
+    }
+
+    #[test]
+    fn a_slice_of_a_known_ascii_string_agrees_at_every_bound() {
+        unsafe {
+            let s = lin("12, 345, -6");
+            assert_eq!(LinString::is_ascii_cached(s, true), Some(true));
+            let chars: Vec<char> = (*s).as_str().chars().collect();
+            let n = chars.len() as i32;
+            for a in -n - 2..n + 3 {
+                for b in -n - 2..n + 3 {
+                    let clamp = |i: i32| (if i < 0 { i + n } else { i }).clamp(0, n) as usize;
+                    let want: String = chars[clamp(a)..clamp(b).max(clamp(a))].iter().collect();
+                    assert_eq!(codepoint_slice_str(s, a, b), want, "slice {a} {b}");
+                }
+            }
+            lin_string_release(s);
         }
     }
 

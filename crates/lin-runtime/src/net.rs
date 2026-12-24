@@ -119,7 +119,11 @@ unsafe fn make_n_addr_port(key: &'static str, n: i32, addr: &str, port: i32, nam
 
 /// udpBind: (port) => Int32 | Error. Bind a UDP socket to 0.0.0.0:port.
 #[no_mangle]
-pub unsafe extern "C" fn lin_udp_bind(port: i32) -> *mut u8 {
+pub unsafe extern "C" fn lin_pair_udp_bind(port: i32) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(udp_bind_boxed(port), crate::tagged::TAG_INT32)
+}
+
+unsafe fn udp_bind_boxed(port: i32) -> *mut u8 {
     match UdpSocket::bind(("0.0.0.0", port as u16)) {
         Ok(sock) => {
             let fd = sock.as_raw_fd();
@@ -179,7 +183,16 @@ pub unsafe extern "C-unwind" fn lin_udp_recv_from(fd: i32, buf: *const u8, named
 
 /// udpSendTo: (fd, addr, port, buf) => Int32 | Error.
 #[no_mangle]
-pub unsafe extern "C" fn lin_udp_send_to(
+pub unsafe extern "C" fn lin_pair_udp_send_to(
+    fd: i32,
+    addr: *const u8,
+    port: i32,
+    buf: *const u8,
+) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(udp_send_to_boxed(fd, addr, port, buf), crate::tagged::TAG_INT32)
+}
+
+unsafe fn udp_send_to_boxed(
     fd: i32,
     addr: *const u8,
     port: i32,
@@ -234,7 +247,11 @@ pub unsafe extern "C" fn lin_udp_close(fd: i32) -> *mut u8 {
 
 /// tcpListen: (port) => Int32 | Error. Bind + listen on 0.0.0.0:port.
 #[no_mangle]
-pub unsafe extern "C" fn lin_tcp_listen(port: i32) -> *mut u8 {
+pub unsafe extern "C" fn lin_pair_tcp_listen(port: i32) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(tcp_listen_boxed(port), crate::tagged::TAG_INT32)
+}
+
+unsafe fn tcp_listen_boxed(port: i32) -> *mut u8 {
     match TcpListener::bind(("0.0.0.0", port as u16)) {
         Ok(listener) => {
             let fd = listener.as_raw_fd();
@@ -276,7 +293,11 @@ pub unsafe extern "C-unwind" fn lin_tcp_accept(fd: i32, named_desc: *const u8, h
 
 /// tcpConnect: (host, port) => Int32 | Error. Connect a stream; register under its fd.
 #[no_mangle]
-pub unsafe extern "C" fn lin_tcp_connect(host: *const u8, port: i32) -> *mut u8 {
+pub unsafe extern "C" fn lin_pair_tcp_connect(host: *const u8, port: i32) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(tcp_connect_boxed(host, port), crate::tagged::TAG_INT32)
+}
+
+unsafe fn tcp_connect_boxed(host: *const u8, port: i32) -> *mut u8 {
     let host_str = match resolve_lin_str(host) {
         Some(s) => s,
         None => return make_error_tagged("invalid host"),
@@ -316,7 +337,11 @@ pub unsafe extern "C" fn lin_tcp_recv(fd: i32, buf: *const u8) -> *mut u8 {
 
 /// tcpSend: (fd, buf) => Int32 | Error. Returns bytes written.
 #[no_mangle]
-pub unsafe extern "C" fn lin_tcp_send(fd: i32, buf: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_pair_tcp_send(fd: i32, buf: *const u8) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(tcp_send_boxed(fd, buf), crate::tagged::TAG_INT32)
+}
+
+unsafe fn tcp_send_boxed(fd: i32, buf: *const u8) -> *mut u8 {
     use std::io::Write;
     let (data, len) = match buf_parts(buf) {
         Some(p) => p,

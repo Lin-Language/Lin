@@ -234,7 +234,11 @@ unsafe fn read_home_dir() -> Option<String> {
 
 /// System uptime in whole seconds since boot. `Int64 | Error`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_os_uptime() -> *mut u8 {
+pub unsafe extern "C" fn lin_pair_os_uptime() -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(os_uptime_boxed(), crate::tagged::TAG_INT64)
+}
+
+unsafe fn os_uptime_boxed() -> *mut u8 {
     // System::uptime() is an associated function in sysinfo 0.39 (no System instance needed).
     let secs = sysinfo::System::uptime();
     alloc_tagged(TAG_INT64, secs as i64 as u64)
