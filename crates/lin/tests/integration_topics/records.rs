@@ -14615,6 +14615,66 @@ print(zip({ "address": null }))
     assert!(!body.contains("rcret") && !body.contains("srel_"), "an intermediate record was counted:\n{body}");
 }
 
+// The last value of a chain is borrowed too when nothing keeps it.
+
+const CHAIN_LAST_SRC: &str = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+
+type Leaf = { "name": String | Null, "id": String | Int32, "tags": String[] | Null }
+type Node = { "leaf": Leaf | Null }
+type Root = { "node": Node | Null }
+
+val make = (i: Int32): Root =>
+  { "node": if i % 4 == 0 then null else { "leaf": if i % 4 == 1 then null else { "name": "c${i}", "id": if i % 2 == 0 then "s${i}" else i, "tags": ["t${i}"] } } }
+
+val fallback = (i: Int32): String => "d${i}"
+
+val roots = (i: Int32) =>
+  val r = make(i)
+  print("${r["node"]["leaf"]["name"] == "c2"} ${r["node"]["leaf"] != null} ${r["node"]["leaf"]["tags"] != null}")
+  print("${make(i)["node"]["leaf"]["name"] == "c3"} ${r["node"]["leaf"]["id"] is String}")
+  if r["node"]["leaf"]["name"] != null then print("named") else print("unnamed")
+  print(r["node"]["leaf"]["name"] ?? "none")
+  print(r["node"]["leaf"]["name"] ?? fallback(i))
+  print(toString(r["node"]["leaf"]["id"] ?? 7))
+  var held = make(i)
+  val swap = (): String =>
+    held = make(i + 2)
+    return "swapped"
+  print(held["node"]["leaf"]["name"] ?? swap())
+  val kept = () => held["node"]["leaf"]["name"]
+  print(toString(kept()))
+  val divide = async(() => if make(i)["node"]["leaf"]["name"] == "c2" then 10 % (i - i) else 0)
+  print("${divide.await() is Error}")
+  return 0
+
+range(0, 6).for(i => roots(i))
+"##;
+
+#[test]
+fn test_the_last_value_of_a_chain_is_borrowed_when_nothing_keeps_it() {
+    let plain = run(CHAIN_LAST_SRC);
+    assert_eq!(&plain[..3], &["false false false", "false false", "unnamed"]);
+    assert_eq!(run_rc_exact(CHAIN_LAST_SRC), plain);
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(CHAIN_LAST_SRC, None, true, true, true, env) {
+            assert_eq!(out, plain);
+        }
+    }
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+type Leaf = { "name": String | Null }
+type Root = { "leaf": Leaf | Null }
+val same = (r: Root): Boolean => r["leaf"]["name"] == "a"
+print("${same({ "leaf": null })}")
+"#,
+    );
+    let body = ir_function(&ir, "same");
+    assert!(!body.contains("lin_tagged_retain") && !body.contains("lin_string_retain") && !body.contains("rcret"), "the value was counted:\n{body}");
+}
+
 // A record built from a narrower literal is re-projected through its nullable records as well, so a
 // wider declared field is held the way it is read.
 

@@ -1142,18 +1142,27 @@ pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide:
     }
 }
 
-/// The phis of a chain of field reads that are only passed through: `(phi, field read)` where the phi
-/// joins that read with `null` (`a["b"]` of a nullable `a`), and the phi itself is only tested against
-/// `null` and read by the next field, straight away, with nothing else run in between.
+/// The values of a chain of field reads that nothing keeps: `(phi, field read)` where the phi joins
+/// that read with `null` (`a["b"]` of a nullable `a`), and the phi itself is only read, straight
+/// away, with nothing else run in between.
 fn borrowed_chain_links(func: &LinFunction) -> Vec<(Temp, Temp)> {
     let mut out = Vec::new();
     for block in &func.blocks {
         for i in &block.instructions {
             let Instruction::Phi { dst, incomings, .. } = i else { continue };
-            // the field read is the last thing its block does before joining
+            // the field read, or it under another type, is the last thing its block does before joining
             let read = incomings.iter().find_map(|(t, from)| {
-                let last = func.block(*from)?.instructions.iter().rev().find(|i| !matches!(i, Instruction::Const { .. } | Instruction::DebugDeclare { .. }))?;
-                matches!(last, Instruction::FieldGet { dst, .. } if dst == t).then_some(*t)
+                let mut wanted = *t;
+                for i in func.block(*from)?.instructions.iter().rev() {
+                    match i {
+                        Instruction::Const { .. } | Instruction::DebugDeclare { .. } => {}
+                        Instruction::CloneBox { dst, src, .. } if *dst == wanted => wanted = *src,
+                        Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && is_alias_coerce(func, *src, from_ty, to_ty) => wanted = *src,
+                        Instruction::FieldGet { dst, .. } => return (*dst == wanted).then_some(*t),
+                        _ => return None,
+                    }
+                }
+                None
             });
             let Some(read) = read else { continue };
             if only_passed_through(func, block, *dst) {
@@ -1164,6 +1173,10 @@ fn borrowed_chain_links(func: &LinFunction) -> Vec<(Temp, Temp)> {
     out
 }
 
+fn boxed_null(func: &LinFunction, t: Temp) -> bool {
+    func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Coerce { dst, from_ty: Type::Null, .. } if *dst == t))
+}
+
 fn chain_incomings(func: &LinFunction, phi: Temp) -> Option<Vec<Temp>> {
     let found = func.blocks.iter().flat_map(|b| b.instructions.iter()).find_map(|i| match i {
         Instruction::Phi { dst, incomings, .. } if *dst == phi => Some(incomings),
@@ -1172,9 +1185,9 @@ fn chain_incomings(func: &LinFunction, phi: Temp) -> Option<Vec<Temp>> {
     Some(found.iter().map(|(t, _)| *t).collect())
 }
 
-/// Whether every use of `value`, defined by a phi of `block`, is a `null` test or a field read of it in
-/// that block or one only it leads to, with nothing but tests and constants before it, and at least one
-/// is a field read.
+/// Whether every use of `value`, defined by a phi of `block`, keeps nothing of it (a test, a
+/// comparison, a copy of its scalar, a measurement, a field read) and is in that block or one only it
+/// leads to, with nothing but the value's own reads before it.
 fn only_passed_through(func: &LinFunction, block: &BasicBlock, value: Temp) -> bool {
     let near_blocks: Vec<&BasicBlock> = std::iter::once(block)
         .chain(successors(&block.terminator).into_iter().filter_map(|s| {
@@ -1190,14 +1203,25 @@ fn only_passed_through(func: &LinFunction, block: &BasicBlock, value: Temp) -> b
             }
         }
     }
+    let used_by = |i: &Instruction| {
+        crate::liveness::instr_use_def(i).0.iter().any(|t| names.contains(t))
+            || matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| names.contains(t)))
+    };
     let field_of = |i: &Instruction| matches!(i, Instruction::FieldGet { object, .. } if names.contains(object));
     let passes = |i: &Instruction| match i {
-        Instruction::Binary { op: Op::Eq | Op::NotEq, lhs, rhs, .. } => [lhs, rhs].iter().any(|t| is_null_const(func, **t)),
-        Instruction::IsType { ty: Type::Null, .. } => true,
-        Instruction::Coerce { dst, .. } => names.contains(dst),
+        Instruction::Binary { .. } => {
+            used_by(i) || matches!(i, Instruction::Binary { op: Op::Eq | Op::NotEq, lhs, rhs, .. } if [lhs, rhs].iter().any(|t| is_null_const(func, **t)))
+        }
+        Instruction::IsType { val, ty, .. } => *ty == Type::Null || names.contains(val),
+        Instruction::Coerce { dst, src, to_ty, .. } => names.contains(dst) || (names.contains(src) && is_value_ty(to_ty)),
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::Length, .. } => used_by(i),
         _ => false,
     };
+    let quiet = |i: &Instruction| {
+        passes(i) || field_of(i) || matches!(i, Instruction::Phi { .. } | Instruction::Const { .. } | Instruction::DebugDeclare { .. })
+    };
     let mut read = false;
+    let mut read_on_an_arm = false;
     let mut after_block = true;
     // the value's own block comes first: what it runs after the value also runs before any successor
     for b in std::iter::once(block).chain(func.blocks.iter().filter(|b| b.id != block.id)) {
@@ -1207,21 +1231,25 @@ fn only_passed_through(func: &LinFunction, block: &BasicBlock, value: Temp) -> b
         let near = near_blocks.iter().any(|n| n.id == b.id);
         let mut undisturbed = b.id == block.id || after_block;
         for i in &b.instructions {
-            let used = crate::liveness::instr_use_def(i).0.iter().any(|t| names.contains(t))
-                || matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| names.contains(t)));
-            if used {
+            if used_by(i) {
                 if !(near && undisturbed && (passes(i) || field_of(i))) {
                     return false;
                 }
-                read |= field_of(i);
+                read = true;
+                read_on_an_arm |= b.id != block.id && !field_of(i);
             }
-            undisturbed &= passes(i)
-                || field_of(i)
-                || matches!(i, Instruction::Phi { .. } | Instruction::Const { .. } | Instruction::DebugDeclare { .. });
+            undisturbed &= quiet(i);
         }
         if b.id == block.id {
             after_block = undisturbed;
         }
+    }
+    // `value ?? default`: the arms meet again, and the default is evaluated after the value was read
+    let arms = &near_blocks[1..];
+    let meet = arms.len() == 2 && matches!((&arms[0].terminator, &arms[1].terminator), (Terminator::Jump(a), Terminator::Jump(b)) if a == b);
+    if read_on_an_arm && meet {
+        let literal = |t: &Temp| func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Const { dst, .. } if dst == t));
+        return arms.iter().flat_map(|b| b.instructions.iter()).all(|i| quiet(i) || matches!(i, Instruction::Coerce { src, .. } if literal(src)));
     }
     read
 }
@@ -1551,6 +1579,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
     // clones of a modelled read that are only borrowed
     let mut clone_views: HashMap<Temp, Temp> = HashMap::new();
     let cx1 = Cx { arity, box_parent: box_parent.clone(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: ubox_payload.clone(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone(), null_consts: null_consts.clone() };
+    let chained: HashSet<Temp> = borrowed_chain_links(func).into_iter().map(|(_, read)| read).collect();
     'cv: for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         let Instruction::CloneBox { dst, src, .. } = i else { continue };
         let (Some(container), true) = (box_parent.get(dst).copied(), is_union(func, *dst) && is_union(func, *src) && box_parent.contains_key(src)) else { continue };
@@ -1562,7 +1591,8 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
                 if !crate::liveness::instr_use_def(u).0.contains(dst) {
                     continue;
                 }
-                if matches!(u, Instruction::Phi { .. }) || uses_of(func, u, &cx1).iter().any(|(t, k)| t == dst && *k != Use::Borrow) {
+                // (the phi of a chain of reads keeps nothing)
+                if (matches!(u, Instruction::Phi { .. }) && !chained.contains(dst)) || uses_of(func, u, &cx1).iter().any(|(t, k)| t == dst && *k != Use::Borrow) {
                     continue 'cv;
                 }
             }
@@ -2875,7 +2905,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             mark(c, "not single-def");
         }
     }
-    // An intermediate record of `a["b"]["c"]` is a view, like the field it is read from.
+    // What a chain of field reads joins with `null` is a view, like the field it is read from.
     for (dst, parent) in borrowed_chain_links(func) {
         let (Some(c), Some(incomings)) = (cls(dst), chain_incomings(func, dst)) else { continue };
         let mut of = BTreeSet::new();
@@ -2884,10 +2914,11 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 of.extend(classes[i].parent);
                 true
             },
-            (i, false) => i.is_none_or(|i| classes[i].immortal()),
+            // (a `null` boxed as a union is the null pointer)
+            (i, false) => i.is_none_or(|i| classes[i].immortal()) || boxed_null(func, *t),
             (None, true) => false,
         });
-        if viewed && of.len() == 1 && classes[c].ok() && !classes[c].is_union && classes[c].def == Some(Def::Phi) {
+        if viewed && of.len() == 1 && classes[c].ok() && classes[c].def == Some(Def::Phi) {
             let parent = of.into_iter().next().expect("one parent");
             classes[c].def = Some(Def::View(incomings[0]));
             classes[c].parent = Some(parent);
@@ -3944,6 +3975,13 @@ mod tests {
             vec![],
             ty.clone(),
         )
+    }
+
+    #[test]
+    fn a_chain_value_that_is_returned_is_not_a_view() {
+        let mut f = chain(None);
+        f.blocks[5].terminator = Terminator::Return(Some(Temp(4)));
+        assert_eq!(borrowed_chain_links(&f), vec![]);
     }
 
     #[test]
