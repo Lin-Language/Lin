@@ -16256,3 +16256,40 @@ print(h)
         run_asan_case(&src, true, true);
     }
 }
+
+/// #1311: converting whole floats for a recursive slot converts a shared value once, so it stays
+/// shared, and a value that holds itself still does.
+#[test]
+fn test_converting_for_a_recursive_slot_keeps_sharing_and_cycles() {
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type R = { "a": Int32, "kids": R[] }
+val put = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val poke = (x: AnyVal): Null => x["kids"][0]["kids"][0]["a"] = 9
+val peek = (x: AnyVal): AnyVal => x["kids"][1]["kids"][0]["a"]
+
+val shared: R = { "a": 0, "kids": [] }
+val child: AnyVal = { "a": 4.0, "kids": [] }
+val p: AnyVal = { "a": 1, "kids": [child] }
+val q: AnyVal = { "a": 2, "kids": [child] }
+put(shared, [p, q])
+poke(shared)
+print(peek(shared))
+
+val deep: R = { "a": 0, "kids": [] }
+var tree: AnyVal = { "a": 4.0, "kids": [] }
+range(0, 40).for(i => tree = { "a": 4.0, "kids": [tree, tree] })
+put(deep, [tree])
+print("stored")
+
+val cyclic: R = { "a": 0, "kids": [] }
+val node: AnyVal = { "a": 4.0, "kids": [] }
+node["kids"] = [node]
+put(cyclic, [node])
+val set = (x: AnyVal): Null => x["kids"][0]["kids"][0]["kids"][0]["a"] = 7
+set(cyclic)
+val get = (x: AnyVal): AnyVal => x["kids"][0]["a"]
+print(get(cyclic))
+"#;
+    assert_eq!(run(src), vec!["9", "stored", "7"]);
+}

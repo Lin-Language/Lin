@@ -181,6 +181,8 @@ pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conforme
     if !matches!(value.tag, TAG_ARRAY | TAG_MAP | TAG_RECORD) {
         return conform_level(shape, value);
     }
+    // One store is one conversion, however many parts of it convert.
+    let _copies = crate::decode::CopiesScope::start();
     crate::deep::walk(|| conform_level(shape, value))
 }
 
@@ -208,8 +210,10 @@ unsafe fn conform_level(shape: *const Shape, value: &TaggedVal) -> Conformed {
             return Ok(None);
         }
         // A recursive type has no nested shape to convert by, so the descriptor converts the value.
-        let Some(converted) = crate::decode::with_whole_floats_converted(value, shape.schema) else {
-            return Err(Misfit::Value(None));
+        let converted = match crate::decode::with_whole_floats_converted(value, shape.schema) {
+            Ok(Some(converted)) => converted,
+            Ok(None) => return Err(Misfit::Value(None)),
+            Err(wrong) => return Err(Misfit::Value(Some(wrong))),
         };
         let taken = *(converted as *const TaggedVal);
         lin_tagged_free_box(converted);
