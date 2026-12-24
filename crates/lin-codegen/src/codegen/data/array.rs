@@ -753,6 +753,84 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(ok_b);
     }
 
+    /// `arr[i] = flag` on a `Boolean[]`, which holds tagged slots. Stored inline where `lin_array_set` would
+    /// do no more than that: a plain tagged list with no declared element shape, neither immortal (a
+    /// module value, frozen or shared between threads) nor a read-only copy, an index in bounds and a slot
+    /// that owns nothing. Anything else goes to the runtime.
+    pub(crate) fn bool_array_set(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>) {
+        // `LinArray` header offsets, held to the runtime's layout by its own assertions.
+        const ELEM_TAG: u64 = 4;
+        const READ_ONLY: u64 = 7;
+        const DATA: u64 = 24;
+        const SHAPE: u64 = 48;
+        const SLOT_SIZE: u64 = 16;
+        const SLOT_PAYLOAD: u64 = 8;
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let (i8_ty, i32_ty, i64_ty) = (self.context.i8_type(), self.context.i32_type(), self.context.i64_type());
+        let arr_ptr = arr.into_pointer_value();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let plain_bb = self.context.append_basic_block(llvm_fn, "bset_plain");
+        let shaped_bb = self.context.append_basic_block(llvm_fn, "bset_shaped");
+        let slot_bb = self.context.append_basic_block(llvm_fn, "bset_slot");
+        let store_bb = self.context.append_basic_block(llvm_fn, "bset_store");
+        let slow_bb = self.context.append_basic_block(llvm_fn, "bset_slow");
+        let done_bb = self.context.append_basic_block(llvm_fn, "bset_done");
+        let field = |cg: &mut Self, at: u64| unsafe { cg.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(at, false)], "bset_p") };
+
+        let rc = self.builder.load(i32_ty, arr_ptr, "bset_rc").into_int_value();
+        let counted = self.builder.int_compare(IntPredicate::SGE, rc, i32_ty.const_zero(), "bset_counted");
+        let tag_p = field(self, ELEM_TAG);
+        let tag = self.builder.load(i8_ty, tag_p, "bset_etag");
+        self.tbaa_tag_hdr(tag);
+        let tagged = self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(0xFF, false), "bset_tagged");
+        let flag_p = field(self, READ_ONLY);
+        let flag = self.builder.load(i8_ty, flag_p, "bset_ro").into_int_value();
+        let writable = self.builder.int_compare(IntPredicate::EQ, flag, i8_ty.const_zero(), "bset_writable");
+        let len = self.array_len_inline(arr);
+        let inside = self.builder.int_compare(IntPredicate::ULT, idx, len, "bset_inside");
+        let a = self.builder.and(counted, tagged, "bset_a");
+        let b = self.builder.and(writable, inside, "bset_b");
+        let ok = self.builder.and(a, b, "bset_ok");
+        self.builder.conditional_branch(ok, plain_bb, slow_bb);
+
+        // The `SHAPE` word is the element shape only in a tagged list.
+        self.builder.position_at_end(plain_bb);
+        let shape_p = field(self, SHAPE);
+        let shape = self.builder.load(ptr_ty, shape_p, "bset_shape").into_pointer_value();
+        let shapeless = self.builder.build_is_null(shape, "bset_shapeless").unwrap();
+        self.builder.conditional_branch(shapeless, slot_bb, shaped_bb);
+
+        // A list once viewed as `AnyVal` has a shape; a flag is stored as it is where that accepts one.
+        self.builder.position_at_end(shaped_bb);
+        let accepts = self.builder.load(i32_ty, shape, "bset_accepts").into_int_value();
+        let bit = self.builder.and(accepts, i32_ty.const_int(u64::from(lin_common::shape::BOOL), false), "bset_bit");
+        let takes = self.builder.int_compare(IntPredicate::NE, bit, i32_ty.const_zero(), "bset_takes");
+        self.builder.conditional_branch(takes, slot_bb, slow_bb);
+
+        self.builder.position_at_end(slot_bb);
+        let data_p = field(self, DATA);
+        let data = self.builder.load(ptr_ty, data_p, "bset_data").into_pointer_value();
+        let at = self.builder.int_mul(idx, i64_ty.const_int(SLOT_SIZE, false), "bset_at");
+        let slot = unsafe { self.builder.gep(i8_ty, data, &[at], "bset_elem") };
+        let old = self.builder.load(i8_ty, slot, "bset_old").into_int_value();
+        let null = self.builder.int_compare(IntPredicate::EQ, old, i8_ty.const_int(lin_common::tags::TAG_NULL as u64, false), "bset_null");
+        let boolean = self.builder.int_compare(IntPredicate::EQ, old, i8_ty.const_int(lin_common::tags::TAG_BOOL as u64, false), "bset_bool");
+        let owns_nothing = self.builder.or(null, boolean, "bset_scalar");
+        self.builder.conditional_branch(owns_nothing, store_bb, slow_bb);
+
+        self.builder.position_at_end(store_bb);
+        self.builder.store(slot, i64_ty.const_int(lin_common::tags::TAG_BOOL as u64, false));
+        let payload_p = unsafe { self.builder.gep(i8_ty, slot, &[i64_ty.const_int(SLOT_PAYLOAD, false)], "bset_payload_p") };
+        let payload = self.builder.int_z_extend(value.into_int_value(), i64_ty, "bset_payload");
+        self.builder.store(payload_p, payload);
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(slow_bb);
+        self.emit_array_set(arr, idx, value, &Type::Bool);
+        self.builder.unconditional_branch(done_bb);
+        self.builder.position_at_end(done_bb);
+    }
+
     pub(crate) fn emit_array_set(&mut self, arr_ptr: BasicValueEnum<'ctx>, idx_i64: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type) {
         self.emit_array_write_bounds_check(arr_ptr, idx_i64);
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());

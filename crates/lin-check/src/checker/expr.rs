@@ -1471,7 +1471,10 @@ impl Checker {
             {
                 let in_tail = self.in_tail_position;
                 self.in_tail_position = false;
-                let typed_cond = self.check_expr(condition, &Type::Bool)?;
+                let typed_cond = self.check_expr(condition, &Type::Bool).map_err(|mut error| {
+            Self::add_condition_help(condition, &mut error);
+            error
+        })?;
                 self.in_tail_position = in_tail;
                 let consumed_before = self.consumed_streams.clone();
                 let narrowing_facts = self.compound_condition_narrowings(condition);
@@ -1983,12 +1986,8 @@ impl Checker {
             ));
         }
         let ty = self.env.effective_type(name).ok_or_else(|| {
-            let all_names = self.env.all_names();
-            let suggestion = lin_common::closest_match(name, all_names.into_iter(), 2);
             let mut diag = Diagnostic::error(span, format!("Undefined variable '{}'", name));
-            if let Some(s) = suggestion {
-                diag = diag.with_help(format!("did you mean '{}'?", s));
-            }
+            diag.help = self.undefined_name_help(name, None);
             diag
         })?;
         let ty = match ty {
@@ -2241,6 +2240,9 @@ impl Checker {
             // and maps from the runtime's `AnyVal` results (`"headers": r["headers"]`), which the
             // record-field and `AnyVal -> { K: V }` rules would otherwise reject.
             Type::TypeVar(n) if *n == u32::MAX && !self.lenient_json => Type::TypeVar(u32::MAX),
+            // A read of a `T` is dynamic, as on `AnyVal` (spec §5.6): the body can say nothing
+            // of what it yields.
+            Type::TypeVar(n) if crate::compat::is_rigid_type_param(*n) => Type::TypeVar(u32::MAX),
             Type::TypeVar(_) => self.env.fresh_type_var(),
             Type::Union(variants) => {
                 // Peel Null out, compute result type for the non-null variants, then add Null back.
@@ -2744,6 +2746,9 @@ impl Checker {
             // and maps from the runtime's `AnyVal` results (`"headers": r["headers"]`), which the
             // record-field and `AnyVal -> { K: V }` rules would otherwise reject.
             Type::TypeVar(n) if *n == u32::MAX && !self.lenient_json => Type::TypeVar(u32::MAX),
+            // A read of a `T` is dynamic, as on `AnyVal` (spec §5.6): the body can say nothing
+            // of what it yields.
+            Type::TypeVar(n) if crate::compat::is_rigid_type_param(*n) => Type::TypeVar(u32::MAX),
             Type::TypeVar(_) => self.env.fresh_type_var(),
             Type::Union(variants) => {
                 // A Named alias resolving to a union (e.g. `type Ast = Num | BinOp`). Mirror the
@@ -3489,7 +3494,10 @@ impl Checker {
         // Condition is not in tail position; branches inherit it.
         let in_tail = self.in_tail_position;
         self.in_tail_position = false;
-        let typed_cond = self.check_expr(condition, &Type::Bool)?;
+        let typed_cond = self.check_expr(condition, &Type::Bool).map_err(|mut error| {
+            Self::add_condition_help(condition, &mut error);
+            error
+        })?;
         self.in_tail_position = in_tail;
         // Affine branch merge (streams brief §7): each branch starts from the consumed set as it
         // was BEFORE the `if`; afterwards a Stream is consumed if it was consumed in EITHER branch

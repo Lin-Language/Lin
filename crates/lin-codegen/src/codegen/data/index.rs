@@ -1914,6 +1914,8 @@ impl<'ctx> Codegen<'ctx> {
                 // back. A FixedArray is always stored tagged (heterogeneous slots) — handled below.
                 else if Self::is_flat_scalar(elem) && elem.as_ref() == val_ty {
                     self.flat_array_set(obj, idx, value, val_ty, proven_inbounds);
+                } else if matches!(elem.as_ref(), Type::Bool) && matches!(val_ty, Type::Bool) {
+                    self.bool_array_set(obj, idx, value);
                 } else {
                     self.emit_array_set(obj, idx, value, val_ty);
                 }
@@ -2955,7 +2957,15 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(chk_rec_bb);
         self.builder.conditional_branch(is_rec_tag, rec_bb, no_bb);
         self.builder.position_at_end(rec_bb);
-        let rec_val = if Self::bafg_is_numeric_scalar(result_ty) {
+        let rec_val = if matches!(result_ty, Type::Float32 | Type::Float64) {
+            let raw = self.builder.call(self.rt.record_read_f64, &[inner_obj.into(), key_str.into()], "bafg_rf64")
+                .try_as_basic_value().unwrap_basic().into_float_value();
+            if matches!(result_ty, Type::Float32) {
+                self.builder.float_trunc(raw, self.context.f32_type(), "bafg_f32").into()
+            } else {
+                raw.into()
+            }
+        } else if Self::bafg_is_numeric_scalar(result_ty) {
             // Scalar field: unboxed read, no allocation, 0 for a missing field.
             let raw = self.builder.call(self.rt.record_read_i64, &[inner_obj.into(), key_str.into()], "bafg_ri64")
                 .try_as_basic_value().unwrap_basic().into_int_value();

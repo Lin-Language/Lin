@@ -244,6 +244,7 @@ fn intrinsic_ret_is_heap(intr: &Intrinsic) -> bool {
             | ArrayAllocate
             | ArrayAllocateFilled
             | ListCopy
+            | ListWindows
             | ListReversed
             | ListJoined { .. }
             | ListView { .. }

@@ -3319,7 +3319,8 @@ impl<'ctx> Codegen<'ctx> {
                                                         let mut targs: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
                                                         targs.extend(arg_vals.iter().cloned());
                                                         let tcall = self.builder.indirect_call(typed_fn_ty, tf, &targs, "ir_typed_call");
-                                                        let tres = tcall.try_as_basic_value().unwrap_basic();
+                                                        let tres = tcall.try_as_basic_value().basic()
+                                                            .unwrap_or_else(|| ptr_ty.const_null().into());
                                                         let typed_pred = self.builder.get_insert_block().unwrap();
                                                         self.builder.unconditional_branch(merge_bb);
                                                         self.builder.position_at_end(boxed_bb);
@@ -4820,10 +4821,13 @@ impl<'ctx> Codegen<'ctx> {
                                     } else {
                                         self.builder.not(is_null, "fu_isval")
                                     }
-                                } else if func.repr_of(*val).nullable_record_fields().is_some()
+                                } else if (func.repr_of(*val).nullable_record_fields().is_some()
+                                    || func.repr_of(*val).nullable_sumnode_sum_ty().is_some_and(|s| {
+                                        matches!(ty, Type::Null) || Type::same_sum_tags(s, ty)
+                                    }))
                                     && v.is_pointer_value()
                                 {
-                                    // Stage 3 NullableRecord: raw sealed ptr or null.
+                                    // A nullable record or sum is a raw pointer or null.
                                     // `is T` (the sealed record type) = non-null; `is Null` = null.
                                     let pi = self.builder.ptr_to_int(
                                         v.into_pointer_value(), i64_ty, "nr_is_p2i");
@@ -5086,7 +5090,12 @@ impl<'ctx> Codegen<'ctx> {
                                 // A typed container becoming a dynamic value, or a dynamic value
                                 // taken as a typed container, takes the shape of its static type.
                                 match (Self::is_union_type(from_ty), Self::is_union_type(to_ty)) {
-                                    (false, true) => self.emit_shape_stamp(result, from_ty),
+                                    (false, true) => {
+                                        self.emit_shape_stamp(result, from_ty);
+                                        if to_ty.is_any_val() {
+                                            self.emit_record_stamp(result, from_ty);
+                                        }
+                                    }
                                     (true, false) if Self::is_dynamic_source(from_ty) => self.emit_shape_stamp(sv, to_ty),
                                     _ => {}
                                 }

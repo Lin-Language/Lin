@@ -43,7 +43,7 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
         i,
         BoxNull | BoxBool | BoxInt32 | BoxInt64 | BoxFloat64 | BoxStr | BoxObject | BoxArray | BoxFunction | ToJson | Keys | ValueKey | ArrayAlloc | BoxSum
             | ArrayAllocate | ArrayAllocateFilled | FlatArrayAlloc(_) | ObjectAlloc | Alloc | ToString | TaggedToString | IntToString | FloatToString
-            | BoolToString | NullToString | StringConcat | StringBuildN | Concat | ArrayConcat | ListCopy | ListReversed
+            | BoolToString | NullToString | StringConcat | StringBuildN | Concat | ArrayConcat | ListCopy | ListWindows | ListReversed
             | ListJoined { .. } | ListView { .. }
             // concurrency family, read against `async_rt.rs` / `shared.rs`: a promise is boxed into a new shell
             // (`box_promise`); `lin_await_promise` copies or moves the settled value out; `lin_shared_new` boxes a
@@ -65,7 +65,7 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
             | StreamReduce | StreamFind | StreamSome | StreamEvery | StreamWhile
             // `lin_from_json` (decode.rs): a rebuilt value, `lin_tagged_clone` of the input (a new `alloc_tagged` box, or a
             // cached static scalar box nothing frees) or a new decode `Error`; never the input box itself
-    ) || matches!(i, FromJson { .. } | Narrow { boxed: true, .. } | ConvertTuple { .. })
+    ) || matches!(i, FromJson { .. } | Narrow { boxed: true, .. } | ConvertContainer { .. })
 }
 
 /// Runtime symbols audited in `lin-runtime` to return a FRESH value on every path (a new `alloc_tagged` box, a

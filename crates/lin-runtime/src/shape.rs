@@ -177,12 +177,10 @@ pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conforme
     }
 }
 
-/// The element tag of the packed buffer a typed list of `element` is, or `None` for a tagged list.
+/// The element tag of the packed buffer a typed list of `element` is, or `None` for a tagged list: one
+/// of numbers is packed, a `Boolean[]` is not.
 pub(crate) fn packed_tag(element: &Shape) -> Option<u8> {
-    if element.accepts == bits::BOOL {
-        return Some(TAG_BOOL);
-    }
-    (element.number != 0 && element.accepts == bits::NUMBER).then_some(element.number as u8)
+    (element.number != 0 && element.accepts & !bits::LITERAL == bits::NUMBER).then_some(element.number as u8)
 }
 
 pub(crate) fn is_record_list(element: &Shape) -> bool {
@@ -194,6 +192,25 @@ fn holds_shaped(element: &Shape) -> bool {
     unsafe {
         (!element.list.is_null() && packed_tag(&*element.list).is_none() && !is_record_list(&*element.list))
             || !element.map.is_null()
+            || is_map_record(element)
+    }
+}
+
+/// Whether `shape` is that of a record held as a map, which states its identity and nothing else.
+fn is_map_record(shape: &Shape) -> bool {
+    shape.accepts & bits::OBJECT != 0
+        && shape.record.is_null()
+        && shape.map.is_null()
+        && shape.list.is_null()
+        && shape.id != 0
+}
+
+unsafe fn declare_record(map: *mut LinMap, shape: *const Shape) {
+    if !crate::string::rc_is_frozen(crate::string::rc_peek(&(*map).refcount))
+        && (*map).read_only & crate::map::MAP_READ_ONLY == 0
+    {
+        let marked = shape.map_addr(|a| a | DECLARED_RECORD) as *mut Shape;
+        let _ = (*map).shape.compare_exchange(std::ptr::null_mut(), marked, Ordering::Relaxed, Ordering::Relaxed);
     }
 }
 
@@ -224,7 +241,7 @@ pub(crate) unsafe fn list_shape(arr: *const LinArray) -> *const Shape {
 /// Whether `arr` was a `String[]` when it was first viewed as `AnyVal`.
 pub(crate) unsafe fn holds_only_strings(arr: *const LinArray) -> bool {
     let shape = list_shape(arr);
-    !shape.is_null() && (*shape).accepts == bits::STRING
+    !shape.is_null() && (*shape).accepts & !bits::LITERAL == bits::STRING
 }
 
 /// Forget what the lists and maps of a freshly copied `value` were declared to hold.
@@ -268,13 +285,29 @@ unsafe fn set_list_shape(arr: *mut LinArray, shape: *const Shape) {
     }
 }
 
+/// Marks the shape slot of a map that holds a record's declared type rather than a value shape.
+const DECLARED_RECORD: usize = 1;
+
 /// The value shape of a map, or null.
 pub(crate) unsafe fn map_shape(map: *const LinMap) -> *const Shape {
-    (*map).shape.load(Ordering::Relaxed)
+    let shape = (*map).shape.load(Ordering::Relaxed);
+    if shape.addr() & DECLARED_RECORD != 0 {
+        return std::ptr::null();
+    }
+    shape
+}
+
+/// The identity of the record type a record held as a map was first boxed as, or 0.
+pub(crate) unsafe fn declared_record(map: *const LinMap) -> u64 {
+    let shape = (*map).shape.load(Ordering::Relaxed);
+    if shape.addr() & DECLARED_RECORD == 0 {
+        return 0;
+    }
+    (*shape.map_addr(|a| a & !DECLARED_RECORD)).id
 }
 
 unsafe fn set_map_shape(map: *mut LinMap, shape: *const Shape) {
-    if (*map).shape.load(Ordering::Relaxed).is_null()
+    if map_shape(map).is_null()
         && !crate::string::rc_is_frozen(crate::string::rc_peek(&(*map).refcount))
         && (*map).read_only & crate::map::MAP_READ_ONLY == 0
     {
@@ -660,6 +693,7 @@ pub(crate) unsafe fn stamp_value(shape: *const Shape, value: &TaggedVal) {
                 stamp_elements(element_shape, shape.list, arr);
             }
         }
+        TAG_MAP if is_map_record(shape) => declare_record(value.payload as *mut LinMap, shape),
         TAG_MAP if !shape.map.is_null() => {
             let map = value.payload as *mut LinMap;
             if map_shape(map).is_null() {
