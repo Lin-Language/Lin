@@ -6693,3 +6693,26 @@ print(f({ "a": 1 }))
     assert_eq!(run(src), vec!["c=null", "c=text", "other"]);
     run_asan_case(src, true, true);
 }
+
+/// Tests that failed rule their types out, though the records share no key (#1265).
+#[test]
+fn test_two_failed_record_tests_leave_the_third_record() {
+    let src = r#"import { print } from "std/io"
+type A = { "a": Int32 }
+type B = { "b": Int32 }
+type C = { "c": Int32 }
+val f = (x: A | B | C): Int32 =>
+  if x is A || x is B then return 0
+  val y: C = x
+  return y["c"]
+val g = (x: A | B | C): Int32 =>
+  if !(x is A) && !(x is B) then
+    val y: C = x
+    return y["c"]
+  return 0
+val v: C = { "c": 3 }
+print(f(v))
+print(g(v))
+"#;
+    assert_eq!(run(src), vec!["3", "3"]);
+}

@@ -239,6 +239,7 @@ fn expr_place_root(expr: &Expr) -> Option<&str> {
 }
 
 /// Which side (then/else) of a `NarrowTest` to merge when combining facts from `&&` or `||`.
+#[derive(Clone, Copy, PartialEq)]
 enum Side { Then, Else }
 
 /// Merge `incoming` facts into `acc` on a single side (`Then` or `Else`), intersecting
@@ -294,6 +295,21 @@ fn either(place: &NarrowPlace, a: &[NarrowTest], b: &[NarrowTest], side: Side) -
         }
     };
     Some(Type::flatten_union(vec![of(a)?, of(b)?]))
+}
+
+/// Whether what `condition` says on `side` comes only from tests that failed. Those rule their types
+/// out, where a test that passed only says the value fits its type, as it may fit others.
+fn from_failed_tests(condition: &Expr, side: Side) -> bool {
+    match condition {
+        Expr::Is { .. } => side == Side::Else,
+        Expr::UnaryOp { op: lin_parse::ast::UnaryOp::Not, operand, .. } => {
+            from_failed_tests(operand, if side == Side::Then { Side::Else } else { Side::Then })
+        }
+        Expr::BinaryOp { left, op: BinOp::And | BinOp::Or, right, .. } => {
+            from_failed_tests(left, side) && from_failed_tests(right, side)
+        }
+        _ => false,
+    }
 }
 
 /// The union of the members `a` and `b` share, or `None` when they share none.
@@ -3301,8 +3317,11 @@ impl Checker {
                 let mut facts_a = self.compound_condition_narrowings(left);
                 let facts_b = self.compound_condition_narrowings(right);
                 let else_a = facts_a.clone();
-                let keep = |place: &NarrowPlace, narrowed: &Type| self.excludes_the_rest(place, narrowed);
+                let ruled_out = from_failed_tests(left, Side::Then) || from_failed_tests(right, Side::Then);
+                let keep = |place: &NarrowPlace, narrowed: &Type| ruled_out || self.excludes_the_rest(place, narrowed);
                 merge_side_into(&mut facts_a, facts_b.clone(), Side::Then, &keep);
+                let ruled_out = from_failed_tests(condition, Side::Else);
+                let keep = |place: &NarrowPlace, narrowed: &Type| ruled_out || self.excludes_the_rest(place, narrowed);
                 // The else side is ¬A ∨ ¬B: a place is known there only when both say what it is.
                 for f in &mut facts_a {
                     f.else_ty = either(&f.place, &else_a, &facts_b, Side::Else).filter(|t| keep(&f.place, t));
@@ -3318,8 +3337,11 @@ impl Checker {
                 let mut facts_a = self.compound_condition_narrowings(left);
                 let facts_b = self.compound_condition_narrowings(right);
                 let then_a = facts_a.clone();
-                let keep = |place: &NarrowPlace, narrowed: &Type| self.excludes_the_rest(place, narrowed);
+                let ruled_out = from_failed_tests(left, Side::Else) || from_failed_tests(right, Side::Else);
+                let keep = |place: &NarrowPlace, narrowed: &Type| ruled_out || self.excludes_the_rest(place, narrowed);
                 merge_side_into(&mut facts_a, facts_b.clone(), Side::Else, &keep);
+                let ruled_out = from_failed_tests(condition, Side::Then);
+                let keep = |place: &NarrowPlace, narrowed: &Type| ruled_out || self.excludes_the_rest(place, narrowed);
                 for f in &mut facts_a {
                     f.then_ty = either(&f.place, &then_a, &facts_b, Side::Then).filter(|t| keep(&f.place, t));
                     f.proves.retain(|(_, then)| !*then);
