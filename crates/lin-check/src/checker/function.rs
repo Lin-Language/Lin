@@ -3,7 +3,6 @@ use lin_parse::ast::{Expr, Param, Pattern};
 
 use super::Checker;
 use super::helpers::is_all_scalar_sealed_record;
-use crate::resolve::resolve_type;
 use crate::typed_ir::*;
 use crate::types::Type;
 use crate::env::TypeDecl;

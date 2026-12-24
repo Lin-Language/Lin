@@ -1176,3 +1176,48 @@ fn a_tuple_whose_records_differ_only_by_a_literal_type_is_shared() {
     let program = "import { print } from \"std/io\"\ntype R = { \"n\": Int32, \"k\": String, \"m\": Int32 }\ntype W = { \"n\": Int32, \"k\": \"a\", \"m\": 1 | 2 }\nval f = (p: [R, Int32]): Null =>\n  p[0][\"n\"] = 9\n  return null\nval v: [W, Int32] = [{ \"n\": 1, \"k\": \"a\", \"m\": 1 }, 2]\nf(v)\nprint(v[0][\"n\"])\n";
     assert_eq!(run(program), vec!["9"]);
 }
+
+/// Records held as maps that are widened only in a scalar field, beside a field whose type keeps them
+/// held as maps.
+const MAP_HELD: [&str; 3] = [
+    "type L = { \"t\": \"l\", \"n\": Int32 }\ntype N = { \"t\": \"n\", \"c\": E[] }\ntype E = L | N\ntype S = { \"v\": Int32, \"kids\": E[] | Null }\ntype T = { \"v\": Int32 | String, \"kids\": E[] | Null }",
+    "type S = { \"v\": Int32, \"kids\": S[] | Null }\ntype T = { \"v\": Int32 | String, \"kids\": T[] | Null }",
+    "type S = { \"v\": Int32, \"in\": S[] | Int32 | Null }\ntype T = { \"v\": Int32 | String, \"in\": S[] | Int32 | Null }",
+];
+
+#[test]
+fn a_record_held_as_a_map_is_copied_where_a_field_is_widened() {
+    let binds = [
+        "val w: T = leaf",
+        "var w: T = leaf",
+        "val ws: T[] = [leaf]\nval w = ws[0]",
+        "val ws: T[] = []\nws.push(leaf)\nval w = ws[0]",
+        "val e: T[] = []\nval ws: T[] = e.concat([leaf])\nval w = ws[0]",
+        "val h: { \"g\": T } = { \"g\": leaf }\nval w = h[\"g\"]",
+        "val f = (x: S): T => x\nval w = f(leaf)",
+    ];
+    for types in MAP_HELD {
+        for bind in binds {
+            let lines: Vec<&str> = types.lines().collect();
+            for types in [lines.join("\n"), lines.iter().rev().copied().collect::<Vec<_>>().join("\n")] {
+                let program = format!(
+                    "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nimport {{ concat }} from \"std/iter\"\n{types}\nval leaf: S = {{ \"v\": 5, {kids} }}\n{bind}\nif w is Null then print(\"?\") else\n  w[\"v\"] = \"text\"\n  print(\"${{w[\"v\"]}} ${{leaf[\"v\"] + 1}}\")\n",
+                    kids = if types.contains("\"in\"") { "\"in\": null" } else { "\"kids\": null" },
+                );
+                assert_eq!(run(&program), vec!["text 6"], "{program}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_record_held_as_a_map_is_not_passed_to_a_parameter_that_writes_a_widened_field() {
+    let types = "type D = { \"n\": Int32, \"in\": D[] | Int32 }\ntype W = { \"n\": Int32 | String, \"in\": D[] | Int32 }\nval d: D = { \"n\": 1, \"in\": 1 }";
+    let writing = format!("{types}\nval f = (w: W): Null => w[\"n\"] = \"text\"\nf(d)\n");
+    let (ok, errors) = check(&writing);
+    assert!(!ok && errors.contains("that write would not reach `d`"), "{errors}");
+    let reading = format!(
+        "import {{ print }} from \"std/io\"\n{types}\nval f = (w: W): Null => print(w[\"n\"])\nf(d)\n"
+    );
+    assert_eq!(run(&reading), vec!["1"]);
+}
