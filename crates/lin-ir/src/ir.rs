@@ -56,6 +56,8 @@ pub enum JsonSource {
     File,
     /// JSON text: `lin_parse_json_typed`.
     Text,
+    /// The result of a `JsonHold`: `lin_json_held_decode`.
+    Held,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +70,11 @@ pub enum Intrinsic {
     /// The return of a record the function may hold on its own stack: a heap copy of a stack record,
     /// otherwise the record, retained (`escape::analyze`).
     ReturnRecord,
+    /// `readJson` (`file`) or the parse of a string, keeping the checked text in place of the tree
+    /// (`lin_json_hold_file`, `lin_json_hold_text`). `names` are the fields its tests ask for.
+    JsonHold { file: bool, names: Vec<String> },
+    /// Turns a held value into the parsed tree, in place (`lin_json_unhold`).
+    JsonUnhold,
     /// `append(list, item)`: a new list, or `list` extended (`codegen/spread_reuse.rs`).
     ArrayAppend,
     /// `concat(a, b)` of two lists, boxed: a new list, or `a` extended.

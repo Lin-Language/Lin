@@ -750,3 +750,241 @@ rows("[{\"a\":1,\"b\":2},{\"b\":3,\"a\":4}]")
     assert_eq!(fused, "{\"zoe\":9,\"10\":2,\"adam\":3,\"2\":4}\n[{\"b\":2,\"a\":1},{\"b\":3,\"a\":4}]\n");
     assert_eq!(fused, run_built(src, &[("LIN_NO_JSON_SOURCE_FUSE", "1")]));
 }
+
+/// Functions that test a parsed value before decoding it, and hold its text for that.
+const HELD_FORMS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { readJson, writeFile } from "std/fs"
+import { fromJson, toJson } from "std/json"
+import { parseBody } from "std/http"
+
+type C = { "port": Int32 }
+type Named = { "type": String, "message": Int32 }
+
+val early = (p: String): String =>
+  val data = readJson(p)
+  if data is Error then return "bad ${toJson(data)}"
+  return toString(C.fromJson(data))
+
+val body = (s: String): String =>
+  val data = parseBody({ "body": s })
+  if data is Error then return toString(data)
+  return toString(C[].fromJson(data))
+
+val matched = (s: String): String =>
+  val data = parseBody({ "body": s })
+  return match data
+    is Error => "bad ${toJson(data)}"
+    else => toString(C.fromJson(data))
+
+val scalars = (s: String): String =>
+  val data = parseBody({ "body": s })
+  if data is String then return "string ${data}"
+  if data is Null then return "null"
+  if data is Int32 then return "int ${data}"
+  if data is Float64 then return "float ${data}"
+  if data is Boolean then return "bool ${data}"
+  return toString(Named.fromJson(data))
+
+val read = (s: String): String =>
+  val data = parseBody({ "body": s })
+  if data is { "type": "error", "message": "no" } then return "refused ${data["message"]} ${toJson(data)}"
+  return toString(C.fromJson(data))
+
+val changed = (p: String): String =>
+  val data = readJson(p)
+  if data is Error then return "bad"
+  writeFile(p, "{ \"port\": 2 }")
+  return toString(C.fromJson(data))
+
+val mended = (s: String): String =>
+  val data = parseBody({ "body": s })
+  if data is Error then
+    val loose: AnyVal = data
+    loose["port"] = 9
+    print(toJson(data))
+  return toString(C.fromJson(data))
+"#;
+
+fn held_documents() -> Vec<String> {
+    let mut documents: Vec<String> = [
+        r#"{"port":1}"#,
+        r#"{"port":1,"extra":[{"a":null}]}"#,
+        r#"{"port":"x"}"#,
+        r#"{"port":1,"port":7}"#,
+        r#"[{"port":1},{"port":2}]"#,
+        r#"[1,2]"#,
+        r#"[]"#,
+        r#"{}"#,
+        r#"{"type":"error","message":"no","port":3}"#,
+        r#"{"type":"error","message":{"deep":[1,2.5,"s"]}}"#,
+        r#"{"type":"error","message":4,"port":3}"#,
+        r#"{"type":"error","port":3}"#,
+        r#"{"type":"error","message":null,"port":3}"#,
+        r#"{"type":"ok","type":"error","message":"last wins"}"#,
+        r#"{"type":"error","type":"ok","message":"last wins","port":1}"#,
+        r#"{"typ\u0065":"err\u006fr","message":"escaped"}"#,
+        r#"{"\u0000json text":"{}","port":5}"#,
+        r#""a string""#,
+        r#"12"#,
+        r#"12.5"#,
+        r#"1e999"#,
+        r#"true"#,
+        r#"null"#,
+        r#"{"port":1"#,
+        r#"{"port":1} x"#,
+        r#"{"port":1,"s":"\ud800"}"#,
+        r#"{"port":1,"n":1e999}"#,
+        r#"{"port":18446744073709551616}"#,
+        "",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    documents.push(format!("{{\"port\":1,\"deep\":{}{}}}", "[".repeat(200), "]".repeat(200)));
+    documents
+}
+
+#[test]
+fn test_tested_then_decoded_parse_matches_two_step() {
+    let dir = scratch_dir("held");
+    let mut src = HELD_FORMS.to_string();
+    let lin_string = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"").replace('$', "\\$");
+    for (i, document) in held_documents().iter().enumerate() {
+        let path = dir.join(format!("{i}.json"));
+        fs::write(&path, document).unwrap();
+        let text = lin_string(document);
+        for f in ["body", "matched", "scalars", "mended", "read"] {
+            src.push_str(&format!("print({f}(\"{text}\"))\n"));
+        }
+        src.push_str(&format!("print(early(\"{0}\"))\nprint(changed(\"{0}\"))\n", path.display()));
+    }
+    fs::write(dir.join("utf8.json"), [b'"', 0xff, b'"']).unwrap();
+    for missing in ["utf8.json", "absent.json"] {
+        src.push_str(&format!("print(early(\"{}\"))\n", dir.join(missing).display()));
+    }
+    let held = run_built(&src, &[]);
+    // `changed` rewrites the files, so the second run starts from them again.
+    for (i, document) in held_documents().iter().enumerate() {
+        fs::write(dir.join(format!("{i}.json")), document).unwrap();
+    }
+    let two_step = run_built(&src, &[("LIN_NO_JSON_SOURCE_FUSE", "1")]);
+    let _ = fs::remove_dir_all(&dir);
+    for (i, (a, b)) in held.lines().zip(two_step.lines()).enumerate() {
+        assert_eq!(a, b, "line {i}");
+    }
+    assert_eq!(held, two_step);
+}
+
+#[test]
+fn test_tested_then_decoded_parse_holds_the_text() {
+    let ir = build_ir(&format!(
+        r#"{HELD_FORMS}
+import {{ map, range, for }} from "std/iter"
+import {{ push }} from "std/array"
+
+val lines = (s: String[]) =>
+  return s.map(line =>
+  val data = parseBody({{ "body": line }})
+  return if data is Error then "" else toString(C.fromJson(data)))
+
+val printed = (p: String) =>
+  val data = readJson(p)
+  if data is Error then return "bad"
+  print(toString(data))
+  return toString(C.fromJson(data))
+
+val untested = (p: String) =>
+  val data = readJson(p)
+  print("between")
+  return toString(C.fromJson(data))
+
+val kept = (p: String, all: AnyVal[]) =>
+  val data = readJson(p)
+  if data is Error then return "bad"
+  all.push(data)
+  return toString(C.fromJson(data))
+
+val captured = (p: String) =>
+  val data = readJson(p)
+  if data is Error then return "bad"
+  val later = () => toString(data)
+  return "${{toString(C.fromJson(data))}} ${{later()}}"
+
+val twice = (p: String) =>
+  val data = readJson(p)
+  if data is Error then return "bad"
+  return "${{toString(C.fromJson(data))}} ${{toString(Named.fromJson(data))}}"
+
+val deeply = (p: String) =>
+  val data = readJson(p)
+  if data is String[] then return "bad"
+  return toString(C.fromJson(data))
+
+val repeatedly = (p: String) =>
+  val data = readJson(p)
+  if data is Error then return "bad"
+  var out = ""
+  range(0, 3).for(i =>
+    out = toString(C.fromJson(data)))
+  return out
+
+val whole = readJson("a")
+print(if whole is Error then "bad" else toString(C.fromJson(whole)))
+print(toString([printed("a"), untested("a"), kept("a", []), captured("a"), twice("a"), deeply("a"), repeatedly("a"), early("a"), body("a"), matched("a"), scalars("a"), changed("a"), mended("a"), read("a")]))
+print(toString(lines(["a"])))
+"#
+    ));
+    for name in ["early", "body", "matched", "scalars", "changed", "mended", "read"] {
+        let f = ir_function(&ir, name);
+        assert!(f.contains("@lin_json_hold_") && f.contains("@lin_json_held_decode("), "{name} should hold the text");
+    }
+    assert!(ir.contains("@lin_json_hold_text("), "a parse in a lambda should be held");
+    for name in ["printed", "untested", "kept", "captured", "twice", "deeply", "repeatedly"] {
+        assert!(!ir_function(&ir, name).contains("@lin_json_hold_"), "{name} keeps the tree");
+    }
+}
+
+#[test]
+fn test_tested_then_decoded_parse_faults_where_it_did() {
+    let src = format!(
+        "import {{ charCode }} from \"std/string\"\n{HELD_FORMS}\nval after = (s: String): String =>\n  val data = parseBody({{ \"body\": s }})\n  if data is Error then return \"bad\"\n  val c = C.fromJson(data)\n  val list = [1]\n  return \"${{toString(c)}} ${{list[s.charCode(0)]}}\"\nprint(after(\"{{}}\"))\n"
+    );
+    let dir = scratch_dir("fault");
+    let run = |name: &str, off: bool| {
+        let file = dir.join("main.lin");
+        fs::write(&file, &src).unwrap();
+        let bin = dir.join(name);
+        let mut build = lin_cmd();
+        build.args(["build", file.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(workspace_root());
+        if off {
+            build.env("LIN_NO_JSON_SOURCE_FUSE", "1");
+        }
+        let built = build.output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let out = Command::new(&bin).output().unwrap();
+        let _ = fs::remove_file(&bin);
+        assert!(!out.status.success());
+        // The fault's own line; a sanitised build reports after it.
+        String::from_utf8_lossy(&out.stderr).lines().next().unwrap_or_default().to_string()
+    };
+    let (held, two_step) = (run("held", false), run("tree", true));
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(held, two_step);
+    assert!(held.contains("main.lin:"), "{held}");
+}
+
+#[test]
+fn test_tested_then_decoded_parse_frees_what_it_holds() {
+    let loop_over = |n: u32| {
+        let mut calls = String::new();
+        for document in [r#"{\"port\":1}"#, r#"{\"type\":\"error\",\"message\":\"m\"}"#, r#"{\"port\":\"x\"}"#, "[1]", "{"] {
+            for f in ["body", "matched", "scalars", "mended", "read"] {
+                calls.push_str(&format!("  val {f}_{} = {f}(\"{document}\")\n", calls.len()));
+            }
+        }
+        format!("{HELD_FORMS}\nimport {{ range, for }} from \"std/iter\"\nval all = (): Null =>\n{calls}\nrange(0, {n}).for(i => all())\n")
+    };
+    assert_no_per_call_leak(loop_over, "held_decode");
+}
