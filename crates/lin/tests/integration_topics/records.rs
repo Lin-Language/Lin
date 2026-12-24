@@ -16198,3 +16198,61 @@ main()
         }
     }
 }
+
+/// #1355: a packed record list written through `AnyVal` into a list whose element type is not a
+/// plain record is held to that type, as one written into a `P[]` is.
+#[test]
+fn test_a_packed_record_list_is_checked_against_any_element_type() {
+    let program = |slot: &str, value: &str| {
+        format!(
+            r#"import {{ print }} from "std/io"
+type P = {{ "a": Int32 }}
+type R = {{ "a": Int32, "kids": R[] }}
+type Q = {{ "a": Float64, "kids": Q[] }}
+type H = {{ "k": {slot} }}
+val put = (x: AnyVal, v: AnyVal): Null => x["k"] = v
+val h: H = {{ "k": [] }}
+val q: Q = {{ "a": {value}, "kids": [] }}
+q["kids"] = [q]
+val qs: Q[] = [q]
+put(h, qs)
+val x = h["k"][0]
+if x is P then print(x["a"])
+"#
+        )
+    };
+    for slot in ["R[]", "(R | Null)[]", "(P | Null)[]", "(P | Int32)[]"] {
+        let fault = run_expecting_fault(&program(slot, "4.5"));
+        assert!(fault.contains("not of the field's type"), "{slot}: {fault}");
+    }
+    for slot in ["(P | Null)[]", "(P | Int32)[]"] {
+        let held = program(slot, "4.0").replace("q[\"kids\"] = [q]\n", "");
+        assert_eq!(run(&held), vec!["4"], "{slot}");
+    }
+}
+
+/// #1355: a record list whose values the slot's type can all read stays the one list, however its
+/// records are laid out.
+#[test]
+fn test_a_wider_record_list_that_fits_stays_shared() {
+    for slot in ["(P | Null)[]", "(P | Int32)[]"] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+type P = {{ "n": Int32 }}
+type W = {{ "a": String, "n": Int32 }}
+type H = {{ "k": {slot} }}
+val put = (x: AnyVal, v: AnyVal): Null => x["k"] = v
+val w: W = {{ "a": "first", "n": 7 }}
+val ws: W[] = [w]
+val h: H = {{ "k": [] }}
+put(h, ws)
+val x = h["k"][0]
+if x is P then print(x["n"])
+w["n"] = 8
+print(h)
+"#
+        );
+        assert_eq!(run(&src), vec!["7", r#"{"k": [{"a": "first", "n": 8}]}"#], "{slot}");
+        run_asan_case(&src, true, true);
+    }
+}
