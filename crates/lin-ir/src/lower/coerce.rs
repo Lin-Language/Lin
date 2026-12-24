@@ -675,6 +675,8 @@ pub(crate) fn try_lower_sealed_literal(
     let lowered_fields: Vec<(String, Temp)> = fields
         .iter()
         .map(|(k, v)| {
+            let entered = target_fields.get(k).and_then(|ft| super::expr::literal_entering_slot(v, ft));
+            let v = entered.as_ref().unwrap_or(v);
             let t = lower_expr(v, builder, ctx);
             let vty = v.ty();
             // #224: a BOXED (union / AnyVal) value flowing into a raw nullable-record slot (`m: M | Null`
@@ -767,7 +769,8 @@ fn spread_as_fields(
         match *entry {
             ObjEntry::Field(i) => {
                 let (key, field) = &fields[i];
-                let local = bind(field.clone(), &mut stmts);
+                let entered = target_fields.get(key).and_then(|ft| super::expr::literal_entering_slot(field, ft));
+                let local = bind(entered.unwrap_or_else(|| field.clone()), &mut stmts);
                 if provider[key] == at {
                     built.push((key.clone(), local));
                 }
