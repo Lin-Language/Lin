@@ -15759,3 +15759,62 @@ if h is R then print(h["u"])
     }
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_records_that_differ_in_the_order_of_union_members_are_shared() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+type A = { "n": Int32 | Null, "l": Int32[] | String }
+type B = { "n": Null | Int32, "l": String | Int32[] }
+val a: A = { "n": 1, "l": "one" }
+val direct: B = a
+direct["n"] = 2
+print(a["n"])
+val bs: B[] = []
+bs.push(a)
+bs[0]["n"] = 3
+print(a["n"])
+val held: { "in": A } = { "in": a }
+val other: { "in": B } = held
+other["in"]["n"] = 4
+print(a["n"])
+val listed: A[] = [a]
+val relisted: B[] = listed
+relisted[0]["n"] = 5
+print(a["n"])
+val keyed: { String: A } = { "k": a }
+val rekeyed: { String: B } = keyed
+val entry = rekeyed["k"]
+if entry != null then entry["n"] = 6
+print(a["n"])
+val write = (r: { "n": Null | Int32 }): Null =>
+  r["n"] = 7
+write(a)
+print(a["n"])
+val strings: (Int32 | String)[] = [1]
+val respelt: (String | Int32)[] = strings
+respelt.push("two")
+print(strings)
+"#);
+    assert_eq!(out, ["2", "3", "4", "5", "6", "7", "[1, \"two\"]"]);
+}
+
+/// Unions written in different orders at every level are compared in time linear in the depth.
+#[test]
+fn test_deeply_nested_unions_in_different_orders_compile_quickly() {
+    const DEPTH: usize = 48;
+    let mut src = String::from("import { print } from \"std/io\"\n");
+    src += "type A0 = { \"x\": Int32 | String | Null, \"k\": Int32 }\n";
+    src += "type B0 = { \"x\": Null | String | Int32, \"k\": Int32 }\n";
+    let mut value = String::from("{ \"x\": 1, \"k\": 0 }");
+    for i in 1..DEPTH {
+        src += &format!("type A{i} = {{ \"x\": A{} | String | Null, \"k\": Int32 }}\n", i - 1);
+        src += &format!("type B{i} = {{ \"x\": Null | String | B{}, \"k\": Int32 }}\n", i - 1);
+        value = format!("{{ \"x\": {value}, \"k\": {i} }}");
+    }
+    let top = DEPTH - 1;
+    src += &format!("val a: A{top} = {value}\nval b: B{top} = a\nb[\"k\"] = 99\nprint(a[\"k\"])\n");
+    let started = std::time::Instant::now();
+    assert_eq!(run(&src), ["99"]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "took {:?}", started.elapsed());
+}
