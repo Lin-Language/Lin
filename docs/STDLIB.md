@@ -112,6 +112,7 @@ below show the array/iterator (eager) form; the per-function reference notes the
 | [`some`](#some-iter) | `<T>(T[], (T) -> Boolean) -> Boolean` | True if any element matches |
 | [`take`](#take-iter) | `<T>(T[], Int32) -> T[]` | First n elements |
 | [`takeWhile`](#takeWhile-iter) | `<T>(T[], (T) -> Boolean) -> T[]` | Elements until predicate fails |
+| [`tryMap`](#trymap-iter) | `<T, U>(T[], (T) -> U \| Error) -> U[] \| Error` | Map, stopping at the first Error |
 | [`while`](#while-iter) | `<T>(T[] \| Iterator \| Stream, (T) -> Boolean) -> Null` | Iterate, stopping when callback returns false |
 | [`while`](#while-iter) | `(() -> Boolean) -> Null` | Condition-only imperative loop (TCO) |
 
@@ -129,6 +130,7 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`at`](#at-array) | `<T, D>(T[], Int32, D = null) -> T \| D` | Element at index, or the default (`null` if omitted) when out of bounds; negative indices count from end |
 | [`chunk`](#chunk) | `<T>(T[], Int32) -> T[][]` | Split into n-sized sub-arrays |
 | [`compact`](#compact) | `(AnyVal[]) -> AnyVal[]` | Remove null elements |
+| [`contains`](#contains-array) | `<T>(T[], T) -> Boolean` | Whether any element equals the value |
 | [`countBy`](#countBy) | `<T>(T[], (T) -> String) -> { String: Int32 }` | Frequency map by key function |
 | [`groupBy`](#groupBy) | `<T>(T[], (T) -> String) -> { String: T[] }` | Group into a typed map of arrays by key function |
 | [`indexOf`](#indexOf-array) | `<T>(T[], T, Int32 = 0) -> Int32` | First index of value at/after `fromIndex` (negatives count from end), or -1 |
@@ -1363,6 +1365,30 @@ closes the stream, and yields an `Error` if a read fails.
 
 ---
 
+### tryMap (iter) {#trymap-iter}
+
+```txt
+val tryMap: <T, U>(src: T[] | Iterator | Stream, f: (T[, i: Int32]) -> U | Error) -> U[] | Error
+val tryMap: <T, U>(src: Stream<T>, f: (T[, i: Int32]) -> U | Error) -> U[] | Error
+```
+
+`map` for a function that can fail: returns every result in order, or the first `Error` that `f`
+returns, after which `f` is not called again. Over a stream it pulls only as far as that `Error`,
+closes the stream, and a read fault is returned as the `Error` too.
+
+Build the error with `error("...")`.
+
+```txt
+[1, 2, 3].tryMap(x => x * 2)   // [2, 4, 6]
+ids.tryMap(id => load(id))     // Stop[] | Error
+
+// error() from std/object gives an Error in one branch.
+[1, 2, 3].tryMap(x => if x > 2 then error("too big: ${x}") else x)
+// { "type": "error", "message": "too big: 3" }
+```
+
+---
+
 ### range
 
 ```txt
@@ -1589,6 +1615,21 @@ Returns a typed map (`{ String: T[] }`) where each key is a value returned by `f
   .groupBy(x => x["team"])
 // { "a": [{ "team": "a", "score": 1 }, { "team": "a", "score": 3 }],
 //   "b": [{ "team": "b", "score": 2 }] }
+```
+
+---
+
+### contains (array) {#contains-array}
+
+```txt
+val contains: <T>(arr: T[], value: T) -> Boolean
+```
+
+Returns `true` if any element is deeply equal (`==`) to `value`, stopping at the first match.
+
+```txt
+[1, 2, 3].contains(2)   // true
+[1, 2, 3].contains(9)   // false
 ```
 
 ---

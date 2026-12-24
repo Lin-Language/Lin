@@ -4608,6 +4608,77 @@ range(0, {times}).for(i => print(toJson(readJson("{}"))))
     let _ = fs::remove_file(&path);
 }
 
+/// A recursive record is named in the value type of a map that holds it, and packed in the list
+/// `values` makes of it, however the program spells the type and whatever reads the list.
+#[test]
+fn test_values_of_a_map_of_recursive_records_are_a_record_list() {
+    let shapes = [
+        ("type V = { \"stop\": Int32, \"kids\": { Int32: V } }", "{ \"stop\": 0, \"kids\": {} }"),
+        ("type V0 = { \"stop\": Int32, \"kids\": { Int32: V0 } }\ntype V = V0", "{ \"stop\": 0, \"kids\": {} }"),
+        ("type V = { \"stop\": Int32, \"kids\": { Int32: { Int32: V } } }", "{ \"stop\": 0, \"kids\": {} }"),
+    ];
+    for (i, (decl, root)) in shapes.iter().enumerate() {
+        let map = if i == 2 { "  root[\"kids\"][9] = {}\n  val m = root[\"kids\"][9] ?? {}" } else { "  val m = root[\"kids\"]" };
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ values }} from "std/object"
+import {{ map, for, reduce, find, some }} from "std/iter"
+import {{ sortBy, zip, groupBy, partition, slice }} from "std/array"
+{decl}
+val seen: {{ Int32: Int32 }} = {{}}
+val see = (v: V): Int32 =>
+  seen[v["stop"]] = 1
+  return v["stop"]
+val listed = (m: {{ Int32: V }}): V[] => m.values()
+val run = (): Null =>
+  val root: V = {root}
+{map}
+  m[1] = {{ "stop": 1, "kids": {{}} }}
+  m[2] = {{ "stop": 2, "kids": {{}} }}
+  val held = m.values()
+  print(held[1]["stop"])
+  print([...held, ...held].map(v => v["stop"]))
+  print(listed(m).reduce(0, (t, v) => t + see(v)))
+  print(m.values().map(see))
+  m.values().for((v, i) => print(see(v) + i))
+  print(m.values().some(v => see(v) == 2))
+  val found = m.values().find(v => see(v) == 2)
+  if found != null then print(found["stop"])
+  print(m.values().sortBy(v => 0 - see(v)).map(v => v["stop"]))
+  print(m.values().slice(1, 2).map(v => see(v)))
+  print(zip(m.values(), [10, 20]).map(p => see(p[0]) + p[1]))
+  print(m.values().partition(v => see(v) > 1)[0].map(v => v["stop"]))
+  print((m.values().groupBy(v => "${{see(v)}}")["2"] ?? []).map(v => v["stop"]))
+  return null
+run()
+"#
+        );
+        assert_eq!(
+            run(&src),
+            ["2", "[1, 2, 1, 2]", "3", "[1, 2]", "1", "3", "true", "2", "[2, 1]", "[2]", "[11, 22]", "[2]", "[2]"],
+            "{decl}"
+        );
+    }
+}
+
+/// The map is written by the callback, so the list is made before the loop runs.
+#[test]
+fn test_values_of_a_recursive_record_map_mapped_by_a_callback_that_writes_a_map() {
+    let out = run(r#"import { print } from "std/io"
+import { values } from "std/object"
+import { map } from "std/iter"
+type Node = { "stop": Int32, "children": { Int32: Node } }
+val seen: { Int32: Int32 } = {}
+val visit = (node: Node): Int32 =>
+  seen[node["stop"]] = 1
+  return node["stop"] + 10
+val root: Node = { "stop": 1, "children": {} }
+root["children"][2] = { "stop": 2, "children": {} }
+print(root["children"].values().map(visit))
+"#);
+    assert_eq!(out, ["[12]"]);
+}
+
 /// The kinds of value a map holds in its own layout, as a Lin function of `i` and as JSON.
 type ScalarKind = (&'static str, &'static str, fn(usize) -> serde_json::Value);
 

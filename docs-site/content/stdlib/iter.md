@@ -361,6 +361,41 @@ Over a stream the same search pulls only as far as the first non-null result.
 - **`f`** — `(item, index?) => U | Null`; `null` continues the scan.
 - **Returns** the first non-null mapped result, `null` if none match, or an `Error` if a read faulted.
 
+#### `tryMap`
+
+```lin
+val tryMap = <T, U>(arr: T[] | Iterator | Stream, f: (T, Int32) => U | Error): U[] | Error
+```
+
+Map each item with a function that can fail, stopping at the first `Error`.
+Build the error with `error("...")`.
+- **`arr`** — an Array, Iterator, or Stream of `T`.
+- **`f`** — `(item, index?) => U | Error`; `f` is not called again after returning an `Error`.
+- **Returns** a `U[]` of every result, or the first `Error`: `f`'s, or over a Stream a read fault.
+
+**Example:**
+
+```lin
+[1, 2, 3].tryMap(x => x * 2)   // [2, 4, 6]
+```
+
+**Example:**
+
+```lin
+[1, 2, 3].tryMap(x => if x > 2 then error("too big: ${x}") else x)   // { "type": "error", "message": "too big: 3" }
+```
+
+#### `tryMap`
+
+```lin
+val tryMap = <T, U>(arr: Stream<T>, f: (T, Int32) => U | Error): U[] | Error
+```
+
+Over a stream the items are pulled only as far as the first `Error`.
+- **`arr`** — a Stream of `T`.
+- **`f`** — `(item, index?) => U | Error`; `f` is not called again after returning an `Error`.
+- **Returns** a `U[]` of every result, or the first `Error`: `f`'s, or a read fault.
+
 #### `flatMap`
 
 ```lin

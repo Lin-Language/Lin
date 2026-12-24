@@ -1,0 +1,138 @@
+import { expect, toBe, test, suite, run } from "std/test"
+import { range, reduce, for, while, map, filter } from "std/iter"
+import { push } from "std/array"
+import { async, await } from "std/async"
+
+// A fold starts from a value the function goes on using: the fold takes a reference of its own.
+type R = { "n": Int32, "name": String, "xs": Int32[], "m": { String: Int32 }, "o": String | Null, "in": { "k": Int32 } }
+type P = { "n": Int32, "name": String }
+
+val make = (n: Int32): R => {
+  "n": n,
+  "name": "r ${n}",
+  "xs": [n],
+  "m": { "a${n}": n },
+  "o": "o ${n}",
+  "in": { "k": n }
+}
+val pair = (n: Int32): P => { "n": n, "name": "p ${n}" }
+val grow = (acc: P): P => { "n": acc["n"] + 1, "name": "${acc["name"]}!" }
+
+val strings = (n: Int32) =>
+  val seed = "s ${n}"
+  val none = range(0, 0).reduce(seed, (acc: String, t): String => "${acc}!")
+  val one = range(0, 1).reduce(seed, (acc: String, t): String => "${acc}!")
+  val many = range(0, n).reduce(seed, (acc: String, t): String => "${acc}!")
+  val listed = [1, 2].reduce(seed, (acc: String, t): String => "${acc}?")
+  return [
+    expect("${seed}|${none}|${one}|${many}|${listed}").toBe("s 2|s 2|s 2!|s 2!!|s 2??")
+  ]
+
+val lists = (n: Int32) =>
+  var seed: Int32[] = [n]
+  val words: String[] = ["w ${n}"]
+  val grown = range(0, n).reduce(seed, (acc: Int32[], t): Int32[] => [...acc, t])
+  val said = range(0, n).reduce(words, (acc: String[], t): String[] => [...acc, "${t}"])
+  val unused = range(0, n).reduce(words, (acc: String[], t): String[] => [...acc, "u"])
+  return [
+    expect("${seed} ${grown} ${words} ${said}").toBe("[2] [2, 0, 1] [\"w 2\"] [\"w 2\", \"0\", \"1\"]")
+  ]
+
+val maps = (n: Int32) =>
+  val seed: { String: Int32 } = { "a${n}": n }
+  val grown = range(0, n).reduce(seed, (acc: { String: Int32 }, t): { String: Int32 } => { ...acc, ["k${t}"]: t })
+  return [
+    expect("${seed} ${grown}").toBe("{\"a2\": 2} {\"a2\": 2, \"k0\": 0, \"k1\": 1}")
+  ]
+
+val records = (n: Int32) =>
+  val seed = make(n)
+  val grown = range(0, n).reduce(seed, (acc: R, t): R => { ...acc, "n": acc["n"] + 1, "xs": [...acc["xs"], t] })
+  val held: R[] = [seed]
+  val again = [1].reduce(seed, (acc: R, t): R => { ...acc, "name": "${acc["name"]}!", "in": { "k": t } })
+  return [
+    expect(
+      "${seed["n"]} ${seed["name"]} ${seed["xs"]} ${seed["o"]} ${seed["in"]} ${held[0]["n"]}"
+    ).toBe("2 r 2 [2] o 2 {\"k\": 2} 2"),
+    expect("${grown["n"]} ${grown["xs"]} ${again["name"]} ${again["in"]}").toBe("4 [2, 0, 1] r 2! {\"k\": 1}")
+  ]
+
+val nullable = (n: Int32) =>
+  val seed: P | Null = if n > 0 then pair(n) else null
+  val grown = range(0, n).reduce(seed, (acc: P | Null, t): P | Null => if acc == null then pair(t) else grow(acc))
+  val either: P | String = if n > 0 then pair(n) else "none"
+  val other = range(0, n).reduce(either, (acc: P | String, t): P | String => "${acc}")
+  return [
+    expect("${seed} | ${grown} | ${either} | ${other == "none"}").toBe(
+      "{\"n\": 2, \"name\": \"p 2\"} | {\"n\": 4, \"name\": \"p 2!!\"} | {\"n\": 2, \"name\": \"p 2\"} | false"
+    )
+  ]
+
+val fromParameter = (seed: P, n: Int32): String =>
+  val grown = range(0, n).reduce(seed, (acc: P, t): P => grow(acc))
+  return "${seed["name"]} ${grown["name"]}"
+
+val origins = (n: Int32) =>
+  val box = { "p": pair(n) }
+  val fromField = range(0, n).reduce(box["p"], (acc: P, t): P => grow(acc))
+  var kept = pair(n)
+  val read = (): String => kept["name"]
+  val fromCaptured = range(0, n).reduce(kept, (acc: P, t): P => grow(acc))
+  var again = pair(n)
+  again = grow(again)
+  val fromVar = range(0, n).reduce(again, (acc: P, t): P => grow(acc))
+  val whole = pair(n)
+  val mapped = range(0, n)
+    .map(i => i + 1)
+    .filter(i => i > 0)
+    .reduce(whole, (acc: P, t): P => grow(acc))
+  val closure = (): String => whole["name"]
+  return [
+    expect("${fromParameter(pair(n), n)} ${box["p"]["name"]} ${fromField["name"]}").toBe("p 2 p 2!! p 2 p 2!!"),
+    expect("${read()} ${fromCaptured["name"]} ${again["name"]} ${fromVar["name"]}").toBe("p 2 p 2!! p 2! p 2!!!"),
+    expect("${closure()} ${mapped["name"]}").toBe("p 2 p 2!!")
+  ]
+
+val loops = (n: Int32) =>
+  val seed = pair(n)
+  var walked: P = seed
+  range(0, n).for(i => walked = grow(walked))
+  var stepped: P = seed
+  var i = 0
+  while(() =>
+    if i >= n then
+      return false
+    stepped = grow(stepped)
+    i = i + 1
+    return true
+  )
+  return [
+    expect("${seed["name"]} ${walked["name"]} ${stepped["name"]}").toBe("p 2 p 2!! p 2!!")
+  ]
+
+val threaded = (n: Int32) =>
+  val job = async(() =>
+    val seed = pair(2)
+    val grown = range(0, 2).reduce(seed, (acc: P, t): P => grow(acc))
+    return "${seed["name"]} ${grown["name"]}"
+  )
+  val got = await(job)
+  return [expect("${got}").toBe("p 2 p 2!!")]
+
+suite("a fold's seed used afterwards", [
+  test("strings", () => strings(2)),
+
+  test("lists", () => lists(2)),
+
+  test("maps", () => maps(2)),
+
+  test("records", () => records(2)),
+
+  test("nullable and union", () => nullable(2)),
+
+  test("parameter, field, var, captured and chain", () => origins(2)),
+
+  test("for and while", () => loops(2)),
+
+  test("on another thread", () => threaded(2))
+]).run()
