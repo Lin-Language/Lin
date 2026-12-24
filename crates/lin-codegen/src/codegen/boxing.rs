@@ -45,7 +45,7 @@ impl<'ctx> Codegen<'ctx> {
         // projects into a copy, as a direct call does. An argument already typed as a union or an
         // opaque `Function` argument arrives boxed and is passed through above.
         if let (Some(pt), true) = (param_ty, basic.is_pointer_value()) {
-            if Self::sealed_scalar_fields(arg_ty).is_some() && Self::same_slot_record_layout(arg_ty, pt) {
+            if Self::sealed_scalar_fields(arg_ty).is_some() && self.same_slot_record_layout(arg_ty, pt) {
                 return self.builder.call(self.rt.box_record, &[basic.into()], "box_arg_rec").try_as_basic_value().unwrap_basic();
             }
         }
@@ -63,16 +63,23 @@ impl<'ctx> Codegen<'ctx> {
 
     /// The record behind a container slot type: the sealed record itself or the record of its nullable form
     /// (`R | Null`, a self-recursive `Named | Null`); `None` for any other slot.
-    fn slot_record_fields(slot_ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
-        Self::sealed_fields(slot_ty).cloned().or_else(|| Self::nr_like_fields(slot_ty).filter(|f| !f.is_empty()))
+    fn slot_record_fields(&self, slot_ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
+        if let Some(f) = Self::sealed_fields(slot_ty) {
+            return Some(f.clone());
+        }
+        // A recursive record names itself in its own fields, so its slots are typed by the name.
+        if let Type::Named(n) = slot_ty {
+            return self.named_records.get(n).cloned();
+        }
+        self.named_nullable_record(slot_ty).map(|(_, f)| f)
     }
 
     /// `val_ty` (a packed record) has EXACTLY the physical layout of the record behind `slot_ty` (the
     /// record itself or its nullable form), so it can be boxed by pointer and read back through the
     /// same-layout alias.
-    pub(crate) fn same_slot_record_layout(val_ty: &Type, slot_ty: &Type) -> bool {
+    pub(crate) fn same_slot_record_layout(&self, val_ty: &Type, slot_ty: &Type) -> bool {
         let Some(vf) = Self::sealed_fields(val_ty) else { return false };
-        match Self::slot_record_fields(slot_ty) {
+        match self.slot_record_fields(slot_ty) {
             Some(sf) => Type::same_layout(vf, &sf),
             None => false,
         }
@@ -93,12 +100,12 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn box_for_slot(&mut self, val: BasicValueEnum<'ctx>, val_ty: &Type, slot_ty: &Type) -> BasicValueEnum<'ctx> {
         if val.is_pointer_value()
             && Self::sealed_fields(val_ty).is_some()
-            && Self::same_slot_record_layout(val_ty, slot_ty)
+            && self.same_slot_record_layout(val_ty, slot_ty)
         {
             return self.builder.call(self.rt.box_record, &[val.into()], "box_slot_rec").try_as_basic_value().unwrap_basic();
         }
         if val.is_pointer_value() {
-            if let (Some(vf), Some(sf)) = (Self::sealed_scalar_fields(val_ty), Self::slot_record_fields(slot_ty)) {
+            if let (Some(vf), Some(sf)) = (Self::sealed_scalar_fields(val_ty), self.slot_record_fields(slot_ty)) {
                 if sf.iter().all(|(k, t)| vf.get(k) == Some(t)) {
                     let projected = self.sealed_project_from(val, val_ty, &sf);
                     let boxed = self.builder.call(self.rt.box_record, &[projected.into()], "box_slot_rec").try_as_basic_value().unwrap_basic();

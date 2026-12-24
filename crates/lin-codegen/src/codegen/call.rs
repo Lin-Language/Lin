@@ -1021,9 +1021,8 @@ impl<'ctx> Codegen<'ctx> {
             Type::Never => None,
             Type::TypeVar(n) if *n != u32::MAX => None,
             _ if Self::closure_sig_converted(ty) => None,
-            _ if Self::sealed_fields(ty).is_some() => {
-                Self::same_slot_record_layout(ty, ty).then(|| Self::closure_sig_key(ty))
-            }
+            _ if Self::sealed_fields(ty).is_some_and(|f| Type::same_layout(f, f)) => Some(Self::closure_sig_key(ty)),
+            _ if Self::sealed_fields(ty).is_some() => None,
             _ => Some(format!("{:?}", ty.erase_lambda_sets())),
         }
     }
