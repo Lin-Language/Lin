@@ -582,7 +582,11 @@ fn lower_value_call(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
-    let fn_temp = lower_expr(func, builder, ctx);
+    // As above: only a function's call of itself is a jump.
+    let own = matches!(func, TypedExpr::LocalGet { slot, .. }
+        if builder.self_call.as_ref().is_some_and(|sc| sc.slot == *slot) && !builder.slots.contains_key(slot));
+    // A jump has no callee to evaluate.
+    let fn_temp = (!(is_tail && own)).then(|| lower_expr(func, builder, ctx));
     // Box concrete args to AnyVal/union params (a Function-typed argument is only borrowed), matching the
     // closure's declared parameter types — exactly as the named/imported call paths above.
     // Without this, e.g. an Array passed to an `AnyVal` closure param reaches the callee as a
@@ -642,9 +646,6 @@ fn lower_value_call(
         })
         .collect();
 
-    // As above: only a function's call of itself is a jump.
-    let own = matches!(func, TypedExpr::LocalGet { slot, .. }
-        if builder.self_call.as_ref().is_some_and(|sc| sc.slot == *slot) && !builder.slots.contains_key(slot));
     if is_tail && own {
         // `rc_insert` releases the per-iteration temps on the live block before the jump; an
         // owned arg's +1 moves into the param slot.
@@ -657,7 +658,7 @@ fn lower_value_call(
         return builder.alloc_temp(result_type.clone());
     }
 
-    emit_closure_call(fn_temp, lowered_args, result_type, builder)
+    emit_closure_call(fn_temp.expect("a call that is not a jump"), lowered_args, result_type, builder)
 }
 
 pub(crate) fn lower_intrinsic_call(

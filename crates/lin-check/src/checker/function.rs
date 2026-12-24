@@ -705,11 +705,7 @@ impl Checker {
         let prev_discard = std::mem::replace(&mut self.discard_tail, block_body);
         // Function body is always in tail position of itself.
         self.in_tail_position = self.current_function.is_some() || block_body;
-        // Push the self-slot for this function so infer_ident can suppress self-capture.
-        // A forward-declared inner function (e.g. a local TCO recursive `val f = (...) => f(...)`)
-        // references itself in its own body, but the closure env is built BEFORE the closure value
-        // exists — a self-reference would require the env to contain a pointer to itself (circular).
-        // The self-call resolves via the LLVM symbol directly, not through the env.
+        // A forward-declared function's own slot, for its recursive references.
         let self_slot: Option<usize> = fn_name
             .and_then(|n| self.env.lookup(n).map(|info| info.slot))
             .filter(|&s| self.forward_declared.contains(&s));
@@ -991,7 +987,11 @@ impl Checker {
         self.unbind_type_params(type_param_guard);
 
         self.function_scope_depths.pop();
-        let captures_map = self.capture_stack.pop().unwrap_or_default();
+        let mut captures_map = self.capture_stack.pop().unwrap_or_default();
+        // The env is built before the closure it belongs to exists, so it cannot hold it.
+        if let Some(s) = self_slot {
+            captures_map.remove(&s);
+        }
         self.fn_starts.pop();
         let frame_assigned = self.frame_assigned.pop().unwrap_or_default();
         self.leave_closure(closure_flow_mark, frame_assigned);
@@ -1596,7 +1596,11 @@ impl Checker {
         self.unbind_type_params(type_param_guard);
 
         self.function_scope_depths.pop();
-        let captures_map = self.capture_stack.pop().unwrap_or_default();
+        let mut captures_map = self.capture_stack.pop().unwrap_or_default();
+        // The env is built before the closure it belongs to exists, so it cannot hold it.
+        if let Some(s) = self_slot {
+            captures_map.remove(&s);
+        }
         self.fn_starts.pop();
         let frame_assigned = self.frame_assigned.pop().unwrap_or_default();
         self.leave_closure(closure_flow_mark, frame_assigned);
