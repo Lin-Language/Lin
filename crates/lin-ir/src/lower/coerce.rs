@@ -355,6 +355,26 @@ pub(crate) fn expr_is_fresh_alloc(expr: &TypedExpr) -> bool {
     }
 }
 
+/// Whether a tuple of type `arg_ty` is passed to a list parameter as it is.
+fn shares_tuple(arg_ty: &Type, param_ty: &Type) -> bool {
+    matches!(lin_check::compat::list_slot_for(arg_ty, param_ty), Some(Type::Array(e))
+        if !e.is_flat_scalar() && !super::conv::contains_sealed(e) && !matches!(**e, Type::Array(_)))
+}
+
+/// Whether a call converts a tuple of type `arg_ty` to a new list for a parameter of type `param_ty`.
+pub(crate) fn tuple_argument_copied(arg_ty: &Type, param_ty: &Type) -> bool {
+    !shares_tuple(arg_ty, param_ty) && (flat_scalar_array_repr_differs(arg_ty, param_ty) || type_repr_differs(arg_ty, param_ty))
+}
+
+/// The new list a call makes of a tuple has the tuple's fixed length.
+fn fix_tuple_copy_length(arg_ty: &Type, param_ty: &Type, copy: Temp, builder: &mut FuncBuilder) {
+    if !matches!(arg_ty, Type::FixedArray(es) if !es.is_empty()) || !matches!(param_ty, Type::Array(_)) {
+        return;
+    }
+    let dst = builder.alloc_temp(Type::Null);
+    builder.emit(Instruction::Call { dst, callee: CallTarget::Named("lin_array_fix_length".to_string()), args: vec![copy], ret_ty: Type::Null });
+}
+
 /// Coerce a call argument to the callee's declared parameter type: box a concrete value
 /// for an AnyVal/union param, OR widen/narrow a numeric mismatch (e.g. an Int32 literal `0`
 /// passed to an Int64 param) so the call signature matches.
@@ -619,11 +639,11 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     }
     // A tuple or a flat scalar array of a different element type flowing into a flat numeric array
     // param: materialize a fresh packed buffer (the call's arg scope releases it).
-    let shares_tuple = matches!(lin_check::compat::list_slot_for(arg_ty, param_ty), Some(Type::Array(e))
-        if !e.is_flat_scalar() && !super::conv::contains_sealed(e) && !matches!(**e, Type::Array(_)));
+    let shares_tuple = shares_tuple(arg_ty, param_ty);
     if !shares_tuple && flat_scalar_array_repr_differs(arg_ty, param_ty) {
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
+        fix_tuple_copy_length(arg_ty, param_ty, dst, builder);
         return dst;
     }
     // Numeric width/kind mismatch between two concrete numeric types.
@@ -641,6 +661,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
         // An unsealed object / boxed value projected into a `T | Null` record param is a fresh +1 too.
+        fix_tuple_copy_length(arg_ty, param_ty, dst, builder);
         return dst;
     }
     arg

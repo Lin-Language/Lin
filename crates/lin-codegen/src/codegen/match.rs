@@ -700,9 +700,7 @@ impl<'ctx> Codegen<'ctx> {
                     _ => false,
                 }
             }
-            (Type::Union(xs), Type::Union(ys)) => {
-                xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(p, q)| self.deep_layout_eq(p, q, assumed))
-            }
+            (Type::Union(_), Type::Union(_)) => Type::union_members_match(x, y, |p, q| self.deep_layout_eq(p, q, assumed)),
             (Type::Object { fields: fa, .. }, Type::Object { fields: fb, .. })
                 if Type::sealed_fields(x).is_some() && Type::sealed_fields(y).is_some() =>
             {
@@ -1298,6 +1296,12 @@ impl<'ctx> Codegen<'ctx> {
         // sealed Object is not `is_union_type` but DOES need a representation conversion.
         let from_sealed = Self::sealed_scalar_fields(from_ty).is_some();
         let to_sealed = Self::sealed_scalar_fields(to_ty).is_some();
+        // One record type, spelled differently: the same record, not a copy of it.
+        if let (Some(from), Some(to)) = (Self::sealed_scalar_fields(from_ty), Self::sealed_scalar_fields(to_ty)) {
+            if val.is_pointer_value() && Type::same_layout(from, to) && lin_ir::anon_safety::declared_alike(from_ty, to_ty) && self.deep_same_layout(from, to) {
+                return val;
+            }
+        }
         if to_sealed {
             // PROJECTION: a wider/AnyVal/unsealed/other-sealed source → a fresh sealed struct.
             // Non-mutating; the source keeps its own ownership (released by its own scope).

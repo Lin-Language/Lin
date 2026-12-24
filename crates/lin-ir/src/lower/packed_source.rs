@@ -30,8 +30,7 @@ pub(crate) fn version_over_packed_source(
     }
     let (base, stages) = match name {
         "lin_for" | "lin_map" | "lin_filter" | "lin_reduce" => {
-            let initial = if name == "lin_reduce" { vec![&args[1]] } else { Vec::new() };
-            let terminal = terminal_effects(&args[callback], &initial, builder, ctx);
+            let terminal = terminal_effects(&args[callback], &extra_args(name, args), builder, ctx);
             extract_fuse_chain(&args[0], &terminal, builder, ctx)
         }
         // A search fuses only some chains; any other is lowered whole, as the source.
@@ -39,6 +38,22 @@ pub(crate) fn version_over_packed_source(
             (base, stages) if splices_every_flatmap(&stages) => (base, stages),
             _ => (&args[0], Vec::new()),
         },
+    };
+    // A step over `sliding` or `chunk` walks the list they are called on, so that is what is tested.
+    let innermost = if stages.is_empty() {
+        is_window_step(base, &args[callback], usize::from(name == "lin_reduce"), &extra_args(name, args), builder, ctx)
+    } else {
+        let mut call = &args[0];
+        for _ in 1..stages.len() {
+            let TypedExpr::Call { args, .. } = call else { unreachable!("a fused stage is a call") };
+            call = &args[0];
+        }
+        let TypedExpr::Call { args: stage, .. } = call else { unreachable!("a fused stage is a call") };
+        stage.len() == 2 && is_window_step(base, &stage[1], 0, &[], builder, ctx)
+    };
+    let (base, size) = match base {
+        TypedExpr::Call { args, .. } if innermost => (&args[0], Some(&args[1])),
+        _ => (base, None),
     };
     let base = base.clone();
     // A window of an enclosing step is read out of its source, not out of a list of its own.
@@ -65,7 +80,7 @@ pub(crate) fn version_over_packed_source(
         let (FuseStage::Map { body, .. } | FuseStage::Filter { body, .. } | FuseStage::FlatMap { body, .. }) = stage;
         body
     }));
-    let copied = copied.chain(args.iter().enumerate().skip(1).filter(|(i, _)| *i != callback).map(|(_, a)| a));
+    let copied = copied.chain(size).chain(args.iter().enumerate().skip(1).filter(|(i, _)| *i != callback).map(|(_, a)| a));
     let nodes = copied.map(node_count).try_fold(0, |total, n| Some(total + n?));
     let copyable = nodes.is_some_and(|n| n <= MAX_DUPLICATED_NODES);
 
@@ -80,6 +95,10 @@ pub(crate) fn version_over_packed_source(
         let mut source = &mut args[0];
         for _ in 0..stages.len() {
             let TypedExpr::Call { args: inner, .. } = source else { unreachable!("a fused stage is a call") };
+            source = &mut inner[0];
+        }
+        if size.is_some() {
+            let TypedExpr::Call { args: inner, .. } = source else { unreachable!("a window step is a call") };
             source = &mut inner[0];
         }
         *source = local(slot, &base_ty);
@@ -144,6 +163,11 @@ pub(crate) fn version_over_packed_source(
     let out = lower_expr(&versioned, builder, ctx);
     builder.checked_read_temps = outer;
     Some(out)
+}
+
+/// What a step evaluates besides its list and callback.
+fn extra_args<'a>(name: &str, args: &'a [TypedExpr]) -> Vec<&'a TypedExpr> {
+    if name == "lin_reduce" { vec![&args[1]] } else { Vec::new() }
 }
 
 /// A `filter` of a record list with a literal predicate. The list can be stored tagged under its

@@ -8,8 +8,10 @@
 
 use std::collections::HashSet;
 
+use lin_common::Span;
 use lin_parse::ast::Expr;
 
+use super::expr::{type_mentions_null, DropCause, DropKind};
 use super::Checker;
 use crate::types::Type;
 
@@ -123,6 +125,44 @@ impl Checker {
         };
         let narrowed_members = self.flat_union_members(narrowed);
         self.flat_union_members(assigned).iter().all(|a| narrowed_members.iter().any(|n| same(a, n)))
+    }
+
+    /// End each narrowing of an `AnyVal` that the write `container[key] = value` may make false: the
+    /// container may be another name for the narrowed value.
+    pub(crate) fn end_anyval_narrowings_hit_by_write(&mut self, w_ty: &Type, w_key: Option<&str>, v_ty: &Type, span: Span) {
+        if !crate::compat::mentions_anyval_or_typevar(w_ty, Some(&self.env)) {
+            return;
+        }
+        let kind = if type_mentions_null(v_ty) { DropKind::WriteNull } else { DropKind::Write };
+        for (slot, types) in self.env.anyval_narrowings() {
+            if types.iter().any(|t| self.write_may_break(t, w_key, v_ty, &mut HashSet::new())) {
+                self.env.widen_slot(slot);
+                self.note_assigned_in_frames(slot);
+                self.anyval_ended.insert(slot, DropCause { span, kind });
+            }
+        }
+    }
+
+    /// Can writing a `v_ty` under `key` (any key when `None`), somewhere inside a value known to be a
+    /// `held`, leave it no longer one?
+    fn write_may_break(&self, held: &Type, key: Option<&str>, v_ty: &Type, seen: &mut HashSet<String>) -> bool {
+        let breaks = |c: &Checker, slot: &Type| !c.value_fits_fact(v_ty, slot) && !c.types_compatible(v_ty, slot);
+        match held {
+            Type::Named(n) => {
+                seen.insert(n.clone())
+                    && self.resolve_named_body(held).is_some_and(|body| self.write_may_break(&body, key, v_ty, seen))
+            }
+            Type::Object { fields, .. } => fields.iter().any(|(name, field)| {
+                (key.is_none_or(|k| k == name) && breaks(self, field)) || self.write_may_break(field, key, v_ty, seen)
+            }),
+            Type::Array(element) => (key.is_none() && breaks(self, element)) || self.write_may_break(element, key, v_ty, seen),
+            Type::FixedArray(elements) => elements
+                .iter()
+                .any(|e| (key.is_none() && breaks(self, e)) || self.write_may_break(e, key, v_ty, seen)),
+            Type::Map { value, .. } => breaks(self, value) || self.write_may_break(value, key, v_ty, seen),
+            Type::Union(members) => members.iter().any(|m| self.write_may_break(m, key, v_ty, seen)),
+            _ => false,
+        }
     }
 
     /// Record that the variable in `slot` is assigned (or may be, by a call) while checking the

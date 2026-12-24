@@ -1274,3 +1274,108 @@ print(length(box["items"]))"##),
         }
     }
 }
+
+// A pop drops one element of a list its variable holds alone, releasing whatever that element owns; a list
+// anything else holds keeps it.
+const POP_SRC: &str = r##"import { print } from "std/io"
+import { range, for, map, take, drop, reduce } from "std/iter"
+import { toString } from "std/string"
+import { length, push, slice } from "std/array"
+import { async, await, frozen } from "std/async"
+
+type R = { "n": Int32, "s": String }
+type S = { "type": "a", "s": String } | { "type": "b", "n": Int32[] }
+type U = String | Int32 | Int32[]
+
+val words: String[] = []
+words.push("lit")
+val make = (i: Int32): String => "w${i}"
+val shape = (i: Int32): S => if i % 2 == 0 then { "type": "a", "s": make(i) } else { "type": "b", "n": [i] }
+
+val run = (round: Int32): Null =>
+  var strs: String[] = [make(0), "lit", make(2), make(3), make(4)]
+  var recs: R[] = range(0, 5).map(i => { "n": i, "s": make(i) })
+  var sums: S[] = range(0, 5).map(shape)
+  var unions: U[] = [make(0), 1, [2], make(3), [4]]
+  var lists: String[][] = range(0, 5).map(i => [make(i)])
+  var nullable: (String | Null)[] = [make(0), null, make(2), null, make(4)]
+  var numbers: Int32[] = [0, 1, 2, 3, 4]
+  val kept = strs
+  strs = strs.slice(0, length(strs) - 1)
+  print(toString(kept))
+  val held = [recs]
+  recs = recs.take(length(recs) - 1)
+  print(toString(held))
+  range(0, 3).for(i =>
+    strs = strs.slice(0, length(strs) - 1)
+    recs = recs.slice(0, -1)
+    sums = sums.take(length(sums) - 1)
+    unions = unions.slice(0, length(unions) - 1)
+    lists = lists.take(length(lists) - 1)
+    nullable = nullable.slice(0, -1)
+    numbers = numbers.take(length(numbers) - 1))
+  print("${toString(strs)} ${toString(recs)} ${toString(sums)}")
+  print("${toString(unions)} ${toString(lists)} ${toString(nullable)} ${toString(numbers)}")
+  range(0, 4).for(i =>
+    strs = strs.take(length(strs) - 1)
+    recs = recs.take(length(recs) - 1)
+    sums = sums.slice(0, -1)
+    unions = unions.slice(0, -100)
+    lists = lists.slice(0, length(lists) - 1)
+    nullable = nullable.take(-1)
+    numbers = numbers.slice(0, -1))
+  print("${toString(strs)} ${toString(recs)} ${toString(sums)} ${toString(unions)} ${toString(lists)} ${toString(numbers)}")
+  var stack: String[] = []
+  var depth = 0
+  range(0, 200).for(i =>
+    if i % 3 == 2 then
+      stack = stack.slice(0, length(stack) - 1)
+    else
+      stack.push(make(i))
+    if length(stack) > depth then depth = length(stack))
+  range(0, 60).for(i => stack = stack.take(length(stack) - 1))
+  print("${depth} ${toString(stack)}")
+  var captured: String[] = [make(1), make(2)]
+  val read = () => toString(captured)
+  captured = captured.take(length(captured) - 1)
+  print(read())
+  val ice: String[] = frozen([make(5), make(6)])
+  var thawed = ice
+  thawed = thawed.take(length(thawed) - 1)
+  print("${toString(ice)} ${toString(thawed)}")
+  return null
+
+val global: String[] = [make(7), "lit", make(8)]
+run(0)
+val job = async(() =>
+  var mine = global
+  mine = mine.slice(0, length(mine) - 1)
+  mine = mine.take(length(mine) - 1)
+  val local: String[] = [make(9)]
+  local.push("lit")
+  local.push(global[0])
+  return "${toString(mine)} ${toString(local)}")
+val r = job.await()
+print(if r is Error then "error" else r)
+print(toString(global))
+"##;
+
+const POP_OUT: &str = r##"["w0", "lit", "w2", "w3", "w4"]
+[[{"n": 0, "s": "w0"}, {"n": 1, "s": "w1"}, {"n": 2, "s": "w2"}, {"n": 3, "s": "w3"}, {"n": 4, "s": "w4"}]]
+["w0"] [{"n": 0, "s": "w0"}] [{"type": "a", "s": "w0"}, {"type": "b", "n": [1]}]
+["w0", 1] [["w0"], ["w1"]] ["w0", null] [0, 1]
+[] [] [] [] [] []
+68 ["w0", "w3", "w6", "w9", "w12", "w15", "w18", "w21"]
+["w1"]
+["w5", "w6"] ["w5"]
+["w7"] ["w9", "lit", "w7"]
+["w7", "lit", "w8"]"##;
+
+#[test]
+fn test_popping_releases_every_kind_of_element_and_leaves_shared_lists_alone() {
+    let expected: Vec<&str> = POP_OUT.lines().collect();
+    assert_eq!(run_rc_exact(POP_SRC), expected);
+    if let Some(out) = run_asan_case(POP_SRC, true, true) {
+        assert_eq!(out, expected);
+    }
+}
