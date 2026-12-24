@@ -58,6 +58,8 @@ pub mod compiled_cache;
 pub mod copy_memo;
 pub mod csv;
 pub mod decode;
+mod deep;
+mod side_stack;
 pub mod entry_once;
 pub mod env;
 pub mod fault;

@@ -316,12 +316,10 @@ fn view_entry(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Opt
                     }
                 }
                 let fields = view_layout::<true>(value, layout, depth);
+                let _fields = fields.map(crate::deep::Boxed);
                 let source = fields.map_or(value, |f| f as *const TaggedVal);
                 let record = crate::typed_decode::typed_struct_of(source, layout);
                 make_read_only(record);
-                if let Some(fields) = fields {
-                    lin_tagged_release(fields);
-                }
                 Some(alloc_tagged(TAG_RECORD, record as u64))
             }
             _ => view_layout::<true>(value, layout, depth),
@@ -1306,7 +1304,7 @@ unsafe fn is_copy(value: *const u8) -> bool {
 unsafe fn make_read_only(record: *mut u8) {
     *((record as *mut u32).add(1)) |= crate::sealed::READ_ONLY_BIT;
     let desc = *((record.add(8)) as *const *const u8);
-    crate::sealed::for_each_slot(record, desc, 0, |slot| make_slot_read_only(slot));
+    crate::deep::walk(|| crate::sealed::for_each_slot(record, desc, 0, |slot| make_slot_read_only(slot)));
 }
 
 unsafe fn make_slot_read_only(slot: crate::sealed::Slot) {
