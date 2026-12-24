@@ -244,8 +244,7 @@ impl<'ctx> Codegen<'ctx> {
         let null_pred = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
         self.builder.position_at_end(nn_bb);
-        let map = self.sumnode_materialize_to_map(p.into(), sum_ty, llvm_fn);
-        let boxed = self.box_map_of(map);
+        let boxed = self.box_sumnode_retained(p.into());
         let nn_pred = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
         self.builder.position_at_end(merge_bb);
@@ -1009,10 +1008,10 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(retain_fn, &[boxed.into()], "");
             return boxed;
         }
-        let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
         if Self::is_union_type(to_ty) || matches!(to_ty, Type::TypeVar(_)) {
-            return self.box_map_of(obj);
+            return self.box_sumnode_retained(val);
         }
+        let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
         return obj;
     }
 

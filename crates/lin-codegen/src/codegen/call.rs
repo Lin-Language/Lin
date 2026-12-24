@@ -284,9 +284,7 @@ impl<'ctx> Codegen<'ctx> {
             // to a boxed map for the boxed-ABI caller and drop the body's +1 on the node.
             // (Passing the raw node through as "already boxed" only worked while the body
             // happened to return a box, #302.)
-            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-            let obj = self.sumnode_materialize_to_object(rv, &lin_ty, llvm_fn);
-            let b = self.box_map_of(obj);
+            let b = self.box_sumnode_retained(rv);
             self.emit_sumnode_release_inline(rv.into_pointer_value(), &lin_ty);
             b
         } else if let (Some(sum_ty), true) = (Self::nullable_sum_type(&lin_ty), rv.is_pointer_value()) {
