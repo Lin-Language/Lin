@@ -996,8 +996,7 @@ pub unsafe fn build_heap_desc_from_named_desc(named_desc: *const u8) -> *const u
     let live_bytes = std::slice::from_raw_parts(named_desc, cur);
     // Fast path: return the cached descriptor only if the content at this address still matches the
     // shape we cached it for. A raw-address match with a content mismatch means the address was
-    // reused for a different record shape (a test freed its buffer; generated code and the runtime
-    // never free a named descriptor) — rebuild.
+    // reused for a different record shape (freed test buffer / dynamic descriptor) — rebuild.
     {
         let guard = HEAP_DESC_MEMO.lock().unwrap();
         if let Some(ref map) = *guard {

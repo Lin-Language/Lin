@@ -721,3 +721,319 @@ if last is R then
         }
     }
 }
+
+/// `(T first, R first)` variant declarations of a record that names its sum, with a write to the
+/// narrowed value as a parameter, through a list and through a closure.
+fn narrowed_variant_program(sum_first: bool, annotation: &str, write: &str) -> String {
+    let sum = "type T = L | R";
+    let variant = r#"type R = { "type": "r", "u": Int32, "next": T | Null }"#;
+    let (first, second) = if sum_first { (sum, variant) } else { (variant, sum) };
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type L = {{ "type": "l", "n": Int32 }}
+{first}
+{second}
+val h: {annotation} = {{ "type": "r", "u": 1, "next": null }}
+val g = h
+{write}
+print(h)
+"#
+    )
+}
+
+const PARAM_WRITE: &str = "val set = (x: R): Null =>\n  x[\"u\"] = 2\n  return null\nif g is R then\n  set(g)";
+const PUSH_WRITE: &str = "if g is R then\n  val e: R[] = []\n  e.push(g)\n  e[0][\"u\"] = 2";
+const CLOSURE_WRITE: &str = "if g is R then\n  val f = (): Null =>\n    g[\"u\"] = 2\n    return null\n  f()";
+
+#[test]
+fn test_a_write_to_a_narrowed_variant_reaches_it_when_the_sum_is_declared_first() {
+    for annotation in ["T", "T | Null"] {
+        for write in [PARAM_WRITE, PUSH_WRITE, CLOSURE_WRITE] {
+            let src = narrowed_variant_program(true, annotation, write);
+            let (ok, text) = check(&src);
+            assert!(ok && !text.contains("arning"), "{src}\ngot: {text}");
+            assert_eq!(run(&src), &[r#"{"type": "r", "u": 2, "next": null}"#], "{src}");
+        }
+    }
+}
+
+/// With the variant declared first the value is held boxed: the write may go to a copy, which is
+/// warned about for a `T | Null` value and refused for a `T` one.
+#[test]
+fn test_a_write_to_a_narrowed_variant_declared_before_its_sum() {
+    for write in [PARAM_WRITE, PUSH_WRITE] {
+        let src = narrowed_variant_program(false, "T | Null", write);
+        let (ok, text) = check(&src);
+        assert!(ok && text.contains("may"), "{src}\ngot: {text}");
+        assert_eq!(run(&src), &[r#"{"type": "r", "u": 1, "next": null}"#], "{src}");
+        let src = narrowed_variant_program(false, "T", write);
+        let (ok, text) = check(&src);
+        assert!(!ok, "{src}\ngot: {text}");
+    }
+}
+
+/// The ways a value enters a slot typed differently from its own: a write through what arrived must
+/// leave the source as it was. `{w}` writes through `w`, and `leaf` is the source. A new way in
+/// belongs here.
+const WAYS: &[(&str, &str)] = &[
+    ("fnvalarg", r##"val f = (x: T): T => x
+val g: (S) => T = f
+val w = g(leaf)
+{w}"##),
+    ("fnvalret", r##"val f = (): S => leaf
+val g: () => T = f
+val w = g()
+{w}"##),
+    ("fnvalpassed", r##"val f = (x: T): T => x
+val call = (g: (S) => T): T => g(leaf)
+val w = call(f)
+{w}"##),
+    ("fnvalmap", r##"val f = (x: T): T => x
+val xs: S[] = [leaf]
+val w = xs.map(f)[0]
+{w}"##),
+    ("fnvalstores", r##"val kept: T[] = []
+val f = (x: T): Null =>
+  kept.push(x)
+  return null
+val g: (S) => Null = f
+g(leaf)
+val w = kept[0]
+{w}"##),
+    ("val", r##"val w: T = leaf
+{w}"##),
+    ("var", r##"var w: T = leaf
+{w}"##),
+    ("assign", r##"var w: T = zero
+w = leaf
+{w}"##),
+    ("nullable", r##"val n: S | Null = leaf
+val m: T | Null = n
+val w: T = m ?? zero
+{w}"##),
+    ("fieldlit", r##"val h: { "g": T } = { "g": leaf }
+val w = h["g"]
+{w}"##),
+    ("fieldnamed", r##"val h: HT = { "g": leaf }
+val w = h["g"]
+{w}"##),
+    ("fieldassign", r##"val h: { "g": T } = { "g": zero }
+h["g"] = leaf
+val w = h["g"]
+{w}"##),
+    ("recconv", r##"val h: HS = { "g": leaf }
+val j: HT = h
+val w = j["g"]
+{w}"##),
+    ("elemlit", r##"val ws: T[] = [leaf]
+val w = ws[0]
+{w}"##),
+    ("elemassign", r##"val ws: T[] = [zero]
+ws[0] = leaf
+val w = ws[0]
+{w}"##),
+    ("maplit", r##"val ws: { String: T } = { "a": leaf }
+val w = ws["a"] ?? zero
+{w}"##),
+    ("mapassign", r##"val ws: { String: T } = {}
+ws["a"] = leaf
+val w = ws["a"] ?? zero
+{w}"##),
+    ("push", r##"val ws: T[] = []
+ws.push(leaf)
+val w = ws[0]
+{w}"##),
+    ("set", r##"val ws: T[] = [zero]
+ws.set(0, leaf)
+val w = ws[0]
+{w}"##),
+    ("append", r##"val e: T[] = []
+val ws: T[] = e.append(leaf)
+val w = ws[0]
+{w}"##),
+    ("prepend", r##"val e: T[] = []
+val ws: T[] = e.prepend(leaf)
+val w = ws[0]
+{w}"##),
+    ("concat", r##"val e: T[] = []
+val ws: T[] = e.concat([leaf])
+val w = ws[0]
+{w}"##),
+    ("retstmt", r##"val f = (c: Boolean): T =>
+  if c then return leaf
+  return zero
+val w = f(true)
+{w}"##),
+    ("closret", r##"val f = (x: S): T => x
+val w = f(leaf)
+{w}"##),
+    ("generic", r##"val id = <X>(x: X): X => x
+val w: T = id(leaf)
+{w}"##),
+    ("genericpair", r##"val pick = <X>(a: X, b: X): X => b
+val w: T = pick(zero, leaf)
+{w}"##),
+    ("spreadrec", r##"val h: { "g": S } = { "g": leaf }
+val j: { "g": T } = { ...h }
+val w = j["g"]
+{w}"##),
+    ("spreadover", r##"val h: { "g": T } = { "g": zero }
+val j: { "g": T } = { ...h, "g": leaf }
+val w = j["g"]
+{w}"##),
+    ("spreadlist", r##"val xs: S[] = [leaf]
+val ws: T[] = [...xs]
+val w = ws[0]
+{w}"##),
+    ("paramdefault", r##"val f = (w: T = leaf): T => w
+val w = f()
+{w}"##),
+    ("destrparam", r##"val f = ({ g }: { "g": T }): T => g
+val w = f({ "g": leaf })
+{w}"##),
+    ("flatmap", r##"val ws: T[] = [1].flatMap((i: Int32): T[] => [leaf])
+val w = ws[0]
+{w}"##),
+    ("destrfield", r##"val h: { "g": S } = { "g": leaf }
+val { g } = h
+val w: T = g
+{w}"##),
+    ("async", r##"val p = async((): T => leaf)
+val r = await(p)
+if r is Error then print("err")
+else
+  val w: T = r
+{iw}"##),
+    ("mapiter", r##"val xs: S[] = [leaf]
+val ws: T[] = xs.map((x: S): T => x)
+val w = ws[0]
+{w}"##),
+    ("mapiterbare", r##"val xs: S[] = [leaf]
+val ws: T[] = xs.map(x => x)
+val w = ws[0]
+{w}"##),
+    ("reduceinit", r##"val w: T = [1].reduce(leaf, (acc: T, x: Int32): T => acc)
+{w}"##),
+    ("ifjoin", r##"val c = true
+val w: T = if c then leaf else zero
+{w}"##),
+    ("matchjoin", r##"val w: T = match 1
+  is Int32 => leaf
+  else => zero
+{w}"##),
+    ("coalesce", r##"val n: S | Null = leaf
+val w: T = n ?? zero
+{w}"##),
+    ("capture", r##"val f = (): T => leaf
+val k = (): T => f()
+val w = k()
+{w}"##),
+    ("tuple", r##"val t: [T, Int32] = [leaf, 1]
+val w = t[0]
+{w}"##),
+];
+
+/// Ways a local function takes as they stand only at the top level of a module.
+const TOP_LEVEL: &[&str] = &["destrparam"];
+
+/// A recursive sum declared after its records is a node, and these ways give a copy of it that
+/// faults on a write.
+const READ_ONLY_NODE: &[&str] = &[
+    "nullable", "coalesce", "fieldlit", "fieldnamed", "fieldassign", "elemlit", "elemassign", "maplit", "mapassign",
+    "concat", "flatmap", "spreadlist", "spreadover", "spreadrec", "reduceinit", "tuple", "mapiter", "mapiterbare",
+    "destrparam", "ifjoin", "retstmt", "async", "capture", "fnvalarg", "fnvalret", "fnvalpassed", "fnvalmap", "fnvalstores", "genericpair",
+];
+
+/// Name, types, source binding, and whether the families are sums, whose write needs an `is`.
+const FAMILIES: &[(&str, &str, &str, bool)] = &[
+    ("prec", r##"type S = { "k": "a", "v": Int32 }
+type T = { "k": "a", "v": Int32 | String }
+val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##, false),
+    ("mrec", r##"type S = { "k": "a", "v": Int32, "one": S | String | Null }
+type T = { "k": "a", "v": Int32 | String, "one": T | String | Null }
+val zero: T = { "k": "a", "v": 0, "one": null }"##, r##"val leaf: S = { "k": "a", "v": 5, "one": null }"##, false),
+    ("rsum", r##"type S = A | B
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "l": S, "r": S }
+type T = TA | TB
+type TA = { "k": "a", "v": Int32 | String }
+type TB = { "k": "b", "l": T, "r": T }
+val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##, true),
+    ("nsum", r##"type S = A | B
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "l": S | Null }
+type T = TA | TB
+type TA = { "k": "a", "v": Int32 | String }
+type TB = { "k": "b", "l": T | Null }
+val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##, true),
+    ("krec", r##"type S = { "k": "a", "v": Int32, "one": S | Null }
+type T = { "k": "a", "v": Int32 | String, "one": T | Null }
+val zero: T = { "k": "a", "v": 0, "one": null }"##, r##"val leaf: S = { "k": "a", "v": 5, "one": null }"##, false),
+    ("rsum-records-first", r##"type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "l": S, "r": S }
+type TA = { "k": "a", "v": Int32 | String }
+type TB = { "k": "b", "l": T, "r": T }
+type S = A | B
+type T = TA | TB
+val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##, true),
+    ("nsum-records-first", r##"type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "l": S | Null }
+type TA = { "k": "a", "v": Int32 | String }
+type TB = { "k": "b", "l": T | Null }
+type S = A | B
+type T = TA | TB
+val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##, true),
+];
+
+fn indented(text: &str) -> String {
+    text.lines().map(|line| format!("  {line}")).collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn a_write_through_a_slot_of_another_type_leaves_the_source() {
+    let imports = r##"import { print } from "std/io"
+import { push, set, append, prepend } from "std/array"
+import { map, for, range, reduce, filter, find, concat, flatMap } from "std/iter"
+import { async, await } from "std/async"
+"##;
+    for &(family, types, leaf, sum) in FAMILIES {
+        let write = if sum { "if w is TA then\n  w[\"v\"] = \"text\"\nif w is TA then print(w[\"v\"])" } else { "w[\"v\"] = \"text\"\nprint(w[\"v\"])" };
+        let check = |name: &str| {
+            let print = format!("print(\"{name} ${{leaf[\"v\"] + 1}}\")");
+            if sum { format!("if leaf is A then {print}") } else { print }
+        };
+        let head = format!("{imports}{types}\ntype HS = {{ \"g\": S }}\ntype HT = {{ \"g\": T }}\n");
+        let body = |way: &str| way.replace("{w}", write).replace("{iw}", &indented(write));
+        let mut together = head.clone();
+        let mut expected = Vec::new();
+        for &(name, way) in WAYS {
+            if family.ends_with("records-first") && READ_ONLY_NODE.contains(&name) {
+                continue;
+            }
+            if TOP_LEVEL.contains(&name) {
+                let alone = format!("{head}{leaf}\n{}\n{}\n", body(way), check(name));
+                assert_eq!(run(&alone), vec!["text".to_string(), format!("{name} 6")], "{family}: {name}");
+                continue;
+            }
+            together += &format!("val w_{name} = (): Null =>\n  {leaf}\n{}\n  {}\n  return null\nw_{name}()\n", indented(&body(way)), check(name));
+            expected.extend(["text".to_string(), format!("{name} 6")]);
+        }
+        assert_eq!(run(&together), expected, "{family}");
+    }
+}
+
+#[test]
+fn a_copy_of_a_record_that_contains_itself_contains_the_copy() {
+    let head = r##"import { print } from "std/io"
+import { push } from "std/array"
+type S = { "v": Int32, "next": S | Null }
+type W = { "v": Int32 | String, "next": W | Null }
+val s: S = { "v": 1, "next": null }
+s["next"] = s
+"##;
+    for bind in ["val w: W = s", "val l: W[] = [s]\nval w = l[0]", "val l: W[] = []\nl.push(s)\nval w = l[0]"] {
+        let program = format!("{head}{bind}\nw[\"v\"] = \"ring\"\nval n = w[\"next\"]\nif n != null then print(\"${{n[\"v\"]}} ${{s[\"v\"]}}\")\n");
+        assert_eq!(run(&program), vec!["ring 1"], "{program}");
+    }
+}

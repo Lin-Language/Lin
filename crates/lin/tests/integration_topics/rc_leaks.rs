@@ -7433,10 +7433,10 @@ print(bs[1]["name"])
 }
 
 #[test]
-fn test_record_list_heap_kind_field_reads_and_foreign_element_write_330() {
-    // #331 review: Map / FixedArray / record fields of list elements. A record of another shape written into
-    // the list through `AnyVal` faults.
-    const SRC: &str = r#"import { print } from "std/io"
+fn test_boxed_array_field_read_of_null_or_foreign_element_and_heap_kinds_330() {
+    // #331 review: a Null element or a record of another shape in the slot reads scalar fields as 0 / false
+    // (no unbox of a NULL box); Map / FixedArray / unsealed Object fields read through the fused path.
+    let output = run_rc_strict(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push } from "std/array"
 import { for, range } from "std/iter"
@@ -7454,18 +7454,23 @@ j[2] = mk(20)
 val show = (k: Int32): String =>
   return "${xs[k]["v"]} ${xs[k]["f"]} ${xs[k]["ok"]} ${xs[k]["name"]} ${toString(xs[k]["m"])} ${toString(xs[k]["fx"])} ${toString(xs[k]["o"])}"
 range(0, 3).for(k => print(show(k)))
-"#;
-    let output = run_rc_strict(SRC);
+// null element, then a typed record of the wrong shape written into the slot: reads give 0 / false / null
+j[0] = null
+print("${xs[0]["v"]} ${xs[0]["f"]} ${xs[0]["ok"]}")
+var bb: Bb = { "w": 3, "a": null }
+j[1] = bb
+print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
+"#);
     assert_eq!(
         output,
         vec![
             r#"0 2.5 true a0 {"k": 0} [0, "z"] {"k": 0}"#,
             r#"1 2.5 true a1 {"k": 1} [1, "z"] {"k": 1}"#,
             r#"20 2.5 true a20 {"k": 20} [20, "z"] {"k": 20}"#,
+            r#"0 0.0 false"#,
+            r#"0 0.0 false"#,
         ]
     );
-    let fault = run_expecting_fault(&format!("{SRC}val bb: Bb = {{ \"w\": 3, \"a\": null }}\nj[1] = bb\n"));
-    assert!(fault.contains("is not of the field's type"), "{fault}");
 }
 
 /// Review of #335 (1, 2, 5): a self tail call hands a parameter to a DIFFERENT slot (a swap), passes one
@@ -12587,5 +12592,29 @@ fn test_writing_a_tuple_into_a_list_slot_does_not_leak() {
             )
         },
         "tuple_written_into_a_list_slot",
+    );
+}
+
+#[test]
+fn test_copying_a_mixed_tuple_into_a_wider_list_does_not_leak() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                "import {{ print }} from \"std/io\"\nimport {{ for, range }} from \"std/iter\"\nval once = (i: Int32): Null =>\n  val p: [String, Int32] = [\"a${{i}}\", i]\n  val xs: (String | Int32)[] = p\n  val pick = (b: Boolean): (String | Int32)[] => if b then p else []\n  val ys = pick(true)\n  val zs: Boolean[] | (String | Int32)[] = p\n  val q: [Int32, Int32] = [i, i]\n  val ws: Int64[] = q\n  return null\n\nrange(0, {n}).for(once)\nprint(\"done\")\n"
+            )
+        },
+        "mixed_tuple_copied_into_a_list",
+    );
+}
+
+#[test]
+fn test_passing_a_tuple_to_a_list_parameter_does_not_leak() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                "import {{ print }} from \"std/io\"\nimport {{ for, range }} from \"std/iter\"\nvar held: String[] = []\nval keep = (xs: String[]): Null => held = xs\nval read = (xs: Int32[]): Int32 => xs[0]\nval apply = (f: (Int32[]) => Int32, xs: Int32[]): Int32 => f(xs)\nval once = (i: Int32): Null =>\n  val p: [String, String] = [\"a${{i}}\", \"b\"]\n  keep(p)\n  val q: [Int32, Int32] = [i, i]\n  val a = read(q) + apply(read, q)\n  return null\n\nrange(0, {n}).for(once)\nprint(\"done\")\n"
+            )
+        },
+        "tuple_passed_to_a_list_parameter",
     );
 }

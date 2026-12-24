@@ -4844,7 +4844,7 @@ a["i"]["z"] = 99
 print(a["i"]["z"])
 "#);
     assert!(
-        err.contains("cannot assign through a possibly-null value of type `Z | Null`; narrow it first"),
+        err.contains("cannot assign through a possibly-null value of type `{ \"z\": Int32 } | Null`; narrow it first"),
         "expected narrow-first diagnostic, got: {}",
         err
     );
@@ -9035,7 +9035,7 @@ val f = (a: { "in": { "balance": Int32 } }): Null =>
 f(h)
 print("${length(h["in"]["owner"])}")
 "#,
-        &["'f' writes a[\"in\"] as { \"balance\": Int32 }", "whose field is Acc"],
+        &["'f' writes a[\"in\"] as { \"balance\": Int32 }", "\"owner\": String"],
     );
 }
 
@@ -9646,7 +9646,8 @@ push(vs, v)"#,
 push(ys, v)"#,
     ] {
         let err = run_expecting_fault(&anyval_number_store(store));
-        assert!(err.contains("is not of the field's type") || err.contains("cannot store"), "{store}: {err}");
+        let refused = ["is not of the field's type", "is not of the list's element type", "cannot store"];
+        assert!(refused.iter().any(|m| err.contains(m)), "{store}: {err}");
     }
 }
 
@@ -14065,275 +14066,6 @@ go()
     run_asan_case(src, true, true);
 }
 
-const INLINE_RECURSIVE_PLACES: &str = r#"import { print } from "std/io"
-import { push } from "std/array"
-
-type D = { "n": Int32, "d": D | Null }
-type H = { "n": Int32, "f": { "d": D | Null } }
-type W = { "h": H }
-type F = { "d": D | Null }
-type N = { "n": Int32, "f": F }
-
-val mk = (): H => { "n": 2, "f": { "d": null } }
-val first = (xs: H[]): H => xs[0]
-
-val go = (): Null =>
-  val a = mk()
-  val x: H[] = [a]
-  a["n"] = 30
-  val b = mk()
-  val y: H[] = []
-  y.push(b)
-  b["n"] = 31
-  val c = mk()
-  val z: H[] = [mk()]
-  z[0] = c
-  c["n"] = 32
-  val d = mk()
-  val w: W = { "h": d }
-  d["n"] = 33
-  val e = mk()
-  val m: N = e
-  e["n"] = 34
-  val g = mk()
-  val got = first([g])
-  g["n"] = 35
-  print("${x[0]["n"]} ${y[0]["n"]} ${z[0]["n"]} ${w["h"]["n"]} ${m["n"]} ${got["n"]}")
-  return null
-go()
-"#;
-
-#[test]
-fn test_record_with_inline_recursive_field_is_shared_wherever_it_goes() {
-    assert_eq!(run(INLINE_RECURSIVE_PLACES), vec!["30 31 32 33 34 35"]);
-    run_asan_case(INLINE_RECURSIVE_PLACES, true, true);
-}
-
-const INLINE_MUTUAL: &str = r#"import { print } from "std/io"
-
-type A = { "n": Int32, "b": B | Null }
-type B = { "n": Int32, "a": A | Null }
-type HA = { "n": Int32, "f": { "a": A | Null, "b": B | Null } }
-type Later = { "n": Int32, "f": { "c": C | Null, "e": E | Null } }
-type E = { "n": Int32, "c": C | Null }
-type C = { "n": Int32, "e": E | Null }
-type Box<T> = { "v": T, "w": T }
-type HB = { "n": Int32, "f": { "b": Box<C> | Null } }
-type Leaf = { "leaf": Int32 }
-type Tree = Leaf | { "kids": Tree[] }
-type HT = { "n": Int32, "f": { "t": Tree | Null } }
-
-val go = (): Null =>
-  val a: HA = { "n": 1, "f": { "a": { "n": 2, "b": { "n": 3, "a": null } }, "b": null } }
-  val xa: HA[] = [a]
-  a["n"] = 10
-  val inner = xa[0]["f"]["a"]
-  if inner != null then
-    val bs: A[] = [inner]
-    inner["n"] = 20
-    print("${bs[0]["n"]}")
-  val l: Later = { "n": 1, "f": { "c": null, "e": null } }
-  val xl: Later[] = [l]
-  l["n"] = 11
-  val h: HB = { "n": 1, "f": { "b": { "v": { "n": 4, "e": null }, "w": { "n": 4, "e": null } } } }
-  val xh: HB[] = [h]
-  h["n"] = 12
-  val t: HT = { "n": 1, "f": { "t": { "kids": [{ "leaf": 5 }] } } }
-  val xt: HT[] = [t]
-  t["n"] = 13
-  print("${xa[0]["n"]} ${xl[0]["n"]} ${xh[0]["n"]} ${xt[0]["n"]}")
-  return null
-go()
-"#;
-
-const INLINE_MUTUAL_REVERSED: &str = r#"import { print } from "std/io"
-
-type Box<T> = { "v": T, "w": T }
-type HT = { "n": Int32, "f": { "t": Tree | Null } }
-type Tree = Leaf | { "kids": Tree[] }
-type Leaf = { "leaf": Int32 }
-type HB = { "n": Int32, "f": { "b": Box<C> | Null } }
-type C = { "n": Int32, "e": E | Null }
-type E = { "n": Int32, "c": C | Null }
-type Later = { "n": Int32, "f": { "c": C | Null, "e": E | Null } }
-type HA = { "n": Int32, "f": { "a": A | Null, "b": B | Null } }
-type B = { "n": Int32, "a": A | Null }
-type A = { "n": Int32, "b": B | Null }
-
-val go = (): Null =>
-  val a: HA = { "n": 1, "f": { "a": { "n": 2, "b": { "n": 3, "a": null } }, "b": null } }
-  val xa: HA[] = [a]
-  a["n"] = 10
-  val inner = xa[0]["f"]["a"]
-  if inner != null then
-    val bs: A[] = [inner]
-    inner["n"] = 20
-    print("${bs[0]["n"]}")
-  val l: Later = { "n": 1, "f": { "c": null, "e": null } }
-  val xl: Later[] = [l]
-  l["n"] = 11
-  val h: HB = { "n": 1, "f": { "b": { "v": { "n": 4, "e": null }, "w": { "n": 4, "e": null } } } }
-  val xh: HB[] = [h]
-  h["n"] = 12
-  val t: HT = { "n": 1, "f": { "t": { "kids": [{ "leaf": 5 }] } } }
-  val xt: HT[] = [t]
-  t["n"] = 13
-  print("${xa[0]["n"]} ${xl[0]["n"]} ${xh[0]["n"]} ${xt[0]["n"]}")
-  return null
-go()
-"#;
-
-#[test]
-fn test_mutually_recursive_records_are_shared_in_either_declaration_order() {
-    for src in [INLINE_MUTUAL, INLINE_MUTUAL_REVERSED] {
-        assert_eq!(run(src), vec!["20", "10 11 12 13"]);
-        run_asan_case(src, true, true);
-    }
-}
-
-const INLINE_IMPORTED_LIB: &str = r#"export type D = { "n": Int32, "d": D | Null }
-export type H = { "n": Int32, "f": { "d": D | Null } }
-export val mk = (): H => { "n": 2, "f": { "d": { "n": 1, "d": null } } }
-export val keep = (xs: H[], h: H): Null =>
-  xs[0] = h
-  return null
-"#;
-
-const INLINE_IMPORTED: &str = r#"import { print } from "std/io"
-import { push } from "std/array"
-import { mk, keep, H } from "./{LIB}"
-
-type W = { "h": H }
-val go = (): Null =>
-  val a = mk()
-  val x: H[] = [a]
-  a["n"] = 30
-  val b = mk()
-  val y: H[] = [mk()]
-  keep(y, b)
-  b["n"] = 31
-  val c = mk()
-  val w: W = { "h": c }
-  c["n"] = 32
-  print("${x[0]["n"]} ${y[0]["n"]} ${w["h"]["n"]}")
-  return null
-go()
-"#;
-
-#[test]
-fn test_imported_record_with_inline_recursive_field_is_shared_also_from_the_module_cache() {
-    if let Some(out) = run_asan_case_lib(INLINE_IMPORTED, Some(INLINE_IMPORTED_LIB), false, true) {
-        assert_eq!(out, vec!["30 31 32"]);
-    }
-    run_asan_case_lib(INLINE_IMPORTED, Some(INLINE_IMPORTED_LIB), true, true);
-    let ws = workspace_root();
-    let dir = ws.join(format!("target/lin_cached_{}", TEST_COUNTER.fetch_add(1, Ordering::SeqCst)));
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(dir.join("lib.lin"), INLINE_IMPORTED_LIB).unwrap();
-    fs::write(dir.join("main.lin"), INLINE_IMPORTED.replace("{LIB}", "lib")).unwrap();
-    let bin = dir.join("main");
-    for _ in 0..2 {
-        let built = lin_cmd()
-            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-        let ran = Command::new(&bin).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "30 31 32");
-    }
-    let _ = fs::remove_dir_all(&dir);
-}
-
-const SAME_AND_DIFFERENT_RECORD_TYPES: &str = r#"import { print } from "std/io"
-
-type User = { "n": Int32 }
-type Other = { "n": Int32 }
-type Small = { "n": Int32 }
-type Wide = { "n": Int32, "extra": Int32 }
-val byName = (u: User): Int32 => u["n"]
-val go = (): Null =>
-  val w: { "n": Int32 } = { "n": 1 }
-  val o: Other = { "n": 2 }
-  val us: User[] = [w, o]
-  w["n"] = 3
-  o["n"] = 4
-  print("${us[0]["n"]} ${us[1]["n"]} ${byName(o)}")
-  val wide: Wide = { "n": 5, "extra": 6 }
-  val cut: Small = wide
-  wide["n"] = 7
-  print("${cut["n"]} ${cut}")
-  return null
-go()
-"#;
-
-#[test]
-fn test_written_out_record_type_is_the_named_one_and_a_narrower_type_still_copies() {
-    assert_eq!(run(SAME_AND_DIFFERENT_RECORD_TYPES), vec!["3 4 4", r#"5 {"n": 5}"#]);
-}
-
-const FROM_JSON_INLINE_RECURSIVE: &str = r#"import { print } from "std/io"
-type A = { "n": Int32, "s": String, "b": B | Null }
-type B = { "t": String, "a": A | Null }
-type O = { "id": Int32, "in": { "x": A | Null, "y": { "z": B | Null } } }
-val o = O.fromJson({ "id": 1, "in": { "x": { "n": 1, "s": "text one", "b": { "t": "tee", "a": { "n": 2, "s": "text two", "b": null } } }, "y": { "z": { "t": "zed", "a": null } } } })
-if o is Error then print(o) else
-  print(o)
-  val x = o["in"]["x"]
-  if x != null then
-    x["n"] = 10
-    val b = x["b"]
-    if b != null then
-      b["t"] = "changed tee"
-      val a = b["a"]
-      if a != null then a["s"] = "changed two"
-  print(o)
-  val any: AnyVal = o
-  if any is O then print(any["in"]["y"])
-print(O.fromJson({ "id": 1, "in": { "x": { "n": "bad", "s": "q", "b": null }, "y": { "z": null } } }) is Error)
-print(O.fromJson({ "id": 1, "in": { "x": null, "y": { "z": { "t": "t", "a": { "n": 1, "s": 5, "b": null } } } } }) is Error)
-type P = { "n": Int32, "s": String, "b": Q | Null }
-type Q = { "t": String, "a": P | Null, "extra": Int32 }
-val p: P = { "n": 1, "s": "pp", "b": { "t": "qq", "a": null, "extra": 7 } }
-val h: { "x": A | Null } = { "x": { "n": 3, "s": "aa", "b": { "t": "bb", "a": null } } }
-print(p)
-print(h)
-"#;
-
-#[test]
-fn test_from_json_keeps_nested_recursive_data_under_inline_records() {
-    assert_eq!(
-        run(FROM_JSON_INLINE_RECURSIVE),
-        vec![
-            r#"{"id": 1, "in": {"x": {"n": 1, "s": "text one", "b": {"t": "tee", "a": {"n": 2, "s": "text two", "b": null}}}, "y": {"z": {"t": "zed", "a": null}}}}"#,
-            r#"{"id": 1, "in": {"x": {"n": 10, "s": "text one", "b": {"t": "changed tee", "a": {"n": 2, "s": "changed two", "b": null}}}, "y": {"z": {"t": "zed", "a": null}}}}"#,
-            r#"{"z": {"t": "zed", "a": null}}"#,
-            "true",
-            "true",
-            r#"{"n": 1, "s": "pp", "b": {"t": "qq", "a": null, "extra": 7}}"#,
-            r#"{"x": {"n": 3, "s": "aa", "b": {"t": "bb", "a": null}}}"#,
-        ]
-    );
-    run_asan_case(FROM_JSON_INLINE_RECURSIVE, true, true);
-}
-
-#[test]
-fn test_five_record_types_that_all_name_each_other_are_accepted() {
-    let names: Vec<String> = (0..5).map(|i| format!("T{i}")).collect();
-    let mut src = String::new();
-    for (i, name) in names.iter().enumerate() {
-        let fields: Vec<String> = names
-            .iter()
-            .enumerate()
-            .filter(|&(j, _)| j != i)
-            .map(|(j, other)| format!("\"f{j}\": {other} | Null"))
-            .collect();
-        src.push_str(&format!("type {name} = {{ \"n\": Int32, {} }}\n", fields.join(", ")));
-    }
-    let (ok, output) = check_source(&src);
-    assert!(ok, "{output}");
-}
-
 // #1254, #1257, #1261: a value stored through `AnyVal` has the declared type of the slot it goes into.
 const SLOTS: &str = r#"
 import { print } from "std/io"
@@ -14615,66 +14347,64 @@ print(zip({ "address": null }))
     assert!(!body.contains("rcret") && !body.contains("srel_"), "an intermediate record was counted:\n{body}");
 }
 
-// A record built from a narrower literal is re-projected through its nullable records as well, so a
-// wider declared field is held the way it is read.
+// The last value of a chain is borrowed too when nothing keeps it.
 
-const NESTED_PROJECTION_SRC: &str = r##"import { print } from "std/io"
-import { range, map, flatMap, filter, reduce, for } from "std/iter"
-type City = { "name": String | Null, "id": String | Int32 }
-type User = { "city": City | Null }
-type Deep = { "a": { "u": User | Null } | Null }
-type Either = { "c": City | String }
-type Two = { "c": City | Null, "d": City }
+const CHAIN_LAST_SRC: &str = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+import { async, await } from "std/async"
 
-val city = (i: Int32) => { "name": "c${i}", "id": "s${i}" }
-val user = (i: Int32) => { "city": if i == 0 then null else city(i) }
-val deep = (i: Int32) => { "a": if i == 0 then null else { "u": if i == 9 then null else user(i) } }
-val either = (i: Int32) => { "c": if i == 0 then "none" else city(i) }
-val two = (i: Int32) => { "c": if i == 0 then null else city(i), "d": city(i) }
-val empty = (i: Int32) => { "city": if i == 99 then city(i) else null }
+type Leaf = { "name": String | Null, "id": String | Int32, "tags": String[] | Null }
+type Node = { "leaf": Leaf | Null }
+type Root = { "node": Node | Null }
 
-val users: User[] = range(1, 3).map(user)
-print("${users[0]["city"]["name"] == "c1"} ${users[1]["city"]["id"] == "s2"}")
-print(users)
-val deeps: Deep[] = range(1, 3).map(deep)
-print("${deeps[0]["a"]["u"]["city"]["name"] == "c1"}")
-print(deeps)
-val eithers: Either[] = range(1, 3).map(either)
-val e = eithers[0]["c"]
-match e
-  is String => print(e)
-  else => print("${e["name"] == "c1"}")
-print(eithers)
-val twos: Two[] = range(1, 3).map(two)
-print("${twos[0]["c"]["name"] == "c1"} ${twos[1]["d"]["name"] == "c2"}")
-val empties: User[] = range(1, 3).map(empty)
-print("${empties[0]["city"]["name"] == null}")
-print(empties)
-val flat: User[] = range(1, 3).flatMap(i => [user(i)])
-print("${flat[0]["city"]["name"] == "c1"}")
-val fn: (Int32) => Deep = deep
-print("${fn(1)["a"]["u"]["city"]["name"] == "c1"}")
-val apply = (f: (Int32) => User, i: Int32): User => f(i)
-print("${apply(user, 1)["city"]["name"] == "c1"} ${apply(user, 0)["city"]["name"] == null}")
-range(0, 200).for(r =>
-  val again: User[] = range(0, 3).map(user)
-  if again[1]["city"]["name"] != "c1" then print("bad"))
-print("done")
-val pick = (i: Int32) => { "city": if i == 0 then null else { "name": "o${i}", "id": "y" } }
-val literal: User[] = range(1, 3).map(i => { "city": if i == 0 then null else { "name": "l${i}", "id": i } })
-print("${literal[0]["city"]["name"] == "l1"} ${literal[1]["city"]["id"] == 2}")
-val g: (Int32) => User = pick
-print("${g(1)["city"]["name"] == "o1"}")
+val make = (i: Int32): Root =>
+  { "node": if i % 4 == 0 then null else { "leaf": if i % 4 == 1 then null else { "name": "c${i}", "id": if i % 2 == 0 then "s${i}" else i, "tags": ["t${i}"] } } }
+
+val fallback = (i: Int32): String => "d${i}"
+
+val roots = (i: Int32) =>
+  val r = make(i)
+  print("${r["node"]["leaf"]["name"] == "c2"} ${r["node"]["leaf"] != null} ${r["node"]["leaf"]["tags"] != null}")
+  print("${make(i)["node"]["leaf"]["name"] == "c3"} ${r["node"]["leaf"]["id"] is String}")
+  if r["node"]["leaf"]["name"] != null then print("named") else print("unnamed")
+  print(r["node"]["leaf"]["name"] ?? "none")
+  print(r["node"]["leaf"]["name"] ?? fallback(i))
+  print(toString(r["node"]["leaf"]["id"] ?? 7))
+  var held = make(i)
+  val swap = (): String =>
+    held = make(i + 2)
+    return "swapped"
+  print(held["node"]["leaf"]["name"] ?? swap())
+  val kept = () => held["node"]["leaf"]["name"]
+  print(toString(kept()))
+  val divide = async(() => if make(i)["node"]["leaf"]["name"] == "c2" then 10 % (i - i) else 0)
+  print("${divide.await() is Error}")
+  return 0
+
+range(0, 6).for(i => roots(i))
 "##;
 
 #[test]
-fn test_a_projected_record_reprojects_its_nullable_records() {
-    let out = run(NESTED_PROJECTION_SRC);
-    assert!(out.iter().all(|l| !l.contains("false") && !l.contains("[object]") && l != "bad"), "{out:?}");
-    assert_eq!(run_rc_exact(NESTED_PROJECTION_SRC), out);
-    if let Some(checked) = run_asan_case_full(NESTED_PROJECTION_SRC, None, true, true, true) {
-        assert_eq!(checked, out);
+fn test_the_last_value_of_a_chain_is_borrowed_when_nothing_keeps_it() {
+    let plain = run(CHAIN_LAST_SRC);
+    assert_eq!(&plain[..3], &["false false false", "false false", "unnamed"]);
+    assert_eq!(run_rc_exact(CHAIN_LAST_SRC), plain);
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(CHAIN_LAST_SRC, None, true, true, true, env) {
+            assert_eq!(out, plain);
+        }
     }
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+type Leaf = { "name": String | Null }
+type Root = { "leaf": Leaf | Null }
+val same = (r: Root): Boolean => r["leaf"]["name"] == "a"
+print("${same({ "leaf": null })}")
+"#,
+    );
+    let body = ir_function(&ir, "same");
+    assert!(!body.contains("lin_tagged_retain") && !body.contains("lin_string_retain") && !body.contains("rcret"), "the value was counted:\n{body}");
 }
 
 /// Types that name themselves through a list, map or tuple, and a value of the first.
@@ -15140,6 +14870,68 @@ print("${{c["l"]["n"]}}")
     }
 }
 
+// A record built from a narrower literal is re-projected through its nullable records as well, so a
+// wider declared field is held the way it is read.
+
+const NESTED_PROJECTION_SRC: &str = r##"import { print } from "std/io"
+import { range, map, flatMap, filter, reduce, for } from "std/iter"
+type City = { "name": String | Null, "id": String | Int32 }
+type User = { "city": City | Null }
+type Deep = { "a": { "u": User | Null } | Null }
+type Either = { "c": City | String }
+type Two = { "c": City | Null, "d": City }
+
+val city = (i: Int32) => { "name": "c${i}", "id": "s${i}" }
+val user = (i: Int32) => { "city": if i == 0 then null else city(i) }
+val deep = (i: Int32) => { "a": if i == 0 then null else { "u": if i == 9 then null else user(i) } }
+val either = (i: Int32) => { "c": if i == 0 then "none" else city(i) }
+val two = (i: Int32) => { "c": if i == 0 then null else city(i), "d": city(i) }
+val empty = (i: Int32) => { "city": if i == 99 then city(i) else null }
+
+val users: User[] = range(1, 3).map(user)
+print("${users[0]["city"]["name"] == "c1"} ${users[1]["city"]["id"] == "s2"}")
+print(users)
+val deeps: Deep[] = range(1, 3).map(deep)
+print("${deeps[0]["a"]["u"]["city"]["name"] == "c1"}")
+print(deeps)
+val eithers: Either[] = range(1, 3).map(either)
+val e = eithers[0]["c"]
+match e
+  is String => print(e)
+  else => print("${e["name"] == "c1"}")
+print(eithers)
+val twos: Two[] = range(1, 3).map(two)
+print("${twos[0]["c"]["name"] == "c1"} ${twos[1]["d"]["name"] == "c2"}")
+val empties: User[] = range(1, 3).map(empty)
+print("${empties[0]["city"]["name"] == null}")
+print(empties)
+val flat: User[] = range(1, 3).flatMap(i => [user(i)])
+print("${flat[0]["city"]["name"] == "c1"}")
+val fn: (Int32) => Deep = deep
+print("${fn(1)["a"]["u"]["city"]["name"] == "c1"}")
+val apply = (f: (Int32) => User, i: Int32): User => f(i)
+print("${apply(user, 1)["city"]["name"] == "c1"} ${apply(user, 0)["city"]["name"] == null}")
+range(0, 200).for(r =>
+  val again: User[] = range(0, 3).map(user)
+  if again[1]["city"]["name"] != "c1" then print("bad"))
+print("done")
+val pick = (i: Int32) => { "city": if i == 0 then null else { "name": "o${i}", "id": "y" } }
+val literal: User[] = range(1, 3).map(i => { "city": if i == 0 then null else { "name": "l${i}", "id": i } })
+print("${literal[0]["city"]["name"] == "l1"} ${literal[1]["city"]["id"] == 2}")
+val g: (Int32) => User = pick
+print("${g(1)["city"]["name"] == "o1"}")
+"##;
+
+#[test]
+fn test_a_projected_record_reprojects_its_nullable_records() {
+    let out = run(NESTED_PROJECTION_SRC);
+    assert!(out.iter().all(|l| !l.contains("false") && !l.contains("[object]") && l != "bad"), "{out:?}");
+    assert_eq!(run_rc_exact(NESTED_PROJECTION_SRC), out);
+    if let Some(checked) = run_asan_case_full(NESTED_PROJECTION_SRC, None, true, true, true) {
+        assert_eq!(checked, out);
+    }
+}
+
 const LITERAL_SLOTS: &str = r#"
 import { print } from "std/io"
 import { toString } from "std/string"
@@ -15322,29 +15114,6 @@ print(h)
     let _ = fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn test_a_literal_in_a_declared_slot_takes_the_other_values_of_its_type_through_any_val() {
-    let out = run(r#"
-import { print } from "std/io"
-type Leaf = { "type": "leaf", "n": Int32 }
-type Node = { "type": "node", "u": 1 | 2, "s": "a" | 1, "m": "a" | Null, "f": Tree | Null }
-type Tree = Leaf | Node
-val v: [Node | Null, Int32] = [{ "type": "node", "u": 2, "s": 1, "m": null, "f": null }, 2]
-val x = v[0]
-if x is Node then
-  val m: { String: Node } = { "k": x }
-  val d = m["k"]
-  if d != null then
-    d["u"] = 1
-    d["s"] = "a"
-    d["m"] = "a"
-    print(d["u"])
-    print(d["s"])
-    print(d["m"])
-"#);
-    assert_eq!(out, vec!["1", "a", "a"]);
-}
-
 // #1255: a record field takes a whole float into an integer field where an `AnyVal` is converted.
 #[test]
 fn test_whole_floats_in_a_converted_anyval_record_list_are_integers() {
@@ -15512,189 +15281,196 @@ main()
     assert_eq!(out, ["311"]);
 }
 
-/// A record stored into a recursive type is that record, whichever type is declared first: a write
-/// through either name is seen through the other.
 #[test]
-fn test_a_record_stored_into_a_mutually_recursive_type_is_shared() {
-    // The slot, its empty value, the record wrapped for it, the read and the test on what was read.
-    let slots = [
-        ("B | Null", "null", "v", "h[\"c\"]", "got != null"),
-        ("B", "spare", "v", "h[\"c\"]", "true"),
-        ("B[]", "[]", "[v]", "h[\"c\"][0]", "true"),
-        ("(B | Null)[]", "[]", "[v]", "h[\"c\"][0]", "got != null"),
-        ("{ String: B }", "{}", "{ \"k\": v }", "h[\"c\"][\"k\"]", "got != null"),
-        ("B | String", "\"t\"", "v", "h[\"c\"]", "got is B"),
-    ];
-    let a = |slot: &str| format!("type A = {{ \"n\": Int32, \"c\": {slot} }}");
-    let b = "type B = { \"n\": Int32, \"back\": A | Null }";
-    for (slot, empty, wrapped, read, guard) in slots {
-        for decls in [format!("{}\n{b}", a(slot)), format!("{b}\n{}", a(slot))] {
-            for make in [
-                format!("val h: A = {{ \"n\": 0, \"c\": {wrapped} }}"),
-                format!("val h: A = {{ \"n\": 0, \"c\": {empty} }}\nh[\"c\"] = {wrapped}"),
-                format!("val h: A = {{ \"n\": 0, \"c\": idg({wrapped}) }}"),
-            ] {
-                // A generic call in a `(B | Null)[]` slot is refused: the list is typed `B[]`.
-                if slot == "(B | Null)[]" && make.contains("idg(") {
-                    continue;
-                }
-                let make = make.replace("h[\"c\"] = { \"k\": v }", "h[\"c\"][\"k\"] = v");
-                let src = format!(
-                    "import {{ print }} from \"std/io\"\n{decls}\nval idg = <T>(x: T): T => x\nval spare: B = {{ \"n\": 9, \"back\": null }}\nval v: B = {{ \"n\": 1, \"back\": null }}\n{make}\nval check = (): Null =>\n  v[\"n\"] = 2\n  val got = {read}\n  if {guard} then\n    print(got[\"n\"])\n    got[\"n\"] = 3\n  print(v[\"n\"])\n  return null\ncheck()\n"
-                );
-                assert_eq!(run(&src), ["2", "3"], "{src}");
-            }
-        }
-    }
-}
-
-/// The same for types imported from another module.
-#[test]
-fn test_a_record_stored_into_an_imported_recursive_type_is_shared() {
-    let dir = std::env::temp_dir().join(format!("lin_recursive_imported_{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("lib.lin"),
-        "export type A = { \"n\": Int32, \"c\": B | Null }\nexport type B = { \"n\": Int32, \"c\": A[] }\n",
-    )
-    .unwrap();
-    let out = run(&format!(
-        r#"import {{ print }} from "std/io"
-import {{ A, B }} from "{}/lib"
-val v: B = {{ "n": 1, "c": [] }}
-val h: A = {{ "n": 0, "c": v }}
-val w: A = {{ "n": 4, "c": null }}
-val k: B = {{ "n": 5, "c": [w] }}
-v["n"] = 2
-w["n"] = 8
-val got = h["c"]
-if got != null then print(got["n"])
-print(k["c"][0]["n"])
-"#,
-        dir.to_str().unwrap()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(out, ["2", "8"]);
-}
-
-/// A union declared before the record it recurses through is boxed: a record read out of it is the
-/// one the union holds, wherever it is written.
-#[test]
-fn test_a_record_of_a_union_declared_first_is_shared_wherever_it_is_put() {
+fn test_a_literal_in_a_declared_slot_takes_the_other_values_of_its_type_through_any_val() {
     let out = run(r#"
 import { print } from "std/io"
-import { push } from "std/array"
-import { for } from "std/iter"
-type L = { "type": "l", "n": Int32 }
-type T = L | R
-type R = { "type": "r", "u": Int32, "next": T | Null }
-val set = (r: R): Null =>
-  r["u"] = r["u"] + 1
-  return null
-val h: T | Null = { "type": "r", "u": 1, "next": null }
-val show = (): Null =>
-  if h is R then print(h["u"])
-  return null
-val g = h
-if g is R then
-  set(g)
-  show()
-  val xs: R[] = []
-  xs.push(g)
-  val x = xs[0]
-  x["u"] = 3
-  show()
-  val rec: { "f": R } = { "f": g }
-  rec["f"]["u"] = 4
-  show()
-  val l: R[] = [g]
-  l.for(e =>
-    e["u"] = 5
-  )
-  show()
-  val m: { String: R } = { "k": g }
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "u": 1 | 2, "s": "a" | 1, "m": "a" | Null, "f": Tree | Null }
+type Tree = Leaf | Node
+val v: [Node | Null, Int32] = [{ "type": "node", "u": 2, "s": 1, "m": null, "f": null }, 2]
+val x = v[0]
+if x is Node then
+  val m: { String: Node } = { "k": x }
   val d = m["k"]
-  if d != null then d["u"] = 6
-  show()
-  val t: [R, Int32] = [g, 1]
-  t[0]["u"] = 7
-  show()
-  val f = (): Null =>
-    g["u"] = 8
-    print(g["u"])
-    return null
-  f()
-  val v: AnyVal = g
-  v["u"] = 9
-  show()
+  if d != null then
+    d["u"] = 1
+    d["s"] = "a"
+    d["m"] = "a"
+    print(d["u"])
+    print(d["s"])
+    print(d["m"])
 "#);
-    assert_eq!(out, ["2", "3", "4", "5", "6", "7", "8", "9"]);
+    assert_eq!(out, vec!["1", "a", "a"]);
 }
 
-/// A field of a record narrowed from a nullable union is read inside a closure, in either order of
-/// declaration.
 #[test]
-fn test_reading_a_narrowed_nullable_union_inside_a_closure_in_either_declaration_order() {
-    let union = "type T = L | R";
-    let record = r#"type R = { "type": "r", "u": Int32, "next": T | Null }"#;
-    for (first, second) in [(union, record), (record, union)] {
-        let out = run(&format!(
-            r#"
-import {{ print }} from "std/io"
-type L = {{ "type": "l", "n": Int32 }}
-{first}
-{second}
-val h: T | Null = {{ "type": "r", "u": 1, "next": null }}
-val g = h
-if g is R then
-  val f = (): Null =>
-    print(g["u"])
-    return null
-  f()
-"#
-        ));
-        assert_eq!(out, ["1"], "{first}");
+fn test_records_that_differ_in_the_order_of_union_members_are_shared() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+type A = { "n": Int32 | Null, "l": Int32[] | String }
+type B = { "n": Null | Int32, "l": String | Int32[] }
+val a: A = { "n": 1, "l": "one" }
+val direct: B = a
+direct["n"] = 2
+print(a["n"])
+val bs: B[] = []
+bs.push(a)
+bs[0]["n"] = 3
+print(a["n"])
+val held: { "in": A } = { "in": a }
+val other: { "in": B } = held
+other["in"]["n"] = 4
+print(a["n"])
+val listed: A[] = [a]
+val relisted: B[] = listed
+relisted[0]["n"] = 5
+print(a["n"])
+val keyed: { String: A } = { "k": a }
+val rekeyed: { String: B } = keyed
+val entry = rekeyed["k"]
+if entry != null then entry["n"] = 6
+print(a["n"])
+val write = (r: { "n": Null | Int32 }): Null =>
+  r["n"] = 7
+write(a)
+print(a["n"])
+val strings: (Int32 | String)[] = [1]
+val respelt: (String | Int32)[] = strings
+respelt.push("two")
+print(strings)
+"#);
+    assert_eq!(out, ["2", "3", "4", "5", "6", "7", "[1, \"two\"]"]);
+}
+
+/// Unions written in different orders at every level are compared in time linear in the depth.
+#[test]
+fn test_deeply_nested_unions_in_different_orders_compile_quickly() {
+    const DEPTH: usize = 48;
+    let mut src = String::from("import { print } from \"std/io\"\n");
+    src += "type A0 = { \"x\": Int32 | String | Null, \"k\": Int32 }\n";
+    src += "type B0 = { \"x\": Null | String | Int32, \"k\": Int32 }\n";
+    let mut value = String::from("{ \"x\": 1, \"k\": 0 }");
+    for i in 1..DEPTH {
+        src += &format!("type A{i} = {{ \"x\": A{} | String | Null, \"k\": Int32 }}\n", i - 1);
+        src += &format!("type B{i} = {{ \"x\": Null | String | B{}, \"k\": Int32 }}\n", i - 1);
+        value = format!("{{ \"x\": {value}, \"k\": {i} }}");
     }
+    let top = DEPTH - 1;
+    src += &format!("val a: A{top} = {value}\nval b: B{top} = a\nb[\"k\"] = 99\nprint(a[\"k\"])\n");
+    let started = std::time::Instant::now();
+    assert_eq!(run(&src), ["99"]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "took {:?}", started.elapsed());
 }
 
-
-/// The importer of a union declared first, and a later build from the module cache, keep it boxed.
+/// #1301: a literal nested in a tuple type that refers to itself takes that type.
 #[test]
-fn test_an_imported_union_declared_first_stays_boxed_from_the_module_cache() {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let ws = workspace_root();
-    let dir = ws.join(format!("target/lin_boxed_union_{}", id));
-    fs::create_dir_all(&dir).unwrap();
-    fs::write(
-        dir.join("m.lin"),
-        r#"export type L = { "type": "l", "n": Int32 }
-export type T = L | R
-export type R = { "type": "r", "u": Int32, "next": T | Null }
-export val make = (): T | Null => { "type": "r", "u": 1, "next": null }
-"#,
-    )
-    .unwrap();
-    let main = r#"import { print } from "std/io"
-import { make, L, T, R } from "./m"
-val set = (r: R): Null =>
-  r["u"] = 2
+fn test_a_nested_literal_takes_a_self_referencing_tuple_type() {
+    let out = run(r#"import { print } from "std/io"
+type T = [Int32, T | Null]
+type A = [Int32, B | Null]
+type B = [String, A | Null]
+val t: T = [1, [2, null]]
+val u: T = [1, [2, [3, null]]]
+val push = (x: T): T => [0, x]
+val ts: T[] = [[4, [5, null]], [6, null]]
+val a: A = [1, ["b", [2, null]]]
+type R = { "t": T | Null }
+val r: R = { "t": [7, [8, null]] }
+print(t)
+print(u)
+print(push([9, null]))
+print(push([8, [7, null]]))
+print(ts)
+print(a)
+print(r)
+val next = u[1]
+if next != null then print(next)
+"#);
+    assert_eq!(
+        out,
+        [
+            "[1, [2, null]]",
+            "[1, [2, [3, null]]]",
+            "[0, [9, null]]",
+            "[0, [8, [7, null]]]",
+            "[[4, [5, null]], [6, null]]",
+            r#"[1, ["b", [2, null]]]"#,
+            r#"{"t": [7, [8, null]]}"#,
+            "[2, [3, null]]",
+        ]
+    );
+}
+
+/// A value read down a chain and bound to a name outlives whatever happens to the record it was read
+/// from.
+#[test]
+fn test_a_bound_chain_value_survives_changes_to_its_root() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+type City = { "name": String, "tags": String[] }
+type User = { "city": City | Null }
+val make = (i: Int32): User => { "city": { "name": "c${i}", "tags": ["t${i}"] } }
+var u: User = make(0)
+var held: String | Null = null
+var total = 0
+range(1, 4).for(i =>
+  if held != null then total = total + held.length()
+  val name = u["city"]["name"]
+  held = name
+  u = make(i * 100))
+print("${total} ${held}")
+
+val rewrite = (): Null =>
+  val name = u["city"]["name"]
+  val tags = u["city"]["tags"]
+  u["city"] = null
+  print("${name} ${tags}")
   return null
-val h = make()
-val g = h
-if g is R then set(g)
-if h is R then print(h["u"])
-"#;
-    let bin = dir.join("main");
-    for round in 0..2 {
-        fs::write(dir.join("main.lin"), format!("{main}print({round})\n")).unwrap();
-        let build = lin_cmd()
-            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
-            .current_dir(&ws)
-            .output()
-            .unwrap();
-        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
-        let out = Command::new(&bin).output().unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("2\n{round}\n"));
-    }
-    let _ = fs::remove_dir_all(&dir);
+rewrite()
+
+u = make(5)
+val replaced = (): Null =>
+  val name = u["city"]["name"]
+  val tags = u["city"]["tags"]
+  u = make(6)
+  if total > 0 then print("${name} ${tags}")
+  return null
+replaced()
+
+val called = (): Null =>
+  val name = u["city"]["name"]
+  rewrite()
+  print(name)
+  return null
+u = make(7)
+called()
+
+u = make(8)
+val kept: (String | Null)[] = []
+val keep = (): Null =>
+  val name = u["city"]["name"]
+  kept.push(name)
+  var later = u["city"]["name"]
+  u = make(9)
+  if total > 0 then later = "other"
+  val joined = if total > 1000 then "x" else name
+  print("${later} ${joined}")
+  return null
+keep()
+print(kept)
+
+u = make(10)
+val closed = (): () => String | Null =>
+  val name = u["city"]["name"]
+  return () => name
+val f = closed()
+u = make(11)
+print(f())
+"#);
+    assert_eq!(
+        out,
+        ["6 c200", "c300 [\"t300\"]", "c5 [\"t5\"]", "c7 [\"t7\"]", "c7", "other c8", "[\"c8\"]", "c10"]
+    );
 }

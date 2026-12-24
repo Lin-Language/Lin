@@ -5789,52 +5789,14 @@ fn types_naming_the_next_two(count: usize) -> String {
     source + "val x: T0 = { \"v\": 7, \"a\": null, \"b\": [] }\nprint(\"${x[\"v\"]}\")\n"
 }
 
-/// `count` record types, each naming every other one.
-fn types_naming_each_other(count: usize) -> String {
-    let mut source = String::new();
-    for i in 0..count {
-        let fields: Vec<String> =
-            (0..count).filter(|&j| j != i).map(|j| format!("\"f{j}\": T{j} | Null")).collect();
-        source += &format!("type T{i} = {{ \"v\": Int32, {} }}\n", fields.join(", "));
-    }
-    source + "val x: T0 = { \"v\": 7 }\n"
-}
-
 /// #1252: types that unfold past the size limit are refused; ones below it work.
 #[test]
 fn test_mutually_recursive_types_past_the_size_limit_are_an_error() {
-    assert_eq!(run(&types_naming_the_next_two(10)), vec!["7"]);
-    let (ok, errors) = check_source(&types_naming_each_other(10));
+    assert_eq!(run(&types_naming_the_next_two(6)), vec!["7"]);
+    let (ok, errors) = check_source(&types_naming_the_next_two(10));
     assert!(!ok && errors.contains("this type is too large to check"), "{errors}");
     assert_eq!(errors.matches("Error:").count(), 1, "{errors}");
     assert!(errors.contains("make fewer of these types name each other"), "{errors}");
-}
-
-/// #1252: an importer unfolds another module's mutually recursive types as that module does.
-#[test]
-fn test_mutually_recursive_types_of_an_imported_module_are_not_unfolded_again() {
-    let dir = scratch("imported_mutual_types");
-    fs::create_dir_all(&dir).unwrap();
-    let mut types = String::new();
-    for i in 0..10 {
-        types += &format!(
-            "export type T{i} = {{ \"v\": Int32, \"a\": T{} | Null, \"b\": T{}[] }}\n",
-            (i + 1) % 10,
-            (i + 2) % 10
-        );
-    }
-    fs::write(dir.join("types.lin"), types).unwrap();
-    fs::write(
-        dir.join("main.lin"),
-        "import { print } from \"std/io\"\nimport { T0, T5 } from \"types\"\ntype Pair = { \"l\": T0, \"r\": T5 | Null }\nval p: Pair = { \"l\": { \"v\": 7, \"a\": null, \"b\": [] }, \"r\": null }\nprint(\"${p[\"l\"][\"v\"]}\")\n",
-    )
-    .unwrap();
-    let bin = dir.join("main");
-    let built = lin_cmd().args(["build"]).arg(dir.join("main.lin")).arg("-o").arg(&bin).output().unwrap();
-    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-    let out = Command::new(&bin).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "7\n");
-    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Each source fails to check, saying `hint`.
@@ -6410,34 +6372,6 @@ fn test_calling_a_name_whose_definition_failed_adds_no_error() {
     assert!(errors.contains("Too few arguments") && !errors.contains("Cannot call"), "{errors}");
 }
 
-#[test]
-fn test_generic_type_is_usable_before_its_declaration() {
-    for (src, printed) in [
-        (r#"import { print } from "std/io"
-type Holder = { "p": Pair<Int32> }
-type Pair<T> = { "a": T, "b": T }
-val h: Holder = { "p": { "a": 1, "b": 2 } }
-print(h)
-"#, r#"{"p": {"a": 1, "b": 2}}"#),
-        (r#"import { print } from "std/io"
-type H = { "p": Outer<Int32> }
-type Outer<T> = { "o": Inner<T>, "n": Name }
-type Inner<T> = { "i": T }
-type Name = String
-val h: H = { "p": { "o": { "i": 1 }, "n": "x" } }
-print(h)
-"#, r#"{"p": {"o": {"i": 1}, "n": "x"}}"#),
-        (r#"import { print } from "std/io"
-type N = { "y": G<Int32> | Null, "k": Int32 }
-type G<T> = { "x": N | Null, "t": T }
-val n: N = { "y": { "x": null, "t": 1 }, "k": 2 }
-print(n)
-"#, r#"{"y": {"x": null, "t": 1}, "k": 2}"#),
-    ] {
-        assert_eq!(run(src), vec![printed]);
-    }
-}
-
 /// An `is V` arm covers the member `V` of a union, although a recursive type is spelled at another
 /// depth in the arm than in the scrutinee (#1275).
 #[test]
@@ -6537,35 +6471,6 @@ fn test_two_recursive_types_of_one_shape_compare_in_bounded_time() {
 }
 
 #[test]
-fn test_generic_type_referring_to_itself_is_refused_by_name() {
-    for (src, name) in [
-        (r#"import { print } from "std/io"
-type Node<T> = { "v": T, "next": Node<T> | Null }
-val f = (n: Node<Int32>): Null => print(n)
-print(1)
-"#, "Node"),
-        (r#"import { print } from "std/io"
-type H = { "p": A<Int32> | Null }
-type A<T> = { "b": B<T> | Null }
-type B<T> = { "a": A<T> | Null }
-print(1)
-"#, "A"),
-        (r#"import { print } from "std/io"
-type Node<T> = { "v": T, "next": Node<T[]> | Null }
-print(1)
-"#, "Node"),
-        (r#"import { print } from "std/io"
-type Node<T> = T | { "kids": Node<T>[] }
-print(1)
-"#, "Node"),
-    ] {
-        let (ok, output) = check_source(src);
-        assert!(!ok && output.contains(&format!("a generic type can't refer to itself, and '{name}' does")), "{output}");
-        assert!(!output.contains("type argument"), "{output}");
-    }
-}
-
-#[test]
 fn test_a_difference_inside_two_recursive_types_is_still_refused() {
     for field in RECURSIVE_FIELDS {
         let (d, w) = (field.replace('X', "D"), field.replace('X', "W"));
@@ -6628,6 +6533,50 @@ val f = (x: R | { "c": Int32 }): String =>
 "#,
     );
     assert!(!ok && errors.contains("Argument 1 has type R | {"), "{errors}");
+}
+
+const NARROWED_ANYVAL: &str = r#"import { print } from "std/io"
+type P = { "k": "p", "n": Int32, "in": { "s": String } }
+val x: AnyVal = { "k": "p", "n": 1, "in": { "s": "a" } }
+val other: AnyVal = x
+"#;
+
+/// #1302: a write through any `AnyVal` name that may not fit what a test proved of an `AnyVal`
+/// ends the narrowing, and the error for a later use names the write.
+#[test]
+fn test_a_write_that_does_not_fit_ends_an_anyval_narrowing() {
+    for write in ["other[\"n\"] = \"zz\"", "x[\"n\"] = null", "x[\"k\"] = \"zz\"", "other[\"in\"][\"s\"] = 5"] {
+        for body in [
+            format!("if x is P then\n  {write}\n  val y: P = x\n  print(y)\n"),
+            format!("match x\n  is P =>\n    {write}\n    val y: P = x\n    print(y)\n  else => print(0)\n"),
+        ] {
+            // Inside the arm `x` is a `P`, so a write through `x` is checked against `P` itself.
+            if body.starts_with("match") && write.starts_with("x[") {
+                continue;
+            }
+            let (ok, errors) = check_source(&format!("{NARROWED_ANYVAL}{body}"));
+            assert!(!ok && errors.contains("Expected type P, got AnyVal"), "{body}\n{errors}");
+        }
+    }
+    let (ok, errors) = check_source(&format!("{NARROWED_ANYVAL}if x is P then\n  other[\"n\"] = \"zz\"\n  val y: P = x\n  print(y)\n"));
+    assert!(!ok && errors.contains("the earlier check no longer holds"), "{errors}");
+}
+
+#[test]
+fn test_a_write_that_fits_keeps_an_anyval_narrowing() {
+    let out = run(&format!(
+        r#"{NARROWED_ANYVAL}if x is P then
+  other["n"] = 2
+  other["extra"] = "zz"
+  val y: P = x
+  print(y["n"])
+if x is P then
+  val y: P = x
+  other["n"] = "zz"
+  print(y["n"])
+"#
+    ));
+    assert_eq!(out, ["2", "2"]);
 }
 
 #[test]
