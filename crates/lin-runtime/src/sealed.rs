@@ -84,7 +84,10 @@ pub(crate) unsafe fn record_layout(size: usize) -> Layout {
 pub const READ_ONLY_BIT: u32 = 1 << 31;
 /// Set in the header's size word of parsed data whose reads as a union value are read-only copies.
 pub const UNION_COPIES_BIT: u32 = 1 << 30;
-pub const HEADER_FLAGS: u32 = READ_ONLY_BIT | UNION_COPIES_BIT;
+/// Set with `READ_ONLY_BIT` on a copy made for a call through a function value, whose fault names the
+/// fields lost (`view.rs`).
+pub const CALL_COPY_BIT: u32 = 1 << 29;
+pub const HEADER_FLAGS: u32 = READ_ONLY_BIT | UNION_COPIES_BIT | CALL_COPY_BIT;
 
 #[inline]
 pub(crate) unsafe fn header_flags(ptr: *const u8) -> u32 {
@@ -1056,6 +1059,9 @@ pub unsafe fn alloc_sealed_struct_from_map(
     named_desc: *const u8,
     heap_desc: *const u8,
 ) -> *mut u8 {
+    let Some(_open) = crate::deep::open(map as usize, named_desc as usize) else {
+        crate::fault::runtime_fault(crate::deep::CYCLIC_COPY)
+    };
     let size = struct_size_from_named_desc(named_desc);
     let sptr = lin_sealed_alloc(size, heap_desc, named_desc);
     // Verify that our dynamically-reconstructed size matches what lin_sealed_alloc stored in the
@@ -1065,8 +1071,19 @@ pub unsafe fn alloc_sealed_struct_from_map(
         size,
         "sealed alloc size mismatch: nkind_size_align reconstruction ({size}) != header stored size"
     );
-    pack_named_payload_from_map(sptr.add(SEALED_HEADER), map, named_desc);
+    let partial = Partial(sptr);
+    crate::deep::walk(|| pack_named_payload_from_map(sptr.add(SEALED_HEADER), map, named_desc));
+    std::mem::forget(partial);
     sptr
+}
+
+/// A record being built, released with the fields it has so far if a fault unwinds past it.
+pub(crate) struct Partial(pub(crate) *mut u8);
+
+impl Drop for Partial {
+    fn drop(&mut self) {
+        unsafe { lin_sealed_release_self(self.0) }
+    }
 }
 
 /// The sealed record a `lin-runtime` FFI decl returns (PERFORMANCE.md § Runtime-built records), packed straight from its field
@@ -1819,6 +1836,28 @@ pub(crate) fn index_named_rows(b: &mut Vec<u8>) {
     }
 }
 
+/// The record's field names, as a fault message lists them.
+pub(crate) unsafe fn record_field_names(record: *const u8) -> String {
+    let named_desc = *((record.add(16)) as *const *const u8);
+    if named_desc.is_null() {
+        return String::new();
+    }
+    let count = (named_desc as *const u32).read_unaligned() as usize;
+    let mut cur = 8usize;
+    let mut names = String::new();
+    for _ in 0..count {
+        let (_, _, _, name, next) = read_named_field(named_desc, cur);
+        if !names.is_empty() {
+            names.push_str(", ");
+        }
+        names.push('`');
+        names.push_str(name);
+        names.push('`');
+        cur = next;
+    }
+    names
+}
+
 /// The `(offset, nkind, nested)` row of the field named `key` in a NamedDesc.
 #[inline(always)]
 pub(crate) unsafe fn record_find_field(named_desc: *const u8, key: &[u8]) -> Option<(u32, u32, *const u8)> {
@@ -2062,7 +2101,7 @@ pub(crate) unsafe fn seal_stored_into_global_record(rec: *const u8, val: *const 
 pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
     immut_check_desc(named_desc);
     if *((sealed as *const u32).add(1)) & READ_ONLY_BIT != 0 {
-        crate::view::fault_read_only_record();
+        crate::view::fault_read_only_record_at(sealed);
     }
     if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
         crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
