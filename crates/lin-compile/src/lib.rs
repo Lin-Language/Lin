@@ -1651,12 +1651,14 @@ fn resolve_singleton(
         lin_check::types::Type::restore_sum_aliases(&cached.sum_aliases);
         lin_check::compat::restore_record_bounds(&cached.record_bounds);
         lin_check::compat::restore_widened_params(&cached.any_widened);
-        let sig = load_signature(&key, &m.base_dir)
-            .unwrap_or_else(|| ModuleSignature::from_module(&cached));
+        let sig = load_signature(&key, &m.base_dir).unwrap_or_else(|| {
+            let sig = ModuleSignature::from_module(&cached);
+            save_signature(&key, &sig, &m.base_dir);
+            sig
+        });
         // Likewise the opaque-type display registry: a cached module never re-resolves its `type Name = opaque`
         // declarations, so register the ids its signature mentions (#466).
         sig.register_opaque_ids();
-        save_signature(&key, &sig, &m.base_dir);
         dep_hashes.insert(identity.to_string(), sig.content_hash());
         register_resolved(m, cached, cache, order, import_sources);
         return Ok(());

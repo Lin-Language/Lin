@@ -118,8 +118,12 @@ fn is_entry_name(name: &str) -> bool {
     key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) && kind && (rest.is_empty() || temporary)
 }
 
+/// The entry files directly in `dir`. Links are not followed: not to a directory, nor to a file.
 fn entry_files(dir: &Path) -> impl Iterator<Item = PathBuf> {
-    fs::read_dir(dir)
+    fs::symlink_metadata(dir)
+        .ok()
+        .filter(fs::Metadata::is_dir)
+        .and_then(|_| fs::read_dir(dir).ok())
         .into_iter()
         .flatten()
         .flatten()
@@ -197,6 +201,33 @@ mod tests {
         assert!(!oldest.exists() && !newer.exists());
         assert!(read_again.exists() && newest.exists() && dir.join("other").exists());
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_sweep_does_not_follow_links() {
+        let base = scratch("links");
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let precious = entry(&outside, 1, "typed", 1000, 9);
+        let root = base.join(".lin-cache");
+        let build = entry_dir(&base, "0000000000000001");
+        fs::create_dir_all(&build).unwrap();
+        std::os::unix::fs::symlink(&outside, entry_dir(&base, "0000000000000002")).unwrap();
+        std::os::unix::fs::symlink(&precious, root.join(precious.file_name().unwrap())).unwrap();
+        std::os::unix::fs::symlink(&precious, build.join(precious.file_name().unwrap())).unwrap();
+
+        trim(&entry_dir(&base, "0000000000000002"), 0, 0);
+        trim(&build, 0, 0);
+        sweep_other_builds(&root, &entry_dir(&base, "ffffffffffffffff"));
+
+        assert!(precious.exists());
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn a_missing_entry_is_a_miss() {
+        assert!(read(&scratch("missing").join(format!("{}.typed", "a".repeat(64)))).is_none());
     }
 
     #[test]

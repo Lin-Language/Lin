@@ -1153,8 +1153,10 @@ fn test_rebuilding_unchanged_modules_writes_no_new_cache_entries() {
     let main = dir.join("main.lin");
     fs::write(&main, "import { print } from \"std/io\"\nimport { both } from \"./mid\"\nprint(both())\n").unwrap();
     let bin = dir.join("main_bin");
+    let build = || lin_cmd().args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().unwrap();
+    let printed = || String::from_utf8_lossy(&Command::new(&bin).output().unwrap().stdout).trim().to_string();
     let entries = || {
-        assert!(lin_cmd().args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().unwrap().status.success());
+        assert!(build().status.success());
         let mut names: Vec<_> = fs::read_dir(cache_entry_dir(&dir)).unwrap().map(|e| e.unwrap().file_name()).collect();
         names.sort();
         names
@@ -1164,5 +1166,14 @@ fn test_rebuilding_unchanged_modules_writes_no_new_cache_entries() {
     for _ in 0..3 {
         assert_eq!(entries(), first);
     }
+    // A changed body is read by the next build, and so is a changed export by the importers that
+    // did not change themselves.
+    let lib = fs::read_to_string(dir.join("lib.lin")).unwrap();
+    fs::write(dir.join("lib.lin"), lib.replace("val h = (): Int32 => 1", "val h = (): Int32 => 2")).unwrap();
+    assert!(entries().len() > first.len());
+    assert_eq!(printed(), "3");
+    fs::write(dir.join("lib.lin"), lib.replace("val h = (): Int32 => 1", "val h = (): String => \"x\"")).unwrap();
+    let out = build();
+    assert!(!out.status.success(), "`mid` must be checked against the new type of `h`");
     let _ = fs::remove_dir_all(&dir);
 }
