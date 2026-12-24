@@ -4254,3 +4254,168 @@ print(seen > 0)
     );
     assert_no_per_call_leak(prog, "walk_borrowed_strings");
 }
+
+/// A record that holds itself in a map types the map's values by its name: every store still has to
+/// put the record itself in the slot, not a copy.
+#[test]
+fn test_a_record_stored_in_a_map_named_by_a_recursive_type_is_shared() {
+    let lib = r#"
+export type Node = { "children": { String: Node }, "end": Boolean }
+export val mk = (): Node => { "children": {}, "end": false }
+"#;
+    let src = r#"
+import { print } from "std/io"
+import { fromJson } from "std/json"
+import { push } from "std/array"
+import { async, await, frozen } from "std/async"
+import { Node, mk } from "./{LIB}"
+
+type L = { "kids": { String: L[] }, "n": Int32 }
+type O = { "kids": { String: O } | Null, "n": Int32 }
+type U = { "kids": { String: U | Null }, "n": Int32 }
+type I = { "kids": { Int32: I }, "n": Int32 }
+type Leaf = { "kind": "leaf", "n": Int32 }
+type Br = { "kind": "br", "kids": { String: T } }
+type T = Leaf | Br
+type W = { "kids": { String: W }, "n": Int32 }
+
+type B = { "as": { String: A }, "n": Int32 }
+type A = { "bs": { String: B }, "n": Int32 }
+
+val n = mk()
+val m: { String: Node } = {}
+m["a"] = n
+n["end"] = true
+print("imported ${m}")
+m["a"]["end"] = false
+print("back ${n}")
+
+val lit: { String: Node } = { "a": n }
+n["end"] = true
+print("literal ${lit}")
+
+val list: { String: Node }[] = []
+val lm: { String: Node } = {}
+list.push(lm)
+lm["a"] = n
+n["end"] = false
+print("list of maps ${list}")
+
+val l: L = { "kids": {}, "n": 0 }
+val c: L = { "kids": {}, "n": 1 }
+val cs: L[] = [c]
+l["kids"]["a"] = cs
+c["n"] = 2
+print("map of lists ${l}")
+
+val o: O = { "kids": {}, "n": 0 }
+val oc: O = { "kids": null, "n": 1 }
+o["kids"]["a"] = oc
+oc["n"] = 2
+print("map or null ${o}")
+
+val u: U = { "kids": {}, "n": 0 }
+val uc: U = { "kids": {}, "n": 1 }
+u["kids"]["a"] = uc
+u["kids"]["z"] = null
+uc["n"] = 2
+print("value or null ${u}")
+val um: { String: U | Null } = { "a": uc }
+uc["n"] = 3
+val got = um["a"]
+if got != null then got["n"] = 4
+print("nullable map ${um} ${uc}")
+
+val i: I = { "kids": {}, "n": 0 }
+val ic: I = { "kids": {}, "n": 1 }
+i["kids"][7] = ic
+ic["n"] = 2
+print("int key ${i}")
+
+val a: A = { "bs": {}, "n": 1 }
+val b: B = { "as": {}, "n": 2 }
+a["bs"]["b"] = b
+b["n"] = 3
+b["as"]["a"] = { "bs": {}, "n": 4 }
+print("mutual ${a}")
+val bm: { String: B } = {}
+bm["x"] = b
+b["n"] = 5
+val am: { String: A } = {}
+am["y"] = a
+a["n"] = 6
+print("mutual maps ${bm} ${am}")
+
+val br: Br = { "kind": "br", "kids": {} }
+val leaf: Leaf = { "kind": "leaf", "n": 1 }
+val br2: Br = { "kind": "br", "kids": {} }
+br["kids"]["b"] = br2
+br2["kids"]["x"] = leaf
+print("union ${br}")
+
+val put = <X>(mm: { String: X }, k: String, v: X) => mm[k] = v
+val w: W = { "kids": {}, "n": 0 }
+val wc: W = { "kids": {}, "n": 1 }
+put(w["kids"], "g", wc)
+wc["n"] = 2
+print("generic ${w}")
+val store = (k: String, v: W) =>
+  val add = () => w["kids"][k] = v
+  add()
+  return null
+val wc2: W = { "kids": {}, "n": 1 }
+store("c", wc2)
+wc2["n"] = 3
+print("closure ${w}")
+val pass = (f: (W) => W, x: W) => f(x)
+pass(x => w["kids"]["f"] = x, wc2)
+wc2["n"] = 4
+print("callback ${w}")
+
+val p = async(() =>
+  val t = mk()
+  val h: { String: Node } = {}
+  h["a"] = t
+  t["end"] = true
+  return h)
+print("worker ${p.await()}")
+
+val fz = frozen(w)
+print("frozen ${fz}")
+
+val raw: AnyVal = { "children": { "a": { "children": {}, "end": false } }, "end": false }
+val parsed = Node.fromJson(raw)
+if parsed is Error then print("err") else
+  val kid = parsed["children"]["a"]
+  if kid != null then kid["end"] = true
+  val other: { String: Node } = {}
+  other["p"] = parsed
+  parsed["end"] = true
+  print("fromJson ${parsed} ${other}")
+"#;
+    let expected = [
+        "imported {\"a\": {\"children\": {}, \"end\": true}}",
+        "back {\"children\": {}, \"end\": false}",
+        "literal {\"a\": {\"children\": {}, \"end\": true}}",
+        "list of maps [{\"a\": {\"children\": {}, \"end\": false}}]",
+        "map of lists {\"kids\": {\"a\": [{\"kids\": {}, \"n\": 2}]}, \"n\": 0}",
+        "map or null {\"kids\": {\"a\": {\"kids\": null, \"n\": 2}}, \"n\": 0}",
+        "value or null {\"kids\": {\"a\": {\"kids\": {}, \"n\": 2}, \"z\": null}, \"n\": 0}",
+        "nullable map {\"a\": {\"kids\": {}, \"n\": 4}} {\"kids\": {}, \"n\": 4}",
+        "int key {\"kids\": {\"7\": {\"kids\": {}, \"n\": 2}}, \"n\": 0}",
+        "mutual {\"bs\": {\"b\": {\"as\": {\"a\": {\"bs\": {}, \"n\": 4}}, \"n\": 3}}, \"n\": 1}",
+        "mutual maps {\"x\": {\"as\": {\"a\": {\"bs\": {}, \"n\": 4}}, \"n\": 5}} {\"y\": {\"bs\": {\"b\": {\"as\": {\"a\": {\"bs\": {}, \"n\": 4}}, \"n\": 5}}, \"n\": 6}}",
+        "union {\"kind\": \"br\", \"kids\": {\"b\": {\"kind\": \"br\", \"kids\": {\"x\": {\"kind\": \"leaf\", \"n\": 1}}}}}",
+        "generic {\"kids\": {\"g\": {\"kids\": {}, \"n\": 2}}, \"n\": 0}",
+        "closure {\"kids\": {\"g\": {\"kids\": {}, \"n\": 2}, \"c\": {\"kids\": {}, \"n\": 3}}, \"n\": 0}",
+        "callback {\"kids\": {\"g\": {\"kids\": {}, \"n\": 2}, \"c\": {\"kids\": {}, \"n\": 4}, \"f\": {\"kids\": {}, \"n\": 4}}, \"n\": 0}",
+        "worker {\"a\": {\"children\": {}, \"end\": true}}",
+        "frozen {\"kids\": {\"g\": {\"kids\": {}, \"n\": 2}, \"c\": {\"kids\": {}, \"n\": 4}, \"f\": {\"kids\": {}, \"n\": 4}}, \"n\": 0}",
+        "fromJson {\"children\": {\"a\": {\"children\": {}, \"end\": true}}, \"end\": true} {\"p\": {\"children\": {\"a\": {\"children\": {}, \"end\": true}}, \"end\": true}}",
+    ];
+    for (asan, leaks) in [(false, false), (false, true), (true, true)] {
+        if let Some(out) = run_asan_case_lib(src, Some(lib), asan, leaks) {
+            assert_eq!(out, expected);
+        }
+    }
+}
