@@ -308,7 +308,9 @@ fn values_map_arg<'a>(func: &TypedExpr, args: &'a [TypedExpr], ctx: &LowerCtx) -
 }
 
 /// The list `values(m)` of a map with union values, copied in the runtime: its slots are tagged, as
-/// the library function's pushes would leave them, without a box per value on the way.
+/// the library function's pushes would leave them, without a box per value on the way. The list's own
+/// element type has to be a union too: a map of a recursive record names it in its value type, while
+/// the list of it packs the record.
 pub(crate) fn lower_union_map_values(
     func: &TypedExpr,
     args: &[TypedExpr],
@@ -317,7 +319,9 @@ pub(crate) fn lower_union_map_values(
     ctx: &mut LowerCtx,
 ) -> Option<Temp> {
     let map = values_map_arg(func, args, ctx)?;
-    if !matches!(map.ty(), Type::Map { value, .. } if is_union_ty(&value)) {
+    if !matches!(map.ty(), Type::Map { value, .. } if is_union_ty(&value))
+        || !matches!(result_type, Type::Array(elem) if is_union_ty(elem))
+    {
         return None;
     }
     let map = lower_expr(map, builder, ctx);
