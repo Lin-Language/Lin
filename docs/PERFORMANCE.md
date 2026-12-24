@@ -768,6 +768,9 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **CSV records parsed in place.** `rows`/`recordRows` find fields as spans of the read buffer, eight bytes at a time, and copy no field bytes; only a `""` escape or text after a closing quote moves bytes. Columns a projection skips are never copied | runtime `stream.rs` `CsvAssembler` | | RAPTOR LOAD from plain files −24% instructions; `micro_csv_records` |
 | **Short fields shared, rows sized.** An empty or one-ASCII-character field of `rows` or `split` is a shared immortal string, and `rows` writes each list at its exact size in place of a push per field | runtime `string.rs` `text_string`, `stream.rs` `record_to_string_array` | | 10 short columns: 3886 to 3137 instructions a row, 2 million rows 420 to 350 ms |
 | **Row map filled again.** When the consumer of `recordRows` kept no ref to the last row (and did not add to it), the next row's values are written into the same map: no allocation, release or probing, and a column equal to the previous row's skips interning | runtime `stream.rs` `row_map` | | RAPTOR LOAD from plain files a further −22% instructions; wall time for both rows together, median of 9: from the archive 1,105 → 711 ms, from plain files 1,035 → 594 ms; `test_csv_row_maps_are_reused_when_dropped` |
+| **CSV fields found a block at a time.** `rows`/`recordRows` find delimiter, quote, CR and LF sixteen bytes at a time (SSE2, NEON) and end a CRLF line without leaving the block loop, which gave half of the gain; `lines` already searched with `memchr2` | runtime `stream.rs` `csv_block`, `scan_plain` | | `recordRows` over 10 short columns: 3850 to 3531 instructions a row |
+| **Short CSV fields as one word.** A `recordRows` field of up to eight bytes is compared with the previous row's and looked up in the intern table as a word and a length, with no byte-by-byte hashing or `memcmp` | runtime `string.rs` `CsvInternTable` | | `recordRows` over 10 short columns: 3531 to 2837 instructions a row |
+| **Unique CSV columns are not interned.** A `recordRows` column whose values are new on more than 7 of 8 sampled rows, for 8 windows of 4096 rows in a row, makes ordinary counted strings from then on, so the intern table no longer grows with the file; a thread's table also stops at 1,048,576 strings | runtime `stream.rs` `ColumnSharing` | | 2M rows with one unique column, rows dropped: peak 243 MB to 21 MB, 2866 to 2809 instructions a row |
 | **Algorithmic stdlib fixes.** csv scanners O(N²) → O(N), `buildQuery` via `join`, `chunk` via `slice`, `sliding` O(w), `unique` single probe, `append`/`prepend`/`groupBy` as runtime intrinsics | stdlib | `90406c8c`, `5961181b`, `baa5fc2a`, `673951df`, `d8e50b0e`, `3ee9c9f6` | csv ~60x on large input |
 | **`groupBy` per-row work.** The map is a `val` (not a captured cell read and retained per row) and the callback's `match` is a statement (no boxed, discarded result) | stdlib | | about 40 ms of 750 on analytics |
 | **Typed `unique` over record arrays.** Record elements are deduplicated with a structural hash of their fields plus the typed same-layout equality (no per-element key string or box); records with array/map/tagged fields keep the dynamic key path | runtime `array.rs`/`sealed.rs` | #596 | `micro_unique_records` 100k records x10: 1960 ms to 19 ms (~100x) |
@@ -779,6 +782,24 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Dates without temporaries.** `std/time` `toIso`/`format`/`parse`/`fromIso` write digits straight into the result and split by iterator | runtime `time.rs` | | toIso 172 to 57 ns, format 188 to 72, fromIso 91 to 48, parse 100 to 53 |
 | **Canonical `parseIso`.** `YYYY-MM-DDTHH:MM:SS[.mmm][Z]` is read by byte position; other text takes the splitting parser | stdlib `datetime.lin` | | 255 to 150 ns; the rest is the record in `DateTime \| Error` being built as a map |
 | **Tooling.** `lin test` compiles test files in parallel; the language server keeps checked imports and analyses cached across edits; the checker skips speculative re-checks of context-independent map spreads | `lin`, `lin-lsp`, `lin-check` | `2731d407`, `7c4a3923`, `1cf43bbc`, #54 | |
+
+#### Which CSV columns are interned
+
+2,000,000 rows of ten short columns, one of them unique (or repeating), before and after a column
+that almost always brings a new value stops being interned:
+
+| data | rows | instructions/row | peak MB |
+|---|---|---:|---:|
+| one unique column | dropped | 2866 to 2809 | 243 to 21 |
+| one unique column | all kept | not measured | 1095 to 996 |
+| only repeating columns | dropped | 2572 to 2580 | 19 to 19 |
+| only repeating columns | all kept | not measured | 934 to 934 |
+| repeats for 10,000 rows, then unique | dropped | 2864 to 2808 | 243 to 21 |
+| repeats for 10,000 rows, then unique | all kept | not measured | 1096 to 998 |
+
+With the unique column the median wall time of dropping the rows went from 0.55 s to 0.22 s.
+A column whose values only come back after more than about 32,000 rows also stops being interned,
+so rows kept from it each hold their own copy.
 
 ### 2.11 Whole-program facts
 
