@@ -13793,3 +13793,35 @@ if g is R then
     );
     run_asan_case(src, true, true);
 }
+
+/// A list a generic callee returns holding its argument is not the argument: growing it or setting
+/// an element writes nothing of the argument, while a write through a read element does.
+#[test]
+fn test_writing_the_list_that_holds_a_copy_is_not_writing_the_copy() {
+    let program = |body: &str| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type L = {{ "k": "l", "n": Int32 }}
+type R = {{ "k": "r", "s": String }}
+type T = L | R
+val wrap = <X>(x: X): X[] => [x]
+val one = <X>(x: X): X[] => wrap(x)
+val r1: R = {{ "k": "r", "s": "a" }}
+val f = (g: T): Null =>
+  if g is R then
+{body}
+f(r1)
+"#
+        )
+    };
+    let pushed = program("    val xs = one(g)\n    xs.push(r1)\n    print(xs)");
+    assert_eq!(run(&pushed), [r#"[{"k": "r", "s": "a"}, {"k": "r", "s": "a"}]"#]);
+    let set = program("    val r: R = g\n    val xs = one(r)\n    xs[0] = r1\n    print(xs)");
+    assert_eq!(run(&set), [r#"[{"k": "r", "s": "a"}]"#]);
+    let through = program("    val r: R = g\n    val xs = one(r)\n    xs[0][\"s\"] = \"new\"");
+    let (ok, out) = check_source(&through);
+    assert!(!ok && out.contains("this writes to a copy"), "{out}");
+    let other = program("    val xs = one(g)\n    val l1: L = { \"k\": \"l\", \"n\": 1 }\n    xs.push(l1)\n    print(xs)");
+    assert_eq!(run(&other), [r#"[{"k": "r", "s": "a"}, {"k": "l", "n": 1}]"#]);
+}

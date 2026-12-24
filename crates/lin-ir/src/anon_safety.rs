@@ -111,6 +111,9 @@ pub struct CopyUse {
     pub write: Option<Reject>,
     /// The copy is (part of) the function's result.
     pub returned: bool,
+    /// How many lists of the result's own lie between the result and the copy, at the fewest: none
+    /// when the result is the copy.
+    pub held_at: usize,
     /// The copy is stored into something that outlives the call.
     pub kept: bool,
     /// The declared type and path of the first copy found stored or handed on.
@@ -136,6 +139,26 @@ pub const RETURNED_COPY: &str = "\u{21a9}";
 pub type ReturnedCopyFn<'a> = dyn Fn(&TypedExpr, &[TypedExpr]) -> Option<(Type, Type)> + 'a;
 
 pub type LayoutSub<'a> = dyn Fn(&TypedExpr, usize, &Type) -> Option<Reject> + 'a;
+
+impl CopyUse {
+    /// Record that `result` is a result of the function.
+    fn note_returned(&mut self, result: &Kind) {
+        let Some(held_at) = copy_depth(result) else { return };
+        self.held_at = if self.returned { self.held_at.min(held_at) } else { held_at };
+        self.returned = true;
+    }
+}
+
+fn copy_depth(k: &Kind) -> Option<usize> {
+    match k {
+        Kind::Copied(..) => Some(0),
+        // A record holding the copy counts as the copy.
+        Kind::Cell(fs) => fs.iter().any(|(_, k)| copy_depth(k).is_some()).then_some(0),
+        Kind::Elems(k) => copy_depth(k).map(|d| d + 1),
+        Kind::AtT(k) => copy_depth(k),
+        _ => None,
+    }
+}
 
 fn first_copied(k: &Kind) -> Option<(Type, String)> {
     match k {
@@ -1204,7 +1227,7 @@ impl Walker<'_> {
                                         self.note_kept(&k);
                                     }
                                     if u.returned {
-                                        ret_copied = Some(k.clone());
+                                        ret_copied = Some((0..u.held_at).fold(k.clone(), |k, _| Kind::Elems(Box::new(k))));
                                     }
                                     if self.copy_use.passed_unknown.is_none() {
                                         self.copy_use.passed_unknown = u.passed_unknown;
@@ -1375,7 +1398,9 @@ impl Walker<'_> {
                 self.escape(&k);
                 self.copy_use.kept |= self.nested.is_some() && holds_copied(&k);
                 self.note_kept(&k);
-                self.copy_use.returned |= self.fn_depth == 0 && contains_copied(&k);
+                if self.fn_depth == 0 {
+                    self.copy_use.note_returned(&k);
+                }
                 self.copy_use.kept |= self.fn_depth > 0 && contains_copied(&k);
                 Kind::Plain
             }
@@ -1799,7 +1824,7 @@ pub fn judge_copy(
     };
     let top = w.eval(body);
     let mut u = w.copy_use;
-    u.returned |= contains_copied(&top);
+    u.note_returned(&top);
     u.write = w.reject.filter(|r| matches!(r.reason, RejectReason::WriteToCopy { .. }));
     u
 }
