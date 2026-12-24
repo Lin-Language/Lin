@@ -12542,3 +12542,61 @@ fn test_a_slice_passed_to_a_function_that_only_reads_it() {
     let views = ir.lines().filter(|l| l.contains("call ") && l.contains("@lin_list_view(")).count();
     assert_eq!(views, 3, "views of after, before and named");
 }
+
+const SORT_BORROWS: &str = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { sort, push, pop, length } from "std/array"
+import { range, map } from "std/iter"
+import { frozen } from "std/async"
+
+type P = { "id": Int32, "age": Int32, "name": String }
+
+val make = (): P[] => range(0, 6).map((i): P => { "id": i, "age": (i * 5) % 3, "name": "n${toString((i * 5) % 6)}" })
+val show = (xs: P[]): String => xs.map(p => "${toString(p["id"])}:${p["name"]}").join(",")
+
+val kept: P[] = []
+val main = (): Null =>
+  val xs = make()
+  print(show(xs.sort((a, b) => a["age"] - b["age"])))
+  print(show(frozen(make()).sort((a, b) => if a["name"] < b["name"] then -1 else 1)))
+  val s = xs.sort((a, b) =>
+    if a["id"] == 3 || b["id"] == 3 then
+      kept.push(a)
+    xs[0] = { "id": 9, "age": 9, "name": "new" }
+    xs[b["id"] % 6] = b
+    a["name"] = "${a["name"]}!"
+    return b["age"] - a["age"])
+  print(show(s))
+  print(show(kept))
+  print(show(xs))
+  val emptied = make()
+  val t = emptied.sort((a, b) =>
+    emptied.pop()
+    return a["age"] - b["age"])
+  print("${show(t)} ${toString(length(emptied))}")
+
+main()
+"#;
+
+const SORT_BORROWS_OUT: [&str; 6] = [
+    "0:n0,3:n3,2:n4,5:n1,1:n5,4:n2",
+    "0:n0,5:n1,4:n2,3:n3,2:n4,1:n5",
+    "1:n5!!,4:n2!,2:n4!!!,5:n1,0:n0!!!!,3:n3",
+    "2:n4!!!,0:n0!!!!",
+    "9:new,1:n5!!,2:n4!!!,3:n3,4:n2!,5:n1",
+    "0:n0,3:n3,2:n4,5:n1,1:n5,4:n2 0",
+];
+
+/// A record `sort` reads its snapshot's records without counting them: the comparator may write to them,
+/// replace them in the list and keep them.
+#[test]
+fn test_sort_of_records_borrows_from_its_snapshot() {
+    let out = run(SORT_BORROWS);
+    assert_eq!(out, SORT_BORROWS_OUT);
+    if let Some(asan) = run_asan_case_full(SORT_BORROWS, None, true, true, true) {
+        assert_eq!(asan, out);
+    }
+    let ir = build_ir(SORT_BORROWS);
+    let body = ir_function(&ir, "main");
+    assert!(!body.contains("sarr_isfe"), "the comparator tests the storage at each read:\n{body}");
+}
