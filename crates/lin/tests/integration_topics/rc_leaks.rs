@@ -5597,7 +5597,7 @@ var sealed: AnyVal = zs
 var n = 0
 range(0, 1000000).for(i =>
   sealed[0] = mk(true)
-  sealed[1] = mk(false)
+  sealed[1] = mk(true)
   n = n + 1
 )
 print(n)

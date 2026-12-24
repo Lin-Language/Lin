@@ -42,4 +42,22 @@ pub struct Shape {
     /// A hash of the type the shape is of, or 0: shapes with the same hash are of one type, also
     /// where the other fields cannot state it.
     pub id: u64,
+    /// The declared slots of a tuple, or of a record held as a map, or null.
+    pub slots: *const Slots,
+    /// The `fromJson` descriptor of a union of records, which the other fields cannot state, or null.
+    pub schema: *const u8,
+}
+
+#[repr(C)]
+pub struct Slots {
+    pub count: usize,
+    pub slots: *const Slot,
+}
+
+/// One position of a tuple or field of a record.
+#[repr(C)]
+pub struct Slot {
+    /// The field's name as a `LinString`, or null in a tuple.
+    pub key: *const u8,
+    pub shape: *const Shape,
 }

@@ -26,6 +26,7 @@ impl<'ctx> Codegen<'ctx> {
         let (mut lists, mut list) = (0u32, null);
         let (mut maps, mut map) = (0u32, null);
         let (mut records, mut record) = (0u32, null);
+        let mut slots = null;
         for member in members {
             match member {
                 Type::Null => accepts |= bits::NULL,
@@ -80,6 +81,10 @@ impl<'ctx> Codegen<'ctx> {
                         if fields.values().any(Self::holds_container) {
                             accepts |= bits::UNDESCRIBED | bits::OPAQUE;
                         }
+                        // An inferred literal type binds no later write; a declared record does.
+                        if matches!(member, Type::Object { sealed: true, .. }) {
+                            slots = self.slot_table(fields.iter().map(|(k, t)| (Some(k.as_str()), t)));
+                        }
                     }
                 }
                 Type::Function { .. } => accepts |= bits::FUNCTION,
@@ -99,6 +104,8 @@ impl<'ctx> Codegen<'ctx> {
                 (if maps == 1 { map } else { null }).into(),
                 (if records == 1 { record } else { null }).into(),
                 self.context.i64_type().const_int(Self::type_identity(ty), false).into(),
+                (if records == 1 { slots } else { null }).into(),
+                (if records > 1 { self.shape_schema(ty) } else { null }).into(),
             ],
             false,
         );
@@ -122,12 +129,22 @@ impl<'ctx> Codegen<'ctx> {
             accepts |= bits::TUPLE;
         }
         let id = Self::type_identity(ty);
-        let name = &format!("__shape_{}_{id:x}", if opaque { "opaque" } else { "choice" });
-        if let Some(global) = self.module.get_global(name) {
+        let mut name = format!("__shape_{}_{id:x}", if opaque { "opaque" } else { "choice" });
+        if matches!(ty, Type::FixedArray(_)) {
+            use std::hash::{Hash, Hasher};
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            format!("{ty:?}").hash(&mut hasher);
+            name = format!("{name}_{:x}", hasher.finish());
+        }
+        if let Some(global) = self.module.get_global(&name) {
             return global.as_pointer_value();
         }
         let i32_ty = self.context.i32_type();
         let null = self.context.ptr_type(AddressSpace::default()).const_null();
+        let slots = match ty {
+            Type::FixedArray(members) => self.slot_table(members.iter().map(|t| (None, t))),
+            _ => null,
+        };
         let value = self.context.const_struct(
             &[
                 i32_ty.const_int(u64::from(accepts), false).into(),
@@ -136,10 +153,64 @@ impl<'ctx> Codegen<'ctx> {
                 null.into(),
                 null.into(),
                 self.context.i64_type().const_int(id, false).into(),
+                slots.into(),
+                null.into(),
             ],
             false,
         );
-        let global = self.module.add_global(value.get_type(), None, name);
+        let global = self.module.add_global(value.get_type(), None, &name);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_alignment(8);
+        global.as_pointer_value()
+    }
+
+    /// The descriptor a value stored into a `ty` slot is tested against.
+    fn shape_schema(&mut self, ty: &Type) -> inkwell::values::PointerValue<'ctx> {
+        let mut named = Vec::new();
+        Self::collect_alias_bodies(ty, &mut named);
+        self.emit_from_json_descriptor(ty, &named)
+    }
+
+    fn collect_alias_bodies(ty: &Type, named: &mut Vec<(String, Type)>) {
+        match ty {
+            Type::Named(name) if !named.iter().any(|(n, _)| n == name) => {
+                if let Some(body) = Type::alias_body(name) {
+                    named.push((name.clone(), body.clone()));
+                    Self::collect_alias_bodies(&body, named);
+                }
+            }
+            Type::Union(members) | Type::FixedArray(members) => members.iter().for_each(|m| Self::collect_alias_bodies(m, named)),
+            Type::Array(inner) => Self::collect_alias_bodies(inner, named),
+            Type::Map { value, .. } => Self::collect_alias_bodies(value, named),
+            Type::Object { fields, .. } => fields.values().for_each(|f| Self::collect_alias_bodies(f, named)),
+            _ => {}
+        }
+    }
+
+    /// The `Slots` constant naming the shape of each field or position in `members`.
+    fn slot_table<'t>(&mut self, members: impl Iterator<Item = (Option<&'t str>, &'t Type)>) -> inkwell::values::PointerValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let null = ptr_ty.const_null();
+        let slot_ty = self.context.struct_type(&[ptr_ty.into(), ptr_ty.into()], false);
+        let members: Vec<_> = members.collect();
+        let entries: Vec<_> = members
+            .into_iter()
+            .map(|(key, ty)| {
+                let key = key.map_or(null, |k| self.compile_string_lit(k).into_pointer_value());
+                let shape = self.shape_of(ty).unwrap_or(null);
+                slot_ty.const_named_struct(&[key.into(), shape.into()])
+            })
+            .collect();
+        let array = slot_ty.const_array(&entries);
+        let table = self.module.add_global(array.get_type(), None, "__slots");
+        table.set_initializer(&array);
+        table.set_constant(true);
+        let value = self.context.const_struct(
+            &[self.context.i64_type().const_int(entries.len() as u64, false).into(), table.as_pointer_value().into()],
+            false,
+        );
+        let global = self.module.add_global(value.get_type(), None, "__slot_table");
         global.set_initializer(&value);
         global.set_constant(true);
         global.set_alignment(8);

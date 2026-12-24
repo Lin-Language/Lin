@@ -7,10 +7,11 @@
 
 use std::sync::atomic::{AtomicPtr, Ordering};
 
-use lin_common::shape::{self as bits, Shape};
+use lin_common::shape::{self as bits, Shape, Slot};
 
 use crate::array::{LinArray, SEALED_ARRAY_TAG, SEALED_PTR_ARRAY_TAG};
 use crate::map::LinMap;
+use crate::string::LinString;
 use crate::tagged::*;
 
 /// A converted value and the reference it holds, released on drop.
@@ -158,6 +159,10 @@ pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conforme
     if shape.accepts & kind == 0 {
         return Err(Misfit::Value(None));
     }
+    // A union of several records: the value must be one of them.
+    if value.tag != TAG_SUMNODE && !shape.schema.is_null() && !crate::decode::holds(value, shape.schema) {
+        return Err(Misfit::Value(None));
+    }
     match kind {
         bits::INT | bits::FLOAT if shape.number != 0 => conform_number(shape.number as u8, value),
         bits::LIST => conform_list(shape.list, value.payload as *mut LinArray),
@@ -165,6 +170,7 @@ pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conforme
             TAG_RECORD if !shape.record.is_null() => conform_record(shape.record, value),
             TAG_MAP if !shape.map.is_null() => conform_map(shape.map, value.payload as *mut LinMap),
             TAG_MAP if !shape.record.is_null() => conform_record(shape.record, value),
+            TAG_MAP if !shape.slots.is_null() => conform_map_record(shape, value.payload as *mut LinMap),
             TAG_RECORD if !shape.map.is_null() => {
                 // A record literal stored where a map is expected.
                 let map = crate::map::dynamic_to_map(value);
@@ -210,8 +216,98 @@ unsafe fn declare_record(map: *mut LinMap, shape: *const Shape) {
         && (*map).read_only & crate::map::MAP_READ_ONLY == 0
     {
         let marked = shape.map_addr(|a| a | DECLARED_RECORD) as *mut Shape;
-        let _ = (*map).shape.compare_exchange(std::ptr::null_mut(), marked, Ordering::Relaxed, Ordering::Relaxed);
+        if (*map).shape.compare_exchange(std::ptr::null_mut(), marked, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+            stamp_fields(&*shape, map);
+        }
     }
+}
+
+/// The declared slots of a tuple or of a record held as a map.
+unsafe fn slots_of<'a>(shape: &Shape) -> &'a [Slot] {
+    if shape.slots.is_null() || (*shape.slots).count == 0 {
+        return &[];
+    }
+    std::slice::from_raw_parts((*shape.slots).slots, (*shape.slots).count)
+}
+
+/// Whether the containers in a value of type `shape` take a shape of their own.
+unsafe fn takes_stamp(shape: *const Shape) -> bool {
+    !shape.is_null() && (!(*shape).list.is_null() || !(*shape).map.is_null() || !(*shape).slots.is_null())
+}
+
+unsafe fn stamp_fields(shape: &Shape, map: *mut LinMap) {
+    for slot in slots_of(shape) {
+        if takes_stamp(slot.shape) {
+            let found = crate::map::lin_map_get(map, slot.key as *const LinString);
+            if !found.is_null() {
+                let value = std::ptr::read(found);
+                stamp_value(slot.shape, &value);
+            }
+        }
+    }
+}
+
+/// The misfit of a value stored into the field named `key`.
+unsafe fn field_misfit(key: *const u8, misfit: Misfit) -> Misfit {
+    match misfit {
+        Misfit::Value(detail) => Misfit::Field((*(key as *const LinString)).as_str().to_string(), detail),
+        field => field,
+    }
+}
+
+/// Check the fields of `map` against a record held as a map that declares `shape`.
+unsafe fn conform_map_record(shape: &Shape, map: *mut LinMap) -> Conformed {
+    if map.is_null() || declared_record(map) == shape.id {
+        return Ok(None);
+    }
+    for slot in slots_of(shape) {
+        let found = crate::map::lin_map_get(map, slot.key as *const LinString);
+        let value = if found.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { std::ptr::read(found) };
+        conform(slot.shape, &value).map_err(|e| field_misfit(slot.key, e))?;
+    }
+    Ok(None)
+}
+
+/// Store through an `AnyVal` name into a record held as a map: the value is checked against the
+/// field's declared type. Returns false, storing nothing, when the map is no declared record or the
+/// record has no such field.
+unsafe fn record_store(map: *mut LinMap, key: *mut LinString, value: *const TaggedVal) -> bool {
+    if map.is_null() || key.is_null() {
+        return false;
+    }
+    let shape = (*map).shape.load(Ordering::Relaxed);
+    if shape.addr() & DECLARED_RECORD == 0 {
+        return false;
+    }
+    let shape = &*shape.map_addr(|a| a & !DECLARED_RECORD);
+    let name = (*key).as_str();
+    let Some(slot) = slots_of(shape).iter().find(|s| (*(s.key as *const LinString)).as_str() == name) else {
+        return false;
+    };
+    let null = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+    let value = if value.is_null() { &null } else { &*value };
+    let converted = conform(slot.shape, value).unwrap_or_else(|e| field_misfit(slot.key, e).fault("record"));
+    let stored = converted.as_ref().map_or(value, |c| &c.0);
+    if takes_stamp(slot.shape) {
+        stamp_value(slot.shape, stored);
+    }
+    crate::map::map_store(map, key, stored);
+    true
+}
+
+/// [`record_store`] for the keyed store of an `AnyVal`; 1 when it stored the value.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_record_store(map: *mut LinMap, key: *mut LinString, value: *const TaggedVal) -> u8 {
+    record_store(map, key, value) as u8
+}
+
+/// [`record_store`] under the decimal text of an integer key.
+pub(crate) unsafe fn record_store_int(map: *mut LinMap, idx: i64, value: *const TaggedVal) -> bool {
+    let text = idx.to_string();
+    let key = crate::string::lin_string_from_bytes(text.as_ptr(), text.len() as u32);
+    let stored = record_store(map, key, value);
+    crate::string::lin_string_release(key);
+    stored
 }
 
 unsafe fn is_record_array(arr: *const LinArray) -> bool {
@@ -332,15 +428,38 @@ pub(crate) unsafe fn copy_map_shape(dst: *mut LinMap, src: *const LinMap) {
 
 /// Check a value about to be stored in `arr`, faulting when it does not fit; the converted value
 /// when the list needs another representation. The value is borrowed. A packed buffer of numbers is
-/// checked by its own element tag.
-pub(crate) unsafe fn conform_element(arr: *const LinArray, value: *const TaggedVal) -> Option<Owned> {
+/// checked by its own element tag. `at` is the position written, which gives a tuple's type.
+pub(crate) unsafe fn conform_element(arr: *const LinArray, at: Option<i64>, value: *const TaggedVal) -> Option<Owned> {
     let tag = (*arr).elem_tag;
     let null = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let value = if value.is_null() { &null } else { &*value };
     let conformed = if tag == 0xFF {
-        conform(list_shape(arr), value)
-    } else if is_record_array(arr) && matches!(value.tag, TAG_MAP | TAG_RECORD) {
-        conform_record((*arr).elem_named_desc, value)
+        let mut shape = list_shape(arr);
+        if let Some(at) = at {
+            if !shape.is_null() && is_tuple(&*shape) {
+                if let Some(slot) = slots_of(&*shape).get(at as usize) {
+                    shape = slot.shape;
+                    let conformed = conform(shape, value).unwrap_or_else(|e| e.fault("tuple"));
+                    if takes_stamp(shape) {
+                        stamp_value(shape, conformed.as_ref().map_or(value, |c| &c.0));
+                    }
+                    return conformed;
+                }
+            }
+        }
+        let conformed = conform(shape, value);
+        if let Ok(converted) = &conformed {
+            stamp_stored_tuple(shape, converted.as_ref().map_or(value, |c| &c.0));
+        }
+        conformed
+    } else if is_record_array(arr) {
+        match value.tag {
+            TAG_MAP | TAG_RECORD => conform_record((*arr).elem_named_desc, value),
+            // A push of a non-record faults in the append itself.
+            _ if at.is_none() => Ok(None),
+            TAG_SUMNODE => Ok(None),
+            _ => Err(Misfit::Value(None)),
+        }
     } else {
         Ok(None)
     };
@@ -350,10 +469,21 @@ pub(crate) unsafe fn conform_element(arr: *const LinArray, value: *const TaggedV
 /// [`conform_element`] for a value about to be stored in `map`.
 pub(crate) unsafe fn conform_entry(map: *const LinMap, value: *const TaggedVal) -> Option<Owned> {
     let shape = map_shape(map);
-    if shape.is_null() || value.is_null() {
+    if shape.is_null() {
         return None;
     }
-    conform(shape, &*value).unwrap_or_else(|e| e.fault("map"))
+    let null = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+    let value = if value.is_null() { &null } else { &*value };
+    let converted = conform(shape, value).unwrap_or_else(|e| e.fault("map"));
+    stamp_stored_tuple(shape, converted.as_ref().map_or(value, |c| &c.0));
+    converted
+}
+
+/// Give a tuple stored into a slot of `shape` the types of its positions.
+unsafe fn stamp_stored_tuple(shape: *const Shape, value: &TaggedVal) {
+    if !shape.is_null() && !(*shape).list.is_null() && is_tuple(&*(*shape).list) {
+        stamp_value(shape, value);
+    }
 }
 
 /// The element of `arr` at `i` as an owned value.
@@ -377,6 +507,9 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
     let len = (*arr).len as i64;
     if tag == 0xFF && list_shape(arr) == shape {
         return Ok(None);
+    }
+    if is_tuple(element_shape) {
+        return conform_tuple(shape, arr);
     }
     if let Some(packed) = packed_tag(element_shape) {
         if tag == packed {
@@ -463,6 +596,56 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
     set_list_shape(copy, shape);
     stamp_elements(element_shape, shape, copy);
     Ok(Some(owned))
+}
+
+fn is_tuple(shape: &Shape) -> bool {
+    shape.accepts & bits::TUPLE != 0 && !shape.slots.is_null()
+}
+
+/// [`conform_list`] for a tuple: the list takes each position's type.
+unsafe fn conform_tuple(shape: *const Shape, arr: *mut LinArray) -> Conformed {
+    let slots = slots_of(&*shape);
+    let len = (*arr).len as i64;
+    if len != slots.len() as i64 {
+        return Err(Misfit::Value(Some(format!("the tuple has {} positions", slots.len()))));
+    }
+    let mut changes = Vec::new();
+    for (i, slot) in slots.iter().enumerate() {
+        let value = element(arr, i as i64);
+        if let Some(new) = conform(slot.shape, &value.0)? {
+            changes.push((i as i64, new));
+        }
+    }
+    // A tuple that fits may be a conversion's source, whose owner declares it wider: only a store
+    // stamps it.
+    if changes.is_empty() {
+        return Ok(None);
+    }
+    let copy = crate::array::lin_array_alloc(len.max(4) as u64);
+    let owned = Owned::new(TAG_ARRAY, copy as u64);
+    let mut changes = changes.into_iter().peekable();
+    for i in 0..len {
+        let value = match changes.next_if(|(at, _)| *at == i) {
+            Some((_, new)) => new,
+            None => element(arr, i),
+        };
+        let value = value.take();
+        crate::array::lin_array_push_tagged(copy, &value as *const TaggedVal as *const u8);
+    }
+    set_list_shape(copy, shape);
+    stamp_positions(&*shape, copy);
+    Ok(Some(owned))
+}
+
+unsafe fn stamp_positions(shape: &Shape, arr: *mut LinArray) {
+    if (*arr).elem_tag != 0xFF {
+        return;
+    }
+    for (i, slot) in slots_of(shape).iter().enumerate().take((*arr).len as usize) {
+        if takes_stamp(slot.shape) {
+            stamp_value(slot.shape, &*((*arr).data.add(i) as *const TaggedVal));
+        }
+    }
 }
 
 unsafe fn conform_map(shape: *const Shape, map: *mut LinMap) -> Conformed {
@@ -629,6 +812,8 @@ pub(crate) unsafe fn conform_field(nkind: u32, nested: *const u8, value: &Tagged
         map: std::ptr::null(),
         record: std::ptr::null(),
         id: 0,
+        slots: std::ptr::null(),
+        schema: std::ptr::null(),
     };
     let field = match nkind {
         NKIND_INT8 => plain(bits::NUMBER, TAG_INT8),
@@ -690,7 +875,11 @@ pub(crate) unsafe fn stamp_value(shape: *const Shape, value: &TaggedVal) {
             // that what replaces its elements is checked.
             if (*arr).elem_tag == 0xFF && list_shape(arr).is_null() && !is_record_list(element_shape) {
                 set_list_shape(arr, shape.list);
-                stamp_elements(element_shape, shape.list, arr);
+                if is_tuple(element_shape) {
+                    stamp_positions(element_shape, arr);
+                } else {
+                    stamp_elements(element_shape, shape.list, arr);
+                }
             }
         }
         TAG_MAP if is_map_record(shape) => declare_record(value.payload as *mut LinMap, shape),
@@ -745,6 +934,8 @@ mod tests {
         map: std::ptr::null(),
         record: std::ptr::null(),
         id: 0,
+        slots: std::ptr::null(),
+        schema: std::ptr::null(),
     };
     const STRINGS: Shape = Shape { accepts: bits::LIST, list: &STRING, ..STRING };
     const STRING_MAP: Shape = Shape { accepts: bits::OBJECT, map: &STRING, ..STRING };
