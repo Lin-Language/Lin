@@ -16835,3 +16835,56 @@ print("failed ${failed}")
     let out = run(src);
     assert!(out.iter().any(|l| l == "read 5") && out.iter().any(|l| l == "failed 1"), "{out:?}");
 }
+
+#[test]
+fn test_a_record_of_a_recursive_type_stored_in_a_map_through_a_record_field_is_shared() {
+    let source = r##"import { print } from "std/io"
+
+type Node = { "children": { String: Node }, "end": Boolean }
+
+type Index = { "journeys": { String: { String: Node } } }
+
+val newNode = (): Node => { "children": {}, "end": false }
+
+val store = (index: Index, from: String, to: String): Node =>
+  val node = newNode()
+  index["journeys"][from] = { "${to}": node }
+  return node
+
+val index: Index = { "journeys": {} }
+val node = store(index, "a", "b")
+node["end"] = true
+
+print(node["end"])
+print(index["journeys"]["a"]["b"]["end"])
+"##;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(source, asan, false) {
+            assert_eq!(out, ["true", "true"], "asan {asan}");
+        }
+    }
+}
+
+#[test]
+fn test_a_list_of_items_holding_a_recursive_union_is_shared_by_the_record_put_in_another() {
+    let source = r##"import { print } from "std/io"
+import { length, push } from "std/array"
+type S = { "kind": "s", "n": Int32 }
+type L = { "kind": "l", "from": C, "to": C }
+type C = S | L
+type Item = { "id": String, "service": C }
+type Box = { "items": Item[] }
+type Outer = { "box": Box, "found": Int32 }
+val fb: Box = { "items": [] }
+val item: Item = { "id": "a", "service": { "kind": "s", "n": 1 } }
+val o: Outer = { "box": fb, "found": 0 }
+val b = o["box"]
+b["items"].push(item)
+print("fb ${length(fb["items"])} b ${length(b["items"])}")
+"##;
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(source, asan, false) {
+            assert_eq!(out, ["fb 1 b 1"], "asan {asan}");
+        }
+    }
+}
