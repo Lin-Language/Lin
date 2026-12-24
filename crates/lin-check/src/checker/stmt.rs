@@ -418,6 +418,16 @@ impl Checker {
                     self.list_vals.insert(slot, value.clone());
                 }
 
+                let declared = match value {
+                    _ if type_ann.is_some() => Some(&ty),
+                    Expr::Function { return_type: Some(_), .. } => match &ty {
+                        Type::Function { ret, .. } => Some(ret.as_ref()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.note_declared_anyval(slot, declared, Some(&typed_value));
+
                 Ok(TypedStmt::Val {
                     slot,
                     name: stmt_name,
@@ -481,6 +491,8 @@ impl Checker {
                 if self.function_scope_depths.is_empty() {
                     self.mutable_global_slots.insert(slot, name.clone());
                 }
+
+                self.note_declared_anyval(slot, type_ann.as_ref().map(|_| &ty), Some(&typed_value));
 
                 Ok(TypedStmt::Var {
                     slot,

@@ -6328,3 +6328,46 @@ print(toString(s(3)))
 "#);
     assert_eq!(out, ["2", "3", "4", "2", "1 2", "3 4", "3"]);
 }
+
+/// Only an `AnyVal` that was declared as one is refused: what a generic function reads from its `T`
+/// is inferred as one and may be a function.
+#[test]
+fn test_a_function_read_through_a_generic_function_is_callable_by_the_caller() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+val inc = (n: Int32) => n + 1
+val pick = <T>(o: T) => o["f"]
+val g = pick({ "f": () => 3 })
+print(g())
+print(pick({ "f": () => 4 })())
+val first = <T>(xs: T) => xs[0]
+print(first([inc])(1))
+val key = <T>(m: T) => m["a"]
+val d: { String: (Int32) => Int32 } = { "a": inc }
+print(key(d)(2))
+val rest = <T>(o: T) =>
+  val { a, ...others } = o
+  return others
+print(rest({ "a": 1, "f": inc })["f"](3))
+val add = (a: Int32, b: Int32) => a + b
+val same = <T>(f: T) => f
+print(same(add(1,))(4))
+val outer = <U>(o: U) => pick(o)
+val n = outer({ "f": () => 7 })
+print(n())
+print(toString([pick({ "f": inc })].map(q => q(9))))
+"#);
+    assert_eq!(out, ["3", "4", "2", "3", "4", "5", "7", "[10]"]);
+    let stderr = run_expect_err("val pick = <T>(o: T) => o[\"f\"]\nval g = pick({ \"f\": 3 })\ng()\n");
+    assert!(stderr.contains("used as Function"), "{stderr}");
+}
+
+#[test]
+fn test_calling_a_name_whose_definition_failed_adds_no_error() {
+    let (ok, errors) = check_source(
+        "val add = (a: Int32, b: Int32): Int32 => a + b\nval add5 = add(5)\nval x = add5(6)\n",
+    );
+    assert!(!ok);
+    assert!(errors.contains("Too few arguments") && !errors.contains("Cannot call"), "{errors}");
+}
