@@ -168,6 +168,13 @@ main()
     }
 }
 
+const MISSING_SECOND: &str = "Runtime error: the call does not pass argument 2, and the function has no default for it";
+
+/// A fault from its `Runtime error:` to the end, so that a repeated prefix or a second line shows.
+fn fault_message(stderr: &str) -> &str {
+    stderr.find("Runtime error:").map_or(stderr, |at| stderr[at..].trim_end())
+}
+
 #[test]
 fn test_a_missing_argument_with_no_default_is_a_fault() {
     let src = r##"
@@ -178,7 +185,7 @@ g = d2
 g(1)
 "##;
     let err = run_expecting_fault(src);
-    assert!(err.contains("does not pass argument 2, and the function has no default for it"), "{err}");
+    assert_eq!(fault_message(&err), MISSING_SECOND, "{err}");
 
     let partial = r##"
 val d1 = (a: Int32, b: Int32 = 2, c: Int32 = 3): Int32 => a + b + c
@@ -189,7 +196,7 @@ val p = g(1,)
 p()
 "##;
     let err = run_expecting_fault(partial);
-    assert!(err.contains("does not pass argument 2,"), "{err}");
+    assert_eq!(fault_message(&err), MISSING_SECOND, "{err}");
 }
 
 #[test]

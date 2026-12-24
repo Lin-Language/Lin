@@ -665,7 +665,7 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(missing);
         let message = self.compile_string_lit(&format!(
-            "Runtime error: the call does not pass argument {}, and the function has no default for it",
+            "the call does not pass argument {}, and the function has no default for it",
             supplied + 1
         ));
         let loc = self.fault_loc_arg();
