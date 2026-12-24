@@ -1903,3 +1903,84 @@ print(untested(typed))
 {"g": {"f": "w"}}"##;
     assert_eq!(run(src).join("\n"), expected);
 }
+
+// #1279: a nullable record narrowed by `is` and bound to a record laid out otherwise is converted,
+// not read through the other layout.
+#[test]
+fn test_a_narrowed_nullable_record_is_copied_into_another_record_type() {
+    let out = run(r##"
+import { print } from "std/io"
+import { toString } from "std/string"
+type S = { "f": "b" | String }
+type N = { "f": "b" }
+type T = { "f": Int32 | String, "k": S[] }
+type M = { "f": Int32, "k": S[] }
+val s: S = { "f": "b" }
+val show = (c: N): Null => print(c["f"])
+val f = (u: S | Null): Null =>
+  if u is N then
+    val c: N = u
+    print(c["f"])
+    show(u)
+  if u is N && toString(u) != "" then
+    val d: N = u
+    print(d["f"])
+  match u
+    is N =>
+      val e: N = u
+      print(e["f"])
+    else => print("none")
+  if !(u is N) then return null
+  val last: N = u
+  print(last["f"])
+  return null
+val g = (u: T | Null): Null =>
+  if u is M then
+    val c: M = u
+    print(toString(c))
+  return null
+f(s)
+f(null)
+g({ "f": 1, "k": [] })
+"##);
+    assert_eq!(
+        out,
+        ["b", "b", "b", "b", "b", "none", r#"{"f": 1, "k": []}"#]
+    );
+}
+
+#[test]
+fn test_a_narrowed_record_is_bound_passed_and_returned_from_any_union() {
+    let binds: String = ["String", "Int32", "E", "O"]
+        .iter()
+        .map(|other| {
+            format!(
+                "val from{other} = (u: S | {other}): Null =>\n  if u is N then\n    val c: N = u\n    print(c[\"f\"])\n    pass(u)\n  return null\nfrom{other}(s)\n"
+            )
+        })
+        .collect();
+    let out = run(&format!(
+        r#"
+import {{ print }} from "std/io"
+type O = {{ "o": Int32 }}
+type E = {{ "type": "error", "message": String }}
+type S = {{ "f": "b" | String }}
+type N = {{ "f": "b" }}
+val s: S = {{ "f": "b" }}
+val pass = (c: N): Null => print(c["f"])
+{binds}
+val fromAny = (u: AnyVal): Null =>
+  if u is N then
+    val c: N = u
+    print(c["f"])
+    pass(u)
+  return null
+fromAny(s)
+val back = (u: S | Null): N =>
+  if u is N then return u
+  return {{ "f": "b" }}
+pass(back(s))
+"#
+    ));
+    assert_eq!(out, vec!["b"; 11]);
+}
