@@ -1128,28 +1128,33 @@ impl Type {
     /// record every field of which can be a packed array row. The monomorphizer's boxed-fallback
     /// routing (`mentions_sealed`) asks the same question, so it calls this too.
     ///
-    /// A self-recursive nullable field (`next: T | Null`, the cycle-breaking `Named` form) is
-    /// packable ONLY when it names the element record itself: the array's named descriptor points
-    /// that nested row back at itself. A `Named` naming a record of some OTHER layout has no
-    /// descriptor to point at, so such an array stays boxed.
+    /// A recursive type's nullable reference (`R | Null`, the cycle-breaking `Named` form) is an
+    /// 8-byte record pointer slot like any other nullable record, at any depth of nested records: the
+    /// array's named descriptor points at `R`'s. An element that stays boxed is copied into the list,
+    /// so writes through another reference to it are lost.
     ///
-    /// "Names the element record" is decided by STRUCTURE, never by the element's `name`: the
-    /// monomorphizer (and other type rebuilds) drop an Object's `name`, so `Tree[]` at a call site
-    /// and the same type inside `first<T>` specialized at `Tree` must classify alike, or the caller
-    /// passes a packed array the callee reads as a boxed one (#555). The alias must be a registered
-    /// record whose layout is exactly this element's. `same_layout` compares the `Named` row by name
-    /// and never resolves it, so the check cannot cycle.
+    /// The gate never depends on the element's `name`: the monomorphizer (and other type rebuilds) drop
+    /// an Object's `name`, so `Tree[]` at a call site and the same type inside `first<T>` specialized at
+    /// `Tree` must classify alike, or the caller passes a packed array the callee reads as a boxed one
+    /// (#555).
     pub fn packed_sealed_elem(elem: &Type) -> Option<&IndexMap<String, Type>> {
         let fields = Type::sealed_fields(elem)?;
-        let packable = |f: &Type| {
-            f.is_sealed_array_field_packable()
-                || Type::nullable_named_str(f).is_some_and(|n| Type::record_alias_has_layout(n, fields))
-        };
-        if fields.values().all(packable) {
-            Some(fields)
-        } else {
-            None
+        fields.values().all(Type::packs_into_row).then_some(fields)
+    }
+
+    fn packs_into_row(&self) -> bool {
+        if let Some(name) = Type::nullable_named_str(self) {
+            return Type::record_alias_has_one_layout(name);
         }
+        if self.is_sealed_array_field_packable() {
+            return true;
+        }
+        let nested = match self {
+            Type::Object { sealed: true, .. } => Type::sealed_fields(self),
+            Type::Union(_) => Type::nullable_sealed_record(self),
+            _ => None,
+        };
+        nested.is_some_and(|fields| fields.values().all(Type::packs_into_row))
     }
 
     /// The UNIQUE recursive self-reference name of a candidate sum union (`None` if absent or
@@ -1487,6 +1492,10 @@ impl Type {
         RECORD_ALIASES.with(|m| {
             matches!(m.borrow().get(name).map(|v| v.as_slice()), Some([only]) if Type::same_layout(only, fields))
         })
+    }
+
+    fn record_alias_has_one_layout(name: &str) -> bool {
+        RECORD_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| v.len() == 1))
     }
 
     pub fn record_alias_is_variant(name: &str, variant: &IndexMap<String, Type>) -> bool {
@@ -1988,7 +1997,7 @@ impl Type {
 
     /// The discriminant list a union WOULD have as a sum (the first key every member carries as a
     /// distinct `StrLit`), without checking the payload fields. `None` when there is no such key.
-    fn candidate_sum_tags(ty: &Type) -> Option<Vec<String>> {
+    pub(crate) fn candidate_sum_tags(ty: &Type) -> Option<Vec<String>> {
         let Type::Union(vs) = ty else { return None };
         if vs.len() < 2 {
             return None;
