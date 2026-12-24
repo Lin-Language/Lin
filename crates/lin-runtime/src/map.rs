@@ -2201,13 +2201,7 @@ unsafe fn raw_value(map: *const LinMap, i: i64) -> crate::tagged::TaggedVal {
     if map.is_null() || i < 0 || i >= (*map).len as i64 || (*map).order.is_null() {
         return null;
     }
-    let key = *(*map).order.add(i as usize);
-    let p = if (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE {
-        lin_map_get_int(map, key as i64)
-    } else {
-        lin_map_get(map, key as *const LinString)
-    };
-    let v = if p.is_null() { null } else { *p };
+    let v = value_at(map, i);
     crate::tagged::retain_tagged_payload_pub(&v);
     v
 }
@@ -2227,15 +2221,29 @@ pub unsafe extern "C" fn lin_map_key_str_at(map: *const LinMap, i: i64) -> *mut 
     key
 }
 
-/// The value under the `i`th key, borrowed from the map.
+/// The value under the `i`th key, borrowed from the map by value: no retain, and no trip through the
+/// thread-local ring that `lin_map_get` returns a homogeneous value in. `i` is below the length.
+#[inline(always)]
 unsafe fn value_at(map: *const LinMap, i: i64) -> TaggedVal {
     let key = *(*map).order.add(i as usize);
-    let p = if (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE {
-        lin_map_get_int(map, key as i64)
-    } else {
-        lin_map_get(map, key as *const LinString)
+    let hash = match (*map).key_kind {
+        KEY_KIND_STRING => hash_string_key(key as *const LinString),
+        KEY_KIND_INT => int_key_hash(key),
+        _ => return *lin_map_get_int(map, key as i64),
     };
-    *p
+    // The key is in the table, and a string key is the very object the slot holds.
+    let vk = (*map).value_kind;
+    let (ctrl, base, stride) = ((*map).ctrl, (*map).slots, slot_stride(vk));
+    let mask = (*map).cap as usize - 1;
+    let h2 = h2_of(hash);
+    let mut idx = hash as usize & mask;
+    loop {
+        let slot = slot_at(base, idx, stride);
+        if *ctrl.add(idx) == h2 && slot_key(slot) == key {
+            return slot_value_owned(slot, vk);
+        }
+        idx = (idx + 1) & mask;
+    }
 }
 
 /// The `i`th value of a map of integers, unboxed.
