@@ -2243,3 +2243,85 @@ run({}, {}, 4)
 "#;
     assert_eq!(run_rc_exact(src).len(), 1);
 }
+
+#[test]
+fn test_is_a_union_member_is_told_by_its_fields_without_walking_it() {
+    let src = r#"import { print } from "std/io"
+type Call = { "stop": String, "time": Int32 }
+type Ride = { "calls": Call[] }
+type Walk = { "duration": Int32 }
+type Leg = Ride | Walk
+val byIs = (leg: Leg): Int32 =>
+  match leg
+    is Ride => 1
+    else => 0
+print("${byIs({ "calls": [{ "stop": "a", "time": 1 }] })} ${byIs({ "duration": 4 })}")
+"#;
+    let ir = build_ir(src);
+    assert!(ir.contains("lin_value_has_field"), "the fields should decide the test");
+    assert!(ir.contains("lin_matches_schema"), "a value with both members' fields still walks");
+    assert_eq!(run(src), vec!["1 0"]);
+}
+
+/// Overlapping members, a member every value of which is another, optional fields, a field kind,
+/// literal members and a value carrying fields its type does not declare: each answers as the walk
+/// of the same value held as `AnyVal`.
+#[test]
+fn test_is_on_a_union_of_records_answers_as_the_walk_of_the_value() {
+    let src = r#"import { print } from "std/io"
+type A = { "n": Int32 }
+type B = { "n": Int32, "s": String }
+type C = { "s": Boolean }
+type D = { "o": Int32 | Null, "c": Int32[] }
+type E = { "k": "e", "n": String }
+type U = A | B | C | D | E | String | Null
+type Opt = { "n": Int32 | Null }
+type Text = { "s": String }
+val typed = (v: U): String =>
+  val a = if v is A then "A" else "-"
+  val b = if v is B then "B" else "-"
+  val c = if v is C then "C" else "-"
+  val d = if v is D then "D" else "-"
+  val e = if v is E then "E" else "-"
+  val o = if v is Opt then "O" else "-"
+  val t = if v is Text then "T" else "-"
+  return "${a}${b}${c}${d}${e}${o}${t}"
+val walked = (v: AnyVal): String =>
+  val a = if v is A then "A" else "-"
+  val b = if v is B then "B" else "-"
+  val c = if v is C then "C" else "-"
+  val d = if v is D then "D" else "-"
+  val e = if v is E then "E" else "-"
+  val o = if v is Opt then "O" else "-"
+  val t = if v is Text then "T" else "-"
+  return "${a}${b}${c}${d}${e}${o}${t}"
+val both = (v: U): Null => print("${typed(v)} ${walked(v)}")
+val a: A = { "n": 1 }
+val b: B = { "n": 1, "s": "x" }
+val c: C = { "s": true }
+val d: D = { "c": [1] }
+val e: E = { "k": "e", "n": "x" }
+both(a)
+both(b)
+both(c)
+both(d)
+both(e)
+both("s")
+both(null)
+val wide = { "c": [1], "n": "text", "s": 3 }
+both(wide)
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            "A----O- A----O-",
+            "AB---OT AB---OT",
+            "--C--O- --C--O-",
+            "---D-O- ---D-O-",
+            "----E-- ----E--",
+            "------- -------",
+            "------- -------",
+            "---D--- ---D---",
+        ]
+    );
+}

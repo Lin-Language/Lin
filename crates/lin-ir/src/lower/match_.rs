@@ -1425,18 +1425,20 @@ pub(crate) fn lower_match_pattern(
             }
             // A raw `SumNode` scrutinee is not a `TaggedVal*`: `lower_match` materialised one boxed
             // copy for the whole match (`sum_scrut_box`), walked here.
+            let sum = builder.temp_types.get(&scrut).is_some_and(|t| crate::repr::sum_type_eligible(t) || is_nullable_sum(t));
             let val = builder.sum_scrut_box.get(&scrut).copied().unwrap_or(scrut);
-            let dst = builder.alloc_temp(Type::Bool);
-            let val = boxed_for_walk(val, builder);
-            builder.emit(Instruction::MatchesSchema {
-                dst,
-                val,
-                target: target.clone(),
-                named_defs: named_defs.clone(),
-                deferred: builder.compound_pattern > 0,
-            });
-            builder.deferred_narrowing |= builder.compound_pattern > 0;
-            PatternTest::Cond(dst)
+            let deferred = builder.compound_pattern > 0;
+            builder.deferred_narrowing |= deferred;
+            let walk = |builder: &mut FuncBuilder| {
+                let dst = builder.alloc_temp(Type::Bool);
+                let val = boxed_for_walk(val, builder);
+                builder.emit(Instruction::MatchesSchema { dst, val, target: target.clone(), named_defs: named_defs.clone(), deferred });
+                dst
+            };
+            PatternTest::Cond(match super::member_test::member_test(scrut_ty, target, named_defs).filter(|_| !sum) {
+                Some(test) => super::member_test::emit_member_test(&test, scrut, scrut_ty, builder, ctx, walk),
+                None => walk(builder),
+            })
         }
         TypedMatchPattern::Is(tp) => {
             let (check_ty, _) = pattern_type_check(tp);
