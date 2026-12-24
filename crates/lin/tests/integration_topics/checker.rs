@@ -7232,3 +7232,60 @@ val hs: ((Int32) => Null)[] = []
         assert!(!ok && out.contains(&want), "{call}\n{out}");
     }
 }
+
+#[test]
+fn test_generic_type_is_usable_before_its_declaration() {
+    for (src, printed) in [
+        (r#"import { print } from "std/io"
+type Holder = { "p": Pair<Int32> }
+type Pair<T> = { "a": T, "b": T }
+val h: Holder = { "p": { "a": 1, "b": 2 } }
+print(h)
+"#, r#"{"p": {"a": 1, "b": 2}}"#),
+        (r#"import { print } from "std/io"
+type H = { "p": Outer<Int32> }
+type Outer<T> = { "o": Inner<T>, "n": Name }
+type Inner<T> = { "i": T }
+type Name = String
+val h: H = { "p": { "o": { "i": 1 }, "n": "x" } }
+print(h)
+"#, r#"{"p": {"o": {"i": 1}, "n": "x"}}"#),
+        (r#"import { print } from "std/io"
+type N = { "y": G<Int32> | Null, "k": Int32 }
+type G<T> = { "x": N | Null, "t": T }
+val n: N = { "y": { "x": null, "t": 1 }, "k": 2 }
+print(n)
+"#, r#"{"y": {"x": null, "t": 1}, "k": 2}"#),
+    ] {
+        assert_eq!(run(src), vec![printed]);
+    }
+}
+
+#[test]
+fn test_generic_type_referring_to_itself_is_refused_by_name() {
+    for (src, name) in [
+        (r#"import { print } from "std/io"
+type Node<T> = { "v": T, "next": Node<T> | Null }
+val f = (n: Node<Int32>): Null => print(n)
+print(1)
+"#, "Node"),
+        (r#"import { print } from "std/io"
+type H = { "p": A<Int32> | Null }
+type A<T> = { "b": B<T> | Null }
+type B<T> = { "a": A<T> | Null }
+print(1)
+"#, "A"),
+        (r#"import { print } from "std/io"
+type Node<T> = { "v": T, "next": Node<T[]> | Null }
+print(1)
+"#, "Node"),
+        (r#"import { print } from "std/io"
+type Node<T> = T | { "kids": Node<T>[] }
+print(1)
+"#, "Node"),
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(!ok && output.contains(&format!("a generic type can't refer to itself, and '{name}' does")), "{output}");
+        assert!(!output.contains("type argument"), "{output}");
+    }
+}
