@@ -871,11 +871,15 @@ impl<'ctx> Codegen<'ctx> {
                 // through TypeVar slots and arrays (e.g. race([...])).
                 self.box_promise(raw)
             }
-            Intrinsic::Await => {
+            Intrinsic::Await | Intrinsic::AwaitLast => {
                 let promise = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 // The promise arrives boxed (TAG_PROMISE); unbox to the raw *LinPromise.
                 let raw = self.unbox_promise(promise);
-                let await_fn = self.get_or_declare_fn("lin_await_promise",
+                let symbol = match intrinsic {
+                    Intrinsic::AwaitLast => "lin_await_promise_last",
+                    _ => "lin_await_promise",
+                };
+                let await_fn = self.get_or_declare_fn(symbol,
                     ptr_ty.fn_type(&[ptr_ty.into()], false));
                 let tagged = self.builder.call(await_fn, &[raw.into()], "ir_await").try_as_basic_value().unwrap_basic();
                 // Unbox to the (concrete) result type if needed.

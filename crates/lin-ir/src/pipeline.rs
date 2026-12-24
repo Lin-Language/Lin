@@ -82,6 +82,7 @@ pub fn run(
     }
     crate::parse_range_fuse::run(module);
     crate::char_fuse::run(module);
+    crate::await_last::run(module);
     if passes.getset_map_fuse {
         crate::getset_map_fuse::run(module);
     }

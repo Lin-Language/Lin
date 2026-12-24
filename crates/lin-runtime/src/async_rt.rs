@@ -533,13 +533,28 @@ pub unsafe extern "C-unwind" fn lin_stream_promise(s: *mut u8) -> *mut LinPromis
 /// the same promise again returns the same result (ADR-041). Null promise → null (AnyVal null).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_await_promise(promise: *mut LinPromise) -> *mut u8 {
-    await_impl(promise, false)
+    await_impl(promise, Take::Copy)
 }
 
-/// Shared body of `lin_await_promise`. With `take == true` the caller owns the promise outright
-/// (never exposed to user code, e.g. a thunk `parallel`/`retry` just spawned), so the value is
-/// MOVED out instead of copied.
-unsafe fn await_impl(promise: *mut LinPromise, take: bool) -> *mut u8 {
+/// `lin_await_promise` where the caller releases its reference to `promise` straight afterwards. If
+/// that is the only reference, the value is handed over instead of copied, when nothing else holds
+/// any part of it.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_await_promise_last(promise: *mut LinPromise) -> *mut u8 {
+    await_impl(promise, Take::IfSole)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Take {
+    /// The promise keeps its value and the caller gets a deep copy.
+    Copy,
+    IfSole,
+    /// The caller owns the promise outright (never exposed to user code, e.g. a thunk
+    /// `parallel`/`retry` just spawned).
+    Always,
+}
+
+unsafe fn await_impl(promise: *mut LinPromise, take: Take) -> *mut u8 {
     if promise.is_null() {
         return std::ptr::null_mut();
     }
@@ -556,7 +571,10 @@ unsafe fn await_impl(promise: *mut LinPromise, take: bool) -> *mut u8 {
                 }
                 PromiseState::Resolved(p) => {
                     let v = p.0;
-                    if take {
+                    let sole = || {
+                        (*promise).rc.load(Ordering::Acquire) == 1 && crate::transfer::solely_owned(v)
+                    };
+                    if take == Take::Always || (take == Take::IfSole && sole()) {
                         // Overwrite in place WITHOUT running Drop on the old value (we own it now).
                         std::ptr::write(&mut *state, PromiseState::Resolved(SendPtr(std::ptr::null_mut())));
                         break Ok(v);
@@ -683,7 +701,7 @@ pub unsafe extern "C-unwind" fn lin_retry(thunk: *mut u8, n: i32) -> *mut LinPro
     let mut last: *mut u8 = std::ptr::null_mut();
     for _ in 0..attempts {
         let p = lin_async_spawn(thunk);
-        last = await_impl(p, true);
+        last = await_impl(p, Take::Always);
         lin_promise_release(p as *const u8);
         if !is_error_value(last) {
             return lin_make_promise(last);
@@ -820,7 +838,7 @@ pub unsafe extern "C-unwind" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
             Slot::Owned(p) => {
                 // We own this promise: lin_await returns an owned result box; after push_tagged
                 // takes the inner payload we free only the now-redundant box shell.
-                let res = await_impl(p, true);
+                let res = await_impl(p, Take::Always);
                 lin_promise_release(p as *const u8);
                 lin_array_push_tagged(out, res as *const u8);
                 if !res.is_null() {
@@ -1421,4 +1439,71 @@ pub unsafe extern "C" fn lin_is_handle_kind(p: *const u8, kind: u32) -> u8 {
         return 0;
     }
     (*(tv.payload as *const u32) == kind) as u8
+}
+
+#[cfg(test)]
+mod await_last_tests {
+    use super::*;
+    use crate::array::{lin_array_alloc, lin_array_push_tagged, LinArray};
+    use crate::tagged::{alloc_tagged, lin_tagged_release, TaggedVal, TAG_ARRAY, TAG_STR};
+
+    /// A promise whose thread built a list of one string; `extra` more references to the string.
+    unsafe fn list_from_a_thread(extra: u32) -> *mut LinPromise {
+        let inner = Arc::new((Mutex::new(PromiseState::Pending), Condvar::new()));
+        let worker = Arc::clone(&inner);
+        let handle = std::thread::spawn(move || unsafe {
+            let s = crate::string::lin_string_alloc(1);
+            *(*s).data.as_mut_ptr() = b'a';
+            let list = lin_array_alloc(4);
+            let item = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: s as u64 };
+            lin_array_push_tagged(list, &item as *const TaggedVal as *const u8);
+            (*s).refcount += extra;
+            publish(&worker, Ok(alloc_tagged(TAG_ARRAY, list as u64)));
+        });
+        new_promise(inner, Some(handle))
+    }
+
+    unsafe fn string_of(boxed: *const u8) -> *const crate::string::LinString {
+        let list = (*(boxed as *const TaggedVal)).payload as *const LinArray;
+        (*(*list).data).payload as *const crate::string::LinString
+    }
+
+    unsafe fn published(promise: *mut LinPromise) -> *mut u8 {
+        wait_settled(promise, None).unwrap().unwrap()
+    }
+
+    #[test]
+    fn last_await_hands_over_a_value_only_it_holds() {
+        unsafe {
+            let promise = list_from_a_thread(0);
+            let value = published(promise);
+            let got = lin_await_promise_last(promise);
+            assert_eq!(got, value);
+            lin_promise_release(promise as *const u8);
+            lin_tagged_release(got);
+        }
+    }
+
+    #[test]
+    fn last_await_copies_when_a_part_or_the_promise_is_held_elsewhere() {
+        unsafe {
+            let promise = list_from_a_thread(1);
+            let value = published(promise);
+            let held = string_of(value) as *mut crate::string::LinString;
+            let got = lin_await_promise_last(promise);
+            assert_ne!(string_of(got), held as *const _);
+            lin_tagged_release(got);
+            lin_promise_release(promise as *const u8);
+            crate::string::lin_string_release(held);
+
+            let promise = list_from_a_thread(0);
+            lin_promise_retain(promise as *const u8);
+            let value = published(promise);
+            let got = lin_await_promise_last(promise);
+            assert_ne!(got, value);
+            lin_tagged_release(got);
+            lin_promise_release(promise as *const u8);
+            lin_promise_release(promise as *const u8);
+        }
+    }
 }

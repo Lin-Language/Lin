@@ -152,6 +152,8 @@ pub enum Intrinsic {
     // promise; await unwraps it.
     Async,
     Await,
+    /// `Await` of a promise that is released by the next instruction.
+    AwaitLast,
     Exit,
     // Remaining async/worker family (value-input ports of compile_async_intrinsic). Used by
     // std/async. In this synchronous runtime: parallel runs each thunk and collects results;

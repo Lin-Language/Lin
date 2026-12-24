@@ -360,9 +360,16 @@ fallback. The rule for when a borrowed view stays valid is in `COMPILER.md` § O
   it owns (the exact verifier checks this).
 - A sum-node literal consumes its children; record and map literals retain theirs.
 - A `LinPromise` has an atomic count. The worker holds its own reference until it publishes; releasing a promise
-  that was never awaited detaches the worker; `await` copies the result and `parallel`/`retry` move it out; a
-  promise captured by another thread's thunk is shared with an atomic +1, not copied. (Moving the result out on the
-  last reference's `await` is an open lever.)
+  that was never awaited detaches the worker; `parallel`/`retry` move out the results of the thunks they spawn; a
+  promise captured by another thread's thunk is shared with an atomic +1, not copied.
+- `await` copies the result, except where the next instruction releases the promise (`await_last`): then, if the
+  runtime finds that to be the only reference and every object in the result is held by the result alone or is
+  frozen, the value itself is handed over. A walk that meets anything else (a second holder, a function, a stream,
+  a read-only copy, a packed sum value) stops and copies as before. The release right after is what makes a count
+  of one enough: a later use of the promise would already be a use after free. A promise that is a top-level
+  `val`, a capture or a list element is not released there, and is copied. On 100,000 four-field records an await
+  and the releases around it went from 2.9 ms to 1.7 ms, on 100,000 strings from 2.6 to 1.7, on a map of 100,000
+  entries from 10 to 4; most of what is left is freeing the graph.
 
 **Rejected.** Per-parameter borrow inference for function-typed parameters (built and deleted: the uniform
 convention needs nothing in signatures, indirect calls or boxed-ABI wrappers). A uniform fallback for values the

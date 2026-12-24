@@ -4995,3 +4995,140 @@ print("got ${waitSignal(15)}")
 "#);
     assert_eq!(out, vec!["task 1", "got 15", "got 15"]);
 }
+
+// An await that may hand the result over leaves every other holder of the value with its own.
+#[test]
+fn test_await_result_is_independent_of_everything_else_that_holds_it() {
+    let out = run(r#"
+import { print } from "std/io"
+import { async, await, race, threadPool, poolAsync } from "std/async"
+import { push } from "std/array"
+import { toString } from "std/string"
+
+val global = [1, 2]
+
+val twice = (): Null =>
+  val p = async(() => [1, 2])
+  val a = p.await()
+  if a is Int32[] then a.push(3)
+  val b = p.await()
+  if b is Int32[] then b.push(4)
+  print("twice ${a.toString()} ${b.toString()}")
+
+val alsoInAList = (): Null =>
+  val p = async(() => [1, 2])
+  val held = [p]
+  val a = p.await()
+  if a is Int32[] then a.push(3)
+  val b = held[0].await()
+  print("held ${a.toString()} ${b.toString()}")
+
+val fromAGlobal = (): Null =>
+  val p = async(() => global)
+  val a = p.await()
+  if a is Int32[] then a.push(3)
+  print("global ${a.toString()} ${global.toString()}")
+
+val insideAGlobal = (): Null =>
+  val p = async(() => { "xs": global })
+  val a = p.await()
+  if a is { "xs": Int32[] } then
+    val xs = a["xs"] ?? []
+    xs.push(3)
+  print("inside ${a.toString()} ${global.toString()}")
+
+val oneListTwice = (): Null =>
+  val p = async(() =>
+    val x = [1]
+    return [x, x]
+  )
+  val a = p.await()
+  if a is Int32[][] then a[0].push(2)
+  print("shared ${a.toString()}")
+
+val dropped = (): Null =>
+  val p = async(() => ["never awaited"])
+  print("dropped")
+
+val faulted = (): Null =>
+  val p = async(() =>
+    val xs = [1]
+    return [xs[5]]
+  )
+  match p.await()
+    is Error => print("faulted")
+    else => print("no fault")
+
+val nested = (): Null =>
+  val p = async(() => async(() => ["deep"]))
+  print("nested ${p.await().toString()}")
+
+val raced = (): Null =>
+  val p = race([async(() => ["first"])])
+  print("raced ${p.await().toString()}")
+
+val pooled = (): Null =>
+  val pool = threadPool(2)
+  val p = pool.poolAsync(() => { "name": "pooled", "tags": ["a", "b"] })
+  print(p.await().toString())
+
+twice()
+alsoInAList()
+fromAGlobal()
+insideAGlobal()
+oneListTwice()
+dropped()
+faulted()
+nested()
+raced()
+pooled()
+"#);
+    assert_eq!(out, vec![
+        "twice [1, 2, 3] [1, 2, 4]",
+        "held [1, 2, 3] [1, 2]",
+        "global [1, 2, 3] [1, 2]",
+        r#"inside {"xs": [1, 2, 3]} [1, 2]"#,
+        "shared [[1, 2], [1]]",
+        "dropped",
+        "faulted",
+        r#"nested ["deep"]"#,
+        r#"raced ["first"]"#,
+        r#"{"name": "pooled", "tags": ["a", "b"]}"#,
+    ]);
+}
+
+// The last await of a promise takes a result that nothing else holds instead of copying it.
+#[test]
+fn test_last_await_does_not_copy_the_result() {
+    let program = |body: &str| format!(r#"
+import {{ print }} from "std/io"
+import {{ async, await }} from "std/async"
+import {{ range, map }} from "std/iter"
+import {{ length }} from "std/array"
+import {{ toString }} from "std/string"
+
+type Row = {{ "id": Int32, "name": String }}
+
+val once = (): Null =>
+  val p = async(() => range(0, 1000).map(i => {{ "id": i, "name": "row ${{i}}" }}))
+{body}
+
+once()
+"#);
+    let last = program(r#"  match p.await()
+    is Error => print("failed")
+    else => print("done")"#);
+    let kept = program(r#"  match p.await()
+    is Error => print("failed")
+    else => print("done")
+  match p.await()
+    is Error => print("failed")
+    else => null"#);
+    let Some((live, moved)) = leak_counts_with_leak_runtime_env(&last, "await_last", &[]) else { return };
+    let Some((live_kept, copied)) = leak_counts_with_leak_runtime_env(&kept, "await_kept", &[]) else { return };
+    // The thread that stays parked for the next task holds a little: none of it grows with the rows.
+    assert!(live < 10 && live == live_kept, "leaked: {live} and {live_kept}");
+    // Twice awaited: the rows are built once, copied by the first await and handed over by the last.
+    assert!(moved < 2600, "last await copied: {moved} allocations");
+    assert!(copied > moved + 1500, "the first of two awaits must copy: {copied} against {moved}");
+}
