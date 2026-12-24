@@ -1436,8 +1436,9 @@ unsafe fn same_slots(a: *const u8, b: *const u8, typed: bool) -> bool {
     same_slots_assuming(a, b, typed, &mut Vec::new())
 }
 
-/// `assumed` holds the pairs being compared further out: descriptors of mutually recursive records
-/// form a cycle, and a pair met again agrees unless some other row of the cycle differs.
+/// `assumed` holds the pairs already met: the descriptors of a recursive record form a cycle, which
+/// one spelling may close sooner than another, and a pair met again agrees unless some other row
+/// differs. Every row has to agree, so a pair is never taken back.
 unsafe fn same_slots_assuming(
     a: *const u8,
     b: *const u8,
@@ -1450,6 +1451,7 @@ unsafe fn same_slots_assuming(
     if a.is_null() || b.is_null() {
         return false;
     }
+    assumed.push((a, b));
     let count = |d: *const u8| u32::from_le_bytes([*d, *d.add(1), *d.add(2), *d.add(3)]) as usize;
     let n = count(a);
     if n != count(b) {
@@ -1498,18 +1500,8 @@ unsafe fn same_slots_assuming(
             }
             continue;
         }
-        // A nested descriptor may point back at its own (recursive) descriptor: equal pointers or
-        // equal-by-content recursion on non-recursive rows only; otherwise be conservative.
-        if na != nb && !(na.is_null() && nb.is_null()) && (na.is_null() || nb.is_null() || na == a || nb == b) {
+        if !same_slots_assuming(na, nb, typed, assumed) {
             return false;
-        }
-        if na != nb && !na.is_null() && !nb.is_null() && na != a && nb != b {
-            assumed.push((a, b));
-            let same = same_slots_assuming(na, nb, typed, assumed);
-            assumed.pop();
-            if !same {
-                return false;
-            }
         }
     }
     true
@@ -2543,7 +2535,7 @@ mod repr_invariant_tests {
     //! record as TAG_MAP will fail CI here and be caught loudly.
 
     use super::*;
-    use super::named_desc_tests::build_named_desc;
+    use super::named_desc_tests::{build_named_desc, build_named_desc_vec};
     use crate::array::SEALED_ARRAY_TAG;
     use crate::tagged::TAG_RECORD;
 
@@ -2728,6 +2720,43 @@ mod repr_invariant_tests {
             assert!(named_desc_same(a.as_ptr(), b.as_ptr()));
             assert!(!named_desc_same_order(a.as_ptr(), b.as_ptr()));
             assert!(named_desc_same_order(a.as_ptr(), a.as_ptr()));
+        }
+    }
+
+    /// Descriptors of one recursive record may close their cycle at different depths; they are the
+    /// same layout only if every row on the way round agrees.
+    #[test]
+    fn named_desc_same_compares_cycles_of_different_lengths() {
+        const NESTED_AT: usize = 16;
+        let cycle = |lasts: &[u32]| -> *const u8 {
+            let nodes: Vec<*mut u8> = lasts
+                .iter()
+                .map(|&kind| {
+                    let null = std::ptr::null();
+                    build_named_desc_vec(&[("in", 24, NKIND_SEALED, null), ("n", 32, kind, null)]).leak().as_mut_ptr()
+                })
+                .collect();
+            for (i, &node) in nodes.iter().enumerate() {
+                let next = nodes[(i + 1) % nodes.len()];
+                unsafe { (node.add(NESTED_AT) as *mut u64).write_unaligned(next as u64) };
+            }
+            nodes[0]
+        };
+        let one = cycle(&[NKIND_INT32]);
+        let two = cycle(&[NKIND_INT32, NKIND_INT32]);
+        let three = cycle(&[NKIND_INT32, NKIND_INT32, NKIND_INT32]);
+        let differs_second = cycle(&[NKIND_INT32, NKIND_INT64]);
+        let differs_third = cycle(&[NKIND_INT32, NKIND_INT32, NKIND_INT64]);
+        let ends = build_named_desc(&[("in", 24, NKIND_SEALED, std::ptr::null()), ("n", 32, NKIND_INT32, std::ptr::null())]);
+        unsafe {
+            for (a, b) in [(one, two), (two, three), (one, three)] {
+                assert!(named_desc_same(a, b) && named_desc_same(b, a));
+            }
+            for other in [differs_second, differs_third, ends.as_ptr()] {
+                for cyclic in [one, two, three] {
+                    assert!(!named_desc_same(cyclic, other) && !named_desc_same(other, cyclic));
+                }
+            }
         }
     }
 

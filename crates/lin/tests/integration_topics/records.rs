@@ -13545,3 +13545,67 @@ print(D.fromJson(v))
     assert_eq!(run(src), vec![r#"{"c": [{"c": null, "n": 1}], "n": 0}"#]);
     run_asan_case(src, true, true);
 }
+
+/// #1271: a record reached through a recursive field stays the same record when it is bound to
+/// another spelling of its type, with a literal-valued field on the cycle.
+#[test]
+fn test_a_recursive_record_with_a_literal_field_is_shared_between_spellings() {
+    let src = r#"import { print } from "std/io"
+
+type D = { "in": D | Null, "g": "x" | "y" }
+type Twice = { "in": { "in": D | Null, "g": "x" | "y" } | Null, "g": "x" | "y" }
+type A = { "b": B | Null, "g": "x" | "y" }
+type B = { "a": A | Null, "g": "x" | "y" }
+type One = { "t": "one", "d": D }
+type Ones = { "t": "one", "d": A }
+type Two = { "t": "two", "v": Int32 }
+type E = One | Two
+type F = Ones | Two
+
+val write = (s: E): Null =>
+  if s is One then
+    val h: { "h": D } = { "h": s["d"] }
+    h["h"]["g"] = "y"
+  return null
+val viaTuple = (s: E): Null =>
+  if s is One then
+    val h: [D, Int32] = [s["d"], 1]
+    h[0]["g"] = "y"
+  return null
+val twice = (s: E): Null =>
+  if s is One then
+    val h: { "h": Twice } = { "h": s["d"] }
+    h["h"]["g"] = "y"
+  return null
+val mutual = (s: F): Null =>
+  if s is Ones then
+    val h: { "h": A } = { "h": s["d"] }
+    h["h"]["g"] = "y"
+  return null
+val go = (): Null =>
+  val a: E = { "t": "one", "d": { "in": null, "g": "x" } }
+  write(a)
+  print(a)
+  val b: E = { "t": "one", "d": { "in": null, "g": "x" } }
+  viaTuple(b)
+  print(b)
+  val c: E = { "t": "one", "d": { "in": { "in": null, "g": "x" }, "g": "x" } }
+  twice(c)
+  print(c)
+  val d: F = { "t": "one", "d": { "b": { "a": null, "g": "x" }, "g": "x" } }
+  mutual(d)
+  print(d)
+  return null
+go()
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            r#"{"t": "one", "d": {"in": null, "g": "y"}}"#,
+            r#"{"t": "one", "d": {"in": null, "g": "y"}}"#,
+            r#"{"t": "one", "d": {"in": {"in": null, "g": "x"}, "g": "y"}}"#,
+            r#"{"t": "one", "d": {"b": {"a": null, "g": "x"}, "g": "y"}}"#,
+        ]
+    );
+    run_asan_case(src, true, true);
+}
