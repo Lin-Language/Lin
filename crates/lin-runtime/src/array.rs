@@ -287,6 +287,7 @@ pub unsafe extern "C" fn lin_array_adopt_contents(src: *mut LinArray, fresh: *mu
     core::mem::swap(&mut (*src).len, &mut (*fresh).len);
     core::mem::swap(&mut (*src).cap, &mut (*fresh).cap);
     core::mem::swap(&mut (*src).data, &mut (*fresh).data);
+    core::mem::swap(&mut (*src).front, &mut (*fresh).front);
     core::mem::swap(&mut (*src).elem_stride, &mut (*fresh).elem_stride);
     core::mem::swap(&mut (*src).elem_desc, &mut (*fresh).elem_desc);
     core::mem::swap(&mut (*src).elem_named_desc, &mut (*fresh).elem_named_desc);
@@ -755,20 +756,48 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_set(arr: *mut LinArray, idx: i6
 /// Make the new list `arr` a read-only copy. It is left full, so that no push reaches it without
 /// passing the growth path, which refuses; the allocator frees it by address alone.
 pub(crate) unsafe fn seal_copy(arr: *mut LinArray) {
+    rebase(arr);
     (*arr)._pad3[2] = 1;
     (*arr).cap = (*arr).len;
 }
 
-/// Refuse to grow a read-only copy.
+/// The `_pad3[2]` bit of a tuple's list: its elements may be written, its length may not change.
+pub(crate) const FIXED_LENGTH: u8 = 4;
+
+/// Give the new list `arr` the fixed length of a tuple. Like a read-only copy it is left full.
+pub(crate) unsafe fn fix_length(arr: *mut LinArray) {
+    rebase(arr);
+    (*arr)._pad3[2] |= FIXED_LENGTH;
+    (*arr).cap = (*arr).len;
+}
+
+/// [`fix_length`] for the list a call makes of a tuple.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_fix_length(arr: *mut LinArray) {
+    if !arr.is_null() {
+        fix_length(arr);
+    }
+}
+
+/// Refuse to grow a read-only copy or a tuple.
 #[inline]
 unsafe fn refuse_copy(arr: *const LinArray) {
     if (*arr)._pad3[2] != 0 {
-        crate::view::fault_read_only();
+        fault_growth(arr);
     }
+}
+
+#[cold]
+unsafe fn fault_growth(arr: *const LinArray) -> ! {
+    if (*arr)._pad3[2] == FIXED_LENGTH {
+        crate::fault::runtime_fault("Runtime error: cannot grow a tuple: its length is fixed. Store it under a list type (`val list: T[] = t`) to get a list of its own")
+    }
+    crate::view::fault_read_only()
 }
 
 /// Make the pointer array `arr` a read-only copy: it faults on a push, as on any other write.
 pub(crate) unsafe fn seal_read_only_copy(arr: *mut LinArray) {
+    rebase(arr);
     let len = (*arr).len;
     (*arr).data = realloc((*arr).data as *mut u8, ptr_array_data_layout((*arr).cap), ptr_array_data_layout(len).size()) as *mut LinArrayElem;
     (*arr).cap = len;
@@ -855,7 +884,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sp
         let cap = (*arr).cap;
         // A read-only copy is made full, so that no push reaches it without passing here.
         if (*arr)._pad3[2] != 0 {
-            crate::view::fault_read_only();
+            fault_growth(arr);
         }
         let new_cap = cap * 2;
         let old_layout = ptr_array_data_layout(cap);
@@ -885,7 +914,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push_owned(arr: *mut LinArr
         if (*arr)._pad3[2] != 0 {
             // The array owns the struct from the call, so a refused push drops it.
             crate::sealed::lin_sealed_release_self(sptr);
-            crate::view::fault_read_only();
+            fault_growth(arr);
         }
         let new_cap = cap * 2;
         let old_layout = ptr_array_data_layout(cap);
@@ -995,7 +1024,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_get_ptr(arr: *const LinArra
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_set(arr: *mut LinArray, idx: i64, new_sptr: *mut u8) {
     if arr.is_null() || new_sptr.is_null() { return; }
-    if (*arr)._pad3[2] != 0 {
+    if (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
         crate::view::fault_read_only();
     }
     let len = (*arr).len as i64;
@@ -1241,7 +1270,7 @@ unsafe fn needs_conforming(arr: *const LinArray) -> bool {
 /// original is then released.
 unsafe fn conform_moved(arr: *const LinArray, value: crate::tagged::TaggedVal) -> Option<crate::tagged::TaggedVal> {
     let guard = ReleasePayloadOnUnwind(value);
-    let converted = crate::shape::conform_element(arr, &value);
+    let converted = crate::shape::conform_element(arr, None, &value);
     if converted.is_none() {
         std::mem::forget(guard);
     }
@@ -1274,7 +1303,7 @@ unsafe fn array_push_checked(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
         // The element was handed over.
         let tv = crate::tagged::TaggedVal { tag, _pad: [0; 7], payload: *(elem_ptr as *const u64) };
         crate::tagged::release_tagged_payload_pub(&tv);
-        crate::view::fault_read_only();
+        fault_growth(arr);
     }
     // A record list copies the element's fields: push as the retaining path does, then drop the
     // reference handed over.
@@ -1432,7 +1461,7 @@ pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged
         if !tagged.is_null() {
             crate::tagged::release_tagged_payload_pub(&*(tagged as *const crate::tagged::TaggedVal));
         }
-        crate::view::fault_read_only();
+        fault_growth(arr);
     }
     // A record list copies the element's fields: push as the retaining path does, then drop the
     // reference handed over.
@@ -1486,7 +1515,7 @@ pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged
 pub unsafe extern "C-unwind" fn lin_array_push_sumnode_owned(arr: *mut LinArray, node: *mut u8) {
     if !arr.is_null() && (*arr)._pad3[2] != 0 {
         crate::sumnode::lin_sumnode_release_self(node);
-        crate::view::fault_read_only();
+        fault_growth(arr);
     }
     if arr.is_null() || (*arr).elem_tag != 0xFF || (*arr).refcount >= crate::string::IMMORTAL_RC {
         let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_SUMNODE, _pad: [0; 7], payload: node as u64 };
@@ -1521,12 +1550,15 @@ pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const 
     let mut tagged = tagged;
     let converted;
     if needs_conforming(arr) {
-        converted = crate::shape::conform_element(arr, tagged);
+        converted = crate::shape::conform_element(arr, None, tagged);
         if let Some(value) = &converted {
             tagged = &value.0;
         }
     } else if (*arr).elem_tag != 0xFF {
-        check_flat_value((*arr).elem_tag, tagged);
+        converted = check_flat_value((*arr).elem_tag, tagged);
+        if let Some(value) = &converted {
+            tagged = &value.0;
+        }
     }
     let elem_tag = (*arr).elem_tag;
     #[cfg(feature = "shared-rc")]
@@ -1848,12 +1880,19 @@ fn flat_set_value_name(tag: u8) -> &'static str {
 /// Arrays are shared by pointer and a statically typed `Int32[]` alias reads/writes the buffer inline
 /// as raw scalars, so a packed array's representation must never change (widening in
 /// place corrupted the alias, even when the array looked unshared).
-unsafe fn check_flat_value(elem_tag: u8, tagged: *const crate::tagged::TaggedVal) {
+///
+/// Returns the value to store where the array's stores do not read it as it is. A float an integer
+/// array takes has to be whole and in range.
+unsafe fn check_flat_value(elem_tag: u8, tagged: *const crate::tagged::TaggedVal) -> Option<crate::shape::Owned> {
     use crate::tagged::*;
     let vtag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
     let range: (i128, i128) = match elem_tag {
-        TAG_BOOL if vtag == TAG_BOOL => return,
-        TAG_FLOAT32 | TAG_FLOAT64 if is_number_tag(vtag) => return,
+        TAG_BOOL if vtag == TAG_BOOL => return None,
+        TAG_FLOAT32 | TAG_FLOAT64 if matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64 | TAG_INT32) => return None,
+        TAG_FLOAT32 | TAG_FLOAT64 if is_number_tag(vtag) => {
+            let number = crate::decode::exact_int(vtag, (*tagged).payload).unwrap_or(0) as f64;
+            return Some(crate::shape::Owned::new(TAG_FLOAT64, number.to_bits()));
+        }
         TAG_INT8 => (i8::MIN as i128, i8::MAX as i128),
         TAG_INT16 => (i16::MIN as i128, i16::MAX as i128),
         TAG_INT32 => (i32::MIN as i128, i32::MAX as i128),
@@ -1863,13 +1902,19 @@ unsafe fn check_flat_value(elem_tag: u8, tagged: *const crate::tagged::TaggedVal
         TAG_UINT32 => (0, u32::MAX as i128),
         TAG_UINT64 => (0, u64::MAX as i128),
         TAG_BOOL | TAG_FLOAT32 | TAG_FLOAT64 => (0, -1),
-        _ => return,
+        _ => return None,
     };
+    if matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64) && range.0 <= range.1 {
+        let number = crate::shape::conform_number(elem_tag, &*tagged).unwrap_or_else(|e| e.fault("list"));
+        return number.map(|n| crate::shape::Owned::new(TAG_INT64, n.0.payload));
+    }
     if is_number_tag(vtag) && range.0 <= range.1 {
         let payload = (*tagged).payload;
         match crate::decode::exact_int(vtag, payload) {
-            Some(v) if v >= range.0 && v <= range.1 => return,
-            Some(_) if !matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64) => crate::fault::runtime_fault(&format!(
+            Some(v) if v >= range.0 && v <= range.1 => {
+                return (!matches!(vtag, TAG_INT32 | TAG_INT64)).then(|| crate::shape::Owned::new(TAG_INT64, v as u64));
+            }
+            Some(_) => crate::fault::runtime_fault(&format!(
                 "Runtime error: cannot store {} into a flat {} array",
                 crate::decode::number_text(vtag, payload), flat_set_value_name(elem_tag)
             )),
@@ -1890,28 +1935,18 @@ unsafe fn check_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::
     let actual = write_index(arr, idx);
     if actual >= len { lin_flat_array_oob(arr, idx) }
     if needs_conforming(arr) {
-        return crate::shape::conform_element(arr, tagged);
+        return crate::shape::conform_element(arr, Some(actual), tagged);
     }
-    check_flat_store(arr, tagged);
-    None
+    check_flat_store(arr, tagged)
 }
 
-/// Fault when a flat array cannot take `tagged`; a `set` has never taken a float into an integer
-/// array, whole or not.
-unsafe fn check_flat_store(arr: *const LinArray, tagged: *const crate::tagged::TaggedVal) {
-    use crate::tagged::{TAG_FLOAT32, TAG_FLOAT64, TAG_NULL};
+/// Fault when a flat array cannot take `tagged`, returning the integer to store for a whole float.
+unsafe fn check_flat_store(arr: *const LinArray, tagged: *const crate::tagged::TaggedVal) -> Option<crate::shape::Owned> {
     let et = (*arr).elem_tag;
     if matches!(et, 0xFF | SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) {
-        return;
+        return None;
     }
-    check_flat_value(et, tagged);
-    let vtag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
-    if matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64) && !matches!(et, TAG_FLOAT32 | TAG_FLOAT64) {
-        crate::fault::runtime_fault(&format!(
-            "Runtime error: cannot store a {} into a flat {} array",
-            flat_set_value_name(vtag), flat_set_value_name(et)
-        ));
-    }
+    check_flat_value(et, tagged)
 }
 
 /// `check_flat_set_compatible` for a value known by its tag alone.
@@ -1921,6 +1956,15 @@ pub unsafe extern "C-unwind" fn lin_array_check_store(arr: *mut LinArray, idx: i
     let actual = write_index(arr, idx);
     if actual >= (*arr).len as i64 { lin_flat_array_oob(arr, idx) }
     let value = crate::tagged::TaggedVal { tag, _pad: [0; 7], payload: 0 };
+    // The caller stores the value as it is, so no float goes into an integer array here.
+    let float_into_integers = matches!(tag, crate::tagged::TAG_FLOAT32 | crate::tagged::TAG_FLOAT64)
+        && !matches!((*arr).elem_tag, crate::tagged::TAG_FLOAT32 | crate::tagged::TAG_FLOAT64 | 0xFF | SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG);
+    if float_into_integers {
+        crate::fault::runtime_fault(&format!(
+            "Runtime error: cannot store a {} into a flat {} array",
+            flat_set_value_name(tag), flat_set_value_name((*arr).elem_tag)
+        ));
+    }
     check_flat_store(arr, &value);
 }
 
@@ -1938,7 +1982,7 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
         }
     }
     let guard = ReleaseOnUnwind(tagged);
-    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+    if !arr.is_null() && (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
         crate::view::fault_read_only();
     }
     let converted = check_set(arr, idx, tagged as *const crate::tagged::TaggedVal);
@@ -1972,7 +2016,7 @@ pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, 
     }
     let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_SUMNODE, _pad: [0; 7], payload: node as u64 };
     let guard = ReleaseOnUnwind(node);
-    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+    if !arr.is_null() && (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
         crate::view::fault_read_only();
     }
     let converted = check_set(arr, idx, &tv);
@@ -1991,7 +2035,7 @@ pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, 
 /// reference with the bytes, and a record array converts the value and releases it.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
-    if !arr.is_null() && (*arr)._pad3[2] != 0 {
+    if !arr.is_null() && (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
         crate::view::fault_read_only();
     }
     // The value's reference was handed over; a fault from the check releases it.
@@ -2199,6 +2243,15 @@ unsafe fn array_store(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged
             TAG_UINT16 | TAG_INT16 => {
                 let v = match tag { TAG_INT32 => payload as i32, TAG_INT64 => payload as i32, TAG_FLOAT64 => f64::from_bits(payload) as i32, TAG_FLOAT32 => f32::from_bits(payload as u32) as i32, _ => 0 };
                 *((*arr).data as *mut u16).add(actual as usize) = v as u16;
+            }
+            TAG_UINT32 => {
+                *((*arr).data as *mut u32).add(actual as usize) = payload as u32;
+            }
+            TAG_UINT64 => {
+                *((*arr).data as *mut u64).add(actual as usize) = payload;
+            }
+            TAG_BOOL => {
+                *((*arr).data as *mut u8).add(actual as usize) = payload as u8;
             }
             _ => {}
         }
@@ -4189,6 +4242,24 @@ mod free_layout_tests {
     }
 
     #[test]
+    fn contents_adopted_by_a_list_with_a_front_gap_bring_their_own_front() {
+        unsafe {
+            let list = lin_flat_array_alloc_f64(64);
+            for n in 0..40 {
+                lin_flat_array_push_f64(list, n as f64);
+            }
+            cut_unshared(list, 8, 40);
+            assert_eq!((*list).front, 64);
+            let fresh = lin_flat_array_alloc_f64(4);
+            lin_flat_array_push_f64(fresh, 7.0);
+            assert_eq!(lin_array_adopt_contents(list, fresh), list);
+            assert_eq!(((*list).front, floats(list)), (0, vec![7.0]));
+            lin_array_release(list);
+            lin_array_release(list);
+        }
+    }
+
+    #[test]
     fn a_list_pushed_and_dropped_forever_stays_small() {
         unsafe {
             for held in (0..40).chain([100, 1000]) {
@@ -4506,8 +4577,10 @@ pub unsafe extern "C-unwind" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: 
         (*out).len = (i + 1) as u64;
     }
     // A conversion of a copy is a copy.
-    if (*arr)._pad3[2] != 0 {
+    if (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
         seal_copy(out);
+    } else if (*arr)._pad3[2] != 0 {
+        fix_length(out);
     }
     out
 }

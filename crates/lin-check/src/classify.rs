@@ -139,7 +139,7 @@ pub fn is_named_nullable_union(ty: &Type) -> bool {
         match m {
             Type::Null => {}
             Type::Named(n) => {
-                if Type::is_sum_alias_name(n) {
+                if Type::is_boxed_alias_name(n) {
                     return false;
                 }
                 has_named = true;

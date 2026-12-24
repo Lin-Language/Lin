@@ -199,7 +199,7 @@ fn check_union_exhaustiveness(
         {
             return false;
         }
-        !covered.iter().any(|c| types_overlap(c, v))
+        !covered.iter().any(|c| types_overlap(c, v)) && !arms.iter().any(|a| equal_record_arm_covers(&a.pattern, v))
     }).collect();
 
     if missing.is_empty() {
@@ -270,6 +270,27 @@ fn is_bool_lit_arm(a: &TypedMatchArm, want: bool) -> bool {
     }
 }
 
+/// An `is V` arm covers a record member it has the same type as. A recursive type is spelled at
+/// different depths in a pattern and in a scrutinee, so the two are compared unfolding names.
+fn equal_record_arm_covers(p: &TypedMatchPattern, member: &Type) -> bool {
+    let (tested, named_defs): (&Type, &[(String, Type)]) = match p {
+        TypedMatchPattern::Is(TypedPattern::TypeCheck(ty, _)) => (ty, &[]),
+        TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(ty, named_defs, _)) => (ty, named_defs),
+        _ => return false,
+    };
+    let tested = match tested {
+        Type::Union(members) => members.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    matches!(member, Type::Object { .. }) && tested.iter().any(|t| same_type(t, member, named_defs))
+}
+
+/// Whether `a` and `b` are one type however far each has had its names unfolded.
+pub(crate) fn same_type(a: &Type, b: &Type, named_defs: &[(String, Type)]) -> bool {
+    let equal = |x: &Type, y: &Type| Coverage { named_defs, unsure: false, exact: true, assumed: Vec::new() }.covers(x, y);
+    equal(a, b) && equal(b, a)
+}
+
 /// An `is V` arm covers the variant `variant` when `V` carries its discriminant and takes
 /// everything else the variant may hold.
 fn type_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str, variant: &Type) -> bool {
@@ -326,12 +347,14 @@ pub fn takes_every_value(
     named_defs: &[(String, Type)],
     unsure: bool,
 ) -> bool {
-    Coverage { named_defs, unsure, assumed: Vec::new() }.fields(wanted, held)
+    Coverage { named_defs, unsure, exact: false, assumed: Vec::new() }.fields(wanted, held)
 }
 
 struct Coverage<'a> {
     named_defs: &'a [(String, Type)],
     unsure: bool,
+    /// Whether only the same type will do: no narrower one, and no record with other fields.
+    exact: bool,
     /// Pairs whose bodies are being compared, which a recursive type meets again.
     assumed: Vec<(Type, Type)>,
 }
@@ -345,14 +368,15 @@ impl Coverage<'_> {
         let mut ty = ty.clone();
         for _ in 0..64 {
             let Type::Named(name) = &ty else { return Some(ty) };
-            ty = self.named_defs.iter().find(|(n, _)| n == name)?.1.clone();
+            let named = self.named_defs.iter().find(|(n, _)| n == name).map(|(_, body)| body.clone());
+            ty = named.or_else(|| Type::alias_body(name).filter(|_| self.exact))?;
         }
         None
     }
 
     /// Whether every value of type `held` is a `want`.
     fn covers(&mut self, want: &Type, held: &Type) -> bool {
-        if want == held || want.is_any_val() {
+        if want == held || (!self.exact && want.is_any_val()) {
             return true;
         }
         if matches!(want, Type::Named(_)) || matches!(held, Type::Named(_)) {
@@ -375,8 +399,11 @@ impl Coverage<'_> {
                 found
             }),
             (Type::TypeVar(_), _) | (_, Type::TypeVar(_)) => self.unsure,
-            (Type::Str, Type::StrLit(_)) | (Type::Int32, Type::IntLit(_)) => true,
-            (Type::Object { fields: want, .. }, Type::Object { fields: held, .. }) => self.fields(want, held),
+            (Type::Str, Type::StrLit(_)) | (Type::Int32, Type::IntLit(_)) => !self.exact,
+            (Type::Object { fields: want, .. }, Type::Object { fields: held, .. }) => {
+                (!self.exact || (want.len() == held.len() && want.keys().all(|k| held.contains_key(k))))
+                    && self.fields(want, held)
+            }
             (Type::Array(want), Type::Array(held)) => self.covers(want, held),
             (Type::Map { key: wk, value: wv, .. }, Type::Map { key: hk, value: hv, .. }) => {
                 wk == hk && self.covers(wv, hv)

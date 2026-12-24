@@ -234,6 +234,9 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     if same_shape(&f, &t) || same_shape(&t, &f) {
         return false;
     }
+    if crate::map_copy::map_record_copy(&f, &t).is_some() {
+        return true;
+    }
     // A record put into a union is that record unless the union has to copy it.
     if let Type::Union(ms) = &t {
         let has_record = ms.iter().any(|m| Type::sealed_fields(&unfolded(m)).is_some());
@@ -264,7 +267,25 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
 /// Whether a value of type `origin` may be a wider record than `declared`: an `AnyVal`, or a union with a
 /// member of exactly `declared`'s fields, which holds whatever record was put into it.
 pub fn may_hold_wider(origin: &Type, declared: &Type) -> bool {
-    origin.is_any_val() || (matches!(origin, Type::Union(_)) && !Type::sum_type_eligible(&unfolded(origin)) && matches!(origin, Type::Union(ms) if ms.iter().map(unfolded).any(|m| matches!(m, Type::Object { .. }) && same_shape(&m, &unfolded(declared)) && matches!(m, Type::Object { name: None, .. }))))
+    if origin.is_any_val() {
+        return true;
+    }
+    let Type::Union(ms) = origin else { return false };
+    if Type::sum_type_eligible(&unfolded(origin)) {
+        return false;
+    }
+    let declared = unfolded(declared);
+    may_hold_sum_node(ms, &declared)
+        || ms.iter().map(unfolded).any(|m| matches!(m, Type::Object { name: None, .. }) && same_shape(&m, &declared))
+}
+
+/// Whether the union `ms`, itself no sum, may hold the record `t` as a node of a sum: `t` is a member
+/// beside another record a tag tells it from. Such a value is a sum's node or a record, by how it was
+/// made.
+fn may_hold_sum_node(ms: &[Type], t: &Type) -> bool {
+    let members: Vec<Type> = ms.iter().map(unfolded).collect();
+    members.iter().any(|m| same_shape(m, t))
+        && members.iter().any(|m| !same_shape(m, t) && Type::sum_type_eligible(&Type::Union(vec![m.clone(), t.clone()])))
 }
 
 fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
@@ -273,7 +294,7 @@ fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
     }
     let Type::Union(ms) = f else { return false };
     let Type::Object { fields: tf, .. } = t else { return false };
-    ms.iter().map(|raw| (matches!(raw, Type::Named(_)), unfolded(raw))).any(|(by_name, m)| match &m {
+    may_hold_sum_node(ms, t) || ms.iter().map(|raw| (matches!(raw, Type::Named(_)), unfolded(raw))).any(|(by_name, m)| match &m {
         // An inline record member holds the caller's own record, which may be wider. A member naming
         // a record type is a record type, however its written-out form is labelled.
         Type::Object { name: None, .. } if !by_name && same_shape(&m, t) => true,
@@ -399,18 +420,28 @@ pub fn set_decls<'a>(modules: impl IntoIterator<Item = &'a lin_check::typed_ir::
 
 fn unfold(t: &Type) -> Option<Type> {
     match t {
-        Type::Named(n) => DECLS.with(|d| d.borrow().get(n).cloned()),
+        Type::Named(n) => DECLS.with(|d| d.borrow().get(n).cloned()).or_else(|| Type::alias_body(n)),
         _ => None,
     }
 }
 
 /// Whether `a` is `b` up to type variables in `b` (which stand for whatever the caller passes) and up
 /// to unfolding named types.
-fn same_shape(a: &Type, b: &Type) -> bool {
-    same_shape_in(a, b, &mut HashSet::new())
+pub(crate) fn same_shape(a: &Type, b: &Type) -> bool {
+    same_shape_in(a, b, false, &mut HashSet::new())
 }
 
-fn same_shape_in(a: &Type, b: &Type, seen: &mut HashSet<(String, String)>) -> bool {
+/// [`same_shape`] for two types of which one may be spelled with its literal types erased
+/// (`lit_erase`) and the other, reached through a name, with them.
+pub(crate) fn same_shape_erased(a: &Type, b: &Type) -> bool {
+    same_shape_in(a, b, true, &mut HashSet::new())
+}
+
+fn same_shape_in(a: &Type, b: &Type, erased: bool, seen: &mut HashSet<(String, String)>) -> bool {
+    // Two names are two declarations, neither of them erased.
+    let erased = erased && !(matches!(a, Type::Named(_)) && matches!(b, Type::Named(_)));
+    let spelled = erased.then(|| (crate::lit_erase::erase_type(a), crate::lit_erase::erase_type(b)));
+    let (a, b) = spelled.as_ref().map_or((a, b), |(a, b)| (a, b));
     if matches!(b, Type::TypeVar(_)) || a == b {
         return true;
     }
@@ -423,24 +454,44 @@ fn same_shape_in(a: &Type, b: &Type, seen: &mut HashSet<(String, String)>) -> bo
         if matches!(ua, Type::Named(_)) && matches!(ub, Type::Named(_)) {
             return ua == ub;
         }
-        return same_shape_in(&ua, &ub, seen);
+        return same_shape_in(&ua, &ub, erased, seen);
     }
     match (a, b) {
-        (Type::Array(x), Type::Array(y)) | (Type::Iterator(x), Type::Iterator(y)) => same_shape_in(x, y, seen),
-        (Type::Map { key: k1, value: x, .. }, Type::Map { key: k2, value: y, .. }) => k1 == k2 && same_shape_in(x, y, seen),
-        (Type::FixedArray(xs), Type::FixedArray(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_shape_in(x, y, seen)),
+        (Type::Array(x), Type::Array(y)) | (Type::Iterator(x), Type::Iterator(y)) => same_shape_in(x, y, erased, seen),
+        (Type::Map { key: k1, value: x, .. }, Type::Map { key: k2, value: y, .. }) => k1 == k2 && same_shape_in(x, y, erased, seen),
+        (Type::FixedArray(xs), Type::FixedArray(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| same_shape_in(x, y, erased, seen)),
         (Type::Object { fields: f1, .. }, Type::Object { fields: f2, .. }) => {
-            f1.len() == f2.len() && f1.iter().all(|(k, x)| f2.get(k).is_some_and(|y| same_shape_in(x, y, seen)))
+            f1.len() == f2.len() && f1.iter().all(|(k, x)| f2.get(k).is_some_and(|y| same_shape_in(x, y, erased, seen)))
         }
         (Type::Union(xs), Type::Union(ys)) => {
-            xs.iter().all(|x| ys.iter().any(|y| same_shape_in(x, y, seen))) && ys.iter().all(|y| xs.iter().any(|x| same_shape_in(x, y, seen)))
+            if !seen.insert((a.to_string(), b.to_string())) {
+                return true;
+            }
+            let (xs, ys) = (flat_members(xs), flat_members(ys));
+            xs.iter().all(|x| ys.iter().any(|y| same_shape_in(x, y, erased, seen))) && ys.iter().all(|y| xs.iter().any(|x| same_shape_in(x, y, erased, seen)))
         }
         (
             Type::Function { params: p1, ret: r1, .. },
             Type::Function { params: p2, ret: r2, .. },
-        ) => p1.len() == p2.len() && p1.iter().zip(p2).all(|(x, y)| same_shape_in(x, y, seen)) && same_shape_in(r1, r2, seen),
+        ) => p1.len() == p2.len() && p1.iter().zip(p2).all(|(x, y)| same_shape_in(x, y, erased, seen)) && same_shape_in(r1, r2, erased, seen),
         _ => false,
     }
+}
+
+/// The members of a union, with those of any named union among them in its place.
+pub(crate) fn flat_members(members: &[Type]) -> Vec<Type> {
+    fn add(member: &Type, depth: u32, out: &mut Vec<Type>) {
+        match unfold(member) {
+            Some(Type::Union(inner)) if depth < 8 => inner.iter().for_each(|m| add(m, depth + 1, out)),
+            _ => match member {
+                Type::Union(inner) => inner.iter().for_each(|m| add(m, depth, out)),
+                other => out.push(other.clone()),
+            },
+        }
+    }
+    let mut out = Vec::new();
+    members.iter().for_each(|m| add(m, 0, &mut out));
+    out
 }
 
 /// True when the record the caller passes (`real`) is typed exactly as the record a parameter declares.
@@ -760,7 +811,8 @@ impl Walker<'_> {
                 };
                 match slots {
                     Some((pd, ld, full)) => {
-                        if pd == ld {
+                        let typed = !matches!(pd, Type::TypeVar(_)) && !matches!(ld, Type::TypeVar(_));
+                        if pd == ld || typed && same_shape(&ld, &pd) {
                             self.may_write = true;
                         } else if self.reject.is_none() {
                             self.reject = Some(Reject {

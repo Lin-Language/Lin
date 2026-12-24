@@ -170,6 +170,44 @@ impl<'ctx> Codegen<'ctx> {
         out
     }
 
+    /// A tuple as a new list of type `to_ty`: the same elements, save a tuple among them that the list
+    /// holds as a list, which becomes one in turn.
+    pub(crate) fn tuple_to_list(
+        &mut self,
+        src: BasicValueEnum<'ctx>,
+        elems: &[Type],
+        to_ty: &Type,
+        to_elem: &Type,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let len = i64_ty.const_int(elems.len() as u64, false);
+        let out = self.builder.call(self.rt.array_alloc, &[len.into()], "t2l_out").try_as_basic_value().unwrap_basic();
+        if matches!(to_elem, Type::Array(_)) && elems.iter().any(|e| matches!(e, Type::FixedArray(_))) {
+            let get_tagged = self.get_or_declare_fn("lin_array_get_tagged", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+            for (idx, ety) in elems.iter().enumerate() {
+                let boxed = self.builder.call(get_tagged, &[src.into(), i64_ty.const_int(idx as u64, false).into()], "t2l_get")
+                    .try_as_basic_value().unwrap_basic();
+                let elem = self.unbox_tagged_val_to_type(boxed, ety);
+                let list = self.compile_ir_coerce(elem, ety, to_elem);
+                if !Self::list_coercion_is_fresh(ety, to_elem) {
+                    self.emit_rc_retain_inline(list.into_pointer_value());
+                }
+                self.tagged_array_push_value(out, list, to_elem);
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            }
+        } else {
+            let spread = self.get_or_declare_fn("lin_array_spread_into", self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            self.builder.call(spread, &[out.into(), src.into()], "");
+        }
+        if Self::sealed_array_elem(to_ty).is_none() {
+            return out;
+        }
+        let packed = self.sealed_array_rebuild_from_boxed(out, to_ty, true);
+        self.builder.call(self.rt.array_release, &[out.into()], "");
+        packed
+    }
+
     /// Convert a TUPLE (`FixedArray`, a tagged-element array) into a FLAT scalar array of `to_elem`.
     /// A tuple stores each element as a boxed tagged slot while `T[]` of a fixed-width numeric `T`
     /// is a packed native-stride buffer, so assigning one to the other is a representation change,

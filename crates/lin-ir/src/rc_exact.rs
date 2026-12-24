@@ -841,18 +841,7 @@ fn verify_fn_with(
             }
             Liveness::compute(&f2)
         },
-        live_phi: {
-            let mut f2 = func.clone();
-            for b in &mut f2.blocks {
-                for i in b.instructions.iter_mut() {
-                    if let Instruction::Phi { dst, .. } = i {
-                        *i = Instruction::Const { dst: *dst, val: crate::ir::Const::Null };
-                    }
-                }
-                b.instr_spans.clear();
-            }
-            Liveness::compute(&f2)
-        },
+        live_phi: Liveness::compute(func),
         phis_of: func
             .blocks
             .iter()
@@ -1951,7 +1940,12 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 {
                     consume_if_tracked(cx, &mut st, args[1], block, sink, "a packed record array push");
                 }
-                if let Some(c) = &conv_ {
+                // `lin_stream_reduce` takes its initial accumulator's box whole, a boxed union's too.
+                if matches!(intrinsic, Intrinsic::StreamReduce) && args.len() == 3 && args[1] != args[0] && args[1] != args[2] {
+                    if st.contains_key(&cx.rep(args[1])) {
+                        take(cx, &mut st, args[1], block, sink, "a stream reduce's initial accumulator", false);
+                    }
+                } else if let Some(c) = &conv_ {
                     for (i, a) in args.iter().enumerate() {
                         if !crate::lower::is_sealed_scalar_repr(&ty_of(func, *a)) && c.params.get(i).copied().or(c.vararg).unwrap_or(Convention::Own) == Convention::Own {
                             consume_if_heap(cx, &mut st, *a, block, sink, &format!("an owned intrinsic argument ({intrinsic:?})"));

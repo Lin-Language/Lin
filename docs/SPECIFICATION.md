@@ -627,6 +627,23 @@ These are *not* tuples — they remain JSON arrays at runtime. The `[T1, T2, ...
 
 A fixed-length array type is assignable to the corresponding unbounded type when all positional types are compatible. The reverse is not true.
 
+A tuple stored under a list type (a `val` or `var` with a list type, a field, an element, a declared return, or a union
+that no member of the tuple's own type accepts, which takes the list member that accepts it) becomes a new list holding
+the same elements, so growing or writing the list leaves the tuple as it was. Records and other containers among the
+elements are the same ones, not copies.
+
+A tuple passed to a list parameter depends on what the function does with the parameter, itself or through the functions
+it passes it on to:
+
+- **It adds an element** (`push`): a compile error. A tuple's length is fixed. Pass a list of its own
+  (`val list: T[] = t`).
+- **It keeps the list** (stores or returns it) **and writes none of its elements**: it is given a new list, as above.
+- **It only reads**: the call is as it would be for a list.
+- **It writes elements**: the write reaches the tuple. A tuple of numbers or records is passed as a copy, so there the
+  write would be lost and the call is a compile error. A write to a field of a record element reaches the tuple's record.
+- **The function cannot be traced** (a function value, say): the call is accepted, and adding an element is a runtime
+  fault, `cannot grow a tuple`, also where the function has kept the list and it is grown later.
+
 ### 5.4 Union Types
 
 Union types use `|`.
@@ -780,7 +797,7 @@ Concretely:
 - **A value that may be `null` is not stored in a list, map or `Shared` cell that cannot hold `null`.** `push`, `set`, and a generic that passes its value on to a store take their element type from every argument, so `push(ints, maybe)` would view `ints` as `(Int32 | Null)[]`; it is a compile error, as `ints[0] = maybe` is. Check for `null` first (`!= null`, `is`, `??`, `match`) or declare the container to hold it (`(Int32 | Null)[]`). A generic type parameter may stand for a type without `null`, so a `T | Null` is not stored in a `T[]` either.
 - **An `AnyVal` stored that way is checked when it runs,** as `strings[0] = value` checks it: `push(strings, value)` is a runtime error when the value is not a `String`, and so is `xs[0] = value` inside a generic once `xs` is a `String[]`. Where the index assignment is a compile error (an `AnyVal` into a record element, say), so is the call. The same check applies to an `AnyVal` passed for a type parameter that a typed list or map argument fixes, such as the target of `lowerBound` over an `Int32[]`, which the comparison function then receives as an `Int32`. `indexOf` and `toBe` only compare for equality, so they take the value as it is. Where an argument fixes the parameter to an integer type, an `AnyVal` holding a whole float in the type's range also converts (`push(ints, value)` stores `2` for `2.0`); `2.5`, an infinity, NaN or an out-of-range number is a runtime error. `ints[0] = value` takes no float.
 - `Iterator<Person>` is assignable to `Iterator<AnyVal>`.
-- **A store through an `AnyVal` name is checked against the container's type.** A list, map or record viewed as `AnyVal` keeps the type of its elements, values or fields. A value of another kind, or a number the slot cannot hold exactly (`2.5` into an `Int32`, `300` into a `UInt8`), is a runtime fault, catchable at an `async` boundary. A whole number stored into a decimal slot, or `2.0` into an integer map value or field, is converted. A stored list, map or record whose representation differs from the one the type needs (a list of numbers of another width, say) is stored as a **converted copy**, so later writes to the value that was passed in do not reach the container; a list that is only tagged where a packed one is needed, and that no other thread can see, is packed in place and stays shared. The element type is the one the container was declared with: a later, wider or narrower view does not change it. A literal written where an `AnyVal` is expected has no declared element or field types, at any depth, and takes any value. **A write `v[k] = x` through an `AnyVal` with a whole-number key follows what `v` holds:** an element of a list, the entry `k` of an integer-keyed map, the key or field named `"k"` of a string-keyed map or record; any other value, or a key that is not a whole number or a String, is a runtime fault. Not checked: what is inside a value whose type is a union of two list types, two map types or two record types; the payload lists of tagged sum variants; the contents of `Shared` and `Promise` handles; functions' signatures; and tuple positions.
+- **A store through an `AnyVal` name is checked against the container's type.** A list, map or record viewed as `AnyVal` keeps the type of its elements, values or fields; a record's type binds whether it is named, written inline or inferred from its literal. A value of another kind, or a number the slot cannot hold exactly (`2.5` into an `Int32`, `300` into a `UInt8`), is a runtime fault, catchable at an `async` boundary. A whole number stored into a decimal slot, or `2.0` into an integer map value or field, is converted. A stored list, map or record whose representation differs from the one the type needs (a list of numbers of another width, say) is stored as a **converted copy**, so later writes to the value that was passed in do not reach the container; a list that is only tagged where a packed one is needed, and that no other thread can see, is packed in place and stays shared. The element type is the one the container was declared with: a later, wider or narrower view does not change it. A literal written where an `AnyVal` is expected has no declared element or field types, at any depth, and takes any value. **A write `v[k] = x` through an `AnyVal` with a whole-number key follows what `v` holds:** an element of a list, the entry `k` of an integer-keyed map, the key or field named `"k"` of a string-keyed map or record; any other value, or a key that is not a whole number or a String, is a runtime fault. Not checked: what is inside a value whose type is a union of two list types, two map types or two record types; the payload lists of tagged sum variants; the contents of `Shared` and `Promise` handles; functions' signatures; and tuple positions.
 - **Narrowing an `AnyVal` to a flat-array parameter** (`Int32[]`, `UInt8[]`, `Float64[]`, ...) aliases the original array only when its runtime element representation already matches the parameter. Otherwise (for example a parsed `[1, 2, 3]`, or an array of another numeric kind) the callee receives a **converted copy**, so its mutations (`push`, element stores, filling a buffer) do not propagate to the caller (ADR-009). To mutate a shared array, type it at its source, or use an `AnyVal[]` or generic `<T>` parameter, which alias.
 - **Converting an `AnyVal` to a list** shares it where what it was declared to hold fits the target's elements, or it was declared with nothing (parsed data). A list declared to hold more (a `(String | Int32)[]` converted to `String[]`) is received as a **read-only copy**; a write to it is a runtime fault. A list of records declared with other fields or field types (`{ "n": Int32 }[]` converted to `{ "n": Float64 }[]`) is also a read-only copy, its values converted to the target's.
 - **Narrowing an `AnyVal` to a tuple** shares the value only where it was declared with exactly that tuple type. Otherwise (parsed data, a literal, or a tuple declared with a wider type) the callee receives a **read-only copy**, lists and records inside it included: the owner's later writes are not seen, and a write to the copy is a runtime fault.
@@ -983,6 +1000,12 @@ the members reads it from whichever member the value is.
 A function used **as a value** (stored in a record or array, returned, passed to a function-typed parameter, or
 given a function-type annotation) takes exactly its declared fields: a record with exactly those fields is shared,
 and a wider one is projected into a copy.
+
+A function may also be used as one that takes a narrower record or sum than its own: each call through that type
+passes a copy. Where the function is known and writes that parameter, the binding (a `val` or `var`, an assignment,
+a field, an element, a `return` or an argument) is a compile error, as the call would be. A function that cannot be
+traced there (one received as a parameter, read out of a record or list, or chosen at run time from a `var`) is
+accepted: its writes reach the copy, so the caller's value is unchanged.
 
 The parameter and a *different* record cannot be mixed where a write might follow, because the result would be
 a copy and the write would not reach the caller. These are compile errors with their own help text:
