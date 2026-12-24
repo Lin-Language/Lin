@@ -10797,12 +10797,17 @@ fn test_combinators_over_a_window_match_the_window_made_first() {
             }
         }
         src.push_str(&calls);
-        // Storage read as `AnyVal` and narrowed again, through the same functions.
-        if *elem == "Int32" {
-            src.push_str("val anyNumbers: AnyVal = [5, 1, 4, 2, 3]\nval stored: Int32[] = anyNumbers\n");
-            src.push_str(&calls.replace("(make(5))\n", "(stored)\n"));
-        }
         assert_window_sides_agree(&run(&src));
+        // Storage read as `AnyVal` and narrowed again.
+        if *elem == "Int32" {
+            let tagged = src.replace("(make(5))\n", "(stored)\n");
+            let tagged = tagged.replacen(
+                "val make = ",
+                "val anyNumbers: AnyVal = [5, 1, 4, 2, 3]\nval stored: Int32[] = anyNumbers\nval make = ",
+                1,
+            );
+            assert_window_sides_agree(&run(&tagged));
+        }
     }
 }
 
