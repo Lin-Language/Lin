@@ -14808,3 +14808,65 @@ print("${{c["l"]["n"]}}")
         assert_eq!(out, vec!["99", "24"], "{leaf}");
     }
 }
+
+// A record built from a narrower literal is re-projected through its nullable records as well, so a
+// wider declared field is held the way it is read.
+
+const NESTED_PROJECTION_SRC: &str = r##"import { print } from "std/io"
+import { range, map, flatMap, filter, reduce, for } from "std/iter"
+type City = { "name": String | Null, "id": String | Int32 }
+type User = { "city": City | Null }
+type Deep = { "a": { "u": User | Null } | Null }
+type Either = { "c": City | String }
+type Two = { "c": City | Null, "d": City }
+
+val city = (i: Int32) => { "name": "c${i}", "id": "s${i}" }
+val user = (i: Int32) => { "city": if i == 0 then null else city(i) }
+val deep = (i: Int32) => { "a": if i == 0 then null else { "u": if i == 9 then null else user(i) } }
+val either = (i: Int32) => { "c": if i == 0 then "none" else city(i) }
+val two = (i: Int32) => { "c": if i == 0 then null else city(i), "d": city(i) }
+val empty = (i: Int32) => { "city": if i == 99 then city(i) else null }
+
+val users: User[] = range(1, 3).map(user)
+print("${users[0]["city"]["name"] == "c1"} ${users[1]["city"]["id"] == "s2"}")
+print(users)
+val deeps: Deep[] = range(1, 3).map(deep)
+print("${deeps[0]["a"]["u"]["city"]["name"] == "c1"}")
+print(deeps)
+val eithers: Either[] = range(1, 3).map(either)
+val e = eithers[0]["c"]
+match e
+  is String => print(e)
+  else => print("${e["name"] == "c1"}")
+print(eithers)
+val twos: Two[] = range(1, 3).map(two)
+print("${twos[0]["c"]["name"] == "c1"} ${twos[1]["d"]["name"] == "c2"}")
+val empties: User[] = range(1, 3).map(empty)
+print("${empties[0]["city"]["name"] == null}")
+print(empties)
+val flat: User[] = range(1, 3).flatMap(i => [user(i)])
+print("${flat[0]["city"]["name"] == "c1"}")
+val fn: (Int32) => Deep = deep
+print("${fn(1)["a"]["u"]["city"]["name"] == "c1"}")
+val apply = (f: (Int32) => User, i: Int32): User => f(i)
+print("${apply(user, 1)["city"]["name"] == "c1"} ${apply(user, 0)["city"]["name"] == null}")
+range(0, 200).for(r =>
+  val again: User[] = range(0, 3).map(user)
+  if again[1]["city"]["name"] != "c1" then print("bad"))
+print("done")
+val pick = (i: Int32) => { "city": if i == 0 then null else { "name": "o${i}", "id": "y" } }
+val literal: User[] = range(1, 3).map(i => { "city": if i == 0 then null else { "name": "l${i}", "id": i } })
+print("${literal[0]["city"]["name"] == "l1"} ${literal[1]["city"]["id"] == 2}")
+val g: (Int32) => User = pick
+print("${g(1)["city"]["name"] == "o1"}")
+"##;
+
+#[test]
+fn test_a_projected_record_reprojects_its_nullable_records() {
+    let out = run(NESTED_PROJECTION_SRC);
+    assert!(out.iter().all(|l| !l.contains("false") && !l.contains("[object]") && l != "bad"), "{out:?}");
+    assert_eq!(run_rc_exact(NESTED_PROJECTION_SRC), out);
+    if let Some(checked) = run_asan_case_full(NESTED_PROJECTION_SRC, None, true, true, true) {
+        assert_eq!(checked, out);
+    }
+}
