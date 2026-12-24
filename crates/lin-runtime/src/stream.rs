@@ -199,9 +199,9 @@ unsafe fn stream_arg_error(s: *const u8) -> Option<String> {
             let map = tv.payload as *const crate::map::LinMap;
             if map.is_null() { return None; }
             let get_str = |key: &str| -> Option<String> {
-                let borrowed = crate::map::lin_map_get_bytes(map, key.as_ptr(), key.len() as u32);
-                if borrowed.is_null() || (*borrowed).tag != crate::tagged::TAG_STR { return None; }
-                let sp = (*borrowed).payload as *const LinString;
+                let borrowed = crate::map::map_value_bytes(map, key.as_ptr(), key.len() as u32)
+                    .filter(|v| v.tag == crate::tagged::TAG_STR)?;
+                let sp = borrowed.payload as *const LinString;
                 let slice = std::slice::from_raw_parts((*sp).data.as_ptr(), (*sp).len as usize);
                 std::str::from_utf8(slice).ok().map(|x| x.to_string())
             };
@@ -2693,7 +2693,7 @@ fn padded_len(size: usize) -> usize {
 /// Returned value is independently owned (release with `lin_tagged_release`). Leak-clean: each
 /// `lin_object_set` retains its own key/value, so the local +1 from each `make_string` is released.
 /// Build a `TarHeader` map and return the raw `LinMap*` (not wrapped in `alloc_tagged`).
-/// Used by `lin_tar_header` — the stdlib wrapper's codegen calls `lin_map_get` directly on
+/// Used by `lin_tar_header` — the stdlib wrapper's codegen calls `lin_map_get_into` directly on
 /// the return value (Phase 2: non-sealed objects are now backed by LinMap).
 unsafe fn make_meta_object_unboxed(meta: &TarEntryMeta) -> *mut u8 {
     use crate::map::{lin_map_alloc, map_store};
@@ -3340,7 +3340,7 @@ pub unsafe extern "C" fn lin_tar_header(e: *const u8) -> *mut u8 {
     use crate::tagged::TAG_TAR_ENTRY;
     if e.is_null() {
         // Return a minimal empty map rather than an error-tagged value, since the caller
-        // will immediately call lin_map_get on the result (Phase 2: non-sealed objects = LinMap).
+        // will immediately call lin_map_get_into on the result (Phase 2: non-sealed objects = LinMap).
         let map = crate::map::lin_map_alloc(0, 0);
         return map as *mut u8;
     }
@@ -5052,9 +5052,8 @@ mod tests {
             unsafe extern "C-unwind" fn body(_env: *mut u8, meta: *mut u8, data: *mut u8) -> *mut u8 {
                 // Record the entry name from the meta map.
                 let map = crate::tagged::lin_unbox_ptr(meta) as *const crate::map::LinMap;
-                let v = crate::map::lin_map_get_bytes(map, b"name".as_ptr(), 4);
-                if !v.is_null() {
-                    let name_s = crate::fs::resolve_lin_str(v as *const u8).unwrap_or_default();
+                if let Some(v) = crate::map::map_value_bytes(map, b"name".as_ptr(), 4) {
+                    let name_s = crate::fs::resolve_lin_str(&v as *const _ as *const u8).unwrap_or_default();
                     SEEN_NAMES.with(|s| s.borrow_mut().push(name_s.clone()));
                     // Drain entry "big.bin" fully; ignore everything else (proves skip-undrained).
                     if name_s == "big.bin" {
@@ -5123,10 +5122,10 @@ mod tests {
                 match pull_tagged(unwrap_stream(m)) {
                     TaggedOutcome::Item(item) => {
                         let map = crate::tagged::lin_unbox_ptr(item) as *const crate::map::LinMap;
-                        let vn = crate::map::lin_map_get_bytes(map, b"name".as_ptr(), 4);
-                        names.push(crate::fs::resolve_lin_str(vn as *const u8).unwrap());
-                        let vs = crate::map::lin_map_get_bytes(map, b"size".as_ptr(), 4);
-                        sizes.push((*vs).payload as i64);
+                        let vn = crate::map::map_value_bytes(map, b"name".as_ptr(), 4).unwrap();
+                        names.push(crate::fs::resolve_lin_str(&vn as *const _ as *const u8).unwrap());
+                        let vs = crate::map::map_value_bytes(map, b"size".as_ptr(), 4).unwrap();
+                        sizes.push(vs.payload as i64);
                         crate::tagged::lin_tagged_release(item);
                     }
                     TaggedOutcome::Eof => break,
@@ -5160,8 +5159,8 @@ mod tests {
                 match pull_tagged(unwrap_stream(fs)) {
                     TaggedOutcome::Item(item) => {
                         let map = crate::tagged::lin_unbox_ptr(item) as *const crate::map::LinMap;
-                        let vd = crate::map::lin_map_get_bytes(map, b"data".as_ptr(), 4);
-                        let a = (*vd).payload as *const crate::array::LinArray;
+                        let vd = crate::map::map_value_bytes(map, b"data".as_ptr(), 4).unwrap();
+                        let a = vd.payload as *const crate::array::LinArray;
                         let n = crate::array::lin_array_length(a) as usize;
                         let d = (*a).data as *const u8;
                         bodies.push(std::slice::from_raw_parts(d, n).to_vec());
@@ -5218,11 +5217,10 @@ mod tests {
     unsafe fn header_name(h: *mut u8) -> String {
         let map = h as *const crate::map::LinMap;
         let k = crate::fs::make_string("name");
-        let v = crate::map::lin_map_get(map, k);
+        let v = crate::map::map_value(map, k);
         crate::string::lin_string_release(k);
-        if v.is_null() { return String::new(); }
-        // v is a *const TaggedVal (TAG_STR, LinString*); resolve_lin_str accepts TaggedVal*.
-        crate::fs::resolve_lin_str(v as *const u8).unwrap_or_default()
+        // resolve_lin_str accepts a TaggedVal* (TAG_STR, LinString*).
+        v.and_then(|v| crate::fs::resolve_lin_str(&v as *const _ as *const u8)).unwrap_or_default()
     }
 
     /// Read the `size` field from a `lin_tar_header` result map as i64.
@@ -5230,10 +5228,9 @@ mod tests {
     unsafe fn header_size(h: *mut u8) -> i64 {
         let map = h as *const crate::map::LinMap;
         let k = crate::fs::make_string("size");
-        let v = crate::map::lin_map_get(map, k);
+        let v = crate::map::map_value(map, k);
         crate::string::lin_string_release(k);
-        if v.is_null() { return 0; }
-        (*v).payload as i64
+        v.map_or(0, |v| v.payload as i64)
     }
 
     /// Release a `lin_tar_header` result (a raw `LinMap*`, not a TaggedVal box).
@@ -5614,7 +5611,7 @@ mod tests {
     /// Drive `lin_stream_csv_records` over `csv_bytes` and return every row as a
     /// `Vec<(String,String)>` of (key,value) pairs (in insertion order of the header).
     unsafe fn csv_records_to_vec(csv_bytes: &[u8]) -> Vec<Vec<(String, String)>> {
-        use crate::map::lin_map_get_bytes;
+        use crate::map::map_value_bytes;
         use crate::tagged::{lin_get_tag, lin_unbox_ptr, TAG_MAP, TAG_STR};
 
         // Build a byte-stream source backed by the slice.
@@ -5668,13 +5665,13 @@ mod tests {
             let map = lin_unbox_ptr(*row_ptr) as *const crate::map::LinMap;
             let mut pairs: Vec<(String, String)> = Vec::new();
             for key in &header {
-                let tv = lin_map_get_bytes(map, key.as_ptr(), key.len() as u32);
-                let val = if tv.is_null() || (*tv).tag != TAG_STR {
-                    String::new()
-                } else {
-                    let s = (*tv).payload as *const crate::string::LinString;
+                let tv = map_value_bytes(map, key.as_ptr(), key.len() as u32).filter(|tv| tv.tag == TAG_STR);
+                let val = if let Some(tv) = tv {
+                    let s = tv.payload as *const crate::string::LinString;
                     let b = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
                     String::from_utf8_lossy(b).into_owned()
+                } else {
+                    String::new()
                 };
                 pairs.push((key.clone(), val));
             }

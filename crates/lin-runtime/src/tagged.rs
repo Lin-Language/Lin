@@ -276,7 +276,7 @@ pub unsafe extern "C" fn lin_box_record(p: *mut u8) -> *mut u8 {
 
 /// Stage 6a: read one field from a union-typed TaggedVal box by name, returning an OWNED +1
 /// `TaggedVal*` (null = field missing or null source). Handles TAG_MAP and TAG_RECORD:
-///   - TAG_MAP → `lin_map_get` (borrowed interior) → `lin_tagged_clone` → owned +1.
+///   - TAG_MAP → `lin_map_get_into` (borrowed interior) → `lin_tagged_clone` → owned +1.
 ///   - TAG_RECORD → `lin_record_get_field` (already owned +1).
 ///   - anything else (null, scalar, array, …) → null.
 ///
@@ -298,9 +298,9 @@ pub unsafe extern "C" fn lin_union_get_field(tv: *const u8, key: *const crate::s
             if map.is_null() {
                 return std::ptr::null_mut();
             }
-            // lin_map_get returns a BORROWED interior pointer; clone it into an OWNED box.
-            let borrowed = crate::map::lin_map_get(map, key);
-            lin_tagged_clone(borrowed as *const u8)
+            // The value is BORROWED; clone it into an OWNED box.
+            let borrowed = crate::map::map_value(map, key);
+            lin_tagged_clone(borrowed.as_ref().map_or(std::ptr::null(), |v| v as *const TaggedVal as *const u8))
         }
         TAG_RECORD => {
             let sealed = payload as *const u8;
@@ -1917,9 +1917,8 @@ pub unsafe extern "C" fn lin_value_field_is_str(
     match (*tv).tag {
         TAG_MAP => {
             let map = (*tv).payload as *const crate::map::LinMap;
-            let v = crate::map::lin_map_get(map, key);
-            if v.is_null() || (*v).tag != TAG_STR { return 0; }
-            let s = (*v).payload as *const crate::string::LinString;
+            let Some(v) = crate::map::map_value(map, key).filter(|v| v.tag == TAG_STR) else { return 0 };
+            let s = v.payload as *const crate::string::LinString;
             (!s.is_null() && std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize) == lit_bytes) as u8
         }
         TAG_RECORD => {
@@ -2396,11 +2395,11 @@ pub unsafe extern "C-unwind" fn lin_union_get_int(tv: *const u8, idx: i64) -> *m
             }
             let borrowed = if (*map).key_kind == crate::map::KEY_KIND_STRING {
                 let s = idx.to_string();
-                crate::map::lin_map_get_bytes(map, s.as_ptr(), s.len() as u32)
+                crate::map::map_value_bytes(map, s.as_ptr(), s.len() as u32)
             } else {
-                crate::map::lin_map_get_int(map, idx)
+                crate::map::map_value_int(map, idx)
             };
-            lin_tagged_clone(borrowed as *const u8)
+            lin_tagged_clone(borrowed.as_ref().map_or(std::ptr::null(), |v| v as *const TaggedVal as *const u8))
         }
         TAG_RECORD => {
             let sealed = payload as *const u8;
@@ -2453,13 +2452,13 @@ pub(crate) unsafe fn string_map_shape(tagged: *const u8, exclude_error: bool) ->
             if !exclude_error {
                 return true;
             }
-            let t = crate::map::lin_map_get_bytes(map, b"type".as_ptr(), 4);
-            if t.is_null() || (*t).tag != TAG_STR {
+            let t = crate::map::map_value_bytes(map, b"type".as_ptr(), 4).filter(|t| t.tag == TAG_STR);
+            let Some(t) = t else {
                 return true;
-            }
-            let s = &*((*t).payload as *const crate::string::LinString);
-            let m = crate::map::lin_map_get_bytes(map, b"message".as_ptr(), 7);
-            !(s.as_str() == "error" && !m.is_null())
+            };
+            let s = &*(t.payload as *const crate::string::LinString);
+            let m = crate::map::map_value_bytes(map, b"message".as_ptr(), 7);
+            !(s.as_str() == "error" && m.is_some())
         }
         TAG_RECORD => {
             if !exclude_error {

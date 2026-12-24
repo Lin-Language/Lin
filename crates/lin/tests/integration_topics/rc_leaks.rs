@@ -12922,3 +12922,82 @@ print("done ${xs[0]}")
         "sort_fault",
     );
 }
+
+/// A fold takes a reference of its own to a seed the function goes on using.
+#[test]
+fn test_a_fold_leaves_the_seed_it_starts_from() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce } from "std/iter"
+type R = { "n": Int64, "name": String }
+val go = (): Null =>
+  var v0: R = { "n": 0, "name": "s ${1}" }
+  v0 = { ...v0, "n": v0["n"] + 1 }
+  val v1 = range(0, 1).reduce(v0, (acc: R, t): R => { ...acc, "n": acc["n"] + 1 })
+  print("${v0} ${v1}")
+go()
+"#;
+    let expected = vec![r#"{"n": 1, "name": "s 1"} {"n": 2, "name": "s 1"}"#];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// The same for every shape of accumulator and seed, also under AddressSanitizer with leak detection.
+#[test]
+fn test_fold_seeds_of_every_shape_survive_the_fold() {
+    let src = include_str!("../reduce_seed/reduce-seed.test.lin");
+    let out = run(src);
+    assert!(out.iter().any(|l| l.contains("8 passed")), "{out:?}");
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert!(out.iter().any(|l| l.contains("8 passed")), "{out:?}");
+    }
+}
+
+#[test]
+fn test_destructuring_a_record_field_held_as_a_map_does_not_leak() {
+    for bind in ["val { g } = h", "val { g, ...rest } = h"] {
+        assert_no_per_call_leak(
+            |n| {
+                format!(
+                    r#"import {{ for, range }} from "std/iter"
+type S = {{ "k": "a", "v": Int32, "one": S | String | Null }}
+type H = {{ "g": S }}
+val once = (): Null =>
+  val leaf: S = {{ "k": "a", "v": 5, "one": null }}
+  val h: H = {{ "g": leaf }}
+  {bind}
+  if g["v"] != 5 then once()
+  return null
+range(0, {n}).for(i => once())
+"#
+                )
+            },
+            "destructured_map_record",
+        );
+    }
+}
+
+#[test]
+fn test_destructuring_a_sum_field_does_not_leak() {
+    for (ty, shape) in [("S", "{ \"g\": S }"), ("S | Null", "{ \"g\": S | Null }")] {
+        assert_no_per_call_leak(
+            |n| {
+                format!(
+                    r#"import {{ for, range }} from "std/iter"
+type A = {{ "k": "a", "v": Int32 }}
+type B = {{ "k": "b", "l": S | Null }}
+type S = A | B
+val once = (): Null =>
+  val made: {ty} = {{ "k": "a", "v": 5 }}
+  val h: {shape} = {{ "g": made }}
+  val {{ g }} = h
+  return null
+range(0, {n}).for(i => once())
+"#
+                )
+            },
+            "destructured_sum",
+        );
+    }
+}
