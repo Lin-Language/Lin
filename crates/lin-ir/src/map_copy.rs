@@ -55,6 +55,29 @@ pub fn sum_relayout(from: &Type, to: &Type) -> bool {
     Type::sum_type_or_null(&from) && Type::sum_type_or_null(&to) && !Type::same_sum_tags(&from, &to)
 }
 
+/// Whether a tuple of `from` has to be made again to be a `to`: it holds records that `to` lays out
+/// differently, which would otherwise be copied afresh by every read.
+pub fn tuple_relayout(from: &Type, to: &Type) -> bool {
+    let (Type::FixedArray(from), Type::FixedArray(to)) = (from, to) else { return false };
+    from.len() == to.len() && from.iter().zip(to).any(|(from, to)| tuple_element_relayout(from, to))
+}
+
+pub fn tuple_element_relayout(from: &Type, to: &Type) -> bool {
+    fn present(t: &Type) -> &Type {
+        match t {
+            Type::Union(arms) if arms.len() == 2 && arms.contains(&Type::Null) => {
+                arms.iter().find(|a| **a != Type::Null).unwrap_or(t)
+            }
+            _ => t,
+        }
+    }
+    let (from, to) = (present(from), present(to));
+    match (Type::sealed_fields(from), Type::sealed_fields(to)) {
+        (Some(from), Some(to)) => !Type::same_layout(from, to),
+        _ => tuple_relayout(from, to),
+    }
+}
+
 /// The element sum of `to`, when a list of `from`'s elements has to be made again to be a `to`.
 pub fn sum_list_relayout<'a>(from: &Type, to: &'a Type) -> Option<&'a Type> {
     match (from, to) {

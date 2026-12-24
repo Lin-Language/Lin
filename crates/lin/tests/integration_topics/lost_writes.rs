@@ -1122,3 +1122,31 @@ fn a_concat_bound_to_a_list_of_other_field_types_leaves_the_source() {
         }
     }
 }
+
+#[test]
+fn a_tuple_bound_to_a_tuple_of_other_record_types_is_a_copy_that_takes_writes() {
+    let types = [
+        "type R = { \"n\": Int32 }\ntype W = { \"n\": Int32, \"s\": String }\nval a: W = { \"n\": 1, \"s\": \"s\" }",
+        "type R = { \"n\": Int32 | String, \"l\": Int32[] }\ntype W = { \"s\": String, \"l\": Int32[], \"n\": Int32 }\nval a: W = { \"n\": 1, \"l\": [1], \"s\": \"s\" }",
+    ];
+    let binds = [
+        "val v: [W, Int32] = [a, 2]\nval u: [R, Int32] = v",
+        "val u: [R, Int32] = [a, 2]",
+        "val f = (): [W, Int32] => [a, 2]\nval u: [R, Int32] = f()",
+        "val v: [W | Null, Int32] = [a, 2]\nval u: [R | Null, Int32] = v",
+        "val v: [[W, Int32], Int32] = [[a, 2], 3]\nval n: [[R, Int32], Int32] = v\nval u = n[0]",
+    ];
+    for (types, bind) in types.iter().flat_map(|types| binds.iter().map(move |bind| (types, bind))) {
+        let program = format!(
+            "import {{ print }} from \"std/io\"\n{types}\n{bind}\nval h = u[0]\nif h is R then h[\"n\"] = 9\nval g = u[0]\nif g is R then print(\"${{g[\"n\"]}} ${{a[\"n\"]}}\")\n"
+        );
+        assert_eq!(run(&program), vec!["9 1"], "{program}");
+    }
+}
+
+#[test]
+fn a_write_into_a_record_inside_a_tuple_passed_as_a_narrower_tuple_is_refused() {
+    let program = "import { print } from \"std/io\"\ntype R = { \"n\": Int32 }\ntype W = { \"n\": Int32, \"s\": String }\nval w = (p: [R, Int32]): Null =>\n  p[0][\"n\"] = 9\n  return null\nval v: [W, Int32] = [{ \"n\": 1, \"s\": \"s\" }, 2]\nw(v)\nprint(v[0][\"n\"])\n";
+    let (ok, errors) = check(program);
+    assert!(!ok && errors.contains("that write would not reach `v`"), "{errors}");
+}

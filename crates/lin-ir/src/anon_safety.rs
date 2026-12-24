@@ -221,7 +221,7 @@ pub fn conversion_copies(from: &Type, to: &Type) -> bool {
 
 fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     use crate::lower::ConvKind;
-    if Type::same_child_storage(from, to) || !matches!(from, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::Map { .. } | Type::TypeVar(_)) {
+    if Type::same_child_storage(from, to) || !matches!(from, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::TypeVar(_)) {
         return false;
     }
     let (f, t) = (unfolded(&non_null(from)), unfolded(&non_null(to)));
@@ -234,7 +234,7 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     if same_shape(&f, &t) || same_shape(&t, &f) {
         return false;
     }
-    if crate::map_copy::map_record_copy(&f, &t).is_some() {
+    if crate::map_copy::map_record_copy(&f, &t).is_some() || crate::map_copy::tuple_relayout(&f, &t) {
         return true;
     }
     // A record put into a union is that record unless the union has to copy it.

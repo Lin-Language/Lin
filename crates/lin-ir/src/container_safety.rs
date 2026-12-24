@@ -736,7 +736,7 @@ impl<'a> Pass<'a> {
     /// An argument that the call converts to a copy of the caller's record, handed to a function that
     /// writes through the parameter: the write would land on the copy.
     fn check_copy_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
-        let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::Map { .. } | Type::TypeVar(_) | Type::Function { .. });
+        let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::TypeVar(_) | Type::Function { .. });
         if !aggregate(&arg.ty()) {
             return;
         }
