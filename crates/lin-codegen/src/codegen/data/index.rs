@@ -2305,6 +2305,27 @@ impl<'ctx> Codegen<'ctx> {
         let mrg = self.context.append_basic_block(llvm_fn, "set_mrg");
         self.builder.conditional_branch(is_map, map_b, obj_b);
         self.builder.position_at_end(map_b);
+        // A record held as a map checks the value against the field's declared type and stores it itself.
+        if is_json_dynamic {
+            let (boxed, fresh) = self.map_literal_value_tagged_repr(value, val_ty, &Type::TypeVar(u32::MAX), val_repr, llvm_fn);
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let store = self.get_or_declare_fn("lin_record_store", i8t.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+            let stored = self.builder.call(store, &[container.into(), key_str.into(), boxed.into()], "record_store")
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            if fresh {
+                self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+            }
+            let declared_b = self.context.append_basic_block(llvm_fn, "set_declared");
+            let plain_b = self.context.append_basic_block(llvm_fn, "set_plain");
+            let is_stored = self.builder.int_compare(IntPredicate::NE, stored, i8t.const_zero(), "set_stored");
+            self.builder.conditional_branch(is_stored, declared_b, plain_b);
+            self.builder.position_at_end(declared_b);
+            if owns_value {
+                self.emit_release(value, val_ty);
+            }
+            self.builder.unconditional_branch(mrg);
+            self.builder.position_at_end(plain_b);
+        }
         // A raw sum node needs its repr to be boxed. Anything else takes the fail-safe boxed repr, which
         // never keep-packs.
         if val_repr.sumnode_sum_ty().is_some() || val_repr.nullable_sumnode_sum_ty().is_some() {

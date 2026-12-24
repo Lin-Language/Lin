@@ -169,7 +169,7 @@ fn index_key_mentions(key: &IndexKey, name: &str) -> bool {
 /// narrowing: we only narrow when the assigned value type is NON-null (strictly more specific than
 /// the nullable map-read type `V | Null`). Conservative — anything we can't prove non-null is
 /// treated as possibly-null and not narrowed.
-fn type_mentions_null(ty: &Type) -> bool {
+pub(super) fn type_mentions_null(ty: &Type) -> bool {
     match ty {
         Type::Null => true,
         Type::Union(variants) => variants.iter().any(|t| matches!(t, Type::Null)),
@@ -571,6 +571,97 @@ impl Checker {
         }
     }
 
+    /// Converts the tuples a value yields to its declared list, at each branch: the join of the
+    /// branches would hide that they are tuples. True if there was one.
+    pub(super) fn tuple_tails_as_list(&mut self, value: &mut TypedExpr, declared: &Type) -> bool {
+        let slot = self.resolve_named_body(declared).unwrap_or_else(|| declared.clone());
+        let is_list = matches!(slot, Type::Array(_));
+        match value {
+            TypedExpr::If { then_br, else_br, result_type, .. } => {
+                let changed = self.tuple_tails_as_list(then_br, declared) | self.tuple_tails_as_list(else_br, declared);
+                if changed && is_list && self.types_compatible(&then_br.ty(), &slot) && self.types_compatible(&else_br.ty(), &slot) {
+                    *result_type = slot;
+                }
+                changed
+            }
+            TypedExpr::Match { arms, result_type, .. } => {
+                let mut changed = false;
+                for arm in arms.iter_mut() {
+                    changed |= self.tuple_tails_as_list(&mut arm.body, declared);
+                }
+                if changed && is_list && arms.iter().all(|arm| self.types_compatible(&arm.body.ty(), &slot)) {
+                    *result_type = slot;
+                }
+                changed
+            }
+            TypedExpr::Block { expr, ty, .. } => {
+                let changed = self.tuple_tails_as_list(expr, declared);
+                if changed {
+                    *ty = expr.ty();
+                }
+                changed
+            }
+            leaf => {
+                let from = leaf.ty();
+                let Some(list) = crate::compat::list_slot_for(&from, &slot).cloned() else { return false };
+                let span = leaf.span();
+                if self.types_compatible(&from, &list) {
+                    let value = std::mem::replace(leaf, TypedExpr::NullLit(span));
+                    *leaf = TypedExpr::Coerce { expr: Box::new(value), from, to: list, span };
+                } else if let Some(copy) = self.copy_tuple_into_list(leaf, &slot) {
+                    *leaf = copy;
+                } else {
+                    return false;
+                }
+                true
+            }
+        }
+    }
+
+    /// Whether each of a tuple's elements may be stored as an `element`. Compared as tuples, which
+    /// refuses an `AnyVal` where a type is required (ADR-009).
+    fn elements_assignable(&self, elements: &[Type], element: &Type) -> bool {
+        let one = |t: &Type| Type::FixedArray(vec![t.clone()]);
+        elements.iter().all(|e| self.types_compatible(&one(e), &one(element)))
+    }
+
+    /// A tuple stored under a wider list type, as the list literal of its elements (spec 5.3):
+    /// each is stored as an assignment of it would be.
+    fn copy_tuple_into_list(&mut self, value: &TypedExpr, expected: &Type) -> Option<TypedExpr> {
+        let from = value.ty();
+        let Type::FixedArray(elements) = self.resolve_named_body(&from).unwrap_or_else(|| from.clone()) else { return None };
+        let list = match self.resolve_named_body(expected).unwrap_or_else(|| expected.clone()) {
+            list @ Type::Array(_) => list,
+            Type::Union(members) => members
+                .iter()
+                .map(|m| self.resolve_named_body(m).unwrap_or_else(|| m.clone()))
+                .find(|m| matches!(m, Type::Array(element) if self.elements_assignable(&elements, element)))?,
+            _ => return None,
+        };
+        let Type::Array(element) = &list else { return None };
+        if !self.elements_assignable(&elements, element) {
+            return None;
+        }
+        let span = value.span();
+        let slot = self.env.define_at(format!("tuple copy {}", self.env.next_slot()), from.clone(), false, None);
+        let items = elements
+            .into_iter()
+            .enumerate()
+            .map(|(i, result_type)| TypedExpr::Index {
+                object: Box::new(TypedExpr::LocalGet { slot, ty: from.clone(), span }),
+                key: Box::new(TypedExpr::IntLit(i as i64, Type::Int32, span)),
+                result_type,
+                span,
+            })
+            .collect();
+        Some(TypedExpr::Block {
+            stmts: vec![TypedStmt::Val { slot, name: None, value: value.clone(), ty: from, annotated: false, span }],
+            expr: Box::new(TypedExpr::MakeArray { elements: items, spreads: Vec::new(), ty: list.clone(), span }),
+            ty: list,
+            span,
+        })
+    }
+
     /// `value` (an `AnyVal`) converted to `target` after checking all of it.
     pub(super) fn shape_checked(&mut self, value: TypedExpr, target: &Type) -> Result<TypedExpr, Diagnostic> {
         let span = value.span();
@@ -841,41 +932,21 @@ impl Checker {
         if members.contains(tested) {
             return None;
         }
-        let mut same = members.iter().filter(|m| self.same_spelled_out(m, tested, &mut Vec::new()));
+        let mut same = members.iter().filter(|m| self.same_spelled_out(m, tested));
         let found = same.next()?;
         same.next().is_none().then(|| found.clone())
     }
 
-    /// Whether `a` and `b` are one type once their aliases are written out. An alias met again is
-    /// taken to agree.
-    pub(crate) fn same_spelled_out(&self, a: &Type, b: &Type, seen: &mut Vec<String>) -> bool {
+    /// Whether `a` and `b` are one type once their aliases are written out.
+    pub(crate) fn same_spelled_out(&self, a: &Type, b: &Type) -> bool {
         if a == b {
             return true;
         }
-        match (a, b) {
-            (Type::Named(n), other) | (other, Type::Named(n)) => {
-                if seen.contains(n) {
-                    return true;
-                }
-                seen.push(n.clone());
-                let same = self.expand_alias_record(n).is_some_and(|body| self.same_spelled_out(&body, other, seen));
-                seen.pop();
-                same
-            }
-            (Type::Array(x), Type::Array(y)) => self.same_spelled_out(x, y, seen),
-            (Type::FixedArray(xs), Type::FixedArray(ys)) => {
-                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| self.same_spelled_out(x, y, seen))
-            }
-            (Type::Map { value: x, .. }, Type::Map { value: y, .. }) => self.same_spelled_out(x, y, seen),
-            (Type::Object { fields: xs, .. }, Type::Object { fields: ys, .. }) => {
-                xs.len() == ys.len() && xs.iter().all(|(k, x)| ys.get(k).is_some_and(|y| self.same_spelled_out(x, y, seen)))
-            }
-            (Type::Union(_), _) | (_, Type::Union(_)) => {
-                let (xs, ys) = (self.flat_union_members(a), self.flat_union_members(b));
-                xs.len() == ys.len() && xs.iter().all(|x| ys.iter().any(|y| self.same_spelled_out(x, y, seen)))
-            }
-            _ => false,
-        }
+        let mut named_defs = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        crate::checker::call::collect_named_defs(&self.env, a, &mut seen, &mut named_defs);
+        crate::checker::call::collect_named_defs(&self.env, b, &mut seen, &mut named_defs);
+        crate::exhaustiveness::same_type(a, b, &named_defs)
     }
 
     /// Check the proven variable `expr` against `target` with the variable narrowed to `proven` for
@@ -1267,8 +1338,8 @@ impl Checker {
             let plain_count = elements.iter().filter(|e| matches!(e, ArrayElement::Expr(_))).count();
             if let Some(member) = variants
                 .iter()
+                .map(|v| self.written_out(v.clone()))
                 .find(|v| matches!(v, Type::FixedArray(ts) if ts.len() == plain_count))
-                .cloned()
             {
                 return self.check_expr(expr, &member);
             }
@@ -1393,8 +1464,10 @@ impl Checker {
             let typed_elements = typed_elements?;
             // The lowerer packs a tuple whose positions share one numeric type, so a position must
             // carry its declared type where that is numeric, generic, or looser than a numeric
-            // element. A discriminated-union position keeps it too: it is stored as the union's
-            // node, which every read of the slot shares.
+            // element. A union position keeps it too: the slot holds any of its members, and a
+            // discriminated one is stored as the union's node, which every read shares. A
+            // self-referencing record position keeps its name, so that an element of another layout
+            // is converted on the way in.
             let types: Vec<Type> = typed_elements
                 .iter()
                 .zip(expected_elems.iter())
@@ -1404,6 +1477,8 @@ impl Checker {
                         t => {
                             t.is_flat_scalar()
                                 || e.ty().is_flat_scalar()
+                                || t.is_self_referencing_record()
+                                || matches!(self.expand_named_aliases(t), Type::Union(_))
                                 || Type::sum_type_or_null(&self.expand_named_aliases(t))
                         }
                     };
@@ -1763,6 +1838,13 @@ impl Checker {
 
         // A record literal is exact: a field it omits is absent (ADR-021).
         if !self.expr_types_compatible(expr, &actual_ty, expected) {
+            let mut copied = inferred.clone();
+            if self.tuple_tails_as_list(&mut copied, expected)
+                && !self.function_value_crosses_anyval(expr, &actual_ty, expected)
+                && self.types_compatible(&copied.ty(), expected)
+            {
+                return Ok(copied);
+            }
             let mut msg = format!("Expected type {}, got {}", expected, actual_ty);
             if let Some(breakdown) = self.explain_mismatch_from(&actual_ty, expected, Self::is_exact_record_literal(expr)) {
                 msg.push_str(&breakdown);
@@ -3062,7 +3144,7 @@ impl Checker {
             return None;
         }
         let wanted = self.flat_union_members(tested);
-        let names = |m: &Type, w: &Type| self.same_spelled_out(m, w, &mut Vec::new());
+        let names = |m: &Type, w: &Type| self.same_spelled_out(m, w);
         if wanted.len() < 2 || !wanted.iter().all(|w| members.iter().any(|m| names(m, w))) {
             return None;
         }
@@ -5310,7 +5392,7 @@ impl Checker {
         // → the parent record is not sealed, triggering an unnecessary map allocation.
         let use_want = !self.mentions_shape_var(want)
             && self.types_compatible(&typed_val.ty(), want)
-            && (Type::sum_type_eligible(want)
+            && (Type::sum_type_or_null(want)
                 // Stage 7 / D2: a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...) is a
                 // 16-byte `TaggedVal` in the expected layout, so the literal records the
                 // EXPECTED field type too: a `true` for a `Boolean | Null` field must not make
@@ -5875,6 +5957,7 @@ impl Checker {
             let w_ty = typed_obj.ty();
             let v_ty = typed_value.ty();
             self.drop_facts_hit_by_write(&w_ty, w_key.as_deref(), &v_ty, span);
+            self.end_anyval_narrowings_hit_by_write(&w_ty, w_key.as_deref(), &v_ty, span);
         }
         if let (Some(base), Some(k)) = (place_path_of_expr(object), index_key_of_expr(key)) {
             let path = PlacePath::Index(Box::new(base), k);

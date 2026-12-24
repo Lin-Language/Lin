@@ -127,7 +127,7 @@ impl Checker {
     fn refine_value(&self, member_field: &Type, target_field: &Type, prefix: &mut Vec<String>, facts: &mut Vec<(Vec<String>, Type)>, depth: usize) -> Refined {
         let (r, t) = (self.resolved(member_field), self.resolved(target_field));
         // A recursive type is spelled by its name in one place and written out in another.
-        let same = |a: &Type, b: &Type| self.same_spelled_out(a, b, &mut Vec::new());
+        let same = |a: &Type, b: &Type| self.same_spelled_out(a, b);
         if same(&r, &t) {
             return Refined::Holds;
         }
@@ -385,6 +385,11 @@ impl Checker {
     /// span and the cause, so the error that follows can name the write or call.
     pub(crate) fn note_dropped_whole_use(&mut self, name: &str, span: Span, current: &Type, expected: &Type) {
         let Some(slot) = self.env.lookup(name).map(|i| i.slot) else { return };
+        if let Some(cause) = self.anyval_ended.get(&slot) {
+            if current.is_any_val() && !expected.is_any_val() && !expected.contains_type_var() {
+                self.dropped_reads.push((span, *cause));
+            }
+        }
         let Some(group) = self.index_narrowings.iter().rev().filter_map(|n| n.group).find(|g| {
             let v = &self.same_record_views[*g];
             v.name == name && v.slot == slot

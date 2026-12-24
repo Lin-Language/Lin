@@ -327,6 +327,9 @@ pub(crate) unsafe fn clone_array(src: *const LinArray) -> *mut LinArray {
     }
     (*dst).len = len;
     crate::shape::copy_list_shape(dst, src);
+    if (*src)._pad3[2] & crate::array::FIXED_LENGTH != 0 {
+        crate::array::fix_length(dst);
+    }
     dst
 }
 

@@ -226,9 +226,11 @@ pub(crate) fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
                 Type::Union(flat)
             }
         }
-        Type::Object { fields, sealed, .. } => {
+        Type::Object { fields, sealed, name } => {
             let substituted: indexmap::IndexMap<String, Type> =
                 fields.iter().map(|(k, v)| (k.clone(), subst_type(v, subs))).collect();
+            // A record the substitution leaves alone is still the declared one.
+            let name = if substituted == *fields { name.clone() } else { None };
             // A literal type left unsealed because a field was a hidden record parameter is the packed
             // record once the parameter has its instance.
             let hidden = |f: &Type| match f {
@@ -238,7 +240,7 @@ pub(crate) fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
             if !*sealed && fields.values().any(hidden) {
                 Type::object_sealing(substituted)
             } else {
-                Type::Object { fields: substituted, sealed: *sealed, name: None }
+                Type::Object { fields: substituted, sealed: *sealed, name }
             }
         }
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
@@ -333,11 +335,12 @@ fn erase_nonconcrete_typevars(ty: &Type) -> Type {
             Type::FixedArray(ts.iter().map(erase_nonconcrete_typevars).collect())
         }
         Type::Union(ts) => Type::Union(ts.iter().map(erase_nonconcrete_typevars).collect()),
-        Type::Object { fields, sealed, .. } => Type::Object {
-            fields: fields.iter().map(|(k, v)| (k.clone(), erase_nonconcrete_typevars(v))).collect(),
-            sealed: *sealed,
-            name: None,
-        },
+        Type::Object { fields, sealed, name } => {
+            let erased: indexmap::IndexMap<String, Type> =
+                fields.iter().map(|(k, v)| (k.clone(), erase_nonconcrete_typevars(v))).collect();
+            let name = if erased == *fields { name.clone() } else { None };
+            Type::Object { fields: erased, sealed: *sealed, name }
+        }
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(erase_nonconcrete_typevars).collect(),
             ret: Box::new(erase_nonconcrete_typevars(ret)),
@@ -3140,6 +3143,29 @@ fn rewrite_block(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     rewrite_expr(tail, state);
 }
 
+/// `value` converted to the list `slot` stores it as, when it is a tuple.
+pub(crate) fn tuple_as_list(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
+    let from = value.ty();
+    let list = lin_check::compat::list_slot_for(&from, slot)?.clone();
+    Some(TypedExpr::Coerce { expr: Box::new(value.clone()), from, to: list, span: value.span() })
+}
+
+/// A tuple the list functions put into their list becomes a list of its own, as a write of it would.
+fn copy_tuple_stored_by_library(origin: Option<&str>, name: &str, args: &mut [TypedExpr]) {
+    if origin != Some("std/array") {
+        return;
+    }
+    let item = match name {
+        "push" | "append" | "insertSorted" => 1,
+        "set" => 2,
+        _ => return,
+    };
+    let Some(Type::Array(elem)) = args.first().map(|a| a.ty()) else { return };
+    if let Some(list) = args.get(item).and_then(|value| tuple_as_list(value, &elem)) {
+        args[item] = list;
+    }
+}
+
 fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
     // A generic function named where the context fixes its type: the value of an assignment to an annotated
     // `var`, and the tail of a function whose return type is (an array of, a nullable) function type.
@@ -3324,6 +3350,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
             let generic_slot = if stream_source { None } else { callee_generic_slot };
             if let Some(gslot) = generic_slot {
                 let g = &state.generics[&gslot];
+                copy_tuple_stored_by_library(g.origin.as_deref(), &g.name, args);
                 if let TypedExpr::Function { params, ret_type, body, .. } = &g.func {
                     let params = params.clone();
                     let ret_type = ret_type.clone();

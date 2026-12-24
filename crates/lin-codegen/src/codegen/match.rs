@@ -677,9 +677,7 @@ impl<'ctx> Codegen<'ctx> {
                     _ => false,
                 }
             }
-            (Type::Union(xs), Type::Union(ys)) => {
-                xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(p, q)| self.deep_layout_eq(p, q, assumed))
-            }
+            (Type::Union(_), Type::Union(_)) => Type::union_members_match(x, y, |p, q| self.deep_layout_eq(p, q, assumed)),
             (Type::Object { fields: fa, .. }, Type::Object { fields: fb, .. })
                 if Type::sealed_fields(x).is_some() && Type::sealed_fields(y).is_some() =>
             {
@@ -1201,10 +1199,8 @@ impl<'ctx> Codegen<'ctx> {
                 return f != t;
             }
         }
-        if let (Type::FixedArray(_), Type::Array(t)) = (from, to) {
-            if Self::is_flat_scalar(t) {
-                return true;
-            }
+        if let (Type::FixedArray(_), Type::Array(_)) = (from, to) {
+            return true;
         }
         match (Self::sealed_array_elem(from), Self::sealed_array_elem(to)) {
             (Some(f), Some(t)) => !Type::same_layout(f, t),
@@ -1277,6 +1273,12 @@ impl<'ctx> Codegen<'ctx> {
         // sealed Object is not `is_union_type` but DOES need a representation conversion.
         let from_sealed = Self::sealed_scalar_fields(from_ty).is_some();
         let to_sealed = Self::sealed_scalar_fields(to_ty).is_some();
+        // One record type, spelled differently: the same record, not a copy of it.
+        if let (Some(from), Some(to)) = (Self::sealed_scalar_fields(from_ty), Self::sealed_scalar_fields(to_ty)) {
+            if val.is_pointer_value() && Type::same_layout(from, to) && lin_ir::anon_safety::declared_alike(from_ty, to_ty) && self.deep_same_layout(from, to) {
+                return val;
+            }
+        }
         if to_sealed {
             // PROJECTION: a wider/AnyVal/unsealed/other-sealed source → a fresh sealed struct.
             // Non-mutating; the source keeps its own ownership (released by its own scope).
@@ -1394,8 +1396,12 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         if let (Type::FixedArray(elems), Type::Array(to_e)) = (from_ty, to_ty) {
-            if Self::is_flat_scalar(to_e) && val.is_pointer_value() {
-                return self.tuple_to_flat_array(val, elems, to_e);
+            if val.is_pointer_value() {
+                return if Self::is_flat_scalar(to_e) {
+                    self.tuple_to_flat_array(val, elems, to_e)
+                } else {
+                    self.tuple_to_list(val, elems, to_ty, to_e)
+                };
             }
         }
         // ── Sealed-record ARRAY boundaries (sealed-records Stage 3) ───────────────────────

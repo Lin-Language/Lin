@@ -809,7 +809,7 @@ impl Type {
                     match m {
                         Type::Null => {}
                         // #224: a `Named(sum) | Null` slot names a SUM, not a sealed record.
-                        Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; }
+                        Type::Named(n) if !Type::is_boxed_alias_name(n) => { has_named = true; }
                         _ => { only_named_or_null = false; break; }
                     }
                 }
@@ -934,6 +934,83 @@ impl Type {
         a.len() == b.len() && a.iter().all(|(k, ta)| b.get(k).is_some_and(|tb| ta.layout_eq(tb)))
     }
 
+    /// Whether two unions have members that pair off under `alike`. The order the members are written
+    /// in is no part of a layout, except in a sum, whose tags follow it.
+    ///
+    /// Partners are chosen without `alike`, which recurses, so that it runs once per member: asking it
+    /// about several candidates would double the work at every level of a nested type.
+    pub fn union_members_match(a: &Type, b: &Type, mut alike: impl FnMut(&Type, &Type) -> bool) -> bool {
+        let (Type::Union(xs), Type::Union(ys)) = (a, b) else { return false };
+        if xs.len() != ys.len() {
+            return false;
+        }
+        let mut taken = vec![false; ys.len()];
+        let mut partners = Vec::with_capacity(xs.len());
+        for (i, x) in xs.iter().enumerate() {
+            let mut candidates = (0..ys.len()).filter(|&j| !taken[j] && x.may_be_alike(&ys[j]));
+            let Some(first) = candidates.next() else { return false };
+            let others: Vec<usize> = candidates.collect();
+            let chosen = if others.is_empty() {
+                first
+            } else {
+                let key = x.order_free_hash();
+                std::iter::once(i)
+                    .filter(|&j| j == first || others.contains(&j))
+                    .chain(std::iter::once(first))
+                    .chain(others.iter().copied())
+                    .find(|&j| ys[j].order_free_hash() == key)
+                    .unwrap_or(first)
+            };
+            taken[chosen] = true;
+            partners.push(chosen);
+        }
+        let reordered = partners.iter().enumerate().any(|(i, &j)| i != j);
+        if reordered && (Type::sum_type_eligible(a) || Type::sum_type_eligible(b)) {
+            return false;
+        }
+        xs.iter().zip(partners).all(|(x, j)| alike(x, &ys[j]))
+    }
+
+    /// Whether two types are of one kind, records also of the same field names: what can be told of
+    /// two union members without looking inside them.
+    fn may_be_alike(&self, other: &Type) -> bool {
+        match (self, other) {
+            (Type::Named(_), _) | (_, Type::Named(_)) => true,
+            (Type::Object { fields: a, .. }, Type::Object { fields: b, .. }) => {
+                a.len() == b.len() && a.keys().all(|k| b.contains_key(k))
+            }
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
+    /// A hash that does not see the order of a union's members or of a record's fields.
+    fn order_free_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(self).hash(&mut hasher);
+        match self {
+            Type::Object { fields, .. } => {
+                let mut rows: Vec<(&String, u64)> = fields.iter().map(|(k, t)| (k, t.order_free_hash())).collect();
+                rows.sort_unstable();
+                rows.hash(&mut hasher);
+            }
+            Type::Union(members) => {
+                let mut rows: Vec<u64> = members.iter().map(Type::order_free_hash).collect();
+                rows.sort_unstable();
+                rows.hash(&mut hasher);
+            }
+            Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => {
+                t.order_free_hash().hash(&mut hasher)
+            }
+            Type::Map { key, value, .. } => (key.order_free_hash(), value.order_free_hash()).hash(&mut hasher),
+            Type::FixedArray(ts) => ts.iter().for_each(|t| t.order_free_hash().hash(&mut hasher)),
+            Type::Named(n) | Type::StrLit(n) => n.hash(&mut hasher),
+            Type::IntLit(n) => n.hash(&mut hasher),
+            _ => {}
+        }
+        hasher.finish()
+    }
+
     /// Structural equality that also respects physical layout: a nested object that is packed on one
     /// side and not on the other is NOT equal.
     pub fn layout_eq(&self, other: &Type) -> bool {
@@ -945,13 +1022,16 @@ impl Type {
                 }
                 if pa { Type::same_layout(fa, fb) } else { self == other }
             }
+            // A recursive record met again is its name; elsewhere it is written out. One record.
+            (Type::Named(n), Type::Object { name: Some(m), sealed: true, .. })
+            | (Type::Object { name: Some(m), sealed: true, .. }, Type::Named(n)) => n == m,
             (Type::Array(a), Type::Array(b))
             | (Type::Iterator(a), Type::Iterator(b))
             | (Type::Shared(a), Type::Shared(b))
             | (Type::Stream(a), Type::Stream(b))
             | (Type::Promise(a), Type::Promise(b)) => a.layout_eq(b),
             (Type::Map { key: ka, value: va, .. }, Type::Map { key: kb, value: vb, .. }) => ka == kb && va.layout_eq(vb),
-            (Type::Union(a), Type::Union(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.layout_eq(y)),
+            (Type::Union(_), Type::Union(_)) => Type::union_members_match(self, other, |x, y| x.layout_eq(y)),
             (Type::FixedArray(a), Type::FixedArray(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.layout_eq(y)),
             _ => self == other,
         }
@@ -1109,6 +1189,7 @@ impl Type {
             (Type::FixedArray(xs), Type::FixedArray(ys)) => {
                 xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| Type::same_child_storage(x, y))
             }
+            (Type::Union(_), Type::Union(_)) => Type::union_members_match(a, b, Type::same_child_storage),
             (Type::Map { value: x, .. }, Type::Map { value: y, .. }) => Type::same_child_storage(x, y),
             _ => a == b,
         }
@@ -1128,28 +1209,33 @@ impl Type {
     /// record every field of which can be a packed array row. The monomorphizer's boxed-fallback
     /// routing (`mentions_sealed`) asks the same question, so it calls this too.
     ///
-    /// A self-recursive nullable field (`next: T | Null`, the cycle-breaking `Named` form) is
-    /// packable ONLY when it names the element record itself: the array's named descriptor points
-    /// that nested row back at itself. A `Named` naming a record of some OTHER layout has no
-    /// descriptor to point at, so such an array stays boxed.
+    /// A recursive type's nullable reference (`R | Null`, the cycle-breaking `Named` form) is an
+    /// 8-byte record pointer slot like any other nullable record, at any depth of nested records: the
+    /// array's named descriptor points at `R`'s. An element that stays boxed is copied into the list,
+    /// so writes through another reference to it are lost.
     ///
-    /// "Names the element record" is decided by STRUCTURE, never by the element's `name`: the
-    /// monomorphizer (and other type rebuilds) drop an Object's `name`, so `Tree[]` at a call site
-    /// and the same type inside `first<T>` specialized at `Tree` must classify alike, or the caller
-    /// passes a packed array the callee reads as a boxed one (#555). The alias must be a registered
-    /// record whose layout is exactly this element's. `same_layout` compares the `Named` row by name
-    /// and never resolves it, so the check cannot cycle.
+    /// The gate never depends on the element's `name`: the monomorphizer (and other type rebuilds) drop
+    /// an Object's `name`, so `Tree[]` at a call site and the same type inside `first<T>` specialized at
+    /// `Tree` must classify alike, or the caller passes a packed array the callee reads as a boxed one
+    /// (#555).
     pub fn packed_sealed_elem(elem: &Type) -> Option<&IndexMap<String, Type>> {
         let fields = Type::sealed_fields(elem)?;
-        let packable = |f: &Type| {
-            f.is_sealed_array_field_packable()
-                || Type::nullable_named_str(f).is_some_and(|n| Type::record_alias_has_layout(n, fields))
-        };
-        if fields.values().all(packable) {
-            Some(fields)
-        } else {
-            None
+        fields.values().all(Type::packs_into_row).then_some(fields)
+    }
+
+    fn packs_into_row(&self) -> bool {
+        if let Some(name) = Type::nullable_named_str(self) {
+            return Type::record_alias_has_one_layout(name);
         }
+        if self.is_sealed_array_field_packable() {
+            return true;
+        }
+        let nested = match self {
+            Type::Object { sealed: true, .. } => Type::sealed_fields(self),
+            Type::Union(_) => Type::nullable_sealed_record(self),
+            _ => None,
+        };
+        nested.is_some_and(|fields| fields.values().all(Type::packs_into_row))
     }
 
     /// The UNIQUE recursive self-reference name of a candidate sum union (`None` if absent or
@@ -1229,7 +1315,7 @@ impl Type {
             Type::Union(vs) => vs,
             _ => return None,
         };
-        if variants.len() < 2 {
+        if variants.len() < 2 || Type::is_withheld(ty) {
             return None;
         }
         let self_name = Type::sum_recursive_self_name(ty);
@@ -1393,13 +1479,11 @@ impl Type {
     fn insert_record_alias(name: &str, ty: &Type) {
         let Type::Object { fields, .. } = ty else { return };
         bump_alias_generation();
-        RECORD_ALIASES.with(|m| {
-            let mut m = m.borrow_mut();
-            let v = m.entry(name.to_string()).or_default();
-            if !v.iter().any(|f| Type::same_record_fields(f, fields)) {
-                v.push(fields.clone());
-            }
-        });
+        // Compared outside a mutable borrow: comparing layouts reads the registry.
+        let known = RECORD_ALIASES.with(|m| m.borrow().get(name).cloned()).unwrap_or_default();
+        if !known.iter().any(|f| Type::same_record_fields(f, fields)) {
+            RECORD_ALIASES.with(|m| m.borrow_mut().entry(name.to_string()).or_default().push(fields.clone()));
+        }
     }
 
     /// Puts the record registry, which recursive record layouts are resolved through, into the spelling
@@ -1407,23 +1491,23 @@ impl Type {
     /// declarations with their literal types.
     pub fn respell_record_registry(spell: impl Fn(&Type) -> Type) {
         bump_alias_generation();
-        RECORD_ALIASES.with(|m| {
-            for layouts in m.borrow_mut().values_mut() {
-                let mut respelt: Vec<IndexMap<String, Type>> = Vec::new();
-                for fields in layouts.drain(..) {
-                    let fields = fields.into_iter().map(|(name, ty)| (name, spell(&ty))).collect();
-                    if !respelt.iter().any(|f| Type::same_record_fields(f, &fields)) {
-                        respelt.push(fields);
-                    }
+        let mut records = RECORD_ALIASES.with(|m| m.borrow().clone());
+        for layouts in records.values_mut() {
+            let mut respelt: Vec<IndexMap<String, Type>> = Vec::new();
+            for fields in layouts.drain(..) {
+                let fields = fields.into_iter().map(|(name, ty)| (name, spell(&ty))).collect();
+                if !respelt.iter().any(|f| Type::same_record_fields(f, &fields)) {
+                    respelt.push(fields);
                 }
-                *layouts = respelt;
             }
-        });
+            *layouts = respelt;
+        }
+        RECORD_ALIASES.with(|m| *m.borrow_mut() = records);
     }
 
-    /// Same field names, each field the same type.
+    /// Same field names, each field the same record layout.
     fn same_record_fields(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
-        a == b
+        Type::same_layout(a, b)
     }
 
     /// True iff a sealed record alias `name` was registered with exactly the fields `variant`
@@ -1449,6 +1533,28 @@ impl Type {
         })
     }
 
+    /// Whether this is a record type that reaches its own name again, or that or `Null`.
+    pub fn is_self_referencing_record(&self) -> bool {
+        fn mentions(ty: &Type, name: &str) -> bool {
+            match ty {
+                Type::Named(n) => n == name,
+                Type::Union(ts) | Type::FixedArray(ts) => ts.iter().any(|t| mentions(t, name)),
+                Type::Array(t) | Type::Map { value: t, .. } => mentions(t, name),
+                Type::Object { fields, .. } => fields.values().any(|t| mentions(t, name)),
+                _ => false,
+            }
+        }
+        match self {
+            Type::Named(name) => Type::named_record_fields(name).is_some_and(|fields| fields.values().any(|t| mentions(t, name))),
+            Type::Object { fields, name: Some(name), .. } => fields.values().any(|t| mentions(t, name)),
+            Type::Union(members) => {
+                let mut records = members.iter().filter(|m| !matches!(m, Type::Null));
+                records.next().is_some_and(Type::is_self_referencing_record) && records.next().is_none()
+            }
+            _ => false,
+        }
+    }
+
     /// The fields of the sealed record alias `name` when it was registered with ONE layout
     /// (`register_record_alias`): the record a bare `Named(name)` reference (a recursive record's
     /// cycle-breaking self-reference) stands for.
@@ -1465,6 +1571,10 @@ impl Type {
         RECORD_ALIASES.with(|m| {
             matches!(m.borrow().get(name).map(|v| v.as_slice()), Some([only]) if Type::same_layout(only, fields))
         })
+    }
+
+    fn record_alias_has_one_layout(name: &str) -> bool {
+        RECORD_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| v.len() == 1))
     }
 
     pub fn record_alias_is_variant(name: &str, variant: &IndexMap<String, Type>) -> bool {
@@ -1579,6 +1689,27 @@ impl Type {
             return false;
         }
         true
+    }
+
+    /// Keeps the union `ty`, or the union of records within a nullable one, from being a packed sum.
+    /// Returns true when it is newly kept.
+    pub fn withhold_sum(ty: &Type) -> bool {
+        let Type::Union(members) = ty else { return false };
+        let records: Vec<Type> = members.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect();
+        if records.len() < 2 {
+            return false;
+        }
+        let union = Type::Union(records);
+        if Type::is_withheld(&union) {
+            return false;
+        }
+        WITHHELD_SUMS.with(|w| w.borrow_mut().push(union));
+        bump_alias_generation();
+        true
+    }
+
+    fn is_withheld(ty: &Type) -> bool {
+        WITHHELD_SUMS.with(|w| w.borrow().iter().any(|u| Type::same_sum_layout(u, ty)))
     }
 
     /// True when `ty` mentions `Named(name)` anywhere (the cycle-breaking reference the resolver
@@ -1718,6 +1849,20 @@ impl Type {
                     v.iter().any(|f| f.values().any(|t| Type::mentions_named(t, name)))
                 })
             })
+    }
+
+    /// `Named(name) | Null` is a boxed union, not a record pointer: `name` is a sum or union, or a
+    /// record that cannot be sealed.
+    pub fn is_boxed_alias_name(name: &str) -> bool {
+        Type::is_sum_alias_name(name) || BOXED_RECORDS.with(|m| m.borrow().contains(name))
+    }
+
+    /// Record that the record type `name` has a field no sealed record can hold, so its values are
+    /// maps wherever it is referred to by name. Returns false if that was already known.
+    pub fn register_boxed_record(name: &str) -> bool {
+        bump_alias_generation();
+        RECORD_ALIASES.with(|m| m.borrow_mut().remove(name));
+        BOXED_RECORDS.with(|m| m.borrow_mut().insert(name.to_string()))
     }
 
     /// Record that alias `name` expands to the RECURSIVE multi-variant union `ty` (two or more
@@ -1942,13 +2087,26 @@ impl Type {
     /// Re-register sum aliases a module recorded (`TypedModule.sum_aliases`, a cached module load):
     /// exactly the aliases that module's own check registered.
     pub fn restore_sum_aliases(entries: &[(String, Type)]) {
-        // Records first: a sum's gate may depend on a record alias (PERFORMANCE.md § Nullable record fields in sums).
         for (n, ty) in entries {
-            if matches!(ty, Type::Object { .. }) {
+            if n.starts_with(WITHHELD_SUM_PREFIX) {
+                Type::withhold_sum(ty);
+            }
+        }
+        // Records first: a sum's gate may depend on a record alias (PERFORMANCE.md § Nullable record fields in sums).
+        for (n, _) in entries {
+            if let Some(boxed) = n.strip_prefix(BOXED_RECORD_PREFIX) {
+                Type::register_boxed_record(boxed);
+            }
+        }
+        for (n, ty) in entries {
+            if matches!(ty, Type::Object { .. }) && !n.starts_with(BOXED_RECORD_PREFIX) {
                 Type::insert_record_alias(n, ty);
             }
         }
         for (n, ty) in entries {
+            if n.starts_with(BOXED_RECORD_PREFIX) || n.starts_with(WITHHELD_SUM_PREFIX) {
+                continue;
+            }
             if let Some(alias) = n.strip_prefix(ALIAS_BODY_PREFIX) {
                 Type::register_alias_body(alias, ty);
                 continue;
@@ -1966,7 +2124,7 @@ impl Type {
 
     /// The discriminant list a union WOULD have as a sum (the first key every member carries as a
     /// distinct `StrLit`), without checking the payload fields. `None` when there is no such key.
-    fn candidate_sum_tags(ty: &Type) -> Option<Vec<String>> {
+    pub(crate) fn candidate_sum_tags(ty: &Type) -> Option<Vec<String>> {
         let Type::Union(vs) = ty else { return None };
         if vs.len() < 2 {
             return None;
@@ -1999,6 +2157,7 @@ impl Type {
         ALIAS_BODIES.with(|m| m.borrow_mut().clear());
         RECORD_ALIASES.with(|m| m.borrow_mut().clear());
         OPAQUE_IDS.with(|m| m.borrow_mut().clear());
+        BOXED_RECORDS.with(|m| m.borrow_mut().clear());
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.
@@ -2114,12 +2273,25 @@ thread_local! {
     /// `Named(n) | Null` as a nullable record slot only when `n` is one of these.
     static RECORD_ALIASES: RefCell<std::collections::HashMap<String, Vec<IndexMap<String, Type>>>> =
         RefCell::new(std::collections::HashMap::new());
+    /// Names of record types that cannot be sealed (`Type::register_boxed_record`).
+    static BOXED_RECORDS: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+/// Marks a `TypedModule.sum_aliases` entry that is a union kept boxed (`Type::withhold_sum`).
+pub(crate) const WITHHELD_SUM_PREFIX: &str = "boxed-sum:";
+
+thread_local! {
+    /// Unions that are not packed sums, however they are spelled.
+    static WITHHELD_SUMS: RefCell<Vec<Type>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Prefix marking a `TypedModule.sum_aliases` entry that records a union alias (no sum gate).
 pub const UNION_ALIAS_PREFIX: &str = "union:";
 /// Marks a `TypedModule.sum_aliases` entry that is an alias body.
 pub(crate) const ALIAS_BODY_PREFIX: &str = "body:";
+/// Marks a `TypedModule.sum_aliases` entry that names a record type that cannot be sealed.
+pub(crate) const BOXED_RECORD_PREFIX: &str = "boxed:";
 
 impl Type {
     /// Whether this type must be parenthesised as the operand of a postfix `[]` when displayed:

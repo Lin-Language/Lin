@@ -2714,13 +2714,13 @@ fn test_array_pattern_dead_literal_warns() {
 #[test]
 fn test_anyval_flat_array_nonmatching_set_faults_clearly() {
     // A typed `Int32[]` viewed through `AnyVal` is a flat Int32 array. Storing a non-number (or a
-    // float) used to silently store 0 / truncate; the representation of a possibly-shared array
+    // fraction) used to silently store 0 / truncate; the representation of a possibly-shared array
     // cannot change, so it is a clear runtime fault. (A bare literal bound to AnyVal is tagged: #154.)
     for (stmt, what) in [
         (r#"j[0] = "s""#, "a String into a flat Int32 array"),
         (r#"j[1] = { "a": 1 }"#, "a Object into a flat Int32 array"),
         ("j[0] = null", "a Null into a flat Int32 array"),
-        ("j[0] = 2.5", "a Float64 into a flat Int32 array"),
+        ("j[0] = 2.5", "Int32 cannot hold 2.5"),
     ] {
         let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nval xs: Int32[] = [1, 2]\nvar j: AnyVal = xs\n{}\nprint(j)\n", stmt));
         assert!(err.contains(what), "stmt {}: got {}", stmt, err);
@@ -7415,8 +7415,6 @@ fn test_a_container_viewed_more_widely_than_declared_does_not_compile() {
     for wider in [
         r#"val a: Int32[] = [1]
 val b: (Int32 | String)[] = a"#,
-        r#"val a: [Int32, Int32] = [1, 2]
-val b: (Int32 | String)[] = a"#,
         r#"val a: { String: Int32 } = { "k": 1 }
 val b: { String: Int32 | Null } = a"#,
         r#"val a: Int32[][] = [[1]]
@@ -7594,7 +7592,7 @@ print("done")
     let list = "Runtime error: the value stored in the list is not of the list's element type";
     let flat = "Runtime error: cannot store a String into a flat Int32 array";
     let map = "Runtime error: the value stored in the map is not of the map's element type";
-    let field = "Runtime error: the value written to the record field `a` is not of the field's type. For parsed data, decode into a type that allows the value with `T.fromJson(value)`";
+    let field = "Runtime error: the value written to the record field `a` is not of the field's type (it takes Int32, not a String)";
     let record = "Runtime error: cannot push a non-record value into a sealed-ptr record array";
     let mut expected: Vec<String> = [
         ("push list", flat),
@@ -11446,4 +11444,447 @@ val json: J = [[1], { "a": [[2]] }]
 print("${root} ${json}")
 "#);
     assert_eq!(out, vec![r#"[1, [2, [3, []], [9]], []] [[1], {"a": [[2]]}]"#]);
+}
+
+// #1298: a tuple stored under a list type was the same array, so a push grew the tuple, and one of records was
+// read with the list's packed element layout and corrupted memory.
+#[test]
+fn test_a_tuple_stored_under_a_list_type_is_a_new_list() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+type A = { "n": Int32, "s": String }
+type P = { "t": [A, A] }
+type Q = { "t": A[] }
+val texts: [String, String] = ["a", "b"]
+val bound: String[] = texts
+bound[0] = "z"
+bound.push("c")
+var later: String[] = []
+later = texts
+later.push("d")
+val inField: { "t": String[] } = { "t": texts }
+inField["t"].push("e")
+val returned = (): String[] => texts
+val got = returned()
+got.push("f")
+val maybe: String[] | Null = texts
+if maybe != null then maybe.push("g")
+print("${bound} ${later} ${inField} ${got} ${maybe} ${texts}")
+val records: [A, A] = [{ "n": 1, "s": "one" }, { "n": 2, "s": "two" }]
+val list: A[] = records
+list[0]["n"] = 9
+list.push({ "n": 3, "s": "three" })
+print(list)
+print(records)
+val p: P = { "t": records }
+val q: Q = p
+q["t"].push({ "n": 4, "s": "four" })
+print(q)
+print(p)
+"#);
+    let records = "[{\"n\": 9, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}]";
+    assert_eq!(out, [
+        "[\"z\", \"b\", \"c\"] [\"a\", \"b\", \"d\"] {\"t\": [\"a\", \"b\", \"e\"]} [\"a\", \"b\", \"f\"] [\"a\", \"b\", \"g\"] [\"a\", \"b\"]".to_string(),
+        "[{\"n\": 9, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 3, \"s\": \"three\"}]".to_string(),
+        records.to_string(),
+        "{\"t\": [{\"n\": 9, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 4, \"s\": \"four\"}]}".to_string(),
+        format!("{{\"t\": {records}}}"),
+    ]);
+}
+
+#[test]
+fn test_a_tuple_written_into_a_list_slot_is_a_new_list() {
+    let out = run(r#"import { print } from "std/io"
+import { push, set, append } from "std/array"
+type R = { "n": Int32, "s": String }
+type H = { "xs": R[] | Null }
+val t: [R, R] = [{ "n": 1, "s": "one" }, { "n": 2, "s": "two" }]
+val w: [String, String] = ["a", "b"]
+val num: [Int32, Int32] = [1, 2]
+val pairs: [[String, String], [String, String]] = [w, w]
+val grow = (l: R[] | Null) =>
+  if l != null then l.push({ "n": 3, "s": "three" })
+
+val mm: { String: R[] } = {}
+var key = "k"
+mm[key] = t
+grow(mm["k"])
+val xs: R[][] = [[]]
+xs[0] = t
+xs[0].push({ "n": 3, "s": "three" })
+val h: H = { "xs": null }
+h["xs"] = t
+grow(h["xs"])
+val l: String[][] = [[]]
+l[0] = w
+l.push(w)
+l.push(w)
+l.set(1, w)
+l[0].push("c")
+l[1].push("d")
+val more = l.append(w)
+more[3].push("e")
+val mi: { String: Int32[] } = {}
+mi["a"] = num
+val b = mi["a"]
+if b != null then b.push(3)
+val mp: { String: [String, String][] } = {}
+mp["a"] = pairs
+val c = mp["a"]
+if c != null then c.push(w)
+val opt: R[] | Null = t
+if opt != null then opt.push({ "n": 4, "s": "four" })
+val both: R[] | String = t
+if both is R[] then both.push({ "n": 5, "s": "five" })
+print("${mm}")
+print("${xs}")
+print("${h}")
+print("${l} ${more}")
+print("${mi} ${mp}")
+print("${opt}")
+print("${both}")
+print("${t}")
+print("${w} ${num} ${pairs}")
+"#);
+    assert_eq!(out, [
+        "{\"k\": [{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 3, \"s\": \"three\"}]}",
+        "[[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 3, \"s\": \"three\"}]]",
+        "{\"xs\": [{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 3, \"s\": \"three\"}]}",
+        "[[\"a\", \"b\", \"c\"], [\"a\", \"b\", \"d\"], [\"a\", \"b\"]] [[\"a\", \"b\", \"c\"], [\"a\", \"b\", \"d\"], [\"a\", \"b\"], [\"a\", \"b\", \"e\"]]",
+        "{\"a\": [1, 2, 3]} {\"a\": [[\"a\", \"b\"], [\"a\", \"b\"], [\"a\", \"b\"]]}",
+        "[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 4, \"s\": \"four\"}]",
+        "[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 5, \"s\": \"five\"}]",
+        "[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}]",
+        "[\"a\", \"b\"] [1, 2] [[\"a\", \"b\"], [\"a\", \"b\"]]",
+    ]);
+}
+
+#[test]
+fn test_a_tuple_stored_in_a_union_takes_the_member_that_accepts_it() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+type Pair = [String, String]
+type R = { "n": Int32, "s": String }
+val t: Pair = ["a", "b"]
+val x: Pair | String[] = t
+if x is Pair then x[0] = "c"
+print("${t} ${x}")
+var v: String[] | Int32[] = []
+v = t
+match v
+  is String[] => v.push("d")
+  else => null
+val y: String[] | Int32[] = t
+match y
+  is String[] => y.push("e")
+  else => null
+print("${t} ${v} ${y}")
+type H = { "p": Pair | String[], "l": Int32[] | String[] }
+val h: H = { "p": t, "l": t }
+val hp = h["p"]
+if hp is Pair then hp[1] = "f"
+val hl = h["l"]
+match hl
+  is String[] => hl.push("g")
+  else => null
+print("${t} ${h}")
+val ret = (): Int32[] | String[] => t
+val r = ret()
+match r
+  is String[] => r.push("h")
+  else => null
+print("${t} ${r}")
+val rs: [R, R] = [{ "n": 1, "s": "one" }, { "n": 2, "s": "two" }]
+val both: String[] | R[] = rs
+match both
+  is R[] => both.push({ "n": 3, "s": "three" })
+  else => null
+val m: { String: Int32[] | R[] } = {}
+m["a"] = rs
+val ma = m["a"]
+match ma
+  is R[] => ma.push({ "n": 4, "s": "four" })
+  else => null
+print("${both} ${m}")
+val l: (Int32[] | R[])[] = []
+l.push(rs)
+val l0 = l[0]
+match l0
+  is R[] => l0.push({ "n": 5, "s": "five" })
+  else => null
+print("${l} ${rs}")
+"#);
+    assert_eq!(out, [
+        r#"["c", "b"] ["c", "b"]"#,
+        r#"["c", "b"] ["c", "b", "d"] ["c", "b", "e"]"#,
+        r#"["c", "f"] {"p": ["c", "f"], "l": ["c", "b", "g"]}"#,
+        r#"["c", "f"] ["c", "f", "h"]"#,
+        r#"[{"n": 1, "s": "one"}, {"n": 2, "s": "two"}, {"n": 3, "s": "three"}] {"a": [{"n": 1, "s": "one"}, {"n": 2, "s": "two"}, {"n": 4, "s": "four"}]}"#,
+        r#"[[{"n": 1, "s": "one"}, {"n": 2, "s": "two"}, {"n": 5, "s": "five"}]] [{"n": 1, "s": "one"}, {"n": 2, "s": "two"}]"#,
+    ]);
+}
+
+#[test]
+fn test_a_tuple_returned_as_a_list_is_a_new_list() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+import { toString } from "std/string"
+type E = { "id": Int32 }
+val g: [E] = [{ "id": 1 }]
+val global = (): E[] => g
+global()[0] = { "id": 9 }
+print(toString(g))
+
+val run = (): Null =>
+  val t: [E] = [{ "id": 1 }]
+  val ti: [Int32, Int32] = [1, 2]
+  val ts: [String] = ["a"]
+  val f = (): E[] => t
+  val fi = (): Int32[] => ti
+  val fs = (): String[] => ts
+  f()[0] = { "id": 9 }
+  fi()[0] = 9
+  fs()[0] = "z"
+  val multi = (): E[] =>
+    print("in multi")
+    return t
+  multi()[0] = { "id": 8 }
+  val arm = (b: Boolean): E[] => if b then t else []
+  arm(true)[0] = { "id": 7 }
+  val marm = (n: Int32): String[] =>
+    match n
+      is 1 => ts
+      else => []
+  marm(1)[0] = "y"
+  val early = (b: Boolean): E[] | Null =>
+    if b then return t
+    return null
+  val got = early(true)
+  if got != null then got[0] = { "id": 6 }
+  val l: E[][] = []
+  l.push(t)
+  l[0][0] = { "id": 5 }
+  print("${toString(t)} ${ti} ${ts}")
+  return null
+
+run()
+"#);
+    assert_eq!(out, [
+        r#"[{"id": 1}]"#,
+        r#"in multi"#,
+        r#"[{"id": 1}] [1, 2] ["a"]"#,
+    ]);
+}
+
+// #1311: a flat list reached through `AnyVal` takes a whole in-range float, as any other integer slot
+// does, and every number of another width.
+#[test]
+fn test_a_flat_list_written_through_anyval_converts_numbers_to_its_element_type() {
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+val ns: Int32[] = [1, 2]
+val us: UInt8[] = [1]
+val ls: UInt64[] = [1u64]
+val ws: UInt32[] = [1u32]
+val ds: Float64[] = [1.5]
+val bs: Boolean[] = [true]
+val put = (x: AnyVal, v: AnyVal): Null =>
+  x[0] = v
+  push(x, v)
+  return null
+put(ns, 9.0)
+put(us, 255.0)
+put(ls, 4000000000000000000.0)
+put(ws, 8u16)
+put(ds, 5i64)
+put(bs, false)
+print("${ns} ${us} ${ls} ${ws} ${ds} ${bs}")
+"#);
+    assert_eq!(out, vec!["[9, 2, 9] [255, 255] [4000000000000000000, 4000000000000000000] [8, 8] [5.0, 5.0] [false, false]"]);
+    for (value, message) in [("2.5", "Int8 cannot hold 2.5"), ("200.0", "Int8 cannot hold 200.0")] {
+        for write in ["l[0] = v", "push(l, v)"] {
+            let err = run_expect_err(&format!(
+                "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nval xs: Int8[] = [1]\nval l: AnyVal = xs\nval v: AnyVal = {value}\n{write}\nprint(xs)\n"
+            ));
+            assert!(err.contains(message), "{write}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_a_tuple_of_mixed_types_is_stored_under_a_wider_list_as_a_copy() {
+    let out = run(r#"import { print } from "std/io"
+import { push, set } from "std/array"
+val p: [String, Int32] = ["a", 1]
+val xs: (String | Int32)[] = p
+xs.push("c")
+xs.push(2)
+val q: [Int32, Int32] = [1, 2]
+val ys: (Int32 | String)[] = q
+ys.push("x")
+val zs: Int64[] = q
+zs[0] = 9000000000
+var later: (String | Int32)[] = []
+later = p
+later.push("d")
+val inField: { "t": (String | Int32)[] } = { "t": p }
+inField["t"].push("e")
+val returned = (): (String | Int32)[] => p
+val got = returned()
+got.push("f")
+val ret2 = (b: Boolean): (String | Int32)[] =>
+  if b then return p
+  return []
+val tail = (b: Boolean): (String | Int32)[] => if b then p else []
+val tm = tail(true)
+tm.push("t")
+val maybe: (String | Int32)[] | Null = p
+if maybe != null then maybe.push("g")
+val arm: (String | Int32)[] = if true then p else []
+val nested: (String | Int32)[][] = [p, p]
+type A = { "n": Int32 }
+type B = { "s": String }
+val r: [A, B] = [{ "n": 1 }, { "s": "s" }]
+val rs: (A | B)[] = r
+rs.push({ "n": 2 })
+var st: { "t": (String | Int32)[] } = { "t": [] }
+st["t"] = p
+val fs: Float64[] = q
+val two: Boolean[] | (String | Int32)[] = p
+val mm: { String: (String | Int32)[] } = {}
+mm["a"] = p
+print("${xs} ${ys} ${zs} ${later} ${inField} ${got} ${ret2(true)} ${tm} ${maybe}")
+print("${arm} ${nested} ${rs} ${st} ${fs} ${two} ${mm} ${p} ${q} ${r}")
+"#);
+    assert_eq!(out, [
+        r#"["a", 1, "c", 2] [1, 2, "x"] [9000000000, 2] ["a", 1, "d"] {"t": ["a", 1, "e"]} ["a", 1, "f"] ["a", 1] ["a", 1, "t"] ["a", 1, "g"]"#,
+        r#"["a", 1] [["a", 1], ["a", 1]] [{"n": 1}, {"s": "s"}, {"n": 2}] {"t": ["a", 1]} [1.0, 2.0] ["a", 1] {"a": ["a", 1]} ["a", 1] [1, 2] [{"n": 1}, {"s": "s"}]"#,
+    ]);
+}
+
+#[test]
+fn test_a_list_of_tuples_is_not_a_wider_list_of_lists() {
+    let (ok, msg) = check_source(r#"val m: [[String, Int32]] = [["a", 1]]
+val l: (String | Int32)[][] = m
+"#);
+    assert!(!ok && msg.contains("(String | Int32)[][]"), "{msg}");
+}
+
+#[test]
+fn test_steps_over_windows_of_a_number_list_in_either_storage() {
+    let json_path = workspace_root().join("target/window_storage.json");
+    let src = r#"import { print } from "std/io"
+import { writeFile, readJson } from "std/fs"
+import { toString } from "std/string"
+import { map, for, reduce, some, sliding, range } from "std/iter"
+import { chunk, sum } from "std/array"
+type Row = Float64[]
+val run = (xs: Float64[]): Null =>
+  var t = 0.0
+  xs.sliding(2).for(w => t = t + w[0] * 10.0 + w[1])
+  print(t)
+  print(xs.chunk(2).map(w => sum(w)))
+  print(xs.sliding(2).map(w => sum(w)).sum())
+  print(xs.sliding(2).map(w => w[1]).map(x => x * 2.0))
+  print(xs.sliding(3).reduce(0.0, (a, w) => a + sum(w)))
+  print(xs.sliding(3).some(w => w[0] == 2.5))
+  return null
+writeFile("JSONPATH", "{\"row\": [1.5, 2.5, 3.5, 4.5]}")
+val doc: AnyVal = readJson("JSONPATH")
+val raw: AnyVal = doc["row"]
+match raw
+  is Row => run(raw)
+  else => print("no row")
+run(range(0, 4).map(i => 1.5))
+run([])
+"#
+    .replace("JSONPATH", json_path.to_str().unwrap());
+    let expected = "85.5\n[4.0, 8.0]\n18.0\n[5.0, 7.0, 9.0]\n18.0\ntrue\n\
+                    49.5\n[3.0, 3.0]\n9.0\n[3.0, 3.0, 3.0]\n9.0\nfalse\n\
+                    0.0\n[]\n0.0\n[]\n0.0\nfalse";
+    let want: Vec<&str> = expected.split('\n').collect();
+    assert_eq!(run_rc_strict(&src), want);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// #1298: a tuple given to a list parameter was the same array, so a callee could grow it.
+#[test]
+fn test_a_tuple_passed_to_a_function_that_adds_to_the_list_does_not_compile() {
+    for (callee, name) in [
+        ("val f = (xs: String[]): Null => push(xs, \"z\")", "f"),
+        ("val g = (xs: String[]): Null => push(xs, \"z\")\nval f = (xs: String[]): Null => g(xs)", "f"),
+        ("val f = (xs: String[]): Null =>\n  val ys = xs\n  if length(ys) > 9 then push(ys, \"z\")", "f"),
+        ("val f = <T>(xs: T[]): Null => push(xs, xs[0])", "f"),
+        ("val f = push", "f"),
+    ] {
+        let (ok, msg) = check_source(&format!(
+            "import {{ push, length }} from \"std/array\"\n{callee}\nval main = (): Null =>\n  val t: [String, String] = [\"a\", \"b\"]\n  {name}(t{})\n",
+            if callee == "val f = push" { ", \"z\"" } else { "" }
+        ));
+        assert!(!ok && msg.contains("whose length is fixed") && msg.contains("val list: String[] = t"), "{callee}: {msg}");
+    }
+}
+
+#[test]
+fn test_a_write_into_the_copy_of_a_number_tuple_does_not_compile() {
+    for call in ["f(n)", "set(n, 0, 9)"] {
+        let (ok, msg) = check_source(&format!(
+            "import {{ set }} from \"std/array\"\nval f = (xs: Int32[]): Null => xs[0] = 9\nval main = (): Null =>\n  val n: [Int32, Int32] = [1, 2]\n  {call}\n"
+        ));
+        assert!(!ok && msg.contains("the write would not reach `n`"), "{call}: {msg}");
+    }
+}
+
+#[test]
+fn test_a_tuple_passed_to_a_list_parameter_is_copied_when_kept_and_written_through_otherwise() {
+    let out = run(r#"import { print } from "std/io"
+import { set, length, sort } from "std/array"
+var held: String[] = []
+val keep = (xs: String[]): Null => held = xs
+val back = (xs: String[]): String[] => xs
+val boxed = (xs: String[]): { "l": String[] } => { "l": xs }
+val closes = (xs: String[]): () => String => () => xs[0]
+val write = (xs: String[]): Null => set(xs, 0, "w")
+val writeKeep = (xs: String[]): String[] =>
+  xs[1] = "k"
+  return xs
+val read = (xs: Int32[]): Int32 => xs[0] + length(xs)
+val rows = (xs: { "n": Int32 }[]): Null => xs[0]["n"] = 5
+
+val main = (): Null =>
+  val t: [String, String] = ["a", "b"]
+  keep(t)
+  val b = back(t)
+  val o = boxed(t)
+  val c = closes(t)
+  t[0] = "changed"
+  print("${held} ${b} ${o} ${c()} ${t}")
+  write(t)
+  val same = writeKeep(t)
+  print("${t} ${same}")
+  val n: [Int32, Int32] = [1, 2]
+  print("${read(n)} ${sort(n, (p, q) => q - p)} ${n}")
+  val r: [{ "n": Int32 }, { "n": Int32 }] = [{ "n": 1 }, { "n": 2 }]
+  rows(r)
+  print("${r}")
+
+main()
+"#);
+    assert_eq!(
+        out,
+        vec![r#"["a", "b"] ["a", "b"] {"l": ["a", "b"]} a ["changed", "b"]"#, r#"["w", "k"] ["w", "k"]"#, "3 [2, 1] [1, 2]", r#"[{"n": 5}, {"n": 2}]"#]
+    );
+}
+
+#[test]
+fn test_a_function_value_that_grows_a_tuple_faults() {
+    for (ty, value, extra) in [("String", r#"["a", "b"]"#, r#""z""#), ("Int32", "[1, 2]", "3"), ("Float64", "[1.0, 2.0]", "3.0")] {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ push, set }} from \"std/array\"\nimport {{ async, await }} from \"std/async\"\nval grow = (xs: {ty}[]): Null => push(xs, {extra})\nval write = (xs: {ty}[]): Null => set(xs, 0, {extra})\nval apply = (f: ({ty}[]) => Null, xs: {ty}[]): Null => f(xs)\nval main = (): Null =>\n  val t: [{ty}, {ty}] = {value}\n  apply(write, t)\n  val r = await(async(() => apply(grow, t)))\n  if r is Error then print(\"refused\")\n  apply(grow, t)\n\nmain()\n"
+        );
+        let stderr = run_expecting_fault(&src);
+        assert!(stderr.contains("cannot grow a tuple"), "{ty}: {stderr}");
+    }
 }

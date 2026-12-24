@@ -629,6 +629,13 @@ pub(crate) fn lower_function_expr_with_id(
     // - void (Null/Never) returns stay void.
     let is_anonymous = forced_fid.is_none();
     let void_ret = matches!(ret_type, Type::Null | Type::Never);
+    // A tuple returned as a list becomes it before the boxed closure ABI hides which it is.
+    let (raw_ret, body_ty) = match lin_check::compat::list_slot_for(&body_ty, ret_type) {
+        Some(list) if !inner_builder.is_current_block_terminated() => {
+            (coerce_to_slot_type(raw_ret, &body_ty, list, &mut inner_builder), list.clone())
+        }
+        _ => (raw_ret, body_ty),
+    };
     let effective_ret = if let Some(fr) = forced_ret {
         fr.clone()
     } else if is_anonymous && !void_ret && !returns_raw_string(ret_type) {
