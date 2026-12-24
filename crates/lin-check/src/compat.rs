@@ -1438,6 +1438,10 @@ fn explain_walk(
 
         // Iterator value vs Array target
         (Type::Iterator(v_elem), Type::Array(t_elem)) => {
+            if is_compatible_env(v_elem, t_elem, env, lenient_json, &mut 0) {
+                out.push(format!("an `Iterator<{v_elem}>` is not an array, though its elements fit; `.map(x => x)` makes the `{t_elem}[]`"));
+                return;
+            }
             out.push("the element type doesn't match:".to_string());
             explain_walk(v_elem, t_elem, env, lenient_json, depth + 1, out, false);
         }

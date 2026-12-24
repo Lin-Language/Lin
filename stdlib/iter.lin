@@ -94,7 +94,7 @@ val whileLoop = (f: () => Boolean): Null =>
 // Build the ascending integer sequence `[start, start+1, …, end-1]` (half-open; empty if `start >= end`).
 // @param start  the first value (inclusive).
 // @param end    the upper bound (exclusive).
-// @returns an `Int32[]` of the range.
+// @returns an `Iterator<Int32>` of the range.
 // @example range(0, 5).for(i => print(i))    // 0 1 2 3 4
 // @example range(1, 6).map(i => i * i)        // [1, 4, 9, 16, 25]
 export val range = (start: Int64, end: Int64) =>
