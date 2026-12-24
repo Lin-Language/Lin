@@ -3394,6 +3394,18 @@ impl<'ctx> Codegen<'ctx> {
                             if matches!(intrinsic, lir::Intrinsic::ToString) && interp_scalar.contains_key(dst) {
                                 continue;
                             }
+                            if let lir::Intrinsic::ListJoined { first, .. } = intrinsic {
+                                if spread_reuse::is_one_range(intrinsic) {
+                                    let cut = self.compile_list_range(
+                                        func, *first, args, ret_ty, spread_reuses.get(dst), &mut temp_map,
+                                        &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset),
+                                    );
+                                    if let Some(cut) = cut {
+                                        temp_map.insert(*dst, cut);
+                                    }
+                                    continue;
+                                }
+                            }
                             if matches!(intrinsic, lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayConcat) {
                                 let joined = self.compile_list_join(
                                     func, intrinsic, args, spread_reuses.get(dst), &mut temp_map, &mut ir_global_vals,

@@ -280,6 +280,103 @@ pub unsafe extern "C" fn lin_array_release(arr: *mut LinArray) {
     });
 }
 
+/// Release what the `count` elements of `arr` from `from` own, leaving their slots dead.
+unsafe fn release_elements(arr: *mut LinArray, from: usize, count: usize) {
+    if count == 0 {
+        return;
+    }
+    // Flat scalar arrays hold no pointers.
+    if (*arr).elem_tag == 0xFF {
+        let slots = (*arr).data.add(from);
+        if !(*arr).elem_drop.is_null() {
+            let drop_elems: unsafe extern "C-unwind" fn(*const LinArrayElem, u64) = std::mem::transmute((*arr).elem_drop);
+            drop_elems(slots, count as u64);
+        } else {
+            for i in 0..count {
+                release_tagged_elem(slots.add(i));
+            }
+        }
+    } else if (*arr).elem_tag == SEALED_ARRAY_TAG {
+        // Inline records: release each one's heap fields. A scalar-only record has a NULL `elem_desc`.
+        let first = ((*arr).data as *mut u8).add(from * (*arr).elem_stride as usize);
+        crate::sealed::release_sealed_array_elems(first, count as u64, (*arr).elem_stride, (*arr).elem_desc);
+    } else if (*arr).elem_tag == SEALED_PTR_ARRAY_TAG {
+        // Each slot is a retained record pointer.
+        let slots = ((*arr).data as *const *mut u8).add(from);
+        if !(*arr).elem_drop.is_null() {
+            let drop_elems: unsafe extern "C-unwind" fn(*const *mut u8, u64) = std::mem::transmute((*arr).elem_drop);
+            drop_elems(slots, count as u64);
+        } else {
+            for i in 0..count {
+                let sptr = *slots.add(i);
+                if !sptr.is_null() {
+                    crate::sealed::lin_sealed_release_self(sptr);
+                }
+            }
+        }
+    }
+}
+
+/// The bytes and alignment of one element slot of `arr`.
+unsafe fn element_size_align(arr: *const LinArray) -> (usize, usize) {
+    match (*arr).elem_tag {
+        SEALED_ARRAY_TAG => ((*arr).elem_stride.max(1) as usize, 8),
+        SEALED_PTR_ARRAY_TAG => (8, 8),
+        tag => flat_elem_size_align(tag),
+    }
+}
+
+/// Cut a list nothing else holds down to `start..end` (clamped by the caller). A buffer left more
+/// than three quarters empty is shrunk to twice what it holds, so a push after a cut does not have to
+/// grow it at once and a short list does not keep a long one's memory.
+unsafe fn cut_unshared(arr: *mut LinArray, start: usize, end: usize) {
+    let (len, count) = ((*arr).len as usize, end - start);
+    release_elements(arr, 0, start);
+    release_elements(arr, end, len - end);
+    let (size, align) = element_size_align(arr);
+    let data = (*arr).data as *mut u8;
+    if start != 0 && count != 0 {
+        std::ptr::copy(data.add(start * size), data, count * size);
+    }
+    (*arr).len = count as u64;
+    let cap = (*arr).cap as usize;
+    if cap > 16 && count < cap / 4 {
+        let new_cap = (count * 2).max(4);
+        let layout = Layout::from_size_align_unchecked(size * cap, align);
+        let shrunk = realloc(data, layout, size * new_cap);
+        if shrunk.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        (*arr).data = shrunk as *mut LinArrayElem;
+        (*arr).cap = new_cap as u64;
+    }
+}
+
+/// `take`, `drop` or `slice` (`kind`, as [`range_bounds`] numbers them) of `arr`: `arr` itself, cut
+/// down and with one more reference, when the only references to it are the `expected` ones the
+/// caller is about to give up (and `slot`, when given, still holds it); otherwise the copy
+/// [`lin_list_copy`] makes.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_range(
+    arr: *mut LinArray,
+    kind: u8,
+    n: i64,
+    m: i64,
+    want_tag: u8,
+    expected: u32,
+    slot: *const *mut LinArray,
+) -> *mut LinArray {
+    let len = if arr.is_null() { 0 } else { (*arr).len as i64 };
+    let (start, end) = range_bounds(kind, len, n, m);
+    let start = start.max(0).min(len);
+    let end = end.max(start).min(len);
+    if unshared(arr, expected, slot) && (want_tag == 0xFF || (*arr).elem_tag == want_tag) {
+        cut_unshared(arr, start as usize, end as usize);
+        return taken(arr, expected);
+    }
+    lin_list_copy(arr, start, end, want_tag)
+}
+
 /// Release the heap payload one tagged slot owns (scalars and other non-heap tags own nothing).
 #[inline]
 unsafe fn release_tagged_elem(elem: *const LinArrayElem) {
@@ -335,43 +432,8 @@ unsafe fn lin_array_drop(arr: *mut LinArray) {
         lin_array_release((*(arr as *mut ListView)).source);
         return;
     }
-    {
-        // For tagged arrays (elem_tag == 0xFF), release any heap-typed elements before
-        // freeing the backing buffer.  Flat scalar arrays hold no pointers.
-        if (*arr).elem_tag == 0xFF {
-            let len = (*arr).len as usize;
-            if !(*arr).elem_drop.is_null() {
-                let drop_elems: unsafe extern "C-unwind" fn(*const LinArrayElem, u64) = std::mem::transmute((*arr).elem_drop);
-                drop_elems((*arr).data, len as u64);
-            } else {
-                for i in 0..len {
-                    release_tagged_elem((*arr).data.add(i));
-                }
-            }
-        } else if (*arr).elem_tag == SEALED_ARRAY_TAG {
-            // Sealed-record array: walk each inline element's field descriptor and release its heap
-            // fields BEFORE freeing the buffer. A scalar-only record has a NULL `elem_desc` (no heap
-            // fields) → this loop is skipped and the array is a single free.
-            crate::sealed::release_sealed_array_elems((*arr).data as *mut u8, (*arr).len, (*arr).elem_stride, (*arr).elem_desc);
-        } else if (*arr).elem_tag == SEALED_PTR_ARRAY_TAG {
-            // Pointer-backed sealed-record array: each slot is a retained sealed struct pointer.
-            // Release each one (decrement rc; free if rc reaches 0).
-            let len = (*arr).len as usize;
-            let slots = (*arr).data as *const *mut u8;
-            if !(*arr).elem_drop.is_null() {
-                let drop_elems: unsafe extern "C-unwind" fn(*const *mut u8, u64) = std::mem::transmute((*arr).elem_drop);
-                drop_elems(slots, len as u64);
-            } else {
-                for i in 0..len {
-                    let sptr = *slots.add(i);
-                    if !sptr.is_null() {
-                        crate::sealed::lin_sealed_release_self(sptr);
-                    }
-                }
-            }
-        }
-        lin_array_free(arr);
-    }
+    release_elements(arr, 0, (*arr).len as usize);
+    lin_array_free(arr);
 }
 
 // -------------------------------------------------------------------------
@@ -3947,6 +4009,25 @@ mod free_layout_tests {
     // with the tagged layout deallocs 16x too much and corrupts the heap. This pure-logic
     // check fails instantly if anyone reverts flat_elem_size_align to the 16-byte size,
     // without needing the non-deterministic ASan crash to happen to trigger.
+    #[test]
+    fn a_list_cut_far_below_its_capacity_gives_memory_back() {
+        unsafe {
+            let list = alloc_flat(TAG_UINT8, 1000);
+            (*list).len = 1000;
+            for i in 0..1000 {
+                *((*list).data as *mut u8).add(i) = i as u8;
+            }
+            cut_unshared(list, 1, 1000);
+            assert_eq!(((*list).len, (*list).cap), (999, 1000));
+            cut_unshared(list, 2, 12);
+            assert_eq!(((*list).len, (*list).cap), (10, 20));
+            assert_eq!(std::slice::from_raw_parts((*list).data as *const u8, 3), [3, 4, 5]);
+            cut_unshared(list, 0, 0);
+            assert_eq!(((*list).len, (*list).cap), (0, 4));
+            lin_array_release(list);
+        }
+    }
+
     #[test]
     fn flat_elem_size_align_matches_alloc_width() {
         assert_eq!(flat_elem_size_align(TAG_UINT8), (1, 1));

@@ -56,9 +56,15 @@ fn spread_build(func: &lir::LinFunction, ins: &Instruction) -> Option<(lir::Temp
             let [list, other] = args.as_slice() else { return None };
             return Some((*dst, *list, vec![*other]));
         }
+        // A `take`, `drop` or `slice` cuts its list down; the other arguments are its bounds.
+        Instruction::CallIntrinsic { dst, intrinsic, args, .. } if is_one_range(intrinsic) => (*dst, args[0], Vec::new()),
         _ => return None,
     };
     (func.temp_types.get(&first) == func.temp_types.get(&dst)).then_some((dst, first, rest))
+}
+
+pub(crate) fn is_one_range(intrinsic: &lir::Intrinsic) -> bool {
+    matches!(intrinsic, lir::Intrinsic::ListJoined { second: lir::ListRange::Absent, reversed: false, .. })
 }
 
 /// The builds of `func` that may extend their first part in place, keyed by their result.
@@ -92,7 +98,10 @@ pub(crate) fn plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Reuse> {
             let (releases, slot) =
                 follow(func, block, at + 1, result, &members, &mut joins, |t| Some(t) == ty);
             let slot = slot.filter(|s| !matches!(s, Slot::BoxCell(_) | Slot::BoxGlobal(_)));
+            let cut = matches!(ins, Instruction::CallIntrinsic { intrinsic, .. } if is_one_range(intrinsic));
             let accumulator = match slot {
+                // A list cut down needs only to be dead after this.
+                None if cut => releases > 0,
                 // With no variable to overwrite, only a loop's or branch's merged value is one.
                 None => releases > 0
                     && func.blocks.iter().flat_map(|b| &b.instructions).any(|i| matches!(i, Instruction::Phi { dst, .. } if *dst == root)),
@@ -294,6 +303,57 @@ impl<'ctx> Codegen<'ctx> {
         let len = self.array_len_inline(src);
         let more = self.context.i64_type().const_int(more as u64, false);
         self.builder.build_int_add(len, more, "spread_cap").unwrap()
+    }
+
+    /// `take`, `drop` or `slice` of a list, cutting it down in place when `plan` allows and the
+    /// runtime finds nothing else holding it, and copying otherwise.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn compile_list_range(
+        &mut self,
+        func: &lir::LinFunction,
+        range: lir::ListRange,
+        args: &[lir::Temp],
+        ret_ty: &Type,
+        plan: Option<&Reuse>,
+        temps: &mut HashMap<lir::Temp, BasicValueEnum<'ctx>>,
+        globals: &mut HashMap<usize, GlobalValue<'ctx>>,
+        params: (&[PointerValue<'ctx>], &[Option<PointerValue<'ctx>>], usize),
+    ) -> Option<BasicValueEnum<'ctx>> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let (i8_ty, i32_ty, i64_ty) = (self.context.i8_type(), self.context.i32_type(), self.context.i64_type());
+        let [list, n, m, ..] = args else { return None };
+        let src = *temps.get(list)?;
+        let (slot, expected) = plan
+            .and_then(|p| self.overwritten_slot(func, p, func.temp_types.get(list)?, temps, globals, params))
+            .unwrap_or_else(|| (ptr_ty.const_null(), i32_ty.const_zero()));
+        let n = self.builder.int_s_extend(temps.get(n)?.into_int_value(), i64_ty, "range_n");
+        let m = self.builder.int_s_extend(temps.get(m)?.into_int_value(), i64_ty, "range_m");
+        // A list of numbers comes back as the flat buffer its type promises, whatever stored the source.
+        let want = match ret_ty {
+            Type::Array(elem) if Self::is_flat_scalar(elem) => self.flat_elem_tag(elem),
+            _ => 0xFF,
+        };
+        let f = self.get_or_declare_fn(
+            "lin_list_range",
+            ptr_ty.fn_type(
+                &[ptr_ty.into(), i8_ty.into(), i64_ty.into(), i64_ty.into(), i8_ty.into(), i32_ty.into(), ptr_ty.into()],
+                false,
+            ),
+        );
+        let kind = i8_ty.const_int(range as u64, false);
+        let want = i8_ty.const_int(want as u64, false);
+        let list = self
+            .builder
+            .call(f, &[src.into(), kind.into(), n.into(), m.into(), want.into(), expected.into(), slot.into()], "list_range")
+            .try_as_basic_value()
+            .unwrap_basic();
+        // A record list can be stored tagged under its type; the copy of one is packed.
+        if Self::sealed_array_elem(ret_ty).is_none() {
+            return Some(list);
+        }
+        let records = self.sealed_array_project_owned(list, ret_ty, ret_ty, true);
+        self.builder.call(self.rt.array_release, &[list.into()], "");
+        Some(records)
     }
 
     /// `append(list, item)` or `concat(a, b)`, extending the first list when `plan` allows and the

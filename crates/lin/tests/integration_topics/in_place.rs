@@ -879,3 +879,398 @@ appended()
         assert_eq!(out, want);
     }
 }
+
+// `take`, `drop` and `slice` cut their list down in place when nothing else can see it.
+
+const CUT_SRC: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, take, drop, filter } from "std/iter"
+import { length, push, slice } from "std/array"
+
+type R = { "n": Int32, "s": String }
+type H = { "items": String[] }
+
+var glob: String[] = ["g0", "g1", "g2", "g3"]
+
+val names = (n: Int32) => range(0, n).map(i => "s${i}")
+val recs = (n: Int32) => range(0, n).map(i => { "n": i, "s": "r${i}" })
+
+val pops = () =>
+  var a = names(6)
+  var b = range(0, 6).map(i => i * 10)
+  var c: R[] = recs(6)
+  var d = range(0, 6).map(i => names(i))
+  range(0, 4).for(_ =>
+    val ta = a[length(a) - 1]
+    val tc = c[length(c) - 1]
+    val td = d[length(d) - 1]
+    a = a.slice(0, length(a) - 1)
+    b = b.slice(0, -1)
+    c = c.slice(0, -1)
+    d = d.take(length(d) - 1)
+    print("${toString(ta)} ${toString(tc)} ${toString(td)}")
+    push(a, "p")
+    push(b, 1)
+    push(c, { "n": 100, "s": "p" })
+    a = a.drop(1)
+    b = b.drop(1)
+    c = c.drop(1)
+    d = d.drop(0)
+    print("${toString(a)} ${toString(b)} ${toString(c)} ${toString(d)}"))
+  return 0
+
+val aliased = () =>
+  var a = names(4)
+  val kept = a
+  a = a.slice(1, 3)
+  print("${toString(kept)} ${toString(a)}")
+  var b = names(4)
+  val any: AnyVal = b
+  b = b.drop(2)
+  print("${toString(any)} ${toString(b)}")
+  var c: R[] = recs(4)
+  val held: R[][] = []
+  held.push(c)
+  c = c.take(1)
+  print("${toString(held)} ${toString(c)}")
+  val h: H = { "items": names(4) }
+  val l = h["items"]
+  h["items"] = h["items"].drop(1)
+  print("${toString(l)} ${toString(h)}")
+  val h2 = h
+  h["items"] = h["items"].drop(1)
+  print("${toString(h2)} ${toString(h)}")
+  return 0
+
+val inParam = (xs: String[]) =>
+  var mine = xs
+  mine = mine.drop(2)
+  return "${toString(mine)} ${toString(xs.take(1))} ${toString(xs)}"
+
+val captured = () =>
+  var s = names(5)
+  val before = s
+  val pop = () =>
+    s = s.slice(0, length(s) - 1)
+    return length(s)
+  print("${pop()} ${pop()} ${toString(s)} ${toString(before)}")
+  var t = names(5)
+  val cut = () =>
+    t = t.drop(1)
+    return 0
+  cut()
+  cut()
+  print(t)
+  return 0
+
+val walkedLocal = () =>
+  var xs = names(4)
+  xs.for(x =>
+    xs = xs.drop(1)
+    print("${x} ${toString(xs)}"))
+  var ys = names(4)
+  ys.for(y =>
+    ys = ys.slice(0, length(ys) - 1)
+    print("${y} ${toString(ys)}"))
+  var zs = names(4)
+  print(zs.map(z =>
+    zs = zs.drop(1)
+    return "${z}:${length(zs)}"))
+  var ws = names(4)
+  print(ws.filter(w =>
+    ws = ws.take(1)
+    return true))
+  return 0
+
+val edges = () =>
+  val bounds = [-100, -5, -4, -2, -1, 0, 1, 2, 4, 5, 100, 2147483647, -2147483647]
+  bounds.for(n =>
+    var a = names(4)
+    a = a.take(n)
+    var b = names(4)
+    b = b.drop(n)
+    var c = names(4)
+    c = c.slice(n)
+    print("${n} ${toString(a)} ${toString(b)} ${toString(c)}")
+    bounds.for(m =>
+      var d = range(0, 4).map(i => i)
+      d = d.slice(n, m)
+      push(d, 9)
+      print("${n} ${m} ${toString(d)}")))
+  return 0
+
+pops()
+aliased()
+val outer = names(4)
+print(inParam(outer))
+print(outer)
+captured()
+walkedLocal()
+edges()
+val gk = glob
+glob = glob.drop(1)
+print("${toString(gk)} ${toString(glob)}")
+glob = glob.drop(1)
+print(glob)
+range(0, 1).for(_ =>
+  glob.for(g =>
+    glob = glob.drop(1)
+    print("${g} ${toString(glob)}")))
+"##;
+
+const CUT_OUT: &str = r##"s5 {"n": 5, "s": "r5"} ["s0", "s1", "s2", "s3", "s4"]
+["s1", "s2", "s3", "s4", "p"] [10, 20, 30, 40, 1] [{"n": 1, "s": "r1"}, {"n": 2, "s": "r2"}, {"n": 3, "s": "r3"}, {"n": 4, "s": "r4"}, {"n": 100, "s": "p"}] [[], ["s0"], ["s0", "s1"], ["s0", "s1", "s2"], ["s0", "s1", "s2", "s3"]]
+p {"n": 100, "s": "p"} ["s0", "s1", "s2", "s3"]
+["s2", "s3", "s4", "p"] [20, 30, 40, 1] [{"n": 2, "s": "r2"}, {"n": 3, "s": "r3"}, {"n": 4, "s": "r4"}, {"n": 100, "s": "p"}] [[], ["s0"], ["s0", "s1"], ["s0", "s1", "s2"]]
+p {"n": 100, "s": "p"} ["s0", "s1", "s2"]
+["s3", "s4", "p"] [30, 40, 1] [{"n": 3, "s": "r3"}, {"n": 4, "s": "r4"}, {"n": 100, "s": "p"}] [[], ["s0"], ["s0", "s1"]]
+p {"n": 100, "s": "p"} ["s0", "s1"]
+["s4", "p"] [40, 1] [{"n": 4, "s": "r4"}, {"n": 100, "s": "p"}] [[], ["s0"]]
+["s0", "s1", "s2", "s3"] ["s1", "s2"]
+["s0", "s1", "s2", "s3"] ["s2", "s3"]
+[[{"n": 0, "s": "r0"}, {"n": 1, "s": "r1"}, {"n": 2, "s": "r2"}, {"n": 3, "s": "r3"}]] [{"n": 0, "s": "r0"}]
+["s0", "s1", "s2", "s3"] {"items": ["s1", "s2", "s3"]}
+{"items": ["s2", "s3"]} {"items": ["s2", "s3"]}
+["s2", "s3"] ["s0"] ["s0", "s1", "s2", "s3"]
+["s0", "s1", "s2", "s3"]
+4 3 ["s0", "s1", "s2"] ["s0", "s1", "s2", "s3", "s4"]
+["s2", "s3", "s4"]
+s0 ["s1", "s2", "s3"]
+s1 ["s2", "s3"]
+s2 ["s3"]
+s3 []
+s0 ["s0", "s1", "s2"]
+s1 ["s0", "s1"]
+s2 ["s0"]
+s3 []
+["s0:3", "s1:2", "s2:1", "s3:0"]
+["s0", "s1", "s2", "s3"]
+-100 [] ["s0", "s1", "s2", "s3"] ["s0", "s1", "s2", "s3"]
+-100 -100 [9]
+-100 -5 [9]
+-100 -4 [9]
+-100 -2 [0, 1, 9]
+-100 -1 [0, 1, 2, 9]
+-100 0 [9]
+-100 1 [0, 9]
+-100 2 [0, 1, 9]
+-100 4 [0, 1, 2, 3, 9]
+-100 5 [0, 1, 2, 3, 9]
+-100 100 [0, 1, 2, 3, 9]
+-100 2147483647 [0, 1, 2, 3, 9]
+-100 -2147483647 [9]
+-5 [] ["s0", "s1", "s2", "s3"] ["s0", "s1", "s2", "s3"]
+-5 -100 [9]
+-5 -5 [9]
+-5 -4 [9]
+-5 -2 [0, 1, 9]
+-5 -1 [0, 1, 2, 9]
+-5 0 [9]
+-5 1 [0, 9]
+-5 2 [0, 1, 9]
+-5 4 [0, 1, 2, 3, 9]
+-5 5 [0, 1, 2, 3, 9]
+-5 100 [0, 1, 2, 3, 9]
+-5 2147483647 [0, 1, 2, 3, 9]
+-5 -2147483647 [9]
+-4 [] ["s0", "s1", "s2", "s3"] ["s0", "s1", "s2", "s3"]
+-4 -100 [9]
+-4 -5 [9]
+-4 -4 [9]
+-4 -2 [0, 1, 9]
+-4 -1 [0, 1, 2, 9]
+-4 0 [9]
+-4 1 [0, 9]
+-4 2 [0, 1, 9]
+-4 4 [0, 1, 2, 3, 9]
+-4 5 [0, 1, 2, 3, 9]
+-4 100 [0, 1, 2, 3, 9]
+-4 2147483647 [0, 1, 2, 3, 9]
+-4 -2147483647 [9]
+-2 [] ["s0", "s1", "s2", "s3"] ["s2", "s3"]
+-2 -100 [9]
+-2 -5 [9]
+-2 -4 [9]
+-2 -2 [9]
+-2 -1 [2, 9]
+-2 0 [9]
+-2 1 [9]
+-2 2 [9]
+-2 4 [2, 3, 9]
+-2 5 [2, 3, 9]
+-2 100 [2, 3, 9]
+-2 2147483647 [2, 3, 9]
+-2 -2147483647 [9]
+-1 [] ["s0", "s1", "s2", "s3"] ["s3"]
+-1 -100 [9]
+-1 -5 [9]
+-1 -4 [9]
+-1 -2 [9]
+-1 -1 [9]
+-1 0 [9]
+-1 1 [9]
+-1 2 [9]
+-1 4 [3, 9]
+-1 5 [3, 9]
+-1 100 [3, 9]
+-1 2147483647 [3, 9]
+-1 -2147483647 [9]
+0 [] ["s0", "s1", "s2", "s3"] ["s0", "s1", "s2", "s3"]
+0 -100 [9]
+0 -5 [9]
+0 -4 [9]
+0 -2 [0, 1, 9]
+0 -1 [0, 1, 2, 9]
+0 0 [9]
+0 1 [0, 9]
+0 2 [0, 1, 9]
+0 4 [0, 1, 2, 3, 9]
+0 5 [0, 1, 2, 3, 9]
+0 100 [0, 1, 2, 3, 9]
+0 2147483647 [0, 1, 2, 3, 9]
+0 -2147483647 [9]
+1 ["s0"] ["s1", "s2", "s3"] ["s1", "s2", "s3"]
+1 -100 [9]
+1 -5 [9]
+1 -4 [9]
+1 -2 [1, 9]
+1 -1 [1, 2, 9]
+1 0 [9]
+1 1 [9]
+1 2 [1, 9]
+1 4 [1, 2, 3, 9]
+1 5 [1, 2, 3, 9]
+1 100 [1, 2, 3, 9]
+1 2147483647 [1, 2, 3, 9]
+1 -2147483647 [9]
+2 ["s0", "s1"] ["s2", "s3"] ["s2", "s3"]
+2 -100 [9]
+2 -5 [9]
+2 -4 [9]
+2 -2 [9]
+2 -1 [2, 9]
+2 0 [9]
+2 1 [9]
+2 2 [9]
+2 4 [2, 3, 9]
+2 5 [2, 3, 9]
+2 100 [2, 3, 9]
+2 2147483647 [2, 3, 9]
+2 -2147483647 [9]
+4 ["s0", "s1", "s2", "s3"] [] []
+4 -100 [9]
+4 -5 [9]
+4 -4 [9]
+4 -2 [9]
+4 -1 [9]
+4 0 [9]
+4 1 [9]
+4 2 [9]
+4 4 [9]
+4 5 [9]
+4 100 [9]
+4 2147483647 [9]
+4 -2147483647 [9]
+5 ["s0", "s1", "s2", "s3"] [] []
+5 -100 [9]
+5 -5 [9]
+5 -4 [9]
+5 -2 [9]
+5 -1 [9]
+5 0 [9]
+5 1 [9]
+5 2 [9]
+5 4 [9]
+5 5 [9]
+5 100 [9]
+5 2147483647 [9]
+5 -2147483647 [9]
+100 ["s0", "s1", "s2", "s3"] [] []
+100 -100 [9]
+100 -5 [9]
+100 -4 [9]
+100 -2 [9]
+100 -1 [9]
+100 0 [9]
+100 1 [9]
+100 2 [9]
+100 4 [9]
+100 5 [9]
+100 100 [9]
+100 2147483647 [9]
+100 -2147483647 [9]
+2147483647 ["s0", "s1", "s2", "s3"] [] []
+2147483647 -100 [9]
+2147483647 -5 [9]
+2147483647 -4 [9]
+2147483647 -2 [9]
+2147483647 -1 [9]
+2147483647 0 [9]
+2147483647 1 [9]
+2147483647 2 [9]
+2147483647 4 [9]
+2147483647 5 [9]
+2147483647 100 [9]
+2147483647 2147483647 [9]
+2147483647 -2147483647 [9]
+-2147483647 [] ["s0", "s1", "s2", "s3"] ["s0", "s1", "s2", "s3"]
+-2147483647 -100 [9]
+-2147483647 -5 [9]
+-2147483647 -4 [9]
+-2147483647 -2 [0, 1, 9]
+-2147483647 -1 [0, 1, 2, 9]
+-2147483647 0 [9]
+-2147483647 1 [0, 9]
+-2147483647 2 [0, 1, 9]
+-2147483647 4 [0, 1, 2, 3, 9]
+-2147483647 5 [0, 1, 2, 3, 9]
+-2147483647 100 [0, 1, 2, 3, 9]
+-2147483647 2147483647 [0, 1, 2, 3, 9]
+-2147483647 -2147483647 [9]
+["g0", "g1", "g2", "g3"] ["g1", "g2", "g3"]
+["g2", "g3"]
+g2 ["g3"]
+g3 []"##;
+
+#[test]
+fn test_cutting_a_list_never_changes_a_value_held_elsewhere() {
+    let expected: Vec<&str> = CUT_OUT.lines().collect();
+    assert_eq!(run_rc_exact(CUT_SRC), expected);
+    if let Some(out) = run_asan_case(CUT_SRC, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_cutting_a_list_that_only_its_variable_holds_is_in_place() {
+    let head = r##"import { print } from "std/io"
+import { range, for, map, reduce, take, drop } from "std/iter"
+import { toString } from "std/string"
+import { length, slice } from "std/array"
+val numbers = () => range(0, 2000).map(i => i)
+val words = () => range(0, 2000).map(i => "s${i}")
+val records = () => range(0, 2000).map(i => { "n": i, "s": "r${i}" })
+"##;
+    let forms: &[(&str, &str)] = &[
+        ("pop", r##"var q = words()
+range(0, 1000).for(i => q = q.slice(0, length(q) - 1))
+print(length(q))"##),
+        ("drop_local", r##"val f = () =>
+  var q = numbers()
+  range(0, 1000).for(i => q = q.drop(1))
+  return length(q)
+print(f())"##),
+        ("take_records", r##"var q = records()
+range(0, 1000).for(i => q = q.take(length(q) - 1))
+print(length(q))"##),
+        ("reduce_drop", r##"print(length(range(0, 1000).reduce(numbers(), (acc, i) => acc.drop(1))))"##),
+        ("field", r##"val box: { "items": String[] } = { "items": words() }
+range(0, 1000).for(i => box["items"] = box["items"].drop(1))
+print(length(box["items"]))"##),
+    ];
+    for (name, body) in forms {
+        if let Some(cut) = extended_in_place(&format!("{head}{body}"), &format!("cut_{name}")) {
+            assert!(cut >= 990, "{name}: only {cut} steps were in place");
+        }
+    }
+}
