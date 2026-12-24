@@ -1454,6 +1454,28 @@ impl Type {
         })
     }
 
+    /// Whether this is a record type that reaches its own name again, or that or `Null`.
+    pub fn is_self_referencing_record(&self) -> bool {
+        fn mentions(ty: &Type, name: &str) -> bool {
+            match ty {
+                Type::Named(n) => n == name,
+                Type::Union(ts) | Type::FixedArray(ts) => ts.iter().any(|t| mentions(t, name)),
+                Type::Array(t) | Type::Map { value: t, .. } => mentions(t, name),
+                Type::Object { fields, .. } => fields.values().any(|t| mentions(t, name)),
+                _ => false,
+            }
+        }
+        match self {
+            Type::Named(name) => Type::named_record_fields(name).is_some_and(|fields| fields.values().any(|t| mentions(t, name))),
+            Type::Object { fields, name: Some(name), .. } => fields.values().any(|t| mentions(t, name)),
+            Type::Union(members) => {
+                let mut records = members.iter().filter(|m| !matches!(m, Type::Null));
+                records.next().is_some_and(Type::is_self_referencing_record) && records.next().is_none()
+            }
+            _ => false,
+        }
+    }
+
     /// The fields of the sealed record alias `name` when it was registered with ONE layout
     /// (`register_record_alias`): the record a bare `Named(name)` reference (a recursive record's
     /// cycle-breaking self-reference) stands for.

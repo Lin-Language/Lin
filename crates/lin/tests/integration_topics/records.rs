@@ -10694,7 +10694,7 @@ val p: P = { "a": 1 }
 val v: AnyVal = p
 v["a"] = "one"
 "#);
-    assert!(kind.contains("record field `a`") && kind.contains("`T.fromJson(value)`"), "{kind}");
+    assert!(kind.contains("record field `a`") && kind.contains("it takes Int32, not a String"), "{kind}");
 }
 
 // A local bound to a nested record of a record parameter is the caller's record, also when the
@@ -15138,4 +15138,90 @@ print("${{c["l"]["n"]}}")
         ));
         assert_eq!(out, vec!["99", "24"], "{leaf}");
     }
+}
+
+// #1255: a record field takes a whole float into an integer field where an `AnyVal` is converted.
+#[test]
+fn test_whole_floats_in_a_converted_anyval_record_list_are_integers() {
+    let out = run(r#"
+import { print } from "std/io"
+type T = { "f": Int32, "g": UInt8, "h": Int64 }
+type In = { "t": T }
+val v: AnyVal = { "f": 7.0, "g": 200.0, "h": -5.0 }
+val a: AnyVal = [v]
+val u: T[] = a
+print("${u[0]["f"] + 1} ${u}")
+val n: AnyVal = [{ "t": v }]
+val ins: In[] = n
+print(ins)
+print(a)
+type R = { "a": Int32, "kids": R[] }
+val rr: AnyVal = [{ "a": 4.0, "kids": [{ "a": 5.0, "kids": [] }] }]
+val rs: R[] = rr
+print(rs[0]["kids"][0]["a"] + 1)
+print(rs)
+"#);
+    assert_eq!(out, vec![
+        r#"8 [{"f": 7, "g": 200, "h": -5}]"#,
+        r#"[{"t": {"f": 7, "g": 200, "h": -5}}]"#,
+        r#"[{"f": 7.0, "g": 200.0, "h": -5.0}]"#,
+        "6",
+        r#"[{"a": 4, "kids": [{"a": 5, "kids": []}]}]"#,
+    ]);
+}
+
+// #1285: a tuple position of a self-referencing record type converts what goes into it at every depth.
+#[test]
+fn test_a_self_referencing_record_put_into_a_tuple_position_is_converted_at_every_depth() {
+    let out = run(r#"
+import { print } from "std/io"
+type D = { "n": Int32, "x": String, "in": D | Null }
+type W = { "n": Int32, "in": W | Null }
+val d: D = { "n": 1, "x": "x", "in": { "n": 2, "x": "y", "in": null } }
+val a: [D, Int32] = [d, 1]
+val t: [W, Int32] = a
+val i = t[0]["in"]
+if i != null then
+  val s: W = i
+  s["in"] = { "n": 3, "in": null }
+  print(s)
+print(d)
+val mk = (v: D): [W, Int32] => [v, 2]
+print(mk(d)[0])
+val l: [W, Int32][] = [[d, 3]]
+print(l[0][0])
+d["in"] = d
+val cyc = mk(d)
+val c = cyc[0]["in"]
+if c != null then print(c["n"])
+d["in"] = null
+"#);
+    let w = r#"{"n": 1, "in": {"n": 2, "in": null}}"#;
+    assert_eq!(out, vec![
+        r#"{"n": 2, "in": {"n": 3, "in": null}}"#,
+        r#"{"n": 1, "x": "x", "in": {"n": 2, "x": "y", "in": null}}"#,
+        w,
+        w,
+        "1",
+    ]);
+}
+
+// Two records that differ only inside a nullable record field are two layouts.
+#[test]
+fn test_records_differing_only_inside_a_nullable_field_are_not_read_as_one() {
+    let out = run(r#"
+import { print } from "std/io"
+type P = { "x": String, "n": Int32 }
+type Q = { "n": Int32 }
+type H = { "p": P | Null }
+type G = { "p": Q | Null }
+val h: H = { "p": { "x": "z", "n": 5 } }
+val gs: [G, Int32] = [h, 1]
+val gp = gs[0]["p"]
+if gp != null then print(gp["n"])
+val g: G = h
+print(g)
+print(h)
+"#);
+    assert_eq!(out, vec!["5", r#"{"p": {"n": 5}}"#, r#"{"p": {"x": "z", "n": 5}}"#]);
 }
