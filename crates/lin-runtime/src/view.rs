@@ -184,15 +184,16 @@ unsafe fn view_map<N>(
             let name = (*key).payload as *mut LinString;
             let text = std::slice::from_raw_parts((*name).data.as_ptr(), (*name).len as usize);
             if let Some(at) = node(text) {
-                let entry = crate::map::lin_map_get(map, name);
-                if let Some(new) = view(entry, at, depth + 1) {
+                let entry = crate::map::map_value(map, name);
+                if let Some(new) = view(entry.as_ref().map_or(std::ptr::null(), |entry| entry), at, depth + 1) {
                     crate::string::rc_inc!(name as *mut u32);
                     changed.push((name, 0, new));
                 }
             }
         } else if let Some(at) = node(b"") {
             let number = (*key).payload as i64;
-            if let Some(new) = view(crate::map::lin_map_get_int(map, number), at, depth + 1) {
+            let entry = crate::map::map_value_int(map, number);
+            if let Some(new) = view(entry.as_ref().map_or(std::ptr::null(), |entry| entry), at, depth + 1) {
                 changed.push((std::ptr::null_mut(), number, new));
             }
         }
@@ -582,11 +583,9 @@ unsafe fn integral(value: &TaggedVal, shape: *const Shape, depth: u32) -> Option
             let mut changes = Vec::new();
             crate::sealed::record_walk_fields(record_of(shape), |name, _, nkind, nested| {
                 let key = crate::sealed::field_name_key(name);
-                let found = crate::map::lin_map_get(map, key);
-                if found.is_null() {
+                let Some(field) = crate::map::map_value(map, key) else {
                     return;
-                }
-                let field = std::ptr::read(found);
+                };
                 let new = match nkind {
                     NKIND_INT8 | NKIND_INT16 | NKIND_INT32 | NKIND_INT64 | NKIND_UINT8 | NKIND_UINT16 | NKIND_UINT32 | NKIND_UINT64
                         if matches!(field.tag, TAG_FLOAT32 | TAG_FLOAT64) =>
@@ -688,11 +687,9 @@ impl RecordCopier {
     unsafe fn fill_record(&mut self, copy: *mut LinMap, node: *const CopyNode) {
         for i in 0..(*node).count {
             let field = &*(*node).fields.add(i);
-            let found = crate::map::lin_map_get(copy, field.key);
-            if found.is_null() {
+            let Some(value) = crate::map::map_value(copy, field.key) else {
                 continue;
-            }
-            let value = std::ptr::read(found);
+            };
             let new = match field.convert {
                 Some(convert) if value.tag == TAG_RECORD => {
                     Some(TaggedVal { tag: TAG_RECORD, _pad: [0; 7], payload: convert(value.payload as *mut u8) as u64 })
@@ -836,11 +833,9 @@ unsafe fn whole_floats(value: &TaggedVal, desc: *const u8, depth: u32) {
     let map = value.payload as *mut LinMap;
     crate::sealed::record_walk_fields(desc, |name, _, nkind, nested| {
         let key = crate::sealed::field_name_key(name);
-        let found = crate::map::lin_map_get(map, key);
-        if found.is_null() {
+        let Some(field) = crate::map::map_value(map, key) else {
             return;
-        }
-        let field = std::ptr::read(found);
+        };
         if nkind == NKIND_SEALED {
             whole_floats(&field, nested, depth + 1);
         } else if matches!(field.tag, TAG_FLOAT32 | TAG_FLOAT64)

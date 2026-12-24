@@ -1,4 +1,4 @@
 __dropS_H_|24_4r: lin_sumnode_free=1 lin_sumnode_release_deep=2
-build: lin_map_alloc=1 lin_map_get=1 lin_map_release=3 lin_map_set=1 lin_panic=1 lin_summat1_H=1 lin_sumproj_H=2 lin_unbox_int32=1
+build: lin_map_alloc=1 lin_map_get_into=1 lin_map_release=3 lin_map_set=1 lin_panic=1 lin_summat1_H=1 lin_sumproj_H=2 lin_unbox_int32=1
 main: lin_args_init=1 lin_box_str=1 lin_closure_release=2 lin_string_build_parts=1 lin_string_release=1 lin_tagged_free_box=1
 mk: lin_box_sumnode=1 lin_map_alloc=1 lin_map_set=3 lin_tagged_free_box=1
