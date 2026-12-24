@@ -34,6 +34,7 @@ On Linux the test harness links test programs with lld when it finds it (`apt in
 Environment variables for `lin build`:
 - `LIN_EMIT_IR=1` — write the LLVM IR (`.ll`) alongside the binary
 - `LIN_NO_OPT=1` — skip LLVM optimisation passes (faster builds, slower output)
+- `LIN_BUILD_CACHE=0` — build even when nothing changed; `trace` says which happened (COMPILER.md § Build cache). The integration harness sets `0`
 - `LIN_UNWIND_PADS=1` — emit the unwind cleanup blocks (landing pads that release a frame's owned values when a fault unwinds to an async boundary) for every program, not only those that use async; used to run the whole corpus through the cleanup path (#439)
 - `LIN_LAYOUT_FLAGS="<llvm opts>"` — override the LLVM codegen layout options (default `--align-all-functions=6 --align-all-nofallthru-blocks=6`, only codegen options are supported (help/version/print-* are rejected); keeps benchmark timings independent of where the linker places code; issue #321). `benchmarks/layout-check.sh` measures layout sensitivity
 - `LIN_SLP_MAX_BITS=<n>` — register width the SLP vectoriser is limited to (`-slp-max-reg-size`, default 128; `0` leaves LLVM's default). Independent of `LIN_LAYOUT_FLAGS`; the loop vectoriser is not capped

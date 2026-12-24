@@ -1037,6 +1037,7 @@ dependencies = [
  "lin-lex",
  "lin-parse",
  "lin-runtime",
+ "serde",
  "sha2",
 ]
 

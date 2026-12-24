@@ -60,7 +60,7 @@ pub(crate) fn trim_after_write(dir: &Path, key: &str) {
     }
 }
 
-fn trim(dir: &Path, limit: u64, target: u64) {
+pub(crate) fn trim(dir: &Path, limit: u64, target: u64) {
     let mut entries: Vec<(SystemTime, u64, PathBuf)> = entry_files(dir)
         .filter_map(|path| {
             let meta = fs::metadata(&path).ok()?;
@@ -108,11 +108,11 @@ fn is_id(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// `<64 hex>.typed`, `<64 hex>.sig`, or the temporary file either is written through.
+/// `<64 hex>.typed`, `<64 hex>.sig`, `<64 hex>.bin`, or the temporary file one is written through.
 fn is_entry_name(name: &str) -> bool {
     let mut parts = name.split('.');
     let key = parts.next().unwrap_or_default();
-    let kind = matches!(parts.next(), Some("typed" | "sig"));
+    let kind = matches!(parts.next(), Some("typed" | "sig" | "bin"));
     let rest: Vec<&str> = parts.collect();
     let temporary = matches!(rest[..], ["tmp", pid, seq] if pid.parse::<u64>().is_ok() && seq.parse::<u64>().is_ok());
     key.len() == 64 && key.bytes().all(|b| b.is_ascii_hexdigit()) && kind && (rest.is_empty() || temporary)
@@ -149,6 +149,16 @@ mod tests {
         let when = SystemTime::now() - Duration::from_secs(age_days * 24 * 60 * 60);
         fs::File::options().write(true).open(&path).unwrap().set_modified(when).unwrap();
         path
+    }
+
+    #[test]
+    fn a_kept_binary_counts_towards_the_limit_like_any_entry() {
+        let dir = scratch("trim_bin");
+        let old = entry(&dir, 1, "bin", 40, 2);
+        let new = entry(&dir, 2, "bin", 40, 1);
+        trim(&dir, 60, 60);
+        assert!(!old.exists() && new.exists());
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]

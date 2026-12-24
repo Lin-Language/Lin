@@ -1,6 +1,7 @@
 //! Binary production pipeline for Lin.
 //! Orchestrates: source -> lex -> parse -> type check -> LLVM codegen -> link -> binary.
 
+mod build_cache;
 mod cache_dir;
 
 use lin_check::stdlib::source as stdlib_source;
@@ -38,6 +39,8 @@ pub struct CompileOptions {
     /// to the previous behaviour). Set by `LIN_PGO_GEN=1` (instrument) or
     /// `LIN_PGO_USE=<profdata>` (use merged profile).
     pub pgo: PgoMode,
+    /// Take the binary an earlier build of the same program kept, and keep this one (COMPILER.md § Build cache).
+    pub reuse: bool,
 }
 
 #[derive(Debug)]
@@ -143,6 +146,16 @@ struct CheckedFrontEnd {
     warnings: Vec<lin_common::Diagnostic>,
     /// `Findings::call_copies` of every module.
     call_copies: Vec<lin_check::types::Type>,
+    /// Every source file read.
+    sources: Vec<build_cache::Source>,
+}
+
+/// What a finished build says about keeping its binary.
+struct Built {
+    sources: Vec<build_cache::Source>,
+    /// `false` when the binary depends on more than the sources, or the build had something to say
+    /// that a reused one would not.
+    keep: bool,
 }
 
 /// Run the shared front end: read source, lex+parse, recursively resolve+type-check imports,
@@ -182,7 +195,8 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     let mut import_order: Vec<String> = Vec::new();
     // import_sources holds (abs_source_path, source_text) for user-defined (non-stdlib) imports only.
     let mut import_sources: HashMap<String, (String, String)> = HashMap::new();
-    pre_resolve_imports_from_ast(&mut ast_module, &base_dir, source_path, &mut imported_modules, &mut import_order, &mut import_sources)?;
+    let mut sources = vec![build_cache::Source::new(source_path, &source)];
+    pre_resolve_imports_from_ast(&mut ast_module, &base_dir, source_path, &mut imported_modules, &mut import_order, &mut import_sources, &mut sources)?;
 
     // The entry module's tag: its canonical path relative to its own directory (the project root).
     let main_tag = tag_of(
@@ -269,6 +283,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         entry_key,
         warnings: check_warnings,
         call_copies,
+        sources,
     })
 }
 
@@ -345,6 +360,18 @@ pub fn check(opts: &CheckOptions) -> Result<Vec<lin_common::Diagnostic>, Compile
 }
 
 pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
+    let entry = build_cache::Entry::of(opts);
+    if entry.as_ref().is_some_and(|e| e.reuse(&opts.output_path)) {
+        return Ok(());
+    }
+    let built = build(opts)?;
+    if let Some(entry) = entry.filter(|_| built.keep) {
+        entry.keep(&opts.output_path, built.sources);
+    }
+    Ok(())
+}
+
+fn build(opts: &CompileOptions) -> Result<Built, CompileError> {
     // A destination-passing fact the post-RC IR does not bear out unwinds with `dps::Mismatch`; build again with
     // the pass off rather than fail a valid program.
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| compile_once(opts))) {
@@ -357,7 +384,7 @@ pub fn compile(opts: &CompileOptions) -> Result<(), CompileError> {
     }
 }
 
-fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
+fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
     let CheckedFrontEnd {
         source,
         module_name,
@@ -368,7 +395,9 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         import_sources,
         entry_key,
         warnings,
+        sources,
     } = check_front_end(&opts.source_path)?;
+    let mut keep = warnings.is_empty();
 
     lin_ir::lit_erase::erase_int_lit_unions(&mut typed_module);
     for m in imported_modules.values_mut() {
@@ -539,6 +568,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         let (errors, warnings): (Vec<_>, Vec<_>) = mono_diags
             .into_iter()
             .partition(|d| matches!(d.severity, lin_common::Severity::Error));
+        keep &= warnings.is_empty();
         for w in &warnings {
             w.render(&opts.source_path.to_string_lossy(), &source);
         }
@@ -748,7 +778,9 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
         let _ = std::fs::remove_file(&obj_path);
     }
 
-    Ok(())
+    // A foreign library is found and linked by the system toolchain, from files no key here names.
+    keep &= foreign_libs.is_empty();
+    Ok(Built { sources, keep })
 }
 
 // -------------------------------------------------------------------------
@@ -1327,6 +1359,9 @@ struct ImportGraph {
     root: PathBuf,
     /// identity -> loaded module.
     modules: HashMap<String, LoadedModule>,
+    /// Every path an import of a user module was written as, with the identity it led to. Two can
+    /// lead to one module, and either can come to lead elsewhere.
+    spellings: Vec<(PathBuf, String)>,
     /// Insertion order of identities (first-seen DFS order), used to keep SCC processing and the
     /// resulting `import_order` deterministic.
     order: Vec<String>,
@@ -1353,6 +1388,9 @@ fn build_import_graph(
         let spelling = std::mem::replace(path, key.clone());
         let path = &spelling;
         let span = &*span;
+        if stdlib_source(path).is_none() {
+            graph.spellings.push((base_dir.join(format!("{}.lin", path)), identity.clone()));
+        }
 
         if graph.modules.contains_key(&identity) {
             continue;
@@ -1585,9 +1623,15 @@ fn pre_resolve_imports_from_ast(
     cache: &mut HashMap<String, TypedModule>,
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
+    sources: &mut Vec<build_cache::Source>,
 ) -> Result<(), CompileError> {
-    let mut graph = ImportGraph { root: base_dir.to_path_buf(), modules: HashMap::new(), order: Vec::new() };
+    let mut graph = ImportGraph { root: base_dir.to_path_buf(), modules: HashMap::new(), order: Vec::new(), spellings: Vec::new() };
     build_import_graph(ast_module, base_dir, &_entry_path.display().to_string(), &mut graph)?;
+    for (path, identity) in &graph.spellings {
+        if let Some(m) = graph.modules.get(identity) {
+            sources.push(build_cache::Source::new(path, &m.src_text));
+        }
+    }
     let sccs = tarjan_sccs(&graph);
 
     // identity -> content_hash of that module's resolved `ModuleSignature`. Populated as each SCC
@@ -2721,6 +2765,25 @@ const SHARED_ARCHIVE_SLACK: std::time::Duration = std::time::Duration::from_secs
 
 fn shared_archive_is_stale(plain: std::time::SystemTime, shared: std::time::SystemTime) -> bool {
     plain.duration_since(shared).map_or(false, |lag| lag > SHARED_ARCHIVE_SLACK)
+}
+
+/// Every file outside the sources and `lin` itself that a link may read, for the build cache's key.
+fn link_inputs() -> Option<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    if let Some(plain) = find_runtime_lib().ok()? {
+        files.push(plain.with_file_name("liblin_runtime_shared.a"));
+        files.push(plain);
+    }
+    files.extend(std::env::var_os("LIN_RUNTIME_LIB_SHARED").map(PathBuf::from));
+    if let toolchain::ToolchainStatus::Found(tc) = toolchain::find_bundled_toolchain() {
+        files.push(tc.root.join("STAMP"));
+        files.extend(toolchain::REQUIRED_SYSROOT_FILES.iter().map(|name| tc.sysroot_file(name)));
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for tool in ["cc", "clang", "ld", "ld.lld"] {
+        files.extend(std::env::split_paths(&path).map(|dir| dir.join(tool)).find(|p| p.is_file()));
+    }
+    Some(files)
 }
 
 fn find_runtime_lib() -> Result<Option<PathBuf>, CompileError> {
