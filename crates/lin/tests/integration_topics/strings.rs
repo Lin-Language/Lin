@@ -1842,3 +1842,51 @@ show("${{"ab".repeat(40)}}é")
         .collect();
     assert_eq!(run(&source), expected);
 }
+
+const STRING_EQUALITY: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, map, range } from "std/iter"
+import { join } from "std/string"
+
+val eq = (a: String, b: String) => "${a == b}${a != b}"
+
+val show = (n: Int32) =>
+  val pairs = [
+    ["", ""], ["", "a"], ["a", ""], ["ab", "ab"], ["ab", "abc"], ["ab", "ac"], ["abc", "xbc"],
+    ["a string well over sixteen bytes", "a string well over sixteen bytes"],
+    ["é日", "é日"], ["é日", "é月"]
+  ]
+  return pairs.map(p => eq("${p[0]}${n}", "${p[1]}${n}")).join(" ")
+
+print(show(1))
+val same = "s${1}"
+print(eq(same, same))
+val maybe = (i: Int32): String | Null => if i == 0 then null else "x${i}"
+range(0, 2).for(i =>
+  val a = maybe(i)
+  val b = maybe(i + 1)
+  print("${a == b} ${a == "x1"} ${a != null}"))
+"#;
+
+/// `==` and `!=` on strings through each way the inline comparison can end, a `String | Null` included.
+#[test]
+fn test_string_equality_at_every_exit() {
+    let t = "truefalse";
+    let f = "falsetrue";
+    let want = vec![
+        [t, f, f, t, f, f, f, t, t, f].join(" "),
+        t.to_string(),
+        "false false false".to_string(),
+        "false true true".to_string(),
+    ];
+    assert_eq!(run(STRING_EQUALITY), want);
+    if let Some(out) = run_asan_case_full(STRING_EQUALITY, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+    // Each constant answer has a branch of its own, rather than being folded into one flag.
+    let ir = build_ir(r#"import { print } from "std/io"
+val eq = (a: String, b: String) => a == b
+print(eq("a", "b"))
+"#);
+    assert!(ir.contains("seq_some:") && !ir.contains("seq_haslast"), "{ir}");
+}
