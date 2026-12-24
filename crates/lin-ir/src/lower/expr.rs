@@ -678,6 +678,11 @@ fn is_nullable_map_var(object: &TypedExpr, obj_ty: &Type) -> bool {
         && vs.contains(obj_ty)
 }
 
+/// Whether evaluating `e` may assign a variable. A variable read before `e` then has to hold its value.
+fn may_assign_a_var(e: &TypedExpr, ctx: &LowerCtx) -> bool {
+    ctx.effects.of_body(&[], e).may_assign_vars()
+}
+
 /// The box a union variable holds, without a reference of its own, and its type. The caller reads it
 /// after everything else it evaluates.
 fn lower_var_box_borrowed(object: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> (Temp, Type) {
@@ -2760,11 +2765,14 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let narrowed_map = map_behind_null(&obj_ty, &key_ty, result_type);
             let (obj_temp, key_temp) = match lower_container_base_borrowed_check(object, ctx) {
                 _ if narrowed_map.is_some() => {
-                    let key_temp = lower_expr(key, builder, ctx);
-                    let held = match object.as_ref() {
-                        TypedExpr::LocalGet { .. } => lower_var_box_borrowed(object, builder, ctx).0,
-                        _ => lower_expr(object, builder, ctx),
-                    };
+                    let (held, key_temp) =
+                        if matches!(object.as_ref(), TypedExpr::LocalGet { .. }) && !may_assign_a_var(key, ctx) {
+                            let key_temp = lower_expr(key, builder, ctx);
+                            (lower_var_box_borrowed(object, builder, ctx).0, key_temp)
+                        } else {
+                            let held = lower_expr(object, builder, ctx);
+                            (held, lower_expr(key, builder, ctx))
+                        };
                     let map_ty = narrowed_map.clone().unwrap_or_else(|| obj_ty.clone());
                     let map = builder.alloc_temp(map_ty.clone());
                     builder.emit(Instruction::Call {

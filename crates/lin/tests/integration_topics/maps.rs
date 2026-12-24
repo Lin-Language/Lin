@@ -3674,7 +3674,7 @@ run(7)
 }
 
 // A write through a variable holding `{ K: V } | Null` borrows the box the variable holds: a `Null`
-// variable makes it a no-op, and the map written is the one held once the key and value are computed.
+// variable makes it a no-op, and the map written is the one held before the key and value are computed.
 #[test]
 fn test_writing_through_a_nullable_map_variable() {
     let src = r##"import { print } from "std/io"
@@ -3777,7 +3777,7 @@ range(0, 2).for(i => run(i))
             vec![
                 format!("v {i} next {i} written {i} null"),
                 format!("v {i} null"),
-                "null".to_string(),
+                format!("shared {i}"),
                 format!("again {i} null"),
                 format!("top {i}"),
                 format!("one {i} null"),
@@ -3785,6 +3785,230 @@ range(0, 2).for(i => run(i))
             ]
         })
         .collect();
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// A read `m[k()]` takes the map before the key runs; a write `m[k()] = v()` takes it after both, for a
+// plain and a nullable map alike.
+#[test]
+fn test_reads_and_writes_through_a_nullable_map_keep_their_evaluation_order() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+type M = { String: Int32 }
+
+
+var g: M | Null = { "a": 1 }
+var old: M | Null = g
+val swapK = (): String =>
+  g = { "a": 5 }
+  return "a"
+val swapV = (): Int32 =>
+  g = { "a": 6 }
+  return 8
+val dropK = (): String =>
+  g = null
+  return "a"
+val show = (tag: String) =>
+  print("${tag} g=${toString(g)} old=${toString(old)}")
+
+g[swapK()] = 2
+show("global key")
+g = { "a": 1 }
+old = g
+g["a"] = swapV()
+show("global value")
+g = { "a": 1 }
+old = g
+g[dropK()] = 3
+show("global drop")
+g = null
+old = null
+g[swapK()] = 4
+show("global null-then-set")
+
+var p: M = { "a": 1 }
+var pold: M = p
+val pswapK = (): String =>
+  p = { "a": 5 }
+  return "a"
+val pswapV = (): Int32 =>
+  p = { "a": 6 }
+  return 8
+p[pswapK()] = 2
+print("plain key p=${toString(p)} old=${toString(pold)}")
+p = { "a": 1 }
+pold = p
+p["a"] = pswapV()
+print("plain value p=${toString(p)} old=${toString(pold)}")
+
+val local = () =>
+  var h: M | Null = { "a": 1 }
+  var ho: M | Null = h
+  val chg = (): String =>
+    h = { "a": 9 }
+    return "a"
+  val chv = (): Int32 =>
+    h = { "a": 7 }
+    return 8
+  val drop = (): String =>
+    h = null
+    return "a"
+  h[chg()] = 2
+  print("cell key h=${toString(h)} old=${toString(ho)}")
+  h = { "a": 1 }
+  ho = h
+  h["a"] = chv()
+  print("cell value h=${toString(h)} old=${toString(ho)}")
+  h = { "a": 1 }
+  ho = h
+  h[drop()] = 3
+  print("cell drop h=${toString(h)} old=${toString(ho)}")
+local()
+
+val make = (): M | Null =>
+  print("object")
+  return { "a": 1 }
+val kk = (): String =>
+  print("key")
+  return "a"
+val vv = (): Int32 =>
+  print("value")
+  return 3
+val order = () =>
+  var x: M | Null = make()
+  x[kk()] = vv()
+  print(toString(x))
+order()
+
+val ssa = () =>
+  var s: M | Null = { "a": 1 }
+  val so = s
+  s[if true then
+    s = null
+    "a"
+  else
+    "b"] = 4
+  print("ssa key s=${toString(s)} old=${toString(so)}")
+  s = { "a": 1 }
+  print(toString(s[if true then
+    s = { "a": 2 }
+    "a"
+  else
+    "b"]))
+ssa()
+val viaParam = (f: () => String) =>
+  var q: M | Null = { "a": 1 }
+  val chg = (): String =>
+    q = { "a": 9 }
+    return f()
+  print(toString(q[chg()] ?? 0))
+viaParam(() => "a")
+val mk = (b: Boolean): M | Null =>
+  print("map")
+  if b then
+    return { "a": 1 }
+  return null
+val key = (s: String): String =>
+  print("key")
+  return s
+print(toString(mk(true)[key("a")]))
+print(toString(mk(false)[key("a")] ?? 7))
+var rg: M | Null = { "a": 1 }
+val swap = (): String =>
+  rg = { "a": 5 }
+  return "a"
+print(toString(rg[swap()]))
+val readLocal = () =>
+  var h: M | Null = { "a": 1, "b": 2 }
+  val chg = (): String =>
+    h = { "a": 9 }
+    return "a"
+  print(toString(h[chg()] ?? 0))
+  val drop = (): String =>
+    h = null
+    return "a"
+  print(toString(h[drop()] ?? -1))
+readLocal()
+type U = { String: String | Int32[] | { "x": Int32 } }
+val us = (u: U | Null, k: String) =>
+  val v = u[k]
+  print(toString(v))
+  print(toString(u[k] ?? "none"))
+us({ "a": "s", "b": [1, 2], "c": { "x": 1 } }, "b")
+us({ "a": "s", "b": [1, 2], "c": { "x": 1 } }, "c")
+us(null, "c")
+var a: M = { "x": 1 }
+val keepA = a
+val fa = (): Int32 =>
+  a = { "new": 1 }
+  return 9
+a["k"] = fa()
+print("plain global old=${toString(keepA)} new=${toString(a)}")
+var b: M | Null = { "x": 1 }
+val keepB = b
+val fb = (): Int32 =>
+  b = { "new": 1 }
+  return 9
+b["k"] = fb()
+print("nullable global old=${toString(keepB)} new=${toString(b)}")
+val loc = () =>
+  var c: M = { "x": 1 }
+  val keepC = c
+  val fc = (): Int32 =>
+    c = { "new": 1 }
+    return 9
+  c["k"] = fc()
+  print("plain captured old=${toString(keepC)} new=${toString(c)}")
+  var d: M | Null = { "x": 1 }
+  val keepD = d
+  val fd = (): Int32 =>
+    d = { "new": 1 }
+    return 9
+  d["k"] = fd()
+  print("nullable captured old=${toString(keepD)} new=${toString(d)}")
+loc()
+"##;
+    let want = vec![
+        r#"global key g={"a": 2} old={"a": 1}"#,
+        r#"global value g={"a": 8} old={"a": 1}"#,
+        r#"global drop g=null old={"a": 1}"#,
+        r#"global null-then-set g={"a": 4} old=null"#,
+        r#"plain key p={"a": 2} old={"a": 1}"#,
+        r#"plain value p={"a": 8} old={"a": 1}"#,
+        r#"cell key h={"a": 2} old={"a": 1}"#,
+        r#"cell value h={"a": 8} old={"a": 1}"#,
+        r#"cell drop h=null old={"a": 1}"#,
+        r#"object"#,
+        r#"key"#,
+        r#"value"#,
+        r#"{"a": 3}"#,
+        r#"ssa key s=null old={"a": 1}"#,
+        r#"1"#,
+        r#"1"#,
+        r#"map"#,
+        r#"key"#,
+        r#"1"#,
+        r#"map"#,
+        r#"key"#,
+        r#"7"#,
+        r#"1"#,
+        r#"1"#,
+        r#"9"#,
+        r#"[1, 2]"#,
+        r#"[1, 2]"#,
+        r#"{"x": 1}"#,
+        r#"{"x": 1}"#,
+        r#"null"#,
+        r#"none"#,
+        r#"plain global old={"x": 1} new={"new": 1, "k": 9}"#,
+        r#"nullable global old={"x": 1} new={"new": 1, "k": 9}"#,
+        r#"plain captured old={"x": 1} new={"new": 1, "k": 9}"#,
+        r#"nullable captured old={"x": 1} new={"new": 1, "k": 9}"#,
+    ];
     assert_eq!(run(src), want);
     assert_eq!(run_rc_exact(src), want);
     if let Some(out) = run_asan_case_full(src, None, true, true, true) {
