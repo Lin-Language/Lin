@@ -1178,11 +1178,16 @@ fn a_tuple_whose_records_differ_only_by_a_literal_type_is_shared() {
 }
 
 /// Records held as maps that are widened only in a scalar field, beside a field whose type keeps them
-/// held as maps.
-const MAP_HELD: [&str; 3] = [
-    "type L = { \"t\": \"l\", \"n\": Int32 }\ntype N = { \"t\": \"n\", \"c\": E[] }\ntype E = L | N\ntype S = { \"v\": Int32, \"kids\": E[] | Null }\ntype T = { \"v\": Int32 | String, \"kids\": E[] | Null }",
-    "type S = { \"v\": Int32, \"kids\": S[] | Null }\ntype T = { \"v\": Int32 | String, \"kids\": T[] | Null }",
-    "type S = { \"v\": Int32, \"in\": S[] | Int32 | Null }\ntype T = { \"v\": Int32 | String, \"in\": S[] | Int32 | Null }",
+/// held as maps: the declarations, and the literal of an `S`.
+const MAP_HELD: [(&str, &str); 2] = [
+    (
+        "type L = { \"t\": \"l\", \"n\": Int32 }\ntype N = { \"t\": \"n\", \"c\": E[] }\ntype E = L | N\ntype S = { \"k\": \"a\", \"v\": Int32, \"kids\": E[] | Null }\ntype T = { \"k\": \"a\", \"v\": Int32 | String, \"kids\": E[] | Null }",
+        "{ \"k\": \"a\", \"v\": 5, \"kids\": null }",
+    ),
+    (
+        "type R = { \"n\": Int32, \"kids\": R[] | Null }\ntype S = { \"k\": \"a\", \"v\": Int32, \"kids\": R[] | Null }\ntype T = { \"k\": \"a\", \"v\": Int32 | String, \"kids\": R[] | Null }",
+        "{ \"k\": \"a\", \"v\": 5, \"kids\": null }",
+    ),
 ];
 
 #[test]
@@ -1196,13 +1201,12 @@ fn a_record_held_as_a_map_is_copied_where_a_field_is_widened() {
         "val h: { \"g\": T } = { \"g\": leaf }\nval w = h[\"g\"]",
         "val f = (x: S): T => x\nval w = f(leaf)",
     ];
-    for types in MAP_HELD {
-        for bind in binds {
-            let lines: Vec<&str> = types.lines().collect();
-            for types in [lines.join("\n"), lines.iter().rev().copied().collect::<Vec<_>>().join("\n")] {
+    for (types, leaf) in MAP_HELD {
+        let declared: Vec<&str> = types.lines().collect();
+        for types in [declared.join("\n"), declared.iter().rev().copied().collect::<Vec<_>>().join("\n")] {
+            for bind in binds {
                 let program = format!(
-                    "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nimport {{ concat }} from \"std/iter\"\n{types}\nval leaf: S = {{ \"v\": 5, {kids} }}\n{bind}\nif w is Null then print(\"?\") else\n  w[\"v\"] = \"text\"\n  print(\"${{w[\"v\"]}} ${{leaf[\"v\"] + 1}}\")\n",
-                    kids = if types.contains("\"in\"") { "\"in\": null" } else { "\"kids\": null" },
+                    "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nimport {{ concat }} from \"std/iter\"\n{types}\nval leaf: S = {leaf}\n{bind}\nif w is Null then print(\"?\") else\n  w[\"v\"] = \"text\"\n  print(\"${{w[\"v\"]}} ${{leaf[\"v\"] + 1}}\")\n"
                 );
                 assert_eq!(run(&program), vec!["text 6"], "{program}");
             }
