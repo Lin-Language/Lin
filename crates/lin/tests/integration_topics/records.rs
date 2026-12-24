@@ -13466,3 +13466,109 @@ print(wrap(cont(e)))
     let row = r#"{"c": {"a": {"c": {}, "n": 1}}, "n": 0}"#;
     assert_union_case(src, &[row, row]);
 }
+
+fn record_literal_test_source() -> &'static str {
+    r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+
+type E = { "kind": String, "size": Int32, "on": Boolean, "rate": Float64, "note": String | Null, "tiny": UInt8 }
+
+val show = (e: E): String =>
+  val a: String = match e
+    is { "kind": "write", "on": true } => "write-on"
+    is { "kind": "write" } => "write"
+    is { "size": 7, "kind": k } => "seven ${k}"
+    is { "tiny": 300 } => "three-hundred"
+    is { "tiny": 44 } => "forty-four"
+    is { "rate": 1 } => "rate-one"
+    is { "size": 1.5 } => "half"
+    is { "kind": "read", "note": n } => "read ${toString(n)}"
+    else => "other"
+  val b: String = match e
+    has { "kind": "open", "size": s } when s > 1 => "open ${s}"
+    has { "note": _ } => "noted"
+    else => "plain"
+  val c = e is { "kind": "write" }
+  val d = e is { "kind": "read", "size": 7 }
+  val f = e is { "on": false }
+  val g = e is { "note": "x" }
+  val h = e is { "note": _ }
+  return "${a} | ${b} | ${c} ${d} ${f} ${g} ${h}"
+
+val maybe = (e: E | Null): String =>
+  val a: String = match e
+    is { "kind": "write", "size": 1 } => "write1"
+    is { "kind": "read" } => "read"
+    is Null => "null"
+    else => "other"
+  val b = e is { "kind": "write" }
+  val c = e is { "size": 1, "on": true }
+  return "${a} ${b} ${c}"
+
+val make = (kind: String, size: Int32, on: Boolean, rate: Float64, note: String | Null, tiny: UInt8): E =>
+  { "kind": kind, "size": size, "on": on, "rate": rate, "note": note, "tiny": tiny }
+
+print(show(make("write", 1, true, 0.0, null, 0)))
+print(show(make("write", 1, false, 0.0, "x", 0)))
+print(show(make("open", 7, true, 0.0, null, 0)))
+print(show(make("open", 2, true, 0.0, "y", 44)))
+print(show(make("z", 2, true, 1.0, null, 1)))
+print(show(make("read", 7, false, 0.0, "x", 0)))
+print(show(make("read", 3, false, 0.0, null, 0)))
+print(maybe(make("write", 1, true, 0.0, null, 0)))
+print(maybe(make("read", 2, false, 0.0, null, 0)))
+print(maybe(null))
+
+range(0, 3).for(i =>
+  val s: String = match make("read", i, false, 0.0, "n${toString(i)}", 1)
+    is { "kind": "read", "note": n } => "temp ${toString(n)}"
+    else => "no"
+  print("${s} ${make("write", i, true, 0.0, null, 0) is { "kind": "write" }}"))
+"#
+}
+
+fn record_literal_test_output() -> Vec<&'static str> {
+    vec![
+        r#"write-on | noted | true false false false true"#,
+        r#"write | noted | true false true true true"#,
+        r#"seven open | open 7 | false false false false true"#,
+        r#"forty-four | open 2 | false false false false true"#,
+        r#"rate-one | noted | false false false false true"#,
+        r#"seven read | noted | false true true true true"#,
+        r#"read null | noted | false false true false true"#,
+        r#"write1 true true"#,
+        r#"read false false"#,
+        r#"null false false"#,
+        r#"temp n0 true"#,
+        r#"temp n1 true"#,
+        r#"temp n2 true"#,
+    ]
+}
+
+#[test]
+fn test_literal_fields_of_a_typed_record_are_compared_in_place() {
+    assert_eq!(run_rc_exact(record_literal_test_source()), record_literal_test_output());
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+type E = { "kind": String, "size": Int32, "on": Boolean }
+val f = (e: E, m: E | Null): Int32 =>
+  val n: Int32 = match e
+    is { "kind": "write", "on": true } => 1
+    has { "size": 7 } => 2
+    else => 3
+  if e is { "kind": "read" } && m is { "kind": "open", "size": 1 } then return n + 1
+  return n
+print(f({ "kind": "write", "size": 1, "on": true }, null))
+"#,
+    );
+    assert!(!ir.lines().any(|l| l.contains("call") && l.contains("lin_value_")), "a field test looked the key up by name");
+    assert!(!ir.lines().any(|l| l.contains("call") && l.contains("lin_box_record")), "a typed record was boxed for a test");
+}
+
+#[test]
+fn test_literal_fields_of_a_typed_record_leak_nothing() {
+    if let Some(out) = run_asan_case(record_literal_test_source(), true, true) {
+        assert_eq!(out, record_literal_test_output());
+    }
+}

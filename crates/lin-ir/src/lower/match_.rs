@@ -811,16 +811,109 @@ fn nr_target_is_inner(scrut_ty: &Type, target: &Type, named_defs: &[(String, Typ
     false
 }
 
-/// The resolved sealed record type of a raw nullable record scrutinee (inline or `Named | Null`), when `tp` is an object
-/// pattern a non-null test plus plain field reads can serve: no `...rest`, no value constraint or
-/// type sub-pattern, and every key a declared field of the record (so its presence is static).
-fn nr_simple_object_pattern(tp: &TypedPattern, scrut_ty: &Type) -> Option<Type> {
+/// The fields of the record `ty` always is when non-null, if a value of `ty` is a bare record pointer:
+/// a sealed record, `R | Null`, or the self-recursive `Named | Null`.
+fn raw_record_fields(ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
+    match ty {
+        Type::Object { fields, sealed: true, .. } => Some(fields.clone()),
+        _ if is_nullable_sealed_record(ty) || crate::repr::is_named_nullable_union(ty) => Type::nullable_record_fields(ty),
+        _ => None,
+    }
+}
+
+/// The record type of a raw record scrutinee, when `tp` is an object pattern that field reads can serve:
+/// no `...rest` or type sub-pattern, every key a declared field (so its presence is static), and every
+/// value constraint a literal that compares natively with the field's type.
+pub(crate) fn nr_simple_object_pattern(tp: &TypedPattern, scrut_ty: &Type) -> Option<Type> {
     let TypedPattern::Object { fields, rest: None, .. } = tp else { return None };
-    let record = Type::nullable_record_fields(scrut_ty)?;
-    if !fields.iter().all(|f| f.type_test.is_none() && f.value_pattern.is_none() && record.contains_key(&f.key)) {
+    let record = raw_record_fields(scrut_ty)?;
+    let served = |f: &TypedPatternField| {
+        f.type_test.is_none()
+            && record.get(&f.key).is_some_and(|t| f.value_pattern.as_deref().is_none_or(|lit| native_eq_field(t, lit)))
+    };
+    if !fields.iter().all(served) {
         return None;
     }
     Some(Type::Object { fields: record, sealed: true, name: None })
+}
+
+fn native_eq_field(field_ty: &Type, lit: &TypedExpr) -> bool {
+    match (field_ty, lit) {
+        (Type::Str | Type::StrLit(_), TypedExpr::StringLit(..)) => true,
+        _ => native_eq_lit(field_ty, lit),
+    }
+}
+
+/// The test of an object pattern `nr_simple_object_pattern` accepted: the pointer is non-null (when it
+/// can be null) and each value-constrained field, read off the record, equals its literal.
+pub(crate) fn lower_record_pattern_test(
+    tp: &TypedPattern,
+    scrut: Temp,
+    scrut_ty: &Type,
+    record_ty: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Temp {
+    let (TypedPattern::Object { fields, .. }, Type::Object { fields: record, .. }) = (tp, record_ty) else {
+        unreachable!("accepted by nr_simple_object_pattern")
+    };
+    let nullable = !matches!(scrut_ty, Type::Object { .. });
+    let tests: Vec<_> = fields.iter().filter_map(|f| Some((&f.key, f.value_pattern.as_deref()?, &record[&f.key]))).collect();
+    let not_null = nullable.then(|| {
+        let is_null = builder.alloc_temp(Type::Bool);
+        builder.emit(Instruction::IsType { dst: is_null, val: scrut, ty: Type::Null });
+        let dst = builder.alloc_temp(Type::Bool);
+        builder.emit(Instruction::Unary { dst, op: UnaryOp::Not, operand: is_null, ty: Type::Bool });
+        dst
+    });
+    if tests.is_empty() {
+        return not_null.unwrap_or_else(|| builder.const_temp(Const::Bool(true)));
+    }
+    let null_edge = not_null.map(|cond| {
+        let fields_block = builder.alloc_block("record_fields");
+        let miss_block = builder.alloc_block("record_null");
+        let merge_block = builder.alloc_block("record_test");
+        builder.terminate(Terminator::CondJump { cond, then_block: fields_block, else_block: miss_block });
+        builder.switch_to(miss_block);
+        let miss = builder.const_temp(Const::Bool(false));
+        builder.terminate(Terminator::Jump(merge_block));
+        builder.switch_to(fields_block);
+        (miss, miss_block, merge_block)
+    });
+    let record_temp = if nullable {
+        // Same pointer: a borrowed alias of the scrutinee.
+        let narrowed = builder.alloc_temp(record_ty.clone());
+        builder.emit(Instruction::Bind { dst: narrowed, src: scrut, ty: record_ty.clone() });
+        narrowed
+    } else {
+        scrut
+    };
+    let mut all: Option<Temp> = None;
+    for (key, lit, field_ty) in tests {
+        let got = lower_scrut_index(record_temp, record_ty, key, field_ty, builder, ctx);
+        let lit_ty = lit.ty();
+        let lit_raw = lower_expr(lit, builder, ctx);
+        let operand_ty = if matches!(lit, TypedExpr::StringLit(..)) { Type::Str } else { field_ty.clone() };
+        let lit_temp = if operand_ty == Type::Str { lit_raw } else { coerce_to_slot_type(lit_raw, &lit_ty, field_ty, builder) };
+        let eq = builder.alloc_temp(Type::Bool);
+        builder.emit(Instruction::Binary { dst: eq, op: BinOp::Eq, lhs: got, rhs: lit_temp, operand_ty, ty: Type::Bool });
+        all = Some(match all {
+            None => eq,
+            Some(prev) => {
+                let dst = builder.alloc_temp(Type::Bool);
+                builder.emit(Instruction::Binary { dst, op: BinOp::And, lhs: prev, rhs: eq, operand_ty: Type::Bool, ty: Type::Bool });
+                dst
+            }
+        });
+    }
+    let all = all.expect("tests is not empty");
+    let Some((miss, miss_block, merge_block)) = null_edge else { return all };
+    let hit_block = builder.current_block;
+    builder.terminate(Terminator::Jump(merge_block));
+    builder.switch_to(merge_block);
+    let dst = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Phi { dst, ty: Type::Bool, incomings: vec![(all, hit_block), (miss, miss_block)] });
+    dst
 }
 
 /// Whether a match arm over a raw nullable sealed record scrutinee is served without boxing it.
@@ -866,8 +959,7 @@ pub(crate) fn lower_match(
     // A raw nullable sealed record (`R | Null`) scrutinee whose every arm is a null test, an `is R`
     // (non-null) test or a catch-all stays unboxed: the arms are pointer tests (`IsType` on the
     // NullableRecord repr), so no per-match box and no schema walk (#187).
-    let nr_raw = (is_nullable_sealed_record(&scrut_ty) || crate::repr::is_named_nullable_union(&scrut_ty))
-        && arms.iter().all(|arm| nr_arm_is_raw(&arm.pattern, &scrut_ty));
+    let nr_raw = raw_record_fields(&scrut_ty).is_some() && arms.iter().all(|arm| nr_arm_is_raw(&arm.pattern, &scrut_ty));
     let scrut_temp = if ns_raw || nr_raw {
         raw_scrut
     } else if is_nullable_sum(&scrut_ty) {
@@ -1190,16 +1282,12 @@ pub(crate) fn lower_match_pattern(
     }
     match pattern {
         TypedMatchPattern::Else => PatternTest::Always,
-        // Raw nullable sealed record scrutinee, simple object pattern (see `nr_raw`): matches exactly when the
-        // pointer is non-null; the fields are read straight off the record by `lower_typed_pattern_bindings`.
+        // Raw record scrutinee (see `nr_raw`): the fields are read straight off the record.
         TypedMatchPattern::Is(tp @ TypedPattern::Object { .. }) | TypedMatchPattern::Has(tp @ TypedPattern::Object { .. })
             if builder.temp_types.get(&scrut).is_some_and(|t| t == scrut_ty && nr_simple_object_pattern(tp, t).is_some()) =>
         {
-            let is_null = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::IsType { dst: is_null, val: scrut, ty: Type::Null });
-            let dst = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::Unary { dst, op: UnaryOp::Not, operand: is_null, ty: Type::Bool });
-            PatternTest::Cond(dst)
+            let record_ty = nr_simple_object_pattern(tp, scrut_ty).expect("checked by the guard");
+            PatternTest::Cond(lower_record_pattern_test(tp, scrut, scrut_ty, &record_ty, builder, ctx))
         }
         // A literal pattern matches by VALUE, not type: compare the scrutinee to the
         // literal (e.g. `"yes" => ...` must only match the string "yes", not every string).
