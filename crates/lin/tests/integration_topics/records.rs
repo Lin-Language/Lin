@@ -16519,3 +16519,42 @@ fn test_a_literal_only_one_record_can_be_is_shared_wherever_it_is_held() {
         }
     }
 }
+
+/// Records that differ only in literal types are one record: a write to a value typed as their union
+/// lands, narrowed or not, wherever the value is held.
+#[test]
+fn test_a_write_to_a_union_of_records_that_differ_only_in_literal_types_lands() {
+    for (literal, wide, first, next) in [("1 | 2", "Int32", "1", "7"), (r#""a" | "b""#, "String", r#""a""#, r#""z""#)] {
+        for union in ["A | B", "B | A"] {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+type A = {{ "n": {literal}, "k": Int32 }}
+type B = {{ "n": {wide}, "k": Int32 }}
+type U = {union}
+val set = (x: U): Null =>
+  if x is B then x["n"] = {next}
+val u: U = {{ "n": {first}, "k": 5 }}
+u["k"] = 9
+if u is B then u["n"] = {next}
+val p: U = {{ "n": {first}, "k": 1 }}
+set(p)
+val h: {{ "r": U }} = {{ "r": {{ "n": {first}, "k": 2 }} }}
+val f = h["r"]
+if f is B then f["n"] = {next}
+val l: U[] = [{{ "n": {first}, "k": 3 }}]
+val e = l[0]
+if e is B then e["n"] = {next}
+val m: {{ String: U }} = {{ "x": {{ "n": {first}, "k": 4 }} }}
+val v = m["x"]
+if v != null then
+  if v is B then v["n"] = {next}
+print("${{u["n"]}} ${{u["k"]}} ${{p["n"]}} ${{h["r"]["n"]}} ${{l[0]["n"]}} ${{m["x"]}}")
+"#
+            );
+            let n = next.trim_matches('"');
+            let want = format!(r#"{n} 9 {n} {n} {n} {{"n": {next}, "k": 4}}"#);
+            assert_eq!(run(&src), [want], "{src}");
+            run_asan_case(&src, true, true);
+        }
+    }
+}

@@ -142,7 +142,12 @@ pub fn erase_type(ty: &Type) -> Type {
                     out.push(e);
                 }
             }
-            Type::Union(out)
+            // Records that differ only in literal types are one record once erased, not a union of one.
+            if out.len() == 1 {
+                out.remove(0)
+            } else {
+                Type::Union(out)
+            }
         }
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(erase_type).collect(),
