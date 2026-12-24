@@ -15064,8 +15064,8 @@ w["n"] = 9
 val a: AnyVal = w
 val b: AnyVal = v
 print("${{a{read}["n"]}} ${{d["n"]}} ${{b{read}["n"]}}")
-a["s"] = null
-b["s"] = null
+a["s"] = {end}
+b["s"] = {end}
 d["s"] = {end}
 "#
         ));
