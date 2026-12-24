@@ -22,6 +22,9 @@ pub const TUPLE: u32 = 1024;
 /// Only particular strings or numbers are accepted, which the other bits cannot state: a container
 /// is within such a shape only where it was declared with that very type.
 pub const LITERAL: u32 = 2048;
+/// The type refers to itself here, so the shape does not state it: a value is checked whole against
+/// [`Shape::schema`], and stored as it is.
+pub const RECURSIVE: u32 = 4096;
 
 /// A number of any kind: a whole decimal may go into an integer, and any integer into a decimal.
 pub const NUMBER: u32 = INT | FLOAT;
@@ -46,6 +49,9 @@ pub struct Shape {
     pub slots: *const Slots,
     /// The `fromJson` descriptor of a union of records, which the other fields cannot state, or null.
     pub schema: *const u8,
+    /// With [`RECURSIVE`]: the named descriptor of the one record the type accepts, or null. A record
+    /// that carries it is of the type already.
+    pub own: *const u8,
 }
 
 #[repr(C)]
