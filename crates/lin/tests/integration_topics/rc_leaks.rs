@@ -12947,7 +12947,8 @@ range(0, {N}).for(i =>
     w[0] = { "id": i, "name": "new${toString(i)}" }
     a["name"] = "${a["id"]}"
     return a["id"] - b["id"])
-  val p = async(() => xs.sort((a, b) => if a["name"] == "v7" then none[i] else a["id"] - b["id"]))
+  val own = xs.map(x => x)
+  val p = async(() => own.sort((a, b) => if a["name"] == "v7" then none[i] else a["id"] - b["id"]))
   val r = await(p)
   print("${s[0]["name"]} ${kept[1]["name"]} ${t[11]["name"]}")
 )
