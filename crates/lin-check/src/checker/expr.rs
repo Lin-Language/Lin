@@ -2039,14 +2039,9 @@ impl Checker {
         // closure (depth N) captures a variable from depth D < N, ALL intermediate
         // closures also need to capture it so each can pass it down to its inner closure.
         // Global scope (depth 0) is always accessible directly — never captured.
-        //
-        // SELF-CAPTURE SUPPRESSION: a forward-declared inner function that references itself (e.g.
-        // for TCO: `val f = (...) => ... f(...)`) must NOT capture its own slot. The closure env
-        // is built BEFORE the closure value exists, so a self-reference would require the env to
-        // contain a circular pointer to itself. The self-call is lowered as a direct jump (TCO) or
-        // direct call — it resolves via the LLVM symbol, not through the env.
-        let is_self_ref = self.current_fn_self_slots.last().map(|e| e.0) == Some(slot);
-        if var_scope_depth > 0 && !is_self_ref {
+        // A function's reference to itself is recorded like any other, for the closures nested in
+        // it, and then removed from the function's own captures.
+        if var_scope_depth > 0 {
             // Shared with the dot-call method-callee path (`record_dot_call_capture`) — the multi-
             // level capture rule lives in one place; see `record_capture_in_enclosing_fns`.
             // The env holds the binding as it was declared; a narrowed read inside the closure

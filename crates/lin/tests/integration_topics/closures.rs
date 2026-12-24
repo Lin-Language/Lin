@@ -6856,3 +6856,73 @@ go(3)
     let count = ir_function(&ir, "count");
     assert!(!count.contains("lin_closure_alloc") && !count.contains("lin_alloc"), "the loop allocates:\n{count}");
 }
+
+// A closure nested in a local function captures that function like any other binding.
+#[test]
+fn test_a_closure_nested_in_a_local_function_captures_it() {
+    let src = r##"import { print } from "std/io"
+import { async, await } from "std/async"
+
+type Step = (Int32) => Null
+
+val call = (k: Int32, f: Step): Null => f(k)
+
+val mutual = (base: Int32): Null =>
+  var n: Int32 = base
+  val ping = (k: Int32): Null =>
+    n = n + k
+    if k > 0 then
+      val next = (): Null =>
+        call(k - 1, pong)
+        call(0, ping)
+        return null
+      val fs = [next]
+      fs[0]()
+    return null
+  val pong = (k: Int32): Null =>
+    n = n + k * 100
+    if k > 0 then
+      val next = (): Null =>
+        call(k - 1, ping)
+        call(0, pong)
+        return null
+      val fs = [next]
+      fs[0]()
+    return null
+  ping(3)
+  print(n)
+  return null
+
+val deferred = (tag: String): Null =>
+  val make = (k: Int32): (() => Null) =>
+    val again = (j: Int32): Null =>
+      print("${tag}${k}${j}")
+      if j > 0 then
+        val later = (): Null => call(j - 1, again)
+        later()
+      return null
+    return () => again(k)
+  val a = make(1)
+  val b = make(2)
+  b()
+  a()
+  return null
+
+val threaded = (base: Int32): Null =>
+  val sum = (k: Int32): Int32 =>
+    if k == 0 then return base
+    val p = async(() => sum(k - 1))
+    val r = p.await()
+    if r is Int32 then return r + k
+    return 0
+  print(sum(2))
+  return null
+
+mutual(1)
+deferred("d")
+threaded(10)
+"##;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, ["205", "d22", "d21", "d20", "d11", "d10", "13"]);
+    }
+}
