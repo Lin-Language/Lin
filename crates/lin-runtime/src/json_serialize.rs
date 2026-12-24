@@ -65,7 +65,7 @@ pub(crate) unsafe fn map_entries<'a>(map: *const LinMap) -> Vec<(Cow<'a, str>, T
         .map(|i| {
             let raw = *(*map).order.add(i);
             if is_int {
-                let key = if (*map).key_unsigned != 0 { raw.to_string() } else { (raw as i64).to_string() };
+                let key = if (*map).key_unsigned() { raw.to_string() } else { (raw as i64).to_string() };
                 (Cow::Owned(key), crate::map::map_value_int(map, raw as i64).unwrap_unchecked())
             } else {
                 let key = raw as *const LinString;

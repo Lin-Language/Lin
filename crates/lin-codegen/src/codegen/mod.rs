@@ -3416,6 +3416,16 @@ impl<'ctx> Codegen<'ctx> {
                                     continue;
                                 }
                             }
+                            if matches!(intrinsic, lir::Intrinsic::MapOmit) {
+                                let omitted = self.compile_map_omit(
+                                    func, args, spread_reuses.get(dst), &mut temp_map, &mut ir_global_vals,
+                                    (&param_allocs, &tco_owns, tco_env_offset),
+                                );
+                                if let Some(omitted) = omitted {
+                                    temp_map.insert(*dst, omitted);
+                                }
+                                continue;
+                            }
                             if matches!(intrinsic, lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayConcat) {
                                 let joined = self.compile_list_join(
                                     func, intrinsic, args, spread_reuses.get(dst), &mut temp_map, &mut ir_global_vals,

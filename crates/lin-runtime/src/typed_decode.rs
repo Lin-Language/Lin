@@ -192,7 +192,7 @@ unsafe fn typed_entries(value: *const TaggedVal, layout: *const Layout) -> *mut 
     let l = &*layout;
     let source = crate::map::dynamic_to_map(value);
     let key_kind = (*source).key_kind
-        | if (*source).key_unsigned != 0 { crate::map::KEY_FLAG_UNSIGNED } else { 0 };
+        | if (*source).key_unsigned() { crate::map::KEY_FLAG_UNSIGNED } else { 0 };
     let out = crate::map::lin_map_alloc((*source).len, key_kind);
     if layout_children(layout).iter().all(|c| c.layout.is_null()) {
         crate::map::lin_map_merge(out, source);
