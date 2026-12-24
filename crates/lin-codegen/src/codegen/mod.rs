@@ -4385,7 +4385,7 @@ impl<'ctx> Codegen<'ctx> {
                                     ));
                                 }
                                 // Substring-key fusion (non-getset): if key is a fused slice temp, use the
-                                // byte-keyed map get (lin_map_get_bytes) instead of the normal string path.
+                                // byte-keyed map get (lin_map_get_bytes_into) instead of the normal string path.
                                 else if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
                                     result = Some(self.emit_map_get_bytes_fused(obj_v, data_ptr, key_len, obj_ty, result_ty));
                                 } else if let Some(&key_v) = temp_map.get(key) {
@@ -4924,7 +4924,7 @@ impl<'ctx> Codegen<'ctx> {
                                     let disc_key = Self::sum_type_discriminant(sum_ty).unwrap_or_default();
                                     let kp = self.compile_string_lit(&disc_key).into_pointer_value();
                                     // Phase 2: map is a raw LinMap* — map_get directly.
-                                    let got = self.builder.call(self.rt.map_get, &[map.into(), kp.into()], "sumtag_mget").try_as_basic_value().unwrap_basic();
+                                    let got = self.emit_map_get(map, kp, "sumtag_mget").try_as_basic_value().unwrap_basic();
                                     let litr = self.compile_string_lit(disc_value);
                                     let lit = self.box_value(litr, &Type::Str);
                                     let eqfn = self.get_or_declare_fn("lin_tagged_eq", self.context.i8_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
@@ -5265,7 +5265,7 @@ impl<'ctx> Codegen<'ctx> {
                         if let Some(v) = ret_val {
                             // VA.1 CPR: a flat-union function must return a `{ i1, i64 }` struct.
                             // If the value is already a struct (from Coerce/Phi intercepts above),
-                            // return it directly. If it is still a ptr (e.g. from a `lin_map_get`
+                            // return it directly. If it is still a ptr (e.g. from a `lin_map_get_into`
                             // borrow+clone path), convert at the return boundary: probe the tag,
                             // branch null vs non-null, and build the flat struct. The owned box is
                             // released after the unbox (HARD RC RULE: worker owns → releases before ret).

@@ -4419,3 +4419,249 @@ if parsed is Error then print("err") else
         }
     }
 }
+
+/// A recursive record is named in the value type of a map that holds it, and packed in the list
+/// `values` makes of it, however the program spells the type and whatever reads the list.
+#[test]
+fn test_values_of_a_map_of_recursive_records_are_a_record_list() {
+    let shapes = [
+        ("type V = { \"stop\": Int32, \"kids\": { Int32: V } }", "{ \"stop\": 0, \"kids\": {} }"),
+        ("type V0 = { \"stop\": Int32, \"kids\": { Int32: V0 } }\ntype V = V0", "{ \"stop\": 0, \"kids\": {} }"),
+        ("type V = { \"stop\": Int32, \"kids\": { Int32: { Int32: V } } }", "{ \"stop\": 0, \"kids\": {} }"),
+    ];
+    for (i, (decl, root)) in shapes.iter().enumerate() {
+        let map = if i == 2 { "  root[\"kids\"][9] = {}\n  val m = root[\"kids\"][9] ?? {}" } else { "  val m = root[\"kids\"]" };
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ values }} from "std/object"
+import {{ map, for, reduce, find, some }} from "std/iter"
+import {{ sortBy, zip, groupBy, partition, slice }} from "std/array"
+{decl}
+val seen: {{ Int32: Int32 }} = {{}}
+val see = (v: V): Int32 =>
+  seen[v["stop"]] = 1
+  return v["stop"]
+val listed = (m: {{ Int32: V }}): V[] => m.values()
+val run = (): Null =>
+  val root: V = {root}
+{map}
+  m[1] = {{ "stop": 1, "kids": {{}} }}
+  m[2] = {{ "stop": 2, "kids": {{}} }}
+  val held = m.values()
+  print(held[1]["stop"])
+  print([...held, ...held].map(v => v["stop"]))
+  print(listed(m).reduce(0, (t, v) => t + see(v)))
+  print(m.values().map(see))
+  m.values().for((v, i) => print(see(v) + i))
+  print(m.values().some(v => see(v) == 2))
+  val found = m.values().find(v => see(v) == 2)
+  if found != null then print(found["stop"])
+  print(m.values().sortBy(v => 0 - see(v)).map(v => v["stop"]))
+  print(m.values().slice(1, 2).map(v => see(v)))
+  print(zip(m.values(), [10, 20]).map(p => see(p[0]) + p[1]))
+  print(m.values().partition(v => see(v) > 1)[0].map(v => v["stop"]))
+  print((m.values().groupBy(v => "${{see(v)}}")["2"] ?? []).map(v => v["stop"]))
+  return null
+run()
+"#
+        );
+        assert_eq!(
+            run(&src),
+            ["2", "[1, 2, 1, 2]", "3", "[1, 2]", "1", "3", "true", "2", "[2, 1]", "[2]", "[11, 22]", "[2]", "[2]"],
+            "{decl}"
+        );
+    }
+}
+
+/// The map is written by the callback, so the list is made before the loop runs.
+#[test]
+fn test_values_of_a_recursive_record_map_mapped_by_a_callback_that_writes_a_map() {
+    let out = run(r#"import { print } from "std/io"
+import { values } from "std/object"
+import { map } from "std/iter"
+type Node = { "stop": Int32, "children": { Int32: Node } }
+val seen: { Int32: Int32 } = {}
+val visit = (node: Node): Int32 =>
+  seen[node["stop"]] = 1
+  return node["stop"] + 10
+val root: Node = { "stop": 1, "children": {} }
+root["children"][2] = { "stop": 2, "children": {} }
+print(root["children"].values().map(visit))
+"#);
+    assert_eq!(out, ["[12]"]);
+}
+
+/// The kinds of value a map holds in its own layout, as a Lin function of `i` and as JSON.
+type ScalarKind = (&'static str, &'static str, fn(usize) -> serde_json::Value);
+
+const SCALAR_KINDS: [ScalarKind; 5] = [
+    ("Int32", "(i: Int32): Int32 => i", |i| serde_json::json!(i)),
+    ("Int64", "(i: Int64): Int64 => i * 10000000000", |i| serde_json::json!(i as u64 * 10_000_000_000)),
+    ("UInt8", "(i: Int64): UInt8 => toUInt8(i % 256)", |i| serde_json::json!(i % 256)),
+    ("Float64", "(i: Int32): Float64 => toFloat64(i) + 0.5", |i| serde_json::json!(i as f64 + 0.5)),
+    ("Boolean", "(i: Int32): Boolean => i % 3 == 0", |i| serde_json::json!(i % 3 == 0)),
+];
+
+/// Every operation that walks a map whose values share one type reads each key's own value.
+#[test]
+fn test_walking_a_map_of_one_value_type_reads_each_keys_own_value() {
+    for (ty, expr, json) in SCALAR_KINDS {
+        for size in [8, 9, 12, 1000] {
+            let path = std::env::temp_dir().join(format!("lin_map_walk_{}_{ty}_{size}.json", std::process::id()));
+            let out = run(&format!(
+                r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ toUInt8, toFloat64 }} from "std/number"
+import {{ readFile, writeJson }} from "std/fs"
+import {{ toJson, fromJson }} from "std/json"
+import {{ parse, stringify }} from "std/yaml"
+import {{ jq }} from "std/jq"
+import {{ entries, values, fromEntries }} from "std/object"
+import {{ async, await }} from "std/async"
+import {{ for, range }} from "std/iter"
+type Held = {{ String: {ty} }}
+val value = {expr}
+val m: {{ String: {ty} }} = {{}}
+val n: {{ Int32: {ty} }} = {{}}
+range(0, {size}).for(i =>
+  m["k${{toString(i)}}"] = value(i)
+  n[i] = value(i)
+)
+val show = (v: AnyVal): Null =>
+  writeJson("{path}", v, {{ "compact": true }})
+  print(readFile("{path}"))
+  print(toJson(v))
+  print(toString(v))
+  print(toJson(parse(stringify(v))))
+  print(toJson(jq(v, ".")))
+  print(toJson(await(async(() => v))))
+show(m)
+show(n)
+show({{ "a": m, "b": m }})
+show([m, m])
+show({{ "name": "x", "held": m, "list": [n] }})
+val nested: {{ String: {{ String: {ty} }} }} = {{}}
+range(0, 12).for(i => nested["o${{toString(i)}}"] = m)
+show(nested)
+val copy: {{ String: {ty} }} = fromEntries(entries(m))
+print(toString(copy == m))
+print(toJson(values(m)))
+val typed: {{ String: {ty} }} | Error = fromJson(Held, m)
+print(toJson(typed))
+print(toJson({{ ...m, "k0": m["k0"] }}))
+print(toString(nested == fromJson(AnyVal, nested)))
+"#,
+                path = path.display()
+            ));
+            let _ = fs::remove_file(&path);
+            let map = |prefix: &str| {
+                let entries = (0..size).map(|i| (format!("{prefix}{i}"), json(i)));
+                serde_json::Value::Object(entries.collect())
+            };
+            let (m, n) = (map("k"), map(""));
+            let nested: serde_json::Value =
+                serde_json::Value::Object((0..12).map(|i| (format!("o{i}"), m.clone())).collect());
+            let shown = [
+                m.clone(),
+                n.clone(),
+                serde_json::json!({ "a": m, "b": m }),
+                serde_json::json!([m, m]),
+                serde_json::json!({ "name": "x", "held": m, "list": [n] }),
+                nested,
+            ];
+            let mut expected: Vec<serde_json::Value> = Vec::new();
+            for value in &shown {
+                for way in 0..6 {
+                    // `jq` gives the list of its results.
+                    expected.push(if way == 4 { serde_json::json!([value]) } else { value.clone() });
+                }
+            }
+            expected.push(serde_json::json!(true));
+            expected.push(serde_json::Value::Array((0..size).map(json).collect()));
+            expected.push(m.clone());
+            expected.push(m.clone());
+            expected.push(serde_json::json!(true));
+            let lines: Vec<&String> = out.iter().filter(|line| !line.is_empty()).collect();
+            assert_eq!(lines.len(), expected.len(), "{ty} x {size}: {lines:?}");
+            for (at, (line, want)) in lines.iter().zip(&expected).enumerate() {
+                let got: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{ty} x {size} line {at}: {e}: {line}"));
+                assert!(got == *want, "{ty} x {size}, line {at}: {line}");
+            }
+        }
+    }
+}
+
+/// A value looked up in a map of one value type keeps its own value while the same lookup runs
+/// again: carried round a loop, chosen by a branch, taken into the next tail call, or read by an
+/// inlined callback.
+#[test]
+fn test_a_looked_up_value_outlives_the_next_lookup_at_the_same_site() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map, reduce } from "std/iter"
+type Row = { String: Int32 }
+val numbers: { String: Int32 | Null } = {}
+val rows: { String: Row } = {}
+range(0, 6).for(i =>
+  numbers["k${toString(i)}"] = i
+  rows["k${toString(i)}"] = { "v": i }
+)
+
+val carried = (): Null =>
+  var cur: Int32 | Null = numbers["k0"]
+  var row: Row | Null = rows["k0"]
+  var out = ""
+  range(1, 6).for(i =>
+    val next = numbers["k${toString(i)}"]
+    val nextRow = rows["k${toString(i)}"]
+    out = "${out} ${toString(cur)}${toString(row)}${toString(next)}"
+    cur = next
+    row = nextRow
+  )
+  print(out)
+
+val branched = (): Null =>
+  var best: Int32 | Null = null
+  var bestRow: Row | Null = null
+  range(0, 6).for(i =>
+    val cur = numbers["k${toString(i)}"]
+    val curRow = rows["k${toString(i)}"]
+    if i == 1 || i == 3 then
+      best = cur
+      bestRow = curRow
+  )
+  print("${toString(best)} ${toString(bestRow)}")
+
+val walk = (i: Int32, prev: Int32 | Null, prevRow: Row | Null, out: String): String =>
+  if i == 6 then
+    return out
+  val cur = numbers["k${toString(i)}"]
+  val curRow = rows["k${toString(i)}"]
+  return walk(i + 1, cur, curRow, "${out} ${toString(prev)}${toString(prevRow)}")
+
+val inlined = (): Null =>
+  val found = range(0, 6).map(i => numbers["k${toString(i)}"])
+  val foundRows = range(0, 6).map(i => rows["k${toString(i)}"])
+  print(toString(found))
+  print(toString(foundRows))
+  val last = range(0, 6).reduce("", (acc, i) => "${acc}${toString(numbers["k${toString(i)}"])}")
+  print(last)
+
+carried()
+branched()
+print(walk(0, null, null, ""))
+inlined()
+"#);
+    let row = |i: usize| format!("{{\"v\": {i}}}");
+    assert_eq!(
+        out,
+        vec![
+            (1..6).map(|i| format!(" {}{}{i}", i - 1, row(i - 1))).collect::<String>(),
+            format!("3 {}", row(3)),
+            std::iter::once(" nullnull".to_string()).chain((0..5).map(|i| format!(" {i}{}", row(i)))).collect::<String>(),
+            "[0, 1, 2, 3, 4, 5]".to_string(),
+            format!("[{}]", (0..6).map(row).collect::<Vec<_>>().join(", ")),
+            "012345".to_string(),
+        ]
+    );
+}

@@ -5832,9 +5832,14 @@ fn test_hint_an_undefined_name_the_stdlib_exports() {
 #[test]
 fn test_no_import_hint_where_an_import_would_not_help() {
     assert_not_hinted(
-        &["val x = nonesuch(1)\n", "val v: Int32 = contains([1], 1)\n"],
+        &["val x = nonesuch(1)\n", "val v: String = toUpper([1])\n"],
         "exported by",
     );
+    // Of two modules with the name, the one whose function takes the argument.
+    assert_hinted(&[
+        ("val v: Boolean = contains([1], 1)\n", "`contains` is exported by std/array"),
+        ("val v: Boolean = contains(\"ab\", \"a\")\n", "`contains` is exported by std/string"),
+    ]);
     // A close slip for a name in scope comes before any import.
     assert_hinted(&[("val prnt = 1\nval x = prin\n", "did you mean 'prnt'?")]);
 }

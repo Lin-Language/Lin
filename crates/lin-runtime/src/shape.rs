@@ -311,9 +311,7 @@ unsafe fn takes_stamp(shape: *const Shape) -> bool {
 unsafe fn stamp_fields(shape: &Shape, map: *mut LinMap) {
     for slot in slots_of(shape) {
         if takes_stamp(slot.shape) {
-            let found = crate::map::lin_map_get(map, slot.key as *const LinString);
-            if !found.is_null() {
-                let value = std::ptr::read(found);
+            if let Some(value) = crate::map::map_value(map, slot.key as *const LinString) {
                 stamp_value(slot.shape, &value);
             }
         }
@@ -343,8 +341,8 @@ unsafe fn conform_map_record(shape: &Shape, map: *mut LinMap) -> Conformed {
         return Ok(None);
     }
     for slot in slots_of(shape) {
-        let found = crate::map::lin_map_get(map, slot.key as *const LinString);
-        let value = if found.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { std::ptr::read(found) };
+        let value = crate::map::map_value(map, slot.key as *const LinString)
+            .unwrap_or(TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 });
         conform(slot.shape, &value).map_err(|e| slot_misfit(slot, &value, e))?;
     }
     Ok(None)
@@ -833,7 +831,7 @@ unsafe fn becomes_record_unseen(arr: *const LinArray, i: i64, desc: *const u8) -
             let mut present = true;
             crate::sealed::record_walk_fields(desc, |name, _, _, _| {
                 fields += 1;
-                present &= !crate::map::lin_map_get(map, crate::sealed::field_name_key(name)).is_null();
+                present &= crate::map::map_value(map, crate::sealed::field_name_key(name)).is_some();
             });
             present && crate::string::rc_peek(&(*map).refcount) == 1 && (*map).read_only & crate::map::MAP_READ_ONLY == 0 && (*map).len == fields
         }
@@ -976,8 +974,7 @@ unsafe fn conform_record(desc: *const u8, value: &TaggedVal) -> Conformed {
             return;
         }
         let key = crate::sealed::field_name_key(name);
-        let found = crate::map::lin_map_get(map, key);
-        let field = if found.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *found };
+        let field = crate::map::map_value(map, key).unwrap_or(TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 });
         match conform_row(desc, name, nkind, nested, &field) {
             Ok(new) => crate::map::lin_map_set(fields, key, new.as_ref().map_or(&field, |n| &n.0)),
             Err(e) => {
@@ -1145,8 +1142,7 @@ pub unsafe extern "C" fn lin_value_field_settled(value: *const TaggedVal, key: *
     }
     match (*value).tag {
         TAG_MAP => {
-            let found = crate::map::lin_map_get((*value).payload as *const LinMap, key);
-            found.is_null() || settled(&std::ptr::read(found), 0)
+            crate::map::map_value((*value).payload as *const LinMap, key).map_or(true, |found| settled(&found, 0))
         }
         TAG_RECORD => {
             let record = (*value).payload as *const u8;
