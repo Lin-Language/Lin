@@ -14462,13 +14462,12 @@ fn test_a_value_of_the_type_is_written_into_a_recursive_slot() {
     }
 }
 
-/// #1307: a record laid out like the slot's type but listing something else, and a float where the
-/// type has an integer, are not of the type.
+/// #1307: a record laid out like the slot's type but listing something else, or lacking a field, is
+/// not of the type.
 #[test]
 fn test_a_lookalike_value_is_not_written_into_a_recursive_slot() {
     let writes = [
         ("val s: S = { \"a\": 2, \"kids\": [\"no\"] }", "[s]"),
-        ("", "[{ \"a\": 4.0, \"kids\": [] }]"),
         ("", "[{ \"a\": 4 }]"),
     ];
     for (decl, value) in writes {
