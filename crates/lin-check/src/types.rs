@@ -889,7 +889,7 @@ impl Type {
     }
 
     /// True when `AnyVal` appears anywhere in `self`'s structure.
-    fn mentions_any_val(&self) -> bool {
+    pub(crate) fn mentions_any_val(&self) -> bool {
         match self {
             Type::TypeVar(n) => *n == u32::MAX,
             Type::Array(inner)
