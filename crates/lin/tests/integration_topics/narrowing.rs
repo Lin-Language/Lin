@@ -1904,6 +1904,75 @@ print(untested(typed))
     assert_eq!(run(src).join("\n"), expected);
 }
 
+// #1273: a name bound to an `AnyVal` an `is` test has proven is usable as the proven type too.
+#[test]
+fn test_a_name_bound_to_a_tested_anyval_keeps_the_proof() {
+    let src = r##"import { print } from "std/io"
+import { merge } from "std/object"
+
+type T = { String: AnyVal }
+val total = (m: { String: Int32 }): Int32 => m["a"] ?? 0
+
+val v: AnyVal = { "a": 1 }
+if v is T then
+  val a = v
+  val b = a
+  var c = v
+  print(merge(a, { "z": 1 }))
+  print(merge(b, { "y": 2 }))
+  print(merge(c, { "x": 3 }))
+  val held = () => merge(a, { "w": 4 })
+  print(held())
+
+val f = <X>(x: AnyVal): Int32 =>
+  if x is { String: Int32 } then
+    val y = x
+    return total(y)
+  return 0
+print(f(v))
+"##;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, [r#"{"a": 1, "z": 1}"#, r#"{"a": 1, "y": 2}"#, r#"{"a": 1, "x": 3}"#, r#"{"a": 1, "w": 4}"#, "1"]);
+    }
+}
+
+#[test]
+fn test_a_reassigned_copy_of_a_tested_anyval_loses_the_proof() {
+    for body in [
+        "  var a = v\n  a = 5\n  print(merge(a, { \"z\": 1 }))\n",
+        "  var a = v\n  val set = () =>\n    a = 5\n  set()\n  print(merge(a, { \"z\": 1 }))\n",
+        "  var a = v\n  for(range(0, 2), i =>\n    print(merge(a, { \"z\": i }))\n    a = 5\n  )\n",
+        "  var a = v\n  if true then a = 5\n  print(merge(a, { \"z\": 1 }))\n",
+    ] {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ merge }} from \"std/object\"\nimport {{ for, range }} from \"std/iter\"\ntype T = {{ String: AnyVal }}\nval v: AnyVal = {{ \"a\": 1 }}\nif v is T then\n{body}"
+        );
+        let (ok, err) = check_source(&src);
+        assert!(!ok, "{body}");
+        assert!(err.contains("Argument 1 has type AnyVal"), "{body}\n{err}");
+    }
+}
+
+// The proof an early return leaves is recorded in the scope that declares the name.
+#[test]
+fn test_a_closure_captures_an_anyval_proven_by_an_early_return() {
+    let src = r##"import { print } from "std/io"
+import { merge } from "std/object"
+
+type T = { String: AnyVal }
+val early = (w: AnyVal): Null =>
+  val a: AnyVal = w
+  if !(a is T) then return null
+  val held = () => merge(a, { "v": 5 })
+  print(held())
+  return null
+early({ "a": 1 })
+"##;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, [r#"{"a": 1, "v": 5}"#]);
+    }
+}
+
 // #1279: a nullable record narrowed by `is` and bound to a record laid out otherwise is converted,
 // not read through the other layout.
 #[test]

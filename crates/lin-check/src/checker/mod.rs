@@ -74,6 +74,8 @@ pub struct Checker {
     /// Set while checking a `has` pattern, which narrows nothing and so claims nothing (is_proof.rs).
     in_has_pattern: bool,
     intrinsic_slots: std::collections::HashMap<usize, String>,
+    /// Bindings whose value is an `AnyVal` because something was declared so (see `is_declared_anyval`).
+    declared_anyval_slots: std::collections::HashSet<usize>,
     /// Set of slots that were forward-declared and should reuse their slot on binding.
     forward_declared: std::collections::HashSet<usize>,
     /// Statements a `check_stmt` call wants emitted AFTER the statement it returns (the nested
@@ -491,8 +493,7 @@ impl Checker {
                 lin_parse::ast::TypeExpr::Object(f, _) => !f.is_empty(),
                 lin_parse::ast::TypeExpr::Intersection(..) => true,
                 lin_parse::ast::TypeExpr::Generic(..) => {
-                    let env = self.env.clone();
-                    matches!(self.resolve_type_with_number_in(leaf, &env), Ok(Type::Object { sealed: false, ref fields, .. }) if !fields.is_empty())
+                    matches!(self.resolve_type_with_number(leaf), Ok(Type::Object { sealed: false, ref fields, .. }) if !fields.is_empty())
                 }
                 _ => false,
             };
@@ -547,6 +548,7 @@ impl Checker {
             in_has_pattern: false,
             dynamic_literal: false,
             intrinsic_slots: std::collections::HashMap::new(),
+            declared_anyval_slots: std::collections::HashSet::new(),
             forward_declared: std::collections::HashSet::new(),
             trailing_stmts: Vec::new(),
             capture_stack: Vec::new(),

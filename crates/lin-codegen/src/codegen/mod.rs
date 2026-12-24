@@ -72,6 +72,10 @@ struct TbaaNodes<'ctx> {
     hdr: MetadataValue<'ctx>,
     /// TBAA access tags for element reads/writes through the data pointer, indexed by `ElemClass`.
     elem: [MetadataValue<'ctx>; ElemClass::COUNT],
+    /// TBAA access tag for a read of a tagged list's 16-byte slot. Only reads carry it: every write
+    /// that can reach a slot (the inline `Boolean[]` store, list literals, copies, the runtime) is
+    /// left untagged, so it aliases them.
+    slot: MetadataValue<'ctx>,
 }
 
 /// Storage class of a flat array element, the unit of TBAA disjointness.
@@ -144,6 +148,7 @@ impl<'ctx> TbaaNodes<'ctx> {
             kind_id,
             hdr: mk_tag(mk_type("linarray_hdr")),
             elem: ElemClass::ALL.map(|c| mk_tag(mk_type(c.name()))),
+            slot: mk_tag(mk_type("linarray_slot")),
         }
     }
 }
@@ -241,6 +246,10 @@ pub struct Codegen<'ctx> {
     scratch_temps: std::collections::HashSet<lin_ir::ir::Temp>,
     /// Set while emitting the `Index` of a candidate, taken by the union element read.
     scratch_request: bool,
+    /// The candidates that need no reference of their own (`borrowed_elem_temps`).
+    scratch_borrowed: std::collections::HashSet<lin_ir::ir::Temp>,
+    /// Set while emitting the read of one of them.
+    borrow_read: bool,
     extra_unwind_pads: Vec<UnwindPad<'ctx>>,
     /// The lowered function whose instructions are being emitted: the only one cleanup blocks are filled for.
     unwind_owner: Option<FunctionValue<'ctx>>,
@@ -371,7 +380,11 @@ fn target_features(host: &str) -> String {
 
 /// `features` (a comma-separated LLVM feature list, each entry `+name` / `-name`) without any AVX-512 entry.
 fn strip_avx512(features: &str) -> String {
-    features.split(',').filter(|f| !f.contains("avx512") && !f.contains("evex")).collect::<Vec<_>>().join(",")
+    // The later AVX extensions too: valgrind cannot decode them either.
+    let beyond_avx2 = |f: &str| {
+        ["avx512", "evex", "gfni", "vaes", "vpclmulqdq", "avxvnni", "avxifma"].iter().any(|name| f.contains(name))
+    };
+    features.split(',').filter(|f| !beyond_avx2(f)).collect::<Vec<_>>().join(",")
 }
 
 #[cfg(test)]
@@ -383,6 +396,7 @@ mod target_feature_tests {
         let host = "+sse4.2,+avx,+avx2,+avx512f,+avx512bw,+avx512vl,+bmi2,-avx512er,+fma";
         assert_eq!(strip_avx512(host), "+sse4.2,+avx,+avx2,+bmi2,+fma");
         assert_eq!(strip_avx512("+avx2,+bmi2"), "+avx2,+bmi2");
+        assert_eq!(strip_avx512("+avx2,+gfni,+vaes,+vpclmulqdq,+avxvnni,+aes"), "+avx2,+aes");
         assert_eq!(strip_avx512(""), "");
     }
 }
@@ -422,6 +436,8 @@ impl<'ctx> Codegen<'ctx> {
             scratch_candidates: Default::default(),
             scratch_temps: Default::default(),
             scratch_request: false,
+            scratch_borrowed: Default::default(),
+            borrow_read: false,
             extra_unwind_pads: Vec::new(),
             unwind_owner: None,
             seal_globals: false,
@@ -495,6 +511,13 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn tbaa_tag_elem(&self, instr: BasicValueEnum<'ctx>, elem_ty: &lin_check::types::Type) {
         if let (Some(tag), Some(iv)) = (self.tbaa_elem_tag(elem_ty), instr.as_instruction_value()) {
             let _ = iv.set_metadata(tag, self.tbaa.kind_id);
+        }
+    }
+
+    /// Attach the TBAA slot tag to a load from a slot of a tagged list.
+    pub(crate) fn tbaa_tag_slot(&self, instr: BasicValueEnum<'ctx>) {
+        if let Some(iv) = instr.as_instruction_value() {
+            let _ = iv.set_metadata(self.tbaa.slot, self.tbaa.kind_id);
         }
     }
 
@@ -756,6 +779,13 @@ impl<'ctx> Codegen<'ctx> {
             let copied = lin_ir::closure_spec::run(&mut ir_module, callbacks, &format!("{module_key}_"));
             self.copied_functions.insert(format!("{module_key}_"), copied);
         }
+        ir_module
+    }
+
+    /// The passes over an import's lowered IR that need nothing from the modules lowered after it. They
+    /// run once the functions nothing reaches have been removed.
+    pub fn prepare_import_ir(&mut self, path: &str, mut ir_module: lir::LinModule) -> lir::LinModule {
+        let module_key = lin_ir::mangle_module_key(path);
         lin_ir::union_roundtrip::run(&mut ir_module);
         lin_ir::dead_union_result::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);
@@ -1644,8 +1674,6 @@ impl<'ctx> Codegen<'ctx> {
         // dispatches to the right adapter. Cleared per module.
         self.cls_descriptors.clear();
         {
-            let ptr_ty = self.context.ptr_type(AddressSpace::default());
-            let i32_ty = self.context.i32_type();
             let mut descriptors: Vec<_> = module.default_descriptors.iter().collect();
             descriptors.sort_by_key(|(fid, _)| fid.0);
             for (real_fid, desc) in descriptors {
@@ -1670,25 +1698,10 @@ impl<'ctx> Codegen<'ctx> {
                     })
                     .collect();
                 if entry_ptrs.len() != desc.entries.len() { continue; }
-                let entries_arr = ptr_ty.const_array(
-                    &entry_ptrs.iter().map(|v| v.into_pointer_value()).collect::<Vec<_>>()
-                );
-                let desc_struct_ty = self.context.struct_type(
-                    &[i32_ty.into(), i32_ty.into(), ptr_ty.array_type(desc.entries.len() as u32).into()],
-                    false,
-                );
-                let desc_val = self.context.const_struct(
-                    &[
-                        i32_ty.const_int(desc.total as u64, false).into(),
-                        i32_ty.const_int(desc.required as u64, false).into(),
-                        entries_arr.into(),
-                    ],
-                    false,
-                );
-                let g = self.module.add_global(desc_struct_ty, None, &format!("{}__lin_desc_{}", self.ir_anon_prefix, real_fid.0));
-                g.set_constant(true);
-                g.set_initializer(&desc_val);
-                self.cls_descriptors.insert(*real_fid, g.as_pointer_value());
+                let entries: Vec<PointerValue<'ctx>> = entry_ptrs.iter().map(|v| v.into_pointer_value()).collect();
+                let name = format!("{}__lin_desc_{}", self.ir_anon_prefix, real_fid.0);
+                let descriptor = self.default_descriptor(&name, desc.total, desc.required, &entries);
+                self.cls_descriptors.insert(*real_fid, descriptor);
             }
         }
 
@@ -1992,6 +2005,7 @@ impl<'ctx> Codegen<'ctx> {
             self.set_fallback_debug_location(func.id);
             let tested = anyval_tested_in_block(func);
             self.scratch_candidates = lin_ir::elem_scratch::elem_scratch_temps(func);
+            self.scratch_borrowed = lin_ir::elem_scratch::borrowed_elem_temps(func, &self.scratch_candidates);
             // A join's values are stack-held or not as a whole, known before any of them is emitted.
             self.scratch_temps = lin_ir::elem_scratch::join_scratch_temps(func);
             self.scratch_candidates.extend(self.scratch_temps.iter().copied());
@@ -2074,7 +2088,11 @@ impl<'ctx> Codegen<'ctx> {
                                     && (!r.shell || matches!(repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown));
                                 let release_fn = r.strbuf.then(|| self.get_or_declare_fn("lin_strbuf_free", self.context.void_type().fn_type(&[ptr_ty.into()], false)));
                                 let scratch = self.scratch_temps.contains(&r.temp);
-                                let release_fn = if scratch { Some(self.tagged_drop_payload_fn()) } else { release_fn };
+                                let release_fn = match (scratch, self.scratch_borrowed.contains(&r.temp)) {
+                                    (true, true) => Some(self.tagged_drop_borrowed_fn()),
+                                    (true, false) => Some(self.tagged_drop_payload_fn()),
+                                    (false, _) => release_fn,
+                                };
                                 (owned && !(scratch && r.shell)).then(|| (r.before_consume, UnwindItem { val: v, release_fn, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell }))
                             })
                             .collect::<Vec<_>>()
@@ -2475,7 +2493,12 @@ impl<'ctx> Codegen<'ctx> {
                             // so there is no string to release. Skip entirely.
                             if slice_byte_map.contains_key(val) { /* no-op */ }
                             else if self.scratch_temps.contains(val) {
-                                self.drop_stack_elem(temp_map[val].into_pointer_value());
+                                let slot = temp_map[val].into_pointer_value();
+                                if self.scratch_borrowed.contains(val) {
+                                    self.drop_borrowed_elem(slot);
+                                } else {
+                                    self.drop_stack_elem(slot);
+                                }
                             }
                             else if let Some(&v) = temp_map.get(val) {
                                 // PART C: release shape from the pass-proven representation, not Type.
@@ -2755,6 +2778,7 @@ impl<'ctx> Codegen<'ctx> {
                                 if let Some(reader) = lin_ir::elem_scratch::in_registers(name).filter(|_| self.scratch_candidates.contains(dst)) {
                                     let container = temp_map[&args[0]];
                                     let at = temp_map[&args[1]].into_int_value();
+                                    self.borrow_read = self.scratch_borrowed.contains(dst);
                                     let slot = self.read_into_stack(reader, container, at);
                                     self.scratch_temps.insert(*dst);
                                     temp_map.insert(*dst, slot.into());
@@ -3095,6 +3119,11 @@ impl<'ctx> Codegen<'ctx> {
                                             // TaggedVal* wrapping the closure pointer — unbox it to
                                             // the closure struct first.
                                             let callee_ty = func.temp_types.get(fn_temp).cloned().unwrap_or(Type::Null);
+                                            // A value read from a `T` need not be a function, and a record
+                                            // without the field reads as `Null`.
+                                            if matches!(func.temp_types.get(fn_temp), Some(Type::TypeVar(_) | Type::Null)) {
+                                                self.emit_anyval_expect(cls_ptr, &Type::opaque_function());
+                                            }
                                             let cls_ptr = if Self::is_union_type(&callee_ty) {
                                                 self.builder.call(self.rt.unbox_ptr, &[cls_ptr.into()], "ir_fn_unbox").try_as_basic_value().unwrap_basic()
                                             } else { cls_ptr };
@@ -3112,8 +3141,11 @@ impl<'ctx> Codegen<'ctx> {
                                                 _ => args.len(),
                                             };
                                             let is_under_application = args.len() < callee_arity;
+                                            // A call that fills defaults has the callee's own result type, which may
+                                            // itself be a function.
+                                            let fills_defaults = matches!(&callee_ty, Type::Function { ret, .. } if **ret == *ret_ty);
                                             if let Type::Function { params: remaining, .. } = ret_ty {
-                                              if is_under_application {
+                                              if is_under_application && !fills_defaults {
                                                 // Box each supplied partial into a TaggedVal* (ptr)
                                                 // so the partial-application wrapper forwards it to
                                                 // the inner closure under the uniform all-ptr boxed
@@ -3161,92 +3193,30 @@ impl<'ctx> Codegen<'ctx> {
                                                         (boxed, 5)
                                                     })
                                                     .unzip();
+                                                let required = match &callee_ty {
+                                                    Type::Function { required, .. } => *required,
+                                                    _ => callee_arity,
+                                                };
                                                 let r = self.build_closure_partial_application_values(
-                                                    cls_ptr.into_pointer_value(), &partials, &partial_kinds, remaining);
+                                                    cls_ptr.into_pointer_value(), &partials, &partial_kinds, remaining, required);
                                                 temp_map.insert(*dst, r);
                                                 continue;
                                               }
                                             }
                                             let cls_ty = self.closure_struct_type();
                                             let cls_ptr_v = cls_ptr.into_pointer_value();
-                                            // Default-fill through a function VALUE: the result type is concrete
-                                            // (handled above if it were still a Function) but fewer args than the
-                                            // value's declared arity are supplied. Dispatch through the closure's
-                                            // descriptor (offset 32): entries[k - required] is a boxed-ABI adapter
-                                            // that fills the omitted trailing defaults. The descriptor is null for
-                                            // functions without defaults, so this only fires when one is present.
-                                            let callee_total = match &callee_ty {
-                                                Type::Function { params, .. } => params.len(),
-                                                _ => args.len(),
-                                            };
-                                            let callee_required = match &callee_ty {
-                                                Type::Function { required, .. } => *required,
-                                                _ => args.len(),
-                                            };
-                                            // The bare `Function` annotation never default-fills: its
-                                            // params/required are placeholders, and the closure's
-                                            // descriptor is null for a function without defaults.
-                                            let callee_opaque = matches!(&callee_ty, Type::Function { opaque: true, .. });
-                                            if !callee_opaque && args.len() < callee_total && args.len() >= callee_required {
-                                                let desc_gep = unsafe { self.builder.gep(
-                                                    self.context.i8_type(), cls_ptr_v,
-                                                    &[i64_ty.const_int(32, false)], "ir_desc_p"
-                                                ) };
-                                                let desc_ptr = self.builder.load(ptr_ty, desc_gep, "ir_desc").into_pointer_value();
-                                                // entries array begins at descriptor offset 8 (after i32 total,
-                                                // i32 required). Select entry index = k - required.
-                                                let entry_idx = args.len() - callee_required;
-                                                let entry_gep = unsafe { self.builder.gep(
-                                                    self.context.i8_type(), desc_ptr,
-                                                    &[i64_ty.const_int((8 + entry_idx * 8) as u64, false)], "ir_entry_p"
-                                                ) };
-                                                let entry_fn = self.builder.load(ptr_ty, entry_gep, "ir_entry").into_pointer_value();
-                                                let env_gep = self.builder.struct_gep(cls_ty, cls_ptr_v, 3, "ir_ep");
-                                                let env_ptr = self.builder.load(ptr_ty, env_gep, "ir_envp");
-                                                // Adapter uses the uniform boxed ABI: (env, k boxed
-                                                // TaggedVal* args...) -> ptr. Box each supplied arg
-                                                // (already-boxed union/AnyVal args pass through) so
-                                                // the all-ptr adapter wrapper unboxes them correctly.
-                                                let mut fn_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
-                                                let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
-                                                let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
-                                                let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                                for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
-                                                    let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                    let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
-                                                    if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
-                                                    else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
-                                                    fn_param_types.push(ptr_ty.into());
-                                                    call_args.push(boxed.into());
-                                                }
-                                                let returns_void = matches!(ret_ty, Type::Null | Type::Never);
-                                                let fn_ty = if returns_void {
-                                                    void_ty.fn_type(&fn_param_types, false)
-                                                } else {
-                                                    ptr_ty.fn_type(&fn_param_types, false)
-                                                };
-                                                let call = self.with_arg_boxes_unwind(&scalar_arg_shells, &owned_arg_boxes, |cg| cg.builder.indirect_call(fn_ty, entry_fn, &call_args, "ir_desc_call"));
-                                                let result = if returns_void {
-                                                    self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
-                                                    self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
-                                                    ptr_ty.const_null().into()
-                                                } else {
-                                                    let boxed = call.try_as_basic_value().unwrap_basic();
-                                                    self.free_arg_shells_if_distinct(&scalar_arg_shells, boxed);
-                                                    self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, boxed);
-                                                    if Self::is_union_type(ret_ty) { boxed }
-                                                    else {
-                                                        let r = self.unbox_tagged_val_to_type(boxed, ret_ty);
-                                                        self.free_indirect_ret_shell(boxed, ret_ty);
-                                                        r
-                                                    }
-                                                };
-                                                temp_map.insert(*dst, result);
-                                                continue;
-                                            }
                                             // Build closure call: load fn_ptr from offset 2 of closure struct.
                                             let fn_gep = self.builder.struct_gep(cls_ty, cls_ptr_v, 2, "ir_fp");
-                                            let fn_ptr = self.builder.load(ptr_ty, fn_gep, "ir_fnp").into_pointer_value();
+                                            let mut fn_ptr = self.builder.load(ptr_ty, fn_gep, "ir_fnp").into_pointer_value();
+                                            // A value may take more arguments than a call supplies: one with
+                                            // defaults, held at its own type or at the bare `Function`.
+                                            let may_omit = match &callee_ty {
+                                                Type::Function { params, opaque, .. } => *opaque || args.len() < params.len(),
+                                                _ => false,
+                                            };
+                                            if may_omit {
+                                                fn_ptr = self.default_fill_entry(cls_ptr_v, args.len(), fn_ptr);
+                                            }
                                             let env_gep = self.builder.struct_gep(cls_ty, cls_ptr_v, 3, "ir_ep");
                                             let env_ptr = self.builder.load(ptr_ty, env_gep, "ir_envp");
 
@@ -3393,6 +3363,18 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::CallIntrinsic { dst, intrinsic, args, ret_ty } => {
                             if matches!(intrinsic, lir::Intrinsic::ToString) && interp_scalar.contains_key(dst) {
                                 continue;
+                            }
+                            if let lir::Intrinsic::ListJoined { first, .. } = intrinsic {
+                                if spread_reuse::is_one_range(intrinsic) {
+                                    let cut = self.compile_list_range(
+                                        func, *first, args, ret_ty, spread_reuses.get(dst), &mut temp_map,
+                                        &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset),
+                                    );
+                                    if let Some(cut) = cut {
+                                        temp_map.insert(*dst, cut);
+                                    }
+                                    continue;
+                                }
                             }
                             if matches!(intrinsic, lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayConcat) {
                                 let joined = self.compile_list_join(
@@ -4206,7 +4188,10 @@ impl<'ctx> Codegen<'ctx> {
                             if let Some(&callee_fn) = ir_fn_to_llvm.get(fid) {
                                 // If this function has default arguments, attach its descriptor
                                 // so an indirect under-arity call fills the omitted defaults.
-                                let descriptor = self.cls_descriptors.get(fid).copied();
+                                let descriptor = match self.cls_descriptors.get(fid).copied() {
+                                    Some(d) => Some(d),
+                                    None => module.function(*fid).map(|f| self.plain_descriptor(f.user_params().len())),
+                                };
                                 let cls = if captures.is_empty() {
                                     // The target was lowered as a non-closure (no env param 0),
                                     // but closure call sites invoke fn_ptr(env, args...) -> ptr.
@@ -4312,8 +4297,9 @@ impl<'ctx> Codegen<'ctx> {
                                     self.module.add_function(sym, fn_ty, None)
                                 }
                             };
+                            let descriptor = self.named_default_descriptor(sym, ty);
                             let cls = self.wrap_named_fn_as_static_closure(
-                                named_fn, None, Some(&ret_ty), Some(&param_tys), None, *thread_bound);
+                                named_fn, descriptor, Some(&ret_ty), Some(&param_tys), None, *thread_bound);
                             temp_map.insert(*dst, cls);
                         }
                         Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, nonneg: _, proven_inbounds } => {
@@ -4363,6 +4349,7 @@ impl<'ctx> Codegen<'ctx> {
                                     };
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
                                     self.scratch_request = self.scratch_candidates.contains(dst);
+                                    self.borrow_read = self.scratch_borrowed.contains(dst);
                                     result = Some(self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds));
                                     // A request still pending was not taken: that read owns a box.
                                     if !std::mem::take(&mut self.scratch_request) && self.scratch_candidates.contains(dst) {

@@ -127,7 +127,7 @@ impl Checker {
     fn refine_value(&self, member_field: &Type, target_field: &Type, prefix: &mut Vec<String>, facts: &mut Vec<(Vec<String>, Type)>, depth: usize) -> Refined {
         let (r, t) = (self.resolved(member_field), self.resolved(target_field));
         // A recursive type is spelled by its name in one place and written out in another.
-        let same = |a: &Type, b: &Type| self.same_spelled_out(a, b, &mut Vec::new());
+        let same = |a: &Type, b: &Type| self.same_spelled_out(a, b);
         if same(&r, &t) {
             return Refined::Holds;
         }

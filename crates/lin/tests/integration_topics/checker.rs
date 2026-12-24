@@ -6251,3 +6251,307 @@ print(toString(b))
     let written = "{\"l\": [{\"k\": \"b\", \"s\": \"w\"}], \"n\": [[{\"k\": \"b\", \"s\": \"w\"}]], \"m\": {\"x\": {\"k\": \"b\", \"s\": \"w\"}}, \"t\": [{\"k\": \"b\", \"s\": \"w\"}, 5]}";
     assert_eq!(out, [written, written]);
 }
+
+/// An `AnyVal` cannot hold a function, so calling one is an error however it is reached.
+#[test]
+fn test_calling_an_anyval_is_an_error() {
+    for source in [
+        "val f = (x: AnyVal) => x(1)\n",
+        "val f = (x: AnyVal) => x()\n",
+        "val f = (x: AnyVal) => x(1,)\n",
+        "val f = (x: AnyVal) => x[\"f\"](1)\n",
+        "val f = (xs: AnyVal[]) => xs[0](1)\n",
+        "val f = (r: { \"f\": AnyVal }) => r[\"f\"](1)\n",
+        "val f = (n: Int32, g: AnyVal) => n.g(1)\n",
+        "val g: AnyVal = 1\nval x = g(1)\n",
+        "val f = (x: AnyVal | Null) => x(1)\n",
+        "val f = (m: { String: AnyVal }) => m[\"f\"](1)\n",
+    ] {
+        let (ok, errors) = check_source(source);
+        assert!(!ok, "{source}");
+        assert!(
+            errors.contains("Cannot call non-function type AnyVal") && errors.contains("an `AnyVal` cannot hold a function"),
+            "{source}\n{errors}"
+        );
+    }
+}
+
+/// A function read from a `T` is still called; anything else read from one is a run-time fault.
+#[test]
+fn test_calling_a_value_read_from_a_generic() {
+    let program = |argument: &str| {
+        format!(
+            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nval call = <T>(x: T) => x[\"f\"](1)\nval bound = <T>(x: T) =>\n  val g = x[\"f\"]\n  return g(2)\nprint(toString(call({argument})))\nprint(toString(bound({argument})))\n"
+        )
+    };
+    assert_eq!(run(&program("{ \"f\": (n: Int32) => n + 1 }")), vec!["2", "3"]);
+    for argument in ["5", "{ \"g\": 1 }", "{ \"f\": 7 }", "{ \"f\": \"s\" }"] {
+        let stderr = run_expect_err(&program(argument));
+        assert!(stderr.contains("used as Function"), "{argument}: {stderr}");
+    }
+}
+
+/// An object rest and a partial application that hold functions are typed as holding them, so they
+/// can still be called now that an `AnyVal` cannot be.
+#[test]
+fn test_functions_left_in_an_object_rest_or_a_partial_application_are_still_callable() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type R = { "a": Int32, "f": (Int32) => Int32 }
+val inc = (n: Int32): Int32 => n + 1
+val byVal = (r: R): Int32 =>
+  val { a, ...rest } = r
+  return rest["f"](a)
+val byParam = ({ a, ...rest }: R): Int32 => rest["f"](a)
+val byMatch = (r: R): Int32 =>
+  match r
+    is { a, ...rest } => rest["f"](a)
+    else => 0
+val byMap = (m: { String: (Int32) => Int32 }): Int32 =>
+  val { a, ...rest } = m
+  val g = rest["b"]
+  return if g != null then g(1) else 0
+print(toString(byVal({ "a": 1, "f": inc })))
+print(toString(byParam({ "a": 2, "f": inc })))
+print(toString(byMatch({ "a": 3, "f": inc })))
+print(toString(byMap({ "a": inc, "b": inc })))
+val g = (a: AnyVal, b: AnyVal): AnyVal => "${toString(a)} ${toString(b)}"
+val p = g(1,)
+print(toString(p(2)))
+val f: Function = g
+val q = f(3,)
+print(toString(q(4)))
+val three = (a: AnyVal, b: AnyVal, c: AnyVal): AnyVal => c
+val r = three(1,)
+val s = r(2,)
+print(toString(s(3)))
+"#);
+    assert_eq!(out, ["2", "3", "4", "2", "1 2", "3 4", "3"]);
+}
+
+/// Only an `AnyVal` that was declared as one is refused: what a generic function reads from its `T`
+/// is inferred as one and may be a function.
+#[test]
+fn test_a_function_read_through_a_generic_function_is_callable_by_the_caller() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map } from "std/iter"
+val inc = (n: Int32) => n + 1
+val pick = <T>(o: T) => o["f"]
+val g = pick({ "f": () => 3 })
+print(g())
+print(pick({ "f": () => 4 })())
+val first = <T>(xs: T) => xs[0]
+print(first([inc])(1))
+val key = <T>(m: T) => m["a"]
+val d: { String: (Int32) => Int32 } = { "a": inc }
+print(key(d)(2))
+val rest = <T>(o: T) =>
+  val { a, ...others } = o
+  return others
+print(rest({ "a": 1, "f": inc })["f"](3))
+val add = (a: Int32, b: Int32) => a + b
+val same = <T>(f: T) => f
+print(same(add(1,))(4))
+val outer = <U>(o: U) => pick(o)
+val n = outer({ "f": () => 7 })
+print(n())
+print(toString([pick({ "f": inc })].map(q => q(9))))
+"#);
+    assert_eq!(out, ["3", "4", "2", "3", "4", "5", "7", "[10]"]);
+    let stderr = run_expect_err("val pick = <T>(o: T) => o[\"f\"]\nval g = pick({ \"f\": 3 })\ng()\n");
+    assert!(stderr.contains("used as Function"), "{stderr}");
+}
+
+#[test]
+fn test_calling_a_name_whose_definition_failed_adds_no_error() {
+    let (ok, errors) = check_source(
+        "val add = (a: Int32, b: Int32): Int32 => a + b\nval add5 = add(5)\nval x = add5(6)\n",
+    );
+    assert!(!ok);
+    assert!(errors.contains("Too few arguments") && !errors.contains("Cannot call"), "{errors}");
+}
+
+/// The shapes a recursive field can take, each naming the type itself in more than one union member.
+const RECURSIVE_FIELDS: [&str; 3] = ["X | X[]", "X | Null | X[]", "X | { String: X }"];
+
+#[test]
+fn test_two_recursive_types_of_one_shape_compare_in_bounded_time() {
+    for field in RECURSIVE_FIELDS {
+        let (d, w) = (field.replace('X', "D"), field.replace('X', "W"));
+        let (ok, out) = check_source(&format!(
+            "type D = {{ \"n\": Int32, \"in\": {d} }}\ntype W = {{ \"n\": Int32, \"in\": {w} }}\nval f = (d: D): W => d\n"
+        ));
+        assert!(ok, "{field}: {out}");
+    }
+}
+
+#[test]
+fn test_a_difference_inside_two_recursive_types_is_still_refused() {
+    for field in RECURSIVE_FIELDS {
+        let (d, w) = (field.replace('X', "D"), field.replace('X', "W"));
+        for n in ["Int32 | String", "Int8"] {
+            let (ok, out) = check_source(&format!(
+                "type D = {{ \"n\": Int32, \"in\": {d} }}\ntype W = {{ \"n\": {n}, \"in\": {w} }}\nval f = (d: D): W => d\n"
+            ));
+            assert!(!ok && out.contains("Expected type W, got D"), "{field} {n}: {out}");
+        }
+    }
+}
+
+/// Whether `D` fits `X` is first asked while `D` fits `W` is assumed; `D` does not fit `W`, so the
+/// answer reached then must not be used again.
+#[test]
+fn test_a_success_resting_on_a_failed_comparison_is_not_remembered() {
+    let source = |bad: &str| {
+        format!(
+            "type D = {{ \"a\": D | Null, \"bad\": Int32 }}\ntype W = {{ \"a\": X | Null, \"bad\": {bad} }}\ntype X = {{ \"a\": W | Null, \"bad\": Int32 }}\nval f = (d: D): W | X => d\n"
+        )
+    };
+    let (ok, out) = check_source(&source("Int32"));
+    assert!(ok, "{out}");
+    let (ok, out) = check_source(&source("String"));
+    assert!(!ok && out.contains("got D"), "{out}");
+}
+
+/// An `is V` arm covers the member `V` of a union, although a recursive type is spelled at another
+/// depth in the arm than in the scrutinee (#1275).
+#[test]
+fn test_an_arm_covers_a_recursive_member_in_any_union() {
+    let out = run(r#"import { print } from "std/io"
+type L = { "t": "lit", "v": Int32 }
+type Add = { "t": "add", "l": E, "r": E }
+type E = L | Add
+val tagged = (x: E | Int32): Int32 =>
+  return match x
+    is L => x["v"]
+    is Add => 100
+    is Int32 => x
+type P = { "a": Int32, "next": F | Null }
+type Q = { "b": Int32, "next": F | Null }
+type F = P | Q
+val untagged = (x: F | Int32): Int32 =>
+  return match x
+    is P => x["a"]
+    is Q => x["b"] + 10
+    is Int32 => x
+val alone = (x: F): Int32 =>
+  return match x
+    is Q => 2
+    is P => 1
+val add: E = { "t": "add", "l": { "t": "lit", "v": 1 }, "r": { "t": "lit", "v": 2 } }
+val lit: E = { "t": "lit", "v": 7 }
+val p: F = { "a": 3, "next": { "b": 4, "next": null } }
+val q: F = { "b": 4, "next": p }
+print("${tagged(add)} ${tagged(lit)} ${tagged(5)}")
+print("${untagged(p)} ${untagged(q)} ${untagged(5)}")
+print("${alone(p)} ${alone(q)}")
+"#);
+    assert_eq!(out, ["100 7 5", "3 14 5", "1 2"]);
+}
+
+#[test]
+fn test_arms_cover_mutually_recursive_members_in_either_order() {
+    let out = run(r#"import { print } from "std/io"
+type A = { "n": Int32, "b": B | Null }
+type B = { "s": String, "a": A | Null }
+val first = (x: A | B): String =>
+  return match x
+    is A => "A"
+    is B => "B"
+val second = (x: B | A | Int32): String =>
+  return match x
+    is B => "B"
+    is A => "A"
+    is Int32 => "int"
+val a: A = { "n": 1, "b": { "s": "x", "a": null } }
+val b: B = { "s": "y", "a": a }
+print("${first(a)} ${first(b)} ${second(a)} ${second(b)} ${second(1)}")
+"#);
+    assert_eq!(out, ["A B A B int"]);
+}
+
+/// The members here differ from the arms only inside a recursive field.
+#[test]
+fn test_a_member_missing_an_arm_is_refused_however_deep_it_differs() {
+    for (decls, member, arm) in [
+        (
+            "type A = { \"next\": A | Null, \"v\": Int32 }\ntype B = { \"next\": B | Null, \"v\": String }",
+            "A | B",
+            "A",
+        ),
+        (
+            "type A = { \"in\": { \"d\": A | Null, \"k\": \"a\" } }\ntype B = { \"in\": { \"d\": B | Null, \"k\": \"a\" | \"b\" } }",
+            "A | B",
+            "A",
+        ),
+        (
+            "type A = { \"next\": A | Null }\ntype B = { \"next\": B | Null, \"extra\": Int32 }",
+            "A | B",
+            "B",
+        ),
+    ] {
+        let stderr = run_expect_err(&format!(
+            "{decls}\nval f = (x: {member} | Int32): Int32 =>\n  return match x\n    is {arm} => 1\n    is Int32 => x\n"
+        ));
+        assert!(stderr.contains("non-exhaustive"), "{decls}: {stderr}");
+    }
+}
+
+const TWO_RECURSIVE_UNIONS: &str = r#"import { print } from "std/io"
+type P = { "a": Int32, "next": E | Null }
+type E = P | { "b": String }
+type P2 = { "a": Int32, "next": E2 | Null }
+type E2 = P2 | { "c": Int32 }
+"#;
+
+/// #1304: an `is` test of one recursive union against a member of another ends, with an ordinary
+/// error for what the test does not prove.
+#[test]
+fn test_is_against_a_member_of_another_recursive_union_ends() {
+    let (ok, errors) = check_source(&format!(
+        "{TWO_RECURSIVE_UNIONS}val f = (x: E): Int32 =>\n  if x is P2 then return x[\"a\"]\n  return 0\nprint(f({{ \"b\": \"t\" }}))\n"
+    ));
+    assert!(!ok && errors.contains("Expected type Int32, got Int32 | Null"), "{errors}");
+    let (ok, errors) = check_source(&format!(
+        "{TWO_RECURSIVE_UNIONS}val f = (x: E): Int32 =>\n  return match x\n    is P2 => 1\n    is P => 2\nprint(f({{ \"b\": \"t\" }}))\n"
+    ));
+    assert!(!ok && errors.contains("non-exhaustive match"), "{errors}");
+}
+
+/// Two types that differ only where one of them meets its own name again are not one type: `x`
+/// stays the union it was declared as.
+#[test]
+fn test_types_differing_inside_a_recursive_field_are_not_taken_for_one() {
+    let (ok, errors) = check_source(
+        r#"type R = { "k": String, "kids": R[] }
+type O = { "k": String, "kids": { "k": String, "kids": { "k": "leaf", "kids": Null[] }[] }[] }
+val leaf = (o: O): String => o["k"]
+val f = (x: R | { "c": Int32 }): String =>
+  if x is O then return leaf(x)
+  return ""
+"#,
+    );
+    assert!(!ok && errors.contains("Argument 1 has type R | {"), "{errors}");
+}
+
+#[test]
+fn test_two_names_for_one_recursive_record_are_one_type() {
+    let out = run(
+        r#"import { print } from "std/io"
+type L = { "v": Int32, "next": L | Null }
+type K = { "v": Int32, "next": K | Null }
+val f = (x: L | String): Int32 =>
+  if x is K then return x["v"]
+  return 0
+val l: L = { "v": 4, "next": { "v": 5, "next": null } }
+print("${f(l)} ${f("s")}")
+val g = (x: L | String): Null =>
+  if x is L then x["v"] = 9
+  return null
+g(l)
+print(l)
+"#,
+    );
+    assert_eq!(out, ["4 0", r#"{"v": 9, "next": {"v": 5, "next": null}}"#]);
+}

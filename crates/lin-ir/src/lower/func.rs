@@ -370,6 +370,13 @@ pub(crate) fn lower_function_expr_with_id(
     let mut inner_param_count = 0u32;
     let mut inner_params: Vec<(Temp, Type)> = Vec::new();
 
+    // Known before the body is lowered, which may build this function's own closure.
+    let thread_bound = thread_bound
+        || (!ctx.thread_bound_slots.is_empty() && super::refers_to_any(body, &ctx.thread_bound_slots));
+    if thread_bound {
+        ctx.thread_bound_fns.insert(fid);
+    }
+
     // Closure env pointer as first param (if any captures).
     let is_closure = !captures.is_empty();
     if is_closure {
@@ -423,7 +430,26 @@ pub(crate) fn lower_function_expr_with_id(
         diverged_blocks: std::collections::HashSet::new(),
         cell_slots: HashMap::new(),
         created_cells: Vec::new(),
-        group: group.as_ref().map(|g| g.0.clone()),
+        // A function is not in its own env. Where it uses its own name as a value, the closure
+        // is built afresh over that env, as for a sibling; alone it is a group of one.
+        group: group.as_ref().map(|g| g.0.clone()).or_else(|| {
+            self_slot.map(|slot| {
+                let own = super::GroupMember {
+                    slot,
+                    fid,
+                    params: params.iter().map(|p| p.ty.clone()).collect(),
+                    ret: ret_type.clone(),
+                    closure_ty: Type::Function {
+                        params: params.iter().map(|p| p.ty.clone()).collect(),
+                        ret: Box::new(ret_type.clone()),
+                        required: params.iter().filter(|p| p.default.is_none()).count(),
+                        lset: lin_check::types::LambdaSet::Top,
+                        opaque: false,
+                    },
+                };
+                std::rc::Rc::new(super::FnGroup { members: vec![own], captures: captures.to_vec() })
+            })
+        }),
         group_calls: HashMap::new(),
         nonneg_range_ivs: std::collections::HashSet::new(),
         local_fn_exprs: HashMap::new(),
@@ -914,11 +940,6 @@ pub(crate) fn lower_function_expr_with_id(
         opaque: false,
     };
     let dst = builder.alloc_temp(closure_ty.clone());
-    let thread_bound = thread_bound
-        || (!ctx.thread_bound_slots.is_empty() && super::refers_to_any(body, &ctx.thread_bound_slots));
-    if thread_bound {
-        ctx.thread_bound_fns.insert(fid);
-    }
     builder.emit(Instruction::MakeClosure {
         dst,
         func: fid,

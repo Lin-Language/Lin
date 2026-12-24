@@ -1020,10 +1020,16 @@ static VK_FIRST: [AtomicU64; 40] = {
 static VK_MIXED_CONV: AtomicU64 = AtomicU64::new(0);
 static VK_SLOT_BYTES_HOMO: AtomicU64 = AtomicU64::new(0);
 
-#[cold]
+#[inline(always)]
 fn vkind_stats_on() -> bool {
-    let s = VKIND_STATS_ON.load(Ordering::Relaxed);
-    if s != 0 { return s == 2; }
+    match VKIND_STATS_ON.load(Ordering::Relaxed) {
+        0 => vkind_stats_init(),
+        s => s == 2,
+    }
+}
+
+#[cold]
+fn vkind_stats_init() -> bool {
     use std::sync::Once;
     static INIT: Once = Once::new();
     INIT.call_once(|| {
@@ -2194,22 +2200,30 @@ pub unsafe extern "C" fn lin_map_raw_value_words(map: *const LinMap, i: i64) -> 
     crate::tagged::TaggedWords { tag: v.tag as u64, payload: v.payload }
 }
 
+/// [`lin_map_raw_value_words`] with no reference for the caller, which holds the map and writes
+/// nothing while it reads the value. Release with `lin_tagged_drop_borrowed`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_raw_value_borrow(map: *const LinMap, i: i64) -> crate::tagged::TaggedWords {
+    let v = slot_value(map, i);
+    crate::tagged::TaggedWords { tag: v.tag as u64, payload: v.payload }
+}
+
 /// The `i`th value in iteration order, with a reference for the caller.
 #[inline]
 unsafe fn raw_value(map: *const LinMap, i: i64) -> crate::tagged::TaggedVal {
+    let v = slot_value(map, i);
+    crate::tagged::retain_tagged_payload_pub(&v);
+    v
+}
+
+/// The `i`th value in iteration order, as the map holds it.
+#[inline]
+unsafe fn slot_value(map: *const LinMap, i: i64) -> crate::tagged::TaggedVal {
     let null = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
     if map.is_null() || i < 0 || i >= (*map).len as i64 || (*map).order.is_null() {
         return null;
     }
-    let key = *(*map).order.add(i as usize);
-    let p = if (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE {
-        lin_map_get_int(map, key as i64)
-    } else {
-        lin_map_get(map, key as *const LinString)
-    };
-    let v = if p.is_null() { null } else { *p };
-    crate::tagged::retain_tagged_payload_pub(&v);
-    v
+    value_at(map, i)
 }
 
 /// The `i`th key in iteration order, unboxed: the walk behind `entries(([k, v]) => ...)` when the key
@@ -2227,15 +2241,29 @@ pub unsafe extern "C" fn lin_map_key_str_at(map: *const LinMap, i: i64) -> *mut 
     key
 }
 
-/// The value under the `i`th key, borrowed from the map.
+/// The value under the `i`th key, borrowed from the map by value: no retain, and no trip through the
+/// thread-local ring that `lin_map_get` returns a homogeneous value in. `i` is below the length.
+#[inline(always)]
 unsafe fn value_at(map: *const LinMap, i: i64) -> TaggedVal {
     let key = *(*map).order.add(i as usize);
-    let p = if (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE {
-        lin_map_get_int(map, key as i64)
-    } else {
-        lin_map_get(map, key as *const LinString)
+    let hash = match (*map).key_kind {
+        KEY_KIND_STRING => hash_string_key(key as *const LinString),
+        KEY_KIND_INT => int_key_hash(key),
+        _ => return *lin_map_get_int(map, key as i64),
     };
-    *p
+    // The key is in the table, and a string key is the very object the slot holds.
+    let vk = (*map).value_kind;
+    let (ctrl, base, stride) = ((*map).ctrl, (*map).slots, slot_stride(vk));
+    let mask = (*map).cap as usize - 1;
+    let h2 = h2_of(hash);
+    let mut idx = hash as usize & mask;
+    loop {
+        let slot = slot_at(base, idx, stride);
+        if *ctrl.add(idx) == h2 && slot_key(slot) == key {
+            return slot_value_owned(slot, vk);
+        }
+        idx = (idx + 1) & mask;
+    }
 }
 
 /// The `i`th value of a map of integers, unboxed.

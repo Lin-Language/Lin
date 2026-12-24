@@ -273,9 +273,10 @@ fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
     }
     let Type::Union(ms) = f else { return false };
     let Type::Object { fields: tf, .. } = t else { return false };
-    ms.iter().map(unfolded).any(|m| match &m {
-        // An inline record member holds the caller's own record, which may be wider.
-        Type::Object { name: None, .. } if same_shape(&m, t) => true,
+    ms.iter().map(|raw| (matches!(raw, Type::Named(_)), unfolded(raw))).any(|(by_name, m)| match &m {
+        // An inline record member holds the caller's own record, which may be wider. A member naming
+        // a record type is a record type, however its written-out form is labelled.
+        Type::Object { name: None, .. } if !by_name && same_shape(&m, t) => true,
         Type::Object { fields: mf, .. } => !same_shape(&m, t) && tf.keys().all(|k| mf.contains_key(k)),
         Type::Map { .. } => true,
         m => m.is_any_val(),
@@ -445,6 +446,28 @@ fn same_shape_in(a: &Type, b: &Type, seen: &mut HashSet<(String, String)>) -> bo
 /// True when the record the caller passes (`real`) is typed exactly as the record a parameter declares.
 pub fn record_is_exact(declared: &Type, real: &Type) -> bool {
     same_shape(real, declared)
+}
+
+/// Whether two record types (either may be nullable) are declared alike, literal types included.
+/// Layouts are spelled with the literal types erased, so records that share one may still have to be
+/// kept apart: what decides whether a value is shared is the declarations, what decides offsets is
+/// the layout. Only recursive records have a declared body here; the others are alike.
+pub fn declared_alike(a: &Type, b: &Type) -> bool {
+    fn name(ty: &Type) -> Option<&String> {
+        match ty {
+            Type::Named(n) | Type::Object { name: Some(n), .. } => Some(n),
+            Type::Union(members) => members.iter().find(|m| !matches!(m, Type::Null)).and_then(name),
+            _ => None,
+        }
+    }
+    let (Some(n), Some(m)) = (name(a), name(b)) else { return true };
+    if n == m {
+        return true;
+    }
+    match (Type::alias_body(n), Type::alias_body(m)) {
+        (Some(x), Some(y)) => same_shape(&x, &y),
+        _ => true,
+    }
 }
 
 /// True when the array or map the caller passes (`real`) is typed exactly as the parameter declares it

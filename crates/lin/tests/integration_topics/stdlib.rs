@@ -4029,3 +4029,107 @@ run([suite("mock", [test("body using T", () => [expect("${ints.sum()} ${floats.s
     let (ok, out) = check_test_lin("import { sum } from \"std/array\"\nreplace sum = <T>(arr: T[]): String => \"x\"\n");
     assert!(!ok && out.contains("fits none of the overloads"), "got:\n{out}");
 }
+
+/// The conversions emitted inline give what the runtime's casts give, at every edge, for values known
+/// at compile time and values that are not.
+#[test]
+fn test_numeric_conversions_at_their_edges() {
+    let floats: &[(&str, f64)] = &[
+        ("0.0", 0.0),
+        ("3.9", 3.9),
+        ("-2.9", -2.9),
+        ("2147483647.0", 2147483647.0),
+        ("2147483648.0", 2147483648.0),
+        ("-2147483648.0", -2147483648.0),
+        ("-2147483649.0", -2147483649.0),
+        ("10000000000000000000000.0", 1e22),
+        ("-10000000000000000000000.0", -1e22),
+        ("NAN", f64::NAN),
+        ("INFINITY", f64::INFINITY),
+        ("-INFINITY", f64::NEG_INFINITY),
+    ];
+    let ints: &[i64] = &[
+        0, 1, -1, 127, 128, 255, 256, -128, -129, 32767, 32768, -32768, -32769, 65535, 65536,
+        2147483647, 2147483648, -2147483648, -2147483649, 4294967295, 4294967296,
+        9223372036854775807, -9223372036854775807,
+    ];
+    let signed = |v: i64| {
+        format!(
+            "{} {} {} {} {} {} {}",
+            v as u8, v as i8, v as u16, v as i16, v as u32, v as i32, v as u64
+        )
+    };
+    let unsigned = |v: u64| {
+        format!(
+            "{} {} {} {} {} {} {}",
+            v as u8, v as i8, v as u16, v as i16, v as u32, v as i64, v
+        )
+    };
+    let calls = |v: &str| {
+        format!(
+            "${{toUInt8({v})}} ${{toInt8({v})}} ${{toUInt16({v})}} ${{toInt16({v})}} ${{toUInt32({v})}}"
+        )
+    };
+
+    let mut src = String::from(
+        r#"import { print } from "std/io"
+import { toInt8, toUInt8, toInt16, toUInt16, toUInt32, toInt32, toInt64, toUInt64, toFloat64 } from "std/number"
+import { NAN, INFINITY } from "std/math"
+import { range, for, reduce } from "std/iter"
+import { length } from "std/array"
+val signed = (v: Int64): String => "__SIGNED__ ${toInt32(v)} ${toUInt64(v)}"
+val unsigned = (v: UInt64): String => "__UNSIGNED__ ${toInt64(v)} ${toUInt64(v)}"
+"#,
+    )
+    .replace("__SIGNED__", &calls("v"))
+    .replace("__UNSIGNED__", &calls("v"));
+    let mut expected = Vec::new();
+
+    src += &format!("val fs: Float64[] = [{}]\n", floats.iter().map(|f| f.0).collect::<Vec<_>>().join(", "));
+    src += "fs.for(f => print(\"${toInt32(f)}\"))\n";
+    expected.extend(floats.iter().map(|f| (f.1 as i32).to_string()));
+    for (lit, v) in floats {
+        src += &format!("print(\"${{toInt32({lit})}}\")\n");
+        expected.push((*v as i32).to_string());
+    }
+
+    let list = ints.iter().map(|v| format!("{v}i64")).collect::<Vec<_>>().join(", ");
+    src += &format!("val ns: Int64[] = [{list}]\n");
+    src += "ns.for(n => print(signed(n)))\n";
+    expected.extend(ints.iter().map(|&v| signed(v)));
+    src += "ns.for(n => print(unsigned(toUInt64(n))))\n";
+    expected.extend(ints.iter().map(|&v| unsigned(v as u64)));
+    for &v in ints {
+        src += &format!("print(\"{} ${{toInt32({v}i64)}} ${{toUInt64({v}i64)}}\")\n", calls(&format!("{v}i64")));
+        expected.push(signed(v));
+    }
+
+    src += r#"val total = range(0, 1000).reduce(0i64, (acc, i) =>
+  acc + toInt64(toUInt64(toInt32(fs[i % length(fs)]))) + toInt64(toUInt64(toUInt8(ns[i % length(ns)]))))
+print("${total}")
+print("${range(0, 1000).reduce(0.0, (acc, i) => acc + toFloat64(toInt32(ns[i % length(ns)])))}")
+"#;
+    let total: i64 = (0..1000usize)
+        .map(|i| (floats[i % floats.len()].1 as i32) as u64 as i64 + (ints[i % ints.len()] as u8) as i64)
+        .fold(0, i64::wrapping_add);
+    expected.push(total.to_string());
+    let sum: f64 = (0..1000usize).map(|i| (ints[i % ints.len()] as i32) as f64).sum();
+    expected.push(format!("{sum:?}"));
+
+    assert_eq!(run(&src), expected);
+}
+
+#[test]
+fn test_numeric_conversions_are_not_runtime_calls() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { toInt32, toUInt8 } from "std/number"
+val f = (x: Float64, n: Int64): Int32 => toInt32(x) + toInt32(n) + toInt32(toUInt8(n) + 1)
+print("${f(1.5, 2i64)}")
+"#,
+    );
+    let body = ir_function(&ir, "f");
+    for call in ["@lin_to_", "@lin_narrow_"] {
+        assert!(!body.contains(call), "a conversion is a call:\n{body}");
+    }
+}

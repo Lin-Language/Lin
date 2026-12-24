@@ -3767,3 +3767,53 @@ casts.for(f => print("${{f(3)}}"))
         ]
     );
 }
+
+#[test]
+fn test_imported_functions_nothing_reaches_are_not_compiled() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = ws.join(format!("target/lin_test_prune_{}_{id}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("lib.lin"),
+        r#"export val direct = (x: Int32): Int32 => x + 1
+export val asValue = (x: Int32): Int32 => x * 10
+export val withDefault = (x: Int32, y: Int32 = 5): Int32 => x + y
+export val limit = 40 + 2
+export val unused = (x: Int32): Int32 => x - 1
+"#,
+    )
+    .unwrap();
+    let src = dir.join("main.lin");
+    let bin = dir.join("main");
+    fs::write(
+        &src,
+        r#"import { print } from "std/io"
+import { trim } from "std/string"
+import { direct, asValue, withDefault, limit } from "./lib"
+val f = asValue
+print(direct(1))
+print(f(2))
+print(withDefault(1))
+print(limit)
+print(trim("  hi "))
+"#,
+    )
+    .unwrap();
+    let compile = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let run_out = Command::new(&bin).output().expect("failed to run compiled binary");
+    assert_eq!(String::from_utf8_lossy(&run_out.stdout).trim(), "2\n20\n6\n42\nhi");
+    let ir = fs::read_to_string(dir.join("main.ll")).unwrap();
+    let defines = |name: &str| ir.lines().any(|l| l.starts_with("define ") && l.contains(name));
+    assert!(defines("_direct(") && defines("std_string_trim("));
+    assert!(!defines("_unused("));
+    assert!(!defines("std_string_split("));
+    let _ = fs::remove_dir_all(&dir);
+}

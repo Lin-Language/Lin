@@ -180,6 +180,10 @@ pub const PART_F64: u8 = 3;
 pub const PART_F32: u8 = 4;
 pub const PART_BOOL: u8 = 5;
 
+/// Set in the tag word of a value read without a reference of its own, when the read built the value and
+/// so the reader releases it.
+pub const OWNED_WORD: u64 = 1 << 8;
+
 /// Set in a closure capture descriptor's count when the function reaches a module-level `var`: the
 /// closure cannot be copied for another thread, whatever it captures.
 pub const CAPDESC_THREAD_BOUND: u32 = 1 << 31;

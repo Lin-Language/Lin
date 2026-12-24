@@ -155,9 +155,6 @@ pub(crate) struct Operand<'a> {
 pub(crate) fn lower_joined_ranges(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
     let ty = expr.ty();
     let Type::Array(elem) = &ty else { return None };
-    if !(elem.is_flat_scalar() || **elem == Type::Str) {
-        return None;
-    }
     let (inner, reversed) = match call_of(peel_widening(expr), builder, ctx) {
         Some(("reverse", [list])) => (peel_widening(list), true),
         _ => (peel_widening(expr), false),
@@ -166,13 +163,17 @@ pub(crate) fn lower_joined_ranges(expr: &TypedExpr, builder: &mut FuncBuilder, c
         Some((a, b)) => (operand(a, &ty, builder, ctx)?, Some(operand(b, &ty, builder, ctx)?)),
         None => (operand(inner, &ty, builder, ctx)?, None),
     };
-    // One range alone is already one list, and a plain first operand is left to `concat`, which
-    // extends it in place when it may.
-    if (second.is_none() && !reversed) || first.range == ListRange::Whole && !(reversed && second.is_some()) {
+    // One range alone is built here for any list, so that it may cut its source down in place; a plain
+    // first operand is left to `concat`, which extends it in place when it may.
+    let single = second.is_none() && !reversed;
+    if first.range == ListRange::Whole && (single || !(reversed && second.is_some())) {
+        return None;
+    }
+    if !single && !(elem.is_flat_scalar() || **elem == Type::Str) {
         return None;
     }
     let later = second.iter().flat_map(|o| std::iter::once(o.list).chain(o.bounds));
-    if !first.bounds.iter().chain(later).all(|e| is_pure(e, builder)) {
+    if !first.bounds.iter().chain(later).all(|e| is_pure(e, builder, ctx)) {
         return None;
     }
     let lower = |o: &Operand, builder: &mut FuncBuilder, ctx: &mut LowerCtx| {
@@ -239,16 +240,15 @@ pub(crate) fn operand<'a>(expr: &'a TypedExpr, ty: &Type, builder: &FuncBuilder,
 
 /// Whether evaluating `expr` only reads: no call but `length`, so no write and no fault the order of
 /// the copies could be seen through.
-fn is_pure(expr: &TypedExpr, builder: &FuncBuilder) -> bool {
+fn is_pure(expr: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
     match expr {
         TypedExpr::LocalGet { .. } | TypedExpr::IntLit(..) => true,
-        TypedExpr::BinaryOp { left, right, .. } => is_pure(left, builder) && is_pure(right, builder),
-        TypedExpr::UnaryOp { operand, .. } => is_pure(operand, builder),
-        TypedExpr::Coerce { expr, .. } => is_pure(expr, builder),
+        TypedExpr::BinaryOp { left, right, .. } => is_pure(left, builder, ctx) && is_pure(right, builder, ctx),
+        TypedExpr::UnaryOp { operand, .. } => is_pure(operand, builder, ctx),
+        TypedExpr::Coerce { expr, .. } => is_pure(expr, builder, ctx),
         TypedExpr::Call { func, args, .. } => {
-            matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. }
-                if builder.intrinsic_slots.get(slot).is_some_and(|n| n == "lin_length"))
-                && args.iter().all(|a| is_pure(a, builder))
+            crate::lower::slice_view::callee_name(func, builder, ctx).is_some_and(|name| name == "length")
+                && args.iter().all(|a| is_pure(a, builder, ctx))
         }
         _ => false,
     }

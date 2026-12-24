@@ -44,6 +44,12 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let slot = self.entry_alloca(i64_ty.array_type(2), "elem_tv");
         let words_ty = self.context.struct_type(&[i64_ty.into(), i64_ty.into()], false);
+        let reader = match reader {
+            "lin_array_get_value" if self.borrow_read => "lin_array_borrow_value",
+            "lin_array_at_value" if self.borrow_read => "lin_array_at_borrow",
+            "lin_map_raw_value_words" if self.borrow_read => "lin_map_raw_value_borrow",
+            _ => reader,
+        };
         let get_value = self.get_or_declare_fn(reader,
             words_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
         let words = self.builder.call(get_value, &[container.into(), idx.into()], "elem_words").try_as_basic_value().unwrap_basic().into_struct_value();
@@ -81,6 +87,31 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(drop_fn, &[tag.into(), payload.into()], "");
         self.builder.unconditional_branch(done_bb);
         self.builder.position_at_end(done_bb);
+    }
+
+    /// [`Self::drop_stack_elem`] for a borrowed read, which owns its value only if the read built it.
+    pub(crate) fn drop_borrowed_elem(&mut self, slot: inkwell::values::PointerValue<'ctx>) {
+        let i64_ty = self.context.i64_type();
+        let tag = self.builder.load(i64_ty, slot, "elem_tag_w").into_int_value();
+        let mark = self.builder.and(tag, i64_ty.const_int(lin_common::tags::OWNED_WORD, false), "elem_mark");
+        let owned = self.builder.int_compare(inkwell::IntPredicate::NE, mark, i64_ty.const_zero(), "elem_owned");
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let drop_bb = self.context.append_basic_block(llvm_fn, "elem_drop");
+        let done_bb = self.context.append_basic_block(llvm_fn, "elem_done");
+        self.builder.conditional_branch(owned, drop_bb, done_bb);
+        self.builder.position_at_end(drop_bb);
+        let payload_p = unsafe { self.builder.gep(i64_ty, slot, &[i64_ty.const_int(1, false)], "elem_payload_p") };
+        let payload = self.builder.load(i64_ty, payload_p, "elem_payload_w");
+        let drop_fn = self.get_or_declare_fn("lin_tagged_drop_value",
+            self.context.void_type().fn_type(&[i64_ty.into(), i64_ty.into()], false));
+        self.builder.call(drop_fn, &[tag.into(), payload.into()], "");
+        self.builder.unconditional_branch(done_bb);
+        self.builder.position_at_end(done_bb);
+    }
+
+    pub(crate) fn tagged_drop_borrowed_fn(&self) -> inkwell::values::FunctionValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        self.get_or_declare_fn("lin_tagged_drop_borrowed_payload", self.context.void_type().fn_type(&[ptr_ty.into()], false))
     }
 
     pub(crate) fn tagged_drop_payload_fn(&self) -> inkwell::values::FunctionValue<'ctx> {
@@ -364,6 +395,27 @@ impl<'ctx> Codegen<'ctx> {
         }
         let off = self.builder.int_mul(idx, i64_ty.const_int(16, false), "slot_off");
         unsafe { self.builder.in_bounds_gep(i8_ty, data.into_pointer_value(), &[off], "slot") }.into()
+    }
+
+    /// `unbox_tagged_val_to_type` for a slot from `tagged_array_slot`. Where the value is the payload
+    /// pointer itself it is loaded here, tagged as a slot read, so that writes to flat elements
+    /// don't stop LLVM holding it across a loop.
+    ///
+    /// The tag is sound because no flat-element store lands in a slot buffer: they are emitted only
+    /// for a list whose static type makes its storage flat, and by the generic push after testing
+    /// `elem_tag` at run time. Writes to slots carry no tag, so they alias these reads.
+    pub(crate) fn unbox_slot_to_type(&mut self, slot: BasicValueEnum<'ctx>, ty: &Type) -> BasicValueEnum<'ctx> {
+        if !matches!(ty, Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::Str | Type::StrLit(_)) {
+            return self.unbox_tagged_val_to_type(slot, ty);
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let payload_at = self.context.i64_type().const_int(8, false);
+        let payload_p = unsafe {
+            self.builder.in_bounds_gep(self.context.i8_type(), slot.into_pointer_value(), &[payload_at], "slot_payload_p")
+        };
+        let payload = self.builder.load(ptr_ty, payload_p, "slot_payload");
+        self.tbaa_tag_slot(payload);
+        payload
     }
 
     /// Load a scalar element from a flat unboxed array.

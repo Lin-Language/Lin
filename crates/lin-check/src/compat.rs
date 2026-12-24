@@ -135,10 +135,12 @@ fn compat_inner(
         if let Some(env) = env {
             if let Some(decl) = env.lookup_type(n) {
                 if decl.params.is_empty() {
-                    *depth += 1;
-                    let result = is_compatible_env(&decl.body.clone(), target_type, Some(env), lenient_json, depth);
-                    *depth -= 1;
-                    return result;
+                    return compare_once(value_type, target_type, flags(lenient_json, false), || {
+                        *depth += 1;
+                        let result = is_compatible_env(&decl.body, target_type, Some(env), lenient_json, depth);
+                        *depth -= 1;
+                        result
+                    });
                 }
             }
         }
@@ -149,10 +151,12 @@ fn compat_inner(
         if let Some(env) = env {
             if let Some(decl) = env.lookup_type(n) {
                 if decl.params.is_empty() {
-                    *depth += 1;
-                    let result = compat_impl(value_type, &decl.body.clone(), Some(env), lenient_json, depth, exact_literal);
-                    *depth -= 1;
-                    return result;
+                    return compare_once(value_type, target_type, flags(lenient_json, exact_literal), || {
+                        *depth += 1;
+                        let result = compat_impl(value_type, &decl.body, Some(env), lenient_json, depth, exact_literal);
+                        *depth -= 1;
+                        result
+                    });
                 }
             }
         }
@@ -361,8 +365,7 @@ fn compat_inner(
 
         // Union on the target side: value must be compatible with at least one variant
         (value @ Type::Object { .. }, Type::Union(variants)) => {
-            let flags = (lenient_json, exact_literal, VIEW_ALLOWANCE.with(|v| v.get()));
-            refute_once(value, target_type, flags, || {
+            compare_once(value, target_type, flags(lenient_json, exact_literal), || {
                 variants.iter().any(|v| compat_impl(value, v, env, lenient_json, depth, exact_literal))
             })
         }
@@ -740,36 +743,62 @@ fn anyval_into_concrete(from: &Type, to: &Type, env: Option<&TypeEnv>) -> bool {
     mentions_anyval(from, env, false, 0) && !mentions_anyval(to, env, true, 0)
 }
 
+/// What a comparison of two types depends on besides the types, in order: lenient `AnyVal`, a record
+/// literal, and the view allowance.
 type Flags = (bool, bool, u8);
 
+fn flags(lenient_json: bool, exact_literal: bool) -> Flags {
+    (lenient_json, exact_literal, VIEW_ALLOWANCE.with(|v| v.get()))
+}
+
+/// The pairs met in the comparison under way.
 #[derive(Default)]
-struct Refuted {
+struct Pairs {
     open: u32,
-    pairs: Vec<(Type, Type, Flags)>,
+    /// Pairs being compared or found compatible, in the order they were met.
+    assumed: Vec<(Type, Type, Flags)>,
+    refuted: Vec<(Type, Type, Flags)>,
 }
 
 thread_local! {
-    static REFUTED: std::cell::RefCell<Refuted> = std::cell::RefCell::default();
+    static PAIRS: std::cell::RefCell<Pairs> = std::cell::RefCell::default();
 }
 
-/// Answer "is this record one of these" once per pair within one comparison: each member of a
-/// recursive union asks it again of the nested records, which doubles with every level.
-fn refute_once(value: &Type, target: &Type, flags: Flags, check: impl FnOnce() -> bool) -> bool {
-    let known = REFUTED.with(|r| {
-        r.borrow().pairs.iter().any(|(v, t, f)| *f == flags && v == value && t == target)
+/// Answer "is `value` compatible with `target`" once per pair within one comparison. A pair met again
+/// while it is being compared is assumed compatible, which is what ends the comparison of two
+/// recursive types. A pair that fails takes back every success reached since it was assumed; a failure
+/// found under assumptions holds without them.
+fn compare_once(value: &Type, target: &Type, flags: Flags, check: impl FnOnce() -> bool) -> bool {
+    let met = |pairs: &[(Type, Type, Flags)]| pairs.iter().any(|(v, t, f)| *f == flags && v == value && t == target);
+    let known = PAIRS.with(|p| {
+        let p = p.borrow();
+        if met(&p.assumed) {
+            Some(true)
+        } else if met(&p.refuted) {
+            Some(false)
+        } else {
+            None
+        }
     });
-    if known {
-        return false;
+    if let Some(known) = known {
+        return known;
     }
-    REFUTED.with(|r| r.borrow_mut().open += 1);
+    let mark = PAIRS.with(|p| {
+        let mut p = p.borrow_mut();
+        p.open += 1;
+        p.assumed.push((value.clone(), target.clone(), flags));
+        p.assumed.len() - 1
+    });
     let holds = check();
-    REFUTED.with(|r| {
-        let mut r = r.borrow_mut();
-        r.open -= 1;
-        if r.open == 0 {
-            r.pairs.clear();
+    PAIRS.with(|p| {
+        let mut p = p.borrow_mut();
+        p.open -= 1;
+        if p.open == 0 {
+            p.assumed.clear();
+            p.refuted.clear();
         } else if !holds {
-            r.pairs.push((value.clone(), target.clone(), flags));
+            p.assumed.truncate(mark);
+            p.refuted.push((value.clone(), target.clone(), flags));
         }
     });
     holds
@@ -2222,6 +2251,11 @@ pub fn hidden_return(ret: Type, params: &[Type], bound: Option<&BoundReturn>) ->
         _ => {}
     }
     ret
+}
+
+/// True while the body of a function that declares a type parameter is being checked.
+pub(crate) fn in_generic_fn() -> bool {
+    RIGID_TYPE_PARAMS.with(|r| r.borrow().iter().any(|(i, _)| record_bound(*i).is_none()))
 }
 
 /// True while the body of a function with a hidden record parameter is being checked.

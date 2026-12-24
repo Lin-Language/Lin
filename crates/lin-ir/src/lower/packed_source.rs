@@ -50,7 +50,9 @@ pub(crate) fn version_over_packed_source(
     // A source this rewrite has already named keeps the read chosen for it.
     let decided = matches!(&base, TypedExpr::LocalGet { slot, .. }
         if ctx.tagged_source_slots.contains(slot) || ctx.checked_source_slots.contains(slot));
-    if decided || is_provably_flat_producer(&base, builder, ctx) {
+    // A walk over a map's slots has no list to test.
+    let walked = map_walk_source(&base, ctx).is_some() && ctx.map_walks.contains(&base.span());
+    if walked || decided || is_provably_flat_producer(&base, builder, ctx) {
         return None;
     }
 
@@ -160,7 +162,9 @@ pub(crate) fn version_over_record_source(
     let base_ty = args[0].ty();
     let Type::Array(elem) = &base_ty else { return None };
     Type::packed_sealed_elem(elem)?;
-    if matches!(&args[0], TypedExpr::LocalGet { slot, .. } if ctx.records_source_slots.contains(slot)) {
+    // A walk over a map's slots reads each record as the map holds it.
+    let walked = map_walk_source(&args[0], ctx).is_some() && ctx.map_walks.contains(&args[0].span());
+    if walked || matches!(&args[0], TypedExpr::LocalGet { slot, .. } if ctx.records_source_slots.contains(slot)) {
         return None;
     }
 
