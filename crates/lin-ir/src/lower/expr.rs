@@ -1817,7 +1817,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let viewed = builder.alloc_temp(Type::TypeVar(u32::MAX));
             builder.emit(Instruction::CallIntrinsic {
                 dst: viewed,
-                intrinsic: Intrinsic::FromJson { target: Box::new(target.clone()), named_defs: named_defs.clone(), view: true, tested: true, from_file: false },
+                intrinsic: Intrinsic::FromJson { target: Box::new(target.clone()), named_defs: named_defs.clone(), view: true, tested: true, source: JsonSource::Value },
                 args: vec![value],
                 ret_ty: Type::TypeVar(u32::MAX),
             });
@@ -1854,7 +1854,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let viewed = builder.alloc_temp(Type::TypeVar(u32::MAX));
             builder.emit(Instruction::CallIntrinsic {
                 dst: viewed,
-                intrinsic: Intrinsic::FromJson { target: Box::new(target.clone()), named_defs: named_defs.clone(), view: true, tested: false, from_file: false },
+                intrinsic: Intrinsic::FromJson { target: Box::new(target.clone()), named_defs: named_defs.clone(), view: true, tested: false, source: JsonSource::Value },
                 args: vec![checked],
                 ret_ty: Type::TypeVar(u32::MAX),
             });
