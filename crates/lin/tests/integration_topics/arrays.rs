@@ -11097,3 +11097,150 @@ print(toString(row.filter(x => x).length()))
         assert_eq!(out, want);
     }
 }
+
+/// An element read takes no reference of its own when nothing can write the list before the value is
+/// last read; replacing the element, the list, the field or the variable holding it in between keeps it.
+#[test]
+fn test_element_read_outlives_a_replaced_list() {
+    let src = r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { toString } from "std/string"
+import { at, push, length } from "std/array"
+import { entries, values } from "std/object"
+
+type R = { "n": String }
+val call = (f: () => Null): Null => f()
+type Box = { "items": (String | R)[] }
+
+val fresh = (p: String): (String | R)[] => range(0, 4).map(i => "${p}-item-${i}")
+var held = fresh("var")
+val size = (v: String | R | Null): Int32 => if v is String then length(v) else 0
+
+val element = (i: Int32): String =>
+  val xs = fresh("element")
+  val v = xs.at(i)
+  xs[i] = "replaced"
+  return "${toString(v)} ${toString(xs.at(i))}"
+
+val field = (i: Int32): String =>
+  val box: Box = { "items": fresh("field") }
+  val v = box["items"].at(i)
+  box["items"] = fresh("other")
+  return "${toString(v)} ${toString(box["items"].at(i))}"
+
+val variable = (i: Int32): String =>
+  val v = held.at(i)
+  held = fresh("second")
+  return "${toString(v)} ${toString(held.at(i))}"
+
+val callback = (i: Int32): String =>
+  var xs = fresh("callback")
+  val v = xs.at(i)
+  call(() =>
+    xs = fresh("after")
+    return null)
+  return "${toString(v)} ${toString(xs.at(i))}"
+
+val global = (i: Int32): String =>
+  val v = held.at(i)
+  call(() =>
+    held = fresh("third")
+    return null)
+  return "${toString(v)} ${toString(held.at(i))}"
+
+val temporary = (i: Int32): Int32 => size(fresh("temporary").at(i))
+
+val looped = (): Int32 =>
+  val xs = fresh("loop")
+  var total = 0
+  range(0, 8).for(i =>
+    val v = xs.at(i % 4)
+    total = total + (if v is String then length(v) else 0)
+    xs[(i + 1) % 4] = "x${i}")
+  return total
+
+val records = (): String =>
+  val xs: (String | R)[] = [{ "n": "one" }, { "n": "two" }]
+  val v = xs.at(0)
+  val kept = xs.at(1)
+  xs[0] = "gone"
+  push(xs, "more")
+  return "${toString(v)} ${toString(kept)} ${toString(xs)}"
+
+print(element(1))
+print(field(2))
+print(variable(3))
+print(callback(0))
+print(global(1))
+print(toString(temporary(2)))
+print(toString(looped()))
+print(records())
+
+val indexed = (i: Int32): String =>
+  val xs = fresh("index")
+  val v = xs[i]
+  val kept = if v is String then v else "none"
+  xs[i] = "r"
+  val w = xs[i]
+  return "${kept} ${toString(w)}"
+
+val inline = (i: Int32): String =>
+  val xs: R[] = range(0, 4).map(n => { "n": "rec${n}" })
+  var total = ""
+  range(0, 6).for(n =>
+    val v = xs.at(n)
+    total = "${total} ${if v is Null then "none" else v["n"]}")
+  val last = xs.at(i)
+  xs[i] = { "n": "new" }
+  return "${total} ${toString(last)} ${toString(xs.at(i))}"
+
+val maps = (): String =>
+  val m: { String: String | R } = {}
+  range(0, 4).for(i => m["k${i}"] = "value${i}")
+  var out = ""
+  m.entries().for(([k, v]) => out = "${out} ${k}=${toString(v)}")
+  m.values().for(v =>
+    m["k0"] = "changed"
+    out = "${out} ${toString(v)}")
+  return out
+
+print(indexed(1))
+print(inline(2))
+print(maps())
+"##;
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, [
+            r#"element-item-1 replaced"#,
+            r#"field-item-2 other-item-2"#,
+            r#"var-item-3 second-item-3"#,
+            r#"callback-item-0 after-item-0"#,
+            r#"second-item-1 third-item-1"#,
+            r#"16"#,
+            r#"25"#,
+            r#"{"n": "one"} {"n": "two"} ["gone", {"n": "two"}, "more"]"#,
+            r#"index-item-1 r"#,
+            r#" rec0 rec1 rec2 rec3 none none {"n": "rec2"} {"n": "new"}"#,
+            r#" k0=value0 k1=value1 k2=value2 k3=value3 value0 value1 value2 value3"#,
+        ]);
+    }
+}
+
+#[test]
+fn test_element_read_held_across_no_write_takes_no_reference() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { at, length } from "std/array"
+val f = (xs: String[], i: Int32): Int32 =>
+  val v = xs.at(i)
+  return if v is Null then 0 else length(v)
+val g = (xs: (String | Int32)[], i: Int32): Boolean =>
+  val v = xs[i]
+  return v is Int32
+print("${f(["ab"], 0)} ${g(["ab", 1], 1)}")
+"#,
+    );
+    for (name, reader) in [("f", "@lin_array_at_borrow"), ("g", "@lin_array_borrow_value")] {
+        let body = ir_function(&ir, name);
+        assert!(body.contains(reader), "{name} takes a reference:\n{body}");
+    }
+}

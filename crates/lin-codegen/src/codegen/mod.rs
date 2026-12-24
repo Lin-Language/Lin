@@ -239,6 +239,10 @@ pub struct Codegen<'ctx> {
     scratch_temps: std::collections::HashSet<lin_ir::ir::Temp>,
     /// Set while emitting the `Index` of a candidate, taken by the union element read.
     scratch_request: bool,
+    /// The candidates that need no reference of their own (`borrowed_elem_temps`).
+    scratch_borrowed: std::collections::HashSet<lin_ir::ir::Temp>,
+    /// Set while emitting the read of one of them.
+    borrow_read: bool,
     extra_unwind_pads: Vec<UnwindPad<'ctx>>,
     /// The lowered function whose instructions are being emitted: the only one cleanup blocks are filled for.
     unwind_owner: Option<FunctionValue<'ctx>>,
@@ -420,6 +424,8 @@ impl<'ctx> Codegen<'ctx> {
             scratch_candidates: Default::default(),
             scratch_temps: Default::default(),
             scratch_request: false,
+            scratch_borrowed: Default::default(),
+            borrow_read: false,
             extra_unwind_pads: Vec::new(),
             unwind_owner: None,
             seal_globals: false,
@@ -1990,6 +1996,7 @@ impl<'ctx> Codegen<'ctx> {
             self.set_fallback_debug_location(func.id);
             let tested = anyval_tested_in_block(func);
             self.scratch_candidates = lin_ir::elem_scratch::elem_scratch_temps(func);
+            self.scratch_borrowed = lin_ir::elem_scratch::borrowed_elem_temps(func, &self.scratch_candidates);
             // A join's values are stack-held or not as a whole, known before any of them is emitted.
             self.scratch_temps = lin_ir::elem_scratch::join_scratch_temps(func);
             self.scratch_candidates.extend(self.scratch_temps.iter().copied());
@@ -2072,7 +2079,11 @@ impl<'ctx> Codegen<'ctx> {
                                     && (!r.shell || matches!(repr, lin_ir::repr::Repr::Boxed(_) | lin_ir::repr::Repr::Unknown));
                                 let release_fn = r.strbuf.then(|| self.get_or_declare_fn("lin_strbuf_free", self.context.void_type().fn_type(&[ptr_ty.into()], false)));
                                 let scratch = self.scratch_temps.contains(&r.temp);
-                                let release_fn = if scratch { Some(self.tagged_drop_payload_fn()) } else { release_fn };
+                                let release_fn = match (scratch, self.scratch_borrowed.contains(&r.temp)) {
+                                    (true, true) => Some(self.tagged_drop_borrowed_fn()),
+                                    (true, false) => Some(self.tagged_drop_payload_fn()),
+                                    (false, _) => release_fn,
+                                };
                                 (owned && !(scratch && r.shell)).then(|| (r.before_consume, UnwindItem { val: v, release_fn, ty: r.ty.clone(), repr, count: r.count, shell: r.shell, cell: r.cell }))
                             })
                             .collect::<Vec<_>>()
@@ -2473,7 +2484,12 @@ impl<'ctx> Codegen<'ctx> {
                             // so there is no string to release. Skip entirely.
                             if slice_byte_map.contains_key(val) { /* no-op */ }
                             else if self.scratch_temps.contains(val) {
-                                self.drop_stack_elem(temp_map[val].into_pointer_value());
+                                let slot = temp_map[val].into_pointer_value();
+                                if self.scratch_borrowed.contains(val) {
+                                    self.drop_borrowed_elem(slot);
+                                } else {
+                                    self.drop_stack_elem(slot);
+                                }
                             }
                             else if let Some(&v) = temp_map.get(val) {
                                 // PART C: release shape from the pass-proven representation, not Type.
@@ -2753,6 +2769,7 @@ impl<'ctx> Codegen<'ctx> {
                                 if let Some(reader) = lin_ir::elem_scratch::in_registers(name).filter(|_| self.scratch_candidates.contains(dst)) {
                                     let container = temp_map[&args[0]];
                                     let at = temp_map[&args[1]].into_int_value();
+                                    self.borrow_read = self.scratch_borrowed.contains(dst);
                                     let slot = self.read_into_stack(reader, container, at);
                                     self.scratch_temps.insert(*dst);
                                     temp_map.insert(*dst, slot.into());
@@ -4395,6 +4412,7 @@ impl<'ctx> Codegen<'ctx> {
                                     };
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
                                     self.scratch_request = self.scratch_candidates.contains(dst);
+                                    self.borrow_read = self.scratch_borrowed.contains(dst);
                                     result = Some(self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds));
                                     // A request still pending was not taken: that read owns a box.
                                     if !std::mem::take(&mut self.scratch_request) && self.scratch_candidates.contains(dst) {

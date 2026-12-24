@@ -1543,6 +1543,23 @@ pub unsafe extern "C" fn lin_tagged_drop_value(tag: u64, payload: u64) {
     }
 }
 
+pub use lin_common::tags::OWNED_WORD;
+
+/// `lin_tagged_drop_value` for a borrowing read: only a value marked [`OWNED_WORD`] is released.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_drop_borrowed(tag: u64, payload: u64) {
+    if tag & OWNED_WORD != 0 {
+        lin_tagged_drop_value(tag, payload);
+    }
+}
+
+/// [`lin_tagged_drop_borrowed`] for words in storage (an unwind cleanup).
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_drop_borrowed_payload(p: *const u8) {
+    let words = p as *const TaggedWords;
+    lin_tagged_drop_borrowed((*words).tag, (*words).payload);
+}
+
 /// Release the payload of a box whose 16 bytes the caller owns as storage (a list element read into
 /// the reader's stack).
 #[no_mangle]
