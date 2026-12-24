@@ -13130,3 +13130,87 @@ go(p =>
         assert_eq!(asan, out);
     }
 }
+
+fn literal_of(rows: usize, row: impl Fn(usize) -> String) -> String {
+    format!("[{}]", (0..rows).map(row).collect::<Vec<_>>().join(", "))
+}
+
+#[test]
+fn test_large_written_literals_are_fresh_copies_of_static_data() {
+    let ints = literal_of(40, |i| format!("[{i}, {}]", i + 1));
+    let strings = literal_of(40, |i| format!("[\"a{i}\", \"b{i}\"]"));
+    let flat = literal_of(70, |i| i.to_string());
+    let deep = literal_of(12, |i| format!("[[{i}.5, 2.0], [], [3.0, 4.0]]"));
+    let cases = [
+        (
+            format!(
+                r#"val f = (n: Int32): Null =>
+  val rows = {ints}
+  rows[1].push(n)
+  rows[0][0] = n
+  rows.push([n])
+  print(toString([rows[0], rows[1], rows[39], rows[40], [rows.length()]]))
+f(7)
+f(8)"#
+            ),
+            "[[7, 1], [1, 2, 7], [39, 40], [7], [41]]|[[8, 1], [1, 2, 8], [39, 40], [8], [41]]",
+        ),
+        (
+            format!(
+                r#"val rows = {strings}
+rows[39][0] = "x${{rows[39][0]}}"
+rows[0].push("y")
+print(toString([rows[0], rows[39], ["${{rows.length()}}"]]))"#
+            ),
+            r#"[["a0", "b0", "y"], ["xa39", "b39"], ["40"]]"#,
+        ),
+        (
+            format!(
+                r#"val f = (n: Int32): Null =>
+  val xs = {flat}
+  xs.push(n)
+  xs[0] = n
+  print(toString([xs[0], xs[69], xs[70], xs.length()]))
+f(7)
+f(8)"#
+            ),
+            "[7, 69, 7, 71]|[8, 69, 8, 71]",
+        ),
+        (
+            format!(
+                r#"val f = (): Null =>
+  val cube = {deep}
+  cube[11][0].push(1.0)
+  cube[11][1].push(2.0)
+  print(toString([cube[0], cube[11]]))
+f()
+f()"#
+            ),
+            "[[[0.5, 2.0], [], [3.0, 4.0]], [[11.5, 2.0, 1.0], [2.0], [3.0, 4.0]]]|\
+             [[[0.5, 2.0], [], [3.0, 4.0]], [[11.5, 2.0, 1.0], [2.0], [3.0, 4.0]]]",
+        ),
+    ];
+    for (body, expected) in &cases {
+        let source = format!("{STATIC_LIST_HEAD}{body}\n");
+        assert_eq!(run(&source).join("|"), *expected, "{body}");
+        assert!(build_ir(&source).contains("@lin_array_copy_static"), "not copied: {body}");
+    }
+}
+
+#[test]
+fn test_an_inner_list_held_elsewhere_stays_shared_with_a_large_literal() {
+    let rest = literal_of(70, |i| format!("[{i}]"));
+    let source = format!(
+        r#"{STATIC_LIST_HEAD}val f = (): Null =>
+  val first = [1]
+  val rows = [first, first]
+  val more = {rest}
+  rows[0].push(2)
+  more[0].push(3)
+  print(toString([first, rows[1], more[0]]))
+f()
+f()
+"#
+    );
+    assert_eq!(run(&source).join("|"), "[[1, 2], [1, 2], [0, 3]]|[[1, 2], [1, 2], [0, 3]]");
+}

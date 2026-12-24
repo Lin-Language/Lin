@@ -68,6 +68,15 @@ pub fn keep_packed_literal_elems(func: &LinFunction) -> HashSet<Temp> {
     }
     let mut set = HashSet::new();
     for blk in &func.blocks {
+        let coerces: HashMap<Temp, (Temp, &Type)> = blk
+            .instructions
+            .iter()
+            .rev()
+            .filter_map(|i| match i {
+                Instruction::Coerce { dst, src, from_ty, .. } => Some((*dst, (*src, from_ty))),
+                _ => None,
+            })
+            .collect();
         for ins in &blk.instructions {
             if let Instruction::MakeArray { dst, elements, .. } = ins {
                 let Some(Type::Array(arr_elem)) = func.temp_types.get(dst) else { continue };
@@ -76,10 +85,8 @@ pub fn keep_packed_literal_elems(func: &LinFunction) -> HashSet<Temp> {
                     if arr_elem_uses.get(e).copied() != Some(1) || used != 1 + shell_frees.get(e).copied().unwrap_or(0) {
                         continue;
                     }
-                    if let Some(Instruction::Coerce { src, from_ty, .. }) =
-                        blk.instructions.iter().find(|i| matches!(i, Instruction::Coerce { dst: d, .. } if d == e))
-                    {
-                        if func.repr_of(*src).sumnode_sum_ty().is_some()
+                    if let Some(&(src, from_ty)) = coerces.get(e) {
+                        if func.repr_of(src).sumnode_sum_ty().is_some()
                             && func.repr_of(*e).sumnode_sum_ty().is_none()
                             && Type::sum_type_eligible(from_ty)
                             && Type::same_sum_tags(arr_elem, from_ty)
