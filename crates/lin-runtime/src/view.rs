@@ -53,6 +53,19 @@ unsafe fn may_convert(desc: &Desc, node: usize, depth: u32) -> bool {
     }
 }
 
+/// Convert the sum node `node` to a record type: through a map of its own, so the result is a copy.
+unsafe fn of_sumnode(node: u64, convert: impl FnOnce(*const TaggedVal) -> Option<*mut u8>) -> Option<*mut u8> {
+    let map = crate::sumnode::lin_sumnode_materialize(node as *mut u8);
+    let boxed = crate::tagged::lin_box_map(map);
+    match convert(boxed as *const TaggedVal) {
+        Some(converted) => {
+            crate::tagged::lin_tagged_release(boxed);
+            Some(converted)
+        }
+        None => Some(boxed),
+    }
+}
+
 /// An owned box holding `value` in the storage of the type at `node`, or `None` when it already has
 /// it. `value` is borrowed.
 unsafe fn view(value: *const TaggedVal, desc: &Desc, node: usize, depth: u32) -> Option<*mut u8> {
@@ -62,6 +75,7 @@ unsafe fn view(value: *const TaggedVal, desc: &Desc, node: usize, depth: u32) ->
     let n = unwrap_node(desc, node);
     let (tag, payload) = ((*value).tag, (*value).payload);
     match desc.u8_at(n) {
+        KIND_OBJECT if tag == TAG_SUMNODE => of_sumnode(payload, |map| view(map, desc, node, depth)),
         KIND_UNION => {
             let variant = (0..desc.u32_at(n + 1) as usize)
                 .map(|i| desc.u32_at(n + 5 + i * 4) as usize)
@@ -226,6 +240,7 @@ pub(crate) unsafe fn view_layout<const TESTED: bool>(value: *const TaggedVal, la
     let parts = layout_children(layout);
     let is_object = matches!(tag, TAG_MAP | TAG_RECORD);
     match (*layout).kind {
+        RECORD | OPEN_RECORD if tag == TAG_SUMNODE => of_sumnode(payload, |map| view_layout::<TESTED>(map, layout, depth)),
         UNION if is_object && (*layout).extra != 0 => view_union_source(value),
         UNION => {
             let member = parts.iter().find(|c| member_accepts(value, c.desc))?;
@@ -283,6 +298,7 @@ fn view_entry(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Opt
         let value = &held as *const TaggedVal;
         let is_object = matches!(held.tag, TAG_MAP | TAG_RECORD);
         match (*layout).kind {
+            RECORD if held.tag == TAG_SUMNODE => of_sumnode(held.payload, |map| view_entry(map, layout, depth)),
             UNION if is_object && (*layout).extra == 0 => {
                 let member = layout_children(layout).iter().find(|c| member_accepts(value, c.desc))?;
                 view_entry(value, member.layout, depth + 1)
@@ -645,6 +661,9 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
                 Some((NKIND_ARRAY | NKIND_MAP | NKIND_TAGGED, of)) if within(of as *const Shape, element, 0) => None,
                 _ => unsafe { copy_containers(v, d) },
             })
+        }
+        TAG_SUMNODE if target_shape.map.is_null() && !target_shape.record.is_null() => {
+            of_sumnode(held.payload, |map| unsafe { narrow_containers(map, target, depth) })
         }
         TAG_MAP | TAG_RECORD if target_shape.map.is_null() && !target_shape.record.is_null() => {
             let record = target_shape.record;

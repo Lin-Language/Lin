@@ -2487,7 +2487,10 @@ pub(crate) unsafe fn dynamic_to_map(tv: *const TaggedVal) -> *mut LinMap {
         t if t == crate::tagged::TAG_SUMNODE => {
             let m = crate::sumnode::lin_sumnode_materialize((*tv).payload as *mut u8);
             if m.is_null() { return lin_map_alloc(0, KEY_KIND_STRING); }
-            m as *mut LinMap
+            // A record or node built from this view is a copy of the node: read-only.
+            let m = m as *mut LinMap;
+            (*m).read_only |= MAP_UNION_COPIES;
+            m
         }
         _ => lin_map_alloc(0, KEY_KIND_STRING),
     }

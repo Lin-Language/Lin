@@ -435,3 +435,25 @@ fn test_a_declared_record_return_of_an_imported_value_or_function_keeps_the_reco
     ]);
     assert!(ok && !text.contains("would not reach"), "got: {text}");
 }
+
+#[test]
+fn test_annotating_a_variant_with_its_sum_is_a_copy_whether_or_not_the_sum_is_nullable() {
+    for union in ["P | Q", "P | Q | Null"] {
+        let out = run(&format!(
+            r##"import {{ print }} from "std/io"
+type P = {{ "t": "p", "f": Int32[] }}
+type Q = {{ "t": "q", "f": Int32 }}
+type W = {{ "t": "p", "f": Int32[] | Int32 }}
+val s: P = {{ "t": "p", "f": [41] }}
+val v: {union} = s
+match v
+  is W =>
+    v["f"] = [48]
+    print(v)
+  else => print("q")
+print(s)
+"##
+        ));
+        assert_eq!(out, vec![r#"{"t": "p", "f": [48]}"#, r#"{"t": "p", "f": [41]}"#], "{union}");
+    }
+}

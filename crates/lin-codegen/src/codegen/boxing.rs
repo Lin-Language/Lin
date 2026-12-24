@@ -328,10 +328,7 @@ impl<'ctx> Codegen<'ctx> {
             // consumers pay the materialize.
             // Handle BEFORE the generic Union arm (a sum type IS a `Type::Union`).
             Type::Union(_) if Self::is_sum_type(val_ty) && val.is_pointer_value() => {
-                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                let map = self.sumnode_materialize_to_object(val, val_ty, llvm_fn);
-                self.builder.call(self.rt.box_map, &[map.into()], "boxsummap")
-                    .try_as_basic_value().unwrap_basic()
+                self.box_sumnode_retained(val)
             }
             // PERFORMANCE.md § Nullable sums: a `S | Null` value (flattened or nested) is a raw nullable `*SumNode`: null
             // box, or a fresh materialized map box.
@@ -1018,6 +1015,12 @@ impl<'ctx> Codegen<'ctx> {
     /// tag-checks before unwrapping — so a slot that was instead MATERIALIZED (TAG_MAP, the
     /// fallback / cross-thread / boundary path) reads back correctly too (runtime-tag dispatch removes
     /// the store/read static asymmetry entirely).
+    pub(crate) fn box_sumnode_retained(&mut self, val: BasicValueEnum<'ctx>) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let boxer = self.get_or_declare_fn("lin_sumnode_box_retained", ptr_ty.fn_type(&[ptr_ty.into()], false));
+        self.builder.call(boxer, &[val.into()], "boxsum").try_as_basic_value().unwrap_basic()
+    }
+
     pub(crate) fn compile_ir_box_keep_sumnode(&mut self, val: BasicValueEnum<'ctx>) -> BasicValueEnum<'ctx> {
         if !val.is_pointer_value() {
             return val;
