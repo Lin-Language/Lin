@@ -2,7 +2,8 @@
 //!
 //! `val f = line.split(",")` whose list is only measured and read at constant indexes needs no list:
 //! the fields are counted where the split was, and each read cuts its own field from the string. A
-//! field that is only parsed is parsed in place.
+//! field that is only parsed is parsed in place. A search starts at the front of the string, so this
+//! is done only where no read can run again without the split and the searches together stay short.
 //!
 //! [`run`] rewrites the split before ownership insertion. [`fuse_parse`] runs after it, as
 //! `parse_range_fuse` does, and joins a field read with the parse that follows it.
@@ -12,6 +13,7 @@ use std::collections::{HashMap, HashSet};
 use lin_check::types::Type;
 
 use crate::ir::*;
+use crate::rc_exact::successors;
 
 const SPLIT: &str = "std_string_split";
 const COUNT: &str = "lin_string_field_count";
@@ -32,14 +34,14 @@ pub fn run(module: &mut LinModule) {
 
 fn run_fn(func: &mut LinFunction) {
     let mut candidates: HashSet<Temp> = HashSet::new();
-    let mut constants: HashSet<Temp> = HashSet::new();
+    let mut constants: HashMap<Temp, i64> = HashMap::new();
     for instr in func.blocks.iter().flat_map(|b| &b.instructions) {
         match instr {
             Instruction::Call { dst, callee: CallTarget::Named(name), args, .. } if name == SPLIT && args.len() == 2 => {
                 candidates.insert(*dst);
             }
-            Instruction::Const { dst, val: Const::Int(..) } => {
-                constants.insert(*dst);
+            Instruction::Const { dst, val: Const::Int(k, _) } => {
+                constants.insert(*dst, *k);
             }
             _ => {}
         }
@@ -50,7 +52,7 @@ fn run_fn(func: &mut LinFunction) {
     for block in &func.blocks {
         for instr in &block.instructions {
             match instr {
-                Instruction::Index { key, .. } if constants.contains(key) => {}
+                Instruction::Index { key, .. } if constants.contains_key(key) => {}
                 Instruction::CallIntrinsic { intrinsic: Intrinsic::Length, .. } => {}
                 Instruction::Release { .. } => {}
                 other => {
@@ -64,6 +66,7 @@ fn run_fn(func: &mut LinFunction) {
             candidates.remove(&used);
         }
     }
+    let repeats = plan(func, &constants, &mut candidates);
     if candidates.is_empty() {
         return;
     }
@@ -92,6 +95,9 @@ fn run_fn(func: &mut LinFunction) {
         let mut i = 0;
         while i < func.blocks[bi].instructions.len() {
             let replacement = match func.blocks[bi].instructions[i].clone() {
+                Instruction::Index { dst, object, .. } if splits.contains_key(&object) && repeats.contains_key(&dst) => {
+                    vec![Instruction::Copy { dst, src: repeats[&dst] }]
+                }
                 Instruction::Index { dst, object, key, key_ty, .. } if splits.contains_key(&object) => {
                     let split = &splits[&object];
                     let (string, delimiter, count) = (split.string, split.delimiter, split.count);
@@ -147,6 +153,87 @@ fn run_fn(func: &mut LinFunction) {
             i += added;
         }
     }
+}
+
+/// The most that the searches for a list's fields may add up to, as a multiple of the furthest one,
+/// which building the list would reach at least once.
+const SEARCH_LIMIT: i64 = 2;
+
+/// A field read, in the order its block runs.
+struct Read {
+    block: usize,
+    at: usize,
+    dst: Temp,
+    index: i64,
+}
+
+/// Drops the candidates whose list is cheaper to build than to search: one read more often than it is
+/// split, or with reads whose searches add up to more than [`SEARCH_LIMIT`] allows. Returns the reads
+/// that repeat an earlier one, each with the read whose field it takes.
+fn plan(func: &LinFunction, constants: &HashMap<Temp, i64>, candidates: &mut HashSet<Temp>) -> HashMap<Temp, Temp> {
+    let index_of: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let next: Vec<Vec<usize>> =
+        func.blocks.iter().map(|b| successors(&b.terminator).iter().map(|s| index_of[s]).collect()).collect();
+    // The blocks reachable from `from` by paths that do not enter `avoiding`.
+    let reach = |from: &[usize], avoiding: usize| {
+        let mut seen = vec![false; next.len()];
+        let mut work: Vec<usize> = from.to_vec();
+        while let Some(b) = work.pop() {
+            if b != avoiding && !std::mem::replace(&mut seen[b], true) {
+                work.extend(&next[b]);
+            }
+        }
+        seen
+    };
+    let mut repeats = HashMap::new();
+    candidates.retain(|list| {
+        let mut split = 0;
+        let mut reads = Vec::new();
+        for (block, b) in func.blocks.iter().enumerate() {
+            for (at, instr) in b.instructions.iter().enumerate() {
+                match instr {
+                    Instruction::Call { dst, .. } if dst == list => split = block,
+                    Instruction::Index { dst, object, key, .. } if object == list => {
+                        reads.push(Read { block, at, dst: *dst, index: constants[key].max(0) });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if reads.iter().any(|r| r.block != split && reach(&next[r.block], split)[r.block]) {
+            return false;
+        }
+        let dominates = |a: &Read, b: &Read| {
+            if a.block == b.block {
+                a.at < b.at
+            } else {
+                !reach(&[0], a.block)[b.block]
+            }
+        };
+        let (mut searched, mut furthest) = (0i64, 0i64);
+        let mut found = Vec::new();
+        for r in &reads {
+            match reads.iter().find(|first| first.index == r.index && dominates(first, r)) {
+                Some(first) => found.push((r.dst, first)),
+                None => {
+                    searched = searched.saturating_add(r.index.saturating_add(1));
+                    furthest = furthest.max(r.index.saturating_add(1));
+                }
+            }
+        }
+        if searched > furthest.saturating_mul(SEARCH_LIMIT) {
+            return false;
+        }
+        // The first read of a field is the one no other dominates.
+        for (dst, mut first) in found {
+            while let Some(earlier) = reads.iter().find(|e| e.index == first.index && dominates(e, first)) {
+                first = earlier;
+            }
+            repeats.insert(dst, first.dst);
+        }
+        true
+    });
+    repeats
 }
 
 fn alloc_temp(func: &mut LinFunction, ty: Type) -> Temp {

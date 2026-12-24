@@ -2008,3 +2008,73 @@ faulting("7")
     assert_eq!(run_failing_binary_stdout(src), "first 7\n");
     assert_eq!(run_failing_binary(src), "Runtime error: array index 1 out of bounds (len 1)\n");
 }
+
+const SPLIT_PRELUDE: &str = r##"import { print } from "std/io"
+import { split, toString } from "std/string"
+import { length } from "std/array"
+import { for, range, reduce, while } from "std/iter"
+import { parseInt32 } from "std/number"
+"##;
+
+/// The calls of the whole-list split and of the field search in the program's IR.
+fn split_and_field_calls(source: &str) -> (usize, usize) {
+    let ir = build_ir(source);
+    let calls = |name: &str| ir.lines().filter(|l| l.contains("call ") && l.contains(&format!("@{name}("))).count();
+    (calls("std_string_split"), calls("lin_string_field"))
+}
+
+/// A list read more often than it is split, or far along more than once over, is built: searching
+/// the string again for each read would cost more than the list.
+#[test]
+fn test_a_split_read_in_a_loop_or_by_many_fields_keeps_its_list() {
+    for body in [
+        "return range(0, 3).reduce(0, (acc, i) => acc + f[2].length())",
+        "var n = 0\n  range(0, 3).for(i => n = n + f[1].length())\n  return n",
+        "var n = 0\n  var i = 0\n  while(() =>\n    n = n + f[0].length()\n    i = i + 1\n    return i < 3)\n  return n",
+        "return f[0].length() + f[1].length() + f[2].length() + f[3].length()",
+        "return f[3].length() + f[4].length() + f[5].length()",
+    ] {
+        let source = format!(
+            "{SPLIT_PRELUDE}\nval g = (s: String): Int32 =>\n  val f = s.split(\",\")\n  {body}\nprint(toString(g(\"a,bb,ccc,d,e,f\")))\n"
+        );
+        assert_eq!(split_and_field_calls(&source), (1, 0), "{body}");
+    }
+}
+
+#[test]
+fn test_a_split_with_few_reads_searches_each_field_once() {
+    let source = format!(
+        r##"{SPLIT_PRELUDE}
+val few = (s: String): Int32 =>
+  val f = s.split(",")
+  return parseInt32(f[1]) + parseInt32(f[2])
+
+val twice = (s: String, c: Boolean): String =>
+  val f = s.split(",")
+  val a = f[1]
+  var seen = ""
+  if c then
+    seen = f[1]
+  return "${{a}}${{seen}}${{f[1]}}${{toString(f[1].length())}}"
+
+val perRound = (): Int32 =>
+  return range(0, 3).reduce(0, (acc, i) =>
+    val f = "${{i}},${{i * 10}},z".split(",")
+    val x = f[1]
+    return acc + parseInt32(x) + parseInt32(f[1]) + f[0].length())
+
+print(toString(few("0,20,22")))
+print(twice("p,qq,r", true))
+print(twice("p,qq,r", false))
+print(toString(perRound()))
+"##
+    );
+    let (split, field) = split_and_field_calls(&source);
+    assert_eq!((split, field), (0, 3), "one search in `twice`, two in `perRound`");
+    let want = ["42", "qqqqqq2", "qqqq2", "63"];
+    assert_eq!(run(&source), want);
+    assert_eq!(run_rc_exact(&source), want);
+    if let Some(out) = run_asan_case_full(&source, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
