@@ -4516,3 +4516,61 @@ print("${{length(range(0, 2000).filter(i => sameValue(back[i], i)))}}")
         assert_eq!(lines, expected);
     }
 }
+
+/// `linesMax` limits each line, not the bytes read ahead: lines up to the cap come through wherever
+/// the reads end, and those before an over-long line come out before its error.
+#[test]
+fn test_lines_max_measures_each_line() {
+    let dir = workspace_root().join("target");
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let write = |name: &str, content: String| {
+        let path = dir.join(format!("lin_lines_max_{id}_{name}"));
+        fs::write(&path, content).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let x = |n: usize| "x".repeat(n);
+    let files = [
+        write("short", "ab\ncd\n".repeat(50_000)),
+        write("exact", format!("{}\n{}\r\n{}\r{}", x(100), x(100), x(100), x(100))),
+        write("over", format!("a\nb\n{}\nc\n", x(101))),
+        write("over_last", format!("a\n{}", x(101))),
+        write("long", format!("a\n{}\r\nb\n{}", x(200_000), x(200_000))),
+        write("long_over", format!("a\n{}\n", x(200_001))),
+        write("split_crlf", format!("{}\r\n{}\r\nz", x(65_535), x(65_535))),
+    ];
+    let caps = [100, 100, 100, 100, 200_000, 200_000, 65_535];
+    let calls: String = files.iter().zip(caps).map(|(f, cap)| format!("show(\"{f}\", {cap})\n")).collect();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ length }} from "std/array"
+import {{ readStream, linesMax }} from "std/stream"
+import {{ for }} from "std/iter"
+
+val show = (path: String, cap: Int32): Null =>
+  var n = 0
+  var bytes = 0
+  val r = readStream(path).linesMax(cap).for(l =>
+    n = n + 1
+    bytes = bytes + l.length())
+  print("${{toString(n)}} ${{toString(bytes)}} ${{if r is Error then "error" else "ok"}}")
+  return null
+
+{calls}"#
+    ));
+    for f in &files {
+        let _ = fs::remove_file(f);
+    }
+    assert_eq!(
+        out,
+        [
+            "100000 200000 ok",
+            "4 400 ok",
+            "2 2 error",
+            "1 1 error",
+            "4 400002 ok",
+            "1 1 error",
+            "3 131071 ok",
+        ]
+    );
+}

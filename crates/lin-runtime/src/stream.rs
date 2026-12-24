@@ -779,6 +779,16 @@ impl LinesSource {
         self.scanned = 0;
         Some((pos, pos + term_len))
     }
+
+    /// The in-band failure for a line over the cap; the buffered input goes with it.
+    fn too_long(&mut self) -> TaggedOutcome {
+        self.buf.clear();
+        self.scanned = 0;
+        TaggedOutcome::Err(format!(
+            "lines(): a single line exceeded {} bytes — refusing to buffer unbounded input",
+            self.max_line_bytes
+        ))
+    }
 }
 impl StreamSource for LinesSource {
     fn stays_on_thread(&self) -> bool {
@@ -791,6 +801,9 @@ impl StreamSource for LinesSource {
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         loop {
             if let Some((len, taken)) = self.find_line() {
+                if len > self.max_line_bytes {
+                    return self.too_long();
+                }
                 let line = string_to_tagged(&self.buf.as_slice()[..len]);
                 self.buf.consume(taken);
                 return TaggedOutcome::Item(line);
@@ -800,10 +813,17 @@ impl StreamSource for LinesSource {
                 if self.buf.is_empty() {
                     return TaggedOutcome::Eof;
                 }
+                if self.buf.len() > self.max_line_bytes {
+                    return self.too_long();
+                }
                 let line = string_to_tagged(self.buf.as_slice());
                 self.buf.clear();
                 self.scanned = 0;
                 return TaggedOutcome::Item(line);
+            }
+            // What is buffered is the start of one line, ending perhaps in a `\r` held back.
+            if self.buf.len() - usize::from(self.buf.as_slice().ends_with(b"\r")) > self.max_line_bytes {
+                return self.too_long();
             }
             match self.up.pull() {
                 TaggedOutcome::Eof => self.upstream_done = true,
@@ -811,17 +831,6 @@ impl StreamSource for LinesSource {
                 TaggedOutcome::Item(item) => {
                     self.buf.append(item);
                     crate::tagged::lin_tagged_release(item);
-                    // Bound the partial-line buffer: a stream with no newline must not grow an
-                    // unbounded allocation. Fail in-band once a single line exceeds the cap.
-                    if self.buf.len() > self.max_line_bytes {
-                        let cap = self.max_line_bytes;
-                        self.buf.clear();
-                        self.scanned = 0;
-                        return TaggedOutcome::Err(format!(
-                            "lines(): a single line exceeded {} bytes without a newline — refusing to buffer unbounded input",
-                            cap
-                        ));
-                    }
                 }
             }
         }
@@ -4464,7 +4473,7 @@ mod tests {
             for _ in 0..(n_chunks + 4) {
                 match pull_tagged(unwrap_stream(lines)) {
                     TaggedOutcome::Err(m) => {
-                        assert!(m.contains("without a newline"), "unexpected err: {m}");
+                        assert!(m.contains("a single line exceeded"), "unexpected err: {m}");
                         saw_err = true;
                         break;
                     }
