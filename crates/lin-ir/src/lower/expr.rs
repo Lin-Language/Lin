@@ -2001,7 +2001,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             Type::Object { fields, .. } => fields.get(k),
                             _ => None,
                         };
-                        let t = match target {
+                        let slot_ty = match ty {
+                            Type::Map { value, .. } => Some(value.as_ref()),
+                            _ => target,
+                        };
+                        let t = match slot_ty {
                             Some(field_ty) => super::coerce::copy_map_record(t, &vty, field_ty, builder),
                             None => t,
                         };
@@ -2206,6 +2210,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     }
                     let t = lower_expr(e, builder, ctx);
                     let ety = e.ty();
+                    let t = match position {
+                        Some(slot) => super::coerce::copy_map_record(t, &ety, slot, builder),
+                        None => t,
+                    };
                     // A SEALED-record element coerced into a BOXED `LinObject` element (the heap-field
                     // `Trip[]` branch: `elem_ty` is the unsealed Object form) is MATERIALIZED by
                     // `coerce_to_slot_type`'s Coerce — `compile_ir_coerce` builds a FRESH `LinObject`,
@@ -2334,6 +2342,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 .iter()
                 .map(|(pos, spread_expr)| {
                     let t = lower_expr(spread_expr, builder, ctx);
+                    let t = super::coerce::copy_map_record(t, &spread_expr.ty(), ty, builder);
                     (*pos, t)
                 })
                 .collect();
@@ -3136,6 +3145,18 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 None => value,
             };
             let key_ty = key.ty();
+            // A value that the slot holds only as a copy of its own.
+            let copied_box;
+            let copy_to = slot_type(obj_ty, key)
+                .or(record_field)
+                .filter(|slot| crate::map_copy::map_record_copy(&value.ty(), slot).is_some());
+            let value: &Box<TypedExpr> = match copy_to {
+                Some(slot) => {
+                    copied_box = Box::new(TypedExpr::Coerce { expr: value.clone(), from: value.ty(), to: slot.clone(), span: value.span() });
+                    &copied_box
+                }
+                None => value,
+            };
             let val_ty = value.ty();
             // SUM-NODE FIELD WRITE: `a["f"] = v` with `a` a sum-typed place the checker narrowed to one
             // variant. The write goes into the node's own payload slot (the setter retains the new value

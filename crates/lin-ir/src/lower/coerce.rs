@@ -380,6 +380,9 @@ fn fix_tuple_copy_length(arg_ty: &Type, param_ty: &Type, copy: Temp, builder: &m
 /// passed to an Int64 param) so the call signature matches.
 pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>, builder: &mut FuncBuilder) -> Temp {
     let Some(param_ty) = param_ty else { return arg; };
+    if crate::map_copy::map_record_copy(arg_ty, param_ty).is_some() && super::conv::representation(arg_ty, param_ty).is_none() {
+        return arg;
+    }
     // A value narrowed to a sum type by control flow (`match v is Null => … else => f(v)` over a
     // `Sum | Null` read) keeps the BOXED temp it was read as; only its static type is the sum. Pass
     // the temp's physical type so the sum param projects it instead of reading the box as a node.
@@ -1273,14 +1276,11 @@ pub(crate) fn nullable_sum_slot_ty(sum_ty: &Type) -> Type {
 
 /// `t`, or a copy of it where it is a record held as a map going into other field types.
 pub(crate) fn copy_map_record(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
-    let Some(graph) = crate::map_copy::map_record_copy(value_ty, slot_ty) else { return t };
-    let dst = builder.alloc_temp(value_ty.clone());
-    builder.emit(Instruction::CallIntrinsic {
-        dst,
-        intrinsic: Intrinsic::MapRecordCopy { graph: Box::new(graph) },
-        args: vec![t],
-        ret_ty: value_ty.clone(),
-    });
+    if crate::map_copy::map_record_copy(value_ty, slot_ty).is_none() {
+        return t;
+    }
+    let dst = builder.alloc_temp(slot_ty.clone());
+    builder.emit(Instruction::Coerce { dst, src: t, from_ty: value_ty.clone(), to_ty: slot_ty.clone() });
     dst
 }
 
@@ -1391,7 +1391,6 @@ pub(crate) fn narrowed_record_member(from: &Type, to: &Type) -> Option<Type> {
 /// differ (box concrete → union, or unbox union → concrete). Returns the (possibly new)
 /// temp; a no-op when representations match.
 pub(crate) fn coerce_to_slot_type(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
-    let t = copy_map_record(t, value_ty, slot_ty, builder);
     // A `Null`-typed value PRODUCED by an instruction (a call returning `Null`, a narrowed read) flowing into a
     // `S | Null` / `R | Null` slot: the slot's physical form is a raw nullable pointer, so widen it explicitly (the
     // conversion yields the null pointer) rather than letting the merge join a boxed-`Null` producer with the nullable
@@ -1473,7 +1472,7 @@ pub(crate) fn coerce_if_branch(raw: Temp, value_ty: &Type, result_type: &Type, b
             && !crate::repr::sum_type_eligible(value_ty)
             && !matches!(value_ty, Type::Null)
             && type_repr_differs(value_ty, result_type));
-    if !converts && is_union_ty(result_type) && is_union_ty(value_ty) {
+    if !converts && is_union_ty(result_type) && is_union_ty(value_ty) && crate::map_copy::map_record_copy(value_ty, result_type).is_none() {
         return raw;
     }
     coerce_to_slot_type(raw, value_ty, result_type, builder)
