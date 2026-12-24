@@ -1269,6 +1269,9 @@ impl<'ctx> Codegen<'ctx> {
         if let (Type::FixedArray(_), Type::Array(_)) = (from, to) {
             return true;
         }
+        if lin_ir::conv_plan(from, to) == Some(lin_ir::ConvKind::NestedArrayReproject) {
+            return true;
+        }
         match (Self::sealed_array_elem(from), Self::sealed_array_elem(to)) {
             (Some(f), Some(t)) => !Type::same_layout(f, t),
             (None, Some(_)) => true,

@@ -1097,6 +1097,25 @@ print(l)
     assert_eq!(run(program), vec![expected], "{program}");
 }
 
+/// A lambda with no annotation converts nothing, so a write to an element of a list built from a
+/// narrowed union held boxed reaches the union's record.
+#[test]
+fn a_lambda_over_a_list_of_a_narrowed_boxed_union_writes_it() {
+    let imports = r##"import { print } from "std/io"
+import { for } from "std/iter"
+type L = { "type": "l", "n": Int32 }
+"##;
+    let write = "[g].for(x =>\n      x[\"u\"] = 2\n      return null\n    )";
+    let matched = format!("match g\n  is R =>\n    {write}\n  else => null");
+    let otherwise = format!("if g is L then\n  print(\"l\")\nelse\n  {}", write.replace("\n    ", "\n  "));
+    for (field, ty, arm) in [("1 | 2", "T", &matched), ("1 | 2", "T | Null", &otherwise)] {
+        let program = format!(
+            "{imports}type R = {{ \"type\": \"r\", \"u\": {field}, \"next\": T | Null }}\ntype T = L | R\nval h: {ty} = {{ \"type\": \"r\", \"u\": 1, \"next\": null }}\nval g = h\n{arm}\nprint(h)\n"
+        );
+        assert_eq!(run(&program), vec![r#"{"type": "r", "u": 2, "next": null}"#.to_string()], "{program}");
+    }
+}
+
 #[test]
 fn a_concat_bound_to_a_list_of_other_field_types_leaves_the_source() {
     let families = [

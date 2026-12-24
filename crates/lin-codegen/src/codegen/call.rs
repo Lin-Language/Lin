@@ -101,7 +101,9 @@ impl<'ctx> Codegen<'ctx> {
         let mut projected_sealed_args: Vec<(BasicValueEnum<'ctx>, indexmap::IndexMap<String, Type>)> = Vec::new();
         let mut projected_nr_args: Vec<(BasicValueEnum<'ctx>, indexmap::IndexMap<String, Type>)> = Vec::new();
         let mut forced_map_args: Vec<BasicValueEnum<'ctx>> = Vec::new();
+        let symbol = named_fn.get_name().to_string_lossy().into_owned();
         for i in 0..n_args {
+            self.converting_for_reader = self.reading_params.contains(&(symbol.clone(), i));
             let boxed_arg = wf.get_nth_param((i + 1) as u32).unwrap();
             // Concrete param type for the body's nth real argument. Prefer the true Lin type;
             // otherwise infer from the body's concrete LLVM param type (skipping the env slot).
@@ -139,6 +141,7 @@ impl<'ctx> Codegen<'ctx> {
             // struct, or null) and release it after the call — the body only borrows it (#191).
             if let Some(fields) = Self::nr_like_fields(&lin_ty) {
                 let proj = self.project_nr_from_box(boxed_arg.into(), &fields);
+                self.mark_wrapper_call_copy(proj, boxed_arg, &fields);
                 projected_nr_args.push((proj, fields));
                 fwd_args.push(proj.into());
                 continue;
@@ -157,6 +160,7 @@ impl<'ctx> Codegen<'ctx> {
                 if let Some(sb) = saved_block {
                     self.builder.position_at_end(sb);
                 }
+                self.converting_for_reader = false;
                 self.leave_helper_fn_dbg(saved_dbg);
                 return wf;
             }
@@ -173,6 +177,9 @@ impl<'ctx> Codegen<'ctx> {
             // A sum-typed arg is projected into a FRESH `*SumNode` the wrapper owns; the body only
             // borrows it, so the wrapper releases it after the call.
             // (PERFORMANCE.md § Nullable sums: likewise a `S | Null` arg — a fresh +1 node or null; the release is null-safe.)
+            if unboxed.is_pointer_value() && (Self::is_sum_type(&lin_ty) || Self::nullable_sum_type(&lin_ty).is_some()) {
+                self.mark_wrapper_sum_copy(unboxed, boxed_arg);
+            }
             if unboxed.is_pointer_value() && Self::is_sum_type(&lin_ty) {
                 projected_sum_args.push((unboxed, lin_ty.clone()));
             } else if unboxed.is_pointer_value() {
@@ -182,11 +189,13 @@ impl<'ctx> Codegen<'ctx> {
             }
             if unboxed.is_pointer_value() {
                 if let Some(f) = Self::sealed_scalar_fields(&lin_ty) {
+                    self.mark_wrapper_call_copy(unboxed, boxed_arg, f);
                     projected_sealed_args.push((unboxed, f.clone()));
                 }
             }
             fwd_args.push(unboxed.into());
         }
+        self.converting_for_reader = false;
         let release_projected = |cg: &mut Self| {
             for (node, fields) in &projected_sealed_args {
                 cg.emit_sealed_release(*node, fields);
@@ -520,6 +529,9 @@ impl<'ctx> Codegen<'ctx> {
                 // forwarding to the direct-ABI `llvm_fn` (union/AnyVal params pass through).
                 let p = wrapper_fn.get_nth_param(1 + i as u32).unwrap();
                 let unboxed = self.unbox_value(p, rp);
+                if let Some(fields) = Self::sealed_scalar_fields(rp) {
+                    self.mark_wrapper_call_copy(unboxed, p, fields);
+                }
                 call_args.push(unboxed.into());
             }
             // A sum / PERFORMANCE.md § Nullable sums `S | Null` param is PROJECTED from its box into a fresh +1 node the
@@ -689,6 +701,33 @@ impl<'ctx> Codegen<'ctx> {
         let phi = self.builder.phi(ptr_ty, "dflt_fn");
         phi.add_incoming(&[(&fn_ptr, start), (&fn_ptr, enough), (&entry, fill)]);
         phi.as_basic_value().into_pointer_value()
+    }
+
+    /// Mark the record a function value's wrapper converted out of its boxed argument, where the
+    /// program gives such a function value wider records (`Intrinsic::MarkCallCopy`).
+    fn mark_wrapper_call_copy(&mut self, copy: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
+        if self.converting_for_reader || !self.copied_records.marks_call_copies(fields.keys()) || !copy.is_pointer_value() || !boxed.is_pointer_value() {
+            return;
+        }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let mark = self.get_or_declare_fn(
+            "lin_record_mark_boxed_call_copy",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+        );
+        self.builder.call(mark, &[copy.into(), boxed.into()], "");
+    }
+
+    /// [`Self::mark_wrapper_call_copy`] for an argument converted to a sum's node.
+    fn mark_wrapper_sum_copy(&mut self, node: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>) {
+        if self.converting_for_reader || !self.copied_records.marks_sum_call_copies() || !boxed.is_pointer_value() {
+            return;
+        }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let mark = self.get_or_declare_fn(
+            "lin_sumnode_mark_boxed_call_copy",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+        );
+        self.builder.call(mark, &[node.into(), boxed.into()], "");
     }
 
     /// Value-input port of `build_closure_call`'s partial-application branch (LinIR path).
