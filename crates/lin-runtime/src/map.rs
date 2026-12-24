@@ -123,7 +123,9 @@ thread_local! {
 
 // ── Profiling counters (env-gated, zero cost when disabled) ─────────────────────────────────
 use std::sync::atomic::AtomicU8;
+/// 0 until `LIN_MAP_PROFILE` has been read, then off or 2 (on).
 static MAP_PROFILE_STATE: AtomicU8 = AtomicU8::new(0);
+const MAP_PROFILE_OFF: u8 = 1;
 static MAP_GETS: AtomicU64 = AtomicU64::new(0);
 static MAP_CTRL_SKIPS: AtomicU64 = AtomicU64::new(0);
 static MAP_KEY_EQ_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -136,7 +138,7 @@ fn init_map_profile_state() -> u8 {
     static INIT: Once = Once::new();
     INIT.call_once(|| {
         let enabled = std::env::var("LIN_MAP_PROFILE").as_deref() == Ok("1");
-        let new_state: u8 = if enabled { 2 } else { 1 };
+        let new_state: u8 = if enabled { 2 } else { MAP_PROFILE_OFF };
         MAP_PROFILE_STATE.store(new_state, Ordering::SeqCst);
         if enabled {
             unsafe { libc::atexit(map_profile_atexit); }
@@ -832,6 +834,12 @@ unsafe fn string_key_eq(a: *const LinString, b: *const LinString) -> bool {
 /// on a ctrl-byte hit — drastically fewer data cache misses on large tables.
 #[inline]
 unsafe fn find_slot_string(map: *const LinMap, key: *const LinString, khash: u64) -> usize {
+    probe_string(map, key, khash)
+}
+
+/// The body of [`find_slot_string`], for the lookups hot enough to want it without a call.
+#[inline(always)]
+unsafe fn probe_string(map: *const LinMap, key: *const LinString, khash: u64) -> usize {
     let cap = (*map).cap as usize;
     let mask = cap - 1;
     let h2 = h2_of(khash);
@@ -1328,15 +1336,30 @@ pub unsafe extern "C" fn lin_map_get(map: *const LinMap, key: *const LinString) 
         return std::ptr::null();
     }
     let khash = hash_string_key(key);
+    // Unset, or profiling is on.
+    if MAP_PROFILE_STATE.load(Ordering::Relaxed) != MAP_PROFILE_OFF {
+        return map_get_first_or_profiled(map, key, khash);
+    }
+    value_in_slot(map, probe_string(map, key, khash))
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn map_get_first_or_profiled(map: *const LinMap, key: *const LinString, khash: u64) -> *const TaggedVal {
     let idx = if map_profile_state() == 2 {
         MAP_GETS.fetch_add(1, Ordering::Relaxed);
         find_slot_string_profiled(map, key, khash)
     } else {
         find_slot_string(map, key, khash)
     };
+    value_in_slot(map, idx)
+}
+
+/// The borrowed value in slot `idx` of a hash table, null when the slot is empty.
+#[inline(always)]
+unsafe fn value_in_slot(map: *const LinMap, idx: usize) -> *const TaggedVal {
     let vk = (*map).value_kind;
-    let ctrl_byte = *(*map).ctrl.add(idx);
-    if ctrl_byte == CTRL_EMPTY {
+    if *(*map).ctrl.add(idx) == CTRL_EMPTY {
         std::ptr::null()
     } else {
         slot_value_ptr(vk, slot_at((*map).slots, idx, slot_stride(vk)))
