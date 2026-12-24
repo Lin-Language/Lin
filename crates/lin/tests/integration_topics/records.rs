@@ -13493,3 +13493,65 @@ print(box)
 "#;
     assert_union_case(src, &["9000000003", "6.0", r#"{"w": {"a": 3, "b": 4.0, "c": null, "in": 1}}"#]);
 }
+
+#[test]
+fn test_a_sum_field_converted_into_its_nullable_type_keeps_its_node() {
+    let src = r##"
+import { print } from "std/io"
+type S = { "t": "x", "n": Int32 } | { "t": "y", "s": String }
+type A = { "g": S }
+type B = { "g": S | Null }
+type Nested = { "o": A | Null, "z": Int32 }
+type Wider = { "o": B | Null, "z": Int32 }
+val f = (a: A, n: Nested): Null =>
+  val b: B = a
+  val w: Wider = n
+  print("${b} ${w}")
+  return null
+val a: A = { "g": { "t": "y", "s": "q" } }
+f(a, { "o": a, "z": 1 })
+f(a, { "o": null, "z": 2 })
+print(a)
+"##;
+    let expected = r##"{"g": {"t": "y", "s": "q"}} {"o": {"g": {"t": "y", "s": "q"}}, "z": 1}
+{"g": {"t": "y", "s": "q"}} {"o": null, "z": 2}
+{"g": {"t": "y", "s": "q"}}"##;
+    assert_eq!(run(src).join("\n"), expected);
+}
+
+#[test]
+fn test_a_sum_field_converted_into_a_wider_sum_is_a_copy_of_the_node() {
+    let src = r##"
+import { print } from "std/io"
+type C = { "c": "p", "n": Int32 } | { "c": "q", "s": String }
+type D = { "c": "p", "n": Int32 | String } | { "c": "q", "s": String } | { "c": "r", "z": Float64 }
+type S = { "k": "a", "ch": C } | { "k": "b", "s": String }
+type X = { "k": "a", "ch": D } | { "k": "b", "s": String }
+type H = { "g": S }
+type W = { "g": X }
+type N = { "g": X | Null }
+val put = (g: X): Null =>
+  if g["k"] == "a" then g["ch"] = { "c": "r", "z": 1.5 }
+  return null
+val f = (h: H): Null =>
+  val w: W = h
+  val n: N = h
+  print("${w} ${n}")
+  put(w["g"])
+  print("${w}")
+  print("${h}")
+  val s = h["g"]
+  if s["k"] == "a" then
+    val ch = s["ch"]
+    if ch["c"] == "p" then print("${ch["n"] + 1}")
+  return null
+val h: H = { "g": { "k": "a", "ch": { "c": "p", "n": 5 } } }
+f(h)
+f(h)
+"##;
+    let once = r##"{"g": {"k": "a", "ch": {"c": "p", "n": 5}}} {"g": {"k": "a", "ch": {"c": "p", "n": 5}}}
+{"g": {"k": "a", "ch": {"c": "r", "z": 1.5}}}
+{"g": {"k": "a", "ch": {"c": "p", "n": 5}}}
+6"##;
+    assert_eq!(run(src).join("\n"), format!("{once}\n{once}"));
+}
