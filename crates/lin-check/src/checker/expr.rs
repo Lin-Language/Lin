@@ -5461,7 +5461,7 @@ impl Checker {
                 || (sealed && (want.is_sealed_heap_field() || want.is_sealed_tagged_field()))
                 // A literal's field is of the type declared for it, not of the value it starts with:
                 // a `"c"` for a `String | Null` field must not refuse a later `null`.
-                || (!sealed && matches!(want, Type::Union(_))));
+                || matches!(want, Type::Union(_)));
         let field_ty = if use_want { want.clone() } else { typed_val.ty() };
         Ok((typed_val, field_ty))
     }
