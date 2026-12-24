@@ -1190,6 +1190,30 @@ impl<'ctx> Codegen<'ctx> {
         val
     }
 
+    /// Whether `compile_ir_coerce` from the list type `from` to `to` hands back a new reference (a converted list,
+    /// or the same one retained) rather than the borrowed source.
+    pub(crate) fn list_coercion_is_fresh(from: &Type, to: &Type) -> bool {
+        if from == to {
+            return false;
+        }
+        if let (Type::Array(f), Type::Array(t)) = (from, to) {
+            if Self::is_flat_scalar(f) && Self::is_flat_scalar(t) {
+                return f != t;
+            }
+        }
+        if let (Type::FixedArray(_), Type::Array(t)) = (from, to) {
+            if Self::is_flat_scalar(t) {
+                return true;
+            }
+        }
+        match (Self::sealed_array_elem(from), Self::sealed_array_elem(to)) {
+            (Some(f), Some(t)) => !Type::same_layout(f, t),
+            (None, Some(_)) => true,
+            (Some(_), None) => !matches!(to, Type::Array(e) if matches!(e.as_ref(), Type::TypeVar(_))),
+            (None, None) => false,
+        }
+    }
+
     pub(crate) fn compile_ir_coerce(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         // A packed sealed record flowing into a self-recursive `Named("T") | Null` slot / param (the

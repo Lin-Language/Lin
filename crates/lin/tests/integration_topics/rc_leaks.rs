@@ -12516,3 +12516,24 @@ fn test_reading_an_element_of_a_list_of_self_referencing_records_does_not_leak()
         );
     }
 }
+
+// #1276: a list converted to another layout while its record is converted is a new reference, which
+// the new record's slot took again.
+#[test]
+fn test_converting_a_record_that_holds_a_list_does_not_leak() {
+    let bodies = [
+        "val t: T = { \"v\": i, \"kids\": [{ \"v\": 2, \"kids\": [] }] }\n  val x: T | String = t\n  if x is T then\n    val w: WT = x\n    w[\"v\"] = \"text\"\n    print(toString(w))\n  print(toString(t))",
+        "val e = el(i)\n  val h: H = { \"xs\": [e] }\n  print(toString(h))",
+        "val a: { \"xs\": [Int32, Int32] } = { \"xs\": [1, i] }\n  val b: { \"xs\": Int32[] } = a\n  print(toString(b))",
+    ];
+    for (index, body) in bodies.iter().enumerate() {
+        assert_no_per_call_leak(
+            |n| {
+                format!(
+                    "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nimport {{ for, range }} from \"std/iter\"\ntype T = {{ \"v\": Int32, \"kids\": T[] }}\ntype WT = {{ \"v\": Int32 | String, \"kids\": T[] }}\ntype H = {{ \"xs\": T[] }}\nval el = (i: Int32): T => {{ \"v\": i, \"kids\": [] }}\nval f = (i: Int32): Null =>\n  {body}\n  return null\nrange(0, {n}).for(f)\n"
+                )
+            },
+            &format!("record_conversion_list_field_{index}"),
+        );
+    }
+}
