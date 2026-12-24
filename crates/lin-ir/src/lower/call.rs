@@ -20,18 +20,24 @@ pub(crate) fn mark_call_copy(args: Vec<Temp>, target: &Type, builder: &mut FuncB
 }
 
 /// Where a function value taking a record is given as one taking a wider record, its wrapper converts
-/// each argument by copying. A `source` function known only to read the copy needs no mark.
+/// each argument by copying. A `source` function known only to read the copy needs no mark, and nor
+/// does one that never writes a copy whose fields are only typed differently: whoever it hands that
+/// copy to holds a value of its own.
 pub(crate) fn note_widened_params(source: &TypedExpr, from: &Type, to: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
     let (Type::Function { params: takes, .. }, Type::Function { params: given, .. }) = (from, to) else { return };
     let mut source = source;
     while let TypedExpr::Coerce { expr, .. } = source {
         source = expr;
     }
-    for (i, (take, give)) in takes.iter().zip(given).enumerate() {
-        if matches!(source, TypedExpr::LocalGet { slot, .. } if ctx.reading_params.contains(&(*slot, i))) {
+    for (i, (take_ty, give)) in takes.iter().zip(given).enumerate() {
+        let unwritten = match source {
+            TypedExpr::LocalGet { slot, .. } => ctx.unwritten_params.get(&(*slot, i)).copied(),
+            _ => None,
+        };
+        if unwritten == Some(true) || (unwritten.is_some() && !crate::anon_safety::drops_fields(give, take_ty)) {
             continue;
         }
-        let Some(take) = crate::anon_safety::param_copy_target(take) else { continue };
+        let Some(take) = crate::anon_safety::param_copy_target(take_ty) else { continue };
         if crate::anon_safety::conversion_copies(give, &take) {
             mark_call_copy(Vec::new(), &take, builder);
         }

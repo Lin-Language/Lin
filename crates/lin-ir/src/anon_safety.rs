@@ -211,6 +211,24 @@ pub fn is_choice(t: &Type) -> bool {
     matches!(t, Type::Union(_)) && !Type::sum_type_eligible(&t)
 }
 
+/// Whether the record typed `from`, converted to `to`, loses a field at some depth, as opposed to
+/// only having fields typed differently.
+pub(crate) fn drops_fields(from: &Type, to: &Type) -> bool {
+    fn at(from: &Type, to: &Type, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match (unfolded(&non_null(from)), unfolded(&non_null(to))) {
+            (Type::Object { fields: f, .. }, Type::Object { fields: t, .. }) => {
+                f.iter().any(|(k, ft)| t.get(k).is_none_or(|tt| at(ft, tt, depth + 1)))
+            }
+            (Type::Array(f), Type::Array(t)) | (Type::Map { value: f, .. }, Type::Map { value: t, .. }) => at(&f, &t, depth + 1),
+            _ => false,
+        }
+    }
+    at(from, to, 0)
+}
+
 /// Whether a value of type `from` handed to a slot of type `to` is the same value there (`false`) or
 /// a converted copy (`true`). Only records, and arrays and maps of them, are ever copied. Whether the
 /// crossing changes the representation is the lowering's own conversion plan; a record leaving a

@@ -1092,7 +1092,7 @@ fn monomorphize_inner(
 
     let direct_callable_fn_slots = collect_direct_callable_fn_slots(module);
     let no_capture_fn_slots = collect_no_capture_fn_slots(module, imports);
-    let reading_params = reading_params(module, imports);
+    let unwritten_params = unwritten_params(module, imports);
 
     let module_lenient = module.lenient_json;
     let mut bind_env = lin_check::env::TypeEnv::new();
@@ -1142,7 +1142,7 @@ fn monomorphize_inner(
         rehome_intrinsic_cache: HashMap::new(),
         direct_callable_fn_slots,
         no_capture_fn_slots,
-        reading_params,
+        unwritten_params,
         std_imports: std_import_names(&module.statements),
         node_only: false,
     };
@@ -2463,8 +2463,8 @@ struct MonoState<'a> {
     /// (a predicate `(T) => Boolean` accepts the optional index, so the body's `f(item, idx)` call
     /// must drop the extra `idx` when devirted to a 1-param `L`).
     no_capture_fn_slots: HashMap<usize, Type>,
-    /// See [`reading_params`].
-    reading_params: HashSet<(usize, usize)>,
+    /// See [`unwritten_params`].
+    unwritten_params: HashMap<(usize, usize), bool>,
 
     /// Slot -> exported name of every standard-library function this module imports.
     std_imports: HashMap<usize, (String, String)>,
@@ -2645,22 +2645,50 @@ fn collect_direct_callable_fn_slots(module: &TypedModule) -> std::collections::H
 /// substituted with a DIRECT reference to `L` inside a per-callback specialization (Wave C devirt).
 /// A capturing local closure, a first-class function PARAMETER, or a generic fn is deliberately
 /// EXCLUDED — those keep the existing indirect closure-call path.
-/// The parameters of the module's top-level and imported functions that only read a converted copy,
-/// by function slot and position.
-pub(crate) fn reading_params(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> HashSet<(usize, usize)> {
+/// The parameters of the module's `val` functions and imported functions that never write a converted copy,
+/// by function slot and position: `true` where the function also returns and stores none of it.
+pub(crate) fn unwritten_params(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> HashMap<(usize, usize), bool> {
     let check = crate::container_safety::NestedCheck::new(module, imports);
-    let mut out = HashSet::new();
-    for (slot, ty) in collect_no_capture_fn_slots(module, imports) {
+    let mut out = HashMap::new();
+    let mut functions = collect_no_capture_fn_slots(module, imports);
+    for stmt in &module.statements {
+        collect_fn_vals_stmt(stmt, &mut functions);
+    }
+    for (slot, ty) in functions {
         let Type::Function { params, .. } = &ty else { continue };
         let func = TypedExpr::LocalGet { slot, ty: ty.clone(), span: lin_common::Span::dummy() };
         for (i, p) in params.iter().enumerate() {
             let Some(declared) = crate::anon_safety::param_copy_target(p) else { continue };
-            if check.only_reads(&func, i, &declared) {
-                out.insert((slot, i));
+            if let Some(only_reads) = check.unwritten_copy(&func, i, &declared) {
+                out.insert((slot, i), only_reads);
             }
         }
     }
     out
+}
+
+fn collect_fn_vals_stmt(stmt: &TypedStmt, out: &mut HashMap<usize, Type>) {
+    match stmt {
+        TypedStmt::Val { slot, value, .. } => {
+            if matches!(value, TypedExpr::Function { .. }) {
+                out.insert(*slot, value.ty());
+            }
+            collect_fn_vals(value, out);
+        }
+        TypedStmt::Var { value, .. } | TypedStmt::Expr(value) => collect_fn_vals(value, out),
+        TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => collect_fn_vals(value, out),
+        _ => {}
+    }
+}
+
+fn collect_fn_vals(expr: &TypedExpr, out: &mut HashMap<usize, Type>) {
+    match expr {
+        TypedExpr::Block { stmts, expr, .. } => {
+            stmts.iter().for_each(|s| collect_fn_vals_stmt(s, out));
+            collect_fn_vals(expr, out);
+        }
+        _ => crate::container_safety::for_each_child(expr, &mut |child| collect_fn_vals(child, out)),
+    }
 }
 
 fn collect_no_capture_fn_slots(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> HashMap<usize, Type> {
@@ -4258,7 +4286,7 @@ fn find_callback_devirt(
         // value, which marks the copy.
         let mut copied = HashSet::new();
         copied_callback_params(body, p.slot, lp, subs, &mut copied);
-        if copied.iter().any(|j| !state.reading_params.contains(&(*slot, *j))) {
+        if copied.iter().any(|j| state.unwritten_params.get(&(*slot, *j)) != Some(&true)) {
             return None;
         }
         Some(CallbackDevirt { param_index: i, l_slot: *slot, l_arity: lp.len() })

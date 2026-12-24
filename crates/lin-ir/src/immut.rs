@@ -2056,6 +2056,7 @@ mod tests {
             default_descriptors: HashMap::new(),
             heap_facts: None,
             imported: false, initialises: Default::default(),
+            reading_params: Default::default(),
             immutable: None,
         };
         let analysis = analyze(&[ModuleInput { path: "t", module: &module }], &Options { record_key: key, user_foreign: HashSet::new(), debug: false });

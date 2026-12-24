@@ -1741,15 +1741,14 @@ impl<'a> NestedCheck<'a> {
         NestedCheck { pass: Pass { main, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), call_copies: RefCell::new(Vec::new()), rewritten: RefCell::new(Vec::new()), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) } }
     }
 
-    /// Whether `func`, in the module being compiled, only reads the converted copy it is given as its
-    /// `idx`th argument: it writes, returns and stores none of it, and hands it to nothing untraced.
-    pub(crate) fn only_reads(&self, func: &TypedExpr, idx: usize, declared: &Type) -> bool {
+    /// What `func`, in the module being compiled, does with the converted copy it is given as its
+    /// `idx`th argument: `None` where it may write it, `Some(true)` where it also returns and stores
+    /// none of it.
+    pub(crate) fn unwritten_copy(&self, func: &TypedExpr, idx: usize, declared: &Type) -> Option<bool> {
         self.pass.copy_visiting.borrow_mut().clear();
         self.pass.depth.set(0);
-        matches!(
-            self.pass.copy_use(MAIN, func, idx, declared, declared),
-            Some(u) if u.write.is_none() && !u.returned && !u.kept && u.passed_unknown.is_none()
-        )
+        let u = self.pass.copy_use(MAIN, func, idx, declared, declared)?;
+        (u.write.is_none() && u.passed_unknown.is_none()).then_some(!u.returned && !u.kept)
     }
 
     /// Whether the function `func` names, in the module `origin`, takes the caller's own record at `idx`.
