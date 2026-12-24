@@ -15442,3 +15442,84 @@ print(h)
 "#);
     assert_eq!(out, vec!["5", r#"{"p": {"n": 5}}"#, r#"{"p": {"x": "z", "n": 5}}"#]);
 }
+
+/// A local function that captures calls itself directly from the adapter that fills a default, with
+/// its env as the first argument: a write to the default record must be seen (#1305).
+#[test]
+fn test_writing_a_record_default_of_a_capturing_local_function() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  val base: Int32 = 8
+  var step: Int32 = 100
+  val body = (a: Int32, p: { "k": Int32 } = { "k": 3 }): Int32 =>
+    p["k"] = p["k"] + base
+    return p["k"]
+  val other = (a: Int32, b: Int32 = base, p: { "k": Int32 } = { "k": 5 }): Int32 =>
+    p["k"] = p["k"] + b
+    return p["k"]
+  val count = (n: Int32, p: { "n": Int32 } = { "n": 0 }): Int32 =>
+    p["n"] = p["n"] + step
+    return if n == 0 then p["n"] else count(n - 1, p) + 0
+  print(body(1))
+  print(body(1))
+  print(other(1))
+  print(count(2))
+  val g = body
+  print(g(1))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["11", "11", "13", "300", "11"]);
+}
+
+/// The same direct call with a record that is only passed on: the caller's later read of it must see
+/// the write, not the value it read before (#1305).
+#[test]
+fn test_record_written_through_a_self_call_of_a_capturing_local_function_is_reread() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  var base: Int32 = 8
+  val f = (n: Int32, p: { "k": Int32 }): Int32 =>
+    if n == 0 then
+      p["k"] = p["k"] + base
+      return 0
+    val v = { "k": base, "x": "only passed on" }
+    val before = v["k"]
+    f(n - 1, v) + 0
+    return before * 100 + v["k"]
+  print(f(1, { "k": 1 }))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["816"]);
+}
+
+/// The same with constant fields, where the record became a constant and the write faulted (#1305).
+#[test]
+fn test_writing_a_constant_record_passed_through_a_self_call_does_not_fault() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  var base: Int32 = 8
+  val f = (n: Int32, p: { "k": Int32 }): Int32 =>
+    if n == 0 then
+      p["k"] = p["k"] + base
+      return 0
+    val v = { "k": 3, "x": "only passed on" }
+    val before = v["k"]
+    f(n - 1, v) + 0
+    return before * 100 + v["k"]
+  print(f(1, { "k": 1 }))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["311"]);
+}
