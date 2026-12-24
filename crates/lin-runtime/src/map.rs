@@ -1020,10 +1020,16 @@ static VK_FIRST: [AtomicU64; 40] = {
 static VK_MIXED_CONV: AtomicU64 = AtomicU64::new(0);
 static VK_SLOT_BYTES_HOMO: AtomicU64 = AtomicU64::new(0);
 
-#[cold]
+#[inline(always)]
 fn vkind_stats_on() -> bool {
-    let s = VKIND_STATS_ON.load(Ordering::Relaxed);
-    if s != 0 { return s == 2; }
+    match VKIND_STATS_ON.load(Ordering::Relaxed) {
+        0 => vkind_stats_init(),
+        s => s == 2,
+    }
+}
+
+#[cold]
+fn vkind_stats_init() -> bool {
     use std::sync::Once;
     static INIT: Once = Once::new();
     INIT.call_once(|| {
