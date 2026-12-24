@@ -25,6 +25,16 @@ pub fn resolve_type_spanned(
     resolve_type_inner(type_expr, env, &mut std::collections::HashSet::new())
 }
 
+/// [`resolve_type_spanned`] inside the declarations named by `visiting`, which stay `Named`.
+pub(crate) fn resolve_type_spanned_within(
+    type_expr: &TypeExpr,
+    env: &TypeEnv,
+    visiting: &mut std::collections::HashSet<String>,
+) -> Result<Type, (Span, String, Option<String>)> {
+    start_expansion(env);
+    resolve_type_inner(type_expr, env, visiting)
+}
+
 /// Most type nodes one expansion may unfold (COMPILER.md § Type size limit).
 pub(crate) const TYPE_SIZE_LIMIT: usize = 1_000_000;
 
@@ -678,7 +688,7 @@ fn resolve_named_cycle(
                 if decl.params.is_empty() {
                     visiting.insert(name.to_string());
                     visiting.insert(key.clone());
-                    let expanded = expand_named_body(&decl.body.clone(), env, visiting)?;
+                    let expanded = expand_named_body(&decl.unfolds_from().clone(), env, visiting)?;
                     visiting.remove(name);
                     visiting.remove(&key);
                     // PERFORMANCE.md § Nullable sums / #163: remember which discriminants the alias really has, so
@@ -730,9 +740,13 @@ pub(crate) fn expand_named_body(
         Type::FixedArray(ts) => Ok(Type::FixedArray(
             ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>()?
         )),
-        Type::Union(ts) => Ok(Type::Union(
-            ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>()?
-        )),
+        Type::Union(ts) => {
+            let members: Vec<Type> = ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>()?;
+            // A name that stands for a union gives its members to the union holding it, as
+            // writing it out in the source would.
+            let nested = members.iter().any(|m| matches!(m, Type::Union(_)));
+            Ok(if nested { Type::flatten_union(members) } else { Type::Union(members) })
+        }
         Type::Object { fields, .. } => {
             // STAGE 0.5 SEAL POINT. `expand_named_body` is reached ONLY while unfolding the body
             // of a named record type declaration (`type T = { … }`) for a non-recursive `: T`
