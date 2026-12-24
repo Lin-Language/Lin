@@ -13416,3 +13416,52 @@ if v is W then
     );
     assert_eq!(out, vec!["5"]);
 }
+
+// A sum's variants are not records held as maps: a variant going into the sum, `Sum | Null` or
+// `Sum | String` keeps every field, wherever it is put.
+#[test]
+fn test_a_variant_converted_into_its_sum_keeps_every_field() {
+    let out = run(r#"
+import { print } from "std/io"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "left": Tree | Null, "n": Int32 }
+type Tree = Leaf | Node
+val leaf: Tree = { "type": "leaf", "n": 3 }
+val v: Node = { "type": "node", "left": leaf, "n": 1 }
+val field: { "t": Tree | Null } = { "t": { "type": "node", "left": leaf, "n": 1 } }
+val nested: { "a": { "t": Tree } } = { "a": { "t": { "type": "node", "left": { "type": "node", "left": leaf, "n": 2 }, "n": 1 } } }
+val other: { "t": Tree | String } = { "t": v }
+val tup: [Tree | Null, Int32] = [v, 0]
+val list: { "t": Tree | Null }[] = [{ "t": { "type": "node", "left": leaf, "n": 1 } }]
+val map: { String: { "t": Tree | Null } } = { "k": { "t": v } }
+val give = (): { "t": Tree | Null } => { "t": { "type": "node", "left": leaf, "n": 1 } }
+val take = (c: { "t": Tree | Null }): Null => print(c)
+val spread: { "t": Tree | Null } = { ...field }
+print(field)
+print(nested)
+print(other)
+print(tup)
+print(list)
+print(map)
+print(give())
+take({ "t": v })
+print(spread)
+"#);
+    let node = r#"{"type": "node", "left": {"type": "leaf", "n": 3}, "n": 1}"#;
+    let inner = r#"{"type": "node", "left": {"type": "leaf", "n": 3}, "n": 2}"#;
+    let held = format!(r#"{{"t": {node}}}"#);
+    assert_eq!(
+        out,
+        [
+            held.clone(),
+            format!(r#"{{"a": {{"t": {{"type": "node", "left": {inner}, "n": 1}}}}}}"#),
+            held.clone(),
+            format!("[{node}, 0]"),
+            format!("[{held}]"),
+            format!(r#"{{"k": {held}}}"#),
+            held.clone(),
+            held.clone(),
+            held,
+        ]
+    );
+}

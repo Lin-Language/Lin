@@ -35,13 +35,28 @@ pub fn map_record_copy(from: &Type, to: &Type) -> Option<CopyGraph> {
     Some(graph)
 }
 
-/// The fields of each record held as a map that a value of type `ty` can be.
+/// The fields of each record held as a map that a value of type `ty` can be. A sum's variants are
+/// nodes, which the conversion into the sum builds, so they are none of these.
 fn map_records(ty: &Type) -> Vec<IndexMap<String, Type>> {
     let ty = unfolded(ty);
+    if is_sum(&ty) {
+        return Vec::new();
+    }
     match &ty {
-        Type::Union(members) => flat_members(members).iter().flat_map(|m| map_records_of(&unfolded(m))).collect(),
+        Type::Union(members) => {
+            let records = members.iter().filter(|m| !is_sum(&unfolded(m)));
+            records.flat_map(|m| match unfolded(m) {
+                Type::Union(inner) => flat_members(&inner).iter().flat_map(|m| map_records_of(&unfolded(m))).collect(),
+                other => map_records_of(&other),
+            })
+            .collect()
+        }
         _ => map_records_of(&ty),
     }
+}
+
+fn is_sum(ty: &Type) -> bool {
+    Type::sum_type_or_null(ty)
 }
 
 fn map_records_of(ty: &Type) -> Vec<IndexMap<String, Type>> {
@@ -51,16 +66,16 @@ fn map_records_of(ty: &Type) -> Vec<IndexMap<String, Type>> {
     }
 }
 
-/// The packed record a value of type `ty` can be, when there is one.
+/// The packed record a value of type `ty` can be, when that is the only record it can be.
 fn packed_member(ty: &Type) -> Option<Type> {
     let ty = unfolded(ty);
     let members = match &ty {
         Type::Union(members) => flat_members(members),
         other => vec![other.clone()],
     };
-    let mut packed = members.iter().map(unfolded).filter(|m| Type::sealed_fields(m).is_some());
-    let member = packed.next();
-    member.filter(|_| packed.next().is_none())
+    let mut records = members.iter().map(unfolded).filter(|m| matches!(m, Type::Object { .. }));
+    let member = records.next().filter(|m| Type::sealed_fields(m).is_some());
+    member.filter(|_| records.next().is_none())
 }
 
 /// Whether a value of type `from` is one of the members of `to`, or `to` itself.
