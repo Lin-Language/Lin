@@ -3950,7 +3950,7 @@ impl CsvRecordsSource {
     /// equal fields share one immortal string.
     unsafe fn row_map(&mut self, row: std::ops::Range<usize>) -> *mut u8 {
         use crate::map::{lin_map_alloc_str_values, lin_map_retain, map_store};
-        use crate::string::{intern_csv_field_in, lin_string_release, with_csv_intern_table};
+        use crate::string::{holds_csv_field, intern_csv_field_in, lin_string_release, with_csv_intern_table};
         use crate::tagged::{alloc_tagged, TaggedVal, TAG_MAP, TAG_STR};
         let asm = &self.inner.asm;
         let complete = self.columns.last().is_some_and(|&(column, _)| column < row.len());
@@ -3967,7 +3967,7 @@ impl CsvRecordsSource {
                     let value = crate::map::string_map_value(map, slot);
                     let old = *value;
                     // A column often repeats from row to row, which spares the lookup.
-                    if std::slice::from_raw_parts((*old).data.as_ptr(), (*old).len as usize) != field {
+                    if !holds_csv_field(old, field) {
                         *value = intern_csv_field_in(tbl, field.as_ptr(), field.len() as u32);
                         lin_string_release(old);
                     }

@@ -304,14 +304,9 @@ thread_local! {
     /// On a miss the bytes are allocated IMMORTAL (refcount = IMMORTAL_RC) and stored. Immortal
     /// strings are never freed — sound for feed data (load-once, lives the whole run).
     ///
-    /// The table is keyed by the exact bytes (`Box<[u8]>`) using the fast FNV-style hasher, so
-    /// there are no false collisions. One `Box<[u8]>` allocation per DISTINCT string, amortized
-    /// over all rows that share that value.
-    ///
     /// Thread-local (no locking): each thread builds its own table. Immortal pointers from one
     /// thread are safe to pass to another (retain/release no-op on them).
-    static CSV_INTERN_TABLE: RefCell<HashMap<Box<[u8]>, *mut LinString, FastBuildHasher>> =
-        RefCell::new(HashMap::default());
+    static CSV_INTERN_TABLE: RefCell<CsvInternTable> = RefCell::new(CsvInternTable::default());
 
     /// Counters for the intern table: (hits, misses). Reported on request via
     /// `lin_csv_intern_stats`. `thread_local!` so no atomic overhead on the hot path.
@@ -330,11 +325,85 @@ pub(crate) unsafe fn intern_csv_field_bytes(data: *const u8, len: u32) -> *mut L
     CSV_INTERN_TABLE.with(|tbl| intern_csv_field_in(&mut tbl.borrow_mut(), data, len))
 }
 
-/// The concrete CSV intern-table type, exposed so the CSV row builder can borrow it ONCE per row
-/// and intern every field under that single borrow (instead of one `thread_local` access + borrow
-/// per field — ~6× thread_local accesses on a wide row like `stop_times`). The `LocalKey::with`
-/// per-field lookup profiled as the #1 LOAD self-time symbol post-mimalloc; this hoists it.
-pub(crate) type CsvInternTable = HashMap<Box<[u8]>, *mut LinString, FastBuildHasher>;
+/// The CSV intern table. A field of up to eight bytes is keyed by its bytes packed into a word and
+/// its length, which spares hashing it byte by byte and comparing it through `memcmp`; a longer one
+/// by its exact bytes.
+#[derive(Default)]
+pub(crate) struct CsvInternTable {
+    short: HashMap<ShortField, *mut LinString, std::hash::BuildHasherDefault<ShortFieldHasher>>,
+    long: HashMap<Box<[u8]>, *mut LinString, FastBuildHasher>,
+}
+
+/// The longest field [`short_word`] holds whole.
+const SHORT_FIELD: usize = 8;
+
+/// The length keeps a field apart from a longer one that ends in NUL bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShortField {
+    word: u64,
+    len: u32,
+}
+
+impl std::hash::Hash for ShortField {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.word ^ (self.len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    }
+}
+
+/// Folds the whole 128-bit product, so that fields differing only in their last bytes still differ
+/// in the low bits that pick a bucket.
+#[derive(Default)]
+struct ShortFieldHasher(u64);
+
+impl std::hash::Hasher for ShortFieldHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("a short field hashes as one word")
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let product = u128::from(i) * 0x2545_F491_4F6C_DD1D;
+        self.0 = product as u64 ^ (product >> 64) as u64;
+    }
+}
+
+/// The bytes of a field of at most [`SHORT_FIELD`] bytes, little end first and zero above them,
+/// read without touching anything outside the field.
+#[inline]
+fn short_word(field: &[u8]) -> u64 {
+    let n = field.len();
+    debug_assert!(n <= SHORT_FIELD);
+    if let (Some(head), Some(tail)) = (field.first_chunk::<4>(), field.last_chunk::<4>()) {
+        // The two reads overlap when n < 8, on equal bytes.
+        u64::from(u32::from_le_bytes(*head)) | u64::from(u32::from_le_bytes(*tail)) << (8 * (n - 4))
+    } else if n > 0 {
+        u64::from(field[0])
+            | u64::from(field[n / 2]) << (8 * (n / 2))
+            | u64::from(field[n - 1]) << (8 * (n - 1))
+    } else {
+        0
+    }
+}
+
+/// Whether the string `s` holds exactly `field`.
+///
+/// SAFETY: `s` must be a live `LinString`.
+#[inline]
+pub(crate) unsafe fn holds_csv_field(s: *const LinString, field: &[u8]) -> bool {
+    if (*s).len as usize != field.len() {
+        return false;
+    }
+    let held = std::slice::from_raw_parts((*s).data.as_ptr(), field.len());
+    if field.len() <= SHORT_FIELD {
+        short_word(held) == short_word(field)
+    } else {
+        held == field
+    }
+}
 
 /// Borrow the CSV intern table once and run `f` against it. Safe to hold across a whole row's
 /// fields because nothing in the row-build path (`lin_map_set`, `lin_string_release`,
@@ -350,22 +419,34 @@ pub(crate) fn with_csv_intern_table<R>(f: impl FnOnce(&mut CsvInternTable) -> R)
 /// SAFETY: `data` must point to `len` valid bytes; returned pointer is immortal — do not release.
 #[inline]
 pub(crate) unsafe fn intern_csv_field_in(
-    map: &mut CsvInternTable,
+    table: &mut CsvInternTable,
     data: *const u8,
     len: u32,
 ) -> *mut LinString {
     let bytes = std::slice::from_raw_parts(data, len as usize);
-    if let Some(&ptr) = map.get(bytes) {
-        return ptr;
+    if bytes.len() <= SHORT_FIELD {
+        let key = ShortField { word: short_word(bytes), len };
+        if let Some(&ptr) = table.short.get(&key) {
+            return ptr;
+        }
+        let ptr = immortal_csv_field(bytes);
+        table.short.insert(key, ptr);
+        ptr
+    } else {
+        if let Some(&ptr) = table.long.get(bytes) {
+            return ptr;
+        }
+        let ptr = immortal_csv_field(bytes);
+        table.long.insert(bytes.to_vec().into_boxed_slice(), ptr);
+        ptr
     }
-    // Allocate an immortal LinString and cache it.
-    let ptr = lin_string_alloc(len);
+}
+
+unsafe fn immortal_csv_field(bytes: &[u8]) -> *mut LinString {
+    let ptr = lin_string_alloc(bytes.len() as u32);
     (*ptr).refcount = IMMORTAL_RC;
-    if len > 0 {
-        std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
-    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*ptr).data.as_mut_ptr(), bytes.len());
     LinString::store_hash(ptr, string_hash_word(bytes));
-    map.insert(bytes.to_vec().into_boxed_slice(), ptr);
     #[cfg(feature = "lsan-roots")]
     CSV_INTERNED_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).push(ptr as usize);
     ptr
@@ -384,7 +465,8 @@ pub extern "C" fn lin_csv_intern_report() {
     let (hits, misses, distinct) = CSV_INTERN_TABLE.with(|tbl| {
         let h = CSV_INTERN_HITS.with(|h| *h.borrow());
         let m = CSV_INTERN_MISSES.with(|m| *m.borrow());
-        let d = tbl.borrow().len();
+        let table = tbl.borrow();
+        let d = table.short.len() + table.long.len();
         (h, m, d)
     });
     eprintln!("[csv-intern] hits={hits} misses={misses} distinct_strings={distinct}");
@@ -3875,6 +3957,54 @@ mod json_quote_tests {
                     assert_eq!(&out[6..], quoted(&text), "{text:?}");
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod csv_intern_tests {
+    use super::*;
+
+    /// Fields of 0 to 9 bytes, among them ones differing only in one byte or in trailing NULs.
+    fn fields() -> Vec<Vec<u8>> {
+        let mut all = vec![Vec::new()];
+        for n in 1..=9 {
+            all.push(vec![0; n]);
+            all.push((1..=n as u8).collect());
+            for at in 0..n {
+                let mut field: Vec<u8> = (1..=n as u8).collect();
+                field[at] = 0xff;
+                all.push(field);
+                let mut field = vec![0; n];
+                field[at] = 1;
+                all.push(field);
+            }
+        }
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    #[test]
+    fn equal_fields_and_only_those_share_a_string() {
+        let fields = fields();
+        let mut table = CsvInternTable::default();
+        unsafe {
+            let mut seen = Vec::new();
+            for field in &fields {
+                let boxed = field.clone().into_boxed_slice();
+                seen.push(intern_csv_field_in(&mut table, boxed.as_ptr(), boxed.len() as u32));
+            }
+            for (field, &s) in fields.iter().zip(&seen) {
+                let again = field.clone().into_boxed_slice();
+                assert_eq!(s, intern_csv_field_in(&mut table, again.as_ptr(), again.len() as u32));
+                for other in &fields {
+                    assert_eq!(holds_csv_field(s, other), other == field, "{field:?} {other:?}");
+                }
+            }
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), fields.len());
         }
     }
 }

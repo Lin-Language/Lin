@@ -4457,6 +4457,41 @@ print("${{total > 0}}")
     );
 }
 
+/// Fields either side of the eight bytes compared and interned as one word, each following one it
+/// differs from in one byte or in trailing NULs only.
+#[test]
+fn test_csv_short_fields_keep_their_exact_bytes() {
+    let values = [
+        "", "\0", "\0\0", "abcdefg", "abcdefg\0", "abcdefgh", "abcdefgh\0", "abcdefghi",
+        "abcdefgi", "a", "a\0", "é", "12345678", "12345679", "",
+    ];
+    let row = |i: usize| (values[i % values.len()], values[(i + 1) % values.len()]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short.csv");
+    let lines: Vec<String> = (0..4 * values.len()).map(|i| format!("{},{}", row(i / 2).0, row(i / 2).1)).collect();
+    std::fs::write(&path, format!("k,v\n{}", lines.join("\n"))).unwrap();
+
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, collect }} from "std/stream"
+import {{ recordRows }} from "std/csv"
+import {{ toJson }} from "std/json"
+import {{ for }} from "std/iter"
+
+val source = () => readStream("{path}").recordRows()
+source().for(r => print(toJson(r)))
+val kept = source().collect()
+if kept is Error then print(kept["message"]) else kept.for(r => print(toJson(r)))
+"#,
+        path = path.display(),
+    );
+    let quoted = |s: &str| format!("\"{}\"", s.replace('\0', "\\u0000"));
+    let expected: Vec<String> = (0..4 * values.len())
+        .map(|i| format!("{{\"k\":{},\"v\":{}}}", quoted(row(i / 2).0), quoted(row(i / 2).1)))
+        .collect();
+    assert_eq!(run(&src), [&expected[..], &expected[..]].concat());
+}
+
 #[test]
 fn test_csv_row_maps_are_reused_when_dropped() {
     let dir = tempfile::tempdir().unwrap();
