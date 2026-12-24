@@ -13496,3 +13496,27 @@ if u is W then bump(u)
     );
     assert!(ok && !diagnostics.contains("copy"), "{diagnostics}");
 }
+
+/// #1281: after `root["up"] = ..` the place was narrowed to the type's name alone, so a `var` taken from
+/// it was held boxed while a later assignment stored a bare record.
+#[test]
+fn test_a_var_taken_from_an_assigned_recursive_field_can_be_given_another_record() {
+    let out = run(r#"import { print } from "std/io"
+type W = { "v": Int32, "up": W | Null }
+val mk = (v: Int32): W => { "v": v, "up": null }
+val root: W = mk(1)
+root["up"] = mk(2)
+var y = root["up"]
+if y != null then
+  y = mk(5)
+if y != null then print(y["v"])
+val k = root["up"]
+if k != null then
+  var z = k
+  val change = (): Null => z = mk(7)
+  change()
+  print("${z["v"]} ${k["v"]}")
+print(root)
+"#);
+    assert_eq!(out, vec!["5", "7 2", r#"{"v": 1, "up": {"v": 2, "up": null}}"#]);
+}

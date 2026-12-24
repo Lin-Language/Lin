@@ -2149,6 +2149,8 @@ impl Checker {
         let fact = self.lookup_index_narrowing(object, key).filter(|n| !coalesced || !self.only_removes_null(n));
         match fact.map(|n| (n.ty.clone(), n.dropped)) {
             Some((narrowed, None)) => {
+                // A recursive record is typed as every other read of its place types it.
+                let narrowed = self.unroll_named_record_elem(narrowed);
                 if let Some(read) = self.stored_field_read(&typed_obj, object, &typed_key, &narrowed, span) {
                     return Ok(read);
                 }
