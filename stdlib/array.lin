@@ -107,6 +107,14 @@ export val indexOf = <T>(arr: T[], target: T, fromIndex: Int32 = 0): Int32 =>
   )
   return result
 
+// Test whether any element is equal to `value` (deep `==`), stopping at the first match.
+// @param arr    the array to search.
+// @param value  the value to look for; must be assignable to the element type `T`.
+// @returns `true` if `arr` holds `value`, otherwise `false`.
+// @example [1, 2, 3].contains(2)   // true
+export val contains = <T>(arr: T[], value: T): Boolean =>
+  indexOf(arr, value) != -1
+
 // Return a new array with the elements of `arr` in reverse order. Does not mutate `arr`.
 // @param arr  the source array.
 // @returns a new `T[]` holding `arr`'s elements last-to-first.

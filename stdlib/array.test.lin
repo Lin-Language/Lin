@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
-import { toString } from "std/string"
+import { toString, contains } from "std/string"
 import { frozen } from "std/async"
-import { indexOf, reverse, push, length, partition, zip, unique, chunk, compact, sort, sortBy, sum, product, min, max, minBy, maxBy, append, prepend, scan, groupBy, countBy, arrayAllocate, arrayAllocateFilled, set, at, slice, binarySearch, lowerBound, upperBound, bisectLeft, bisectRight, searchBy, insertSorted, countInRange, findIndex, findLast, findLastIndex, dedupBy, pop, removeAt, insertAt } from "std/array"
+import { indexOf, reverse, push, length, partition, zip, unique, chunk, compact, sort, sortBy, sum, product, min, max, minBy, maxBy, append, prepend, scan, groupBy, countBy, arrayAllocate, arrayAllocateFilled, set, at, slice, binarySearch, lowerBound, upperBound, bisectLeft, bisectRight, searchBy, insertSorted, countInRange, findIndex, findLast, findLastIndex, dedupBy, pop, removeAt, insertAt, contains } from "std/array"
 import { map, filter, reduce, find, some, every, flatMap, concat, range, for, take, drop, takeWhile, dropWhile, flatten, iterOf } from "std/iter"
 
 type UniqueRec = { "name": String, "score": Int32 }
@@ -21,6 +21,29 @@ val frozenRecords: UniqueRec[] = frozen([
 ])
 
 val s = suite("std/array", [
+  test("contains finds numbers, strings and records by ==", () =>
+    val records = [{ "a": 1, "b": 2 }]
+    val nullable: (Int32 | Null)[] = [1, null]
+    val empty: Int32[] = []
+    val nan = 0.0 / 0.0
+    return [
+      expect([1, 2, 3].contains(2)).toBe(true),
+      expect([1, 2, 3].contains(4)).toBe(false),
+      expect(["a", "b"].contains("b")).toBe(true),
+      expect(records.contains({ "b": 2, "a": 1 })).toBe(true),
+      expect(nullable.contains(null)).toBe(true),
+      expect(empty.contains(1)).toBe(false),
+      expect([nan].contains(nan)).toBe(false)
+    ]
+  ),
+
+  test("contains from std/array and std/string together", () =>
+    [
+      expect("abc".contains("b")).toBe(true),
+      expect([1].contains(1)).toBe(true)
+    ]
+  ),
+
   test("length of array", () => [
     expect([1, 2, 3].length()).toBe(3)
   ]),
