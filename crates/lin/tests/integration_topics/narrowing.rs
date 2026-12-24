@@ -1848,3 +1848,58 @@ print("${s}")
 "#);
     assert_eq!(out, vec![r#"[{"f": 1}, {"f": "b"}]"#]);
 }
+
+#[test]
+fn test_a_field_read_from_a_type_parameter_is_taken_at_the_type_it_is_given() {
+    let src = r##"
+import { print } from "std/io"
+import { toString } from "std/string"
+type N6 = { "f": String }
+type N9 = { "g": N6 | Int32 }
+type M = { "a": N9 }
+val tested = <X>(x: X): String =>
+  if x is N9 then
+    val r: N6 | Int32 = x["g"]
+    return toString(r)
+  return "no"
+val nested = <X>(x: X): String =>
+  if x is M then
+    val r: N6 | Int32 = x["a"]["g"]
+    return toString(r)
+  return "no"
+val aliased = <X>(x: X): String =>
+  val y = x
+  if y is N9 then
+    val r: N6 | Int32 = y["g"]
+    return toString(r)
+  return "no"
+val passed = <X>(x: X): String =>
+  val show = (r: N6 | Int32): String => toString(r)
+  if x is N9 then return show(x["g"])
+  return "no"
+val returned = <X>(x: X): N6 | Int32 =>
+  if x is N9 then return x["g"]
+  return 0
+val untested = <X>(x: X): String =>
+  val r: N6 = x["g"]
+  r["f"] = "w"
+  return toString(x)
+val g = (u: AnyVal, deep: AnyVal): Null =>
+  print(tested(u))
+  print(nested(deep))
+  print(aliased(u))
+  print(passed(u))
+  print(toString(returned(u)))
+  return null
+g({ "g": { "f": "d" } }, { "a": { "g": { "f": "n" } } })
+val typed = { "g": { "f": "s" } }
+print(untested(typed))
+"##;
+    let expected = r##"{"f": "d"}
+{"f": "n"}
+{"f": "d"}
+{"f": "d"}
+{"f": "d"}
+{"g": {"f": "w"}}"##;
+    assert_eq!(run(src).join("\n"), expected);
+}

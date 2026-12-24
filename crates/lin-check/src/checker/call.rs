@@ -984,7 +984,7 @@ impl Checker {
                     _ => super::expr::field_path(arg)?.0,
                 };
                 let info = self.env.lookup(name)?;
-                let proof = info.proven.last().filter(|_| info.ty.is_any_val())?;
+                let proof = info.proven.last().filter(|_| info.ty.is_any_val() || super::expr::is_type_param(&info.ty))?;
                 let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
                 Some((name.to_string(), proof.clone(), info.slot, info.mutable, declared))
             })
@@ -2216,6 +2216,10 @@ impl Checker {
                     }
                     if let Some(proven) = self.proven_as(&args[i], param_ty) {
                         proven_args.push((i, proven, param_ty.clone()));
+                        continue;
+                    }
+                    if self.is_converted_read(&args[i], param_ty) {
+                        narrow_literals.push((i, param_ty.clone()));
                         continue;
                     }
                     // `push`/`set` only write through their list, so an `AnyVal` holding one needs no
