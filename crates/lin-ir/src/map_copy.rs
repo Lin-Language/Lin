@@ -373,7 +373,8 @@ fn node(from: &Type, to: &Type, declared: bool, graph: &mut CopyGraph, seen: &mu
 /// Whether a record field of type `from` can be read and written as a `to` with the old record still
 /// holding it: it needs no other form, and whatever is written as a `to` is a `from`.
 fn shared_field(from: &Type, to: &Type, declared: bool) -> bool {
-    stays(from, to, declared) && within(to, from)
+    // One shape spelled two ways is one type, which `within` does not always see.
+    same(from, to, declared || both_named(from, to)) || stays(from, to, declared) && within(to, from)
 }
 
 /// Whether nothing can be written into a value of type `ty`.
