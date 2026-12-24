@@ -645,3 +645,62 @@ print(toString(total))
 fn test_compiled_patterns_on_worker_threads() {
     assert_eq!(run(PATTERNS_ON_THREADS), vec!["3840"]);
 }
+
+/// `T.fromJson(parseBody(req))` parses the body straight into `T`, with the values and the errors the
+/// two steps give.
+#[test]
+fn test_from_json_of_a_parsed_body() {
+    let output = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { parseBody } from "std/http"
+import { fromJson } from "std/json"
+import { for } from "std/iter"
+
+type User = { "id": Int32, "tags": String[] }
+type Either = { "v": Int32 | String }
+
+val user = (req: { "body": String, "method": String }): Null =>
+  val u = User.fromJson(parseBody(req))
+  print(toString(u))
+
+val either = (req: { "body": String }): Null =>
+  val parsed = parseBody(req)
+  val e = Either.fromJson(parsed)
+  print(toString(e))
+
+val bodies = [
+  "{\"id\": 1, \"tags\": [\"a\"], \"extra\": true}",
+  "{\"id\": 1, \"id\": 2, \"tags\": []}",
+  "{\"id\": \"one\", \"tags\": []}",
+  "{\"tags\": []}",
+  "{\"id\": 1, \"tags\": [1]}",
+  "{\"id\": 1, \"tags\": []} x",
+  "{\"id\": ",
+  "{\"type\": \"error\", \"message\": \"m\"}",
+  "null",
+  ""
+]
+bodies.for(b => user({ "body": b, "method": "POST" }))
+either({ "body": "{\"v\": 1}" })
+either({ "body": "{\"v\": \"1\"}" })
+either({ "body": "{\"v\": 1.5}" })
+either({ "body": "[" })
+"#);
+    let expected = [
+        r#"{"id": 1, "tags": ["a"]}"#,
+        r#"{"id": 2, "tags": []}"#,
+        r#"{"type": "error", "message": "expected an integer at $.id", "path": "$.id"}"#,
+        r#"{"type": "error", "message": "missing required field "id" at $", "path": "$"}"#,
+        r#"{"type": "error", "message": "expected String at $.tags[0]", "path": "$.tags[0]"}"#,
+        r#"{"type": "error", "message": "trailing characters at line 1 column 23"}"#,
+        r#"{"type": "error", "message": "EOF while parsing a value at line 1 column 7"}"#,
+        r#"{"message": "m", "type": "error"}"#,
+        r#"{"type": "error", "message": "expected an object at $", "path": "$"}"#,
+        r#"{"type": "error", "message": "EOF while parsing a value at line 1 column 0"}"#,
+        r#"{"v": 1}"#,
+        r#"{"v": "1"}"#,
+        r#"{"type": "error", "message": "value at $.v matched none of the expected variants", "path": "$.v"}"#,
+        r#"{"type": "error", "message": "EOF while parsing a list at line 1 column 1"}"#,
+    ];
+    assert_eq!(output, expected);
+}
