@@ -1267,7 +1267,7 @@ impl<'ctx> Codegen<'ctx> {
         if lin_ir::conv_plan(from, to) == Some(lin_ir::ConvKind::NestedArrayReproject) {
             return true;
         }
-        match(Self::sealed_array_elem(from), Self::sealed_array_elem(to)) {
+        match (Self::sealed_array_elem(from), Self::sealed_array_elem(to)) {
             (Some(f), Some(t)) => !Type::same_layout(f, t),
             (None, Some(_)) => true,
             (Some(_), None) => !matches!(to, Type::Array(e) if matches!(e.as_ref(), Type::TypeVar(_))),
