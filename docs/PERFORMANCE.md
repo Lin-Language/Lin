@@ -904,6 +904,8 @@ pay only together with a raw-nullable-pointer ABI for locals, parameters and ret
 
 ---
 
+A store through `AnyVal` that converts whole floats into a recursive type records each shared part it copies, and the walk's own hold on a list element makes every element count as shared: such a store takes 30-60% more instructions than before that (#1311, about 3-4k more an element). Stores that convert nothing are unaffected.
+
 ## 3. Measured-negative results
 
 Tried, measured, and not adopted. Re-open one only with new evidence.
