@@ -758,7 +758,9 @@ impl<'ctx> Codegen<'ctx> {
         // restride, `to_map`, nullable-record project) already returns a fresh +1.
         let coerce_borrowed = repr_change
             && matches!(lin_ir::conv_convert(val_ty, fld_ty), Some(p) if p.result == lin_ir::Ownership::Borrowed);
-        let owned = (how.owned || repr_change) && !coerce_borrowed;
+        // A change of type that left the pointer alone made nothing new to own.
+        let converted = repr_change && stored != val;
+        let owned = (how.owned || converted) && !coerce_borrowed;
         if !owned && stored.is_pointer_value() {
             self.emit_rc_retain_inline(stored.into_pointer_value());
         }

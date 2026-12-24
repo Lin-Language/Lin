@@ -499,7 +499,15 @@ impl<'ctx> Codegen<'ctx> {
     /// TAG_FLOAT64 with f64 bits. `is Float32` / `is Float64` accept EITHER float tag
     /// (`compile_ir_is_type_single`), since a runtime float is one kind regardless of width.
     pub(crate) fn type_tag(ty: &Type) -> u8 {
-        match ty {
+        match Self::fixed_tag(ty) {
+            Some(tag) => tag,
+            None => panic!("internal compiler error: no runtime tag for a value of type {ty}"),
+        }
+    }
+
+    /// The tag every value of `ty` carries, or `None` when the value's own box says which.
+    pub(crate) fn fixed_tag(ty: &Type) -> Option<u8> {
+        Some(match ty {
             Type::Null => TAG_NULL,
             Type::Bool => TAG_BOOL,
             Type::Int8 | Type::Int16 | Type::Int32 | Type::IntLit(_) => TAG_INT32,
@@ -521,8 +529,15 @@ impl<'ctx> Codegen<'ctx> {
             Type::Map { .. } => TAG_MAP,
             Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_) => TAG_ARRAY,
             Type::Function { .. } => TAG_FUNCTION,
-            _ => TAG_NULL,
-        }
+            Type::Never => TAG_NULL,
+            Type::Union(_)
+            | Type::TypeVar(_)
+            | Type::Named(_)
+            | Type::Shared(_)
+            | Type::Stream(_)
+            | Type::Promise(_)
+            | Type::Opaque(..) => return None,
+        })
     }
 
 /// Byte size of `SEALED_HEADER` (refcount u32 + size u32 + heap_desc_ptr u64 + named_desc_ptr u64).

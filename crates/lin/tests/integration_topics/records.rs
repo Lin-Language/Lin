@@ -13416,3 +13416,53 @@ if v is W then
     );
     assert_eq!(out, vec!["5"]);
 }
+
+// A list of a recursive record holds it the same however the type is reached: by name inside the record's own
+// declaration, or written out outside it (#1266).
+#[test]
+fn test_a_list_of_a_recursive_record_holds_variables_put_straight_into_a_field() {
+    let src = r#"import { print } from "std/io"
+type D = { "kids": D[] | Null, "n": Int32 }
+type E = { "m": { String: E } | Null, "l": E[], "n": Int32 }
+type F = { "kids": F[] | String, "n": Int32 }
+val leaf: D = { "kids": null, "n": 1 }
+val root: D = { "kids": [leaf], "n": 0 }
+print(root)
+val mk = (d: D): D => { "kids": [d, d], "n": d["n"] + 1 }
+val built = mk(mk(leaf))
+print(built)
+val k = built["kids"]
+if k != null then print(k[0]["n"])
+root["kids"] = [mk(leaf)]
+print(root)
+val e: E = { "m": null, "l": [], "n": 1 }
+val r: E = { "m": { "a": e }, "l": [e], "n": 0 }
+print(r)
+val f: F = { "kids": "none", "n": 1 }
+val g: F = { "kids": [f], "n": 0 }
+print(g)
+"#;
+    assert_union_case(src, &[
+        r#"{"kids": [{"kids": null, "n": 1}], "n": 0}"#,
+        r#"{"kids": [{"kids": [{"kids": null, "n": 1}, {"kids": null, "n": 1}], "n": 2}, {"kids": [{"kids": null, "n": 1}, {"kids": null, "n": 1}], "n": 2}], "n": 3}"#,
+        "2",
+        r#"{"kids": [{"kids": [{"kids": null, "n": 1}, {"kids": null, "n": 1}], "n": 2}], "n": 0}"#,
+        r#"{"m": {"a": {"m": null, "l": [], "n": 1}}, "l": [{"m": null, "l": [], "n": 1}], "n": 0}"#,
+        r#"{"kids": [{"kids": "none", "n": 1}], "n": 0}"#,
+    ]);
+}
+
+#[test]
+fn test_a_returned_map_of_a_recursive_record_put_into_a_field_keeps_its_reference() {
+    let src = r#"import { print } from "std/io"
+type D = { "c": { String: D }, "n": Int32 }
+val e: D = { "c": {}, "n": 1 }
+val cont = (x: D): { String: D } => { "a": x }
+val wrap = (cs: { String: D }): D => { "c": cs, "n": 0 }
+val root: D = { "c": cont(e), "n": 0 }
+print(root)
+print(wrap(cont(e)))
+"#;
+    let row = r#"{"c": {"a": {"c": {}, "n": 1}}, "n": 0}"#;
+    assert_union_case(src, &[row, row]);
+}

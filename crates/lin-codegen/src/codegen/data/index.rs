@@ -1459,7 +1459,7 @@ impl<'ctx> Codegen<'ctx> {
             }).unwrap_or(lin_check::types::Type::TypeVar(u32::MAX)),
             _ => lin_check::types::Type::TypeVar(u32::MAX),
         };
-        let value_tag = Self::type_tag(&elem_ty);
+        let value_tag = Self::fixed_tag(&elem_ty).unwrap_or(lin_common::tags::TAG_NULL);
 
         // Unbox the map pointer if the container is union-typed.
         let map_ptr = if Self::is_union_type(obj_ty) {
