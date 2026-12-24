@@ -1367,7 +1367,7 @@ fn test_comment_edit_does_not_change_declaration_ids_or_dependent_cache_keys() {
         assert!(out.status.success(), "{}{}", String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
     };
     let sigs = || {
-        let mut v: Vec<(String, u64)> = fs::read_dir(dir.join(".lin-cache"))
+        let mut v: Vec<(String, u64)> = fs::read_dir(cache_entry_dir(&dir))
             .map(|rd| rd.filter_map(|e| e.ok()).filter(|e| e.path().extension().map_or(false, |x| x == "sig"))
                 .map(|e| (e.file_name().to_string_lossy().to_string(), e.metadata().unwrap().len())).collect())
             .unwrap_or_default();

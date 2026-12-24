@@ -183,6 +183,14 @@ unsafe fn convert(value: *const TaggedVal, layout: *const Layout, depth: u32) {
         return;
     }
     let held = std::ptr::read(value);
+    // A value with a second owner may be reached again, or hold itself: converting it once is enough.
+    if matches!(held.tag, TAG_ARRAY | TAG_MAP | TAG_RECORD)
+        && held.payload != 0
+        && crate::string::rc_peek(held.payload as *const u32) > 1
+        && crate::deep::meet(value, layout as usize, 0).is_none()
+    {
+        return;
+    }
     let kind = (*layout).kind;
     if kind == UNION {
         if let Some(member) = layout_children(layout).iter().find(|c| member_accepts(&held, c.desc)) {
@@ -254,6 +262,7 @@ pub unsafe extern "C-unwind" fn lin_matches_schema_typed(value: *const u8, desc:
     }
     let matched = crate::decode::lin_matches_schema(value, desc);
     if matched != 0 {
+        let _met = crate::deep::met_scope();
         convert(value as *const TaggedVal, layout, 0);
     }
     matched

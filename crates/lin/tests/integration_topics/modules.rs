@@ -1136,3 +1136,44 @@ print(get(-1))
     let stderr = String::from_utf8_lossy(&run_out.stderr);
     assert!(stderr.contains("out of bounds"), "expected an out-of-bounds fault, got stderr:\n{stderr}");
 }
+
+/// A dependent's cache key folds in each import's signature hash, so rebuilding unchanged sources
+/// must find every entry again: a signature of many exports serializes the same way each time.
+#[test]
+fn test_rebuilding_unchanged_modules_writes_no_new_cache_entries() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_cache_stable_{}_{id}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    let lib: String = names.iter().map(|n| format!("export type T{n} = {{ \"{n}\": Int32 }}\nexport val {n} = (): Int32 => 1\n")).collect();
+    fs::write(dir.join("lib.lin"), lib).unwrap();
+    fs::write(dir.join("mid.lin"), "import { a, h } from \"./lib\"\nexport val both = (): Int32 => a() + h()\n").unwrap();
+    let main = dir.join("main.lin");
+    fs::write(&main, "import { print } from \"std/io\"\nimport { both } from \"./mid\"\nprint(both())\n").unwrap();
+    let bin = dir.join("main_bin");
+    let build = || lin_cmd().args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().unwrap();
+    let printed = || String::from_utf8_lossy(&Command::new(&bin).output().unwrap().stdout).trim().to_string();
+    let entries = || {
+        assert!(build().status.success());
+        let mut names: Vec<_> = fs::read_dir(cache_entry_dir(&dir)).unwrap().map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names
+    };
+    let first = entries();
+    assert!(!first.is_empty());
+    for _ in 0..3 {
+        assert_eq!(entries(), first);
+    }
+    // A changed body is read by the next build, and so is a changed export by the importers that
+    // did not change themselves.
+    let lib = fs::read_to_string(dir.join("lib.lin")).unwrap();
+    fs::write(dir.join("lib.lin"), lib.replace("val h = (): Int32 => 1", "val h = (): Int32 => 2")).unwrap();
+    assert!(entries().len() > first.len());
+    assert_eq!(printed(), "3");
+    fs::write(dir.join("lib.lin"), lib.replace("val h = (): Int32 => 1", "val h = (): String => \"x\"")).unwrap();
+    let out = build();
+    assert!(!out.status.success(), "`mid` must be checked against the new type of `h`");
+    let _ = fs::remove_dir_all(&dir);
+}

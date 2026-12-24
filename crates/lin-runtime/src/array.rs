@@ -629,6 +629,12 @@ unsafe fn lin_array_drop(arr: *mut LinArray) {
     }
 }
 
+/// Whether `arr` is a list of records that have no heap field.
+#[inline(always)]
+pub(crate) unsafe fn elements_are_flat_records(arr: *const LinArray) -> bool {
+    matches!((*arr).elem_tag, SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) && (*arr).elem_desc.is_null() && (*arr)._pad3[2] != LIST_VIEW
+}
+
 #[inline(always)]
 pub(crate) unsafe fn drop_array(arr: *mut LinArray) {
     if (*arr)._pad3[2] == LIST_VIEW {
