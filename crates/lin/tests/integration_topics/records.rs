@@ -16441,6 +16441,73 @@ print(get(cyclic))
     assert_eq!(run(src), vec!["9", "stored", "7"]);
 }
 
+const TO_JSON_FIELDS: &str = r#"import { print } from "std/io"
+import { toJson } from "std/json"
+
+type Inner = { "a": Int32 }
+type R = {
+  "name": String,
+  "list": String[],
+  "rows": Inner[],
+  "inner": Inner,
+  "map": { String: Int32 },
+  "maybe": Inner | Null,
+  "either": String | Int32,
+  "x": Float64,
+  "a long key with \"quotes\"": Boolean
+}
+
+val byName: { String: Int32 } = { "k\n": 1 }
+val row: R = {
+  "name": "é\t\u{0001} and a string well over sixteen bytes long \\",
+  "list": ["", "a", "日本"],
+  "rows": [{ "a": 1 }, { "a": 2 }],
+  "inner": { "a": 3 },
+  "map": byName,
+  "maybe": null,
+  "either": "s",
+  "x": 2.0,
+  "a long key with \"quotes\"": true
+}
+print(toJson(row))
+print(toJson([row, row]))
+"#;
+
+#[test]
+fn test_to_json_of_record_fields_is_byte_for_byte() {
+    let one = concat!(
+        r#"{"name":"é\t\u0001 and a string well over sixteen bytes long \\","list":["","a","日本"],"#,
+        r#""rows":[{"a":1},{"a":2}],"inner":{"a":3},"map":{"k\n":1},"maybe":null,"either":"s","x":2.0,"#,
+        r#""a long key with \"quotes\"":true}"#
+    );
+    let want = vec![one.to_string(), format!("[{one},{one}]")];
+    assert_eq!(run(TO_JSON_FIELDS), want);
+    if let Some(out) = run_asan_case_full(TO_JSON_FIELDS, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+/// `toJson` writes a record's list, map and record fields from their slots, with no box around each.
+#[test]
+fn test_to_json_allocates_nothing_for_a_record_field() {
+    let prog = |n: u32| format!(
+        r#"import {{ print }} from "std/io"
+import {{ toJson }} from "std/json"
+import {{ map, range }} from "std/iter"
+import {{ length }} from "std/array"
+type R = {{ "tags": String[], "inner": {{ "a": Int32 }} }}
+val rows: R[] = range(0, 400).map((i: Int32): R => {{ "tags": ["a"], "inner": {{ "a": i }} }})
+range(0, {n}).map(i => toJson(rows).length())
+print(length(rows))
+"#
+    );
+    let few = leak_counts_with_leak_runtime_env(&prog(1), "to_json_fields_a", &[]);
+    let more = leak_counts_with_leak_runtime_env(&prog(11), "to_json_fields_b", &[]);
+    let (Some((_, few)), Some((_, more))) = (few, more) else { return };
+    let per_call = (more - few) / 10;
+    assert!(per_call < 100, "toJson of 400 records allocated {per_call} times");
+}
+
 /// #1311: a store that faults forgets the copies it had made, so a later store in the same thread does
 /// not get the copy of a value that has changed since.
 #[test]
@@ -16611,3 +16678,52 @@ print("${r["n"]} ${r["name"]} ${failed}")
 "#;
     assert!(run(src).iter().any(|l| l == "1 r 1 1"));
 }
+
+/// #1361: a list stored in a recursive record through `AnyVal` holds records afterwards, so a write
+/// through a typed chain, or through a `val` of an element, reaches it.
+#[test]
+fn test_a_typed_write_reaches_a_recursive_list_stored_through_anyval() {
+    let src = r#"import { print } from "std/io"
+type R = { "a": Int32, "kids": R[] }
+val put = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val peek = (x: AnyVal): AnyVal => x["kids"][0]["kids"][0]["a"]
+
+val r: R = { "a": 0, "kids": [] }
+val w: AnyVal = [{ "a": 1, "kids": [{ "a": 4, "kids": [] }] }]
+put(r, w)
+r["kids"][0]["a"] = 8
+print(r["kids"][0]["a"])
+r["kids"][0]["kids"][0]["a"] = 9
+print(peek(r))
+val first = r["kids"][0]
+first["a"] = 11
+print(r["kids"][0]["a"])
+print(w)
+"#;
+    assert_eq!(run(src), vec!["8", "9", "11", r#"[{"a": 11, "kids": [{"a": 9, "kids": []}]}]"#]);
+}
+
+/// #1361: the same with the types declared the other way round and `null` members, spelled with the
+/// element type written out and named.
+#[test]
+fn test_a_typed_write_reaches_a_stored_recursive_list_with_null_members() {
+    let head = r#"import { print } from "std/io"
+val put = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val peek = (x: AnyVal): AnyVal => x["kids"][1]["kids"][1]["a"]
+
+val w: AnyVal = [null, { "kids": [null, { "kids": [], "a": 4 }], "a": 1 }]
+"#;
+    let top = r#"val r: Node = { "kids": [], "a": 0 }
+put(r, w)
+val first = r["kids"][1]
+if first != null then
+  first["a"] = 8
+"#;
+    let written_out = format!(
+        "{head}type Node = {{ \"kids\": (Node | Null)[], \"a\": Int32 }}\n{top}  val second = first[\"kids\"][1]\n  if second != null then\n    second[\"a\"] = 9\nprint(peek(r))\nprint(w)\n"
+    );
+    assert_eq!(run(&written_out), vec!["9", r#"[null, {"kids": [null, {"kids": [], "a": 9}], "a": 8}]"#]);
+    let named = format!("{head}type Node = {{ \"kids\": Child[], \"a\": Int32 }}\ntype Child = Node | Null\n{top}print(peek(r))\nprint(w)\n");
+    assert_eq!(run(&named), vec!["4", r#"[null, {"kids": [null, {"kids": [], "a": 4}], "a": 8}]"#]);
+}
+

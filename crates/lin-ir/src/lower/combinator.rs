@@ -4865,26 +4865,18 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let n = emit_iterable_len(arr, &arr_ty, builder); // Int64
 
     if let Some(flat) = FlatElemKind::from_type(&elem_ty) {
-        let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
+        // Two copies of the input in the list's own layout, taken whole: the one to sort, and the merge's scratch.
+        let tag = builder.const_temp(Const::Int(flat_array_tag(flat) as i64, Type::UInt8));
+        let start = builder.const_temp(Const::Int(0, Type::Int64));
         let [out, work] = std::array::from_fn(|_| {
             let buf = builder.alloc_temp(result_type.clone());
-            builder.emit(Instruction::CallIntrinsic {
-                dst: buf, intrinsic: Intrinsic::FlatArrayAlloc(flat), args: vec![], ret_ty: result_type.clone(),
+            builder.emit(Instruction::Call {
+                dst: buf,
+                callee: CallTarget::Named("lin_array_slice_as".to_string()),
+                args: vec![arr, start, n, tag],
+                ret_ty: result_type.clone(),
             });
             buf
-        });
-        emit_counted(n, builder, |i, b| {
-            let elem_raw = b.alloc_temp(read_elem_ty.clone());
-            b.emit(Instruction::Index {
-                dst: elem_raw, object: arr, key: i,
-                obj_ty: arr_ty.clone(), key_ty: Type::Int64, result_ty: read_elem_ty.clone(),
-                nonneg: false, proven_inbounds: false,
-            });
-            let elem = coerce_arg_to_param_repr(elem_raw, &read_elem_ty, &elem_ty, b);
-            for buf in [out, work] {
-                let done = b.alloc_temp(Type::Null);
-                b.emit(Instruction::CallIntrinsic { dst: done, intrinsic: Intrinsic::FlatArrayPush(flat), args: vec![buf, elem], ret_ty: Type::Null });
-            }
         });
         let merge = difference_key(&lam_params, &lam_body).filter(|_| elem_ty == Type::Int32).and_then(|key| {
             matches!(key.of, TypedExpr::LocalGet { .. })
@@ -4963,6 +4955,23 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.switch_to(sorted);
     }
     copy_records(snapshot, result_type, n, &elem_ty, result_type, builder, Some(order.0))
+}
+
+/// The runtime's element tag for a flat list of `kind`.
+fn flat_array_tag(kind: FlatElemKind) -> u8 {
+    use lin_common::tags::*;
+    match kind {
+        FlatElemKind::U8 => TAG_UINT8,
+        FlatElemKind::I8 => TAG_INT8,
+        FlatElemKind::U16 => TAG_UINT16,
+        FlatElemKind::I16 => TAG_INT16,
+        FlatElemKind::I32 => TAG_INT32,
+        FlatElemKind::U32 => TAG_UINT32,
+        FlatElemKind::I64 => TAG_INT64,
+        FlatElemKind::U64 => TAG_UINT64,
+        FlatElemKind::F32 => TAG_FLOAT32,
+        FlatElemKind::F64 => TAG_FLOAT64,
+    }
 }
 
 /// The key of a comparator that is `key(a) - key(b)`, or `key(b) - key(a)` when `descending`, where
@@ -5672,10 +5681,14 @@ pub(crate) fn lower_map_entry(
 
 /// The `i`th key or value of `map`, as `ty`, with a reference for the caller.
 pub(crate) fn read_map_entry(is_key: bool, map: Temp, ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
-    let (symbol, ret_ty) = entry_read(is_key, ty).unwrap_or_else(|| {
+    let (mut symbol, ret_ty) = entry_read(is_key, ty).unwrap_or_else(|| {
         let symbol = if is_key { "lin_map_raw_key_at" } else { "lin_map_raw_value_at" };
         (symbol, Type::TypeVar(u32::MAX))
     });
+    // No callback of a loop that reads here writes a map, so a string can stay the map's.
+    if ret_ty == Type::Str {
+        symbol = if is_key { MAP_KEY_STR_BORROW } else { MAP_VALUE_STR_BORROW };
+    }
     let raw = builder.alloc_temp(ret_ty.clone());
     builder.emit(Instruction::Call {
         dst: raw,
@@ -5684,6 +5697,21 @@ pub(crate) fn read_map_entry(is_key: bool, map: Temp, ty: &Type, i: Temp, builde
         ret_ty: ret_ty.clone(),
     });
     coerce_arg_to_param_repr(raw, &ret_ty, ty, builder)
+}
+
+/// The string reads of an entry that take no reference: the result is valid while the map is.
+pub(crate) const MAP_KEY_STR_BORROW: &str = "lin_map_key_str_borrow";
+pub(crate) const MAP_VALUE_STR_BORROW: &str = "lin_map_value_str_borrow";
+
+/// Whether `symbol` returns a string that stays the map's.
+pub(crate) fn is_map_str_borrow(symbol: &str) -> bool {
+    symbol == MAP_KEY_STR_BORROW || symbol == MAP_VALUE_STR_BORROW
+}
+
+/// Whether `symbol` reads an entry of a map by position as an unboxed value.
+pub(crate) fn is_map_entry_read(symbol: &str) -> bool {
+    is_map_str_borrow(symbol)
+        || matches!(symbol, "lin_map_key_i64_at" | "lin_map_value_i64_at" | "lin_map_value_f64_at")
 }
 
 /// The runtime read of an entry's key or value as `ty`, and what it returns, for the types that need

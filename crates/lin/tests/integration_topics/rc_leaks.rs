@@ -12367,8 +12367,8 @@ print(range(0, {n}).map(i => f(i)).reduce("", (a, s) => s))
     let expected = vec![r#"["x1", "y1", "a", "b"] y1 a ["x1!", "y1!"] ["a=x1", "b=y1"] ["b"] 3 sevens1 [8, 4] true true p1;q1;p;q;p;q;new;q1;p;q;"#];
     assert_eq!(run(&prog(2)), expected);
     let ir = build_ir(&prog(2));
-    assert!(ir.contains("@lin_map_key_str_at("), "a keys() loop builds the list again");
-    assert!(ir.contains("@lin_map_value_str_at("), "a values() loop builds the list again");
+    assert!(ir.contains("@lin_map_key_str_borrow("), "a keys() loop builds the list again");
+    assert!(ir.contains("@lin_map_value_str_borrow("), "a values() loop builds the list again");
     assert_no_per_call_leak(prog, "map_walks");
     if let Some(out) = run_asan_case(&prog(2), true, true) {
         assert_eq!(out, expected);
@@ -12890,4 +12890,32 @@ run(suite("leak", [
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(String::from_utf8_lossy(&out.stdout).contains("ok  needs the lock"), "{err}");
     assert!(!err.contains("Sanitizer"), "{err}");
+}
+
+#[test]
+fn test_a_comparator_that_faults_leaks_nothing_of_a_sort() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { for, range, map } from "std/iter"
+import { sort } from "std/array"
+
+val xs = [5, 2, 8, 1, 9, 3, 7, 4]
+range(0, {N}).for(i =>
+  val p = async(() =>
+    val sorted = xs.sort((a, b) =>
+      if a + b == 16 then return xs[100 + i]
+      return a - b)
+    return sorted[0]
+  )
+  val r = await(p)
+  return if !(r is Error) then print("no fault")
+)
+print("done ${xs[0]}")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "sort_fault",
+    );
 }

@@ -14101,3 +14101,28 @@ print(h)
         assert_eq!(run(&src), [r#"{"type": "r", "u": 2, "next": null}"#], "{src}");
     }
 }
+
+#[test]
+fn test_writing_what_reduce_returns_of_a_narrowed_nullable_variant_reaches_it() {
+    let l = r#"type L = { "type": "l", "n": Int32 }"#;
+    let t = "type T = L | R";
+    let r = r#"type R = { "type": "r", "u": Int32, "next": T | Null }"#;
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ reduce }} from "std/iter"
+{l}
+{t}
+{r}
+val h: T | Null = {{ "type": "r", "u": 1, "next": null }}
+val g = h
+if g is L || g == null then
+  print("l")
+else
+  val e = [g].reduce(g, (a, x) => x)
+  e["u"] = 2
+print(h)
+"#
+    );
+    assert_eq!(run(&src), [r#"{"type": "r", "u": 2, "next": null}"#]);
+    run_asan_case(&src, true, true);
+}

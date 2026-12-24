@@ -1822,12 +1822,13 @@ pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
                 one(*dst, Def::Unknown("conversion"))
             }
         }
-        Call { dst, callee, ret_ty, .. } => {
+        Call { dst, callee, args, ret_ty } => {
             if !managed_ty(ret_ty) {
                 return vec![];
             }
             match callee {
                 CallTarget::Named(n) if crate::lower::is_borrowed_val_wrapper(n) => one(*dst, Def::Stable),
+                CallTarget::Named(n) if crate::lower::is_map_str_borrow(n) => one(*dst, Def::View(args[0])),
                 _ => one(*dst, Def::Owned),
             }
         }
@@ -1945,6 +1946,7 @@ pub(crate) fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
 /// and build a new value; `lin_stream_cycle` and `lin_stream_repeat` take their own reference with `lin_tagged_clone`.
 const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_iterable_length",
+    "lin_map_or_null",
     "lin_array_concat_dyn",
     "lin_array_append_dyn",
     "lin_array_prepend_dyn",
@@ -2462,6 +2464,9 @@ const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
     "lin_parse_float32_range",
     "lin_parse_float64_range",
     "lin_string_char_code",
+    "lin_string_ascii_code",
+    "lin_string_ascii_char",
+    "lin_string_ascii_covers",
     "lin_string_ends_with",
     "lin_string_find_byte",
     "lin_string_index_of",
@@ -2474,7 +2479,11 @@ const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
 /// nothing a borrowed view into a container could point at, and no code to run.
 pub(crate) fn leaf_runtime_call(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
     match instr {
-        Instruction::Call { callee: CallTarget::Named(n), args, .. } => LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args),
+        Instruction::Call { callee: CallTarget::Named(n), args, .. } => {
+            // Takes a reference to the map in its box, or builds one, and reading an entry of a map
+            // changes nothing that exists.
+            n == "lin_map_or_null" || crate::lower::is_map_entry_read(n) || (LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args))
+        }
         _ => false,
     }
 }

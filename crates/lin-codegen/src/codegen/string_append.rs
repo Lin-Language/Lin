@@ -8,12 +8,13 @@
 
 use std::collections::{HashMap, HashSet};
 
-use inkwell::values::{BasicValueEnum, GlobalValue, PointerValue};
-use inkwell::AddressSpace;
+use inkwell::values::{BasicValueEnum, GlobalValue, IntValue, PointerValue};
+use inkwell::{AddressSpace, IntPredicate};
 use lin_check::types::Type;
 use lin_ir::ir as lir;
 use lin_ir::ir::{Instruction, Terminator};
 use lin_ir::liveness::{instr_use_def, terminator_uses, Liveness};
+use lin_ir::repr::Repr;
 
 use super::builder_ext::BuilderExt;
 use super::Codegen;
@@ -347,6 +348,167 @@ impl<'ctx> Codegen<'ctx> {
             .unwrap()
             .into_int_value();
         (slot, expected)
+    }
+
+    /// A planned build: appended here when every part is a string, the first is held only by the
+    /// `expected` references and the pieces fit the room its allocation is known to have, and by
+    /// `lin_string_append` otherwise. Returns as [`Codegen::compile_string_append`] does.
+    pub(crate) fn compile_inline_append(
+        &mut self,
+        parts: &[(BasicValueEnum<'ctx>, Option<&Type>)],
+        slot: PointerValue<'ctx>,
+        expected: IntValue<'ctx>,
+    ) -> (BasicValueEnum<'ctx>, BasicValueEnum<'ctx>) {
+        /// The largest request whose size class the allocator rounds up as computed below.
+        const LARGEST_CLASSED: u64 = 512 * 1024;
+        if parts.len() > 8 || !parts.iter().all(|(v, ty)| v.is_pointer_value() && ty.map_or(true, |t| matches!(t, Type::Str | Type::StrLit(_)))) {
+            return self.compile_string_append(parts, slot, expected);
+        }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let function = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let slow = self.context.append_basic_block(function, "append_call");
+        let done = self.context.append_basic_block(function, "append_done");
+        let first = parts[0].0.into_pointer_value();
+        let flag = match self.module.get_global("lin_string_room_is_class") {
+            Some(g) => g,
+            None => self.module.add_global(i8_ty, None, "lin_string_room_is_class"),
+        };
+        let flag = self.builder.load(i8_ty, flag.as_pointer_value(), "append_classed").into_int_value();
+        let mut ok = self.builder.int_compare(IntPredicate::NE, flag, i8_ty.const_zero(), "append_classed");
+        let next = |this: &mut Self, ok: IntValue<'ctx>| {
+            let then = this.context.append_basic_block(function, "append_check");
+            this.builder.conditional_branch(ok, then, slow);
+            this.builder.position_at_end(then);
+        };
+        next(self, ok);
+        let count = self.builder.load(i32_ty, first, "append_rc").into_int_value();
+        let held = self.builder.int_compare(IntPredicate::EQ, count, expected, "append_unshared");
+        let some = self.builder.int_compare(IntPredicate::NE, expected, i32_ty.const_zero(), "append_owned");
+        ok = self.builder.and(held, some, "append_unique");
+        for (piece, _) in &parts[1..] {
+            let other = self.builder.int_compare(IntPredicate::NE, piece.into_pointer_value(), first, "append_other");
+            ok = self.builder.and(ok, other, "append_distinct");
+        }
+        next(self, ok);
+        if !slot.is_null() {
+            let now = self.builder.load(ptr_ty, slot, "append_now").into_pointer_value();
+            let same = self.builder.int_compare(IntPredicate::EQ, now, first, "append_same");
+            next(self, same);
+        }
+        let byte_at = |this: &mut Self, base: PointerValue<'ctx>, offset: IntValue<'ctx>| unsafe {
+            this.builder.in_bounds_gep(i8_ty, base, &[offset], "append_at")
+        };
+        let field = |this: &mut Self, base: PointerValue<'ctx>, offset: u64| byte_at(this, base, i64_ty.const_int(offset, false));
+        let len_at = field(self, first, 4);
+        let old_len = self.builder.load(i32_ty, len_at, "append_len").into_int_value();
+        let old_len = self.builder.int_z_extend(old_len, i64_ty, "append_len64");
+        let header = i64_ty.const_int(16, false);
+        let mut new_len = old_len;
+        let mut lengths = Vec::with_capacity(parts.len() - 1);
+        for (piece, _) in &parts[1..] {
+            let at = field(self, piece.into_pointer_value(), 4);
+            let len = self.builder.load(i32_ty, at, "append_piece_len").into_int_value();
+            let len = self.builder.int_z_extend(len, i64_ty, "append_piece_len64");
+            lengths.push(len);
+            new_len = self.builder.int_add(new_len, len, "append_new_len");
+        }
+        // The allocator hands out at least the size class of what was asked for: in words, the
+        // request rounded up to a quarter of the largest power of two below it.
+        let word = i64_ty.const_int(8, false);
+        let asked = self.builder.int_add(old_len, header, "append_asked");
+        let words = self.builder.int_add(asked, i64_ty.const_int(7, false), "append_round");
+        let words = self.builder.right_shift(words, i64_ty.const_int(3, false), false, "append_words");
+        let last = self.builder.int_sub(words, i64_ty.const_int(1, false), "append_last");
+        let ctlz = inkwell::intrinsics::Intrinsic::find("llvm.ctlz")
+            .and_then(|i| i.get_declaration(&self.module, &[i64_ty.into()]))
+            .expect("llvm.ctlz");
+        let defined_at_zero = self.context.bool_type().const_zero();
+        let zeros = self
+            .builder
+            .call(ctlz, &[last.into(), defined_at_zero.into()], "append_zeros")
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_int_value();
+        // bsr(last) - 2, and no rounding for the smallest classes.
+        let shift = self.builder.int_sub(i64_ty.const_int(61, false), zeros, "append_shift");
+        let small = self.builder.int_compare(IntPredicate::ULE, words, word, "append_small");
+        let shift = self.builder.build_select(small, i64_ty.const_zero(), shift, "append_shift").unwrap().into_int_value();
+        let classed = self.builder.right_shift(last, shift, false, "append_class");
+        let classed = self.builder.int_add(classed, i64_ty.const_int(1, false), "append_class_next");
+        let classed = self.builder.left_shift(classed, shift, "append_class_words");
+        let room = self.builder.left_shift(classed, i64_ty.const_int(3, false), "append_room");
+        let need = self.builder.int_add(new_len, header, "append_need");
+        let fits = self.builder.int_compare(IntPredicate::ULE, need, room, "append_fits");
+        let modest = self.builder.int_compare(IntPredicate::ULE, need, i64_ty.const_int(LARGEST_CLASSED, false), "append_modest");
+        let fits = self.builder.and(fits, modest, "append_fits");
+        next(self, fits);
+        let data = field(self, first, 16);
+        let mut at = old_len;
+        for ((piece, _), len) in parts[1..].iter().zip(&lengths) {
+            let to = byte_at(self, data, at);
+            let from = field(self, piece.into_pointer_value(), 16);
+            self.builder.build_memcpy(to, 1, from, 1, *len).unwrap();
+            at = self.builder.int_add(at, *len, "append_past");
+        }
+        let new_len = self.builder.int_truncate(new_len, i32_ty, "append_new_len32");
+        self.builder.store(len_at, new_len);
+        let counted = self.builder.int_add(expected, i32_ty.const_int(1, false), "append_counted");
+        self.builder.store(first, counted);
+        let hash_at = field(self, first, 8);
+        self.builder.store(hash_at, i64_ty.const_zero());
+        let fast_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done);
+
+        self.builder.position_at_end(slow);
+        let (result, moved) = self.compile_string_append(parts, slot, expected);
+        let slow_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done);
+
+        self.builder.position_at_end(done);
+        let out = self.builder.phi(ptr_ty, "append_result");
+        out.add_incoming(&[(&first, fast_end), (&result, slow_end)]);
+        let at = self.builder.phi(ptr_ty, "append_moved");
+        at.add_incoming(&[(&first, fast_end), (&moved, slow_end)]);
+        (out.as_basic_value(), at.as_basic_value())
+    }
+
+    /// Release a string that was just appended to: it is usually still held afterwards, so the
+    /// count of a plain string with other references is dropped here.
+    pub(crate) fn release_appended_string(&mut self, val: PointerValue<'ctx>, ty: &Type, repr: &Repr) {
+        let i32_ty = self.context.i32_type();
+        let function = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let drop = self.context.append_basic_block(function, "append_drop");
+        let call = self.context.append_basic_block(function, "append_release");
+        let done = self.context.append_basic_block(function, "append_released");
+        let null = self.builder.build_is_null(val, "append_null").unwrap();
+        let counted = self.context.append_basic_block(function, "append_counted");
+        self.builder.conditional_branch(null, done, counted);
+        self.builder.position_at_end(counted);
+        let count = self.builder.load(i32_ty, val, "append_rc").into_int_value();
+        // Signed: shared and frozen counts are negative.
+        let kept = self.builder.int_compare(IntPredicate::SGT, count, i32_ty.const_int(1, false), "append_kept");
+        self.builder.conditional_branch(kept, drop, call);
+        self.builder.position_at_end(drop);
+        let less = self.builder.int_sub(count, i32_ty.const_int(1, false), "append_less");
+        self.builder.store(val, less);
+        self.builder.unconditional_branch(done);
+        self.builder.position_at_end(call);
+        self.emit_release_repr(val.into(), ty, repr);
+        self.builder.unconditional_branch(done);
+        self.builder.position_at_end(done);
+    }
+
+    /// Release the value a store overwrites. `appended` says the new value is an append's result,
+    /// which is usually the old string itself.
+    pub(crate) fn release_overwritten(&mut self, old: BasicValueEnum<'ctx>, ty: &Type, appended: bool, repr: &Repr) {
+        if appended && matches!(ty, Type::Str | Type::StrLit(_)) && old.is_pointer_value() {
+            self.release_appended_string(old.into_pointer_value(), ty, repr);
+        } else {
+            self.emit_release(old, ty);
+        }
     }
 
     /// The `lin_string_append` call for a planned build. `slot` is the address of the variable being

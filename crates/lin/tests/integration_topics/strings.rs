@@ -1842,3 +1842,224 @@ show("${{"ab".repeat(40)}}é")
         .collect();
     assert_eq!(run(&source), expected);
 }
+
+/// A `range` loop that reads a string by its own element is run without per-read tests where the
+/// range is inside an all-ASCII string; every other string and range answers as the tested read does.
+#[test]
+fn test_string_reads_in_a_range_loop() {
+    let output = run(r#"import { print } from "std/io"
+import { charCode, at } from "std/string"
+import { range, for, reduce, filter, map } from "std/iter"
+import { length } from "std/array"
+
+val sum = (s: String, from: Int32, to: Int32): Int32 =>
+  return range(from, to).reduce(0, (a, i) => a * 3 % 10000 + s.charCode(i))
+
+val text = (s: String): String =>
+  var out = ""
+  range(0, s.length()).for(i => if s.at(i) != "," then out = "${out}${s.at(i)}")
+  return out
+
+val growing = (): String =>
+  var s = "ab"
+  var out = ""
+  range(0, 5).for(i =>
+    out = "${out}${s.charCode(i)};"
+    s = "${s}c"
+  )
+  return out
+
+val long = range(0, 100).reduce("", (a, i) => "${a}x,")
+print("${sum("abc", 0, 3)} ${sum("abc", 0, 5)} ${sum("abc", -2, 2)} ${sum("abc", 2, 1)}")
+print("${sum("héllo", 0, 5)} ${sum("", 0, 2)} ${sum(long, 0, 200)} ${sum(long, 10, 12)}")
+print("${text("a,b,c")} ${text("é,€,😀")} ${text(long).length()}")
+print(growing())
+print("${range(0, 5).filter(i => "a-b-c".at(i) == "-").map(i => i * 10).reduce(0, (a, v) => a + v)}")
+"#);
+    assert_eq!(output, ["1266 1390 3926 0", "6122 -4 2000 404", "abc é€😀 100", "97;98;99;99;99;", "40"]);
+}
+
+/// The test before a `range` loop reads the string, so it may only name a variable stored as a
+/// `String`: one narrowed inside the callback can hold anything before the loop.
+#[test]
+fn test_string_reads_narrowed_inside_the_loop() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, reduce, for, map, filter } from "std/iter"
+val nul = (s: String | Null, n: Int32): Int32 =>
+  return range(0, n).reduce(0, (acc, i) => if s != null then acc + s.charCode(i) else acc + 1)
+val other = (s: String | Int32, n: Int32): Int32 =>
+  return range(0, n).reduce(0, (acc, i) => if s is String then acc + s.charCode(i) else acc + 1)
+print(toString(nul("abc", 3)))
+print(toString(nul(null, 5)))
+print(toString(other("abc", 3)))
+print(toString(other(7, 5)))
+"#);
+    assert_eq!(output, ["294", "5", "294", "5"]);
+}
+
+/// The same for a captured union, a string bound in the callback and a `match` arm.
+#[test]
+fn test_string_reads_of_captured_and_callback_bound_strings() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, reduce, for, map, filter } from "std/iter"
+val run = (s: String | Null, t: String | Int32, n: Int32): Null =>
+  val inner = () => range(0, n).reduce(0, (acc, i) => if s != null then acc + s.charCode(i) else acc + 1)
+  print(toString(inner()))
+  range(0, n).for(i =>
+    if t is String then print(t.at(i))
+  )
+  val joined = range(0, n).reduce("", (acc, i) =>
+    val u = s ?? "xyz"
+    return "${acc}${u.charCode(i)};"
+  )
+  print(joined)
+  val matched = range(0, n).reduce(0, (acc, i) =>
+    match t
+      is String => acc + t.charCode(i)
+      else => acc + 1
+  )
+  print(toString(matched))
+run("abc", "de", 3)
+run(null, 4, 3)
+"#);
+    assert_eq!(output, ["294", "d", "e", "97;98;99;", "200", "3", "120;121;122;", "3"]);
+}
+
+/// The same for a module-level `String | Null`.
+#[test]
+fn test_string_reads_of_a_global_union() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, reduce, for, map, filter } from "std/iter"
+val mk = (x: Int32): String | Null => if x > 0 then "hello" else null
+val g: String | Null = mk(0)
+val h: String | Null = mk(1)
+val f = (n: Int32): Int32 =>
+  return range(0, n).reduce(0, (acc, i) => if g != null then acc + g.charCode(i) else acc + 1)
+val k = (n: Int32): Int32 =>
+  return range(0, n).reduce(0, (acc, i) => if h != null then acc + h.charCode(i) else acc + 1)
+print(toString(f(5)))
+print(toString(k(5)))
+"#);
+    assert_eq!(output, ["5", "532"]);
+}
+
+/// A function run by a `val`'s own initialiser loops over nothing and must not look at it.
+#[test]
+fn test_empty_range_reads_no_uninitialised_string() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, reduce, for, map, filter } from "std/iter"
+val late: String = build(0)
+val build = (n: Int32): String =>
+  val seen = range(0, n).reduce(0, (acc, i) => acc + late.charCode(i))
+  return "abc${seen}"
+print(late)
+"#);
+    assert_eq!(output, ["abc0"]);
+}
+
+/// An accumulator read by the element is a different string at each step.
+#[test]
+fn test_string_reads_of_an_accumulator() {
+    let output = run(r#"import { print } from "std/io"
+import { toString, charCode, at } from "std/string"
+import { range, reduce, for, map, filter } from "std/iter"
+val run = (n: Int32): Null =>
+  val folded = range(0, n).reduce("abc", (s, i) => "${s}${s.charCode(i)}")
+  print(folded)
+  val xs = range(0, n).filter(i => "a-b".at(i) == "-").map(i => i + 1)
+  print(toString(xs))
+run(3)
+"#);
+    assert_eq!(output, ["abc979899", "[2]"]);
+}
+
+/// The inline append writes into the room it computes from the length, so pieces of every width are
+/// appended across many size classes, with other strings allocated beside them and aliases kept.
+#[test]
+fn test_appending_pieces_of_every_width_across_size_classes() {
+    let src = r#"import { print } from "std/io"
+import { substring, join } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length } from "std/array"
+
+val letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+val piece = (i: Int32): String => letters.substring(0, (i * 7) % 41)
+
+val pieces: String[] = []
+val kept: String[] = []
+var s = ""
+var t = "-"
+range(0, 30000).for(i =>
+  val p = piece(i)
+  pieces.push(p)
+  s = "${s}${p}"
+  t = "${t}${p}|${p}"
+  if i % 997 == 0 then
+    kept.push(s)
+    s = "${s}"
+  if i % 4999 == 0 then t = "-"
+)
+print(s == pieces.join(""))
+print(s.length())
+print(t.length())
+print(kept.map(k => k.length()))
+val last = kept[kept.length() - 1]
+print(s.substring(0, last.length()) == last)
+"#;
+    let out = run(src);
+    assert_eq!(out[0], "true");
+    assert_eq!(out[4], "true");
+    run_asan_case(src, true, true);
+}
+
+const STRING_EQUALITY: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, map, range } from "std/iter"
+import { join } from "std/string"
+
+val eq = (a: String, b: String) => "${a == b}${a != b}"
+
+val show = (n: Int32) =>
+  val pairs = [
+    ["", ""], ["", "a"], ["a", ""], ["ab", "ab"], ["ab", "abc"], ["ab", "ac"], ["abc", "xbc"],
+    ["a string well over sixteen bytes", "a string well over sixteen bytes"],
+    ["é日", "é日"], ["é日", "é月"]
+  ]
+  return pairs.map(p => eq("${p[0]}${n}", "${p[1]}${n}")).join(" ")
+
+print(show(1))
+val same = "s${1}"
+print(eq(same, same))
+val maybe = (i: Int32): String | Null => if i == 0 then null else "x${i}"
+range(0, 2).for(i =>
+  val a = maybe(i)
+  val b = maybe(i + 1)
+  print("${a == b} ${a == "x1"} ${a != null}"))
+"#;
+
+/// `==` and `!=` on strings through each way the inline comparison can end, a `String | Null` included.
+#[test]
+fn test_string_equality_at_every_exit() {
+    let t = "truefalse";
+    let f = "falsetrue";
+    let want = vec![
+        [t, f, f, t, f, f, f, t, t, f].join(" "),
+        t.to_string(),
+        "false false false".to_string(),
+        "false true true".to_string(),
+    ];
+    assert_eq!(run(STRING_EQUALITY), want);
+    if let Some(out) = run_asan_case_full(STRING_EQUALITY, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+    // Each constant answer has a branch of its own, rather than being folded into one flag.
+    let ir = build_ir(r#"import { print } from "std/io"
+val eq = (a: String, b: String) => a == b
+print(eq("a", "b"))
+"#);
+    assert!(ir.contains("seq_some:") && !ir.contains("seq_haslast"), "{ir}");
+}

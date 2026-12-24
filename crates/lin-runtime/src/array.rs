@@ -502,8 +502,24 @@ pub unsafe extern "C-unwind" fn lin_list_move_last(arr: *mut LinArray, at: i64) 
         (*arr).front -= size as u32;
         (*arr).cap += 1;
     } else {
-        std::slice::from_raw_parts_mut(data.add(at * size), (len - at) * size).rotate_right(size);
+        match size {
+            1 => insert_last::<u8>(data, at, len),
+            2 => insert_last::<u16>(data, at, len),
+            4 => insert_last::<u32>(data, at, len),
+            8 => insert_last::<u64>(data, at, len),
+            16 => insert_last::<[u64; 2]>(data, at, len),
+            _ => std::slice::from_raw_parts_mut(data.add(at * size), (len - at) * size).rotate_right(size),
+        }
     }
+}
+
+/// Move slot `len - 1` of the slots at `data` to `at`, shifting those from there up one.
+#[inline(always)]
+unsafe fn insert_last<T>(data: *mut u8, at: usize, len: usize) {
+    let slots = data as *mut T;
+    let item = slots.add(len - 1).read();
+    std::ptr::copy(slots.add(at), slots.add(at + 1), len - 1 - at);
+    slots.add(at).write(item);
 }
 
 /// `take`, `drop` or `slice` (`kind`, as [`range_bounds`] numbers them) of `arr`: `arr` itself, cut
@@ -3276,40 +3292,42 @@ pub(crate) unsafe fn array_elem_as_tagged(arr: *const LinArray, i: usize) -> cra
 /// payload `!=` would compare heap elements by POINTER — wrong for distinct-but-equal values.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_eq(a: *const LinArray, b: *const LinArray) -> u8 {
-    if a == b { return 1; }
-    if a.is_null() || b.is_null() { return 0; }
-    let len = (*a).len;
-    if len != (*b).len { return 0; }
-    let a_sealed = (*a).elem_tag == SEALED_ARRAY_TAG || (*a).elem_tag == SEALED_PTR_ARRAY_TAG;
-    let b_sealed = (*b).elem_tag == SEALED_ARRAY_TAG || (*b).elem_tag == SEALED_PTR_ARRAY_TAG;
-    if a_sealed || b_sealed {
-        // For sealed arrays (0xFE/0xFD), `array_elem_as_tagged` returns TAG_NULL for unknown tags.
-        // Use `lin_array_get_tagged` instead — it materializes sealed elements to owned LinMap boxes,
-        // so `lin_tagged_eq` can do a deep structural compare. Release both boxes after each compare.
+    crate::deep::walk_into(a as usize, b as usize, || {
+        if a == b { return 1; }
+        if a.is_null() || b.is_null() { return 0; }
+        let len = (*a).len;
+        if len != (*b).len { return 0; }
+        let a_sealed = (*a).elem_tag == SEALED_ARRAY_TAG || (*a).elem_tag == SEALED_PTR_ARRAY_TAG;
+        let b_sealed = (*b).elem_tag == SEALED_ARRAY_TAG || (*b).elem_tag == SEALED_PTR_ARRAY_TAG;
+        if a_sealed || b_sealed {
+            // For sealed arrays (0xFE/0xFD), `array_elem_as_tagged` returns TAG_NULL for unknown tags.
+            // Use `lin_array_get_tagged` instead — it materializes sealed elements to owned LinMap boxes,
+            // so `lin_tagged_eq` can do a deep structural compare. Release both boxes after each compare.
+            for i in 0..len as usize {
+                let ae = lin_array_get_tagged(a, i as i64);
+                let be = lin_array_get_tagged(b, i as i64);
+                let eq = crate::tagged::lin_tagged_eq(ae as *const u8, be as *const u8);
+                crate::tagged::lin_tagged_release(ae as *mut u8);
+                crate::tagged::lin_tagged_release(be as *mut u8);
+                if eq == 0 { return 0; }
+            }
+            return 1;
+        }
+        // Compare element-by-element via `lin_tagged_eq` uniformly (handles flat and tagged,
+        // scalars by value, heap elements deeply); the per-element TaggedVal copy is cheap and
+        // avoids reading a flat scalar buffer with the 16-byte tagged stride.
         for i in 0..len as usize {
-            let ae = lin_array_get_tagged(a, i as i64);
-            let be = lin_array_get_tagged(b, i as i64);
-            let eq = crate::tagged::lin_tagged_eq(ae as *const u8, be as *const u8);
-            crate::tagged::lin_tagged_release(ae as *mut u8);
-            crate::tagged::lin_tagged_release(be as *mut u8);
-            if eq == 0 { return 0; }
+            let ae = array_elem_as_tagged(a, i);
+            let be = array_elem_as_tagged(b, i);
+            if crate::tagged::lin_tagged_eq(
+                &ae as *const crate::tagged::TaggedVal as *const u8,
+                &be as *const crate::tagged::TaggedVal as *const u8,
+            ) == 0 {
+                return 0;
+            }
         }
-        return 1;
-    }
-    // Compare element-by-element via `lin_tagged_eq` uniformly (handles flat and tagged,
-    // scalars by value, heap elements deeply); the per-element TaggedVal copy is cheap and
-    // avoids reading a flat scalar buffer with the 16-byte tagged stride.
-    for i in 0..len as usize {
-        let ae = array_elem_as_tagged(a, i);
-        let be = array_elem_as_tagged(b, i);
-        if crate::tagged::lin_tagged_eq(
-            &ae as *const crate::tagged::TaggedVal as *const u8,
-            &be as *const crate::tagged::TaggedVal as *const u8,
-        ) == 0 {
-            return 0;
-        }
-    }
-    1
+        1
+    })
 }
 
 /// Flat i32 array equality.
