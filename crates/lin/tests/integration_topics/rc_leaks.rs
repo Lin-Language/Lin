@@ -12537,3 +12537,35 @@ fn test_converting_a_record_that_holds_a_list_does_not_leak() {
         );
     }
 }
+
+// A record holding a list passed where the list's elements are a union converts the list, which leaked.
+#[test]
+fn test_passing_a_record_with_a_list_at_a_wider_element_type_does_not_leak() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+import {{ length }} from "std/array"
+type A = {{ "n": Int32, "xs": Int32[], "names": String[] }}
+type B = {{ "n": Int32 | String, "xs": (Int32 | String)[], "names": String[] }}
+type R = {{ "rows": {{ "k": String, "v": Int32 }}[] }}
+type S = {{ "rows": {{ "k": String, "v": Int32 | Null }}[] }}
+val mk = (i: Int32): A => {{ "n": i, "xs": [i, i + 1], "names": ["name number ${{i}}"] }}
+val show = (b: B): String => "${{b["n"]}} ${{b["xs"]}} ${{b["names"]}} ${{b["xs"].length()}}"
+val ss = (s: S): String => "${{s["rows"]}} ${{s["rows"].length()}}"
+range(0, {n}).for(i =>
+  val a = mk(i)
+  print(show(a))
+  print(show(a))
+  print(a)
+  val r: R = {{ "rows": [{{ "k": "key text ${{i}}", "v": i }}] }}
+  print(ss(r))
+  print(r)
+)
+"#
+            )
+        },
+        "record_list_field_at_union_element",
+    );
+}
