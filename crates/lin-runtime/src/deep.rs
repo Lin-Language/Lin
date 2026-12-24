@@ -273,6 +273,38 @@ pub(crate) unsafe fn open(value: usize, to: usize) -> Option<Open> {
     (*walk).open.insert((value, to)).then_some(Open(Some((value, to))))
 }
 
+/// The walks over a value, as the second half of the key [`walk_into`] notes. A comparison notes the two
+/// values it is in instead, and a conversion the value and the descriptor it converts to.
+pub(crate) const PRINT: usize = 1;
+pub(crate) const JSON: usize = 2;
+pub(crate) const HASH: usize = 3;
+/// Marks the second value of a comparison that reads copies of the two values, so that it is not
+/// taken for the comparison of those copies.
+pub(crate) const BY_COPY: usize = 1;
+
+/// Run one level of a walk that reads the container at `value`, with `with` naming the walk. A walk
+/// that is already in the container faults: a value that contains itself has no end.
+#[inline(always)]
+pub(crate) unsafe fn walk_into<R>(value: usize, with: usize, level: impl FnOnce() -> R) -> R {
+    walk(|| {
+        let Some(_open) = open(value, with) else { endless(with) };
+        level()
+    })
+}
+
+#[cold]
+#[inline(never)]
+fn endless(with: usize) -> ! {
+    let done = match with {
+        PRINT => "printed",
+        JSON => "converted to JSON",
+        _ => "compared",
+    };
+    let mut message = String::from("Runtime error: a value that contains itself cannot be ");
+    message.push_str(done);
+    crate::fault::runtime_fault(&message)
+}
+
 /// Take `value` to pass the check at `to` made in `mode`: `None` when it is taken so already, else the mark that
 /// [`forget_since`] returns to should the check fail.
 pub(crate) unsafe fn meet(value: *const TaggedVal, to: usize, mode: u8) -> Option<usize> {

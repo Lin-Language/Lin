@@ -3817,3 +3817,57 @@ print(trim("  hi "))
     assert!(!defines("std_string_split("));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_printing_or_comparing_a_value_that_contains_itself_faults() {
+    let rings = [
+        "val v: AnyVal = { \"c\": null }\nv[\"c\"] = [v]\n",
+        "type N = { \"c\": N[] | Null }\nval v: N = { \"c\": null }\nv[\"c\"] = [v]\n",
+        "type N = { \"n\": N | Null, \"k\": Int32 }\nval v: N = { \"n\": null, \"k\": 1 }\nv[\"n\"] = v\n",
+        "type N = { \"m\": { String: N } }\nval v: N = { \"m\": {} }\nv[\"m\"][\"x\"] = v\n",
+        "type L = { \"type\": \"l\" }\ntype P = { \"type\": \"p\", \"n\": T | Null }\ntype T = L | P\nval v: P = { \"type\": \"p\", \"n\": null }\nv[\"n\"] = v\n",
+    ];
+    let uses = [
+        ("print(v)", "cannot be printed"),
+        ("print(\"${v}\")", "cannot be printed"),
+        ("print(toString(v))", "cannot be printed"),
+        ("print(toJson(v))", "cannot be converted to JSON"),
+        ("print([v, v].unique().length())", "cannot be compared"),
+    ];
+    for ring in rings {
+        for (use_, message) in uses {
+            let err = run_expect_err(&format!(
+                "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nimport {{ toJson }} from \"std/json\"\nimport {{ unique, length }} from \"std/array\"\n{ring}{use_}\n"
+            ));
+            assert!(err.contains("a value that contains itself") && err.contains(message), "{ring}{use_}: {err}");
+        }
+        let second = ring.lines().filter(|l| !l.starts_with("type")).map(|l| l.replace("val v", "val w").replace("v[", "w[").replace("= v\n", "= w\n").replace("= v", "= w").replace("[v]", "[w]")).collect::<Vec<_>>().join("\n");
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{ring}{second}\nprint(v == w)\n"));
+        assert!(err.contains("a value that contains itself cannot be compared"), "{ring}: {err}");
+    }
+}
+
+#[test]
+fn test_a_value_shared_twice_or_very_deep_still_prints_and_compares() {
+    let out = run(r#"
+import { print } from "std/io"
+import { toJson } from "std/json"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+val leaf: AnyVal = [1]
+val pair: AnyVal = [leaf, leaf]
+print(pair)
+print(toJson(pair))
+print(pair == [[1], [1]])
+var a: AnyVal = [1]
+var b: AnyVal = [1]
+range(0, 200000).for(i =>
+  a = [a]
+  b = [b]
+)
+print("${a}".length() > 400000)
+print(toJson(a).length() > 400000)
+print(a == b)
+"#);
+    assert_eq!(out, vec!["[[1], [1]]", "[[1],[1]]", "true", "true", "true", "true"]);
+}

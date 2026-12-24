@@ -2322,56 +2322,58 @@ pub unsafe extern "C" fn lin_to_map_view(p: *const u8) -> *mut LinMap {
 /// Structural, order-independent equality of two maps.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -> u8 {
-    if a == b { return 1; }
-    if a.is_null() || b.is_null() { return 0; }
-    // Dense and SwissTable maps with same key_kind=DENSE are treated equally by content.
-    // Mixed key-kinds (DENSE vs INT) should still compare equal if content matches.
-    if (*a).len != (*b).len { return 0; }
-    if (*a).len > 0 && map_is_int_keyed(a) != map_is_int_keyed(b) { return 0; }
-    // Dense path: iterate via order list, check each key in b.
-    if (*a).key_kind == KEY_KIND_DENSE || (*b).key_kind == KEY_KIND_DENSE {
-        // Walk a's entries, look up in b.
-        let len = (*a).len as usize;
-        if len == 0 { return 1; }
-        if (*a).order.is_null() { return 1; }
-        for i in 0..len {
-            let key = *(*a).order.add(i);
-            let ap = lin_map_get_int(a, key as i64);
-            if ap.is_null() { return 0; }
-            let av = *ap;
-            // Get value from b (supports both key_kind).
-            let bval = lin_map_get_int(b, key as i64);
+    crate::deep::walk_into(a as usize, b as usize, || {
+        if a == b { return 1; }
+        if a.is_null() || b.is_null() { return 0; }
+        // Dense and SwissTable maps with same key_kind=DENSE are treated equally by content.
+        // Mixed key-kinds (DENSE vs INT) should still compare equal if content matches.
+        if (*a).len != (*b).len { return 0; }
+        if (*a).len > 0 && map_is_int_keyed(a) != map_is_int_keyed(b) { return 0; }
+        // Dense path: iterate via order list, check each key in b.
+        if (*a).key_kind == KEY_KIND_DENSE || (*b).key_kind == KEY_KIND_DENSE {
+            // Walk a's entries, look up in b.
+            let len = (*a).len as usize;
+            if len == 0 { return 1; }
+            if (*a).order.is_null() { return 1; }
+            for i in 0..len {
+                let key = *(*a).order.add(i);
+                let ap = lin_map_get_int(a, key as i64);
+                if ap.is_null() { return 0; }
+                let av = *ap;
+                // Get value from b (supports both key_kind).
+                let bval = lin_map_get_int(b, key as i64);
+                if bval.is_null() { return 0; }
+                let av_ptr = &av as *const TaggedVal as *const u8;
+                if crate::tagged::lin_tagged_eq(av_ptr, bval as *const u8) == 0 {
+                    return 0;
+                }
+            }
+            return 1;
+        }
+        if (*a).ctrl.is_null() { return 1; } // len matched and a is empty → equal
+        let cap = (*a).cap as usize;
+        let is_int = (*a).key_kind == KEY_KIND_INT;
+        let vk = (*a).value_kind;
+        let stride = slot_stride(vk);
+        let ctrl = (*a).ctrl;
+        let base = (*a).slots;
+        for i in 0..cap {
+            if *ctrl.add(i) == CTRL_EMPTY { continue; }
+            let slot = slot_at(base, i, stride);
+            let av = slot_value_owned(slot, vk);
+            let bval = if is_int {
+                lin_map_get_int(b, slot_key(slot) as i64)
+            } else {
+                lin_map_get(b, slot_key(slot) as *const LinString)
+            };
             if bval.is_null() { return 0; }
             let av_ptr = &av as *const TaggedVal as *const u8;
             if crate::tagged::lin_tagged_eq(av_ptr, bval as *const u8) == 0 {
                 return 0;
             }
         }
-        return 1;
-    }
-    if (*a).ctrl.is_null() { return 1; } // len matched and a is empty → equal
-    let cap = (*a).cap as usize;
-    let is_int = (*a).key_kind == KEY_KIND_INT;
-    let vk = (*a).value_kind;
-    let stride = slot_stride(vk);
-    let ctrl = (*a).ctrl;
-    let base = (*a).slots;
-    for i in 0..cap {
-        if *ctrl.add(i) == CTRL_EMPTY { continue; }
-        let slot = slot_at(base, i, stride);
-        let av = slot_value_owned(slot, vk);
-        let bval = if is_int {
-            lin_map_get_int(b, slot_key(slot) as i64)
-        } else {
-            lin_map_get(b, slot_key(slot) as *const LinString)
-        };
-        if bval.is_null() { return 0; }
-        let av_ptr = &av as *const TaggedVal as *const u8;
-        if crate::tagged::lin_tagged_eq(av_ptr, bval as *const u8) == 0 {
-            return 0;
-        }
-    }
-    1
+        1
+    })
 }
 
 /// Merge `src` into `dst` (object spread). Iterates in insertion order.

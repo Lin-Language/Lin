@@ -1714,7 +1714,7 @@ pub(crate) unsafe fn fields_eq_with_desc(da: *const u8, a: *const u8, b: *const 
                 if pa.is_null() || pb.is_null() {
                     Some(pa.is_null() && pb.is_null())
                 } else {
-                    records_eq_same_layout(pa, pb)
+                    crate::deep::walk_into(pa as usize, pb as usize, || records_eq_same_layout(pa, pb))
                 }
             }
             _ => None,
@@ -1778,7 +1778,8 @@ pub(crate) unsafe fn fields_hash_with_desc(desc: *const u8, rec: *const u8) -> O
                 if p.is_null() {
                     Some(hash_mix(acc, 0x27d4_eb2f))
                 } else {
-                    record_hash_same_layout(p).map(|n| hash_mix(acc, n))
+                    crate::deep::walk_into(p as usize, crate::deep::HASH, || record_hash_same_layout(p))
+                        .map(|n| hash_mix(acc, n))
                 }
             }
             _ => None,
