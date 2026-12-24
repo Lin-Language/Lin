@@ -12922,3 +12922,34 @@ print("done ${xs[0]}")
         "sort_fault",
     );
 }
+
+/// A fold takes a reference of its own to a seed the function goes on using.
+#[test]
+fn test_a_fold_leaves_the_seed_it_starts_from() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce } from "std/iter"
+type R = { "n": Int64, "name": String }
+val go = (): Null =>
+  var v0: R = { "n": 0, "name": "s ${1}" }
+  v0 = { ...v0, "n": v0["n"] + 1 }
+  val v1 = range(0, 1).reduce(v0, (acc: R, t): R => { ...acc, "n": acc["n"] + 1 })
+  print("${v0} ${v1}")
+go()
+"#;
+    let expected = vec![r#"{"n": 1, "name": "s 1"} {"n": 2, "name": "s 1"}"#];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// The same for every shape of accumulator and seed, also under AddressSanitizer with leak detection.
+#[test]
+fn test_fold_seeds_of_every_shape_survive_the_fold() {
+    let src = include_str!("../reduce_seed/reduce-seed.test.lin");
+    let out = run(src);
+    assert!(out.iter().any(|l| l.contains("8 passed")), "{out:?}");
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert!(out.iter().any(|l| l.contains("8 passed")), "{out:?}");
+    }
+}
