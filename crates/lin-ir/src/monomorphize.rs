@@ -226,9 +226,11 @@ pub(crate) fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
                 Type::Union(flat)
             }
         }
-        Type::Object { fields, sealed, .. } => {
+        Type::Object { fields, sealed, name } => {
             let substituted: indexmap::IndexMap<String, Type> =
                 fields.iter().map(|(k, v)| (k.clone(), subst_type(v, subs))).collect();
+            // A record the substitution leaves alone is still the declared one.
+            let name = if substituted == *fields { name.clone() } else { None };
             // A literal type left unsealed because a field was a hidden record parameter is the packed
             // record once the parameter has its instance.
             let hidden = |f: &Type| match f {
@@ -238,7 +240,7 @@ pub(crate) fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
             if !*sealed && fields.values().any(hidden) {
                 Type::object_sealing(substituted)
             } else {
-                Type::Object { fields: substituted, sealed: *sealed, name: None }
+                Type::Object { fields: substituted, sealed: *sealed, name }
             }
         }
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
@@ -333,11 +335,12 @@ fn erase_nonconcrete_typevars(ty: &Type) -> Type {
             Type::FixedArray(ts.iter().map(erase_nonconcrete_typevars).collect())
         }
         Type::Union(ts) => Type::Union(ts.iter().map(erase_nonconcrete_typevars).collect()),
-        Type::Object { fields, sealed, .. } => Type::Object {
-            fields: fields.iter().map(|(k, v)| (k.clone(), erase_nonconcrete_typevars(v))).collect(),
-            sealed: *sealed,
-            name: None,
-        },
+        Type::Object { fields, sealed, name } => {
+            let erased: indexmap::IndexMap<String, Type> =
+                fields.iter().map(|(k, v)| (k.clone(), erase_nonconcrete_typevars(v))).collect();
+            let name = if erased == *fields { name.clone() } else { None };
+            Type::Object { fields: erased, sealed: *sealed, name }
+        }
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
             params: params.iter().map(erase_nonconcrete_typevars).collect(),
             ret: Box::new(erase_nonconcrete_typevars(ret)),

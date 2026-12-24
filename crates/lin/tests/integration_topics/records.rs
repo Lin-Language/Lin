@@ -15523,3 +15523,68 @@ main()
     );
     assert_eq!(out, ["311"]);
 }
+
+/// A record stored into a recursive type is that record, whichever type is declared first: a write
+/// through either name is seen through the other.
+#[test]
+fn test_a_record_stored_into_a_mutually_recursive_type_is_shared() {
+    // The slot, its empty value, the record wrapped for it, the read and the test on what was read.
+    let slots = [
+        ("B | Null", "null", "v", "h[\"c\"]", "got != null"),
+        ("B", "spare", "v", "h[\"c\"]", "true"),
+        ("B[]", "[]", "[v]", "h[\"c\"][0]", "true"),
+        ("(B | Null)[]", "[]", "[v]", "h[\"c\"][0]", "got != null"),
+        ("{ String: B }", "{}", "{ \"k\": v }", "h[\"c\"][\"k\"]", "got != null"),
+        ("B | String", "\"t\"", "v", "h[\"c\"]", "got is B"),
+    ];
+    let a = |slot: &str| format!("type A = {{ \"n\": Int32, \"c\": {slot} }}");
+    let b = "type B = { \"n\": Int32, \"back\": A | Null }";
+    for (slot, empty, wrapped, read, guard) in slots {
+        for decls in [format!("{}\n{b}", a(slot)), format!("{b}\n{}", a(slot))] {
+            for make in [
+                format!("val h: A = {{ \"n\": 0, \"c\": {wrapped} }}"),
+                format!("val h: A = {{ \"n\": 0, \"c\": {empty} }}\nh[\"c\"] = {wrapped}"),
+                format!("val h: A = {{ \"n\": 0, \"c\": idg({wrapped}) }}"),
+            ] {
+                // A generic call in a `(B | Null)[]` slot is refused: the list is typed `B[]`.
+                if slot == "(B | Null)[]" && make.contains("idg(") {
+                    continue;
+                }
+                let make = make.replace("h[\"c\"] = { \"k\": v }", "h[\"c\"][\"k\"] = v");
+                let src = format!(
+                    "import {{ print }} from \"std/io\"\n{decls}\nval idg = <T>(x: T): T => x\nval spare: B = {{ \"n\": 9, \"back\": null }}\nval v: B = {{ \"n\": 1, \"back\": null }}\n{make}\nval check = (): Null =>\n  v[\"n\"] = 2\n  val got = {read}\n  if {guard} then\n    print(got[\"n\"])\n    got[\"n\"] = 3\n  print(v[\"n\"])\n  return null\ncheck()\n"
+                );
+                assert_eq!(run(&src), ["2", "3"], "{src}");
+            }
+        }
+    }
+}
+
+/// The same for types imported from another module.
+#[test]
+fn test_a_record_stored_into_an_imported_recursive_type_is_shared() {
+    let dir = std::env::temp_dir().join(format!("lin_recursive_imported_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.lin"),
+        "export type A = { \"n\": Int32, \"c\": B | Null }\nexport type B = { \"n\": Int32, \"c\": A[] }\n",
+    )
+    .unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ A, B }} from "{}/lib"
+val v: B = {{ "n": 1, "c": [] }}
+val h: A = {{ "n": 0, "c": v }}
+val w: A = {{ "n": 4, "c": null }}
+val k: B = {{ "n": 5, "c": [w] }}
+v["n"] = 2
+w["n"] = 8
+val got = h["c"]
+if got != null then print(got["n"])
+print(k["c"][0]["n"])
+"#,
+        dir.to_str().unwrap()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out, ["2", "8"]);
+}
