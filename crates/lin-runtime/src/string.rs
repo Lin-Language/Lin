@@ -2647,12 +2647,7 @@ fn push_display_float_plain(out: &mut String, f: f64) {
 /// Display float formatting for a flat scalar-array element: integral magnitudes < 1e15 render
 /// with a trailing `.1` decimal; everything else plain `{}`.
 fn push_display_float_dot1(out: &mut String, f: f64) {
-    use std::fmt::Write as _;
-    if f.fract() == 0.0 && f.abs() < 1e15 {
-        let _ = write!(out, "{:.1}", f);
-    } else {
-        let _ = write!(out, "{}", f);
-    }
+    fmt_f64_into(out, f);
 }
 
 unsafe fn push_display_value(out: &mut String, tagged: *const TaggedVal) {
@@ -3186,14 +3181,10 @@ unsafe fn push_json_value(out: &mut String, tagged: *const TaggedVal) {
 /// Emit a finite float as a JSON number; non-finite (NaN/Inf) becomes `null` (matches
 /// JSON.stringify, since JSON has no representation for them).
 fn push_json_float(out: &mut String, f: f64) {
-    use std::fmt::Write as _;
     if !f.is_finite() {
         out.push_str("null");
-    } else if f.fract() == 0.0 && f.abs() < 1e15 {
-        // Append directly into `out` — no intermediate String.
-        let _ = write!(out, "{:.1}", f);
     } else {
-        let _ = write!(out, "{}", f);
+        fmt_f64_into(out, f);
     }
 }
 
@@ -3722,6 +3713,17 @@ mod build_parts_tests {
 
     fn reference_f64(f: f64) -> String {
         if f.fract() == 0.0 && f.abs() < 1e15 { format!("{:.1}", f) } else { format!("{}", f) }
+    }
+
+    #[test]
+    fn integral_floats_match_the_one_decimal_form() {
+        let edges = [0.0, -0.0, 1.0, -1.0, 250.0, 999_999_999_999_999.0, -999_999_999_999_999.0, 1e15, -1e15, 2f64.powi(49)];
+        let spread = (0..20_000i64).map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64) >> (i % 50 + 14)) as f64);
+        for f in edges.into_iter().chain(spread) {
+            let mut out = String::new();
+            push_json_float(&mut out, f);
+            assert_eq!(out, reference_f64(f), "{f:e}");
+        }
     }
 
     unsafe fn build_one(kind: u8, val: u64) -> String {
