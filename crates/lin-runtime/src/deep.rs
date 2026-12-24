@@ -165,6 +165,11 @@ pub(crate) unsafe fn room() -> bool {
     !stack_low()
 }
 
+/// Whether the walk is on a side stack, where the values it is in are noted.
+pub(crate) fn tracking() -> bool {
+    unsafe { (*state()).continued }
+}
+
 /// Run `level` on a side stack.
 #[inline(never)]
 pub(crate) unsafe fn on_new_stack<R>(level: impl FnOnce() -> R) -> R {

@@ -194,7 +194,8 @@ unsafe fn validate_deep(
     if !crate::deep::room() {
         return crate::deep::on_new_stack(|| validate(value, desc, node, path, cx));
     }
-    if tag_payload(value).0 == TAG_SUMNODE {
+    // The first level of a thread comes here to find its stack's bounds, and is not a deep one.
+    if !crate::deep::tracking() || tag_payload(value).0 == TAG_SUMNODE {
         return validate_node(value, desc, node, path, cx);
     }
     let Some(mark) = crate::deep::meet(value as *const TaggedVal, desc.base as usize + node) else {
