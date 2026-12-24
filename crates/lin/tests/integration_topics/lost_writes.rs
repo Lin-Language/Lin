@@ -1225,3 +1225,26 @@ fn a_record_held_as_a_map_is_not_passed_to_a_parameter_that_writes_a_widened_fie
     );
     assert_eq!(run(&reading), vec!["1"]);
 }
+
+#[test]
+fn a_record_held_as_a_map_is_shared_with_a_parameter_only_where_nothing_can_write_it() {
+    let head = "import { print } from \"std/io\"\nimport { for } from \"std/iter\"\ntype D = { \"n\": Int32, \"in\": D[] | Int32 }\ntype W = { \"n\": Int32 | String, \"in\": D[] | Int32 }\nval d: D = { \"n\": 1, \"in\": 1 }\nval write = (x: W): Null => x[\"n\"] = \"text\"";
+    for refused in [
+        "val f = (w: W): Null => write(w)",
+        "val f = (w: W): Null =>\n  val a = if true then w else w\n  a[\"n\"] = \"text\"\n  return null",
+        "val f = (w: W): Null =>\n  val g = (): Null => w[\"n\"] = \"text\"\n  return g()",
+        "val f = (w: W): Null =>\n  val o = { \"x\": w }\n  write(o[\"x\"])\n  return null",
+    ] {
+        let program = format!("{head}\n{refused}\nf(d)\n");
+        let (ok, errors) = check(&program);
+        assert!(!ok && errors.contains("that write would not reach `d`"), "{program}\n{errors}");
+    }
+    // Where the write cannot be traced the callee is handed a copy.
+    for copied in [
+        "val f = (w: W, g: (W) => Null): Null => g(w)\nf(d, write)",
+        "val f = (w: W): Null => [w].for(y => write(y))\nf(d)",
+    ] {
+        let program = format!("{head}\n{copied}\nprint(d[\"n\"] + 1)\n");
+        assert_eq!(run(&program), vec!["2"], "{program}");
+    }
+}
