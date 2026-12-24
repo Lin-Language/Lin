@@ -6936,3 +6936,29 @@ val r = [1, 2].tryMap(x => if x > 5 then { "type": "error", "message": "m" } els
         assert!(err.contains(expected), "{rest}: {err}");
     }
 }
+
+// Each level of nesting is checked once: a factor per level would take hours at this depth, both
+// where the literal fits its member and where it does not.
+#[test]
+fn test_result_literals_nested_through_callbacks_are_checked_once_per_level() {
+    for kids in ["AnyVal", "Int32", "(Node | Int32)[]"] {
+        let mut literal = "a21".to_string();
+        for level in (0..22).rev() {
+            literal = format!("each(xs, a{level} => {{ \"kind\": \"node\", \"kids\": {literal} }})");
+        }
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+type Node = {{ "kind": "node", "kids": {kids} }}
+val each = <T, U>(xs: T[], f: (T) => U | Node): (U | Node)[] =>
+  val out: (U | Node)[] = []
+  return out
+val xs = [1, 2]
+val r = {literal}
+print("ok")
+"#
+        );
+        let started = std::time::Instant::now();
+        assert_eq!(run(&src), vec!["ok"], "kids: {kids}");
+        assert!(started.elapsed().as_secs() < 30, "kids {kids} took {:?}", started.elapsed());
+    }
+}

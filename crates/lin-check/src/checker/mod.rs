@@ -71,7 +71,8 @@ pub struct Checker {
     /// True when compiling an expression that is in tail position of current_function.
     in_tail_position: bool,
     /// What checking the literal data written at a span against a type gave, while the outermost
-    /// literal that several records could be is open, and how many such literals are. Without it
+    /// literal that several records could be is open (or a result literal of literal_tails.rs),
+    /// and how many such literals are. Without it
     /// each level of a nested literal is checked twice or more.
     literal_trials: std::collections::HashMap<(u32, u32, u32, String), Result<TypedExpr, Diagnostic>>,
     literal_trial_depth: usize,
