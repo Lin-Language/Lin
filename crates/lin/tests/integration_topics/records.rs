@@ -16727,3 +16727,45 @@ if first != null then
     assert_eq!(run(&named), vec!["4", r#"[null, {"kids": [null, {"kids": [], "a": 4}], "a": 8}]"#]);
 }
 
+
+/// Records reached through a frozen list, another thread's result, a captured `var`, another spelling of
+/// the type and a union.
+#[test]
+fn test_a_spread_keeps_frozen_shared_and_captured_records() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce, for } from "std/iter"
+import { async, await, frozen } from "std/async"
+
+type R = { "n": Int64, "name": String, "v": Int64 | String }
+type Same = { "v": String | Int64, "name": String, "n": Int64 }
+
+val make = (): R => { "n": 1, "name": "r ${1}", "v": "v ${2}" }
+
+val cold: R[] = frozen([make()])
+val bump = (): Null =>
+  var c: R = cold[0]
+  range(0, 3).for(i => c = { ...c, "n": c["n"] + 1 })
+  print("${c["n"]} ${cold[0]["n"]}")
+bump()
+
+val got = await(async(() => make()))
+val received: R = if got is R then got else make()
+var mine: R = received
+range(0, 3).for(i => mine = { ...mine, "n": mine["n"] + 1 })
+print("${received["n"]} ${received["name"]} ${mine["n"]}")
+
+val counted = (): Null =>
+  var total: R = make()
+  val read = (): String => "${total["n"]} ${total["v"]}"
+  range(0, 3).for(i => total = { ...total, "n": total["n"] + 1, "v": read() })
+  print(read())
+counted()
+
+val spelled = (s: Same): Null =>
+  var cur: R = make()
+  range(0, 3).for(i => cur = { ...s, "n": s["n"] + i, "v": cur["v"] })
+  print("${cur["n"]} ${cur["name"]} ${cur["v"]} ${s["n"]} ${s["v"]}")
+spelled({ "n": 10, "name": "same ${1}", "v": "u ${3}" })
+"#;
+    assert_eq!(run(src), vec!["4 1", "1 r 1 4", "4 3 2 1 v 2", "12 same 1 v 2 10 u 3"]);
+}
