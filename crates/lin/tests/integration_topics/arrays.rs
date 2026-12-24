@@ -12725,3 +12725,46 @@ push(any(inner), 3)
 "#);
     assert!(fault.contains("element type"), "{fault}");
 }
+
+/// Storing a record in a list slot gives the slot its own reference and releases the record it held:
+/// swaps, a slot written with what it already holds, a record still held elsewhere, and a list another
+/// thread has been given.
+#[test]
+fn test_record_stores_into_a_list_keep_each_record_alive_exactly_as_long() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push } from "std/array"
+import { async, await } from "std/async"
+type R = { "n": Int32, "name": String }
+val make = (n: Int32): R => { "n": n, "name": "r${n}" }
+val swap = (xs: R[], i: Int32, j: Int32) =>
+  val t = xs[i]
+  xs[i] = xs[j]
+  xs[j] = t
+val show = (xs: R[]): String => "${xs.map(r => r["name"])}"
+val go = () =>
+  val xs: R[] = range(0, 4).map(i => make(i))
+  val held = xs[1]
+  range(0, 3).for(i => swap(xs, i, i + 1))
+  xs[2] = xs[2]
+  print(show(xs))
+  xs[0] = make(7)
+  xs[1] = make(8)
+  print("${show(xs)} ${held["name"]}")
+  val job = async(() => show(xs))
+  print("${await(job)}")
+  xs[3] = make(9)
+  print(show(xs))
+go()
+"#;
+    let expected = vec![
+        r#"["r1", "r2", "r3", "r0"]"#,
+        r#"["r7", "r8", "r3", "r0"] r1"#,
+        r#"["r7", "r8", "r3", "r0"]"#,
+        r#"["r7", "r8", "r3", "r9"]"#,
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}

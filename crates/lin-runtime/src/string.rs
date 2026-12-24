@@ -1294,6 +1294,15 @@ unsafe fn byte_slice_alloc(s: *const LinString, start: usize, end: usize) -> *mu
 /// indices coincide. With non-negative bounds only the prefix up to `end` is scanned.
 #[inline]
 unsafe fn codepoint_slice_range(s: *const LinString, start: i32, end: i32) -> (usize, usize, bool) {
+    if start >= 0 && end >= start && end as u32 <= (*s).len && LinString::is_ascii_cached(s, false) == Some(true) {
+        return (start as usize, end as usize, true);
+    }
+    codepoint_slice_range_scan(s, start, end)
+}
+
+/// [`codepoint_slice_range`] for a string not known to be ASCII, or indices that need resolving.
+#[inline(never)]
+unsafe fn codepoint_slice_range_scan(s: *const LinString, start: i32, end: i32) -> (usize, usize, bool) {
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
     let nonneg = start >= 0 && end >= 0;
     let scan_len = if nonneg { (end as usize).min(bytes.len()) } else { bytes.len() };
@@ -2638,12 +2647,7 @@ fn push_display_float_plain(out: &mut String, f: f64) {
 /// Display float formatting for a flat scalar-array element: integral magnitudes < 1e15 render
 /// with a trailing `.1` decimal; everything else plain `{}`.
 fn push_display_float_dot1(out: &mut String, f: f64) {
-    use std::fmt::Write as _;
-    if f.fract() == 0.0 && f.abs() < 1e15 {
-        let _ = write!(out, "{:.1}", f);
-    } else {
-        let _ = write!(out, "{}", f);
-    }
+    fmt_f64_into(out, f);
 }
 
 unsafe fn push_display_value(out: &mut String, tagged: *const TaggedVal) {
@@ -3177,14 +3181,10 @@ unsafe fn push_json_value(out: &mut String, tagged: *const TaggedVal) {
 /// Emit a finite float as a JSON number; non-finite (NaN/Inf) becomes `null` (matches
 /// JSON.stringify, since JSON has no representation for them).
 fn push_json_float(out: &mut String, f: f64) {
-    use std::fmt::Write as _;
     if !f.is_finite() {
         out.push_str("null");
-    } else if f.fract() == 0.0 && f.abs() < 1e15 {
-        // Append directly into `out` — no intermediate String.
-        let _ = write!(out, "{:.1}", f);
     } else {
-        let _ = write!(out, "{}", f);
+        fmt_f64_into(out, f);
     }
 }
 
@@ -3715,6 +3715,17 @@ mod build_parts_tests {
         if f.fract() == 0.0 && f.abs() < 1e15 { format!("{:.1}", f) } else { format!("{}", f) }
     }
 
+    #[test]
+    fn integral_floats_match_the_one_decimal_form() {
+        let edges = [0.0, -0.0, 1.0, -1.0, 250.0, 999_999_999_999_999.0, -999_999_999_999_999.0, 1e15, -1e15, 2f64.powi(49)];
+        let spread = (0..20_000i64).map(|i| (i.wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as i64) >> (i % 50 + 14)) as f64);
+        for f in edges.into_iter().chain(spread) {
+            let mut out = String::new();
+            push_json_float(&mut out, f);
+            assert_eq!(out, reference_f64(f), "{f:e}");
+        }
+    }
+
     unsafe fn build_one(kind: u8, val: u64) -> String {
         let kinds = [kind];
         let vals = [val];
@@ -3830,6 +3841,24 @@ mod shared_cursor_tests {
             let bytes = c.encode_utf8(&mut buf).as_bytes();
             assert_eq!(decode_at(bytes, 0, bytes.len()), Some(c));
             assert_eq!(decode_at(&bytes[..bytes.len() - 1], 0, bytes.len()), None);
+        }
+    }
+
+    /// A string already known to be ASCII answers as one that is not yet known, at every pair of
+    /// indices, out of range and reversed ones included.
+    #[test]
+    fn a_known_ascii_string_slices_as_an_unknown_one() {
+        let want = "12 + 345";
+        unsafe {
+            let known = make(want);
+            for start in -10..11 {
+                for end in -10..11 {
+                    let unknown = lin_string_from_bytes(want.as_ptr(), want.len() as u32);
+                    assert_eq!(codepoint_slice_str(known, start, end), codepoint_slice_str(unknown, start, end), "{start} {end}");
+                    lin_string_release(unknown);
+                }
+            }
+            lin_string_release(known);
         }
     }
 

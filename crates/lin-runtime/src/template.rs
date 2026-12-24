@@ -43,7 +43,7 @@ unsafe fn ok_string(out: &str) -> *mut u8 {
 /// (minijinja's default `Undefined` behaviour — strict mode is NOT enabled).
 ///
 /// This entry point takes the template as an in-memory string and registers a single
-/// anonymous template, so `{% extends %}` / `{% include %}` have nothing to resolve
+/// anonymous template (compiled once per thread, see [`compiled`]), so `{% extends %}` / `{% include %}` have nothing to resolve
 /// against. For layout/inheritance, use `lin_template_render_path` (ADR-037), which
 /// loads from a directory.
 ///
@@ -62,11 +62,10 @@ pub unsafe extern "C-unwind" fn lin_template_render(
     let src = (*template).as_str();
     let ctx = data_to_context(data);
 
-    // Render with a fresh environment. Undefined variables stay empty (default).
-    let mut env = minijinja::Environment::new();
-    if let Err(e) = env.add_template("template", src) {
-        return make_error_tagged(&format!("template syntax error: {}", e));
-    }
+    let env = match compiled(src) {
+        Ok(env) => env,
+        Err(e) => return make_error_tagged(&format!("template syntax error: {}", e)),
+    };
     let tmpl = match env.get_template("template") {
         Ok(t) => t,
         Err(e) => return make_error_tagged(&format!("template error: {}", e)),
@@ -75,6 +74,41 @@ pub unsafe extern "C-unwind" fn lin_template_render(
         Ok(out) => ok_string(&out),
         Err(e) => make_error_tagged(&format!("template render error: {}", e)),
     }
+}
+
+/// Templates compiled on this thread, most recently used first: compiling costs as much as rendering,
+/// and a template string is usually rendered many times.
+const COMPILED_KEPT: usize = 16;
+/// Longer sources are compiled every time, so the cache stays small.
+const COMPILED_LIMIT: usize = 64 * 1024;
+
+type Compiled = std::rc::Rc<minijinja::Environment<'static>>;
+
+thread_local! {
+    static COMPILED: std::cell::RefCell<Vec<(String, Compiled)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// An environment holding `src` as its one template, `"template"`.
+fn compiled(src: &str) -> Result<Compiled, minijinja::Error> {
+    let kept = COMPILED.with_borrow_mut(|kept| {
+        let at = kept.iter().position(|(s, _)| s == src)?;
+        kept[..=at].rotate_right(1);
+        Some(kept[0].1.clone())
+    });
+    if let Some(env) = kept {
+        return Ok(env);
+    }
+    // Render with a fresh environment. Undefined variables stay empty (default).
+    let mut env = minijinja::Environment::new();
+    env.add_template_owned("template", src.to_string())?;
+    let env = Compiled::new(env);
+    if src.len() <= COMPILED_LIMIT {
+        COMPILED.with_borrow_mut(|kept| {
+            kept.truncate(COMPILED_KEPT - 1);
+            kept.insert(0, (src.to_string(), env.clone()));
+        });
+    }
+    Ok(env)
 }
 
 /// Render a Jinja-style template **file** against a data object, with full layout

@@ -2,7 +2,7 @@
 //! in its own list of that part's type, and the positions are ordered column by column, so no list is
 //! built per element and no comparison walks two boxed lists. `_sortByFirst` is rewritten alike.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use lin_check::typed_ir::*;
 use lin_check::types::Type;
@@ -22,7 +22,7 @@ struct Facts {
     rewritten: bool,
 }
 
-pub fn rewrite(module: &mut TypedModule, imports: &HashMap<String, TypedModule>, replaced: &ReplacedExports) {
+pub fn rewrite(module: &mut TypedModule, imports: &BTreeMap<String, TypedModule>, replaced: &ReplacedExports) {
     if replaced.get("std/array").is_some_and(|names| names.contains("sortBy")) {
         return;
     }

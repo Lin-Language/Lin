@@ -1983,7 +1983,7 @@ fn intrinsic_flow(st: &mut State, intrinsic: &Intrinsic, a: &[TRef], d: &TRef, s
                 st.parametric(&tys);
             }
         },
-        Await => match a.first().map(|x| x.ty.clone()) {
+        Await | AwaitLast => match a.first().map(|x| x.ty.clone()) {
             Some(Type::Promise(inner)) => st.def_from(&inner, d),
             _ => {
                 global(st);

@@ -551,7 +551,7 @@ fn takes(modules: &[Module], paths: &HashMap<String, usize>, module: usize, slot
 }
 
 impl EffectIndex {
-    pub(crate) fn new(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> EffectIndex {
+    pub(crate) fn new(module: &TypedModule, imports: &std::collections::BTreeMap<String, TypedModule>) -> EffectIndex {
         let (entry, entry_bodies) = Module::new(module);
         let mut modules = vec![entry];
         let mut bodies = vec![entry_bodies];

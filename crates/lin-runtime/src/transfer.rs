@@ -494,6 +494,270 @@ pub unsafe extern "C-unwind" fn lin_transfer_clone(p: *const u8) -> *mut u8 {
 }
 
 // -------------------------------------------------------------------------
+// Hand-over without a copy
+// -------------------------------------------------------------------------
+
+enum Held {
+    Value(TaggedVal),
+    Array(*const LinArray),
+    Map(*const crate::map::LinMap),
+    Record(*const u8),
+}
+
+enum Count {
+    One,
+    Frozen,
+    Other,
+}
+
+unsafe fn count(rc: *const u32) -> Count {
+    let rc = crate::string::rc_peek(rc);
+    if rc == 1 {
+        Count::One
+    } else if crate::string::rc_is_frozen(rc) {
+        Count::Frozen
+    } else {
+        Count::Other
+    }
+}
+
+/// Whether every heap object reachable from the boxed value `p` is held by that graph alone or is
+/// frozen, so that the graph can be given to another thread as it is: no program can tell it from
+/// its deep copy. Anything a copy would rebuild differently (a read-only or packed sum value) or
+/// that is bound to a thread (a function, a stream) makes the answer no. Stops at the first such
+/// object.
+pub(crate) unsafe fn solely_owned(p: *const u8) -> bool {
+    if p.is_null() || crate::tagged::is_cached_box_pub(p) {
+        return true;
+    }
+    let mut pending: Vec<Held> = Vec::new();
+    hold_value(&*(p as *const TaggedVal), &mut pending) && hold_all(pending)
+}
+
+/// [`solely_owned`] for a captured word of kind `kind`.
+unsafe fn solely_owned_capture(kind: u8, word: *const u8) -> bool {
+    let root = match kind {
+        CAP_STR => return hold_string(word as *const LinString),
+        CAP_ARRAY => Held::Array(word as *const LinArray),
+        CAP_OBJECT => Held::Map(word as *const crate::map::LinMap),
+        CAP_SEALED => Held::Record(word),
+        CAP_TAGGED => return solely_owned(word),
+        _ => return false,
+    };
+    hold_all(vec![root])
+}
+
+unsafe fn hold_all(mut pending: Vec<Held>) -> bool {
+    while let Some(held) = pending.pop() {
+        let ok = match held {
+            Held::Value(v) => hold_value(&v, &mut pending),
+            Held::Array(a) => hold_array(a, &mut pending),
+            Held::Map(m) => hold_map(m, &mut pending),
+            Held::Record(r) => hold_record(r, &mut pending),
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+unsafe fn hold_string(s: *const LinString) -> bool {
+    s.is_null() || !matches!(count(std::ptr::addr_of!((*s).refcount)), Count::Other)
+}
+
+/// Check one value, queueing the container it points to.
+unsafe fn hold_value(v: &TaggedVal, pending: &mut Vec<Held>) -> bool {
+    use crate::tagged::*;
+    match v.tag {
+        TAG_STR => hold_string(v.payload as *const LinString),
+        TAG_ARRAY => {
+            pending.push(Held::Array(v.payload as *const LinArray));
+            true
+        }
+        TAG_MAP => {
+            pending.push(Held::Map(v.payload as *const crate::map::LinMap));
+            true
+        }
+        TAG_RECORD => {
+            pending.push(Held::Record(v.payload as *const u8));
+            true
+        }
+        // Atomically counted, and shared by a copy too.
+        TAG_PROMISE | TAG_SHARED | TAG_HANDLE | TAG_BIGNUM | TAG_DECIMAL => true,
+        TAG_SUMNODE | TAG_FUNCTION | TAG_STREAM | TAG_TAR_ENTRY => false,
+        tag => tag <= TAG_FLOAT64,
+    }
+}
+
+unsafe fn hold_array(a: *const LinArray, pending: &mut Vec<Held>) -> bool {
+    if a.is_null() {
+        return true;
+    }
+    match count(std::ptr::addr_of!((*a).refcount)) {
+        Count::Frozen => return true,
+        Count::Other => return false,
+        Count::One => {}
+    }
+    // A read-only copy or a view becomes an ordinary list when copied.
+    if (*a)._pad3[1] != 0 || (*a)._pad3[2] & !crate::array::FIXED_LENGTH != 0 {
+        return false;
+    }
+    let len = (*a).len as usize;
+    match (*a).elem_tag {
+        0xFF => {
+            for i in 0..len {
+                let e = (*a).data.add(i);
+                if !hold_value(&TaggedVal { tag: (*e).tag, _pad: [0; 7], payload: (*e).payload }, pending) {
+                    return false;
+                }
+            }
+            true
+        }
+        crate::array::SEALED_ARRAY_TAG => {
+            let (desc, stride) = ((*a).elem_desc, (*a).elem_stride as usize);
+            if desc.is_null() {
+                return true;
+            }
+            (0..len).all(|i| {
+                hold_slots(((*a).data as *mut u8).add(i * stride), desc, crate::sealed::SEALED_HEADER, pending)
+            })
+        }
+        crate::array::SEALED_PTR_ARRAY_TAG => {
+            let slots = (*a).data as *const *const u8;
+            (0..len).all(|i| hold_record(*slots.add(i), pending))
+        }
+        _ => true,
+    }
+}
+
+unsafe fn hold_record(r: *const u8, pending: &mut Vec<Held>) -> bool {
+    if r.is_null() {
+        return true;
+    }
+    if !matches!(count(r as *const u32), Count::One) || crate::sealed::header_flags(r) != 0 {
+        return false;
+    }
+    hold_slots(r as *mut u8, *(r.add(8) as *const *const u8), 0, pending)
+}
+
+unsafe fn hold_slots(base: *mut u8, desc: *const u8, rebase: usize, pending: &mut Vec<Held>) -> bool {
+    use crate::sealed::{PtrKind, Slot};
+    let mut ok = true;
+    crate::sealed::for_each_slot(base, desc, rebase, |slot| {
+        if !ok {
+            return;
+        }
+        ok = match slot {
+            Slot::Tagged(v) => hold_value(&*v, pending),
+            Slot::Ptr(kind, p) => {
+                let p = *p;
+                match kind {
+                    _ if p.is_null() => true,
+                    PtrKind::Str => hold_string(p as *const LinString),
+                    PtrKind::Array => {
+                        pending.push(Held::Array(p as *const LinArray));
+                        true
+                    }
+                    PtrKind::Map => {
+                        pending.push(Held::Map(p as *const crate::map::LinMap));
+                        true
+                    }
+                    PtrKind::Sealed => {
+                        pending.push(Held::Record(p as *const u8));
+                        true
+                    }
+                    PtrKind::SumNode => false,
+                }
+            }
+        };
+    });
+    ok
+}
+
+unsafe fn hold_map(m: *const crate::map::LinMap, pending: &mut Vec<Held>) -> bool {
+    if m.is_null() {
+        return true;
+    }
+    match count(std::ptr::addr_of!((*m).refcount)) {
+        Count::Frozen => return true,
+        Count::Other => return false,
+        Count::One => {}
+    }
+    if (*m).read_only != 0 {
+        return false;
+    }
+    let string_keys = !crate::map::map_is_int_keyed(m);
+    let mut ok = true;
+    crate::map::map_for_each_slot(m, |key, v| {
+        ok = ok && (!string_keys || hold_string(key as *const LinString)) && hold_value(&v, pending);
+    });
+    ok
+}
+
+/// The env a thread gets to run the thunk whose env is `env_ptr`, or `None` when it cannot be
+/// copied. With `dying`, the thunk closure is released by its caller as soon as this returns: if
+/// that is its only reference, a capture that nothing else holds any part of is moved out of its
+/// env rather than copied.
+pub(crate) unsafe fn spawn_env(thunk: *const u8, env_ptr: *mut u8, desc: *const u8, dying: bool) -> Option<*mut u8> {
+    if !env_is_transferable(env_ptr, desc) {
+        return None;
+    }
+    let mut moved: Vec<(usize, u64)> = Vec::new();
+    if dying && !env_ptr.is_null() && !desc.is_null() && matches!(count(thunk as *const u32), Count::One) {
+        let kinds = desc.add(std::mem::size_of::<u32>());
+        for i in 0..capture_count(desc) {
+            let off = 8 + i * 8;
+            let word = *(env_ptr.add(off) as *const u64);
+            if word != 0 && solely_owned_capture(*kinds.add(i), word as *const u8) {
+                moved.push((off, word));
+            }
+        }
+    }
+    // Out of the env while the rest is copied: a null word copies as null and is not released.
+    for &(off, _) in &moved {
+        *(env_ptr.add(off) as *mut u64) = 0;
+    }
+    let copy = transfer_clone_env_checked(env_ptr, desc).ok();
+    for &(off, word) in &moved {
+        match copy {
+            Some(copy) => *(copy.add(off) as *mut u64) = word,
+            None => *(env_ptr.add(off) as *mut u64) = word,
+        }
+    }
+    copy
+}
+
+/// A new box holding what the list or map in the box `p` holds, leaving that one empty, or `None`
+/// when something else holds any part of it. For a caller that releases its list or map straight
+/// afterwards: it still has one to release, and nothing is copied.
+pub(crate) unsafe fn take_contents(p: *const u8) -> Option<*mut u8> {
+    use crate::tagged::TAG_MAP;
+    if p.is_null() || crate::tagged::is_cached_box_pub(p) {
+        return None;
+    }
+    let tv = &*(p as *const TaggedVal);
+    let held_once = matches!(tv.tag, TAG_ARRAY | TAG_MAP) && matches!(count(tv.payload as *const u32), Count::One);
+    if !held_once || !solely_owned(p) {
+        return None;
+    }
+    let taken = match tv.tag {
+        TAG_ARRAY => {
+            let empty = lin_array_alloc(4);
+            std::ptr::swap_nonoverlapping(empty, tv.payload as *mut LinArray, 1);
+            empty as u64
+        }
+        _ => {
+            let source = tv.payload as *mut crate::map::LinMap;
+            let empty = crate::map::lin_map_alloc(4, crate::map::KEY_KIND_STRING);
+            std::ptr::swap_nonoverlapping(empty, source, 1);
+            empty as u64
+        }
+    };
+    Some(crate::tagged::alloc_tagged(tv.tag, taken))
+}
+
+// -------------------------------------------------------------------------
 // Closure environment transfer
 // -------------------------------------------------------------------------
 

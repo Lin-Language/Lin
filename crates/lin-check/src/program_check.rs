@@ -41,7 +41,7 @@
 //! makeLookup(table)`) is not followed. Runtime-internal aliasing that never appears in the typed IR
 //! is out of reach; `frozen(...)` is the escape hatch.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lin_common::Diagnostic;
 
@@ -95,7 +95,7 @@ struct TopVal<'a> {
 struct ModInfo<'a> {
     module: &'a TypedModule,
     key: Option<&'a str>,
-    tops: HashMap<usize, TopVal<'a>>,
+    tops: BTreeMap<usize, TopVal<'a>>,
     by_name: HashMap<&'a str, Vec<usize>>,
     fn_by_slot: HashMap<usize, &'a TypedExpr>,
     /// import binding slot -> (target module if loaded, path, exported name)
@@ -135,7 +135,7 @@ fn collect_fns<'a>(
 }
 
 impl<'a> Prog<'a> {
-    fn new(main: &'a TypedModule, imports: &'a HashMap<String, TypedModule>, entry_key: &'a str) -> Self {
+    fn new(main: &'a TypedModule, imports: &'a std::collections::BTreeMap<String, TypedModule>, entry_key: &'a str) -> Self {
         let mut keys: Vec<&'a String> = imports.keys().collect();
         keys.sort();
         let mut mods: Vec<ModInfo<'a>> = Vec::new();
@@ -153,7 +153,7 @@ impl<'a> Prog<'a> {
             mods.push(ModInfo {
                 module: *module,
                 key: *key,
-                tops: HashMap::new(),
+                tops: BTreeMap::new(),
                 by_name: HashMap::new(),
                 fn_by_slot: HashMap::new(),
                 imports: HashMap::new(),
@@ -162,7 +162,7 @@ impl<'a> Prog<'a> {
         }
         let mut fn_info: HashMap<usize, (usize, &'a TypedExpr)> = HashMap::new();
         for (m, (_, module)) in entries.iter().enumerate() {
-            let mut tops: HashMap<usize, TopVal<'a>> = HashMap::new();
+            let mut tops: BTreeMap<usize, TopVal<'a>> = BTreeMap::new();
             let mut by_name: HashMap<&'a str, Vec<usize>> = HashMap::new();
             let mut fn_by_slot: HashMap<usize, &'a TypedExpr> = HashMap::new();
             let mut imps: HashMap<usize, (Option<usize>, &'a str, &'a str)> = HashMap::new();
@@ -1156,7 +1156,7 @@ fn mutation_reason(p: &Prog, root: Key) -> Option<String> {
 /// The top-level values another thread reads, as slots per module (`None` = the main module).
 pub fn thread_visible_vals(
     main: &TypedModule,
-    imports: &HashMap<String, TypedModule>,
+    imports: &std::collections::BTreeMap<String, TypedModule>,
     entry_key: &str,
 ) -> HashMap<Option<String>, Vec<usize>> {
     let mut out: HashMap<Option<String>, Vec<usize>> = HashMap::new();
@@ -1184,7 +1184,7 @@ pub fn thread_visible_vals(
 /// each tagged with the module (`None` = the main module) whose source the span belongs to.
 pub fn check_thread_reads(
     main: &TypedModule,
-    imports: &HashMap<String, TypedModule>,
+    imports: &std::collections::BTreeMap<String, TypedModule>,
     entry_key: &str,
 ) -> Vec<(Option<String>, Diagnostic)> {
     let any = std::iter::once(main).chain(imports.values()).any(|m| !m.thread_reads.is_empty());

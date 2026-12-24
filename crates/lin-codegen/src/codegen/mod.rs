@@ -761,7 +761,7 @@ impl<'ctx> Codegen<'ctx> {
         &mut self,
         path: &str,
         module: &TypedModule,
-        imports: &HashMap<String, TypedModule>,
+        imports: &std::collections::BTreeMap<String, TypedModule>,
         // ADR-036: export names of THIS module that a test `replace` overrides. Their bodies are
         // not emitted here; the main module supplies the canonical symbol instead.
         replaced_exports: &std::collections::HashSet<String>,
@@ -1526,7 +1526,10 @@ impl<'ctx> Codegen<'ctx> {
             "an immutable global slot is stored by more than one GlobalValSet"
         );
         for f in &module.functions {
-            for t in f.temp_types.values() {
+            // Two records may share a name; the first registered is the one kept.
+            let mut temps: Vec<_> = f.temp_types.iter().collect();
+            temps.sort_unstable_by_key(|(t, _)| t.0);
+            for (_, t) in temps {
                 self.register_named_records(t, 0);
             }
         }
@@ -1744,6 +1747,7 @@ impl<'ctx> Codegen<'ctx> {
         // ---- Pass 2: compile each function body ----
         let copied = self.copied_functions.remove(&self.ir_anon_prefix).unwrap_or_default();
         let own_fault_source = self.fault_source.clone();
+        let heap_effects = std::cell::OnceCell::new();
         for func in &module.functions {
             let llvm_fn = ir_fn_to_llvm[&func.id];
             self.fault_source = match copied.get(&func.id) {
@@ -2040,7 +2044,12 @@ impl<'ctx> Codegen<'ctx> {
             self.set_fallback_debug_location(func.id);
             let tested = anyval_tested_in_block(func);
             self.scratch_candidates = lin_ir::elem_scratch::elem_scratch_temps(func);
-            self.scratch_borrowed = lin_ir::elem_scratch::borrowed_elem_temps(func, &self.scratch_candidates);
+            self.scratch_borrowed = if self.scratch_candidates.is_empty() {
+                Default::default()
+            } else {
+                let effects = heap_effects.get_or_init(|| lin_ir::elem_scratch::HeapEffects::of(module));
+                lin_ir::elem_scratch::borrowed_elem_temps(func, &self.scratch_candidates, effects)
+            };
             // A join's values are stack-held or not as a whole, known before any of them is emitted.
             self.scratch_temps = lin_ir::elem_scratch::join_scratch_temps(func);
             self.scratch_candidates.extend(self.scratch_temps.iter().copied());

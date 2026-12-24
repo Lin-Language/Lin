@@ -199,10 +199,20 @@ fn boxes_on_stack(ty: &Type) -> bool {
         || matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::Map { .. } | Type::Object { sealed: false, .. })
 }
 
+/// What the functions of a module may write.
+pub struct HeapEffects(crate::rc_elide::Writes);
+
+impl HeapEffects {
+    pub fn of(module: &LinModule) -> HeapEffects {
+        HeapEffects(crate::rc_elide::Writes::build(module))
+    }
+}
+
 /// The reads of `reads` ([`elem_scratch_temps`]) that need no reference of their own: from the read to
 /// every release of it nothing may write or free what a borrowed view points into
-/// ([`crate::rc_insert::clobbers`]), and nothing but strings is released, so the container lives on.
-pub fn borrowed_elem_temps(func: &LinFunction, reads: &HashSet<Temp>) -> HashSet<Temp> {
+/// ([`crate::rc_insert::clobbers`], or a call to a function that leaves the heap alone), and nothing but
+/// strings is released, so the container lives on.
+pub fn borrowed_elem_temps(func: &LinFunction, reads: &HashSet<Temp>, effects: &HeapEffects) -> HashSet<Temp> {
     let at: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let mut defs: HashMap<Temp, (usize, usize)> = HashMap::new();
     for (b, block) in func.blocks.iter().enumerate() {
@@ -228,7 +238,7 @@ pub fn borrowed_elem_temps(func: &LinFunction, reads: &HashSet<Temp>) -> HashSet
         Instruction::Release { val, ty } => *val == temp || matches!(ty, Type::Str | Type::StrLit(_)),
         Instruction::Retain { val, .. } => *val != temp,
         Instruction::FreeBoxShell { .. } => true,
-        _ => !crate::rc_insert::clobbers(&func.temp_types, instr),
+        _ => effects.0.call_leaves_heap(&func.temp_types, instr) || !crate::rc_insert::clobbers(&func.temp_types, instr),
     };
     defs.into_iter()
         .filter(|&(temp, def)| !moved.contains(&temp) && until_released(func, &at, temp, def, |instr| kept(temp, instr)))
@@ -249,9 +259,12 @@ fn is_union(ty: &Type) -> bool {
     matches!(ty, Type::Union(_)) || ty.is_any_val()
 }
 
-/// Whether a box converted to `ty` yields a value of its own, never the box again.
+/// Whether a box converted to `ty` yields a value of its own, never the box again: codegen reads the
+/// payload, or builds a record from it. Any other type may be handed the box itself.
 fn leaves_the_box(ty: &Type) -> bool {
-    boxes_on_stack(ty) || matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar)
+    boxes_on_stack(ty)
+        || matches!(ty, Type::Object { .. })
+        || matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Scalar)
 }
 
 /// Whether `instr` leaves the box `t` where it is: it reads it, copies out of it, or ends its life.

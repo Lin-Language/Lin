@@ -1999,6 +1999,8 @@ impl Type {
                     })
                 })
                 .map(|(name, _)| name.clone())
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
                 .collect()
         })
     }

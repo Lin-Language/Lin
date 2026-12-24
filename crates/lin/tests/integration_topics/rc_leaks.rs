@@ -13225,3 +13225,162 @@ range(0, {N}).for(i =>
         "search_leaves_early",
     )
 }
+
+/// The declarations the borrowed-read tests share: a list of a union, and callbacks to hand its
+/// elements to.
+const BORROWED_READS: &str = r#"import { print } from "std/io"
+import { range, map, for, reduce } from "std/iter"
+import { push, length } from "std/array"
+type A = { "a": Int32, "tag": String }
+type B = { "b": String }
+type E = A | B
+val make = (n: Int32): E[] => range(0, n).map(i => if i % 2 == 0 then { "a": i, "tag": "t${i}" } else { "b": "s${i}" })
+val show = (e: E): String => if e is A then "${e["a"]}${e["tag"]}" else "${e["b"]}"
+"#;
+
+/// An element handed to a function that writes nothing is read without a reference of its own, and
+/// one handed to a function that may write is not.
+#[test]
+fn test_an_element_is_borrowed_across_calls_that_leave_the_heap_alone() {
+    let pure = format!(
+        r#"{BORROWED_READS}val at = (l: E[]): Int32 => range(0, l.length()).reduce(0, (t, i) => t + show(l[i]).length())
+print(at(make(4)))
+"#
+    );
+    assert!(build_ir(&pure).contains("call { i64, i64 } @lin_array_borrow_value("), "the read takes a reference");
+    let writing = format!(
+        r#"{BORROWED_READS}var xs: E[] = make(4)
+val wipe = (e: E): String =>
+  xs = []
+  return show(e)
+val at = (l: E[]): Int32 => range(0, l.length()).reduce(0, (t, i) => t + wipe(l[i]).length())
+print(at(make(4)))
+"#
+    );
+    assert!(!build_ir(&writing).contains("call { i64, i64 } @lin_array_borrow_value("), "a read is borrowed across a write");
+}
+
+/// The element outlives whatever the function it is handed to does to the list: replacing the
+/// variable that holds it, emptying it, growing it, or doing so through a function value.
+#[test]
+fn test_an_element_outlives_a_callback_that_drops_its_list() {
+    let writes = [
+        ("replaces", "  xs = []\n"),
+        ("overwrites", "  xs[0] = { \"b\": \"new\" }\n  xs[1] = { \"b\": \"new\" }\n"),
+        ("grows", "  range(0, 40).for(i => xs.push({ \"b\": \"more\" }))\n"),
+        ("calls a writer", "  val w = (): Null =>\n    xs = []\n    return null\n  run(w)\n"),
+    ];
+    for (name, write) in writes {
+        let src = format!(
+            r#"{BORROWED_READS}var xs: E[] = make(4)
+val run = (f: () => Null): Null => f()
+val touch = (e: E): String =>
+{write}  return show(e)
+val go = (): Null =>
+  range(0, 2).for(i =>
+    xs = make(4)
+    print(touch(xs[0]))
+    xs = make(4)
+    print(touch(xs[1]))
+  )
+go()
+"#
+        );
+        let expected = ["0t0", "s1", "0t0", "s1"];
+        assert_eq!(run(&src), expected, "{name}");
+        if let Some(out) = run_asan_case(&src, true, true) {
+            assert_eq!(out, expected, "{name}");
+        }
+    }
+}
+
+/// What a function keeps of a borrowed element has a reference of its own.
+#[test]
+fn test_what_is_kept_of_a_borrowed_element_outlives_its_list() {
+    let src = format!(
+        r#"{BORROWED_READS}val same = (e: E): E => e
+val wrap = (e: E): E[] => [e]
+val kept = (): Null =>
+  var out: E[] = []
+  var lists: E[][] = []
+  range(0, 3).for(n =>
+    val xs = make(4)
+    range(0, xs.length()).for(i =>
+      out.push(same(xs[i]))
+      lists.push(wrap(xs[i]))
+    )
+  )
+  print(out.length())
+  print(out.map(show))
+  print(lists.map(l => show(l[0])))
+kept()
+"#
+    );
+    let shown = r#"["0t0", "s1", "2t2", "s3", "0t0", "s1", "2t2", "s3", "0t0", "s1", "2t2", "s3"]"#;
+    let expected = ["12", shown, shown];
+    assert_eq!(run(&src), expected);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// A fault in the function a borrowed element is handed to releases nothing the list still holds.
+#[test]
+fn test_a_fault_under_a_borrowed_element_leaves_the_list_its_reference() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"{BORROWED_READS}import {{ async, await }} from "std/async"
+val bad = (e: E, l: Int32[]): Int32 => show(e).length() + l[9]
+val run = (): Int32 =>
+  val xs = make(4)
+  return range(0, xs.length()).reduce(0, (t, i) => t + bad(xs[i], [i]))
+range(0, {n}).for(i =>
+  val r = await(async(() => run()))
+  return if !(r is Error) then print("no fault")
+)
+print("done")
+"#
+            )
+        },
+        "borrowed_read_fault",
+    );
+}
+
+// An element read that is only narrowed to a record stays in the frame: the record built from it is the
+// one allocation per call, with no box beside it.
+#[test]
+fn test_an_element_narrowed_to_a_record_is_read_without_a_box() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+import {{ for, range }} from "std/iter"
+type Walk = {{ "duration": Int32 }}
+type Ride = {{ "stops": Int32[] }}
+type Leg = Walk | Ride
+val ride = (r: Ride): Int32 => r["stops"][0]
+val total = (legs: Leg[], i: Int32): Int32 =>
+  val leg = legs[i]
+  return match leg
+    is Walk => leg["duration"]
+    else => ride(leg)
+val legs: Leg[] = []
+val walk: Walk = {{ "duration": 3 }}
+val trip: Ride = {{ "stops": [4] }}
+legs.push(walk)
+legs.push(trip)
+var sum = 0
+range(0, {n}).for(n => sum = sum + total(legs, 1))
+print(sum)
+"#
+        )
+    };
+    assert_eq!(run(&prog(1000)), ["4000"]);
+    let few = leak_counts_with_leak_runtime_env(&prog(1000), "narrowed_elem_few", &[]);
+    let many = leak_counts_with_leak_runtime_env(&prog(2000), "narrowed_elem_many", &[]);
+    if let (Some((live_few, total_few)), Some((live_many, total_many))) = (few, many) {
+        assert_eq!(live_few, live_many, "leaked per call");
+        assert!(total_many - total_few < 1500, "allocates a box per read: {total_few} then {total_many}");
+    }
+}

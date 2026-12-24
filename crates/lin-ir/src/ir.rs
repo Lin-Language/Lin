@@ -162,7 +162,11 @@ pub enum Intrinsic {
     // effectively synchronous: a thunk runs immediately and its result is wrapped in a
     // promise; await unwraps it.
     Async,
+    /// `Async` of a thunk that is released by the next instruction.
+    AsyncLast,
     Await,
+    /// `Await` of a promise that is released by the next instruction.
+    AwaitLast,
     Exit,
     // Remaining async/worker family (value-input ports of compile_async_intrinsic). Used by
     // std/async. In this synchronous runtime: parallel runs each thunk and collects results;
@@ -186,7 +190,11 @@ pub enum Intrinsic {
     // Frozen<T> — opt-in shared read-only state (ADR-044 §2.3.2): deep immortal seal of a graph.
     Freeze,
     Request,
+    /// `Request` of a message that is released by the next instruction.
+    RequestLast,
     Message,
+    /// `Message`, likewise.
+    MessageLast,
     Close,
     // Stream<T> — opaque, effectful, fallible pull-source owning an OS resource (streams brief,
     // ADR-046). `StreamOpen` opens a file source → `Stream<UInt8[]> | Error`; `StreamRead` pulls

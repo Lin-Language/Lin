@@ -879,7 +879,7 @@ pub fn module_has_generic_fn(module: &TypedModule) -> bool {
 /// its declared type mentions a quantified TypeVar — the importing module's `ImportSlot.ty` carries
 /// the origin module's generic signature. Also returns true when the module has any function with
 /// an anonymous structural parameter — those are eligible for D3 per-layout specialisation.
-pub fn module_uses_generic(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> bool {
+pub fn module_uses_generic(module: &TypedModule, imports: &std::collections::BTreeMap<String, TypedModule>) -> bool {
     if module_has_generic_fn(module) {
         return true;
     }
@@ -934,7 +934,7 @@ pub fn module_uses_generic(module: &TypedModule, imports: &HashMap<String, Typed
 ///   - **Budget (`SPECIALIZATION_BUDGET`):** caps distinct native specializations per generic;
 ///     overflow instantiations take the boxed fallback and emit a one-time diagnostic.
 pub fn monomorphize(module: &mut TypedModule) -> Vec<Diagnostic> {
-    let no_imports: HashMap<String, TypedModule> = HashMap::new();
+    let no_imports: std::collections::BTreeMap<String, TypedModule> = Default::default();
     monomorphize_inner(module, &no_imports, false, &ReplacedExports::new(), &HashSet::new())
 }
 
@@ -949,7 +949,7 @@ pub fn monomorphize(module: &mut TypedModule) -> Vec<Diagnostic> {
 /// caller specializes).
 pub fn monomorphize_with_imports(
     module: &mut TypedModule,
-    imports: &HashMap<String, TypedModule>,
+    imports: &std::collections::BTreeMap<String, TypedModule>,
     replaced: &ReplacedExports,
 ) -> Vec<Diagnostic> {
     monomorphize_inner(module, imports, false, replaced, &HashSet::new())
@@ -959,7 +959,7 @@ pub fn monomorphize_with_imports(
 /// every local generic original is kept so an importer's boxed `Named` call resolves.
 pub fn monomorphize_entry_with_imports(
     module: &mut TypedModule,
-    imports: &HashMap<String, TypedModule>,
+    imports: &std::collections::BTreeMap<String, TypedModule>,
     replaced: &ReplacedExports,
 ) -> Vec<Diagnostic> {
     monomorphize_inner(module, imports, true, replaced, &HashSet::new())
@@ -974,7 +974,7 @@ pub fn monomorphize_entry_with_imports(
 /// own generics may still issue a boxed `Named` call to the kept originals.
 pub fn monomorphize_import_with_imports(
     module: &mut TypedModule,
-    imports: &HashMap<String, TypedModule>,
+    imports: &std::collections::BTreeMap<String, TypedModule>,
     replaced: &ReplacedExports,
     own_replaced: &HashSet<String>,
 ) -> Vec<Diagnostic> {
@@ -988,7 +988,7 @@ pub type ReplacedExports = HashMap<String, HashSet<String>>;
 
 fn monomorphize_inner(
     module: &mut TypedModule,
-    imports: &HashMap<String, TypedModule>,
+    imports: &std::collections::BTreeMap<String, TypedModule>,
     keep_all_originals: bool,
     replaced: &ReplacedExports,
     own_replaced: &HashSet<String>,
@@ -1729,7 +1729,7 @@ fn classify_origin_slot(
     origin: &TypedModule,
     origin_path: &str,
     slot: usize,
-    imports: &HashMap<String, TypedModule>,
+    imports: &std::collections::BTreeMap<String, TypedModule>,
 ) -> Option<OriginRef> {
     if let Some(name) = origin.intrinsics.get(&slot) {
         return Some(OriginRef::Intrinsic(name.clone()));
@@ -2429,7 +2429,7 @@ struct MonoState<'a> {
     budget: usize,
     /// Imported TypedModules, keyed by import path — the source of cross-module generic bodies
     /// and the scope used to classify a re-homed body's free references.
-    imports: &'a HashMap<String, TypedModule>,
+    imports: &'a std::collections::BTreeMap<String, TypedModule>,
     /// The specialisation whose body is currently being re-monomorphized.
     drain_key: Option<SpecKey>,
     /// The specialisation whose body was being re-monomorphized when each spec was first requested.
@@ -2647,7 +2647,7 @@ fn collect_direct_callable_fn_slots(module: &TypedModule) -> std::collections::H
 /// EXCLUDED — those keep the existing indirect closure-call path.
 /// The parameters of the module's `val` functions and imported functions that never write a converted copy,
 /// by function slot and position: `true` where the function also returns and stores none of it.
-pub(crate) fn unwritten_params(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> HashMap<(usize, usize), bool> {
+pub(crate) fn unwritten_params(module: &TypedModule, imports: &std::collections::BTreeMap<String, TypedModule>) -> HashMap<(usize, usize), bool> {
     let check = crate::container_safety::NestedCheck::new(module, imports);
     let mut out = HashMap::new();
     let mut functions = collect_no_capture_fn_slots(module, imports);
@@ -2691,7 +2691,7 @@ fn collect_fn_vals(expr: &TypedExpr, out: &mut HashMap<usize, Type>) {
     }
 }
 
-fn collect_no_capture_fn_slots(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> HashMap<usize, Type> {
+fn collect_no_capture_fn_slots(module: &TypedModule, imports: &std::collections::BTreeMap<String, TypedModule>) -> HashMap<usize, Type> {
     let mut out = HashMap::new();
     for stmt in &module.statements {
         match stmt {
