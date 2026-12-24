@@ -785,7 +785,7 @@ impl LinesSource {
         self.buf.clear();
         self.scanned = 0;
         TaggedOutcome::Err(format!(
-            "lines(): a single line exceeded {} bytes — refusing to buffer unbounded input",
+            "lines(): a single line exceeded {} bytes without a newline — refusing to buffer unbounded input",
             self.max_line_bytes
         ))
     }
@@ -4473,7 +4473,7 @@ mod tests {
             for _ in 0..(n_chunks + 4) {
                 match pull_tagged(unwrap_stream(lines)) {
                     TaggedOutcome::Err(m) => {
-                        assert!(m.contains("a single line exceeded"), "unexpected err: {m}");
+                        assert!(m.contains("without a newline"), "unexpected err: {m}");
                         saw_err = true;
                         break;
                     }
