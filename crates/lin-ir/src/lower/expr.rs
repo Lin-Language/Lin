@@ -427,14 +427,7 @@ pub(crate) fn try_lower_sum_field_read(
     // One arm producing `Null` in the result representation.
     let null_arm = |builder: &mut FuncBuilder, incomings: &mut Vec<(Temp, BlockId)>| {
         let n = builder.const_temp(Const::Null);
-        let out = if shares_a_shape(result_type, &Type::Null) {
-            coerce_to_slot_type(n, &Type::Null, result_type, builder)
-        } else {
-            // Narrowing rules this arm out, and the result has no `Null`.
-            let any = Type::TypeVar(u32::MAX);
-            let boxed = coerce_to_slot_type(n, &Type::Null, &any, builder);
-            coerce_to_slot_type(boxed, &any, result_type, builder)
-        };
+        let out = coerce_to_slot_type(n, &Type::Null, result_type, builder);
         incomings.push((out, builder.current_block));
         builder.terminate(Terminator::Jump(merge_bb));
     };
