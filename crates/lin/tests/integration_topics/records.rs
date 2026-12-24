@@ -13302,3 +13302,32 @@ range(0, 2).for(i =>
         ]
     );
 }
+
+#[test]
+fn test_a_nullable_record_field_converted_into_a_wider_union_is_boxed() {
+    let src = r##"
+import { print } from "std/io"
+type R = { "f": Int32 }
+type A = { "g": R | Null }
+type B = { "g": R | Null | Boolean }
+type C = { "g": R | Null | String, "z": Int32 }
+type D = { "z": Int32, "g": R | Null }
+type Nested = { "o": A | Null }
+type Wider = { "o": B | Null }
+val f = (a: A, d: D, n: Nested): Null =>
+  val b: B = a
+  val c: C = d
+  val w: Wider = n
+  print("${b} ${c["g"]} ${c["z"]} ${w}")
+  return null
+val a: A = { "g": { "f": 31 } }
+val d: D = { "z": 1, "g": { "f": 2 } }
+f(a, d, { "o": a })
+f({ "g": null }, { "z": 3, "g": null }, { "o": null })
+print(a)
+"##;
+    let expected = r##"{"g": {"f": 31}} {"f": 2} 1 {"o": {"g": {"f": 31}}}
+{"g": null} null 3 {"o": null}
+{"g": {"f": 31}}"##;
+    assert_eq!(run(src).join("\n"), expected);
+}

@@ -1820,6 +1820,16 @@ impl<'ctx> Codegen<'ctx> {
                         return (v, fty.clone(), true);
                     }
                 }
+                // A nullable record is held as a raw pointer, which a union slot cannot take as it is.
+                if Self::is_union_type(fty)
+                    && Self::field_slot(fty).is_tagged()
+                    && !Self::field_slot(&src_fty).is_tagged()
+                    && Self::nullable_sealed_record_type(&src_fty).is_some()
+                {
+                    let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    let boxed = self.box_value_repr(raw, &src_fty, true);
+                    return (boxed, fty.clone(), true);
+                }
                 let v = self.sealed_field_get(*obj, k, src_fields, fty);
                 self.note_tagged_target_shell(src_fields, k, fty, v, shells);
                 (v, fty.clone(), false)
