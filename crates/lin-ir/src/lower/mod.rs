@@ -153,6 +153,7 @@ pub fn lower_entry_module_with_imports(
     // A mocked export is not the body the module declares.
     if replaced.is_empty() {
         ctx.effects = EffectIndex::new(module, imports);
+        ctx.reading_params = crate::monomorphize::reading_params(module, imports);
     }
     ctx.intrinsics = module.intrinsics.clone();
 
@@ -760,6 +761,7 @@ pub fn lower_import_module_with_imports(
     ctx.replaced_syms = replaced_symbols(all_replaced);
     if all_replaced.is_empty() {
         ctx.effects = EffectIndex::new(module, imports);
+        ctx.reading_params = crate::monomorphize::reading_params(module, imports);
     }
     ctx.intrinsics = module.intrinsics.clone();
 
@@ -1040,6 +1042,8 @@ pub(crate) struct LowerCtx {
     func_counter: u32,
     /// What each function may do that another step of a combinator chain could see.
     effects: EffectIndex,
+    /// See [`crate::monomorphize::reading_params`].
+    reading_params: std::collections::HashSet<(usize, usize)>,
     /// Bindings made by lowering itself, numbered far above any source slot.
     synthetic_slots: usize,
     /// Sources `version_over_packed_source` has already decided to read tag-checked.
@@ -1261,6 +1265,7 @@ impl LowerCtx {
             pending_functions: Vec::new(),
             func_counter: 0,
             effects: Default::default(),
+            reading_params: Default::default(),
             synthetic_slots: 0,
             tagged_source_slots: Default::default(),
             checked_source_slots: Default::default(),

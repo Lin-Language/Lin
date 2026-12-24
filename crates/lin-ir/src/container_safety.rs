@@ -1736,6 +1736,17 @@ impl<'a> NestedCheck<'a> {
         NestedCheck { pass: Pass { main, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), call_copies: RefCell::new(Vec::new()), rewritten: RefCell::new(Vec::new()), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) } }
     }
 
+    /// Whether `func`, in the module being compiled, only reads the converted copy it is given as its
+    /// `idx`th argument: it writes, returns and stores none of it, and hands it to nothing untraced.
+    pub(crate) fn only_reads(&self, func: &TypedExpr, idx: usize, declared: &Type) -> bool {
+        self.pass.copy_visiting.borrow_mut().clear();
+        self.pass.depth.set(0);
+        matches!(
+            self.pass.copy_use(MAIN, func, idx, declared, declared),
+            Some(u) if u.write.is_none() && !u.returned && !u.kept && u.passed_unknown.is_none()
+        )
+    }
+
     /// Whether the function `func` names, in the module `origin`, takes the caller's own record at `idx`.
     pub(crate) fn takes_record(&self, origin: Option<&str>, func: &TypedExpr, idx: usize) -> bool {
         self.pass.takes_caller_record(origin.unwrap_or(MAIN), func, idx)
