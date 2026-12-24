@@ -487,6 +487,11 @@ impl<'ctx> Codegen<'ctx> {
         if let Some(graph) = lin_ir::map_copy::map_record_copy(from_ty, to_ty) {
             return self.compile_map_copy(val, from_ty, to_ty, &graph);
         }
+        if let (Type::FixedArray(from), Type::FixedArray(to)) = (from_ty, to_ty) {
+            if lin_ir::map_copy::tuple_relayout(from_ty, to_ty) {
+                return self.tuple_reprojected(val, from, to);
+            }
+        }
         if let Some(element) = lin_ir::map_copy::sum_list_relayout(from_ty, to_ty) {
             return self.compile_sum_list_copy(val, element);
         }
@@ -595,6 +600,11 @@ impl<'ctx> Codegen<'ctx> {
                 // A null/Null source into a NullableRecord slot: return null ptr.
                 if matches!(from_ty, Type::Null) || !val.is_pointer_value() {
                     return Some(self.context.ptr_type(inkwell::AddressSpace::default()).const_null().into());
+                }
+                // A sum node is not a box: read the variant's fields out of the node.
+                if let Some(sum) = src_repr.sumnode_sum_ty() {
+                    let fields = Self::nullable_sealed_record_type(to_ty)?.clone();
+                    return Some(self.sumnode_project_to_sealed(val, sum, &fields));
                 }
                 // A boxed/union source -> project into the sealed inner type, null-guarded (the record's
                 // fields come from `named_nullable_record`, which resolves BOTH the inline `{...} | Null`

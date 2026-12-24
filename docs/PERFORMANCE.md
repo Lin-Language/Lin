@@ -60,6 +60,11 @@ contents, which the digest does not; run it as well.
   `lin-orch/bench` wrapper used by `scripts/bench_ab.sh`), and discard runs taken at load average ≥ 16.
   Thread-heavy programs are bimodal when the scheduler places threads freely; pin them
   (`taskset -c 2,3`) and compare the 25th percentile.
+- **Huge-page stalls.** The allocator asks for transparent huge pages; where
+  `/sys/kernel/mm/transparent_hugepage/defrag` is `madvise`, a program with large buffers can stall in
+  memory compaction when memory is fragmented, and Rust or Go beside it does not (#1345). A run that was hit
+  has a `sys` time many times that of the program's other runs (`/usr/bin/time`, or `ru_stime`), and
+  `compact_stall` in `/proc/vmstat` rises across it. Record both with the timings, and discard such runs.
 - **Instruction counts.** `valgrind --tool=callgrind` on a binary built with `LIN_NO_AVX512=1` (valgrind
   cannot decode AVX-512; `LIN_NO_OPT=1` would change what is measured). Ir is deterministic and is the
   right signal on a loaded machine, but it cannot see branch mispredictions or cache misses, so a change
@@ -965,6 +970,38 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 ---
 
 ## 4. Current standing
+
+### Lin and Rust, 2026-12-24
+
+Master `aa4154cd4`, `RUNS=5`, each cell the lower of two passes, min wall-clock ms. Lin and Rust ran one after the other
+on the same machine with nothing else running (1-minute load 2 to 6). The table is in
+`benchmarks/compare/results/2026-12-24.txt`.
+
+| Workload | Lin | Rust | Lin / Rust |
+|---|---:|---:|---:|
+| dijkstra | 124 | 947 | 0.13 |
+| interp | 940 | 831 | 1.13 |
+| parallel | 541 | 542 | 1.00 |
+| records | 1630 | 1618 | 1.01 |
+| nbody | 861 | 919 | 0.94 |
+| knucleotide | 753 | 1225 | 0.61 |
+| binarytrees | 1104 | 1414 | 0.78 |
+| revcomp | 666 | 674 | 0.99 |
+| closures | 788 | 740 | 1.06 |
+| optres | 776 | 749 | 1.04 |
+| bytecode | 905 | 914 | 0.99 |
+| analytics | 548 | 888 | 0.62 |
+| csvparse | 940 | 1192 | 0.79 |
+| hashjoin | 1104 | 1166 | 0.95 |
+| lists | 506 | 563 | 0.90 |
+
+Rust's time divided by Lin's, geometric mean: 1.11 over the 13 workloads the table below uses for its first mean, 1.11 with
+`lists`, 1.26 with `lists` and `dijkstra`. `pipeline` (42 against 3667) and `recursion` (68 against 1288) are left out for the reason given below.
+
+`revcomp` runs at one of two speeds: 517 or 668 ms on `459ad6f0` on 2026-12-23, and 666 on both `459ad6f0` and this
+master on 2026-12-24, so the difference from the table below is not a change in the compiler. The cause is not known.
+
+### All seven languages, 2026-12-23
 
 Cross-language suite, `benchmarks/compare/compare.sh`, 2026-12-23, `RUNS=5`, on master `459ad6f0` (after 2.0.3,
 up to #1096), min wall-clock ms including process startup (lower is faster). The whole suite ran twice and each cell is the lower of

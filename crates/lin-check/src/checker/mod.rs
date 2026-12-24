@@ -68,6 +68,11 @@ pub struct Checker {
     current_function: Option<String>,
     /// True when compiling an expression that is in tail position of current_function.
     in_tail_position: bool,
+    /// What checking the literal data written at a span against a type gave, while the outermost
+    /// literal that several records could be is open, and how many such literals are. Without it
+    /// each level of a nested literal is checked twice or more.
+    literal_trials: std::collections::HashMap<(u32, u32, u32, String), Result<TypedExpr, Diagnostic>>,
+    literal_trial_depth: usize,
     /// Set while checking an object/array literal against the dynamic top type (`AnyVal`): such a
     /// literal is wire-shaped data, so it stays a string-keyed map (decision 2 packs typed records only).
     pub(crate) dynamic_literal: bool,
@@ -297,6 +302,10 @@ pub struct Checker {
     pub(crate) last_branch_events: Vec<Option<String>>,
     /// Reads of an index place whose narrowing was dropped, with why. Used to explain a later error.
     pub(crate) dropped_reads: Vec<(Span, crate::checker::expr::DropCause)>,
+    /// Index places a type test has read, with the slot of the binding each is rooted at.
+    tested_places: Vec<(crate::checker::expr::PlacePath, usize)>,
+    /// Later reads of those places, which the test did not narrow. Used to explain a later error.
+    reads_after_test: Vec<Span>,
     /// The `AnyVal` variables whose narrowing a write ended, by slot, with that write.
     pub(crate) anyval_ended: std::collections::HashMap<usize, crate::checker::expr::DropCause>,
     /// The facts of every structural `is` test that kept its value as the same record.
@@ -547,6 +556,8 @@ impl Checker {
             diagnostics: Vec::new(),
             current_function: None,
             in_tail_position: false,
+            literal_trials: std::collections::HashMap::new(),
+            literal_trial_depth: 0,
             in_has_pattern: false,
             dynamic_literal: false,
             intrinsic_slots: std::collections::HashMap::new(),
@@ -625,6 +636,8 @@ impl Checker {
             index_events: Vec::new(),
             last_branch_events: Vec::new(),
             dropped_reads: Vec::new(),
+            tested_places: Vec::new(),
+            reads_after_test: Vec::new(),
             anyval_ended: std::collections::HashMap::new(),
             same_record_views: Vec::new(),
             std_import_slots: std::collections::HashMap::new(),
@@ -741,6 +754,27 @@ impl Checker {
                 Some(h) => format!("{h}; {advice}"),
                 None => advice.to_string(),
             });
+        }
+    }
+
+    /// A type mismatch at a read of an index place that an earlier test looked at gets the way to make
+    /// the test count: the test narrowed what it read, not what a later read finds.
+    fn explain_reads_after_test(&mut self) {
+        for d in self.diagnostics.iter_mut() {
+            let within = |read: &Span| read.file_id == d.span.file_id && d.span.start <= read.start && read.end <= d.span.end;
+            if d.severity == lin_common::Severity::Error
+                && d.message.starts_with("Expected type")
+                && d.message.contains(" | ")
+                && d.notes.is_empty()
+                && self.reads_after_test.iter().any(within)
+            {
+                let advice = "testing a field, element or map read does not narrow a later read of it: \
+                              read it into a `val` before testing it, or use `match`";
+                d.help = Some(match d.help.take() {
+                    Some(h) => format!("{h}; {advice}"),
+                    None => advice.to_string(),
+                });
+            }
         }
     }
 
@@ -882,6 +916,7 @@ impl Checker {
         self.report_uninferred_handle_calls();
 
         self.explain_dropped_reads();
+        self.explain_reads_after_test();
         self.drop_follow_on_errors();
         self.add_type_name_help();
 

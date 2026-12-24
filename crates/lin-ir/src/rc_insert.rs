@@ -1146,9 +1146,10 @@ pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide:
 }
 
 /// The values of a chain of field reads that nothing keeps: `(phi, field read)` where the phi joins
-/// that read with `null` (`a["b"]` of a nullable `a`), and the phi itself is only read, straight
-/// away, with nothing else run in between.
-fn borrowed_chain_links(func: &LinFunction) -> Vec<(Temp, Temp)> {
+/// that read with `null` (`a["b"]` of a nullable `a`), and the phi itself is only read. What runs
+/// between the join and a read may not release a reference or write anything but scalars: tests,
+/// arithmetic, other field reads, box clones and calls that leave the heap alone.
+fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes) -> Vec<(Temp, Temp)> {
     let mut out = Vec::new();
     for block in &func.blocks {
         for i in &block.instructions {
@@ -1170,7 +1171,7 @@ fn borrowed_chain_links(func: &LinFunction) -> Vec<(Temp, Temp)> {
                 None
             });
             let Some(read) = read else { continue };
-            if only_passed_through(func, block, *dst) {
+            if only_passed_through(func, writes, block, *dst) {
                 out.push((*dst, read));
             }
         }
@@ -1193,7 +1194,7 @@ fn chain_incomings(func: &LinFunction, phi: Temp) -> Option<Vec<Temp>> {
 /// Whether every use of `value`, defined by a phi of `block`, keeps nothing of it (a test, a
 /// comparison, a copy of its scalar, a measurement, a field read) and every path from the phi to that
 /// use runs only instructions that release nothing and write nothing but scalars.
-fn only_passed_through(func: &LinFunction, block: &BasicBlock, value: Temp) -> bool {
+fn only_passed_through(func: &LinFunction, writes: &crate::rc_elide::Writes, block: &BasicBlock, value: Temp) -> bool {
     let instructions = || func.blocks.iter().flat_map(|b| b.instructions.iter());
     // the same pointer under another type: nothing is allocated, retained or released to get it
     let renames = |src: Temp, from_ty: &Type, to_ty: &Type| {
@@ -1249,6 +1250,9 @@ fn only_passed_through(func: &LinFunction, block: &BasicBlock, value: Temp) -> b
         | Instruction::GlobalValGet { .. }
         | Instruction::CellGet { .. }
         | Instruction::CallIntrinsic { intrinsic: Intrinsic::Length, .. } => true,
+        // a callee that changes nothing on the heap drops no reference a container holds
+        Instruction::Call { .. } => writes.call_leaves_heap(&func.temp_types, i),
+        Instruction::FieldGet { .. } | Instruction::CloneBox { .. } => true,
         Instruction::GlobalValSet { ty, .. } | Instruction::CellSet { ty, .. } => is_value_ty(ty),
         Instruction::Coerce { src, from_ty, to_ty, .. } => is_value_ty(to_ty) || renames(*src, from_ty, to_ty),
         _ => field_of(i),
@@ -1632,7 +1636,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
     // clones of a modelled read that are only borrowed
     let mut clone_views: HashMap<Temp, Temp> = HashMap::new();
     let cx1 = Cx { arity, box_parent: box_parent.clone(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: ubox_payload.clone(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone(), null_consts: null_consts.clone() };
-    let chained: HashSet<Temp> = borrowed_chain_links(func).into_iter().map(|(_, read)| read).collect();
+    let chained: HashSet<Temp> = borrowed_chain_links(func, writes).into_iter().map(|(_, read)| read).collect();
     'cv: for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         let Instruction::CloneBox { dst, src, .. } = i else { continue };
         let (Some(container), true) = (box_parent.get(dst).copied(), is_union(func, *dst) && is_union(func, *src) && box_parent.contains_key(src)) else { continue };
@@ -2963,7 +2967,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         }
     }
     // What a chain of field reads joins with `null` is a view, like the field it is read from.
-    for (dst, parent) in borrowed_chain_links(func) {
+    for (dst, parent) in borrowed_chain_links(func, writes) {
         let (Some(c), Some(incomings)) = (cls(dst), chain_incomings(func, dst)) else { continue };
         let mut of = BTreeSet::new();
         let viewed = incomings.iter().all(|t| match (cls(*t), t == &parent) {
@@ -4047,13 +4051,21 @@ mod tests {
     fn a_chain_value_that_is_returned_is_not_a_view() {
         let mut f = chain(None);
         f.blocks[5].terminator = Terminator::Return(Some(Temp(4)));
-        assert_eq!(borrowed_chain_links(&f), vec![]);
+        assert_eq!(borrowed_chain_links(&f, &Default::default()), vec![]);
     }
 
     #[test]
     fn a_chain_link_has_nothing_run_between_it_and_the_next_read() {
-        assert_eq!(borrowed_chain_links(&chain(None)), vec![(Temp(4), Temp(6))]);
+        assert_eq!(borrowed_chain_links(&chain(None), &Default::default()), vec![(Temp(4), Temp(6))]);
         let release = Instruction::Release { val: Temp(0), ty: Type::Null };
-        assert_eq!(borrowed_chain_links(&chain(Some(release))), vec![]);
+        assert_eq!(borrowed_chain_links(&chain(Some(release)), &Default::default()), vec![]);
+    }
+
+    #[test]
+    fn a_chain_value_stays_a_view_past_what_releases_nothing() {
+        let other_read = Instruction::FieldGet { dst: Temp(10), object: Temp(0), field: "e".into(), obj_ty: Type::Null, result_ty: Type::Null };
+        assert_eq!(borrowed_chain_links(&chain(Some(other_read)), &Default::default()), vec![(Temp(4), Temp(6))]);
+        let unknown = Instruction::Call { dst: Temp(10), callee: CallTarget::Indirect(Temp(0)), args: vec![], ret_ty: Type::Null };
+        assert_eq!(borrowed_chain_links(&chain(Some(unknown)), &Default::default()), vec![]);
     }
 }

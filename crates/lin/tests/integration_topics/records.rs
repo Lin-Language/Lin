@@ -14462,13 +14462,12 @@ fn test_a_value_of_the_type_is_written_into_a_recursive_slot() {
     }
 }
 
-/// #1307: a record laid out like the slot's type but listing something else, and a float where the
-/// type has an integer, are not of the type.
+/// #1307: a record laid out like the slot's type but listing something else, or lacking a field, is
+/// not of the type.
 #[test]
 fn test_a_lookalike_value_is_not_written_into_a_recursive_slot() {
     let writes = [
         ("val s: S = { \"a\": 2, \"kids\": [\"no\"] }", "[s]"),
-        ("", "[{ \"a\": 4.0, \"kids\": [] }]"),
         ("", "[{ \"a\": 4 }]"),
     ];
     for (decl, value) in writes {
@@ -14943,6 +14942,23 @@ val any = (v: AnyVal): AnyVal => v
 val d: D = { "one": "x", "o": null, "n": 3, "l": ["q"], "m": {} }
 "#;
 
+/// #1290: a write through AnyVal or a generic is held to a literal type.
+#[test]
+fn test_a_value_that_is_not_the_literal_faults_through_any_val() {
+    let writes = [
+        "any(d)[\"one\"] = \"z\"",
+        "any(d)[\"o\"] = \"z\"",
+        "any(d)[\"n\"] = 7",
+        "push(any(d)[\"l\"], \"z\")",
+        "any(d)[\"m\"][\"k\"] = \"z\"",
+        "val poke = <T>(x: T): Null =>\n  var y = x\n  y[\"one\"] = \"z\"\n  return null\npoke(d)",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{LITERAL_SLOTS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
 #[test]
 fn test_the_literal_is_written_through_any_val() {
     let out = run(&format!(
@@ -14970,6 +14986,24 @@ val t: T = { "v": 1, "l": null }
 val x: { "xs": String[], "m": { String: Int32 }, "a": Int32, "t": T } = { "xs": ["a"], "m": { "a": 1 }, "a": 1, "t": t }
 var y = { "a": 1, "t": t }
 "#;
+
+/// #1291: a record binds its field types whether named, written inline or inferred, also one that
+/// holds a recursive value.
+#[test]
+fn test_an_unnamed_record_holding_a_recursive_value_checks_writes_through_any_val() {
+    let writes = [
+        "push(any(x)[\"xs\"], 1)",
+        "any(x)[\"m\"][\"b\"] = \"s\"",
+        "any(x)[\"a\"] = \"s\"",
+        "any(x)[\"t\"] = \"s\"",
+        "any(y)[\"a\"] = \"s\"",
+        "any(y)[\"t\"] = 5",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{UNNAMED_RECORDS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
 
 #[test]
 fn test_values_of_the_type_are_written_into_an_unnamed_record_through_any_val() {
@@ -15028,6 +15062,22 @@ fn test_a_long_chain_is_dropped_written_tested_and_converted() {
     ];
     for (body, want) in uses {
         assert_eq!(run(&format!("{DEEP_CHAIN}{body}\n")), [want], "{body}");
+    }
+}
+
+/// Millions of records, lists and maps one inside another are released on a thread with a small stack.
+#[test]
+fn test_millions_of_nested_values_are_dropped_on_a_worker() {
+    let nest = [
+        "var c: AnyVal = []\n  range(1, 3000000).for(i =>\n    c = [c]\n  )",
+        "var c: AnyVal = {}\n  range(1, 3000000).for(i =>\n    c = { \"next\": c }\n  )",
+        "val c = build(3000000)",
+    ];
+    for build in nest {
+        let body = format!(
+            "import {{ async, await }} from \"std/async\"\nval work = (): Int32 =>\n  {build}\n  return 1\nval r = await(async(work))\nprint(r)"
+        );
+        assert_eq!(run(&format!("{DEEP_CHAIN}{body}\n")), ["1"], "{build}");
     }
 }
 
@@ -16120,4 +16170,352 @@ print("${l.length()} ${j["i"]["l"][1]["s"]}")
 "#;
     assert_eq!(run(src), vec!["x 7", "2 y"]);
     run_asan_case(src, true, true);
+}
+
+/// #1322: the records of a union a literal could be decide its field types between them, so a value
+/// any of them allows is written later.
+#[test]
+fn test_a_literal_two_records_could_be_takes_the_types_they_declare() {
+    for t in ["X | Y | String", "Y | X | String", "(X | Y)[]", "{ String: Y | X }"] {
+        let (value, reach) = match t {
+            "(X | Y)[]" => ("[LIT]", "val r = v[0]"),
+            "{ String: Y | X }" => ("{ \"k\": LIT }", "val r = v[\"k\"]"),
+            _ => ("LIT", "val r = v"),
+        };
+        let value = value.replace("LIT", r#"{ "a": 1, "c": "cc" }"#);
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type X = {{ "a": Int32, "b": Int32 | Null }}
+type Y = {{ "a": Int32, "c": String | Null }}
+val v: {t} = {value}
+{reach}
+if r is Y then
+  r["c"] = null
+  print(r["c"])
+"#
+        ));
+        assert_eq!(out, vec!["null"], "{t}");
+    }
+}
+
+#[test]
+fn test_a_literal_two_records_could_be_keeps_their_containers_wide() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type P = { "a": Int32, "f": (Int32 | String)[], "m": { String: Int32 | Null }, "u": 1 | 2 }
+type Q = { "a": Int32, "g": Boolean | Null }
+val v: (P | Q)[] = [{ "a": 1, "f": [1], "m": { "k": 3 }, "u": 2 }]
+val r = v[0]
+if r is P then
+  r["f"].push("s")
+  r["m"]["k"] = null
+  r["u"] = 1
+  print(r["f"])
+  print(r["m"]["k"])
+  print(r["u"])
+"#);
+    assert_eq!(out, vec![r#"[1, "s"]"#, "null", "1"]);
+}
+
+#[test]
+fn test_a_literal_in_a_union_with_a_string_takes_its_records_literal_types() {
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "l": R | Null, "u": 1 | 2 }
+val any = (v: AnyVal): AnyVal => v
+val b: R | String = { "l": null, "u": 2 }
+any(b)["u"] = 1
+print(b)
+"#);
+    assert_eq!(out, vec![r#"{"l": null, "u": 1}"#]);
+}
+
+#[test]
+fn test_an_inferred_null_or_empty_field_of_a_record_holding_a_recursive_value_takes_any_value() {
+    let out = run(r#"
+import { print } from "std/io"
+type T = { "v": Int32, "l": T | Null }
+val t: T = { "v": 1, "l": null }
+val any = (v: AnyVal): AnyVal => v
+val x = { "a": null, "m": {}, "t": t }
+any(x)["a"] = 7
+any(x)["m"] = "s"
+print(x)
+"#);
+    assert_eq!(out, vec![r#"{"a": 7, "m": "s", "t": {"v": 1, "l": null}}"#]);
+}
+
+#[test]
+fn test_a_record_field_without_null_takes_only_a_record_through_any_val() {
+    let declared = r#"type R = { "inner": { "n": Int32 }, "s": String }
+val r: R = { "inner": { "n": 1 }, "s": "x" }"#;
+    let inferred = r#"val r = { "inner": { "n": 1 }, "s": "x" }"#;
+    let beside_null = r#"val r = { "inner": { "n": 1 }, "none": null, "empty": {} }"#;
+    let listed = r#"type R = { "inner": { "n": Int32 }, "s": String }
+val xs: R[] = [{ "inner": { "n": 1 }, "s": "x" }]
+val r = xs[0]"#;
+    for decl in [declared, inferred, beside_null, listed] {
+        for value in ["null", "5", "\"s\"", "[1]"] {
+            let err = run_expect_err(&format!(
+                "import {{ print }} from \"std/io\"\n{decl}\nval any = (v: AnyVal): AnyVal => v\nany(r)[\"inner\"] = {value}\nprint(r[\"inner\"][\"n\"])\n"
+            ));
+            assert!(err.contains("is not of the field's type"), "{decl} {value}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_a_deep_literal_two_records_could_be_is_checked_once_per_level() {
+    for (second, depth) in [("T | Null | String", 40), ("A | String | Null", 40)] {
+        let literal = (0..depth).fold("null".to_string(), |next, i| format!("{{ \"v\": {i}, \"next\": {next} }}"));
+        let out = run(&format!(
+            "import {{ print }} from \"std/io\"\ntype A = {{ \"v\": Int32, \"next\": T | Null }}\ntype B = {{ \"v\": Int64, \"next\": {second} }}\ntype T = A | B\nval t: T = {literal}\nprint(t[\"v\"])\n"
+        ));
+        assert_eq!(out, vec![(depth - 1).to_string()]);
+    }
+}
+
+#[test]
+fn test_a_literal_no_single_record_holds_the_shared_types_of_keeps_its_own() {
+    let out = run(r#"
+import { print } from "std/io"
+type A = { "u": "x" | Null, "w": Int32 | Null }
+type B = { "u": Int32 | Null, "w": String | Null }
+val v: A | B | String = { "u": null, "w": null }
+if v is A then print("A") else print("other")
+print(v)
+"#);
+    assert_eq!(out, vec!["A", r#"{"u": null, "w": null}"#]);
+}
+
+/// A whole float written through `AnyVal` into a slot whose type refers to itself converts to the
+/// integer the slot wants, as in any other slot (#1311). A shared record stays shared.
+#[test]
+fn test_a_whole_float_converts_in_a_recursive_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "a": Int32, "kids": R[], "one": R | Null, "m": { String: R }, "w": Float64 }
+val mk = (): R => { "a": 1, "kids": [], "one": null, "m": {}, "w": 1.5 }
+val put = (x: AnyVal, v: AnyVal): Null => x["one"] = v
+val kids = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val set = (xs: AnyVal, v: AnyVal): Null => xs[0] = v
+val wire: AnyVal = { "a": 2.0, "kids": [{ "a": 3.0, "kids": [], "one": null, "m": {}, "w": 2 }], "one": null, "m": { "k": { "a": 5.0, "kids": [], "one": null, "m": {}, "w": 1.0 } }, "w": 4 }
+val r = mk()
+put(r, wire)
+print(r)
+val list: R[] = [mk()]
+set(list, wire)
+print(list[0]["kids"][0]["a"] + 1)
+val shared = mk()
+val mixed: AnyVal = [shared, { "a": 4.0, "kids": [], "one": null, "m": {}, "w": 0 }]
+kids(r, mixed)
+shared["a"] = 9
+print(r["kids"][0]["a"] + r["kids"][1]["a"])
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            r#"{"a": 1, "kids": [], "one": {"a": 2, "kids": [{"a": 3, "kids": [], "one": null, "m": {}, "w": 2.0}], "one": null, "m": {"k": {"a": 5, "kids": [], "one": null, "m": {}, "w": 1.0}}, "w": 4.0}, "m": {}, "w": 1.5}"#,
+            "4",
+            "13",
+        ]
+    );
+    run_asan_case(src, true, true);
+    for (written, field) in [(r#"{ "a": 4.5, "kids": [] }"#, "kids"), (r#"{ "kids": [] }"#, "kids")] {
+        let bad = format!(
+            r#"type R = {{ "a": Int32, "kids": R[] }}
+val put = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
+val r: R = {{ "a": 0, "kids": [] }}
+val wire: AnyVal = [{written}]
+put(r, wire)
+"#
+        );
+        let fault = run_expecting_fault(&bad);
+        assert!(fault.contains(field) && fault.contains("not of the field's type"), "{fault}");
+    }
+}
+
+/// Stores into a list, map or record that was viewed more widely are checked at run time, as are `is` tests and the
+/// record conversions they make. Each walks a value that holds itself, or shares its parts, once.
+const CYCLIC_STORES: &str = r##"import { push, insertAt, length } from "std/array"
+import { print } from "std/io"
+import { range, for, concat } from "std/iter"
+import { toString } from "std/string"
+
+type N = { "name": String, "kids": N[], "by": { String: N }, "pair": [N | Null, Int32], "l": N | Null, "r": N | Null }
+
+val node = (name: String): N =>
+  val kids: N[] = []
+  val by: { String: N } = {}
+  return { "name": name, "kids": kids, "by": by, "pair": [null, 1], "l": null, "r": null }
+
+val cyclic = (): N =>
+  val n = node("c")
+  n["kids"].push(n)
+  n["kids"].push(n)
+  n["by"]["a"] = n
+  n["by"]["b"] = n
+  n["pair"] = [n, 2]
+  n["l"] = n
+  n["r"] = n
+  return n
+
+val dag = (depth: Int32): N =>
+  var n = node("leaf")
+  range(0, depth).for(i =>
+    val up = node("up")
+    up["l"] = n
+    up["r"] = n
+    up["kids"].push(n)
+    up["kids"].push(n)
+    n = up
+  )
+  return n
+
+val stores = (v: N, label: String): Null =>
+  val xs: N[] = [node("x")]
+  val seenList: AnyVal = xs
+  xs.push(v)
+  print("${label} push")
+  xs[0] = v
+  print("${label} element write")
+  xs.insertAt(0, v)
+  print("${label} insertAt")
+  val ys = xs.concat([v])
+  val zs: N[] = [v, ...xs]
+  val seenBoth: AnyVal = ys
+  ys.push(v)
+  zs.push(v)
+  print("${label} concat spread ${length(ys)} ${length(zs)}")
+  val m: { String: N } = {}
+  val seenMap: AnyVal = m
+  m["k"] = v
+  print("${label} map set")
+  val holder: { "x": N } = { "x": node("x") }
+  val open: AnyVal = holder
+  open["x"] = v
+  print("${label} field write ${holder["x"]["name"]}")
+  val any: AnyVal = v
+  match any
+    is N => print("${label} is")
+    else => print("${label} is not")
+  val listed: AnyVal = [v, v]
+  match listed
+    is N[] => print("${label} is list")
+    else => print("${label} is not list")
+  return null
+
+stores(cyclic(), "cycle")
+stores(dag(40), "dag")
+"##;
+
+#[test]
+fn test_stores_and_is_tests_of_cyclic_and_shared_values_end() {
+    let mut want = Vec::new();
+    for value in ["cycle", "dag"] {
+        for step in ["push", "element write", "insertAt", "concat spread 5 5", "map set", "field write", "is", "is list"] {
+            want.push(match (step, value) {
+                ("field write", "cycle") => "cycle field write c".to_string(),
+                ("field write", _) => "dag field write up".to_string(),
+                _ => format!("{value} {step}"),
+            });
+        }
+    }
+    assert_eq!(run_asan_case(CYCLIC_STORES, false, false).expect("build"), want);
+    if let Some(out) = run_asan_case(CYCLIC_STORES, true, false) {
+        assert_eq!(out, want, "ASan");
+    }
+}
+
+#[test]
+fn test_a_push_of_a_cyclic_record_into_a_widely_viewed_list_ends_in_either_declaration_order() {
+    let source = r##"import { push } from "std/array"
+import { print } from "std/io"
+
+type A = { "b": B | Null, "bs": B[], "t": [A | Null, Int32] }
+type B = { "a": A | Null, "am": { String: A }, "as": A[] }
+type Other = { "o": Int32 }
+type C = B | Other
+
+val main = (): Null =>
+  val v1: A = { "b": null, "bs": [], "t": [null, 0] }
+  val as1: A[] = [v1, v1]
+  val v2: B = { "a": v1, "am": { "k0": v1, "k1": v1 }, "as": as1 }
+  val v3: A = { "b": v2, "bs": [v2, v2], "t": [v1, 1] }
+  val t = v3["bs"][0]["am"]["k0"]
+  if t != null then
+    val w8: { String: A | Other } = { "k": t }
+    val u = w8["k"]
+    if u is A then print("isA")
+  v1["bs"].push(v2)
+  print("push 1")
+  v1["bs"].push(v2)
+  v1["b"] = v2
+  v1["t"] = [v1, 2]
+  v2["a"] = v1
+  v2["am"]["k2"] = v1
+  v2["as"].push(v1)
+  print("typed stores")
+  val any: AnyVal = v1
+  any["b"] = v2
+  print("field write through AnyVal")
+  match any
+    is A => print("is A")
+    else => print("not A")
+  val anyB: AnyVal = v2
+  anyB["am"]["k3"] = v1
+  print("map set through AnyVal")
+  match anyB
+    is B => print("is B")
+    else => print("not B")
+  match any
+    is C => print("B or Other")
+    else => print("neither")
+  val m: AnyVal = v2["am"]
+  match m
+    is { String: A } => print("is map")
+    else => print("not map")
+  val l: AnyVal = v2["as"]
+  match l
+    is A[] => print("is list")
+    else => print("not list")
+  val tu: AnyVal = v1["t"]
+  match tu
+    is [A | Null, Int32] => print("is tuple")
+    else => print("not tuple")
+  return null
+main()
+"##;
+    let mut lines: Vec<&str> = source.split('\n').collect();
+    let want = ["isA", "push 1", "typed stores", "field write through AnyVal", "is A", "map set through AnyVal", "is B", "neither", "is map", "is list", "not tuple"];
+    for order in 0..2 {
+        if order == 1 {
+            let first = lines.iter().position(|l| l.starts_with("type A =")).unwrap();
+            lines.swap(first, first + 1);
+        }
+        let source = lines.join("\n");
+        assert_eq!(run_asan_case(&source, false, false).expect("build"), want, "order {order}");
+        if let Some(out) = run_asan_case(&source, true, false) {
+            assert_eq!(out, want, "ASan, order {order}");
+        }
+    }
+}
+
+#[test]
+fn test_a_literal_only_one_record_can_be_is_shared_wherever_it_is_held() {
+    for (decl, read) in [
+        (r#"val h: [U, Int32] = [{ "n": 9 }, 1]"#, "h[0]"),
+        (r#"val h: U[] = [{ "n": 9 }]"#, "h[0]"),
+        (r#"val h: { "u": U } = { "u": { "n": 9 } }"#, r#"h["u"]"#),
+        (r#"val h: { String: U } = { "u": { "n": 9 } }"#, r#"h["u"]"#),
+        (r#"val h: [[U, Int32], Int32] = [[{ "n": 9 }, 1], 2]"#, "h[0][0]"),
+    ] {
+        for order in ["B | A", "A | B"] {
+            let out = run(&format!(
+                "import {{ print }} from \"std/io\"\ntype A = {{ \"n\": 1 | 2 }}\ntype B = {{ \"n\": Int32 }}\ntype U = {order}\n{decl}\nval v = {read}\nif v != null then\n  match v\n    is B =>\n      val l: B[] = [v]\n      l[0][\"n\"] = 7\n    else => null\n  print(v[\"n\"])\nval again = {read}\nif again != null then print(again[\"n\"])\n"
+            ));
+            assert_eq!(out, vec!["7", "7"], "{decl} {order}");
+        }
+    }
 }
