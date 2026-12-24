@@ -259,8 +259,9 @@ pointer (a recursive traversal is O(n)), and equality against `null` is a pointe
 that every crossing to a `TaggedVal*` converts, keyed on the proven representation.
 
 A list or map field that may be absent (`D[] | Null`, `{ String: D } | Null`) is a tagged slot, recursive
-or not: the container is one object whatever it holds. A recursive record with a field no packed record can
-hold (`D[] | D`) is a map, and so is every record with a `D | Null` field. The checker finds them all before it registers any record layout
+or not: the container is one object whatever it holds. The exception is a list or map of a recursive union
+(`E[] | Null`), whose record stays a map, as do records in a sum type with such a field. A recursive record
+with a field no packed record can hold (`D[] | D`) is a map, and so is every record with a `D | Null` field. The checker finds them all before it registers any record layout
 (`register_boxed_records`), so it does not matter which type is declared first.
 
 #### Nullable sums
