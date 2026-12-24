@@ -1987,6 +1987,23 @@ impl Type {
         true
     }
 
+    /// The declared recursive unions whose every variant is a member of `ty`: the ones `ty` already
+    /// holds written out.
+    pub fn unions_written_out_in(ty: &Type) -> Vec<String> {
+        let Type::Union(members) = ty else { return Vec::new() };
+        UNION_ALIASES.with(|m| {
+            m.borrow()
+                .iter()
+                .filter(|(_, layouts)| {
+                    layouts.iter().any(|u| {
+                        matches!(u, Type::Union(vs) if vs.iter().all(|v| members.contains(v)))
+                    })
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
+    }
+
     /// Record an expansion of the recursive alias `name`, so that `Named(name)` can be unfolded.
     pub fn register_alias_body(name: &str, ty: &Type) {
         ALIAS_BODIES.with(|m| {

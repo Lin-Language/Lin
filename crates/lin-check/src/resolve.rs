@@ -730,9 +730,15 @@ pub(crate) fn expand_named_body(
         Type::FixedArray(ts) => Ok(Type::FixedArray(
             ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>()?
         )),
-        Type::Union(ts) => Ok(Type::Union(
-            ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>()?
-        )),
+        Type::Union(ts) => {
+            let entered: Vec<String> =
+                Type::unions_written_out_in(ty).into_iter().filter(|n| visiting.insert(n.clone())).collect();
+            let expanded = ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>();
+            for n in entered {
+                visiting.remove(&n);
+            }
+            Ok(Type::Union(expanded?))
+        }
         Type::Object { fields, name, .. } => {
             // STAGE 0.5 SEAL POINT. `expand_named_body` is reached ONLY while unfolding the body
             // of a named record type declaration (`type T = { … }`) for a non-recursive `: T`
