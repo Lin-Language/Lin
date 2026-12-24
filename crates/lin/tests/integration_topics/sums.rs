@@ -13712,6 +13712,58 @@ run()
     assert_union_case(src, &want);
 }
 
+/// A tested variant of a sum held beside other members is stored as the sum's node wherever the slot
+/// can hold it, so a write through that slot reaches the original (#1265).
+#[test]
+fn test_a_tested_variant_beside_other_members_is_stored_as_its_node() {
+    for other in ["Null", "Int32", "Error"] {
+        for next in ["", ", \"next\": T | Null"] {
+            let value = if next.is_empty() { "" } else { ", \"next\": null" };
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+type L = {{ "type": "l", "n": Int32 }}
+type T = L | R
+type R = {{ "type": "r", "u": Int32{next} }}
+type Holder = {{ "x": AnyVal }}
+val store = (a: AnyVal): Null =>
+  a["u"] = a["u"] + 1
+  return null
+val give = (g: T | {other}): AnyVal =>
+  if g is R then return g
+  return 0
+val h: T | {other} = {{ "type": "r", "u": 0{value} }}
+val g = h
+if g is R then
+  val e: AnyVal = g
+  e["u"] = 1
+  if e is R then e["u"] = e["u"] + 1
+  val xs: AnyVal[] = [g]
+  val x = xs[0]
+  x["u"] = x["u"] + 1
+  val r: Holder = {{ "x": g }}
+  val y = r["x"]
+  y["u"] = y["u"] + 1
+  val m: {{ String: AnyVal }} = {{ "k": g }}
+  val z = m["k"]
+  if z != null then z["u"] = z["u"] + 1
+  store(g)
+  val w = give(g)
+  w["u"] = w["u"] + 1
+match g
+  is R =>
+    val e: AnyVal[] = [g]
+    val d = e[0]
+    d["u"] = d["u"] + 1
+  else => null
+print(h)
+"#
+            );
+            assert_eq!(run(&src), vec![format!("{{\"type\": \"r\", \"u\": 8{value}}}")], "{other} {next}\n{src}");
+            run_asan_case(&src, true, true);
+        }
+    }
+}
+
 /// A generic call takes a sum variable an `is` test narrowed as the variant, in either declaration
 /// order of the sum and the variant (#1326).
 #[test]

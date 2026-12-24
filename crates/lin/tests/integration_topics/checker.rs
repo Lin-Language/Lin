@@ -6633,3 +6633,120 @@ val xs: (String | Null)[] = idg(a)
     );
     assert!(error.contains("Expected type (String | Null)[], got String[]"), "{error}");
 }
+
+const THREE_VARIANTS: &str = r#"import { print } from "std/io"
+type Leaf = { "k": "leaf", "v": Int32 }
+type Node = { "k": "node", "n": Int32 }
+type Fork = { "k": "fork", "f": Int32 }
+type V = Leaf | Node | Fork
+"#;
+
+// #1265: what earlier tests leave of a tagged union holds for the next test, and each of two tests
+// joined by `||`, or two negated ones joined by `&&`, counts.
+#[test]
+fn test_chained_tests_of_three_variants_narrow_a_local() {
+    let out = run(&format!(
+        r#"{THREE_VARIANTS}val early = (x: V): Int32 =>
+  if x is Leaf then return 1
+  if x is Node then return 2
+  val y: Fork = x
+  return y["f"]
+val either = (x: V): Int32 =>
+  if x is Leaf || x is Node then return 1
+  val y: Fork = x
+  return y["f"]
+val neither = (x: V): Int32 =>
+  if !(x is Leaf) && !(x is Node) then
+    val y: Fork = x
+    return y["f"]
+  val z: Leaf | Node = x
+  print(z)
+  return 0
+val arms = (x: V): Int32 =>
+  if x is Leaf then return 1
+  return match x
+    is Node => 2
+    else =>
+      val y: Fork = x
+      y["f"]
+val f: V = {{ "k": "fork", "f": 7 }}
+val n: V = {{ "k": "node", "n": 5 }}
+print("${{early(f)}} ${{either(f)}} ${{neither(f)}} ${{arms(f)}}")
+print("${{early(n)}} ${{either(n)}} ${{arms(n)}}")
+print(neither(n))
+"#
+    ));
+    assert_eq!(out, vec!["7 7 7 7", "2 1 2", r#"{"k": "node", "n": 5}"#, "0"]);
+}
+
+#[test]
+fn test_a_test_that_leaves_two_variants_does_not_narrow_to_one() {
+    for body in [
+        "  if x is Leaf then return 1\n  val y: Fork = x\n  return 0",
+        "  if x is Leaf && x is Node then return 1\n  val y: Fork = x\n  return 0",
+        "  if x is Leaf || x[\"k\"] == \"zzz\" then\n    val y: Leaf = x\n    return 1\n  return 0",
+        "  if x is Leaf then print(1)\n  val y: Node | Fork = x\n  return 0",
+    ] {
+        let err = run_expect_err(&format!("{THREE_VARIANTS}val f = (x: V): Int32 =>\n{body}\nprint(0)\n"));
+        assert!(err.contains("Expected type"), "{body}: {err}");
+    }
+}
+
+#[test]
+fn test_a_read_tested_earlier_says_to_bind_it_first() {
+    let advice = "does not narrow a later read of it";
+    for read in ["r[\"x\"]", "xs[0]", "m[\"k\"]"] {
+        for test in [format!("  if {read} is Leaf then return 0"), format!("  match {read}\n    is Leaf => return 0\n    else => null")] {
+            let err = run_expect_err(&format!(
+                "{THREE_VARIANTS}val f = (r: {{ \"x\": V }}, xs: V[], m: {{ String: V }}): Int32 =>\n{test}\n  val w: Node = {read}\n  return w[\"n\"]\nprint(0)\n"
+            ));
+            assert!(err.contains(advice), "{test}: {err}");
+        }
+    }
+    let untested = run_expect_err(&format!(
+        "{THREE_VARIANTS}val f = (r: {{ \"x\": V }}): Int32 =>\n  val w: Node = r[\"x\"]\n  return w[\"n\"]\nprint(0)\n"
+    ));
+    assert!(!untested.contains(advice), "{untested}");
+}
+
+/// A type test is structural, so two `||` tests that share a member do not rule the others out: a value
+/// of another record type passes both (#1265).
+#[test]
+fn test_overlapping_record_tests_keep_every_member_they_could_pass_for() {
+    let src = r#"import { print } from "std/io"
+type A = { "a": Int32 }
+type B = { "a": Int32, "b": Int32 }
+type C = { "c": String }
+val f = (x: A | B | C): String =>
+  if (x is A || x is C) && (x is B || x is C) then return "c=${x["c"]}"
+  return "other"
+print(f({ "a": 1, "b": 2 }))
+print(f({ "c": "text" }))
+print(f({ "a": 1 }))
+"#;
+    assert_eq!(run(src), vec!["c=null", "c=text", "other"]);
+    run_asan_case(src, true, true);
+}
+
+/// Tests that failed rule their types out, though the records share no key (#1265).
+#[test]
+fn test_two_failed_record_tests_leave_the_third_record() {
+    let src = r#"import { print } from "std/io"
+type A = { "a": Int32 }
+type B = { "b": Int32 }
+type C = { "c": Int32 }
+val f = (x: A | B | C): Int32 =>
+  if x is A || x is B then return 0
+  val y: C = x
+  return y["c"]
+val g = (x: A | B | C): Int32 =>
+  if !(x is A) && !(x is B) then
+    val y: C = x
+    return y["c"]
+  return 0
+val v: C = { "c": 3 }
+print(f(v))
+print(g(v))
+"#;
+    assert_eq!(run(src), vec!["3", "3"]);
+}
