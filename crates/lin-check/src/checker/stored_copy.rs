@@ -18,6 +18,11 @@ struct Walk {
     repeats: Vec<usize>,
     /// Names declared as a record, which a tagged union can only hold a copy of.
     records: HashMap<usize, String>,
+    /// Inside the second run of a repeated callback, where no callback is run a second time.
+    repeating: bool,
+    /// What was stored at the end of each repeated callback, by its body, which its next run starts
+    /// from.
+    ends: HashMap<Span, Stored>,
     warnings: Vec<Diagnostic>,
 }
 
@@ -92,16 +97,29 @@ impl Checker {
         }
     }
 
-    /// The body of a function, run `times` times over what is stored where it is written.
-    fn walk_function(&self, f: &TypedExpr, times: usize, stored: &mut Stored, walk: &mut Walk) {
+    /// The body of a function. A repeated one outside any other is run twice, so that what one run
+    /// stored is there for the next; a repeated one inside it starts each run from where its last
+    /// ended. No body is walked more than twice.
+    fn walk_function(&self, f: &TypedExpr, repeated: bool, stored: &mut Stored, walk: &mut Walk) {
         let TypedExpr::Function { params, body, .. } = f else { return };
-        for _ in 0..times {
+        let outermost = repeated && !walk.repeating;
+        for run in 0..if outermost { 2 } else { 1 } {
+            walk.repeating |= run == 1;
             let mut inside = stored.clone();
+            if let Some(last) = walk.ends.get(&body.span()).filter(|_| repeated) {
+                inside.extend(last.iter().map(|(slot, at)| (*slot, *at)));
+            }
             for p in params {
                 self.declare(p.slot, Some(&p.name), &p.ty, &mut inside, walk);
             }
             self.walk_copies(body, &mut inside, walk);
+            if repeated {
+                walk.ends.insert(body.span(), inside.clone());
+            }
             stored.extend(inside);
+        }
+        if outermost {
+            walk.repeating = false;
         }
     }
 
@@ -137,7 +155,7 @@ impl Checker {
                 let arms: Vec<_> = arms.iter().map(|a| (a.guard.as_ref(), &a.body)).collect();
                 self.walk_branches(&arms, stored, walk);
             }
-            TypedExpr::Function { .. } => self.walk_function(e, 1, stored, walk),
+            TypedExpr::Function { .. } => self.walk_function(e, false, stored, walk),
             TypedExpr::LocalSet { slot, value, .. } => {
                 self.walk_copies(value, stored, walk);
                 stored.remove(slot);
@@ -145,10 +163,10 @@ impl Checker {
             TypedExpr::Call { func, args, .. } => {
                 self.walk_copies(func, stored, walk);
                 let callee = named(func);
-                let times = if callee.is_some_and(|s| walk.repeats.contains(&s)) { 2 } else { 1 };
+                let repeated = callee.is_some_and(|s| walk.repeats.contains(&s));
                 for a in args {
                     match a {
-                        TypedExpr::Function { .. } => self.walk_function(a, times, stored, walk),
+                        TypedExpr::Function { .. } => self.walk_function(a, repeated, stored, walk),
                         _ => self.walk_copies(a, stored, walk),
                     }
                 }

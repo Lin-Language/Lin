@@ -1408,3 +1408,52 @@ fn a_write_the_stored_record_sees_or_never_needed_to_is_not_warned_about() {
     let (ok, text) = check(untagged);
     assert!(ok && !text.contains(COPIED), "{text}");
 }
+
+#[test]
+fn callbacks_nested_deep_are_checked_quickly_and_across_turns() {
+    let mut inner = String::from("l[\"n\"] = 2\nxs.push(l)\n");
+    for d in (0..15).rev() {
+        inner = format!("range(0, 1).for(i{d} =>\n{})\n", inner.lines().map(|line| format!("  {line}\n")).collect::<String>().trim_end());
+    }
+    let body = inner.lines().map(|line| format!("  {line}\n")).collect::<String>();
+    let program = tagged("last", &format!("{body}  print(xs)"));
+    let started = std::time::Instant::now();
+    let (ok, text) = check(&program);
+    assert!(ok && text.contains(COPIED), "{program}\n{text}");
+    assert!(started.elapsed().as_secs() < 20);
+    // The write is before the store in the text, and after it on the next turn of the outermost loop,
+    // or of an inner one, with the record declared between the two.
+    for body in [
+        "  range(0, 2).for(i =>\n    range(0, 1).for(j =>\n      l[\"n\"] = i\n      xs.push(l)))",
+        "  range(0, 1).for(i =>\n    var f: Leaf = { \"kind\": \"leaf\", \"n\": 1 }\n    range(0, 2).for(j =>\n      f[\"n\"] = j\n      xs.push(f)))",
+    ] {
+        let program = tagged("last", &format!("{body}\n  print(xs)"));
+        let (ok, text) = check(&program);
+        assert!(ok && text.contains(COPIED), "{program}\n{text}");
+    }
+}
+
+#[test]
+fn a_store_in_one_function_says_nothing_about_the_same_names_elsewhere() {
+    let head = "import { print } from \"std/io\"\nimport { push } from \"std/array\"\nimport { for, range } from \"std/iter\"\ntype Leaf = { \"kind\": \"leaf\", \"n\": Int32 }\ntype Br = { \"kind\": \"br\", \"kids\": T[] }\ntype T = Leaf | Br\n";
+    for rest in [
+        // Two functions of one shape, of which only the first stores.
+        "val one = (xs: T[], l: Leaf): Null =>\n  xs.push(l)\n  return null\nval two = (xs: T[], l: Leaf): Null =>\n  l[\"n\"] = 2\n  print(xs)\n  return null\n",
+        // A record declared again on each turn, and a module's of the same name written outside.
+        "val l: Leaf = { \"kind\": \"leaf\", \"n\": 1 }\nval f = (xs: T[]): Null => range(0, 2).for(i =>\n  val g: Leaf = { \"kind\": \"leaf\", \"n\": i }\n  g[\"n\"] = 2\n  xs.push(g))\nl[\"n\"] = 2\n",
+    ] {
+        let program = format!("{head}{rest}");
+        let (ok, text) = check(&program);
+        assert!(ok && !text.contains(COPIED), "{program}\n{text}");
+    }
+    // Without the import, the name is free for a parameter or a local function, which store nothing.
+    let head = head.replace("import { push } from \"std/array\"\n", "");
+    for rest in [
+        "val f = (push: (T[], Leaf) => Null, xs: T[], l: Leaf): Null =>\n  push(xs, l)\n  l[\"n\"] = 2\n  return null\n",
+        "val f = (xs: T[], l: Leaf): Null =>\n  val push = (ys: T[], v: Leaf): Null => print(v)\n  push(xs, l)\n  l[\"n\"] = 2\n  return null\n",
+    ] {
+        let program = format!("{head}{rest}");
+        let (ok, text) = check(&program);
+        assert!(ok && !text.contains(COPIED), "{program}\n{text}");
+    }
+}
