@@ -1881,3 +1881,56 @@ print(s.substring(0, last.length()) == last)
     assert_eq!(out[4], "true");
     run_asan_case(src, true, true);
 }
+
+/// Integer and Boolean parts are written by the inline append itself, with the text of `toString`.
+#[test]
+fn test_appending_every_integer_type_at_its_limits() {
+    let src = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { for, range, map } from "std/iter"
+import { length } from "std/array"
+
+val i8s: Int8[] = [-128, -1, 0, 9, 10, 127]
+val i16s: Int16[] = [-32768, -100, 99, 100, 32767]
+val i32s: Int32[] = [-2147483648, -10, 0, 1000000000, 2147483647]
+val i64s: Int64[] = [-9223372036854775808i64, -1000i64, 0i64, 999i64, 9223372036854775807i64]
+val u8s: UInt8[] = [0u8, 255u8]
+val u16s: UInt16[] = [0u16, 65535u16]
+val u32s: UInt32[] = [0u32, 4294967295u32]
+val u64s: UInt64[] = [0u64, 9999999999999999999u64, 10000000000000000000u64, 18446744073709551615u64]
+
+var s = ""
+var want: String[] = []
+range(0, 40).for(i =>
+  val a = i8s[i % i8s.length()]
+  val b = i16s[i % i16s.length()]
+  val c = i32s[i % i32s.length()]
+  val d = i64s[i % i64s.length()]
+  s = "${s}${a},${b},${c},${d};"
+  val e = u8s[i % u8s.length()]
+  val f = u16s[i % u16s.length()]
+  val g = u32s[i % u32s.length()]
+  val h = u64s[i % u64s.length()]
+  val even = i % 2 == 0
+  s = "${s}${e},${f},${g},${h},${even}."
+  want = [...want, [a.toString(), b.toString(), c.toString(), d.toString()].join(",")]
+  want = [...want, ";", [e.toString(), f.toString(), g.toString(), h.toString(), even.toString()].join(","), "."]
+)
+print(s == want.join(""))
+print(s.length())
+var t = ""
+range(0, 3).for(i =>
+  val d = i64s[i]
+  val h = u64s[i + 1]
+  t = "${t}${d} ${h} ${i == 1}|"
+)
+print(t)
+"#;
+    let out = run(src);
+    assert_eq!(out[0], "true");
+    assert_eq!(
+        out[2],
+        "-9223372036854775808 9999999999999999999 false|-1000 10000000000000000000 true|0 18446744073709551615 false|"
+    );
+    run_asan_case(src, true, true);
+}

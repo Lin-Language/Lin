@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use inkwell::values::{BasicValueEnum, GlobalValue, IntValue, PointerValue};
+use inkwell::values::{BasicValueEnum, FunctionValue, GlobalValue, IntValue, PointerValue};
 use inkwell::{AddressSpace, IntPredicate};
 use lin_check::types::Type;
 use lin_ir::ir as lir;
@@ -302,6 +302,13 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
     out
 }
 
+#[derive(Clone, Copy)]
+enum InlinePart<'ctx> {
+    Str(PointerValue<'ctx>),
+    Bool(IntValue<'ctx>),
+    Int { value: IntValue<'ctx>, signed: bool },
+}
+
 impl<'ctx> Codegen<'ctx> {
     /// The record or map `holder` names. A top-level one is read here because the temp the store uses
     /// is only loaded after the build.
@@ -343,7 +350,34 @@ impl<'ctx> Codegen<'ctx> {
         (slot, expected)
     }
 
-    /// A planned build: appended here when every part is a string, the first is held only by the
+    /// How the inline append writes a part of type `ty` (`None`: already a string), if it can.
+    fn inline_part(value: BasicValueEnum<'ctx>, ty: Option<&Type>) -> Option<InlinePart<'ctx>> {
+        match ty {
+            None | Some(Type::Str | Type::StrLit(_)) => value.is_pointer_value().then(|| InlinePart::Str(value.into_pointer_value())),
+            Some(Type::Bool) => Some(InlinePart::Bool(value.into_int_value())),
+            Some(t @ (Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64)) => {
+                Some(InlinePart::Int { value: value.into_int_value(), signed: t.is_signed() })
+            }
+            _ => None,
+        }
+    }
+
+    /// The runtime's decimal length and writer for a signed or unsigned 64-bit integer.
+    fn decimal_fns(&self, signed: bool) -> (FunctionValue<'ctx>, FunctionValue<'ctx>) {
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let (len, write) = if signed { ("lin_dec_len_i64", "lin_dec_write_i64") } else { ("lin_dec_len_u64", "lin_dec_write_u64") };
+        let len = self.module.get_function(len).unwrap_or_else(|| {
+            self.module.add_function(len, i64_ty.fn_type(&[i64_ty.into()], false), None)
+        });
+        let write = self.module.get_function(write).unwrap_or_else(|| {
+            let ty = self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), i64_ty.into()], false);
+            self.module.add_function(write, ty, None)
+        });
+        (len, write)
+    }
+
+    /// A planned build: appended here when no part is a float, the first is held only by the
     /// `expected` references and the pieces fit the room its allocation is known to have, and by
     /// `lin_string_append` otherwise. Returns as [`Codegen::compile_string_append`] does.
     pub(crate) fn compile_inline_append(
@@ -354,7 +388,12 @@ impl<'ctx> Codegen<'ctx> {
     ) -> (BasicValueEnum<'ctx>, BasicValueEnum<'ctx>) {
         /// The largest request whose size class the allocator rounds up as computed below.
         const LARGEST_CLASSED: u64 = 512 * 1024;
-        if parts.len() > 8 || !parts.iter().all(|(v, ty)| v.is_pointer_value() && ty.map_or(true, |t| matches!(t, Type::Str | Type::StrLit(_)))) {
+        let pieces: Option<Vec<InlinePart<'ctx>>> = parts.iter().map(|(v, ty)| Self::inline_part(*v, *ty)).collect();
+        let Some((InlinePart::Str(first), pieces)) = pieces.as_deref().and_then(<[_]>::split_first) else {
+            return self.compile_string_append(parts, slot, expected);
+        };
+        let first = *first;
+        if pieces.len() >= 8 {
             return self.compile_string_append(parts, slot, expected);
         }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -364,7 +403,6 @@ impl<'ctx> Codegen<'ctx> {
         let function = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let slow = self.context.append_basic_block(function, "append_call");
         let done = self.context.append_basic_block(function, "append_done");
-        let first = parts[0].0.into_pointer_value();
         let flag = match self.module.get_global("lin_string_room_is_class") {
             Some(g) => g,
             None => self.module.add_global(i8_ty, None, "lin_string_room_is_class"),
@@ -381,9 +419,11 @@ impl<'ctx> Codegen<'ctx> {
         let held = self.builder.int_compare(IntPredicate::EQ, count, expected, "append_unshared");
         let some = self.builder.int_compare(IntPredicate::NE, expected, i32_ty.const_zero(), "append_owned");
         ok = self.builder.and(held, some, "append_unique");
-        for (piece, _) in &parts[1..] {
-            let other = self.builder.int_compare(IntPredicate::NE, piece.into_pointer_value(), first, "append_other");
-            ok = self.builder.and(ok, other, "append_distinct");
+        for piece in pieces {
+            if let InlinePart::Str(piece) = piece {
+                let other = self.builder.int_compare(IntPredicate::NE, *piece, first, "append_other");
+                ok = self.builder.and(ok, other, "append_distinct");
+            }
         }
         next(self, ok);
         if !slot.is_null() {
@@ -400,12 +440,39 @@ impl<'ctx> Codegen<'ctx> {
         let old_len = self.builder.int_z_extend(old_len, i64_ty, "append_len64");
         let header = i64_ty.const_int(16, false);
         let mut new_len = old_len;
-        let mut lengths = Vec::with_capacity(parts.len() - 1);
-        for (piece, _) in &parts[1..] {
-            let at = field(self, piece.into_pointer_value(), 4);
-            let len = self.builder.load(i32_ty, at, "append_piece_len").into_int_value();
-            let len = self.builder.int_z_extend(len, i64_ty, "append_piece_len64");
+        let mut lengths = Vec::with_capacity(pieces.len());
+        let mut numbers = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let mut number = None;
+            let len = match *piece {
+                InlinePart::Str(piece) => {
+                    let at = field(self, piece, 4);
+                    let len = self.builder.load(i32_ty, at, "append_piece_len").into_int_value();
+                    self.builder.int_z_extend(len, i64_ty, "append_piece_len64")
+                }
+                InlinePart::Bool(value) => {
+                    let value = self.builder.int_truncate_or_bit_cast(value, self.context.bool_type(), "append_bool");
+                    number = Some(value);
+                    let len = self.builder.build_select(value, i64_ty.const_int(4, false), i64_ty.const_int(5, false), "append_bool_len");
+                    len.unwrap().into_int_value()
+                }
+                InlinePart::Int { value, signed } => {
+                    let value = if signed {
+                        self.builder.int_s_extend_or_bit_cast(value, i64_ty, "append_int")
+                    } else {
+                        self.builder.int_z_extend_or_bit_cast(value, i64_ty, "append_int")
+                    };
+                    number = Some(value);
+                    let (len, _) = self.decimal_fns(signed);
+                    self.builder
+                        .call(len, &[value.into()], "append_digits")
+                        .try_as_basic_value()
+                        .unwrap_basic()
+                        .into_int_value()
+                }
+            };
             lengths.push(len);
+            numbers.push(number);
             new_len = self.builder.int_add(new_len, len, "append_new_len");
         }
         // The allocator hands out at least the size class of what was asked for: in words, the
@@ -440,10 +507,25 @@ impl<'ctx> Codegen<'ctx> {
         next(self, fits);
         let data = field(self, first, 16);
         let mut at = old_len;
-        for ((piece, _), len) in parts[1..].iter().zip(&lengths) {
+        for ((piece, len), number) in pieces.iter().zip(&lengths).zip(&numbers) {
             let to = byte_at(self, data, at);
-            let from = field(self, piece.into_pointer_value(), 16);
-            self.builder.build_memcpy(to, 1, from, 1, *len).unwrap();
+            match (piece, number) {
+                (InlinePart::Int { signed, .. }, Some(value)) => {
+                    let (_, write) = self.decimal_fns(*signed);
+                    self.builder.call(write, &[to.into(), (*len).into(), (*value).into()], "");
+                }
+                (InlinePart::Bool(_), Some(value)) => {
+                    let yes = self.string_bytes("true", "append_true");
+                    let no = self.string_bytes("false", "append_false");
+                    let from = self.builder.build_select(*value, yes, no, "append_bool_text").unwrap().into_pointer_value();
+                    self.builder.build_memcpy(to, 1, from, 1, *len).unwrap();
+                }
+                (InlinePart::Str(piece), _) => {
+                    let from = field(self, *piece, 16);
+                    self.builder.build_memcpy(to, 1, from, 1, *len).unwrap();
+                }
+                _ => unreachable!("every number part has a value"),
+            }
             at = self.builder.int_add(at, *len, "append_past");
         }
         let new_len = self.builder.int_truncate(new_len, i32_ty, "append_new_len32");
@@ -502,6 +584,19 @@ impl<'ctx> Codegen<'ctx> {
         } else {
             self.emit_release(old, ty);
         }
+    }
+
+    /// A constant global holding `text`'s bytes.
+    fn string_bytes(&self, text: &str, name: &str) -> PointerValue<'ctx> {
+        if let Some(global) = self.module.get_global(name) {
+            return global.as_pointer_value();
+        }
+        let bytes = self.context.const_string(text.as_bytes(), false);
+        let global = self.module.add_global(bytes.get_type(), None, name);
+        global.set_initializer(&bytes);
+        global.set_constant(true);
+        global.set_linkage(inkwell::module::Linkage::Private);
+        global.as_pointer_value()
     }
 
     /// The `lin_string_append` call for a planned build. `slot` is the address of the variable being
