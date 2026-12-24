@@ -1721,11 +1721,179 @@ impl<'ctx> Codegen<'ctx> {
         self.project_fields(&FieldSource::Map { container, getter }, target_fields)
     }
 
-    /// The map `node` holds, with every child in it a map too.
-    fn sumnode_plain_map(&mut self, node: BasicValueEnum<'ctx>) -> BasicValueEnum<'ctx> {
+    /// The sum a payload field of type `fty` holds, if it holds one.
+    fn sum_field_of(&self, fty: &Type, sum_ty: &Type, self_name: Option<&str>) -> Option<Type> {
+        if self_name.is_some_and(|n| Self::is_sum_recursive_child(fty, n)) {
+            return Some(sum_ty.clone());
+        }
+        let inner = Self::nullable_sum_type(fty).unwrap_or_else(|| fty.clone());
+        let inner = match &inner {
+            Type::Named(n) => Type::alias_body(n).unwrap_or(inner),
+            _ => inner,
+        };
+        Self::is_sum_type(&inner).then_some(inner)
+    }
+
+    /// Whether a variant of the sum `sum_ty` has a payload field holding a sum.
+    fn sum_holds_sums(&self, sum_ty: &Type) -> bool {
+        let disc_key = Self::sum_type_discriminant(sum_ty).expect("sum_holds_sums: not a sum type");
+        let self_name = Self::sum_recursive_self_name(sum_ty);
+        matches!(sum_ty, Type::Union(vs) if vs.iter().any(|v| matches!(v, Type::Object { fields, .. }
+            if Self::sumnode_variant_payload_fields(fields, &disc_key).values()
+                .any(|f| self.sum_field_of(f, sum_ty, self_name.as_deref()).is_some()))))
+    }
+
+    /// Enters `node`, the copy of `source`, in the conversion's table, then copies the sums it holds
+    /// into it. `map` is the map view of `source`.
+    #[allow(clippy::too_many_arguments)]
+    fn fill_copied_sum(
+        &mut self,
+        func: inkwell::values::FunctionValue<'ctx>,
+        sum_ty: &Type,
+        payload: &indexmap::IndexMap<String, Type>,
+        node: BasicValueEnum<'ctx>,
+        source: BasicValueEnum<'ctx>,
+        map: BasicValueEnum<'ctx>,
+        deferred: &[(String, Type, Type)],
+    ) {
+        if deferred.is_empty() {
+            return;
+        }
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
-        let plain = self.get_or_declare_fn("lin_sumnode_materialize_plain", ptr_ty.fn_type(&[ptr_ty.into()], false));
-        self.builder.call(plain, &[node.into()], "plain_map").try_as_basic_value().unwrap_basic()
+        let i8_ty = self.context.i8_type();
+        let desc = self.sumnode_descriptor(sum_ty);
+        let put = self.get_or_declare_fn(
+            "lin_copy_memo_put",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false),
+        );
+        self.builder.call(put, &[source.into(), desc.into(), node.into()], "");
+        for (name, fty, child) in deferred {
+            let key = self.compile_string_lit(name).into_pointer_value();
+            let value = self.builder.call(self.rt.map_get, &[map.into(), key.into()], "fill_get")
+                .try_as_basic_value().unwrap_basic().into_pointer_value();
+            let tag = self.builder.call(self.rt.get_tag, &[value.into()], "fill_tag")
+                .try_as_basic_value().unwrap_basic().into_int_value();
+            let is_null = self.builder.int_compare(
+                inkwell::IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_NULL as u64, false), "fill_isnull");
+            let copy_bb = self.context.append_basic_block(func, "fill_copy");
+            let done_bb = self.context.append_basic_block(func, "fill_done");
+            let nullable = Self::nullable_sum_type(fty).is_some()
+                || Self::sum_recursive_self_name(sum_ty).is_some_and(|n| Self::is_sum_nullable_child(fty, &n));
+            if nullable {
+                self.builder.conditional_branch(is_null, done_bb, copy_bb);
+            } else {
+                self.builder.unconditional_branch(copy_bb);
+            }
+            self.builder.position_at_end(copy_bb);
+            let copy = self.copy_boxed_sum(value, tag, child, func);
+            let offset = Self::sumnode_field_offset(payload, name);
+            let slot = unsafe {
+                self.builder.gep(i8_ty, node.into_pointer_value(), &[self.context.i64_type().const_int(offset, false)], "fill_slot")
+            };
+            if Self::field_slot(fty).is_tagged() {
+                let boxed = self.box_nullable_sumnode(copy.into_pointer_value(), child, func);
+                self.emit_release(copy, child);
+                self.store_field_slot(slot, fty, boxed, &Type::TypeVar(u32::MAX), SlotStore { owned: true, replace_old: true, raw_nullable_record: false });
+            } else {
+                self.builder.store(slot, copy);
+            }
+            self.builder.unconditional_branch(done_bb);
+            self.builder.position_at_end(done_bb);
+        }
+    }
+
+    /// A new node of `sum` from the boxed sum `value` of tag `tag`, which is not null.
+    fn copy_boxed_sum(
+        &mut self,
+        value: inkwell::values::PointerValue<'ctx>,
+        tag: inkwell::values::IntValue<'ctx>,
+        sum: &Type,
+        llvm_fn: inkwell::values::FunctionValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let is_node = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, tag, self.context.i8_type().const_int(lin_common::tags::TAG_SUMNODE as u64, false), "csum_isnode");
+        let node_bb = self.context.append_basic_block(llvm_fn, "csum_node");
+        let other_bb = self.context.append_basic_block(llvm_fn, "csum_other");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "csum_merge");
+        self.builder.conditional_branch(is_node, node_bb, other_bb);
+        self.builder.position_at_end(node_bb);
+        let held = self.builder.call(self.rt.unbox_ptr, &[value.into()], "csum_held").try_as_basic_value().unwrap_basic();
+        let from_node = self.sumnode_copy(held, sum);
+        let from_node_bb = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(other_bb);
+        let from_map = self.sumnode_project_from_boxed(value.into(), &Type::TypeVar(u32::MAX), sum, llvm_fn);
+        let from_map_bb = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty, "csum_phi");
+        phi.add_incoming(&[(&from_node, from_node_bb), (&from_map, from_map_bb)]);
+        phi.as_basic_value()
+    }
+
+    /// A new node of `sum` holding what the node `source`, of another sum layout, holds, every sum
+    /// inside it a new node too. A node reached twice is copied once. Returns a +1.
+    fn sumnode_copy(&mut self, source: BasicValueEnum<'ctx>, sum: &Type) -> BasicValueEnum<'ctx> {
+        let copier = self.get_or_build_sumnode_copier(sum);
+        self.builder.call(copier, &[source.into()], "sumnode_copy").try_as_basic_value().unwrap_basic()
+    }
+
+    fn get_or_build_sumnode_copier(&mut self, sum_ty: &Type) -> inkwell::values::FunctionValue<'ctx> {
+        let canon = Type::sum_canon(sum_ty);
+        let sum_ty = &canon;
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let void_ty = self.context.void_type();
+        let key = format!("lin_sumcopy_{:x}", Self::sum_layout_hash(sum_ty));
+        if let Some(f) = self.module.get_function(&key) {
+            return f;
+        }
+        // A flat sum holds no sum, so it needs no table.
+        let holds_sums = self.sum_holds_sums(sum_ty);
+        let saved_block = self.builder.get_insert_block();
+        let saved_dbg = self.enter_helper_fn_dbg();
+        let func = self.module.add_function(&key, ptr_ty.fn_type(&[ptr_ty.into()], false), None);
+        let entry = self.context.append_basic_block(func, "entry");
+        self.builder.position_at_end(entry);
+        let source = func.get_nth_param(0).unwrap();
+        let materialize = self.get_or_declare_fn("lin_sumnode_materialize", ptr_ty.fn_type(&[ptr_ty.into()], false));
+        if holds_sums {
+            let begin = self.get_or_declare_fn("lin_copy_begin", void_ty.fn_type(&[], false));
+            let end = self.get_or_declare_fn("lin_copy_end", void_ty.fn_type(&[], false));
+            let find = self.get_or_declare_fn("lin_copy_memo_find", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            let desc = self.sumnode_descriptor(sum_ty);
+            self.builder.call(begin, &[], "");
+            let found = self.builder.call(find, &[source.into(), desc.into()], "copy_found")
+                .try_as_basic_value().unwrap_basic().into_pointer_value();
+            let i64_ty = self.context.i64_type();
+            let address = self.builder.ptr_to_int(found, i64_ty, "copy_found_p2i");
+            let missing = self.builder.int_compare(inkwell::IntPredicate::EQ, address, i64_ty.const_zero(), "copy_missing");
+            let build_bb = self.context.append_basic_block(func, "copy_build");
+            let found_bb = self.context.append_basic_block(func, "copy_reuse");
+            self.builder.conditional_branch(missing, build_bb, found_bb);
+            self.builder.position_at_end(found_bb);
+            self.emit_rc_retain_inline(found);
+            self.builder.call(end, &[], "");
+            self.builder.r#return(Some(&found));
+            self.builder.position_at_end(build_bb);
+            let fill = self.sumnode_projector(sum_ty, true);
+            let map = self.builder.call(materialize, &[source.into()], "copy_map").try_as_basic_value().unwrap_basic();
+            let node = self.builder.call(fill, &[map.into(), source.into()], "copy_node").try_as_basic_value().unwrap_basic();
+            self.builder.call(self.rt.map_release, &[map.into()], "");
+            self.builder.call(end, &[], "");
+            self.builder.r#return(Some(&node));
+        } else {
+            let project = self.get_or_build_sumnode_projector(sum_ty);
+            let map = self.builder.call(materialize, &[source.into()], "copy_map").try_as_basic_value().unwrap_basic();
+            let node = self.builder.call(project, &[map.into()], "copy_node").try_as_basic_value().unwrap_basic();
+            self.builder.call(self.rt.map_release, &[map.into()], "");
+            self.builder.r#return(Some(&node));
+        }
+        if let Some(b) = saved_block {
+            self.builder.position_at_end(b);
+        }
+        self.leave_helper_fn_dbg(saved_dbg);
+        func
     }
 
     /// A new `*SumNode` of `sum` holding what the boxed sum at `slot` holds, or null for a null slot.
@@ -1745,29 +1913,8 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(is_null, null_bb, copy_bb);
         self.builder.position_at_end(null_bb);
         self.builder.unconditional_branch(merge_bb);
-        // A node is materialised from the node itself: the runtime's map view of one is read-only.
         self.builder.position_at_end(copy_bb);
-        let is_node = self.builder.int_compare(
-            inkwell::IntPredicate::EQ, tag, self.context.i8_type().const_int(lin_common::tags::TAG_SUMNODE as u64, false), "nsum_isnode");
-        let node_bb = self.context.append_basic_block(llvm_fn, "nsum_node");
-        let other_bb = self.context.append_basic_block(llvm_fn, "nsum_other");
-        let map_bb = self.context.append_basic_block(llvm_fn, "nsum_mapped");
-        self.builder.conditional_branch(is_node, node_bb, other_bb);
-        self.builder.position_at_end(node_bb);
-        let held = self.builder.call(self.rt.unbox_ptr, &[slot.into()], "nsum_held").try_as_basic_value().unwrap_basic();
-        let from_node = self.sumnode_plain_map(held);
-        let from_node_bb = self.builder.get_insert_block().unwrap();
-        self.builder.unconditional_branch(map_bb);
-        self.builder.position_at_end(other_bb);
-        let from_box = self.builder.call(self.rt.map_force, &[slot.into()], "nsum_map").try_as_basic_value().unwrap_basic();
-        self.builder.unconditional_branch(map_bb);
-        self.builder.position_at_end(map_bb);
-        let map = self.builder.phi(ptr_ty, "nsum_obj");
-        map.add_incoming(&[(&from_node, from_node_bb), (&from_box, other_bb)]);
-        let map = map.as_basic_value();
-        let boxed = self.box_map_of(map);
-        let node = self.sumnode_project_from_boxed(boxed, &Type::TypeVar(u32::MAX), sum, llvm_fn);
-        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+        let node = self.copy_boxed_sum(slot, tag, sum, llvm_fn);
         let copied = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
         self.builder.position_at_end(merge_bb);
@@ -1889,10 +2036,7 @@ impl<'ctx> Codegen<'ctx> {
                     if let Some(target) = target.filter(|t| !Type::same_sum_tags(&src_fty, t)) {
                         let node = self.sealed_field_get(*obj, k, src_fields, &src_fty);
                         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                        let map = self.sumnode_plain_map(node);
-                        let boxed = self.box_map_of(map);
-                        let copy = self.sumnode_project_from_boxed(boxed, &any, &target, llvm_fn);
-                        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                        let copy = self.sumnode_copy(node, &target);
                         if !Self::field_slot(fty).is_tagged() {
                             return (copy, fty.clone(), true);
                         }
@@ -3173,7 +3317,23 @@ impl<'ctx> Codegen<'ctx> {
                 want_desc,
                 "pfb_kp_samety",
             );
-            self.builder.conditional_branch(same, kp_same_bb, proj_bb);
+            // A node of another sum that holds sums may contain itself, which only the copier follows.
+            let canon = Type::sum_canon(sum_ty);
+            let other_bb = if self.sum_holds_sums(&canon) {
+                self.context.append_basic_block(llvm_fn, "pfb_kp_other")
+            } else {
+                proj_bb
+            };
+            self.builder.conditional_branch(same, kp_same_bb, other_bb);
+            let mut copied = None;
+            if other_bb != proj_bb {
+                self.builder.position_at_end(other_bb);
+                let copy = self.sumnode_copy(node, sum_ty);
+                let mark = self.get_or_declare_fn("lin_sumnode_mark_copy", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                self.builder.call(mark, &[copy.into()], "");
+                copied = Some((copy, self.builder.get_insert_block().unwrap()));
+                self.builder.unconditional_branch(merge_bb);
+            }
             self.builder.position_at_end(kp_same_bb);
             self.emit_rc_retain_inline(node.into_pointer_value());
             let kp_pred = self.builder.get_insert_block().unwrap();
@@ -3196,6 +3356,9 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.position_at_end(merge_bb);
             let phi = self.builder.phi(ptr_ty, "pfb_phi");
             phi.add_incoming(&[(&node, kp_pred), (&proj, proj_pred)]);
+            if let Some((copy, pred)) = copied {
+                phi.add_incoming(&[(&copy, pred)]);
+            }
             return phi.as_basic_value();
         }
         // Non-union `src`: a raw `LinObject*` (or already-unboxed) — project directly, no tag probe.
@@ -3446,12 +3609,20 @@ impl<'ctx> Codegen<'ctx> {
     /// object), and `sumnode_construct`s the +1 node. The reverse of the materializer. Memoized by the
     /// sum type's shape so it is emitted once and the recursion terminates at runtime.
     pub(crate) fn get_or_build_sumnode_projector(&mut self, sum_ty: &Type) -> inkwell::values::FunctionValue<'ctx> {
+        self.sumnode_projector(sum_ty, false)
+    }
+
+    /// The projector of `sum_ty`, `(map) -> node`. A `copying` one, `(map, source node) -> node`, is the
+    /// half of [`Self::get_or_build_sumnode_copier`] that reads the source's map: it enters the new node
+    /// in the conversion's table before it fills the fields that hold sums.
+    fn sumnode_projector(&mut self, sum_ty: &Type, copying: bool) -> inkwell::values::FunctionValue<'ctx> {
         let canon = Type::sum_canon(sum_ty);
         let sum_ty = &canon;
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let disc_key = Self::sum_type_discriminant(sum_ty).expect("project_from_boxed: not a sum type");
         let self_name = Self::sum_recursive_self_name(sum_ty);
-        let key = format!("lin_sumproj_{:x}", Self::sum_layout_hash(sum_ty));
+        let prefix = if copying { "lin_sumfill" } else { "lin_sumproj" };
+        let key = format!("{prefix}_{:x}", Self::sum_layout_hash(sum_ty));
         if let Some(f) = self.module.get_function(&key) {
             return f;
         }
@@ -3461,8 +3632,9 @@ impl<'ctx> Codegen<'ctx> {
         };
         let saved_block = self.builder.get_insert_block();
         let saved_dbg = self.enter_helper_fn_dbg();
-        let fn_ty = ptr_ty.fn_type(&[ptr_ty.into()], false);
-        let func = self.module.add_function(&key, fn_ty, None);
+        let params: &[inkwell::types::BasicMetadataTypeEnum<'ctx>] =
+            if copying { &[ptr_ty.into(), ptr_ty.into()] } else { &[ptr_ty.into()] };
+        let func = self.module.add_function(&key, ptr_ty.fn_type(params, false), None);
         let entry = self.context.append_basic_block(func, "entry");
         self.builder.position_at_end(entry);
         let container: BasicValueEnum<'ctx> = func.get_nth_param(0).unwrap();
@@ -3515,10 +3687,19 @@ impl<'ctx> Codegen<'ctx> {
             let mut fresh_tagged: Vec<BasicValueEnum<'ctx>> = Vec::new();
             let mut fresh_maps: Vec<BasicValueEnum<'ctx>> = Vec::new();
             let mut fresh_arrays: Vec<(BasicValueEnum<'ctx>, Type)> = Vec::new();
+            // Fields of a copy that hold sums, filled once the node is in the table.
+            let mut deferred: Vec<(String, Type, Type)> = Vec::new();
             let field_vals: Vec<(String, BasicValueEnum<'ctx>, Type, Option<lin_ir::repr::Repr>)> = {
                 let mut v = Vec::new();
                 v.push((disc_key.clone(), self.compile_string_lit(disc_val), Type::StrLit(disc_val.clone()), None));
                 for (k, fty) in payload.iter() {
+                    if let Some(child) = self.sum_field_of(fty, sum_ty, self_name.as_deref()).filter(|_| copying) {
+                        deferred.push((k.clone(), fty.clone(), child));
+                        if !Self::field_slot(fty).is_tagged() {
+                            v.push((k.clone(), ptr_ty.const_null().into(), fty.clone(), None));
+                            continue;
+                        }
+                    }
                     // Fetch, tag-check and consume each field in ONE step. `lin_map_get` on a same-tag
                     // map returns a pointer into an 8-entry thread-local scratch ring, so the result
                     // must be used before the 9th later read overwrites it (never batch the gets).
@@ -3621,6 +3802,10 @@ impl<'ctx> Codegen<'ctx> {
                 v
             };
             let node = self.sumnode_construct(sum_ty, disc_val, &field_vals);
+            if copying {
+                let source = func.get_nth_param(1).unwrap();
+                self.fill_copied_sum(func, sum_ty, payload, node, source, container, &deferred);
+            }
             for (arr, aty) in fresh_arrays {
                 self.emit_release(arr, &aty);
             }

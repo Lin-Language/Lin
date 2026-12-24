@@ -566,3 +566,44 @@ print(h)
     let written = r#"{"g": {"k": "a", "ch": {"c": "r", "z": 1.5}}}"#;
     assert_eq!(out, vec![written, written, r#"{"g": {"k": "a", "ch": {"c": "p", "n": 5}}}"#]);
 }
+
+#[test]
+fn test_a_sum_that_contains_itself_is_converted_into_another_layout() {
+    let types = r#"
+import { print } from "std/io"
+type A = { "k": "add", "n": Int32, "l": E }
+type E = { "k": "n", "v": Int32 } | A
+type B = { "k": "add", "n": Int32 | String, "l": F }
+type F = { "k": "n", "v": Int32 } | B
+"#;
+    let bind = r#"
+val w: HF = h
+print(w["id"])
+val g = w["g"]
+if g is B then print(g["n"])
+"#;
+    for (g, hf) in [("E", "F"), ("E | Null", "F | Null")] {
+        let records = format!("type H = {{ \"g\": {g}, \"id\": Int32 }}\ntype HF = {{ \"g\": {hf}, \"id\": Int32 }}\n");
+        for (value, held, n) in [
+            (r#"
+val x: E = { "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }
+"#, "x", "1"),
+            (r#"
+val x: E = { "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }
+val y: E = { "k": "add", "n": 2, "l": x }
+"#, "y", "2"),
+            (r#"
+val x: E = { "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }
+if x is A then x["l"] = x
+"#, "x", "1"),
+            (r#"
+val x: E = { "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }
+val y: E = { "k": "add", "n": 2, "l": x }
+if x is A then x["l"] = y
+"#, "x", "1"),
+        ] {
+            let program = format!("{types}{records}{value}val h: H = {{ \"g\": {held}, \"id\": 1 }}{bind}");
+            assert_eq!(run(&program), vec!["1", n], "{program}");
+        }
+    }
+}
