@@ -364,6 +364,45 @@ pub unsafe extern "C-unwind" fn lin_list_range(
     expected: u32,
     slot: *const *mut LinArray,
 ) -> *mut LinArray {
+    // A pop: a list the caller holds alone loses its last element, and nothing moves or reallocates.
+    if !arr.is_null() {
+        let len = (*arr).len as i64;
+        let end = match kind {
+            1 => n,
+            3 if n == 0 => if m < 0 { len.saturating_add(m) } else { m },
+            _ => -1,
+        };
+        if end >= 0
+            && end == len - 1
+            && unshared(arr, expected, slot)
+            && (want_tag == 0xFF || (*arr).elem_tag == want_tag)
+            && ((*arr).cap <= 16 || end as u64 >= (*arr).cap / 4)
+        {
+            let tag = (*arr).elem_tag;
+            let tagged = tag == 0xFF && (*arr).elem_drop.is_null();
+            if tagged || !matches!(tag, 0xFF | SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) {
+                (*arr).len = end as u64;
+                if tagged {
+                    lin_array_release_elem((*arr).data.add(end as usize));
+                }
+                return taken(arr, expected);
+            }
+        }
+    }
+    list_range_general(arr, kind, n, m, want_tag, expected, slot)
+}
+
+/// [`lin_list_range`] for every other cut.
+#[inline(never)]
+unsafe fn list_range_general(
+    arr: *mut LinArray,
+    kind: u8,
+    n: i64,
+    m: i64,
+    want_tag: u8,
+    expected: u32,
+    slot: *const *mut LinArray,
+) -> *mut LinArray {
     let len = if arr.is_null() { 0 } else { (*arr).len as i64 };
     let (start, end) = range_bounds(kind, len, n, m);
     let start = start.max(0).min(len);
@@ -1088,6 +1127,25 @@ unsafe fn conform_moved(arr: *const LinArray, value: crate::tagged::TaggedVal) -
 /// Push an element. `elem_ptr` points to the value; `tag` is the type tag.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_push(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
+    // A writable list of tagged slots with no element shape and room to spare only stores the slot.
+    if !arr.is_null()
+        && (*arr).elem_tag == 0xFF
+        && (*arr)._pad3 == [0; 3]
+        && (*arr).len < (*arr).cap
+        && crate::shape::list_shape(arr).is_null()
+        && !(cfg!(feature = "shared-rc") && crate::string::rc_peek(arr as *const u32) >= crate::string::IMMORTAL_RC)
+    {
+        let slot = (*arr).data.add((*arr).len as usize);
+        slot.write(LinArrayElem { tag, _pad: [0; 7], payload: *(elem_ptr as *const u64) });
+        (*arr).len += 1;
+        return;
+    }
+    array_push_checked(arr, elem_ptr, tag)
+}
+
+/// [`lin_array_push`] for every other list: read-only, records, numbers, shaped, shared or full.
+#[inline(never)]
+unsafe fn array_push_checked(arr: *mut LinArray, elem_ptr: *const u8, tag: u8) {
     if !arr.is_null() && (*arr)._pad3[2] != 0 {
         // The element was handed over.
         let tv = crate::tagged::TaggedVal { tag, _pad: [0; 7], payload: *(elem_ptr as *const u64) };
