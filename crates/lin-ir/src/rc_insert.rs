@@ -2510,9 +2510,7 @@ pub(crate) fn clobbers(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool
                 }
         }
         Call { .. } => !leaf_runtime_call(types, instr),
-        IndexSet { .. } | FieldSet { .. } => true,
-        // (a scalar stored into a variable reaches no container)
-        CellSet { ty, .. } | GlobalValSet { ty, .. } => !is_value_ty(ty),
+        IndexSet { .. } | FieldSet { .. } | CellSet { .. } | GlobalValSet { .. } => true,
         _ => false,
     }
 }
@@ -3415,7 +3413,9 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             }
             for k in (0..effs[b].len()).rev() {
                 let e = &effs[b][k];
-                if clobbers(&func.temp_types, &func.blocks[b].instructions[k]) {
+                // (a scalar stored into a variable reaches no container, so nothing a view points into)
+                let scalar_store = matches!(&func.blocks[b].instructions[k], Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } if is_value_ty(ty));
+                if clobbers(&func.temp_types, &func.blocks[b].instructions[k]) && !scalar_store {
                     let mut across = live.clone();
                     for c in e.used() {
                         across.set(c);
