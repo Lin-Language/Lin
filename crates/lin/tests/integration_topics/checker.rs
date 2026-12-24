@@ -5795,5 +5795,5 @@ fn test_mutually_recursive_types_past_the_size_limit_are_an_error() {
     assert_eq!(run(&types_naming_the_next_two(6)), vec!["7"]);
     let (ok, errors) = check_source(&types_naming_the_next_two(10));
     assert!(!ok && errors.contains("this type is too large to check"), "{errors}");
-    assert_eq!(errors.matches("too large to check").count(), 1, "{errors}");
+    assert_eq!(errors.matches("Error:").count(), 1, "{errors}");
 }
