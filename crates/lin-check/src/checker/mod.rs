@@ -68,6 +68,11 @@ pub struct Checker {
     current_function: Option<String>,
     /// True when compiling an expression that is in tail position of current_function.
     in_tail_position: bool,
+    /// What checking the literal data written at a span against a type gave, while the outermost
+    /// literal that several records could be is open, and how many such literals are. Without it
+    /// each level of a nested literal is checked twice or more.
+    literal_trials: std::collections::HashMap<(u32, u32, u32, String), Result<TypedExpr, Diagnostic>>,
+    literal_trial_depth: usize,
     /// Set while checking an object/array literal against the dynamic top type (`AnyVal`): such a
     /// literal is wire-shaped data, so it stays a string-keyed map (decision 2 packs typed records only).
     pub(crate) dynamic_literal: bool,
@@ -551,6 +556,8 @@ impl Checker {
             diagnostics: Vec::new(),
             current_function: None,
             in_tail_position: false,
+            literal_trials: std::collections::HashMap::new(),
+            literal_trial_depth: 0,
             in_has_pattern: false,
             dynamic_literal: false,
             intrinsic_slots: std::collections::HashMap::new(),

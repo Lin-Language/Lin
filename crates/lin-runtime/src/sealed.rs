@@ -593,7 +593,7 @@ pub(crate) unsafe fn read_named_field(base: *const u8, cur: usize) -> (u32, u32,
     #[cfg(test)]
     ROWS_READ.with(|n| n.set(n.get() + 1));
     let offset = (base.add(cur) as *const u32).read_unaligned();
-    let nkind = (base.add(cur + 4) as *const u32).read_unaligned();
+    let nkind = (base.add(cur + 4) as *const u32).read_unaligned() & !lin_common::tags::NKIND_NOT_NULL;
     let nested = (base.add(cur + 8) as *const usize).read_unaligned() as *const u8;
     let name_len = (base.add(cur + 20) as *const u32).read_unaligned() as usize;
     let name_off = cur + 32;
@@ -606,6 +606,18 @@ pub(crate) unsafe fn read_named_field(base: *const u8, cur: usize) -> (u32, u32,
 thread_local! {
     /// Descriptor rows this thread has read: what a lookup costs, independent of the clock.
     static ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the type of the field `key` of a record laid out as `desc` has no `null`.
+pub(crate) unsafe fn row_refuses_null(desc: *const u8, key: &[u8]) -> bool {
+    let count = (desc as *const u32).read_unaligned();
+    let mut cur = 8usize;
+    (0..count).any(|_| {
+        let word = (desc.add(cur + 4) as *const u32).read_unaligned();
+        let (_, _, _, name, next) = read_named_field(desc, cur);
+        cur = next;
+        word & lin_common::tags::NKIND_NOT_NULL != 0 && name.as_bytes() == key
+    })
 }
 
 /// The immortal `LinString` embedded in the descriptor row whose name bytes are `name`. `name` MUST
@@ -2118,7 +2130,7 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
     let slot = sealed.add(offset as usize);
     let null = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
     let given = if val.is_null() { &null } else { &*(val as *const crate::tagged::TaggedVal) };
-    let converted = match crate::shape::conform_field(nkind, nested, given) {
+    let converted = match crate::shape::conform_row(named_desc, key_bytes, nkind, nested, given) {
         Ok(converted) => converted,
         Err(crate::shape::Misfit::Value(detail) | crate::shape::Misfit::Field(_, detail)) => {
             crate::shape::Misfit::Field(String::from_utf8_lossy(key_bytes).into_owned(), detail).fault("record")

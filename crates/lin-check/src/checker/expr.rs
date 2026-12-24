@@ -5514,8 +5514,20 @@ impl Checker {
                                 })
                             })
                             .collect();
-                    // Unique match: direct against that variant. Ambiguous (multiple candidates
-                    // that both accept this literal) or none: defer to plain inference.
+                    // Unique match: direct against that variant. Several: against what they declare
+                    // between them. None: defer to plain inference.
+                    if structural_candidates.len() > 1 {
+                        self.literal_trial_depth += 1;
+                        let typed = self
+                            .shared_literal_fields(fields, &structural_candidates)
+                            .map(|shared| self.check_object_fields(fields, &shared, false, span))
+                            .transpose();
+                        self.literal_trial_depth -= 1;
+                        if self.literal_trial_depth == 0 {
+                            self.literal_trials.clear();
+                        }
+                        return typed;
+                    }
                     if structural_candidates.len() == 1 {
                         let (vf, sealed) = structural_candidates[0];
                         return Ok(Some(self.check_object_fields(fields, vf, *sealed, span)?));
@@ -5559,10 +5571,88 @@ impl Checker {
                 }
     }
 
+    /// What each key of a literal is declared as, where several records of a union could be what it
+    /// is: any of them may be what it is later taken for, so each may write what it declares. A
+    /// record that declares a type some value of the literal is not of is none of them. `None` when
+    /// no record is left.
+    fn shared_literal_fields(
+        &mut self,
+        fields: &[ObjectField],
+        records: &[&(IndexMap<String, Type>, bool)],
+    ) -> Option<IndexMap<String, Type>> {
+        let values: Vec<(&String, &Expr)> = fields
+            .iter()
+            .filter_map(|f| match f {
+                ObjectField::Pair(Expr::StringLit(k, _), v) => Some((k, v)),
+                _ => None,
+            })
+            .collect();
+        let mut shared: IndexMap<String, Vec<Type>> = IndexMap::new();
+        for (record, _) in records {
+            let fits = values.iter().all(|(key, value)| {
+                let Some(want) = record.get(*key) else { return true };
+                // Where every record declares the same type for a value of this kind there is nothing
+                // to choose between, and a nested literal is not checked once per record.
+                let held = types_that_hold(value, want);
+                if records.iter().all(|(other, _)| other.get(*key).is_some_and(|w| types_that_hold(value, w) == held)) {
+                    return true;
+                }
+                let snapshot = self.checker_state_snapshot();
+                let fits = self.check_field_value(value, want).is_ok_and(|typed| self.types_compatible(&typed.ty(), want));
+                self.restore_checker_state(snapshot);
+                fits
+            });
+            if !fits {
+                continue;
+            }
+            for (key, _) in &values {
+                let Some(want) = record.get(*key) else { continue };
+                let types = shared.entry((*key).clone()).or_default();
+                if !types.contains(want) {
+                    types.push(want.clone());
+                }
+            }
+        }
+        let shared: IndexMap<String, Type> =
+            shared.into_iter().map(|(key, types)| (key, Type::flatten_union(types))).collect();
+        // A literal typed by several records at once must still be one of them: one that declares,
+        // itself, every type the others add.
+        let members = |ty: &Type| match ty {
+            Type::Union(members) => members.clone(),
+            other => vec![other.clone()],
+        };
+        let one_of_them = records.iter().any(|(record, _)| {
+            shared.iter().all(|(key, ty)| {
+                record.get(key).is_none_or(|want| {
+                    let declared = members(want);
+                    members(ty).iter().all(|member| declared.contains(member))
+                })
+            })
+        });
+        (!shared.is_empty() && one_of_them).then_some(shared)
+    }
+
+    /// `check_expr`, done once per type for a value made of literals alone, which checks the same
+    /// every time and leaves nothing behind in the checker.
+    fn check_field_value(&mut self, value: &Expr, want: &Type) -> Result<TypedExpr, Diagnostic> {
+        let container = matches!(value, Expr::Object(..) | Expr::Array(..));
+        if self.literal_trial_depth == 0 || !container || !is_literal_data(value) {
+            return self.check_expr(value, want);
+        }
+        let at = value.span();
+        let key = (at.file_id, at.start, at.end, want.to_string());
+        if let Some(checked) = self.literal_trials.get(&key) {
+            return checked.clone();
+        }
+        let checked = self.check_expr(value, want);
+        self.literal_trials.insert(key, checked.clone());
+        checked
+    }
+
     /// The value written for a record field declared as `want`, and the type the literal records
     /// for that field. `sealed` says the literal is being built as a packed record.
     fn check_record_field(&mut self, value: &Expr, want: &Type, sealed: bool) -> Result<(TypedExpr, Type), Diagnostic> {
-        let typed_val = self.check_expr(value, want)?;
+        let typed_val = self.check_field_value(value, want)?;
         // When building a SEALED record and the expected field type is a sum-type union
         // (which maps to a single *SumNode pointer at runtime), record the EXPECTED type
         // rather than the value's narrowed variant type. Without this, checking
@@ -5589,8 +5679,9 @@ impl Checker {
                 // EXPECTED field type too: a `true` for a `Boolean | Null` field must not make
                 // the literal a `{ Boolean }` struct, whose layout differs from the declared one.
                 || (sealed && (want.is_sealed_heap_field() || want.is_sealed_tagged_field()))
-                // A record for a `R | Null` field keeps that type: the field is read back as `R`.
-                || (!sealed && matches!(want, Type::Union(_)) && want.union_keeps_record_packed(&typed_val.ty())));
+                // A literal's field is of the type declared for it, not of the value it starts with:
+                // a `"c"` for a `String | Null` field must not refuse a later `null`.
+                || matches!(want, Type::Union(_)));
         let field_ty = if use_want { want.clone() } else { typed_val.ty() };
         Ok((typed_val, field_ty))
     }
@@ -7325,6 +7416,35 @@ fn check_dynamic_element(value: TypedExpr, elem: &Type) -> TypedExpr {
 }
 
 /// What a literal is seen to hold under a key before its value is checked.
+/// The members of `want` that could hold `value`: of a record, map or list literal, those that are
+/// not scalars.
+fn types_that_hold<'t>(value: &Expr, want: &'t Type) -> Vec<&'t Type> {
+    let container = matches!(value, Expr::Object(..) | Expr::Array(..));
+    match want {
+        Type::Union(members) if container => members
+            .iter()
+            .filter(|m| !matches!(m, Type::Null | Type::Bool | Type::Str | Type::StrLit(_) | Type::IntLit(_)) && !m.is_numeric())
+            .collect(),
+        other => vec![other],
+    }
+}
+
+/// Whether `value` is written out entirely: no name, call or function anywhere in it.
+fn is_literal_data(value: &Expr) -> bool {
+    match value {
+        Expr::Object(fields, ..) => fields.iter().all(|field| match field {
+            ObjectField::Pair(Expr::StringLit(..), value) => is_literal_data(value),
+            _ => false,
+        }),
+        Expr::Array(elements, ..) => elements.iter().all(|element| match element {
+            ArrayElement::Expr(element) => is_literal_data(element),
+            ArrayElement::Spread(_) => false,
+        }),
+        Expr::IntLit(..) | Expr::FloatLit(..) | Expr::StringLit(..) | Expr::BoolLit(..) | Expr::NullLit(..) => true,
+        _ => false,
+    }
+}
+
 #[derive(Clone)]
 enum Written {
     Str(String),

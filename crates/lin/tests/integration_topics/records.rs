@@ -14942,6 +14942,23 @@ val any = (v: AnyVal): AnyVal => v
 val d: D = { "one": "x", "o": null, "n": 3, "l": ["q"], "m": {} }
 "#;
 
+/// #1290: a write through AnyVal or a generic is held to a literal type.
+#[test]
+fn test_a_value_that_is_not_the_literal_faults_through_any_val() {
+    let writes = [
+        "any(d)[\"one\"] = \"z\"",
+        "any(d)[\"o\"] = \"z\"",
+        "any(d)[\"n\"] = 7",
+        "push(any(d)[\"l\"], \"z\")",
+        "any(d)[\"m\"][\"k\"] = \"z\"",
+        "val poke = <T>(x: T): Null =>\n  var y = x\n  y[\"one\"] = \"z\"\n  return null\npoke(d)",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{LITERAL_SLOTS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
 #[test]
 fn test_the_literal_is_written_through_any_val() {
     let out = run(&format!(
@@ -14969,6 +14986,24 @@ val t: T = { "v": 1, "l": null }
 val x: { "xs": String[], "m": { String: Int32 }, "a": Int32, "t": T } = { "xs": ["a"], "m": { "a": 1 }, "a": 1, "t": t }
 var y = { "a": 1, "t": t }
 "#;
+
+/// #1291: a record binds its field types whether named, written inline or inferred, also one that
+/// holds a recursive value.
+#[test]
+fn test_an_unnamed_record_holding_a_recursive_value_checks_writes_through_any_val() {
+    let writes = [
+        "push(any(x)[\"xs\"], 1)",
+        "any(x)[\"m\"][\"b\"] = \"s\"",
+        "any(x)[\"a\"] = \"s\"",
+        "any(x)[\"t\"] = \"s\"",
+        "any(y)[\"a\"] = \"s\"",
+        "any(y)[\"t\"] = 5",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{UNNAMED_RECORDS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
 
 #[test]
 fn test_values_of_the_type_are_written_into_an_unnamed_record_through_any_val() {
@@ -15832,6 +15867,124 @@ print(f())
         out,
         ["6 c200", "c300 [\"t300\"]", "c5 [\"t5\"]", "c7 [\"t7\"]", "c7", "other c8", "[\"c8\"]", "c10"]
     );
+}
+
+/// #1322: the records of a union a literal could be decide its field types between them, so a value
+/// any of them allows is written later.
+#[test]
+fn test_a_literal_two_records_could_be_takes_the_types_they_declare() {
+    for t in ["X | Y | String", "Y | X | String", "(X | Y)[]", "{ String: Y | X }"] {
+        let (value, reach) = match t {
+            "(X | Y)[]" => ("[LIT]", "val r = v[0]"),
+            "{ String: Y | X }" => ("{ \"k\": LIT }", "val r = v[\"k\"]"),
+            _ => ("LIT", "val r = v"),
+        };
+        let value = value.replace("LIT", r#"{ "a": 1, "c": "cc" }"#);
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type X = {{ "a": Int32, "b": Int32 | Null }}
+type Y = {{ "a": Int32, "c": String | Null }}
+val v: {t} = {value}
+{reach}
+if r is Y then
+  r["c"] = null
+  print(r["c"])
+"#
+        ));
+        assert_eq!(out, vec!["null"], "{t}");
+    }
+}
+
+#[test]
+fn test_a_literal_two_records_could_be_keeps_their_containers_wide() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+type P = { "a": Int32, "f": (Int32 | String)[], "m": { String: Int32 | Null }, "u": 1 | 2 }
+type Q = { "a": Int32, "g": Boolean | Null }
+val v: (P | Q)[] = [{ "a": 1, "f": [1], "m": { "k": 3 }, "u": 2 }]
+val r = v[0]
+if r is P then
+  r["f"].push("s")
+  r["m"]["k"] = null
+  r["u"] = 1
+  print(r["f"])
+  print(r["m"]["k"])
+  print(r["u"])
+"#);
+    assert_eq!(out, vec![r#"[1, "s"]"#, "null", "1"]);
+}
+
+#[test]
+fn test_a_literal_in_a_union_with_a_string_takes_its_records_literal_types() {
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "l": R | Null, "u": 1 | 2 }
+val any = (v: AnyVal): AnyVal => v
+val b: R | String = { "l": null, "u": 2 }
+any(b)["u"] = 1
+print(b)
+"#);
+    assert_eq!(out, vec![r#"{"l": null, "u": 1}"#]);
+}
+
+#[test]
+fn test_an_inferred_null_or_empty_field_of_a_record_holding_a_recursive_value_takes_any_value() {
+    let out = run(r#"
+import { print } from "std/io"
+type T = { "v": Int32, "l": T | Null }
+val t: T = { "v": 1, "l": null }
+val any = (v: AnyVal): AnyVal => v
+val x = { "a": null, "m": {}, "t": t }
+any(x)["a"] = 7
+any(x)["m"] = "s"
+print(x)
+"#);
+    assert_eq!(out, vec![r#"{"a": 7, "m": "s", "t": {"v": 1, "l": null}}"#]);
+}
+
+#[test]
+fn test_a_record_field_without_null_takes_only_a_record_through_any_val() {
+    let declared = r#"type R = { "inner": { "n": Int32 }, "s": String }
+val r: R = { "inner": { "n": 1 }, "s": "x" }"#;
+    let inferred = r#"val r = { "inner": { "n": 1 }, "s": "x" }"#;
+    let beside_null = r#"val r = { "inner": { "n": 1 }, "none": null, "empty": {} }"#;
+    let listed = r#"type R = { "inner": { "n": Int32 }, "s": String }
+val xs: R[] = [{ "inner": { "n": 1 }, "s": "x" }]
+val r = xs[0]"#;
+    for decl in [declared, inferred, beside_null, listed] {
+        for value in ["null", "5", "\"s\"", "[1]"] {
+            let err = run_expect_err(&format!(
+                "import {{ print }} from \"std/io\"\n{decl}\nval any = (v: AnyVal): AnyVal => v\nany(r)[\"inner\"] = {value}\nprint(r[\"inner\"][\"n\"])\n"
+            ));
+            assert!(err.contains("is not of the field's type"), "{decl} {value}: {err}");
+        }
+    }
+}
+
+#[test]
+fn test_a_deep_literal_two_records_could_be_is_checked_once_per_level() {
+    for (second, depth) in [("T | Null | String", 40), ("A | String | Null", 40)] {
+        let literal = (0..depth).fold("null".to_string(), |next, i| format!("{{ \"v\": {i}, \"next\": {next} }}"));
+        let out = run(&format!(
+            "import {{ print }} from \"std/io\"\ntype A = {{ \"v\": Int32, \"next\": T | Null }}\ntype B = {{ \"v\": Int64, \"next\": {second} }}\ntype T = A | B\nval t: T = {literal}\nprint(t[\"v\"])\n"
+        ));
+        assert_eq!(out, vec![(depth - 1).to_string()]);
+    }
+}
+
+#[test]
+fn test_a_literal_no_single_record_holds_the_shared_types_of_keeps_its_own() {
+    let out = run(r#"
+import { print } from "std/io"
+type A = { "u": "x" | Null, "w": Int32 | Null }
+type B = { "u": Int32 | Null, "w": String | Null }
+val v: A | B | String = { "u": null, "w": null }
+if v is A then print("A") else print("other")
+print(v)
+"#);
+    assert_eq!(out, vec!["A", r#"{"u": null, "w": null}"#]);
 }
 
 /// A whole float written through `AnyVal` into a slot whose type refers to itself converts to the

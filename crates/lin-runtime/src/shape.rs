@@ -800,7 +800,7 @@ unsafe fn record_fits(source: *const u8, desc: *const u8) -> Result<bool, Misfit
             lin_tagged_release(field);
             return;
         }
-        match conform_field(nkind, nested, &*(field as *const TaggedVal)) {
+        match conform_row(desc, name, nkind, nested, &*(field as *const TaggedVal)) {
             Ok(None) => {}
             Ok(Some(_)) => verdict = Ok(false),
             Err(Misfit::Value(detail) | Misfit::Field(_, detail)) => {
@@ -855,7 +855,7 @@ unsafe fn conform_record(desc: *const u8, value: &TaggedVal) -> Conformed {
         let key = crate::sealed::field_name_key(name);
         let found = crate::map::lin_map_get(map, key);
         let field = if found.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *found };
-        match conform_field(nkind, nested, &field) {
+        match conform_row(desc, name, nkind, nested, &field) {
             Ok(new) => crate::map::lin_map_set(fields, key, new.as_ref().map_or(&field, |n| &n.0)),
             Err(e) => {
                 let detail = match e {
@@ -873,6 +873,29 @@ unsafe fn conform_record(desc: *const u8, value: &TaggedVal) -> Conformed {
 }
 
 /// Check `value` against the record field of kind `nkind` (`nested` is its descriptor row's).
+/// [`conform_field`] for the row of the field `name` of a record laid out as `desc`.
+pub(crate) unsafe fn conform_row(desc: *const u8, name: &[u8], nkind: u32, nested: *const u8, value: &TaggedVal) -> Conformed {
+    use lin_common::tags::{TAG_MAP, TAG_OBJECT, TAG_RECORD, TAG_SUMNODE};
+    if !matches!(value.tag, TAG_OBJECT | TAG_MAP | TAG_RECORD | TAG_SUMNODE)
+        && nkind == lin_common::tags::NKIND_SEALED
+        && crate::sealed::row_refuses_null(desc, name)
+    {
+        let record = Shape {
+            accepts: bits::OBJECT,
+            number: 0,
+            list: std::ptr::null(),
+            map: std::ptr::null(),
+            record: std::ptr::null(),
+            id: 0,
+            slots: std::ptr::null(),
+            schema: std::ptr::null(),
+            own: std::ptr::null(),
+        };
+        return Err(describe(Misfit::Value(None), &record, value));
+    }
+    conform_field(nkind, nested, value)
+}
+
 pub(crate) unsafe fn conform_field(nkind: u32, nested: *const u8, value: &TaggedVal) -> Conformed {
     use lin_common::tags::*;
     let plain = |accepts: u32, number: u8| Shape {
@@ -886,6 +909,10 @@ pub(crate) unsafe fn conform_field(nkind: u32, nested: *const u8, value: &Tagged
         schema: std::ptr::null(),
         own: std::ptr::null(),
     };
+    // A row of a scalar or string kind carries a shape when its type is a literal one.
+    if !nested.is_null() && !matches!(nkind, NKIND_ARRAY | NKIND_MAP | NKIND_SEALED | NKIND_TAGGED | NKIND_SUMNODE) {
+        return conform(nested as *const Shape, value);
+    }
     let field = match nkind {
         NKIND_INT8 => plain(bits::NUMBER, TAG_INT8),
         NKIND_INT16 => plain(bits::NUMBER, TAG_INT16),
