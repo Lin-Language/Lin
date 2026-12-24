@@ -12474,3 +12474,45 @@ fn test_reading_a_sum_field_as_a_boxed_value_does_not_leak_per_call() {
         );
     }
 }
+
+// A record with no packed layout (recursive through a union) read out of a list or tuple is a
+// fresh reference on the map, which was treated as borrowed and never released (#1283).
+#[test]
+fn test_reading_a_recursive_record_out_of_a_list_or_tuple_does_not_leak_per_call() {
+    const LIT: &str = r#"{ "n": 0, "in": 1, "x": "s${i}" }"#;
+    let reads = [
+        "val b: D[] = [LIT]\n  val d = b[0]\n  if d != null then d[\"in\"] = 5\n  print(b)",
+        "val w: { \"w\": D[] } = { \"w\": [LIT] }\n  print(w[\"w\"][0])",
+        "val t: [D, Int32] = [LIT, 2]\n  print(t[0])",
+        "val b: D[] = [LIT, LIT]\n  val [p, q] = b\n  print(p)\n  print(q)",
+        "val b: D[] = [LIT, LIT]\n  b.for(d => print(d[\"n\"]))\n  print(b.map(d => d))\n  print(b.at(-1))",
+        "val b: D[] = [LIT, LIT]\n  match b\n    is [one, ...others] =>\n      print(one)\n      print(others)\n    else => print(b)",
+        "val mk = (): D | Null =>\n    val b: D[] = [LIT]\n    return b[0]\n  print(mk())",
+    ];
+    for (index, body) in reads.iter().enumerate() {
+        let body = body.replace("LIT", LIT);
+        assert_no_per_call_leak(
+            |n| {
+                format!(
+                    "import {{ print }} from \"std/io\"\nimport {{ at }} from \"std/array\"\nimport {{ for, range, map }} from \"std/iter\"\ntype D = {{ \"n\": Int32, \"in\": D[] | Int32, \"x\": String }}\nval f = (i: Int32): Null =>\n  {body}\n  return null\nrange(0, {n}).for(f)\n"
+                )
+            },
+            &format!("recursive_record_element_{index}"),
+        );
+    }
+}
+
+// #1286 and #1256: a list literal holding a self-referencing record leaked it once an element was read.
+#[test]
+fn test_reading_an_element_of_a_list_of_self_referencing_records_does_not_leak() {
+    let programs = [
+        "type D = { \"c\": D[] | Int32, \"n\": Int32 }\nval mk = (v: Int32): D => { \"c\": v, \"n\": v }\nval go = (i: Int32): Null =>\n  val e = mk(i)\n  val got = [e]\n  print(got[0][\"n\"])\n  return null\n",
+        "type Q = { \"t\": \"q\" }\ntype N = { \"t\": \"p\", \"k\": U | Null, \"n\": Int32 }\ntype U = N | Q\nval go = (i: Int32): Null =>\n  val x: N = { \"t\": \"p\", \"k\": null, \"n\": i }\n  val box: N[] = [x]\n  val x2 = box[0]\n  print(\"${x2}\")\n  return null\n",
+    ];
+    for (index, program) in programs.iter().enumerate() {
+        assert_no_per_call_leak(
+            |n| format!("import {{ print }} from \"std/io\"\nimport {{ for, range }} from \"std/iter\"\n{program}range(0, {n}).for(go)\n"),
+            &format!("self_referencing_record_element_{index}"),
+        );
+    }
+}

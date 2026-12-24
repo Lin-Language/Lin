@@ -1765,33 +1765,37 @@ impl Type {
         })
     }
 
-    /// The registered recursive sum whose node layout `ty` shares: `ty` is a sub-union of it
+    /// The registered sum whose node layout `ty` shares: `ty` is a sub-union of it
     /// (`Op = Neg | Add` of `Ex = Num | Neg | Add`) or the same variants in another order. Every node
     /// built for `ty` is laid out as a node of that sum (its tags, size and descriptor), so a value of
-    /// `ty` is a valid value of the sum and the reverse after a match. `None` when `ty` is itself the
-    /// registered sum, is not a recursive sum, or no registered sum has all its variants.
+    /// `ty` is a valid value of the sum and the reverse after a match, so a conversion between them shares
+    /// the node. A recursive `ty` looks among the sums its children name. `None` when `ty` is itself the
+    /// registered sum, or no registered sum has all its variants.
     pub fn sum_layout_root(ty: &Type) -> Option<Type> {
         let Type::Union(subs) = ty else { return None };
         let tags = Type::candidate_sum_tags(ty)?;
         let mut names: Vec<String> = Vec::new();
         Type::collect_named(ty, &mut names);
-        if names.is_empty() {
-            return None;
-        }
         if names.iter().any(|n| Type::sum_alias_matches(n, &tags, ty)) {
             return None;
         }
         SUM_ALIASES.with(|m| {
             let m = m.borrow();
-            names
-                .iter()
-                .filter_map(|n| m.get(n).map(|v| v.iter().map(move |e| (n, e))))
-                .flatten()
+            let recursive = !names.is_empty();
+            m.iter()
+                .filter(|(n, _)| !recursive || names.contains(n))
+                .flat_map(|(n, v)| v.iter().map(move |e| (n, e)))
                 .filter(|(_, (_, full))| {
                     let Type::Union(fvs) = full else { return false };
+                    // Without a name to tie its children to, a variant is another's only when its fields
+                    // are exactly the same: `same_sum_layout` matches any child with any child.
                     subs.iter().all(|x| {
                         fvs.iter().any(|y| {
-                            Type::same_sum_layout(&Type::Union(vec![x.clone()]), &Type::Union(vec![y.clone()]))
+                            if recursive {
+                                Type::same_sum_layout(&Type::Union(vec![x.clone()]), &Type::Union(vec![y.clone()]))
+                            } else {
+                                x == y && x.layout_eq(y)
+                            }
                         })
                     })
                 })
@@ -1799,6 +1803,7 @@ impl Type {
                 // list, so the root never depends on registration order.
                 .max_by(|(na, (ta, _)), (nb, (tb, _))| ta.len().cmp(&tb.len()).then_with(|| nb.cmp(na)).then_with(|| tb.cmp(ta)))
                 .map(|(_, (_, full))| full.clone())
+                .filter(|full| full != ty)
         })
     }
 

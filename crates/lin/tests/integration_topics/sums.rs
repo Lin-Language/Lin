@@ -13586,11 +13586,13 @@ fn test_a_sum_converted_to_another_sum_may_not_be_written() {
 type N = { "t": "n", "of": S }
 type B = { "t": "b", "n": Int32 }
 type S = A | N | B
+type C = { "t": "c", "n": Int32 }
+type T = A | B | C
 type Sub = A | B
 val bump = (s: Sub): Null =>
   if s is A then s["n"] = 100
   return null
-val a: S = { "t": "a", "n": 1 }
+val a: T = { "t": "a", "n": 1 }
 val x: AnyVal = a
 if x is Sub then bump(x)
 "##,
@@ -13646,4 +13648,66 @@ if a["k"] == "add" then
 "#,
     );
     assert_eq!(out, vec!["2", "4"]);
+}
+
+// #1274: a sum node is laid out as the widest sum that has its variants, so binding a sub-union to
+// the whole union shares it, whichever variants the sub-union takes.
+#[test]
+fn test_a_sub_union_bound_to_the_whole_union_is_the_same_node() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+import { map, for, range } from "std/iter"
+type A = { "t": "a", "v": Int32, "w": Int32 }
+type B = { "t": "b", "v": Int32, "name": String }
+type C = { "t": "c", "v": String, "w": Int64, "xs": Int32[] }
+type D = { "t": "d", "flag": Boolean }
+type S = A | B | C | D
+type Sub = A | B
+type Other = B | D
+val get = (x: Sub): Int32 => x["v"]
+val tag = (x: Sub): String => x["t"]
+val run = (): Null =>
+  val subs: Sub[] = [{ "t": "a", "v": 1, "w": 2 }, { "t": "b", "v": 3, "name": "n${1}" }]
+  val all: S[] = []
+  subs.for(x => push(all, x))
+  all.for(x => if x is B then x["name"] = "z${2}")
+  push(all, { "t": "c", "v": "s", "w": 9, "xs": [1] })
+  push(all, { "t": "d", "flag": true })
+  print(subs)
+  print(all)
+  print(subs.map(get))
+  print(subs.map(tag))
+  print(subs.map(x => x["w"]))
+  print(subs[0] == all[0])
+  val first = subs[0]
+  match first
+    is A => print("A ${first["w"]}")
+    is B => print("B ${first["name"]}")
+  val o: Other = { "t": "d", "flag": false }
+  val os: S = o
+  if os is D then os["flag"] = true
+  print(o)
+  return null
+type Sparse = A | C
+val k: Sparse = { "t": "c", "v": "s", "w": 1, "xs": [] }
+val big: S = k
+if k is C then k["v"] = "changed"
+print(big)
+run()
+run()
+"#;
+    let run = [
+        r#"[{"t": "a", "v": 1, "w": 2}, {"t": "b", "v": 3, "name": "z2"}]"#,
+        r#"[{"t": "a", "v": 1, "w": 2}, {"t": "b", "v": 3, "name": "z2"}, {"t": "c", "v": "s", "w": 9, "xs": [1]}, {"t": "d", "flag": true}]"#,
+        "[1, 3]",
+        r#"["a", "b"]"#,
+        "[2, null]",
+        "true",
+        "A 2",
+        r#"{"t": "d", "flag": true}"#,
+    ];
+    let mut want = vec![r#"{"t": "c", "v": "changed", "w": 1, "xs": []}"#];
+    want.extend(run);
+    want.extend(run);
+    assert_union_case(src, &want);
 }

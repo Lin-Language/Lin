@@ -2193,6 +2193,9 @@ Rules:
 - Default-fill applies uniformly to direct calls, dot-application
   (`x.f(...)`, §16), and calls through a first-class function value
   (`val g = greet; g("World")`).
+- The defaults belong to the function value. A `var`, list or parameter can hold
+  functions that require different numbers of arguments; a call that passes fewer
+  arguments than the value requires is a runtime error.
 - To partially apply a function that has defaults — rather than fill them — use
   an explicit trailing comma (§15.2): `greet("World",)` yields a function
   awaiting `greeting`.

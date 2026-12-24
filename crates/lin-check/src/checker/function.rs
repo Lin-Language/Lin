@@ -271,8 +271,11 @@ impl Checker {
         &mut self,
         type_ann: &lin_parse::ast::TypeExpr,
     ) -> Result<Type, String> {
-        let env = self.env.clone();
-        self.resolve_type_with_number_in(type_ann, &env)
+        // Moved out for the duration: resolving reads it and mints type variables on `self`.
+        let env = std::mem::take(&mut self.env);
+        let resolved = self.resolve_type_with_number_in(type_ann, &env);
+        self.env = env;
+        resolved
     }
 
     /// As `resolve_type_with_number`, but resolves non-`Number` names against an explicitly supplied

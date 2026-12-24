@@ -251,6 +251,9 @@ pub(crate) fn lower_call(
         if let Some(out) = lower_applied_lambda(func, args, result_type, builder, ctx) {
             return out;
         }
+    } else if matches!(func.ty(), Type::Function { ref params, required, .. } if required < params.len()) {
+        // The result keeps the defaults of the parameters it leaves, which the function's value carries.
+        return lower_value_call(func, args, result_type, false, builder, ctx);
     }
     // Check if this is an intrinsic call.
     if let TypedExpr::LocalGet { slot, .. } = func {
@@ -575,6 +578,18 @@ pub(crate) fn lower_call(
             }
         }
     }
+    lower_value_call(func, args, result_type, is_tail, builder, ctx)
+}
+
+/// A call of a function value.
+fn lower_value_call(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    is_tail: bool,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Temp {
     // As above: only a function's call of itself is a jump.
     let own = matches!(func, TypedExpr::LocalGet { slot, .. }
         if builder.self_call.as_ref().is_some_and(|sc| sc.slot == *slot) && !builder.slots.contains_key(slot));
