@@ -1855,6 +1855,29 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
+    /// [`Codegen::sumnode_copy`] of a node that may be null, into a sum or a sum with `Null`.
+    pub(crate) fn sumnode_copy_or_null(&mut self, source: BasicValueEnum<'ctx>, sum: &Type) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        if !source.is_pointer_value() {
+            return ptr_ty.const_null().into();
+        }
+        let Some(inner) = Self::nullable_sum_type(sum) else { return self.sumnode_copy(source, sum) };
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let null_bb = self.builder.get_insert_block().unwrap();
+        let copy_bb = self.context.append_basic_block(llvm_fn, "sum_copy");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "sum_copy_done");
+        let is_null = self.builder.build_is_null(source.into_pointer_value(), "sum_copy_isnull").unwrap();
+        self.builder.conditional_branch(is_null, merge_bb, copy_bb);
+        self.builder.position_at_end(copy_bb);
+        let copy = self.sumnode_copy(source, &inner);
+        let copy_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty, "sum_copy_phi");
+        phi.add_incoming(&[(&ptr_ty.const_null(), null_bb), (&copy, copy_end)]);
+        phi.as_basic_value()
+    }
+
     /// A new node of `sum` holding what the node `source`, of another sum layout, holds, every sum
     /// inside it a new node too. A node reached twice is copied once. Returns a +1.
     pub(crate) fn sumnode_copy(&mut self, source: BasicValueEnum<'ctx>, sum: &Type) -> BasicValueEnum<'ctx> {

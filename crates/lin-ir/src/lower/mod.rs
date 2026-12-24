@@ -30,6 +30,7 @@ mod match_;
 mod narrowed_chain;
 mod func;
 mod effects;
+mod read_only;
 mod fused_ends;
 mod zip;
 mod find_position;

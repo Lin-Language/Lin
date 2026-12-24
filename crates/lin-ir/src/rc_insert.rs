@@ -814,6 +814,9 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
         return Some(Def::Owned);
     }
     let p = conv::convert(from, to)?;
+    if p.kind == MapCopy {
+        return Some(Def::Owned);
+    }
     if !managed_ty(to) {
         return None;
     }
@@ -1591,6 +1594,7 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
         Phi { .. } => Def::Phi,
         Coerce { dst, src, from_ty, to_ty } => match conv::plan(from_ty, to_ty) {
             None if is_union(func, *src) => Def::Alias,
+            Some(conv::ConvKind::MapCopy) => Def::Owned,
             // a boxed `Scalar | Null` into a wider boxed union is the same box; a flat one is boxed into a new box (or a
             // cached small-int / null box, whose release is a no-op)
             Some(conv::ConvKind::FlatUnionBox) if crate::rc_exact::boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) => Def::Alias,
@@ -2087,6 +2091,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         Coerce { dst, src, from_ty, to_ty } => {
             if !is_alias_coerce(func, *src, from_ty, to_ty) {
                 let modelled = cx.box_parent.contains_key(dst)
+                    || conv::plan(from_ty, to_ty) == Some(conv::ConvKind::MapCopy)
                     || cx.ubox_payload.contains_key(dst)
                     || conv_def(cx, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()
                     // `lin_box_record` retains the sealed record it boxes (the box is an owner, `union_def`): the record is only read

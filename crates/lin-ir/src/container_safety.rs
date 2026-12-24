@@ -1669,6 +1669,16 @@ pub fn insert_checks(module: &mut TypedModule, imports: &HashMap<String, TypedMo
     }
     fn visit(e: &mut TypedExpr, checks: &[RuntimeCheck]) {
         lin_check::typed_ir::for_each_child_mut(e, &mut |c| visit(c, checks));
+        // A function body that goes into its declared return as a copy says so, for the callers that
+        // inline the body.
+        if let TypedExpr::Function { body, ret_type, .. } = e {
+            let from = body.ty();
+            if crate::map_copy::map_record_copy(&from, ret_type).is_some() {
+                let span = body.span();
+                let value = std::mem::replace(body.as_mut(), TypedExpr::NullLit(span));
+                **body = TypedExpr::Coerce { expr: Box::new(value), from, to: ret_type.clone(), span };
+            }
+        }
         let TypedExpr::Call { args, .. } = e else { return };
         for a in args.iter_mut() {
             let span = strip_coerce(a).span();

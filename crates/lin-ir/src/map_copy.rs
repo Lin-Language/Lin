@@ -29,8 +29,18 @@ pub struct CopyGraph(pub Vec<Vec<(String, CopyField)>>);
 /// How to copy a `from` going into a `to`, or `None` when it stays the same record.
 pub fn map_record_copy(from: &Type, to: &Type) -> Option<CopyGraph> {
     // A sum-typed value is a node, not a map.
-    if from == to || Type::sum_type_or_null(from) || Type::sum_type_or_null(&unfolded(from)) {
+    // What an untyped or unresolved value holds is not known here.
+    if from == to || from.contains_type_var() || Type::sum_type_or_null(from) || Type::sum_type_or_null(&unfolded(from)) {
         return None;
+    }
+    if let (Type::Array(from), Type::Array(to)) = (from, to) {
+        return map_record_copy(from, to);
+    }
+    if let (Type::FixedArray(from), Type::FixedArray(to)) = (from, to) {
+        // The list copy makes every record it holds by one node.
+        let mut copies = from.iter().zip(to).filter_map(|(f, t)| map_record_copy(f, t));
+        let first = copies.next()?;
+        return copies.all(|c| c == first).then_some(first);
     }
     let mut graph = CopyGraph::default();
     node(from, to, false, &mut graph, &mut HashMap::new())?;
@@ -132,7 +142,13 @@ fn both_named(a: &Type, b: &Type) -> bool {
 /// Whether a value of type `from` is one of the members of `to`, or `to` itself.
 fn stays(from: &Type, to: &Type, declared: bool) -> bool {
     let declared = declared || both_named(from, to);
-    if same(from, to, declared) {
+    // A literal nobody declared is the value of its base type.
+    let literal = match from {
+        Type::IntLit(_) => to.is_numeric(),
+        Type::StrLit(_) => matches!(to, Type::Str),
+        _ => false,
+    };
+    if literal || same(from, to, declared) {
         return true;
     }
     match unfolded(from) {
