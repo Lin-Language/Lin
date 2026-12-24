@@ -1276,26 +1276,27 @@ impl Type {
         }
     }
 
+    /// Whether `name` is a registered sealed record with one layout.
+    fn is_sealed_record_name(name: &str) -> bool {
+        RECORD_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| v.len() == 1))
+    }
+
     /// The element half of the sealed-record-array gate: `Some(fields)` iff `elem` is a sealed
     /// record every field of which can be a packed array row. The monomorphizer's boxed-fallback
     /// routing (`mentions_sealed`) asks the same question, so it calls this too.
     ///
-    /// A self-recursive nullable field (`next: T | Null`, the cycle-breaking `Named` form) is
-    /// packable ONLY when it names the element record itself: the array's named descriptor points
-    /// that nested row back at itself. A `Named` naming a record of some OTHER layout has no
-    /// descriptor to point at, so such an array stays boxed.
+    /// A nullable field that names a record (`next: T | Null`, the cycle-breaking `Named` form) packs
+    /// like the same field written out, whichever record it names: the array's named descriptor
+    /// points that row at the named record's descriptor, or back at itself.
     ///
-    /// "Names the element record" is decided by STRUCTURE, never by the element's `name`: the
-    /// monomorphizer (and other type rebuilds) drop an Object's `name`, so `Tree[]` at a call site
-    /// and the same type inside `first<T>` specialized at `Tree` must classify alike, or the caller
-    /// passes a packed array the callee reads as a boxed one (#555). The alias must be a registered
-    /// record whose layout is exactly this element's. `same_layout` compares the `Named` row by name
-    /// and never resolves it, so the check cannot cycle.
+    /// That is decided by the registry, never by the element's `name`: the monomorphizer (and other
+    /// type rebuilds) drop an Object's `name`, so `Tree[]` at a call site and the same type inside
+    /// `first<T>` specialized at `Tree` must classify alike (#555).
     pub fn packed_sealed_elem(elem: &Type) -> Option<&IndexMap<String, Type>> {
         let fields = Type::sealed_fields(elem)?;
         let packable = |f: &Type| {
             f.is_sealed_array_field_packable()
-                || Type::nullable_named_str(f).is_some_and(|n| Type::record_alias_has_layout(n, fields))
+                || Type::nullable_named_str(f).is_some_and(Type::is_sealed_record_name)
         };
         if fields.values().all(packable) {
             Some(fields)

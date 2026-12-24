@@ -733,14 +733,20 @@ pub(crate) fn expand_named_body(
         Type::Union(ts) => Ok(Type::Union(
             ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>()?
         )),
-        Type::Object { fields, .. } => {
+        Type::Object { fields, name, .. } => {
             // STAGE 0.5 SEAL POINT. `expand_named_body` is reached ONLY while unfolding the body
             // of a named record type declaration (`type T = { … }`) for a non-recursive `: T`
             // annotation. Mark the unfolded object SEALED so named-record identity survives
             // resolution (today it was discarded by collapsing to a bare field map).
+            // Expanding a body that already holds a declaration written out stops at that
+            // declaration's own name, so expanding twice gives what expanding once did.
+            let entered = name.as_ref().filter(|n| visiting.insert((*n).clone()));
             let mut out = IndexMap::new();
             for (k, v) in fields {
                 out.insert(k.clone(), expand_named_body(v, env, visiting)?);
+            }
+            if let Some(n) = entered {
+                visiting.remove(n);
             }
             Ok(Type::sealed_object(out))
         }

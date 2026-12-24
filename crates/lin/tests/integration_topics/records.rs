@@ -15827,6 +15827,7 @@ fn test_a_record_spelled_two_ways_is_shared_in_either_declaration_order() {
     let d = r#"type D = { "n": Int32, "links": B[], "kids": D[] }"#;
     let writes = [
         r#"val b: D = { "n": 1, "links": [{ "back": a }], "kids": [] }"#,
+        "val x: B = { \"back\": a }\nval b: D = { \"n\": 1, \"links\": [x], \"kids\": [] }",
         "val l: B[] = [{ \"back\": a }]\nval b: D = { \"n\": 1, \"links\": l, \"kids\": [] }",
     ];
     for decls in [format!("{b}\n{d}"), format!("{d}\n{b}")] {
@@ -15844,6 +15845,32 @@ else print("lost")
 "#
             );
             assert_eq!(run(&src), ["9 9"], "{src}");
+        }
+    }
+}
+
+/// A list literal written into a record field is built under the field's declared element type, so
+/// a write through `AnyVal` is checked as it is for a list declared first.
+#[test]
+fn test_a_list_literal_in_a_record_field_keeps_its_declared_element_type() {
+    for decls in [
+        "type T = { \"v\": Int32, \"l\": T | Null }\ntype H = { \"xs\": T[] }",
+        "type H = { \"xs\": T[] }\ntype T = { \"v\": Int32, \"l\": T | Null }",
+    ] {
+        for holder in ["val x: H = { \"xs\": [t] }", "val xs: T[] = [t]\nval x: H = { \"xs\": xs }"] {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+{decls}
+val any = (v: AnyVal): AnyVal => v
+val t: T = {{ "v": 1, "l": null }}
+{holder}
+push(any(x)["xs"], "x")
+print(x)
+"#
+            );
+            let fault = run_expecting_fault(&src);
+            assert!(fault.contains("cannot push a non-record value"), "{src}\n{fault}");
         }
     }
 }
