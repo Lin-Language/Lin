@@ -5950,6 +5950,7 @@ pub(crate) fn lower_map_join(
 
     // Lower the source array and separator.  Both are fully owned by the caller's scope; we borrow
     // sep for the duration of the loop and release it normally at the caller's scope exit.
+    crate::lower::zip::mark_map_walk_chain(&map_args[0], vec![&map_args[1]], builder, ctx);
     let source      = LoopSource::lower(&map_args[0], builder, ctx);
     let iterable_ty = map_args[0].ty();
     let elem_ty     = combinator_read_elem_ty(&map_args[0], builder, ctx);

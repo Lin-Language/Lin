@@ -41,7 +41,29 @@ pub extern "C" fn lin_time_elapsed(timer_start: i64) -> i64 {
 /// Format a Unix ms timestamp as ISO 8601 string: "YYYY-MM-DDTHH:MM:SS.mmmZ".
 #[no_mangle]
 pub unsafe extern "C" fn lin_time_to_iso(ms: i64) -> *mut LinString {
-    make_string(&to_iso(ms))
+    let c = CivilDateTime::from_unix_secs(div_floor(ms, 1000));
+    match canonical_iso(&c, rem_floor(ms, 1000)) {
+        Some(text) => crate::string::lin_string_from_bytes(text.as_ptr(), text.len() as u32),
+        None => make_string(&to_iso(ms)),
+    }
+}
+
+/// `YYYY-MM-DDTHH:MM:SS.mmmZ`, for a year that takes four digits.
+fn canonical_iso(c: &CivilDateTime, millis: i64) -> Option<[u8; 24]> {
+    if !(0..=9999).contains(&c.year) {
+        return None;
+    }
+    let mut out = *b"0000-00-00T00:00:00.000Z";
+    for (at, width, value) in
+        [(0, 4, c.year), (5, 2, c.month), (8, 2, c.day), (11, 2, c.hour), (14, 2, c.min), (17, 2, c.sec), (20, 3, millis)]
+    {
+        let mut rest = value as u32;
+        for digit in out[at..at + width].iter_mut().rev() {
+            *digit += (rest % 10) as u8;
+            rest /= 10;
+        }
+    }
+    Some(out)
 }
 
 fn to_iso(ms: i64) -> String {
@@ -333,6 +355,39 @@ fn validate_civil(year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64
 ///   - `YYYY-MM-DDThh:mm[:ss[.fff]]` with optional `Z` / `±hh:mm` / `±hhmm` offset
 /// A space may replace `T`. Returns Unix milliseconds.
 fn parse_iso(s: &str) -> Result<i64, String> {
+    if let Some(ms) = parse_canonical_iso(s.as_bytes()) {
+        return Ok(ms);
+    }
+    parse_any_iso(s)
+}
+
+/// `YYYY-MM-DDTHH:MM:SSZ`, with or without `.mmm`, naming a real instant. `None` for any other text,
+/// which [`parse_any_iso`] reads or rejects.
+fn parse_canonical_iso(s: &[u8]) -> Option<i64> {
+    let millis = match s.len() {
+        20 => 0,
+        24 if s[19] == b'.' => digits(&s[20..23])?,
+        _ => return None,
+    };
+    if [s[4], s[7], s[10], s[13], s[16], s[s.len() - 1]] != *b"--T::Z" {
+        return None;
+    }
+    let (year, month, day) = (digits(&s[..4])?, digits(&s[5..7])?, digits(&s[8..10])?);
+    let (hour, min, sec) = (digits(&s[11..13])?, digits(&s[14..16])?, digits(&s[17..19])?);
+    let real = (1..=12).contains(&month)
+        && (1..=days_in_month(year, month)).contains(&day)
+        && hour < 24
+        && min < 60
+        && sec < 60;
+    real.then(|| CivilDateTime { year, month, day, hour, min, sec }.to_unix_secs() * 1000 + millis)
+}
+
+#[inline]
+fn digits(s: &[u8]) -> Option<i64> {
+    s.iter().try_fold(0, |n, &d| d.is_ascii_digit().then(|| n * 10 + i64::from(d - b'0')))
+}
+
+fn parse_any_iso(s: &str) -> Result<i64, String> {
     let s = s.trim();
     let bytes = s.as_bytes();
     let err = || format!("invalid ISO 8601 datetime: {:?}", s);
@@ -707,5 +762,63 @@ mod tests {
         // format's date portion agrees with the existing to_iso path.
         let c = CivilDateTime::from_unix_secs(1_705_314_600);
         assert!(to_iso(1_705_314_600_000).starts_with(&strftime(&c, "%Y-%m-%dT%H:%M:%S")));
+    }
+
+    #[test]
+    fn canonical_iso_reads_and_writes_as_the_general_forms_do() {
+        for ms in [0, -1, 1_710_498_600_000, 253_402_300_799_999, -62_167_219_200_000, 951_782_399_007] {
+            let c = CivilDateTime::from_unix_secs(div_floor(ms, 1000));
+            let fast = canonical_iso(&c, rem_floor(ms, 1000)).expect("four-digit year");
+            let text = std::str::from_utf8(&fast).unwrap();
+            assert_eq!(text, to_iso(ms));
+            assert_eq!(parse_canonical_iso(&fast), Some(ms));
+            assert_eq!(parse_any_iso(text), Ok(ms));
+        }
+        assert!(canonical_iso(&CivilDateTime::from_unix_secs(253_402_300_800), 0).is_none());
+        for text in [
+            "2024-03-15T10:30:00Z", "2024-02-29T00:00:00Z", "2023-02-29T00:00:00Z", "2024-13-01T00:00:00Z",
+            "2024-00-01T00:00:00Z", "2024-01-00T00:00:00Z", "2024-01-01T24:00:00Z", "2024-01-01T00:60:00Z",
+            "2024-01-01T00:00:60Z", "2024-01-01 00:00:00Z", "+024-01-01T00:00:00Z", "2024-01-01T0a:00:00Z",
+            "2024-01-01T00:00:00.12aZ", "2024-01-01T00:00:00+01Z", " 2024-01-01T00:00:00 ",
+        ] {
+            if let Some(ms) = parse_canonical_iso(text.as_bytes()) {
+                assert_eq!(parse_any_iso(text), Ok(ms), "{text}");
+            }
+            assert_eq!(parse_iso(text), parse_any_iso(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn every_one_or_two_character_change_to_a_canonical_time_reads_as_the_general_parser_does() {
+        let bases = [
+            "2024-03-15T10:30:00Z", "2024-02-29T23:59:59Z", "2023-12-31T00:00:00.999Z",
+            "0000-01-01T00:00:00Z", "9999-12-31T23:59:59.000Z",
+        ];
+        let few = ['0', '1', '2', '3', '6', '9', '-', ':', '.', '+', 'T', 't', 'Z', 'z', ' ', 'a', '\n', 'é'];
+        let check = |text: &str| assert_eq!(parse_iso(text), parse_any_iso(text), "{text:?}");
+        for base in bases {
+            let chars: Vec<char> = base.chars().collect();
+            let with = |edits: &[(usize, char)]| {
+                let mut out = chars.clone();
+                edits.iter().for_each(|&(at, c)| out[at] = c);
+                out.into_iter().collect::<String>()
+            };
+            for at in 0..chars.len() {
+                for c in (0..128u8).map(char::from).chain(['é', '\u{a0}', '٣']) {
+                    check(&with(&[(at, c)]));
+                }
+                check(&with(&[])[..at]);
+                for c in few {
+                    let mut longer = chars.clone();
+                    longer.insert(at, c);
+                    check(&longer.iter().collect::<String>());
+                    for other in at + 1..chars.len() {
+                        for d in few {
+                            check(&with(&[(at, c), (other, d)]));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

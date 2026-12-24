@@ -939,6 +939,30 @@ impl Checker {
         }
     }
 
+    /// Record a binding whose type is declared with an `AnyVal` in it, or that names a part of one.
+    pub(crate) fn note_declared_anyval(&mut self, slot: usize, declared: Option<&Type>, value: Option<&TypedExpr>) {
+        let declared = declared.is_some_and(|ty| {
+            let bound = crate::compat::record_bound_of(ty);
+            let ty = bound.as_ref().unwrap_or(ty);
+            self.resolve_named_body(ty).as_ref().unwrap_or(ty).mentions_any_val()
+        });
+        if declared || value.is_some_and(|v| self.is_declared_anyval(v)) {
+            self.declared_anyval_slots.insert(slot);
+        }
+    }
+
+    /// Whether the `AnyVal` that `expr` holds was declared as one. An inferred one may be what a
+    /// generic function read from its `T`, which can be a function.
+    fn is_declared_anyval(&self, expr: &TypedExpr) -> bool {
+        match expr {
+            TypedExpr::LocalGet { slot, .. } => self.declared_anyval_slots.contains(slot),
+            TypedExpr::Index { object, .. } | TypedExpr::FieldGet { object, .. } => self.is_declared_anyval(object),
+            TypedExpr::Coerce { expr, .. } => self.is_declared_anyval(expr),
+            TypedExpr::Call { func, .. } => self.is_declared_anyval(func),
+            _ => false,
+        }
+    }
+
     /// Type a call; where it fails and an argument is an `AnyVal` variable an `is` test has proven,
     /// type it again with that variable narrowed, as a `match ... is` arm would hold it.
     pub(crate) fn infer_call(
@@ -1153,7 +1177,21 @@ impl Checker {
                         typed_args.push(typed);
                     }
                     self.in_tail_position = prev_tail;
-                    let result_type = if self.lenient_json { self.env.fresh_type_var() } else { ret.as_ref().clone() };
+                    let result_type = if partial && func_ty.is_opaque_function() {
+                        Type::opaque_function()
+                    } else if partial && typed_args.len() < params.len() {
+                        Type::Function {
+                            params: params[typed_args.len()..].to_vec(),
+                            ret: ret.clone(),
+                            required: required.saturating_sub(typed_args.len()),
+                            lset: crate::types::LambdaSet::Top,
+                            opaque: false,
+                        }
+                    } else if self.lenient_json {
+                        self.env.fresh_type_var()
+                    } else {
+                        ret.as_ref().clone()
+                    };
                     return Ok(TypedExpr::Call {
                         func: Box::new(typed_func),
                         args: typed_args,
@@ -2429,14 +2467,20 @@ impl Checker {
                         .with_help(format!("take a function parameter instead, e.g. `f: ({name}) => U`")));
                     }
                 }
-                if matches!(func_ty, Type::TypeVar(_)) {
+                // An `AnyVal` cannot hold a function. In a generic body it may be a read of a `T`,
+                // which can; a call of anything else it reads is a run-time fault.
+                let anyval = func_ty.is_any_val()
+                    && !crate::compat::in_generic_fn()
+                    && self.is_declared_anyval(&typed_func);
+                if matches!(func_ty, Type::TypeVar(_)) && !anyval {
                     let result_type = self.env.fresh_type_var();
                     (typed_args, result_type)
                 } else {
-                    return Err(Diagnostic::error(
-                        span,
-                        format!("Cannot call non-function type {}", func_ty),
-                    ));
+                    let mut error = Diagnostic::error(span, format!("Cannot call non-function type {}", func_ty));
+                    if anyval || matches!(&func_ty, Type::Union(members) if members.iter().any(Type::is_any_val)) {
+                        error.help = Some("an `AnyVal` cannot hold a function".to_string());
+                    }
+                    return Err(error);
                 }
             }
         };

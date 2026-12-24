@@ -645,7 +645,8 @@ impl<'ctx> Codegen<'ctx> {
     /// True when a raw nullable record of `from_ty` cannot be reinterpreted as `to_ty` (another
     /// raw nullable record) because the two records' field layouts differ.
     pub(crate) fn nullable_record_layouts_differ(&self, from_ty: &Type, to_ty: &Type) -> bool {
-        self.nullable_record_layouts(from_ty, to_ty).is_some_and(|(f, t)| !self.deep_same_layout(&f, &t))
+        self.nullable_record_layouts(from_ty, to_ty)
+            .is_some_and(|(f, t)| !lin_ir::anon_safety::declared_alike(from_ty, to_ty) || !self.deep_same_layout(&f, &t))
     }
 
     /// `Type::same_layout`, with `Named` references (the recursive fields of a self-referential
@@ -663,6 +664,9 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     fn deep_layout_eq(&self, x: &Type, y: &Type, assumed: &mut std::collections::HashSet<(String, String)>) -> bool {
+        if !lin_ir::anon_safety::declared_alike(x, y) {
+            return false;
+        }
         match (x, y) {
             (Type::Named(n), Type::Named(m)) => {
                 if n == m || !assumed.insert((n.clone(), m.clone())) {
@@ -702,7 +706,7 @@ impl<'ctx> Codegen<'ctx> {
         // calls a re-projection must produce a fresh struct. Inside it, a nested field whose layout
         // matches all the way down (`deep_same_layout`) keeps its pointer, so a differently named
         // but identical recursive record costs one node copy, not a walk.
-        if Type::same_layout(&from_fields, &to_fields) {
+        if Type::same_layout(&from_fields, &to_fields) && lin_ir::anon_safety::declared_alike(from_ty, to_ty) {
             return None;
         }
         let f = self.nullable_record_reproject_fn(&from_fields, &to_fields);
@@ -1186,6 +1190,30 @@ impl<'ctx> Codegen<'ctx> {
         val
     }
 
+    /// Whether `compile_ir_coerce` from the list type `from` to `to` hands back a new reference (a converted list,
+    /// or the same one retained) rather than the borrowed source.
+    pub(crate) fn list_coercion_is_fresh(from: &Type, to: &Type) -> bool {
+        if from == to {
+            return false;
+        }
+        if let (Type::Array(f), Type::Array(t)) = (from, to) {
+            if Self::is_flat_scalar(f) && Self::is_flat_scalar(t) {
+                return f != t;
+            }
+        }
+        if let (Type::FixedArray(_), Type::Array(t)) = (from, to) {
+            if Self::is_flat_scalar(t) {
+                return true;
+            }
+        }
+        match (Self::sealed_array_elem(from), Self::sealed_array_elem(to)) {
+            (Some(f), Some(t)) => !Type::same_layout(f, t),
+            (None, Some(_)) => true,
+            (Some(_), None) => !matches!(to, Type::Array(e) if matches!(e.as_ref(), Type::TypeVar(_))),
+            (None, None) => false,
+        }
+    }
+
     pub(crate) fn compile_ir_coerce(&mut self, val: BasicValueEnum<'ctx>, from_ty: &Type, to_ty: &Type) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         // A packed sealed record flowing into a self-recursive `Named("T") | Null` slot / param (the
@@ -1281,7 +1309,7 @@ impl<'ctx> Codegen<'ctx> {
                 // all have TAG_RECORD arms that dispatch correctly via the named_desc at header offset 16.
                 // This is the ONE flow the BRIEF targets: `val j: AnyVal = p` → O(1) wrap, no copy.
                 // Pre-6a was: sealed_materialize_to_map + box_value → TAG_MAP (O(n) copy).
-                if matches!(to_ty, Type::TypeVar(_)) && val.is_pointer_value() {
+                if matches!(to_ty, Type::TypeVar(_) | Type::Named(_)) && !Self::is_sum_type(to_ty) && val.is_pointer_value() {
                     return self.builder.call(self.rt.box_record, &[val.into()], "boxrec")
                         .try_as_basic_value().unwrap_basic();
                 }
