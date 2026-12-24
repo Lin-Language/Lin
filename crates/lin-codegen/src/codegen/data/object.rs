@@ -2446,7 +2446,7 @@ impl<'ctx> Codegen<'ctx> {
             let phi = self.builder.phi(ptr_ty, "sproj_phi");
             phi.add_incoming(&[(&rec_result, rec_exit), (&map_result, map_exit)]);
             // A record projected from a read-only copy is one too.
-            if !self.copied_records.is_empty() {
+            if !self.copied_records.is_empty() && !self.converting_for_reader {
                 let mark = self.get_or_declare_fn("lin_record_inherit_mark",
                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 self.builder.call(mark, &[src.into(), phi.as_basic_value().into()], "");

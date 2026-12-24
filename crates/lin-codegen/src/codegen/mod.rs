@@ -339,6 +339,10 @@ pub struct Codegen<'ctx> {
     /// that mode, where every record field write checks the written object's layout against it.
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     copied_records: lin_ir::ir::CopiedRecords,
+    /// The parameters of emitted functions that only read a converted copy, by symbol and position.
+    reading_params: std::collections::HashSet<(String, usize)>,
+    /// Set while a record is converted for a parameter that only reads it, which needs no mark.
+    converting_for_reader: bool,
     marks_record_copies: bool,
 }
 
@@ -487,6 +491,8 @@ impl<'ctx> Codegen<'ctx> {
             rc_untaken: Vec::new(),
             verify_immut: None,
             copied_records: Default::default(),
+            reading_params: Default::default(),
+            converting_for_reader: false,
             marks_record_copies: false,
         }
     }
@@ -1565,6 +1571,8 @@ impl<'ctx> Codegen<'ctx> {
             } else {
                 name
             };
+
+            self.reading_params.extend(module.reading_params.iter().filter(|(f, _)| *f == func.id).map(|(_, i)| (name.clone(), *i)));
 
             let llvm_fn = if matches!(ret_ty, Type::Null | Type::Never) {
                 let fn_ty = void_ty.fn_type(&param_types, false);
