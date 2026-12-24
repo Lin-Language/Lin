@@ -1,4 +1,6 @@
 use crate::string::{LinString, lin_string_from_bytes};
+use std::ffi::{c_char, CStr};
+use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use crate::tagged::{TaggedVal, alloc_tagged, TAG_STR};
 use std::io::{BufRead, Read, Write};
 
@@ -78,9 +80,30 @@ pub unsafe extern "C" fn lin_io_print_err(s: *const LinString) {
     eprintln!("{}", string);
 }
 
+static ARGC: AtomicI32 = AtomicI32::new(0);
+static ARGV: AtomicPtr<*const c_char> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Called by the generated `main`. Rust's std only learns the command line from its own `main` or, on
+/// glibc alone, from `.init_array`, so it sees none in a static musl program.
+#[no_mangle]
+pub unsafe extern "C" fn lin_args_init(argc: i32, argv: *const *const c_char) {
+    ARGC.store(argc, Ordering::Relaxed);
+    ARGV.store(argv.cast_mut(), Ordering::Release);
+}
+
+/// The command line, program name first. Bytes that are not UTF-8 become U+FFFD.
+pub(crate) fn process_args() -> Vec<String> {
+    let argv = ARGV.load(Ordering::Acquire);
+    if argv.is_null() {
+        return std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    }
+    let argc = ARGC.load(Ordering::Relaxed).max(0) as usize;
+    (0..argc).map(|i| unsafe { CStr::from_ptr(*argv.add(i)) }.to_string_lossy().into_owned()).collect()
+}
+
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_io_args() -> *mut u8 {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<String> = process_args().into_iter().skip(1).collect();
     let arr = crate::array::lin_array_alloc(args.len().max(4) as u64);
     for arg in &args {
         let s = crate::string::lin_string_from_bytes(arg.as_ptr(), arg.len() as u32);

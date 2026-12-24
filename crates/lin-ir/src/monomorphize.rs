@@ -1876,7 +1876,7 @@ fn collect_local_slots(func: &TypedExpr, out: &mut std::collections::HashSet<usi
     }
 }
 
-fn collect_local_slots_expr(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
+pub(crate) fn collect_local_slots_expr(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
     match expr {
         TypedExpr::Function { params, body, .. } => {
             for p in params { out.insert(p.slot); }
@@ -2198,10 +2198,9 @@ fn rehome_import_binding(
     }
     // A re-homed reference to a sibling that is itself generic must stay a generic call in the
     // importer so the fixpoint specialises it at this body's concrete types; left as a plain
-    // Named call it would run the boxed original against unboxed arguments. Trusted stdlib
-    // siblings and replaced exports keep their boxed call.
+    // Named call it would run the boxed original against unboxed arguments. Replaced exports
+    // keep their boxed call.
     let generic_sibling = if foreign
-        || origin_path.starts_with("std/")
         || state.replaced.get(origin_path).is_some_and(|s| s.contains(name))
     {
         None

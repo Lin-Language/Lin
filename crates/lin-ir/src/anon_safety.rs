@@ -19,6 +19,7 @@
 
 use lin_check::typed_ir::{TypedExpr, TypedMatchPattern, TypedParam, TypedPattern, TypedStmt, TypedStringPart};
 use lin_check::types::Type;
+use crate::container_safety::strip_coerce;
 use lin_common::Span;
 use std::collections::{HashMap, HashSet};
 
@@ -133,6 +134,59 @@ pub type SharesFn<'a> = dyn Fn(&TypedExpr, usize) -> bool + 'a;
 
 /// The path marker of a copy that a function returned.
 pub const RETURNED_COPY: &str = "\u{21a9}";
+
+/// The path of a copy that left the function it was made in through a call: reported, never refused.
+pub const FLOWED_COPY: &str = "\u{21aa}";
+
+/// Whether a write along `path` is only possibly lost: the value may or may not be the one the copy
+/// was handed to.
+pub fn is_flowed(path: &str) -> bool {
+    path.contains(FLOWED_COPY)
+}
+
+/// What a write along `path` of the parameter `param` changes, as a message names it.
+pub fn written(param: &str, path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(FLOWED_COPY) {
+        if rest.is_empty() { format!("a record in `{param}`") } else { format!("`{param}{rest}`") }
+    } else if let Some(rest) = path.strip_prefix(RETURNED_COPY) {
+        format!("`{rest}` of a record that a function returns out of `{param}`")
+    } else {
+        format!("`{param}{path}`")
+    }
+}
+
+impl Reject {
+    fn only_possible(&self) -> bool {
+        matches!(&self.reason, RejectReason::WriteToCopy { path, .. } if is_flowed(path))
+    }
+}
+
+/// The declared and the caller's type of a copy that `k` is or holds.
+fn copy_held(k: &Kind) -> Option<(Type, Type)> {
+    match k {
+        Kind::Copied(p, l, _) => Some((p.clone(), l.clone())),
+        Kind::Elems(k) | Kind::AtT(k) => copy_held(k),
+        Kind::Cell(fields) => fields.iter().find_map(|(_, k)| copy_held(k)),
+        _ => None,
+    }
+}
+
+/// Where a value of type `ty` holds the record `record`: itself, the elements of a list or map, or a
+/// field.
+fn kind_holding(ty: &Type, copy: &Kind, record: &Type, depth: usize) -> Option<Kind> {
+    if depth > 3 {
+        return None;
+    }
+    match unfolded(&non_null(ty)) {
+        Type::Array(e) | Type::Map { value: e, .. } => kind_holding(&e, copy, record, depth + 1).map(|k| Kind::Elems(Box::new(k))),
+        t @ Type::Object { .. } if same_shape(&t, record) => Some(copy.clone()),
+        Type::Object { fields, .. } => {
+            let held: Vec<(String, Kind)> = fields.iter().filter_map(|(f, t)| Some((f.clone(), kind_holding(t, copy, record, depth + 1)?))).collect();
+            (!held.is_empty()).then_some(Kind::Cell(held))
+        }
+        _ => None,
+    }
+}
 
 /// The declared record return type of a known function and the type of the shared record it converts to that
 /// type, when its result is such a copy.
@@ -678,6 +732,10 @@ struct Walker<'a> {
     nested: Option<HashMap<usize, String>>,
     /// Slots bound inside the body.
     bound: HashSet<usize>,
+    /// The closures that return a copy, by the slot each is bound to.
+    closures: HashMap<usize, Kind>,
+    /// What the function literal evaluated last returns.
+    last_result: Kind,
 }
 
 fn is_fresh_literal(e: &TypedExpr) -> bool {
@@ -868,9 +926,7 @@ impl Walker<'_> {
                 };
                 let r = Reject { param: self.param.clone(), reason: RejectReason::WriteToCopy { path, declared: p.clone(), caller: l.clone() }, span };
                 self.copy_writes.push(r.clone());
-                if self.reject.is_none() {
-                    self.reject = Some(r);
-                }
+                self.refuse(r);
             }
             Kind::View(p, l, path) => {
                 self.any_write = true;
@@ -891,12 +947,9 @@ impl Walker<'_> {
                         let typed = !matches!(pd, Type::TypeVar(_)) && !matches!(ld, Type::TypeVar(_));
                         if pd == ld || typed && same_shape(&ld, &pd) {
                             self.may_write = true;
-                        } else if self.reject.is_none() {
-                            self.reject = Some(Reject {
-                                param: self.param.clone(),
-                                reason: RejectReason::Write { path: full, declared: pd, caller: ld },
-                                span,
-                            });
+                        } else {
+                            let reason = RejectReason::Write { path: full, declared: pd, caller: ld };
+                            self.refuse(Reject { param: self.param.clone(), reason, span });
                         }
                     }
                     None => {
@@ -978,6 +1031,14 @@ impl Walker<'_> {
         }
     }
 
+    /// Keep the first write that cannot be shown safe, one that is certainly lost before one that is
+    /// only possibly lost.
+    fn refuse(&mut self, r: Reject) {
+        if self.reject.as_ref().is_none_or(|old| old.only_possible() && !r.only_possible()) {
+            self.reject = Some(r);
+        }
+    }
+
     /// A looser view of an array or map handed to a function that is not a library function: the
     /// function's own verdict at the argument's real type decides, and one that cannot be looked
     /// into is assumed to write and keep it.
@@ -989,9 +1050,7 @@ impl Walker<'_> {
             Some(Verdict::Copy) => self.escaped = true,
             Some(Verdict::Reject(r)) => {
                 self.any_write = true;
-                if self.reject.is_none() {
-                    self.reject = Some(Reject { param: self.param.clone(), reason: r.reason, span });
-                }
+                self.refuse(Reject { param: self.param.clone(), reason: r.reason, span });
             }
             None => {
                 let _ = (p, path);
@@ -1042,6 +1101,8 @@ impl Walker<'_> {
             returned_copy: None,
             nested: None,
             bound: HashSet::new(),
+            closures: HashMap::new(),
+            last_result: Kind::Plain,
         };
         let top = w.eval(&body);
         w.escape(&top);
@@ -1073,15 +1134,20 @@ impl Walker<'_> {
         }
     }
 
+    /// What reading `slot` at type `ty` gives.
+    fn local(&self, slot: usize, ty: &Type) -> Kind {
+        match self.env.get(&slot) {
+            Some(k) => k.clone(),
+            None => match self.decl.and_then(|d| d.get(&slot)) {
+                Some(d) if d != ty && conversion_copies(d, ty) => Kind::Copied(ty.clone(), d.clone(), String::new()),
+                _ => Kind::Plain,
+            },
+        }
+    }
+
     fn eval_inner(&mut self, e: &TypedExpr) -> Kind {
         match e {
-            TypedExpr::LocalGet { slot, ty, .. } => match self.env.get(slot) {
-                Some(k) => k.clone(),
-                None => match self.decl.and_then(|d| d.get(slot)) {
-                    Some(d) if d != ty && conversion_copies(d, ty) => Kind::Copied(ty.clone(), d.clone(), String::new()),
-                    _ => Kind::Plain,
-                },
-            },
+            TypedExpr::LocalGet { slot, ty, .. } => self.local(*slot, ty),
             TypedExpr::FieldGet { object, field, result_type, .. } => {
                 let k = self.eval(object);
                 self.project(k, Some(field), result_type)
@@ -1143,7 +1209,19 @@ impl Walker<'_> {
                 let mut element_view: Option<(Type, Kind)> = None;
                 let mut element_tv: Option<u32> = None;
                 let mut ret_copied: Option<Kind> = None;
+                // A copy named among the arguments, known before a callback to its left is walked.
+                let mut given: Option<(Type, Type)> = args.iter().find_map(|a| match strip_coerce(a) {
+                    TypedExpr::LocalGet { slot, ty, .. } => copy_held(&self.local(*slot, ty)),
+                    _ => None,
+                });
+                let mut makes_own = false;
                 for (i, a) in args.iter().enumerate() {
+                    // A callback beside a copy, taking a value of its type, is taken to be handed it.
+                    if let (TypedExpr::Function { params, .. }, Some((p, l))) = (strip_coerce(a), &given) {
+                        for param in params.iter().filter(|param| !param.ty.contains_type_var() && same_shape(&param.ty, p)) {
+                            self.env.entry(param.slot).or_insert_with(|| Kind::Copied(p.clone(), l.clone(), FLOWED_COPY.to_string()));
+                        }
+                    }
                     // A callback over a looser view of an array or map is handed its elements: they are
                     // the view's elements, so a write to one is judged like a write through the view.
                     if let (TypedExpr::Function { params, .. }, Some((pf, ek))) = (a, &element_view) {
@@ -1152,6 +1230,10 @@ impl Walker<'_> {
                         }
                     }
                     let k = self.eval(a);
+                    if let TypedExpr::Function { body, .. } = strip_coerce(a) {
+                        makes_own |= is_fresh_literal(body);
+                        given = given.or_else(|| copy_held(&self.last_result));
+                    }
                     let k = match (self.arg_layout(a), param_tys.get(i)) {
                         (Some(l), Some(p)) if !p.contains_type_var() && conversion_copies(&l, p) && !matches!(p, Type::Array(_) | Type::Map { .. }) => {
                             Kind::Copied(p.clone(), l, String::new())
@@ -1162,9 +1244,7 @@ impl Walker<'_> {
                                 if let Some(r) = cs(func, i, &l) {
                                     let r = Reject { param: self.param.clone(), reason: r.reason, span: a.span() };
                                     self.copy_writes.push(r.clone());
-                                    if self.reject.is_none() {
-                                        self.reject = Some(r);
-                                    }
+                                    self.refuse(r);
                                 }
                             }
                             k
@@ -1181,6 +1261,7 @@ impl Walker<'_> {
                         }
                         _ => k,
                     };
+                    given = given.or_else(|| copy_held(&k));
                     if element_view.is_none() {
                         if let Kind::View(Type::Array(pf) | Type::Map { value: pf, .. }, _, _) = &k {
                             let pf = (**pf).clone();
@@ -1249,17 +1330,19 @@ impl Walker<'_> {
                                     if self.copy_use.passed_unknown.is_none() {
                                         self.copy_use.passed_unknown = u.passed_unknown;
                                     }
-                                    if u.write.is_some() {
+                                    if let Some(write) = &u.write {
                                         self.any_write = true;
+                                        let path = match &write.reason {
+                                            RejectReason::WriteToCopy { path: inner, .. } if is_flowed(inner) && !is_flowed(path) => format!("{FLOWED_COPY}{path}"),
+                                            _ => path.clone(),
+                                        };
                                         let r = Reject {
                                             param: self.param.clone(),
-                                            reason: RejectReason::WriteToCopy { path: path.clone(), declared: p.clone(), caller: l.clone() },
+                                            reason: RejectReason::WriteToCopy { path, declared: p.clone(), caller: l.clone() },
                                             span: a.span(),
                                         };
                                         self.copy_writes.push(r.clone());
-                                        if self.reject.is_none() {
-                                            self.reject = Some(r);
-                                        }
+                                        self.refuse(r);
                                     }
                                 }
                                 None => {
@@ -1274,13 +1357,8 @@ impl Walker<'_> {
                             let writes = matches!(callee, Callee::Library { .. }) || self.arg_written(func, i);
                             if writes {
                                 self.any_write = true;
-                                if self.reject.is_none() {
-                                    self.reject = Some(Reject {
-                                        param: self.param.clone(),
-                                        reason: RejectReason::WriteToCopy { path: path.clone(), declared: p.clone(), caller: l.clone() },
-                                        span: *span,
-                                    });
-                                }
+                                let reason = RejectReason::WriteToCopy { path: path.clone(), declared: p.clone(), caller: l.clone() };
+                                self.refuse(Reject { param: self.param.clone(), reason, span: *span });
                             }
                         }
                         (Kind::Copied(..), Callee::Unknown) => {}
@@ -1292,13 +1370,8 @@ impl Walker<'_> {
                         (Kind::Exact, _) => self.may_write = true,
                         (Kind::View(p, l, path), Callee::Library { name, .. }) => {
                             self.any_write = true;
-                            if self.reject.is_none() {
-                                self.reject = Some(Reject {
-                                    param: self.param.clone(),
-                                    reason: RejectReason::Passed { callee: name.clone(), path: path.clone(), declared: p.clone(), caller: l.clone() },
-                                    span: *span,
-                                });
-                            }
+                            let reason = RejectReason::Passed { callee: name.clone(), path: path.clone(), declared: p.clone(), caller: l.clone() };
+                            self.refuse(Reject { param: self.param.clone(), reason, span: *span });
                         }
                         (Kind::View(..), Callee::Unknown) => {
                             self.opaque = true;
@@ -1322,6 +1395,24 @@ impl Walker<'_> {
                 }
                 if let Some((declared, origin)) = self.returned_copy.and_then(|f| f(func, args)) {
                     return Kind::Copied(declared, origin, RETURNED_COPY.to_string());
+                }
+                if let TypedExpr::LocalGet { slot, .. } = strip_coerce(func) {
+                    if let Some(k) = self.closures.get(slot) {
+                        return k.clone();
+                    }
+                }
+                // A generic callee may hand back what it was given, as itself or inside what it builds.
+                // A call's own type is instantiated; the callee's declaration says whether it is generic.
+                let declared = match strip_coerce(func) {
+                    TypedExpr::LocalGet { slot, .. } => self.decl.and_then(|d| d.get(slot)).cloned(),
+                    _ => None,
+                };
+                let generic = matches!(declared.unwrap_or_else(|| func.ty()), Type::Function { ref ret, .. } if ret.contains_type_var());
+                if let (true, false, Some((p, l))) = (generic && self.decl.is_some(), makes_own, given) {
+                    let copy = Kind::Copied(p.clone(), l, FLOWED_COPY.to_string());
+                    if let Some(k) = kind_holding(&result_ty, &copy, &p, 0) {
+                        return k;
+                    }
                 }
                 Kind::Plain
             }
@@ -1408,6 +1499,7 @@ impl Walker<'_> {
                 self.escape(&k);
                 self.copy_use.kept |= contains_copied(&k);
                 self.note_kept(&k);
+                self.last_result = k;
                 Kind::Plain
             }
             TypedExpr::Return { value, .. } => {
@@ -1555,6 +1647,13 @@ impl Walker<'_> {
                 // An annotation asks for a copy.
                 if *annotated && self.nested.is_some() {
                     return;
+                }
+                if matches!(strip_coerce(value), TypedExpr::Function { .. }) && copy_held(&self.last_result).is_some() {
+                    let flowed = match &self.last_result {
+                        Kind::Copied(p, l, _) => Kind::Copied(p.clone(), l.clone(), FLOWED_COPY.to_string()),
+                        k => k.clone(),
+                    };
+                    self.closures.insert(*slot, flowed);
                 }
                 self.derive(*slot, value);
                 let k = self.enters(value, Some(ty), k);
@@ -1728,9 +1827,11 @@ pub fn judge_nested_copies(
         returned_copy: Some(returned_copy),
         nested: Some(HashMap::from([(root.slot, String::new())])),
         bound: HashSet::new(),
+        closures: HashMap::new(),
+        last_result: Kind::Plain,
     };
     let top = w.eval(body);
-    if let Some(r) = w.reject.filter(|r| matches!(r.reason, RejectReason::WriteToCopy { .. })) {
+    if let Some(r) = w.reject.filter(|r| matches!(r.reason, RejectReason::WriteToCopy { .. }) && !r.only_possible()) {
         return Some(NestedLoss::Written(r));
     }
     (w.copy_use.kept || w.copy_use.passed_unknown.is_some() || holds_copied(&top))
@@ -1779,10 +1880,11 @@ pub fn judge(
     if !any_view {
         return Verdict::Share;
     }
-    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None, returned_copy: None, nested: None, bound: HashSet::new() };
+    let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None, returned_copy: None, nested: None, bound: HashSet::new(), closures: HashMap::new(), last_result: Kind::Plain };
     let top = w.eval(body);
     w.escape(&top);
-    if let Some(r) = w.reject {
+    // A function cannot be refused a specialisation over a write that is only possibly lost.
+    if let Some(r) = w.reject.filter(|r| !r.only_possible()) {
         return Verdict::Reject(r);
     }
     if w.opaque && w.any_write || w.escaped && (w.may_write || w.any_index_set) {
@@ -1838,6 +1940,8 @@ pub fn judge_copy(
         returned_copy: None,
         nested: None,
         bound: HashSet::new(),
+        closures: HashMap::new(),
+        last_result: Kind::Plain,
     };
     let top = w.eval(body);
     let mut u = w.copy_use;
@@ -1883,6 +1987,8 @@ pub fn module_copy_writes(
         returned_copy: Some(returned_copy),
         nested: None,
         bound: HashSet::new(),
+        closures: HashMap::new(),
+        last_result: Kind::Plain,
     };
     for s in stmts {
         w.stmt(s);
@@ -1930,6 +2036,8 @@ pub fn judge_layout(
         returned_copy: None,
         nested: None,
         bound: HashSet::new(),
+        closures: HashMap::new(),
+        last_result: Kind::Plain,
     };
     w.eval(body);
     w.copy_writes.into_iter().next()

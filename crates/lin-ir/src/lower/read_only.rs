@@ -13,6 +13,9 @@ pub(crate) type Param = (usize, usize, usize);
 
 /// Whether a value of type `ty` can be a way to reach a container.
 fn reaches(ty: &Type) -> bool {
+    if let Type::Union(members) = ty {
+        return members.iter().any(reaches);
+    }
     !(ty.is_flat_scalar() || ty.is_string_ish() || matches!(ty, Type::Bool | Type::Null | Type::IntLit(_) | Type::Never))
 }
 

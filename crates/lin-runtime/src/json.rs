@@ -366,6 +366,17 @@ pub unsafe fn json_to_tagged(val: &serde_json::Value) -> *mut u8 {
 
 /// Convert a TaggedVal* to a serde_json Value.
 pub unsafe fn tagged_to_json(tv: *const u8) -> serde_json::Value {
+    use crate::tagged::{TAG_RECORD, TAG_SUMNODE};
+    if !tv.is_null() {
+        let t = tv as *const TaggedVal;
+        if matches!((*t).tag, TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE) {
+            return crate::deep::walk_into((*t).payload as usize, crate::deep::JSON, || json_value(tv));
+        }
+    }
+    json_value(tv)
+}
+
+unsafe fn json_value(tv: *const u8) -> serde_json::Value {
     if tv.is_null() {
         return serde_json::Value::Null;
     }

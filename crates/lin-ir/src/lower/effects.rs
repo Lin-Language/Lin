@@ -71,6 +71,10 @@ impl Effects {
         (self.has_side_effects() && other.has_side_effects()) || sees(self, other) || sees(other, self)
     }
 
+    pub(crate) fn may_assign_vars(&self) -> bool {
+        self.opaque || !self.var_writes.is_empty()
+    }
+
     pub(crate) fn writes_lists(&self) -> bool {
         self.writes & LIST != 0
     }

@@ -13846,6 +13846,48 @@ if g is R then
     run_asan_case(src, true, true);
 }
 
+/// A union's variant may be declared after the union: a nested literal of that variant is still
+/// read against its tag.
+#[test]
+fn test_a_nested_variant_literal_is_accepted_in_every_declaration_order() {
+    let decls = [
+        r#"type Tree = Leaf | Node"#,
+        r#"type Node = { "type": "node", "f": Tree | Null, "n": Int32 }"#,
+        r#"type Leaf = { "type": "leaf", "n": Int32 }"#,
+    ];
+    let node = |n: u32| format!(r#"{{ "type": "node", "f": {{ "type": "node", "f": null, "n": 4 }}, "n": {n} }}"#);
+    let shown = |n: u32| format!(r#"{{"type": "node", "f": {{"type": "node", "f": null, "n": 4}}, "n": {n}}}"#);
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let decls = order.map(|i| decls[i]).join("\n");
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+{decls}
+val leaf: Leaf = {{ "type": "leaf", "n": 0 }}
+val a: Node = {}
+val b: Tree = {}
+val xs: Tree[] = [leaf]
+xs[0] = {}
+xs.push({})
+val m: {{ String: Tree }} = {{}}
+m["k"] = {}
+print(a)
+print(b)
+print(xs)
+print(m)
+"#,
+            node(1), node(2), node(3), node(5), node(6),
+        );
+        let want = [
+            shown(1),
+            shown(2),
+            format!("[{}, {}]", shown(3), shown(5)),
+            format!(r#"{{"k": {}}}"#, shown(6)),
+        ];
+        assert_eq!(run(&src), want, "{src}");
+    }
+}
+
 /// A list a generic callee returns holding its argument is not the argument: growing it or setting
 /// an element writes nothing of the argument, while a write through a read element does.
 #[test]
@@ -14100,4 +14142,29 @@ print(h)
         assert!(ok && !out.contains("to a copy"), "{src}\n{out}");
         assert_eq!(run(&src), [r#"{"type": "r", "u": 2, "next": null}"#], "{src}");
     }
+}
+
+#[test]
+fn test_writing_what_reduce_returns_of_a_narrowed_nullable_variant_reaches_it() {
+    let l = r#"type L = { "type": "l", "n": Int32 }"#;
+    let t = "type T = L | R";
+    let r = r#"type R = { "type": "r", "u": Int32, "next": T | Null }"#;
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ reduce }} from "std/iter"
+{l}
+{t}
+{r}
+val h: T | Null = {{ "type": "r", "u": 1, "next": null }}
+val g = h
+if g is L || g == null then
+  print("l")
+else
+  val e = [g].reduce(g, (a, x) => x)
+  e["u"] = 2
+print(h)
+"#
+    );
+    assert_eq!(run(&src), [r#"{"type": "r", "u": 2, "next": null}"#]);
+    run_asan_case(&src, true, true);
 }

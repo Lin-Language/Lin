@@ -31,6 +31,15 @@ impl CharRead {
         }
     }
 
+    /// The read a call that needs no test makes.
+    pub(crate) fn unchecked(symbol: &str) -> Option<Self> {
+        match symbol {
+            "lin_string_ascii_code" => Some(Self::Code),
+            "lin_string_ascii_char" => Some(Self::Char),
+            _ => None,
+        }
+    }
+
     /// Whether the call has the string pointer and `Int32` index the inline path reads.
     pub(crate) fn accepts(args: &[BasicMetadataValueEnum<'_>]) -> bool {
         args.len() == 2
@@ -48,6 +57,27 @@ impl CharRead {
 }
 
 impl<'ctx> Codegen<'ctx> {
+    /// A read the caller has proved is of an all-ASCII string at an index in range.
+    pub(crate) fn emit_ascii_read(&mut self, read: CharRead, args: &[BasicMetadataValueEnum<'ctx>]) -> BasicValueEnum<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let string = args[0].into_pointer_value();
+        let index = self.builder.int_z_extend_or_bit_cast(args[1].into_int_value(), i64_ty, "sca_i64");
+        let data_p = unsafe { self.builder.gep(i8_ty, string, &[i64_ty.const_int(16, false)], "sca_data") };
+        let byte_p = unsafe { self.builder.in_bounds_gep(i8_ty, data_p, &[index], "sca_byte_p") };
+        let byte = self.builder.load(i8_ty, byte_p, "sca_byte").into_int_value();
+        match read {
+            CharRead::Code => self.builder.int_z_extend(byte, self.context.i32_type(), "sca_code").into(),
+            CharRead::Char => {
+                let wide = self.builder.int_z_extend(byte, i64_ty, "sca_zext");
+                let table = self.ascii_char_table();
+                let slot = unsafe { self.builder.in_bounds_gep(ptr_ty, table, &[wide], "sca_slot") };
+                self.builder.load(ptr_ty, slot, "sca_char")
+            }
+        }
+    }
+
     pub(crate) fn emit_char_read(&mut self, read: CharRead, args: &[BasicMetadataValueEnum<'ctx>]) -> BasicValueEnum<'ctx> {
         let i8_ty = self.context.i8_type();
         let i32_ty = self.context.i32_type();

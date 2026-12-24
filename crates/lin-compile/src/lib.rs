@@ -1849,22 +1849,43 @@ fn check_scc(
     let mut provisional_values: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let no_values: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let mut provisional_shared: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    for m in &members {
-        let (typed, _w) =
-            check_module_with_seeded_imports(&m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases, m.source_dir())
-                .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
-        let sig = ModuleSignature::from_module(&typed);
-        for name in &sig.value_exports {
-            provisional_values.insert((m.key.clone(), name.clone()));
+    // A member whose body needs a peer's type to check (a `UInt8` constant is not the default
+    // `Int32`) is checked again with what the others have published, while that makes progress.
+    let mut pending: Vec<&LoadedModule> = members.clone();
+    let mut seeded = false;
+    loop {
+        let (none, mut failed, mut error) = (HashMap::new(), Vec::new(), None);
+        for &m in &pending {
+            let (seed, values) = if seeded { (&provisional, &provisional_values) } else { (&none, &no_values) };
+            let checked = check_module_with_seeded_imports(&m.ast, cache, seed, &provisional_types, values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases, m.source_dir());
+            let typed = match checked {
+                Ok((typed, _warnings)) => typed,
+                Err(diags) => {
+                    error.get_or_insert_with(|| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())));
+                    failed.push(m);
+                    continue;
+                }
+            };
+            let sig = ModuleSignature::from_module(&typed);
+            for name in &sig.value_exports {
+                provisional_values.insert((m.key.clone(), name.clone()));
+            }
+            for name in &sig.shared_state_exports {
+                provisional_shared.insert((m.key.clone(), name.clone()));
+            }
+            for (name, ty) in sig.exports {
+                // Seed under every path string this member is reached by, so a peer importing it by
+                // any spelling finds the provisional type.
+                provisional.insert((m.key.clone(), name), ty);
+            }
         }
-        for name in &sig.shared_state_exports {
-            provisional_shared.insert((m.key.clone(), name.clone()));
+        match error {
+            Some(error) if seeded && failed.len() == pending.len() => return Err(error),
+            None => break,
+            Some(_) => {}
         }
-        for (name, ty) in sig.exports {
-            // Seed under every path string this member is reached by, so a peer importing it by
-            // any spelling finds the provisional type.
-            provisional.insert((m.key.clone(), name), ty);
-        }
+        pending = failed;
+        seeded = true;
     }
     // A peer's shared-state names reach the members that import it, and through them their own
     // importers: re-check with the names found so far until no member adds one (a chain through the

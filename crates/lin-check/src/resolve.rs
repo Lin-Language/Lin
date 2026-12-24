@@ -730,19 +730,37 @@ pub(crate) fn expand_named_body(
         Type::FixedArray(ts) => Ok(Type::FixedArray(
             ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>()?
         )),
-        Type::Union(ts) => Ok(Type::Union(
-            ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>()?
-        )),
-        Type::Object { fields, .. } => {
+        Type::Union(ts) => {
+            let entered: Vec<String> =
+                Type::unions_written_out_in(ty).into_iter().filter(|n| visiting.insert(n.clone())).collect();
+            let expanded = ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>();
+            for n in entered {
+                visiting.remove(&n);
+            }
+            Ok(Type::Union(expanded?))
+        }
+        Type::Object { fields, name, .. } => {
             // STAGE 0.5 SEAL POINT. `expand_named_body` is reached ONLY while unfolding the body
             // of a named record type declaration (`type T = { … }`) for a non-recursive `: T`
             // annotation. Mark the unfolded object SEALED so named-record identity survives
             // resolution (today it was discarded by collapsing to a bare field map).
+            // Expanding a body that already holds a declaration written out stops at that
+            // declaration's own name, so expanding twice gives what expanding once did.
+            let entered = name.as_ref().filter(|n| visiting.insert((*n).clone()));
             let mut out = IndexMap::new();
             for (k, v) in fields {
                 out.insert(k.clone(), expand_named_body(v, env, visiting)?);
             }
-            Ok(Type::sealed_object(out))
+            if let Some(n) = entered {
+                visiting.remove(n);
+            }
+            let expanded = Type::sealed_object(out);
+            // A recursive declaration is compared with its `Named` references by this name, and an
+            // imported body is already written out, so the name is not reattached from anywhere else.
+            Ok(match name {
+                Some(n) if expanded.mentions_generic_or_named() => expanded.with_type_name(n),
+                _ => expanded,
+            })
         }
         Type::Function { params, ret, required, lset, opaque } => Ok(Type::Function {
             params: params.iter().map(|p| expand_named_body(p, env, visiting)).collect::<Result<_, _>>()?,

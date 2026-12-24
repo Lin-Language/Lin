@@ -1,0 +1,28 @@
+// Micro: `recordRows` over a CSV file, keeping a few of its columns.
+import { print } from "std/io"
+import { writeFile } from "std/fs"
+import { readStream } from "std/stream"
+import { recordRows } from "std/csv"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { for, range, map } from "std/iter"
+import { join } from "std/string"
+
+val path = "/tmp/lin_micro_csv_records.csv"
+val lines = range(0, 200000).map(i =>
+  "trip${i / 20},08:${i % 60}:00,08:${i % 60}:30,STOP${i % 300},${i % 20},,0,0,${i}.5,\"q,${i % 7}\""
+)
+writeFile(
+  path,
+  "trip,arrive,depart,stop,sequence,headsign,pickup,dropoff,distance,note\n${lines.join("\n")}\n"
+)
+
+var total = 0
+range(0, 10).for(_ =>
+  readStream(path)
+    .recordRows({ "columns": ["trip", "stop", "note"] })
+    .for(row =>
+      total = total + length(row["trip"] ?? "") + length(row["stop"] ?? "") + length(row["note"] ?? "")
+    )
+)
+print(toString(total))

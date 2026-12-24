@@ -312,8 +312,8 @@ impl<'ctx> Codegen<'ctx> {
         let i32_ty = ctx.i32_type();
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let entry_bb = self.builder.get_insert_block().unwrap();
-        let [null_bb, len_bb, last_bb, call_bb, done_bb] =
-            ["seq_null", "seq_len", "seq_last", "seq_call", "seq_done"].map(|n| ctx.append_basic_block(llvm_fn, n));
+        let [null_bb, len_bb, some_bb, last_bb, call_bb, done_bb] =
+            ["seq_null", "seq_len", "seq_some", "seq_last", "seq_call", "seq_done"].map(|n| ctx.append_basic_block(llvm_fn, n));
 
         let same = self.builder.int_compare(EQ, a, b, "seq_same");
         self.builder.conditional_branch(same, done_bb, null_bb);
@@ -329,11 +329,14 @@ impl<'ctx> Codegen<'ctx> {
             let ptr = unsafe { this.builder.gep(i8_ty, p, &[i32_ty.const_int(4, false)], "seq_lenp") };
             this.builder.load(i32_ty, ptr, "seq_n").into_int_value()
         };
+        // One branch per question, so that each constant answer reaches the caller's own branch.
         let (len, b_len) = (len_of(self, a), len_of(self, b));
         let len_same = self.builder.int_compare(EQ, len, b_len, "seq_lenok");
-        let nonempty = self.builder.int_compare(inkwell::IntPredicate::NE, len, i32_ty.const_zero(), "seq_nonempty");
-        let compare_last = self.builder.and(len_same, nonempty, "seq_haslast");
-        self.builder.conditional_branch(compare_last, last_bb, done_bb);
+        self.builder.conditional_branch(len_same, some_bb, done_bb);
+
+        self.builder.position_at_end(some_bb);
+        let empty = self.builder.int_compare(EQ, len, i32_ty.const_zero(), "seq_empty");
+        self.builder.conditional_branch(empty, done_bb, last_bb);
 
         self.builder.position_at_end(last_bb);
         let offset = self.builder.int_add(len, i32_ty.const_int(15, false), "seq_off");
@@ -359,8 +362,8 @@ impl<'ctx> Codegen<'ctx> {
         phi.add_incoming(&[
             (&bool_ty.const_int(1, false), entry_bb),
             (&bool_ty.const_zero(), null_bb),
-            // Equal lengths reaching here without a last byte to compare are both empty.
-            (&len_same, len_bb),
+            (&bool_ty.const_zero(), len_bb),
+            (&bool_ty.const_int(1, false), some_bb),
             (&bool_ty.const_zero(), last_bb),
             (&called, call_end_bb),
         ]);
