@@ -2714,13 +2714,13 @@ fn test_array_pattern_dead_literal_warns() {
 #[test]
 fn test_anyval_flat_array_nonmatching_set_faults_clearly() {
     // A typed `Int32[]` viewed through `AnyVal` is a flat Int32 array. Storing a non-number (or a
-    // float) used to silently store 0 / truncate; the representation of a possibly-shared array
+    // fraction) used to silently store 0 / truncate; the representation of a possibly-shared array
     // cannot change, so it is a clear runtime fault. (A bare literal bound to AnyVal is tagged: #154.)
     for (stmt, what) in [
         (r#"j[0] = "s""#, "a String into a flat Int32 array"),
         (r#"j[1] = { "a": 1 }"#, "a Object into a flat Int32 array"),
         ("j[0] = null", "a Null into a flat Int32 array"),
-        ("j[0] = 2.5", "a Float64 into a flat Int32 array"),
+        ("j[0] = 2.5", "Int32 cannot hold 2.5"),
     ] {
         let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\nval xs: Int32[] = [1, 2]\nvar j: AnyVal = xs\n{}\nprint(j)\n", stmt));
         assert!(err.contains(what), "stmt {}: got {}", stmt, err);
@@ -11676,4 +11676,39 @@ run()
         r#"in multi"#,
         r#"[{"id": 1}] [1, 2] ["a"]"#,
     ]);
+}
+
+// #1311: a flat list reached through `AnyVal` takes a whole in-range float, as any other integer slot
+// does, and every number of another width.
+#[test]
+fn test_a_flat_list_written_through_anyval_converts_numbers_to_its_element_type() {
+    let out = run_rc_strict(r#"import { print } from "std/io"
+import { push } from "std/array"
+val ns: Int32[] = [1, 2]
+val us: UInt8[] = [1]
+val ls: UInt64[] = [1u64]
+val ws: UInt32[] = [1u32]
+val ds: Float64[] = [1.5]
+val bs: Boolean[] = [true]
+val put = (x: AnyVal, v: AnyVal): Null =>
+  x[0] = v
+  push(x, v)
+  return null
+put(ns, 9.0)
+put(us, 255.0)
+put(ls, 4000000000000000000.0)
+put(ws, 8u16)
+put(ds, 5i64)
+put(bs, false)
+print("${ns} ${us} ${ls} ${ws} ${ds} ${bs}")
+"#);
+    assert_eq!(out, vec!["[9, 2, 9] [255, 255] [4000000000000000000, 4000000000000000000] [8, 8] [5.0, 5.0] [false, false]"]);
+    for (value, message) in [("2.5", "Int8 cannot hold 2.5"), ("200.0", "Int8 cannot hold 200.0")] {
+        for write in ["l[0] = v", "push(l, v)"] {
+            let err = run_expect_err(&format!(
+                "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nval xs: Int8[] = [1]\nval l: AnyVal = xs\nval v: AnyVal = {value}\n{write}\nprint(xs)\n"
+            ));
+            assert!(err.contains(message), "{write}: {err}");
+        }
+    }
 }

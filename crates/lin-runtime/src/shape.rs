@@ -18,7 +18,7 @@ use crate::tagged::*;
 pub(crate) struct Owned(pub(crate) TaggedVal);
 
 impl Owned {
-    fn new(tag: u8, payload: u64) -> Owned {
+    pub(crate) fn new(tag: u8, payload: u64) -> Owned {
         Owned(TaggedVal { tag, _pad: [0; 7], payload })
     }
 
@@ -105,7 +105,7 @@ fn int_range(number: u8) -> Option<(i128, i128)> {
 }
 
 /// The number `value` as the type `number`.
-unsafe fn conform_number(number: u8, value: &TaggedVal) -> Conformed {
+pub(crate) unsafe fn conform_number(number: u8, value: &TaggedVal) -> Conformed {
     let tag = boxed_tag(number);
     let payload = match int_range(number) {
         Some((lo, hi)) => match crate::decode::exact_int(value.tag, value.payload) {
