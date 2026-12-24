@@ -1060,6 +1060,16 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_get_ptr(arr: *const LinArra
     *slot
 }
 
+/// The slot holding element `idx` of a pointer-backed record list, or null for any other list or
+/// an index outside it.
+#[no_mangle]
+pub unsafe extern "C" fn lin_record_list_slot(arr: *const LinArray, idx: i64) -> *const *mut u8 {
+    if arr.is_null() || (*arr).elem_tag != SEALED_PTR_ARRAY_TAG || idx < 0 || idx >= (*arr).len as i64 {
+        return std::ptr::null();
+    }
+    ((*arr).data as *const *mut u8).add(idx as usize)
+}
+
 /// Set element at index in a pointer-backed sealed-record array (0xFD). Releases the OLD struct
 /// pointer and stores the new one (retaining it, since the array takes shared ownership). The
 /// `new_sptr` must be a valid sealed-struct pointer; ownership is transferred to the slot (array

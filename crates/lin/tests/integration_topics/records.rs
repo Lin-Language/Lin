@@ -16466,3 +16466,148 @@ print("failed ${failed}")
     let out = run(src);
     assert!(out.iter().any(|l| l == "read 5") && out.iter().any(|l| l == "failed 1"), "{out:?}");
 }
+
+/// A spread of a record that dies at that build writes into it; these keep the counts it reads.
+#[test]
+fn test_a_spread_of_a_dying_record_reads_every_old_value_before_writing() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce } from "std/iter"
+
+type S = { "a": String, "b": String, "n": Int64, "xs": Int32[], "o": String | Null }
+
+val swap = (s: S): String =>
+  var cur: S = { ...s }
+  range(0, 3).for(i => cur = { ...cur, "a": cur["b"], "b": cur["a"], "n": cur["n"] + 1 })
+  return "${cur["a"]} ${cur["b"]} ${cur["n"]}"
+
+val first: S = { "a": "left ${1}", "b": "right ${2}", "n": 0, "xs": [1, 2], "o": "some ${3}" }
+print(swap(first))
+print("${first["a"]} ${first["b"]} ${first["n"]}")
+
+val kept = range(0, 3).reduce(first, (acc: S, i): S =>
+  val old = acc["a"]
+  val xs = acc["xs"]
+  val next: S = { ...acc, "a": "new ${i}", "xs": [i], "o": acc["a"], "b": "${old} ${xs}" }
+  return next)
+print("${kept["a"]} | ${kept["b"]} | ${kept["o"]} | ${kept["xs"]}")
+
+val read = (s: S): String => "${s["a"]}/${s["n"]}"
+var seen: S = { ...first }
+range(0, 3).for(i => seen = { ...seen, "n": seen["n"] + 1, "a": read(seen) })
+print("${seen["a"]} ${seen["n"]}")
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            "right 2 left 1 3",
+            "left 1 right 2 0",
+            "new 2 | new 1 [1] | new 1 | [2]",
+            "left 1/0/1/2 3",
+        ]
+    );
+}
+
+#[test]
+fn test_a_spread_does_not_write_into_a_record_something_else_can_see() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce, for } from "std/iter"
+import { push } from "std/array"
+
+type R = { "n": Int64, "name": String }
+
+val make = (): R => { "n": 0, "name": "r ${1}" }
+
+var shared: R = make()
+val watch = (): Int64 => shared["n"]
+val before = shared
+shared = { ...shared, "n": 1 }
+print("${before["n"]} ${watch()}")
+
+val boxed = (): Null =>
+  var cell: R = make()
+  val peek = (): R => cell
+  val held = peek()
+  cell = { ...cell, "n": 2 }
+  print("${held["n"]} ${peek()["n"]}")
+boxed()
+
+val xs: R[] = [make(), make()]
+val alias = xs
+val one = xs[0]
+range(0, 2).for(i => xs[i] = { ...xs[i], "n": xs[i]["n"] + 5 })
+print("${one["n"]} ${alias[0]["n"]} ${alias[1]["n"]}")
+
+val ys: R[] = [make(), make(), make()]
+ys.for((y: R, i) => ys[i] = { ...y, "n": y["n"] + i })
+print("${ys[0]["n"]} ${ys[1]["n"]} ${ys[2]["n"]}")
+
+val zs: R[] = [make(), make()]
+zs[1] = { ...zs[0], "n": 9 }
+print("${zs[0]["n"]} ${zs[1]["n"]}")
+
+val all: R[] = []
+val last = range(0, 3).reduce(make(), (acc: R, i): R =>
+  all.push(acc)
+  val next: R = { ...acc, "n": acc["n"] + 1 }
+  return next)
+print("${all[0]["n"]} ${all[1]["n"]} ${all[2]["n"]} ${last["n"]}")
+
+type Box = { "r": R }
+val b: Box = { "r": make() }
+val was = b["r"]
+range(0, 3).for(i => b["r"] = { ...b["r"], "n": b["r"]["n"] + 1 })
+print("${was["n"]} ${b["r"]["n"]}")
+
+type Wide = { "n": Int64, "name": String, "extra": Int64 }
+val narrowed = (w: Wide): R =>
+  var r: R = w
+  r = { ...r, "n": 4 }
+  return r
+val w: Wide = { "n": 3, "name": "w ${1}", "extra": 8 }
+val small = narrowed(w)
+print("${w["n"]} ${w["extra"]} ${small["n"]}")
+"#;
+    assert_eq!(run(src), vec!["0 1", "0 2", "0 5 5", "0 1 2", "0 9", "0 1 2 3", "0 3", "3 8 4"]);
+}
+
+/// The accumulator of a fold is one record however many steps it takes.
+#[test]
+fn test_a_spread_accumulator_is_not_allocated_each_step() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce } from "std/iter"
+
+type S = { "n": Int64, "hits": Int64, "name": String }
+
+val start: S = { "n": 0, "hits": 0, "name": "s ${1}" }
+val folded = range(0, 3000).reduce(start, (acc: S, i): S => { ...acc, "n": acc["n"] + i })
+var s: S = { ...start }
+range(0, 3000).for(i => s = { ...s, "hits": s["hits"] + 1 })
+val xs: S[] = [{ ...start }]
+range(0, 3000).for(i => xs[0] = { ...xs[0], "n": xs[0]["n"] + 1 })
+print("${folded["n"]} ${s["hits"]} ${xs[0]["n"]} ${folded["name"]} ${start["n"]}")
+"#;
+    assert_eq!(run(src), vec!["4498500 3000 3000 s 1 0"]);
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(src, "spread_reuse", &[]) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    let (live_big, total_big) = leak_counts_with_leak_runtime_env(&src.replace("3000", "30000").replace("4498500", "449985000"), "spread_reuse_big", &[]).unwrap();
+    assert_eq!(live, live_big, "records leaked");
+    assert!(total_big < total + 100, "a record per step: {total} -> {total_big}");
+}
+
+#[test]
+fn test_a_fault_while_building_a_spread_leaves_the_record() {
+    let src = r#"import { print } from "std/io"
+import { expect, toBe, test, suite, report } from "std/test"
+type R = { "n": Int32, "name": String }
+var r: R = { "n": 1, "name": "r ${1}" }
+val none: Int32[] = []
+val faulting = test("faults", () =>
+  r = { ...r, "name": "changed ${2}", "n": none[3] }
+  return [expect(1).toBe(1)])
+val failed = suite("stores", [faulting]).report()
+print("${r["n"]} ${r["name"]} ${failed}")
+"#;
+    assert!(run(src).iter().any(|l| l == "1 r 1 1"));
+}

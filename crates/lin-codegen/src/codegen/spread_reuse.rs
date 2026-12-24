@@ -5,6 +5,9 @@
 //! `acc` itself (`lin_array_take`, `lin_map_take`), which hands it over only when its count is
 //! exactly the references about to go; otherwise the literal copies as usual. As with string
 //! appends, counting is unchanged, so no pass and no verifier sees a difference.
+//!
+//! A record built from the fields of another of its layout (`{ ...acc, n: acc["n"] + 1 }`) writes
+//! into that record on the same terms; the test is emitted inline (`record_reuse_or_build`).
 
 use std::collections::{HashMap, HashSet};
 
@@ -17,7 +20,8 @@ use lin_ir::ir::Instruction;
 use lin_ir::liveness::{instr_use_def, terminator_uses, Liveness};
 
 use super::builder_ext::BuilderExt;
-use super::string_append::{follow, members_of, reach_of, root_of, Slot};
+use super::string_append::{alias_step, follow, members_of, reach_of, root_of, Slot};
+use super::types::{FieldSlot, PtrSlot, SlotStore};
 use super::Codegen;
 
 pub(crate) struct Reuse {
@@ -129,6 +133,154 @@ pub(crate) fn plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Reuse> {
     out
 }
 
+/// A record literal that may be written into `source`, a record its fields are read from.
+pub(crate) struct RecordReuse {
+    pub(crate) source: lir::Temp,
+    pub(crate) reuse: Reuse,
+    /// Fields that are given the value they already hold.
+    pub(crate) unchanged: HashSet<String>,
+    /// Operands read out of `source`, which the writes must not reach.
+    pub(crate) views: HashSet<lir::Temp>,
+}
+
+fn is_scalar(ty: Option<&Type>) -> bool {
+    ty.is_some_and(|t| t.is_numeric() || matches!(t, Type::Bool | Type::Null))
+}
+
+/// Every heap value that may point into the record `reach` names: its fields, and theirs.
+fn views_of(func: &lir::LinFunction, reach: &HashSet<lir::Temp>) -> HashSet<lir::Temp> {
+    let mut views = HashSet::new();
+    loop {
+        let before = views.len();
+        for ins in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let (dst, src) = match ins {
+                Instruction::FieldGet { dst, object, .. } | Instruction::Index { dst, object, .. } => (*dst, *object),
+                Instruction::Phi { dst, incomings, .. } => {
+                    match incomings.iter().find(|(t, _)| views.contains(t)) {
+                        Some((t, _)) => (*dst, *t),
+                        None => continue,
+                    }
+                }
+                Instruction::CloneBox { .. } => continue,
+                _ => match alias_step(ins) {
+                    Some((dst, src)) if views.contains(&src) => (dst, src),
+                    _ => continue,
+                },
+            };
+            if (reach.contains(&src) || views.contains(&src)) && !is_scalar(func.temp_types.get(&dst)) {
+                views.insert(dst);
+            }
+        }
+        if views.len() == before {
+            return views;
+        }
+    }
+}
+
+/// The record literals of `func` that may be written into a record they take fields from.
+pub(crate) fn record_plans(func: &lir::LinFunction) -> HashMap<lir::Temp, RecordReuse> {
+    let mut out = HashMap::new();
+    let reads: HashMap<lir::Temp, (lir::Temp, &str)> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| match i {
+            Instruction::FieldGet { dst, object, field, .. } => Some((*dst, (*object, field.as_str()))),
+            _ => None,
+        })
+        .collect();
+    if reads.is_empty() {
+        return out;
+    }
+    let source: HashMap<lir::Temp, lir::Temp> = func.blocks.iter().flat_map(|b| &b.instructions).filter_map(alias_step).collect();
+    let mut liveness = None;
+    for block in &func.blocks {
+        for (at, ins) in block.instructions.iter().enumerate() {
+            let Instruction::MakeObject { dst, fields, spreads, computed_fields, ty, stack: false, .. } = ins else { continue };
+            if !spreads.is_empty() || !computed_fields.is_empty() || func.repr_of(*dst).packed_struct_fields().is_none() {
+                continue;
+            }
+            let Type::Object { fields: layout, .. } = ty else { continue };
+            let Some((x, _)) = fields.iter().filter_map(|(_, t)| reads.get(t)).find(|(x, _)| {
+                func.repr_of(*x).is_packed_pointer()
+                    && matches!(func.temp_types.get(x), Some(Type::Object { fields: of, .. }) if Type::same_layout(of, layout))
+            }) else {
+                continue;
+            };
+            let x = *x;
+            let ty = func.temp_types.get(&x);
+            let same = |t: lir::Temp| func.temp_types.get(&t) == ty;
+            let root = root_of(x, &source, same);
+            let origin = root_of(x, &source, |_| true);
+            let members = members_of(func, root, same);
+            let mut joins = HashSet::new();
+            let (releases, slot) = follow(func, block, at + 1, *dst, &members, &mut joins, |t| Some(t) == ty);
+            let accumulator = match slot {
+                None => releases > 0,
+                Some(Slot::BoxCell(_) | Slot::BoxGlobal(_) | Slot::MapEntry { .. }) => false,
+                Some(Slot::TailParam(_) | Slot::Element { .. }) => true,
+                Some(_) => !func.params.iter().any(|(t, _)| *t == root),
+            };
+            if !accumulator {
+                continue;
+            }
+            let reach = reach_of(func, origin, &joins);
+            let views = views_of(func, &reach);
+            let old = |t: &lir::Temp| reach.contains(t) || views.contains(t);
+            let liveness = liveness.get_or_insert_with(|| Liveness::compute(func));
+            let read = fields.iter().any(|(_, t)| reach.contains(t))
+                || block.instructions[at + 1..]
+                    .iter()
+                    .filter(|i| !matches!(i, Instruction::Release { .. }))
+                    .flat_map(|i| instr_use_def(i).0)
+                    .chain(terminator_uses(&block.terminator))
+                    .chain(liveness.live_out.get(&block.id).into_iter().flatten().copied())
+                    .any(|t| old(&t));
+            if read {
+                continue;
+            }
+            // A field read in this block with nothing since that could write it is what `x` still holds.
+            let mut since = HashSet::new();
+            for i in block.instructions[..at].iter().rev() {
+                match i {
+                    Instruction::FieldGet { dst, .. } => {
+                        since.insert(*dst);
+                    }
+                    Instruction::Const { .. }
+                    | Instruction::Binary { .. }
+                    | Instruction::Unary { .. }
+                    | Instruction::Copy { .. }
+                    | Instruction::Bind { .. }
+                    | Instruction::Retain { .. }
+                    | Instruction::DebugDeclare { .. } => {}
+                    _ => break,
+                }
+            }
+            let unchanged = fields
+                .iter()
+                .enumerate()
+                .filter(|(n, (key, t))| {
+                    since.contains(t)
+                        && reads.get(t).is_some_and(|(o, f)| reach.contains(o) && f == key)
+                        && !lin_ir::rc_insert::record_literal_field_moves(func, *dst, fields, *n)
+                })
+                .map(|(_, (key, _))| key.clone())
+                .collect();
+            let views = fields.iter().map(|(_, t)| *t).filter(|t| views.contains(t)).collect();
+            out.insert(*dst, RecordReuse { source: x, reuse: Reuse { releases, slot }, unchanged, views });
+        }
+    }
+    out
+}
+
+/// The record to write into, and what shows that only the references about to go hold it.
+pub(crate) struct RecordTarget<'ctx> {
+    pub(crate) old: PointerValue<'ctx>,
+    /// The variable or container the result overwrites, null when there is none.
+    pub(crate) slot: PointerValue<'ctx>,
+    pub(crate) expected: IntValue<'ctx>,
+}
+
 /// A copy of an operand taken before its container is extended, and how to drop it afterwards.
 pub(crate) struct Pin<'ctx> {
     temp: lir::Temp,
@@ -228,8 +380,22 @@ impl<'ctx> Codegen<'ctx> {
             Some(Slot::Field { object, field }) => {
                 let (base, at) = self.holder_value(*object, temps, globals)?;
                 let ty = func.temp_types.get(&at)?;
-                self.pointer_field_ptr(base, field, ty, &func.repr_of(at), |t| matches!(t, Type::Array(_) | Type::Map { .. }))
+                self.pointer_field_ptr(base, field, ty, &func.repr_of(at), |t| matches!(t, Type::Array(_) | Type::Map { .. } | Type::Object { .. }))
                     .map(|p| (p, with_slot))
+            }
+            Some(Slot::Element { list, index }) => {
+                let (list, at) = self.holder_value(*list, temps, globals)?;
+                if !matches!(func.temp_types.get(&at), Some(Type::Array(_))) {
+                    return None;
+                }
+                let i = *temps.get(index).filter(|v| v.is_int_value())?;
+                let i = self.int_map_key_to_i64(i, func.temp_types.get(index)?);
+                let find = self.get_or_declare_fn(
+                    "lin_record_list_slot",
+                    ptr_ty.fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false),
+                );
+                let slot = self.builder.call(find, &[list.into(), i.into()], "reuse_elem").try_as_basic_value().unwrap_basic();
+                Some((slot.into_pointer_value(), with_slot))
             }
             // The parameter's slot holds a reference of its own only once a tail call gave it one.
             Some(Slot::TailParam(i)) => {
@@ -444,5 +610,161 @@ impl<'ctx> Codegen<'ctx> {
         let phi = self.builder.phi(self.context.ptr_type(AddressSpace::default()), "spread_target");
         phi.add_incoming(&[(&taken, from), (&copied, copied_from)]);
         phi.as_basic_value()
+    }
+
+    /// Write the fields into `target.old` if it is a heap record of this layout that nothing else
+    /// holds, else build a new record. Either way the result carries one reference of its own.
+    pub(crate) fn record_reuse_or_build(
+        &mut self,
+        target: RecordTarget<'ctx>,
+        fields: &indexmap::IndexMap<String, Type>,
+        field_vals: &[(String, BasicValueEnum<'ctx>, Type, bool)],
+        unchanged: &HashSet<String>,
+        views: &HashSet<&str>,
+        llvm_fn: FunctionValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let RecordTarget { old, slot, expected } = target;
+        let total = Self::sealed_struct_size(fields).max(Self::SEALED_HEADER);
+        let named_desc = self.sealed_named_descriptor(fields);
+
+        let check_bb = self.context.append_basic_block(llvm_fn, "rec_check");
+        let held_bb = self.context.append_basic_block(llvm_fn, "rec_slot");
+        let reuse_bb = self.context.append_basic_block(llvm_fn, "rec_reuse");
+        let build_bb = self.context.append_basic_block(llvm_fn, "rec_build");
+        let done_bb = self.context.append_basic_block(llvm_fn, "rec_ready");
+        let null = self.builder.build_is_null(old, "rec_null").unwrap();
+        self.builder.conditional_branch(null, build_bb, check_bb);
+
+        // The size rules out a record on the stack and a read-only copy, the count a literal.
+        self.builder.position_at_end(check_bb);
+        let at = |this: &mut Self, off: u64| unsafe { this.builder.gep(i8_ty, old, &[i64_ty.const_int(off, false)], "rec_hdr_p") };
+        let rc = self.builder.load(i32_ty, old, "rec_rc").into_int_value();
+        let size_p = at(self, 4);
+        let size = self.builder.load(i32_ty, size_p, "rec_size").into_int_value();
+        let desc_p = at(self, 16);
+        let desc = self.builder.load(ptr_ty, desc_p, "rec_desc").into_pointer_value();
+        let desc = self.builder.ptr_to_int(desc, i64_ty, "rec_desc_i");
+        let named = self.builder.ptr_to_int(named_desc, i64_ty, "rec_named_i");
+        let mine = self.builder.int_compare(inkwell::IntPredicate::EQ, rc, expected, "rec_unshared");
+        let sized = self.builder.int_compare(inkwell::IntPredicate::EQ, size, i32_ty.const_int(total, false), "rec_sized");
+        let same = self.builder.int_compare(inkwell::IntPredicate::EQ, desc, named, "rec_layout");
+        let fits = self.builder.and(mine, sized, "rec_fits");
+        let fits = self.builder.and(fits, same, "rec_fits2");
+        self.builder.conditional_branch(fits, held_bb, build_bb);
+
+        self.builder.position_at_end(held_bb);
+        if slot.is_null() {
+            self.builder.unconditional_branch(reuse_bb);
+        } else {
+            let look_bb = self.context.append_basic_block(llvm_fn, "rec_look");
+            let missing = self.builder.build_is_null(slot, "rec_no_slot").unwrap();
+            self.builder.conditional_branch(missing, build_bb, look_bb);
+            self.builder.position_at_end(look_bb);
+            let in_slot = self.builder.load(ptr_ty, slot, "rec_in_slot").into_pointer_value();
+            let in_slot = self.builder.ptr_to_int(in_slot, i64_ty, "rec_in_slot_i");
+            let old_i = self.builder.ptr_to_int(old, i64_ty, "rec_old_i");
+            let held = self.builder.int_compare(inkwell::IntPredicate::EQ, in_slot, old_i, "rec_held");
+            self.builder.conditional_branch(held, reuse_bb, build_bb);
+        }
+
+        self.builder.position_at_end(reuse_bb);
+        self.write_record_fields(old, fields, field_vals, unchanged, views);
+        self.emit_rc_retain_inline(old);
+        let reused_from = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(build_bb);
+        let built = self.sealed_construct(fields, field_vals);
+        let built_from = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(done_bb);
+        let phi = self.builder.phi(ptr_ty, "rec_result");
+        phi.add_incoming(&[(&old, reused_from), (&built, built_from)]);
+        phi.as_basic_value()
+    }
+
+    /// Overwrite the fields of a live record. Every old value is taken before the first write and
+    /// dropped after the last, since a new value may be one of them.
+    fn write_record_fields(
+        &mut self,
+        obj: PointerValue<'ctx>,
+        fields: &indexmap::IndexMap<String, Type>,
+        field_vals: &[(String, BasicValueEnum<'ctx>, Type, bool)],
+        unchanged: &HashSet<String>,
+        views: &HashSet<&str>,
+    ) {
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let tagged_ty = i64_ty.array_type(2);
+        let written = |name: &String| fields.contains_key(name) && !unchanged.contains(name);
+        let mut olds = Vec::new();
+        let mut vals = Vec::new();
+        for (name, val, val_ty, owned) in field_vals.iter().filter(|f| written(&f.0)) {
+            let fty = &fields[name];
+            let (offset, _) = Self::sealed_field_layout(fields, name);
+            let p = unsafe { self.builder.gep(self.context.i8_type(), obj, &[i64_ty.const_int(offset, false)], "rec_set_p") };
+            let slot = Self::field_slot(fty);
+            let mut val = *val;
+            match slot {
+                FieldSlot::Scalar => {}
+                FieldSlot::Tagged => {
+                    let copy = self.entry_alloca(tagged_ty, "rec_old");
+                    let was = self.builder.load(tagged_ty, p, "rec_old_v");
+                    self.builder.store(copy, was);
+                    olds.push((fty.clone(), slot, copy.into()));
+                    // A box that may point into the record is copied out of it.
+                    if views.contains(name.as_str()) && !*owned && val.is_pointer_value() && Self::is_union_type(val_ty) {
+                        let out = self.entry_alloca(tagged_ty, "rec_view");
+                        let was = self.builder.load(tagged_ty, val.into_pointer_value(), "rec_view_v");
+                        self.builder.store(out, was);
+                        val = out.into();
+                    }
+                }
+                FieldSlot::Ptr(_) => {
+                    let was = self.builder.load(ptr_ty, p, "rec_old_p");
+                    olds.push((fty.clone(), slot, was));
+                }
+            }
+            vals.push((p, fty.clone(), val, val_ty.clone(), *owned));
+        }
+        for (p, fty, val, val_ty, owned) in vals {
+            self.store_field_slot(p, &fty, val, &val_ty, SlotStore { owned, replace_old: false, raw_nullable_record: false });
+        }
+        for (fty, slot, was) in olds {
+            self.release_field_value(&fty, slot, was);
+        }
+    }
+
+    /// Drop the reference a field held; `was` is its old pointer, or a copy of its tagged slot.
+    fn release_field_value(&mut self, fty: &Type, slot: FieldSlot, was: BasicValueEnum<'ctx>) {
+        match slot {
+            FieldSlot::Scalar => {}
+            FieldSlot::Tagged => {
+                self.builder.call(self.rt.tagged_slot_release, &[was.into()], "");
+            }
+            FieldSlot::Ptr(PtrSlot::Str) => {
+                self.builder.call(self.rt.string_release, &[was.into()], "");
+            }
+            FieldSlot::Ptr(PtrSlot::Array) => {
+                self.builder.call(self.rt.array_release, &[was.into()], "");
+            }
+            FieldSlot::Ptr(PtrSlot::Map) => {
+                self.builder.call(self.rt.map_release, &[was.into()], "");
+            }
+            FieldSlot::Ptr(PtrSlot::Sealed) => {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let f = self.get_or_declare_fn("lin_sealed_release_self", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                self.builder.call(f, &[was.into()], "");
+            }
+            FieldSlot::Ptr(PtrSlot::SumNode) => {
+                let repr = lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::SumNode { sum_ty: fty.clone() });
+                self.emit_release_repr(was, fty, &repr);
+            }
+        }
     }
 }

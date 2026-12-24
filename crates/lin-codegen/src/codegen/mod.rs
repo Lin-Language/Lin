@@ -20,6 +20,7 @@ use lin_check::types::Type;
 use lin_ir::ir as lir;
 use crate::coverage::{self, CoverageEmitter};
 use runtime::RuntimeFns;
+use spread_reuse::RecordTarget;
 use builder_ext::BuilderExt;
 
 mod builder_ext;
@@ -1839,6 +1840,7 @@ impl<'ctx> Codegen<'ctx> {
             let interp_scalar = intrinsics::interp_scalar_parts(func);
             let string_appends = string_append::plans(func, &interp_scalar);
             let spread_reuses = spread_reuse::plans(func);
+            let record_reuses = spread_reuse::record_plans(func);
             // Temps rebound to a moved string for the rest of its block, with their old values.
             let mut moved_strings: Vec<(lir::Temp, BasicValueEnum<'ctx>)> = Vec::new();
             // Get-set fusion (getset_map_fuse pass): for each fused Index, stores the raw slot
@@ -3777,7 +3779,16 @@ impl<'ctx> Codegen<'ctx> {
                                         let dest = llvm_fn.get_nth_param(0).expect("a $dps entry has a destination").into_pointer_value();
                                         self.sealed_construct_into(dest, sf, &field_vals)
                                     } else {
-                                        self.sealed_construct(sf, &field_vals)
+                                        let reuse = record_reuses.get(dst).and_then(|plan| {
+                                            let old = temp_map.get(&plan.source).filter(|v| v.is_pointer_value())?.into_pointer_value();
+                                            let (slot, expected) = self.overwritten_slot(func, &plan.reuse, func.temp_types.get(&plan.source)?, &temp_map, &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset))?;
+                                            let views: std::collections::HashSet<&str> = fields.iter().filter(|(_, t)| plan.views.contains(t)).map(|(k, _)| k.as_str()).collect();
+                                            Some((RecordTarget { old, slot, expected }, plan, views))
+                                        });
+                                        match reuse {
+                                            Some((target, plan, views)) => self.record_reuse_or_build(target, sf, &field_vals, &plan.unchanged, &views, llvm_fn),
+                                            None => self.sealed_construct(sf, &field_vals),
+                                        }
                                     };
                                     temp_map.insert(*dst, obj);
                                     continue;
