@@ -10694,7 +10694,7 @@ val p: P = { "a": 1 }
 val v: AnyVal = p
 v["a"] = "one"
 "#);
-    assert!(kind.contains("record field `a`") && kind.contains("`T.fromJson(value)`"), "{kind}");
+    assert!(kind.contains("record field `a`") && kind.contains("it takes Int32, not a String"), "{kind}");
 }
 
 // A local bound to a nested record of a record parameter is the caller's record, also when the
@@ -14615,44 +14615,68 @@ print(zip({ "address": null }))
     assert!(!body.contains("rcret") && !body.contains("srel_"), "an intermediate record was counted:\n{body}");
 }
 
-/// #1301: a literal nested in a tuple type that refers to itself takes that type.
+// A record built from a narrower literal is re-projected through its nullable records as well, so a
+// wider declared field is held the way it is read.
+
+const NESTED_PROJECTION_SRC: &str = r##"import { print } from "std/io"
+import { range, map, flatMap, filter, reduce, for } from "std/iter"
+type City = { "name": String | Null, "id": String | Int32 }
+type User = { "city": City | Null }
+type Deep = { "a": { "u": User | Null } | Null }
+type Either = { "c": City | String }
+type Two = { "c": City | Null, "d": City }
+
+val city = (i: Int32) => { "name": "c${i}", "id": "s${i}" }
+val user = (i: Int32) => { "city": if i == 0 then null else city(i) }
+val deep = (i: Int32) => { "a": if i == 0 then null else { "u": if i == 9 then null else user(i) } }
+val either = (i: Int32) => { "c": if i == 0 then "none" else city(i) }
+val two = (i: Int32) => { "c": if i == 0 then null else city(i), "d": city(i) }
+val empty = (i: Int32) => { "city": if i == 99 then city(i) else null }
+
+val users: User[] = range(1, 3).map(user)
+print("${users[0]["city"]["name"] == "c1"} ${users[1]["city"]["id"] == "s2"}")
+print(users)
+val deeps: Deep[] = range(1, 3).map(deep)
+print("${deeps[0]["a"]["u"]["city"]["name"] == "c1"}")
+print(deeps)
+val eithers: Either[] = range(1, 3).map(either)
+val e = eithers[0]["c"]
+match e
+  is String => print(e)
+  else => print("${e["name"] == "c1"}")
+print(eithers)
+val twos: Two[] = range(1, 3).map(two)
+print("${twos[0]["c"]["name"] == "c1"} ${twos[1]["d"]["name"] == "c2"}")
+val empties: User[] = range(1, 3).map(empty)
+print("${empties[0]["city"]["name"] == null}")
+print(empties)
+val flat: User[] = range(1, 3).flatMap(i => [user(i)])
+print("${flat[0]["city"]["name"] == "c1"}")
+val fn: (Int32) => Deep = deep
+print("${fn(1)["a"]["u"]["city"]["name"] == "c1"}")
+val apply = (f: (Int32) => User, i: Int32): User => f(i)
+print("${apply(user, 1)["city"]["name"] == "c1"} ${apply(user, 0)["city"]["name"] == null}")
+range(0, 200).for(r =>
+  val again: User[] = range(0, 3).map(user)
+  if again[1]["city"]["name"] != "c1" then print("bad"))
+print("done")
+val pick = (i: Int32) => { "city": if i == 0 then null else { "name": "o${i}", "id": "y" } }
+val literal: User[] = range(1, 3).map(i => { "city": if i == 0 then null else { "name": "l${i}", "id": i } })
+print("${literal[0]["city"]["name"] == "l1"} ${literal[1]["city"]["id"] == 2}")
+val g: (Int32) => User = pick
+print("${g(1)["city"]["name"] == "o1"}")
+"##;
+
 #[test]
-fn test_a_nested_literal_takes_a_self_referencing_tuple_type() {
-    let out = run(r#"import { print } from "std/io"
-type T = [Int32, T | Null]
-type A = [Int32, B | Null]
-type B = [String, A | Null]
-val t: T = [1, [2, null]]
-val u: T = [1, [2, [3, null]]]
-val push = (x: T): T => [0, x]
-val ts: T[] = [[4, [5, null]], [6, null]]
-val a: A = [1, ["b", [2, null]]]
-type R = { "t": T | Null }
-val r: R = { "t": [7, [8, null]] }
-print(t)
-print(u)
-print(push([9, null]))
-print(push([8, [7, null]]))
-print(ts)
-print(a)
-print(r)
-val next = u[1]
-if next != null then print(next)
-"#);
-    assert_eq!(
-        out,
-        [
-            "[1, [2, null]]",
-            "[1, [2, [3, null]]]",
-            "[0, [9, null]]",
-            "[0, [8, [7, null]]]",
-            "[[4, [5, null]], [6, null]]",
-            r#"[1, ["b", [2, null]]]"#,
-            r#"{"t": [7, [8, null]]}"#,
-            "[2, [3, null]]",
-        ]
-    );
+fn test_a_projected_record_reprojects_its_nullable_records() {
+    let out = run(NESTED_PROJECTION_SRC);
+    assert!(out.iter().all(|l| !l.contains("false") && !l.contains("[object]") && l != "bad"), "{out:?}");
+    assert_eq!(run_rc_exact(NESTED_PROJECTION_SRC), out);
+    if let Some(checked) = run_asan_case_full(NESTED_PROJECTION_SRC, None, true, true, true) {
+        assert_eq!(checked, out);
+    }
 }
+
 /// Types that name themselves through a list, map or tuple, and a value of the first.
 const RECURSIVE_SLOTS: &str = r#"
 import { print } from "std/io"
@@ -15040,8 +15064,8 @@ w["n"] = 9
 val a: AnyVal = w
 val b: AnyVal = v
 print("${{a{read}["n"]}} ${{d["n"]}} ${{b{read}["n"]}}")
-a["s"] = null
-b["s"] = null
+a["s"] = {end}
+b["s"] = {end}
 d["s"] = {end}
 "#
         ));
@@ -15115,3 +15139,496 @@ print("${{c["l"]["n"]}}")
         assert_eq!(out, vec!["99", "24"], "{leaf}");
     }
 }
+
+const LITERAL_SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type D = { "one": "x", "o": "p" | Null, "n": 3, "l": "q"[], "m": { String: "r" } }
+val any = (v: AnyVal): AnyVal => v
+val d: D = { "one": "x", "o": null, "n": 3, "l": ["q"], "m": {} }
+"#;
+
+/// #1290: a write through AnyVal or a generic is held to a literal type.
+#[test]
+fn test_a_value_that_is_not_the_literal_faults_through_any_val() {
+    let writes = [
+        "any(d)[\"one\"] = \"z\"",
+        "any(d)[\"o\"] = \"z\"",
+        "any(d)[\"n\"] = 7",
+        "push(any(d)[\"l\"], \"z\")",
+        "any(d)[\"m\"][\"k\"] = \"z\"",
+        "val poke = <T>(x: T): Null =>\n  var y = x\n  y[\"one\"] = \"z\"\n  return null\npoke(d)",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{LITERAL_SLOTS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+#[test]
+fn test_the_literal_is_written_through_any_val() {
+    let out = run(&format!(
+        r#"{LITERAL_SLOTS}
+any(d)["one"] = "x"
+any(d)["o"] = "p"
+any(d)["n"] = 3
+push(any(d)["l"], "q")
+any(d)["m"]["k"] = "r"
+print(d)
+any(d)["o"] = null
+print(d["o"] == null)
+"#
+    ));
+    assert_eq!(out, vec![r#"{"one": "x", "o": "p", "n": 3, "l": ["q", "q"], "m": {"k": "r"}}"#, "true"]);
+}
+
+const UNNAMED_RECORDS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type T = { "v": Int32, "l": T | Null }
+val any = (v: AnyVal): AnyVal => v
+val t: T = { "v": 1, "l": null }
+val x: { "xs": String[], "m": { String: Int32 }, "a": Int32, "t": T } = { "xs": ["a"], "m": { "a": 1 }, "a": 1, "t": t }
+var y = { "a": 1, "t": t }
+"#;
+
+/// #1291: a record binds its field types whether named, written inline or inferred, also one that
+/// holds a recursive value.
+#[test]
+fn test_an_unnamed_record_holding_a_recursive_value_checks_writes_through_any_val() {
+    let writes = [
+        "push(any(x)[\"xs\"], 1)",
+        "any(x)[\"m\"][\"b\"] = \"s\"",
+        "any(x)[\"a\"] = \"s\"",
+        "any(x)[\"t\"] = \"s\"",
+        "any(y)[\"a\"] = \"s\"",
+        "any(y)[\"t\"] = 5",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{UNNAMED_RECORDS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+#[test]
+fn test_values_of_the_type_are_written_into_an_unnamed_record_through_any_val() {
+    let out = run(&format!(
+        r#"{UNNAMED_RECORDS}
+push(any(x)["xs"], "b")
+any(x)["m"]["b"] = 2
+any(x)["a"] = 3
+any(x)["t"] = {{ "v": 2, "l": null }}
+any(y)["a"] = 4
+print(x)
+print(y)
+"#
+    ));
+    assert_eq!(
+        out,
+        vec![
+            r#"{"xs": ["a", "b"], "m": {"a": 1, "b": 2}, "a": 3, "t": {"v": 2, "l": null}}"#,
+            r#"{"a": 4, "t": {"v": 1, "l": null}}"#
+        ]
+    );
+}
+
+/// A recursive record with a field no sealed record holds (`D[] | Null`) is a map, so a
+/// `D | Null` field elsewhere is not a record pointer, however the two are declared (#1308).
+#[test]
+fn test_reference_to_a_boxed_recursive_record_in_either_declaration_order() {
+    let holders = [
+        ("B[]", r#"[{ "back": a }]"#, r#"b["links"][0]["back"]"#),
+        ("[B, Int32]", r#"[{ "back": a }, 1]"#, r#"b["links"][0]["back"]"#),
+        ("B", r#"{ "back": a }"#, r#"b["links"]["back"]"#),
+    ];
+    for (holder, value, read) in holders {
+        let empty = match holder {
+            "B[]" => "[]",
+            "B" => r#"{ "back": null }"#,
+            _ => r#"[{ "back": null }, 0]"#,
+        };
+        for kids in ["D[] | Null", "D[] | String"] {
+            let none = if kids.ends_with("Null") { "null" } else { r#""none""# };
+            let b = r#"type B = { "back": D | Null }"#.to_string();
+            let d = format!(r#"type D = {{ "n": Int32, "links": {holder}, "kids": {kids} }}"#);
+            let inline = d.replace("B", r#"{ "back": D | Null }"#);
+            for decls in [format!("{b}\n{d}"), format!("{d}\n{b}"), inline] {
+                let out = run(&format!(
+                    r#"import {{ print }} from "std/io"
+{decls}
+val a: D = {{ "n": 5, "links": {empty}, "kids": {none} }}
+val b: D = {{ "n": 1, "links": {value}, "kids": {none} }}
+val back = {read}
+if back != null then
+  back["n"] = 9
+  print("${{back["n"]}} ${{a["n"]}}")
+else print("lost")
+"#
+                ));
+                assert_eq!(out, ["9 9"], "{decls}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_three_mutually_recursive_records_with_a_boxed_one_in_every_order() {
+    let decls = [
+        r#"type A = { "b": B | Null, "n": Int32 }"#,
+        r#"type B = { "c": C | Null, "n": Int32 }"#,
+        r#"type C = { "a": A | Null, "all": A[] | Null, "n": Int32 }"#,
+    ];
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let types = order.map(|i| decls[i]).join("\n");
+        let out = run(&format!(
+            r#"import {{ print }} from "std/io"
+{types}
+val a: A = {{ "b": null, "n": 1 }}
+val c: C = {{ "a": a, "all": [a], "n": 3 }}
+val b: B = {{ "c": c, "n": 2 }}
+val top: A = {{ "b": b, "n": 4 }}
+val x = top["b"]
+if x != null then
+  val y = x["c"]
+  if y != null then
+    val z = y["a"]
+    if z != null then z["n"] = 9
+    else print("lost a")
+  else print("lost c")
+else print("lost b")
+print(a["n"])
+print(top)
+"#
+        ));
+        assert_eq!(
+            out,
+            [
+                "9",
+                r#"{"b": {"c": {"a": {"b": null, "n": 9}, "all": [{"b": null, "n": 9}], "n": 3}, "n": 2}, "n": 4}"#
+            ],
+            "{types}"
+        );
+    }
+}
+
+/// The boxed record is declared in an imported module, which the second build reads from the cache.
+#[test]
+fn test_reference_to_an_imported_boxed_recursive_record() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_boxed_rec_{}", id));
+    let _ = fs::create_dir_all(&dir);
+    fs::write(
+        dir.join("m.lin"),
+        r#"export type B = { "back": D | Null }
+export type D = { "n": Int32, "links": B[], "kids": D[] | Null }
+export val make = (): D =>
+  val a: D = { "n": 5, "links": [], "kids": null }
+  return { "n": 1, "links": [{ "back": a }], "kids": null }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.lin"),
+        r#"import { print } from "std/io"
+import { make, D } from "./m"
+type H = { "h": D | Null }
+val h: H = { "h": make() }
+print(h)
+"#,
+    )
+    .unwrap();
+    let bin = dir.join("main");
+    for _ in 0..2 {
+        let build = lin_cmd()
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        let out = Command::new(&bin).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            r#"{"h": {"n": 1, "links": [{"back": {"n": 5, "links": [], "kids": null}}], "kids": null}}"#
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// #1255: a record field takes a whole float into an integer field where an `AnyVal` is converted.
+#[test]
+fn test_whole_floats_in_a_converted_anyval_record_list_are_integers() {
+    let out = run(r#"
+import { print } from "std/io"
+type T = { "f": Int32, "g": UInt8, "h": Int64 }
+type In = { "t": T }
+val v: AnyVal = { "f": 7.0, "g": 200.0, "h": -5.0 }
+val a: AnyVal = [v]
+val u: T[] = a
+print("${u[0]["f"] + 1} ${u}")
+val n: AnyVal = [{ "t": v }]
+val ins: In[] = n
+print(ins)
+print(a)
+type R = { "a": Int32, "kids": R[] }
+val rr: AnyVal = [{ "a": 4.0, "kids": [{ "a": 5.0, "kids": [] }] }]
+val rs: R[] = rr
+print(rs[0]["kids"][0]["a"] + 1)
+print(rs)
+"#);
+    assert_eq!(out, vec![
+        r#"8 [{"f": 7, "g": 200, "h": -5}]"#,
+        r#"[{"t": {"f": 7, "g": 200, "h": -5}}]"#,
+        r#"[{"f": 7.0, "g": 200.0, "h": -5.0}]"#,
+        "6",
+        r#"[{"a": 4, "kids": [{"a": 5, "kids": []}]}]"#,
+    ]);
+}
+
+// #1285: a tuple position of a self-referencing record type converts what goes into it at every depth.
+#[test]
+fn test_a_self_referencing_record_put_into_a_tuple_position_is_converted_at_every_depth() {
+    let out = run(r#"
+import { print } from "std/io"
+type D = { "n": Int32, "x": String, "in": D | Null }
+type W = { "n": Int32, "in": W | Null }
+val d: D = { "n": 1, "x": "x", "in": { "n": 2, "x": "y", "in": null } }
+val a: [D, Int32] = [d, 1]
+val t: [W, Int32] = a
+val i = t[0]["in"]
+if i != null then
+  val s: W = i
+  s["in"] = { "n": 3, "in": null }
+  print(s)
+print(d)
+val mk = (v: D): [W, Int32] => [v, 2]
+print(mk(d)[0])
+val l: [W, Int32][] = [[d, 3]]
+print(l[0][0])
+d["in"] = d
+val cyc = mk(d)
+val c = cyc[0]["in"]
+if c != null then print(c["n"])
+d["in"] = null
+"#);
+    let w = r#"{"n": 1, "in": {"n": 2, "in": null}}"#;
+    assert_eq!(out, vec![
+        r#"{"n": 2, "in": {"n": 3, "in": null}}"#,
+        r#"{"n": 1, "x": "x", "in": {"n": 2, "x": "y", "in": null}}"#,
+        w,
+        w,
+        "1",
+    ]);
+}
+
+// Two records that differ only inside a nullable record field are two layouts.
+#[test]
+fn test_records_differing_only_inside_a_nullable_field_are_not_read_as_one() {
+    let out = run(r#"
+import { print } from "std/io"
+type P = { "x": String, "n": Int32 }
+type Q = { "n": Int32 }
+type H = { "p": P | Null }
+type G = { "p": Q | Null }
+val h: H = { "p": { "x": "z", "n": 5 } }
+val gs: [G, Int32] = [h, 1]
+val gp = gs[0]["p"]
+if gp != null then print(gp["n"])
+val g: G = h
+print(g)
+print(h)
+"#);
+    assert_eq!(out, vec!["5", r#"{"p": {"n": 5}}"#, r#"{"p": {"x": "z", "n": 5}}"#]);
+}
+
+/// A local function that captures calls itself directly from the adapter that fills a default, with
+/// its env as the first argument: a write to the default record must be seen (#1305).
+#[test]
+fn test_writing_a_record_default_of_a_capturing_local_function() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  val base: Int32 = 8
+  var step: Int32 = 100
+  val body = (a: Int32, p: { "k": Int32 } = { "k": 3 }): Int32 =>
+    p["k"] = p["k"] + base
+    return p["k"]
+  val other = (a: Int32, b: Int32 = base, p: { "k": Int32 } = { "k": 5 }): Int32 =>
+    p["k"] = p["k"] + b
+    return p["k"]
+  val count = (n: Int32, p: { "n": Int32 } = { "n": 0 }): Int32 =>
+    p["n"] = p["n"] + step
+    return if n == 0 then p["n"] else count(n - 1, p) + 0
+  print(body(1))
+  print(body(1))
+  print(other(1))
+  print(count(2))
+  val g = body
+  print(g(1))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["11", "11", "13", "300", "11"]);
+}
+
+/// The same direct call with a record that is only passed on: the caller's later read of it must see
+/// the write, not the value it read before (#1305).
+#[test]
+fn test_record_written_through_a_self_call_of_a_capturing_local_function_is_reread() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  var base: Int32 = 8
+  val f = (n: Int32, p: { "k": Int32 }): Int32 =>
+    if n == 0 then
+      p["k"] = p["k"] + base
+      return 0
+    val v = { "k": base, "x": "only passed on" }
+    val before = v["k"]
+    f(n - 1, v) + 0
+    return before * 100 + v["k"]
+  print(f(1, { "k": 1 }))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["816"]);
+}
+
+/// The same with constant fields, where the record became a constant and the write faulted (#1305).
+#[test]
+fn test_writing_a_constant_record_passed_through_a_self_call_does_not_fault() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  var base: Int32 = 8
+  val f = (n: Int32, p: { "k": Int32 }): Int32 =>
+    if n == 0 then
+      p["k"] = p["k"] + base
+      return 0
+    val v = { "k": 3, "x": "only passed on" }
+    val before = v["k"]
+    f(n - 1, v) + 0
+    return before * 100 + v["k"]
+  print(f(1, { "k": 1 }))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["311"]);
+}
+
+/// A record stored into a recursive type is that record, whichever type is declared first: a write
+/// through either name is seen through the other.
+#[test]
+fn test_a_record_stored_into_a_mutually_recursive_type_is_shared() {
+    // The slot, its empty value, the record wrapped for it, the read and the test on what was read.
+    let slots = [
+        ("B | Null", "null", "v", "h[\"c\"]", "got != null"),
+        ("B", "spare", "v", "h[\"c\"]", "true"),
+        ("B[]", "[]", "[v]", "h[\"c\"][0]", "true"),
+        ("(B | Null)[]", "[]", "[v]", "h[\"c\"][0]", "got != null"),
+        ("{ String: B }", "{}", "{ \"k\": v }", "h[\"c\"][\"k\"]", "got != null"),
+        ("B | String", "\"t\"", "v", "h[\"c\"]", "got is B"),
+    ];
+    let a = |slot: &str| format!("type A = {{ \"n\": Int32, \"c\": {slot} }}");
+    let b = "type B = { \"n\": Int32, \"back\": A | Null }";
+    for (slot, empty, wrapped, read, guard) in slots {
+        for decls in [format!("{}\n{b}", a(slot)), format!("{b}\n{}", a(slot))] {
+            for make in [
+                format!("val h: A = {{ \"n\": 0, \"c\": {wrapped} }}"),
+                format!("val h: A = {{ \"n\": 0, \"c\": {empty} }}\nh[\"c\"] = {wrapped}"),
+                format!("val h: A = {{ \"n\": 0, \"c\": idg({wrapped}) }}"),
+            ] {
+                // A generic call in a `(B | Null)[]` slot is refused: the list is typed `B[]`.
+                if slot == "(B | Null)[]" && make.contains("idg(") {
+                    continue;
+                }
+                let make = make.replace("h[\"c\"] = { \"k\": v }", "h[\"c\"][\"k\"] = v");
+                let src = format!(
+                    "import {{ print }} from \"std/io\"\n{decls}\nval idg = <T>(x: T): T => x\nval spare: B = {{ \"n\": 9, \"back\": null }}\nval v: B = {{ \"n\": 1, \"back\": null }}\n{make}\nval check = (): Null =>\n  v[\"n\"] = 2\n  val got = {read}\n  if {guard} then\n    print(got[\"n\"])\n    got[\"n\"] = 3\n  print(v[\"n\"])\n  return null\ncheck()\n"
+                );
+                assert_eq!(run(&src), ["2", "3"], "{src}");
+            }
+        }
+    }
+}
+
+/// The same for types imported from another module.
+#[test]
+fn test_a_record_stored_into_an_imported_recursive_type_is_shared() {
+    let dir = std::env::temp_dir().join(format!("lin_recursive_imported_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.lin"),
+        "export type A = { \"n\": Int32, \"c\": B | Null }\nexport type B = { \"n\": Int32, \"c\": A[] }\n",
+    )
+    .unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ A, B }} from "{}/lib"
+val v: B = {{ "n": 1, "c": [] }}
+val h: A = {{ "n": 0, "c": v }}
+val w: A = {{ "n": 4, "c": null }}
+val k: B = {{ "n": 5, "c": [w] }}
+v["n"] = 2
+w["n"] = 8
+val got = h["c"]
+if got != null then print(got["n"])
+print(k["c"][0]["n"])
+"#,
+        dir.to_str().unwrap()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(out, ["2", "8"]);
+}
+    assert!(!body.contains("rcret") && !body.contains("srel_"), "an intermediate record was counted:\n{body}");
+}
+
+/// #1301: a literal nested in a tuple type that refers to itself takes that type.
+#[test]
+fn test_a_nested_literal_takes_a_self_referencing_tuple_type() {
+    let out = run(r#"import { print } from "std/io"
+type T = [Int32, T | Null]
+type A = [Int32, B | Null]
+type B = [String, A | Null]
+val t: T = [1, [2, null]]
+val u: T = [1, [2, [3, null]]]
+val push = (x: T): T => [0, x]
+val ts: T[] = [[4, [5, null]], [6, null]]
+val a: A = [1, ["b", [2, null]]]
+type R = { "t": T | Null }
+val r: R = { "t": [7, [8, null]] }
+print(t)
+print(u)
+print(push([9, null]))
+print(push([8, [7, null]]))
+print(ts)
+print(a)
+print(r)
+val next = u[1]
+if next != null then print(next)
+"#);
+    assert_eq!(
+        out,
+        [
+            "[1, [2, null]]",
+            "[1, [2, [3, null]]]",
+            "[0, [9, null]]",
+            "[0, [8, [7, null]]]",
+            "[[4, [5, null]], [6, null]]",
+            r#"[1, ["b", [2, null]]]"#,
+            r#"{"t": [7, [8, null]]}"#,
+            "[2, [3, null]]",
+        ]
+    );
+}
+/// Types that name themselves through a list, map or tuple, and a value of the first.
+const RECURSIVE_SLOTS: &str = r#"
+import { print } from "std/io"

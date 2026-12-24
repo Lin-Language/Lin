@@ -809,7 +809,7 @@ impl Type {
                     match m {
                         Type::Null => {}
                         // #224: a `Named(sum) | Null` slot names a SUM, not a sealed record.
-                        Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; }
+                        Type::Named(n) if !Type::is_boxed_alias_name(n) => { has_named = true; }
                         _ => { only_named_or_null = false; break; }
                     }
                 }
@@ -945,6 +945,9 @@ impl Type {
                 }
                 if pa { Type::same_layout(fa, fb) } else { self == other }
             }
+            // A recursive record met again is its name; elsewhere it is written out. One record.
+            (Type::Named(n), Type::Object { name: Some(m), sealed: true, .. })
+            | (Type::Object { name: Some(m), sealed: true, .. }, Type::Named(n)) => n == m,
             (Type::Array(a), Type::Array(b))
             | (Type::Iterator(a), Type::Iterator(b))
             | (Type::Shared(a), Type::Shared(b))
@@ -1398,13 +1401,11 @@ impl Type {
     fn insert_record_alias(name: &str, ty: &Type) {
         let Type::Object { fields, .. } = ty else { return };
         bump_alias_generation();
-        RECORD_ALIASES.with(|m| {
-            let mut m = m.borrow_mut();
-            let v = m.entry(name.to_string()).or_default();
-            if !v.iter().any(|f| Type::same_record_fields(f, fields)) {
-                v.push(fields.clone());
-            }
-        });
+        // Compared outside a mutable borrow: comparing layouts reads the registry.
+        let known = RECORD_ALIASES.with(|m| m.borrow().get(name).cloned()).unwrap_or_default();
+        if !known.iter().any(|f| Type::same_record_fields(f, fields)) {
+            RECORD_ALIASES.with(|m| m.borrow_mut().entry(name.to_string()).or_default().push(fields.clone()));
+        }
     }
 
     /// Puts the record registry, which recursive record layouts are resolved through, into the spelling
@@ -1412,23 +1413,23 @@ impl Type {
     /// declarations with their literal types.
     pub fn respell_record_registry(spell: impl Fn(&Type) -> Type) {
         bump_alias_generation();
-        RECORD_ALIASES.with(|m| {
-            for layouts in m.borrow_mut().values_mut() {
-                let mut respelt: Vec<IndexMap<String, Type>> = Vec::new();
-                for fields in layouts.drain(..) {
-                    let fields = fields.into_iter().map(|(name, ty)| (name, spell(&ty))).collect();
-                    if !respelt.iter().any(|f| Type::same_record_fields(f, &fields)) {
-                        respelt.push(fields);
-                    }
+        let mut records = RECORD_ALIASES.with(|m| m.borrow().clone());
+        for layouts in records.values_mut() {
+            let mut respelt: Vec<IndexMap<String, Type>> = Vec::new();
+            for fields in layouts.drain(..) {
+                let fields = fields.into_iter().map(|(name, ty)| (name, spell(&ty))).collect();
+                if !respelt.iter().any(|f| Type::same_record_fields(f, &fields)) {
+                    respelt.push(fields);
                 }
-                *layouts = respelt;
             }
-        });
+            *layouts = respelt;
+        }
+        RECORD_ALIASES.with(|m| *m.borrow_mut() = records);
     }
 
-    /// Same field names, each field the same type.
+    /// Same field names, each field the same record layout.
     fn same_record_fields(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
-        a == b
+        Type::same_layout(a, b)
     }
 
     /// True iff a sealed record alias `name` was registered with exactly the fields `variant`
@@ -1452,6 +1453,28 @@ impl Type {
             Some([only]) => Some(only.clone()),
             _ => None,
         })
+    }
+
+    /// Whether this is a record type that reaches its own name again, or that or `Null`.
+    pub fn is_self_referencing_record(&self) -> bool {
+        fn mentions(ty: &Type, name: &str) -> bool {
+            match ty {
+                Type::Named(n) => n == name,
+                Type::Union(ts) | Type::FixedArray(ts) => ts.iter().any(|t| mentions(t, name)),
+                Type::Array(t) | Type::Map { value: t, .. } => mentions(t, name),
+                Type::Object { fields, .. } => fields.values().any(|t| mentions(t, name)),
+                _ => false,
+            }
+        }
+        match self {
+            Type::Named(name) => Type::named_record_fields(name).is_some_and(|fields| fields.values().any(|t| mentions(t, name))),
+            Type::Object { fields, name: Some(name), .. } => fields.values().any(|t| mentions(t, name)),
+            Type::Union(members) => {
+                let mut records = members.iter().filter(|m| !matches!(m, Type::Null));
+                records.next().is_some_and(Type::is_self_referencing_record) && records.next().is_none()
+            }
+            _ => false,
+        }
     }
 
     /// The fields of the sealed record alias `name` when it was registered with ONE layout
@@ -1729,6 +1752,20 @@ impl Type {
             })
     }
 
+    /// `Named(name) | Null` is a boxed union, not a record pointer: `name` is a sum or union, or a
+    /// record that cannot be sealed.
+    pub fn is_boxed_alias_name(name: &str) -> bool {
+        Type::is_sum_alias_name(name) || BOXED_RECORDS.with(|m| m.borrow().contains(name))
+    }
+
+    /// Record that the record type `name` has a field no sealed record can hold, so its values are
+    /// maps wherever it is referred to by name. Returns false if that was already known.
+    pub fn register_boxed_record(name: &str) -> bool {
+        bump_alias_generation();
+        RECORD_ALIASES.with(|m| m.borrow_mut().remove(name));
+        BOXED_RECORDS.with(|m| m.borrow_mut().insert(name.to_string()))
+    }
+
     /// Record that alias `name` expands to the RECURSIVE multi-variant union `ty` (two or more
     /// non-Null members, mentioning `Named(name)`). The expansion is stored with the name and deduped
     /// structurally. A `T | Null` alias is a nullable record and is NOT registered.
@@ -1952,12 +1989,20 @@ impl Type {
     /// exactly the aliases that module's own check registered.
     pub fn restore_sum_aliases(entries: &[(String, Type)]) {
         // Records first: a sum's gate may depend on a record alias (PERFORMANCE.md § Nullable record fields in sums).
+        for (n, _) in entries {
+            if let Some(boxed) = n.strip_prefix(BOXED_RECORD_PREFIX) {
+                Type::register_boxed_record(boxed);
+            }
+        }
         for (n, ty) in entries {
-            if matches!(ty, Type::Object { .. }) {
+            if matches!(ty, Type::Object { .. }) && !n.starts_with(BOXED_RECORD_PREFIX) {
                 Type::insert_record_alias(n, ty);
             }
         }
         for (n, ty) in entries {
+            if n.starts_with(BOXED_RECORD_PREFIX) {
+                continue;
+            }
             if let Some(alias) = n.strip_prefix(ALIAS_BODY_PREFIX) {
                 Type::register_alias_body(alias, ty);
                 continue;
@@ -2008,6 +2053,7 @@ impl Type {
         ALIAS_BODIES.with(|m| m.borrow_mut().clear());
         RECORD_ALIASES.with(|m| m.borrow_mut().clear());
         OPAQUE_IDS.with(|m| m.borrow_mut().clear());
+        BOXED_RECORDS.with(|m| m.borrow_mut().clear());
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.
@@ -2123,12 +2169,17 @@ thread_local! {
     /// `Named(n) | Null` as a nullable record slot only when `n` is one of these.
     static RECORD_ALIASES: RefCell<std::collections::HashMap<String, Vec<IndexMap<String, Type>>>> =
         RefCell::new(std::collections::HashMap::new());
+    /// Names of record types that cannot be sealed (`Type::register_boxed_record`).
+    static BOXED_RECORDS: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
 }
 
 /// Prefix marking a `TypedModule.sum_aliases` entry that records a union alias (no sum gate).
 pub const UNION_ALIAS_PREFIX: &str = "union:";
 /// Marks a `TypedModule.sum_aliases` entry that is an alias body.
 pub(crate) const ALIAS_BODY_PREFIX: &str = "body:";
+/// Marks a `TypedModule.sum_aliases` entry that names a record type that cannot be sealed.
+pub(crate) const BOXED_RECORD_PREFIX: &str = "boxed:";
 
 impl Type {
     /// Whether this type must be parenthesised as the operand of a postfix `[]` when displayed:

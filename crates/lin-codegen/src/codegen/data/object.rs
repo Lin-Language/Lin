@@ -142,6 +142,12 @@ impl<'ctx> Codegen<'ctx> {
         go(fields, &mut Vec::new())
     }
 
+    /// Whether `fty` is a literal type, or a union of integer literals, held in a slot of the type that
+    /// stores it, so that its row states the values it takes.
+    fn is_literal_slot(fty: &Type) -> bool {
+        matches!(fty, Type::StrLit(_) | Type::IntLit(_)) || (matches!(fty, Type::Union(_)) && fty.int_lit_storage().is_some())
+    }
+
     /// Emit (and cache) the static NAMED full-field descriptor global for a sealed record (PERFORMANCE.md § Representation is determined by the type
     /// Stage 3b mechanism (i)) and return a pointer to it. UNLIKE `sealed_descriptor` (heap-only,
     /// nameless), this lists EVERY field — scalar and heap — with its NAME, struct-relative byte
@@ -193,8 +199,9 @@ impl<'ctx> Codegen<'ctx> {
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
                 // silently inherit the first's nested layout).
                 // A list, map or union row carries the field's shape, so its type is part of the key.
-                let nested = if (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
+                let nested = if Self::is_literal_slot(fty) || (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
                     && (matches!(fty, Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. }) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
+                    || Self::nullable_sealed_record_type(fty).is_some()
                 {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -257,6 +264,7 @@ impl<'ctx> Codegen<'ctx> {
             let shape = match fty {
                 Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } => self.shape_of(fty),
                 Type::Union(_) if Self::field_slot(fty).is_tagged() => self.shape_of(fty),
+                _ if Self::is_literal_slot(fty) => self.shape_of(fty),
                 _ => None,
             };
             nested_ptrs.push(Some(shape.unwrap_or_else(|| ptr_ty.const_null())));
@@ -2151,6 +2159,15 @@ impl<'ctx> Codegen<'ctx> {
                         let rec_box = self.builder.call(self.rt.record_get_field, &[(*sealed_ptr).into(), key_str.into()], "sproj_rgf")
                             .try_as_basic_value().unwrap_basic();
                         (rec_box, any, true)
+                    }
+                    // The same for a nullable one, `null` staying the null pointer.
+                    FieldSlot::Ptr(PtrSlot::Sealed) if self.named_nullable_record(fty).is_some() => {
+                        let (rn, rf) = self.named_nullable_record(fty).expect("just tested");
+                        let rec_box = self.builder.call(self.rt.record_get_field, &[(*sealed_ptr).into(), key_str.into()], "sproj_rgf_o")
+                            .try_as_basic_value().unwrap_basic();
+                        let child = self.project_named_nullable_field(rec_box, &rn, &rf);
+                        self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+                        (child, fty.clone(), true)
                     }
                     FieldSlot::Ptr(PtrSlot::Sealed) if Self::sealed_fields(fty).is_some() => {
                         // A NESTED packed record: the source's nested struct may have a different layout

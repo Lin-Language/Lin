@@ -330,14 +330,14 @@ fn view_entry(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Opt
 }
 
 /// Whether two shapes are of one type.
-unsafe fn same_type(of: *const Shape, target: *const Shape) -> bool {
+pub(crate) unsafe fn shapes_of_one_type(of: *const Shape, target: *const Shape) -> bool {
     !of.is_null() && !target.is_null() && (std::ptr::eq(of, target) || (*of).id != 0 && (*of).id == (*target).id)
 }
 
 /// Whether every value a container of shape `of` can be given fits `target`. A null target takes
 /// anything; an unknown or undescribed shape proves nothing.
 unsafe fn within(of: *const Shape, target: *const Shape, depth: u32) -> bool {
-    if target.is_null() || same_type(of, target) {
+    if target.is_null() || shapes_of_one_type(of, target) {
         return true;
     }
     if of.is_null() || (*target).accepts & (shape_bits::UNDESCRIBED | shape_bits::LITERAL) != 0 || depth > 32 {
@@ -436,7 +436,7 @@ pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *con
     if held.is_null() || target.is_null() || (*held).tag != TAG_ARRAY || (*held).payload == 0 {
         return lin_tagged_clone(value);
     }
-    if same_type(crate::shape::list_shape((*held).payload as *const LinArray), (*target).list) {
+    if shapes_of_one_type(crate::shape::list_shape((*held).payload as *const LinArray), (*target).list) {
         return lin_tagged_clone(value);
     }
     copy_containers(held, 0).unwrap_or_else(|| {
@@ -454,6 +454,15 @@ pub unsafe extern "C-unwind" fn lin_list_convert(value: *const u8, target: *cons
     let held = value as *const TaggedVal;
     if held.is_null() || target.is_null() || (*held).tag != TAG_ARRAY || (*held).payload == 0 || (*target).list.is_null() {
         return lin_tagged_clone(value);
+    }
+    if crate::decode::take_whole_float() {
+        if let Some(converted) = integral(&*held, target, 0) {
+            let converted = converted.take();
+            let boxed = alloc_tagged(converted.tag, converted.payload);
+            let out = lin_list_convert(boxed, target);
+            lin_tagged_release(boxed as *mut u8);
+            return out;
+        }
     }
     let arr = (*held).payload as *mut LinArray;
     let element = (*target).list;
@@ -533,6 +542,84 @@ unsafe fn shallow_map(map: *mut LinMap) -> *mut LinMap {
     let copy = crate::map::lin_map_alloc_like(map);
     crate::map::lin_map_merge(copy, map);
     copy
+}
+
+/// The descriptor of the record `shape` takes. A self-referencing type's shape holds it apart.
+fn record_of(shape: &Shape) -> *const u8 {
+    if shape.accepts & shape_bits::RECURSIVE != 0 {
+        shape.own
+    } else {
+        shape.record
+    }
+}
+
+/// `value`, checked to be of `shape`, with every whole float that stands where an integer is wanted
+/// made one: a copy of each list and map on the way to such a float, or `None` when there is none.
+unsafe fn integral(value: &TaggedVal, shape: *const Shape, depth: u32) -> Option<crate::shape::Owned> {
+    if shape.is_null() || depth > MAX_DEPTH {
+        return None;
+    }
+    let shape = &*shape;
+    match value.tag {
+        TAG_FLOAT32 | TAG_FLOAT64 if shape.number != 0 => crate::shape::conform(shape, value).ok().flatten(),
+        TAG_ARRAY if !shape.list.is_null() && (*(value.payload as *const LinArray)).elem_tag == 0xFF => {
+            let arr = value.payload as *const LinArray;
+            let slot = |i: usize| &*((*arr).data.add(i) as *const TaggedVal);
+            let changes: Vec<_> = (0..(*arr).len as usize)
+                .filter_map(|i| integral(slot(i), shape.list, depth + 1).map(|new| (i, new)))
+                .collect();
+            if changes.is_empty() {
+                return None;
+            }
+            let out = lin_array_alloc((*arr).len.max(4));
+            let mut changes = changes.into_iter().peekable();
+            for i in 0..(*arr).len as usize {
+                let new = changes.next_if(|(at, _)| *at == i);
+                let element = new.as_ref().map_or(slot(i), |(_, new)| &new.0);
+                lin_push_dyn(out, element);
+            }
+            Some(crate::shape::Owned::new(TAG_ARRAY, out as u64))
+        }
+        TAG_MAP if !record_of(shape).is_null() => {
+            let map = value.payload as *mut LinMap;
+            let mut changes = Vec::new();
+            crate::sealed::record_walk_fields(record_of(shape), |name, _, nkind, nested| {
+                let key = crate::sealed::field_name_key(name);
+                let found = crate::map::lin_map_get(map, key);
+                if found.is_null() {
+                    return;
+                }
+                let field = std::ptr::read(found);
+                let new = match nkind {
+                    NKIND_INT8 | NKIND_INT16 | NKIND_INT32 | NKIND_INT64 | NKIND_UINT8 | NKIND_UINT16 | NKIND_UINT32 | NKIND_UINT64
+                        if matches!(field.tag, TAG_FLOAT32 | TAG_FLOAT64) =>
+                    {
+                        crate::shape::conform_field(nkind, nested, &field).ok().flatten()
+                    }
+                    NKIND_SEALED => {
+                        let mut inner = *shape;
+                        inner.record = nested;
+                        inner.accepts &= !shape_bits::RECURSIVE;
+                        integral(&field, &inner, depth + 1)
+                    }
+                    NKIND_ARRAY | NKIND_TAGGED => integral(&field, nested as *const Shape, depth + 1),
+                    _ => None,
+                };
+                if let Some(new) = new {
+                    changes.push((key, new));
+                }
+            });
+            if changes.is_empty() {
+                return None;
+            }
+            let out = shallow_map(map);
+            for (key, new) in &changes {
+                crate::map::map_store(out, *key, &new.0);
+            }
+            Some(crate::shape::Owned::new(TAG_MAP, out as u64))
+        }
+        _ => None,
+    }
 }
 
 unsafe fn shallow_list(arr: *mut LinArray) -> *mut LinArray {
@@ -750,7 +837,7 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
     if target_shape.accepts & shape_bits::UNDESCRIBED != 0 {
         if target_shape.accepts & shape_bits::OPAQUE != 0 {
             // A tuple declared as this very type holds nothing wider.
-            if held.tag == TAG_ARRAY && same_type(crate::shape::list_shape(held.payload as *const LinArray), target_shape.list) {
+            if held.tag == TAG_ARRAY && shapes_of_one_type(crate::shape::list_shape(held.payload as *const LinArray), target_shape.list) {
                 return None;
             }
             // A record held as a map stays shared when it was declared as this very type.
@@ -773,7 +860,7 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
         TAG_MAP if !target_shape.map.is_null() => {
             let element = target_shape.map;
             let of = crate::shape::map_shape(held.payload as *const LinMap);
-            if same_type(of, element) {
+            if shapes_of_one_type(of, element) {
                 return None;
             }
             let copy = wider(of, element);
@@ -821,7 +908,7 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
             if !is_walked_list(arr) {
                 return None;
             }
-            if same_type(crate::shape::list_shape(arr), element) {
+            if shapes_of_one_type(crate::shape::list_shape(arr), element) {
                 return None;
             }
             if (*arr).elem_tag == 0xFF && wider(crate::shape::list_shape(arr), element) {
@@ -911,7 +998,7 @@ unsafe fn narrow_choice(value: *const TaggedVal, target: *const Shape, depth: u3
         TAG_MAP => {
             let of = crate::shape::map_shape(held.payload as *const LinMap);
             if !of.is_null() {
-                return if same_type(of, (*target).map) { None } else { copy_containers(value, depth) };
+                return if shapes_of_one_type(of, (*target).map) { None } else { copy_containers(value, depth) };
             }
             view_map(value, |_| Some(()), false, depth, narrow)
         }
@@ -929,7 +1016,7 @@ unsafe fn narrow_choice(value: *const TaggedVal, target: *const Shape, depth: u3
             }
             let of = crate::shape::list_shape(arr);
             if !of.is_null() {
-                return if same_type(of, (*target).list) { None } else { copy_containers(value, depth) };
+                return if shapes_of_one_type(of, (*target).list) { None } else { copy_containers(value, depth) };
             }
             view_list(arr, |_| (), depth, narrow)
         }

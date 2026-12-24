@@ -1122,6 +1122,7 @@ impl Checker {
         // PERFORMANCE.md § Nullable record fields in sums: sealed RECORD aliases first — a sum whose variant record refers to its own
         // alias (`B | Null`) is only eligible once `B` is known to be a record.
         // Registry entries are keyed by the declaration's module-qualified id (stage 3).
+        self.register_boxed_records(module);
         for stmt in &module.statements {
             if let Stmt::TypeDecl { name, params, .. } = stmt {
                 if !params.is_empty() {
@@ -1173,6 +1174,41 @@ impl Checker {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    /// Finds the record types that cannot be sealed, before any record layout is registered: a
+    /// `Named(n) | Null` field is otherwise taken to be a record pointer, whatever `n` turns out to
+    /// hold and whichever of the two is declared first. Repeats until no type changes, since one
+    /// such record makes every record that points to it unsealable.
+    fn register_boxed_records(&mut self, module: &Module) {
+        let records: Vec<(String, Type)> = module
+            .statements
+            .iter()
+            .filter_map(|stmt| {
+                let Stmt::TypeDecl { name, params, .. } = stmt else { return None };
+                if !params.is_empty() {
+                    return None;
+                }
+                let id = Type::decl_id(name, &self.module_tag);
+                let decl = self.env.lookup_type(name)?;
+                let mut visiting = std::collections::HashSet::new();
+                visiting.insert(name.clone());
+                visiting.insert(id.clone());
+                let expanded = crate::resolve::expand_declaration(&decl.unfolds_from().clone(), &self.env, &mut visiting).ok()?;
+                matches!(expanded, Type::Object { .. }).then_some((id, expanded))
+            })
+            .collect();
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (id, expanded) in &records {
+                if Type::sealed_fields(expanded).is_none() && Type::register_boxed_record(id) {
+                    let key = format!("{}{}", crate::types::BOXED_RECORD_PREFIX, id);
+                    self.own_sum_aliases.push((key, expanded.clone()));
+                    changed = true;
                 }
             }
         }

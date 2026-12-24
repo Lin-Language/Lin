@@ -1497,11 +1497,11 @@ unsafe fn same_slots_assuming(
             return false;
         }
         // Every tagged field shares one NKIND, whatever its static type (`Int32 | Null`, `AnyVal`,
-        // `String | Null`, a function). A union row states its shape, one global per type; without one
-        // the descriptor cannot tell them apart, so the records are not proven the same type here
-        // (they are copied, not aliased).
+        // `String | Null`, a function). A union row states its shape, and one type may have several,
+        // one per spelling; without a shape the descriptor cannot tell them apart, so the records are
+        // not proven the same type here (they are copied, not aliased).
         if ka == NKIND_TAGGED {
-            if !typed && (na.is_null() || na != nb) {
+            if !typed && !crate::view::shapes_of_one_type(na.cast(), nb.cast()) {
                 return false;
             }
             continue;
@@ -1519,9 +1519,10 @@ unsafe fn same_slots_assuming(
             }
             continue;
         }
-        // The pair is recorded only once there is a descriptor to follow, so comparing two flat
-        // records allocates nothing.
-        if na != nb {
+        // Only a record row's nested slot is a descriptor: a literal type's row holds its shape. The
+        // pair is recorded only once there is one to follow, so comparing two flat records allocates
+        // nothing.
+        if ka == lin_common::tags::NKIND_SEALED && na != nb {
             if !assumed.contains(&(a, b)) {
                 assumed.push((a, b));
             }
@@ -2783,6 +2784,30 @@ mod repr_invariant_tests {
                     assert!(!named_desc_same(cyclic, other) && !named_desc_same(other, cyclic));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn named_desc_same_accepts_two_shapes_of_one_type() {
+        let shape = |id| lin_common::shape::Shape {
+            accepts: 0,
+            number: 0,
+            list: std::ptr::null(),
+            map: std::ptr::null(),
+            record: std::ptr::null(),
+            id,
+            slots: std::ptr::null(),
+            schema: std::ptr::null(),
+            own: std::ptr::null(),
+        };
+        let (one, same, other, untold, untold_too) = (shape(7), shape(7), shape(8), shape(0), shape(0));
+        let desc = |shape: &lin_common::shape::Shape| {
+            build_named_desc(&[("x", 24, NKIND_TAGGED, (shape as *const lin_common::shape::Shape).cast())])
+        };
+        unsafe {
+            assert!(named_desc_same(desc(&one).as_ptr(), desc(&same).as_ptr()));
+            assert!(!named_desc_same(desc(&one).as_ptr(), desc(&other).as_ptr()));
+            assert!(!named_desc_same(desc(&untold).as_ptr(), desc(&untold_too).as_ptr()));
         }
     }
 
