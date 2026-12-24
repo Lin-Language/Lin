@@ -3389,6 +3389,15 @@ pub unsafe extern "C-unwind" fn lin_string_from_code_points(arr: *const u8) -> *
     if elem_tag == crate::tagged::TAG_INT32 {
         // Flat i32 buffer (the common case — `fromCodePoints` is typed Int32[]): read raw.
         let data = (*lin_arr).data as *const i32;
+        let codes: &[i32] = if len == 0 { &[] } else { std::slice::from_raw_parts(data, len) };
+        if codes.iter().fold(0, |all, &code| all | code as u32) < 128 {
+            let ascii = string_alloc_uninit(len as u32);
+            let bytes = (*ascii).data.as_mut_ptr();
+            for (i, &code) in codes.iter().enumerate() {
+                bytes.add(i).write(code as u8);
+            }
+            return ascii;
+        }
         for i in 0..len {
             push_code_point(&mut out, *data.add(i), &mut cbuf);
         }
