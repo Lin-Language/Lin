@@ -258,6 +258,10 @@ pointer (a recursive traversal is O(n)), and equality against `null` is a pointe
 *untagged* raw pointer that escaped to dynamic consumers was unsound; the rule that made it sound is
 that every crossing to a `TaggedVal*` converts, keyed on the proven representation.
 
+A recursive record with a field no packed record can hold (`D[] | Null`) is a map, and so is every record
+with a `D | Null` field. The checker finds them all before it registers any record layout
+(`register_boxed_records`), so it does not matter which type is declared first.
+
 #### Nullable sums
 
 A value of type `S | Null` (`S` an eligible sum) is a raw `*SumNode` or null (`Layout::NullableSumNode`):

@@ -632,3 +632,55 @@ if old is A then print(old["n"] + 1)
 "#;
     assert_eq!(run(program), vec!["text", "2"]);
 }
+
+#[test]
+fn test_a_literal_in_an_inline_record_union_slot_is_read_back_as_itself() {
+    let types = r#"
+import { print } from "std/io"
+type Leaf = { "type": "leaf" }
+type Node = { "type": "node", "f0": Tree | Null, "n": Int32 }
+type Tree = Leaf | Node
+type R = { "t": Tree | Null }
+"#;
+    let node = r#"{ "type": "node", "f0": null, "n": 1 }"#;
+    let write = |read: &str| format!("val g = {read}\nif g is Node then g[\"n\"] = 63\nprint(v)\n");
+    let written = r#"{"t": {"type": "node", "f0": null, "n": 63}}"#;
+    let inline = r#"{ "t": Tree | Null }"#;
+    let literal = format!("{{ \"t\": {node} }}");
+    for bind in [
+        format!("val v: {inline} = {literal}\n"),
+        format!("var v: {inline} = {literal}\n"),
+        format!("var v: {inline} = {{ \"t\": null }}\nv = {literal}\n"),
+        format!("val base: {inline} = {{ \"t\": null }}\nval v: {inline} = {{ ...base, \"t\": {node} }}\n"),
+        format!("val make = (): {inline} => {literal}\nval v = make()\n"),
+        format!("val v: R = {literal}\n"),
+    ] {
+        let program = format!("{types}{bind}{}", write("v[\"t\"]"));
+        assert_eq!(run(&program), vec![written], "{program}");
+    }
+    let nested = format!("{types}val v: {{ \"o\": {inline} }} = {{ \"o\": {literal} }}\n{}", write("v[\"o\"][\"t\"]"));
+    assert_eq!(run(&nested), vec![format!("{{\"o\": {written}}}")], "{nested}");
+}
+
+/// A record passed out of a union that may hold it as a sum's node may be copied, whatever else the
+/// union holds, and the call says so.
+#[test]
+fn test_a_variant_passed_out_of_a_union_holding_a_sum_and_more_warns() {
+    for other in ["Int32", "String", "Int32[]", "{ String: Int32 }", "Other"] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+type Leaf = {{ "type": "leaf", "n": Int32 }}
+type Node = {{ "type": "node", "f0": {{ String: Int32 }}, "n": Int32 }}
+type Tree = Leaf | Node
+type Other = {{ "q": Int32 }}
+val v: {{ "t": Tree | {other} }} = {{ "t": {{ "type": "node", "f0": {{ "c": 6 }}, "n": 3 }} }}
+val set = (x: Node): Null => x["n"] = 37
+val g = v["t"]
+if g is Node then set(g)
+print(v)
+"#
+        );
+        let (_, warnings) = check_source(&src);
+        assert!(warnings.contains("may pass a copy of `g`"), "{other}: {warnings}");
+    }
+}

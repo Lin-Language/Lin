@@ -597,7 +597,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Union(members) if {
                 let mut has_named = false;
                 let mut ok = true;
-                for m in members { match m { Type::Null => {} Type::Named(n) if !Type::is_sum_alias_name(n) => { has_named = true; } _ => { ok = false; break; } } }
+                for m in members { match m { Type::Null => {} Type::Named(n) if !Type::is_boxed_alias_name(n) => { has_named = true; } _ => { ok = false; break; } } }
                 has_named && ok
             } => FieldSlot::Ptr(PtrSlot::Sealed),
             // Stage 7 / D2: a TAGGED field is a 16-byte inline `TaggedVal` slot (see
