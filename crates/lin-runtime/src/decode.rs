@@ -1566,7 +1566,7 @@ thread_local! {
 /// Whether `value`, which may hold itself, converts to the type of the descriptor `desc`, changing
 /// nothing.
 pub(crate) unsafe fn fits(value: &crate::tagged::TaggedVal, desc: *const u8) -> bool {
-    let cx = Cx { is_mode: false, in_map: false, strict_int: false, checking: false, plan: std::ptr::null_mut(), cyclic: true };
+    let cx = Cx { is_mode: false, in_map: false, strict_int: true, checking: false, plan: std::ptr::null_mut(), cyclic: true };
     let fits = validate(value as *const _ as *const u8, &Desc { base: desc }, 0, &mut String::new(), cx).is_ok();
     MET.with(|m| *m.borrow_mut() = Met::default());
     fits

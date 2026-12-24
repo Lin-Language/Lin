@@ -162,7 +162,7 @@ pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conforme
     if shape.accepts & bits::RECURSIVE != 0 {
         let known = value.tag == TAG_RECORD
             && !shape.own.is_null()
-            && crate::sealed::named_desc_same(*((value.payload as *const u8).add(16) as *const *const u8), shape.own);
+            && *((value.payload as *const u8).add(16) as *const *const u8) == shape.own;
         return if known || crate::decode::fits(value, shape.schema) { Ok(None) } else { Err(Misfit::Value(None)) };
     }
     // A union of several records: the value must be one of them.

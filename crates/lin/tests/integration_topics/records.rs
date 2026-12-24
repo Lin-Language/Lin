@@ -13679,3 +13679,30 @@ fn test_a_value_of_the_type_is_written_into_a_recursive_slot() {
         assert_eq!(run(&recursive_write(write, "4")), ["stored"], "{write}");
     }
 }
+
+/// #1307: a record laid out like the slot's type but listing something else, and a float where the
+/// type has an integer, are not of the type.
+#[test]
+fn test_a_lookalike_value_is_not_written_into_a_recursive_slot() {
+    let writes = [
+        ("val s: S = { \"a\": 2, \"kids\": [\"no\"] }", "[s]"),
+        ("", "[{ \"a\": 4.0, \"kids\": [] }]"),
+        ("", "[{ \"a\": 4 }]"),
+    ];
+    for (decl, value) in writes {
+        let err = run_expect_err(&format!(
+            r#"import {{ print }} from "std/io"
+type R = {{ "a": Int32, "kids": R[] }}
+type S = {{ "a": Int32, "kids": String[] }}
+{decl}
+val put = (x: AnyVal, v: AnyVal): Null =>
+  x["kids"] = v
+  return null
+val r: R = {{ "a": 1, "kids": [] }}
+put(r, {value})
+print("stored")
+"#
+        ));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{value}: {err}");
+    }
+}
