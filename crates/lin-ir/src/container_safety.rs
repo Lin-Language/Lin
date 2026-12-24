@@ -913,7 +913,10 @@ impl<'a> Pass<'a> {
         } else if sum {
             format!("a sum value is its own node, not the `{origin}` record it was built from, so no parameter of the sum type can share {who}: take the variant where the function writes (`{pname}: {origin}`), or build the sum first (`val sum: {declared} = {copy_of}`), pass that and read the result from `sum`")
         } else {
-            format!("to change {who}, declare the parameter with an inline record type (`{pname}: {inline}`), which shares the caller's record; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that", inline = inline_type(&declared))
+            let (differs, inline, left_out) = record_difference(&origin, &declared);
+            let differs = if differs.is_empty() { String::new() } else { format!("`{declared}` differs from `{origin}` in {}. ", differs.join(", ")) };
+            let left_out = if left_out { " naming the fields it uses (a field holding a record of another type cannot be shared)" } else { "" };
+            format!("{differs}To change {who}, declare the parameter with an inline record type{left_out} (`{pname}: {inline}`), which shares the caller's record; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that")
         };
         out.push(d.with_help(help));
     }
@@ -1116,10 +1119,10 @@ impl<'a> Pass<'a> {
                 for (i, a) in args.iter().enumerate() {
                     if let Some(p) = params.get(i) {
                         let wide = widened_by_sibling(&params, args, i);
-                        self.check_arg(key, ix, func, i, a, p, wide.as_ref(), out);
+                        let own_list = self.check_tuple_arg(key, ix, func, i, a, p, out);
+                        self.check_arg(key, ix, func, i, a, p, wide.as_ref(), own_list, out);
                         self.check_copy_arg(key, ix, func, i, a, p, out);
                         self.check_layout_arg(key, ix, func, i, a, p, out);
-                        self.check_tuple_arg(key, ix, func, i, a, p, out);
                     }
                 }
             }
@@ -1156,7 +1159,7 @@ impl<'a> Pass<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn check_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, wide: Option<&Widened>, out: &mut Vec<Diagnostic>) {
+    fn check_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, wide: Option<&Widened>, own_list: bool, out: &mut Vec<Diagnostic>) {
         let param = wide.map_or(param, |w| &w.container);
         let lost_null = wide.filter(|w| w.lost_null);
         let mut inner = arg;
@@ -1241,7 +1244,7 @@ impl<'a> Pass<'a> {
                     ));
                     return;
                 }
-                self.checks.borrow_mut().push(RuntimeCheck { span: w.span, to: w.element.clone(), shape, copy: false });
+                self.checks.borrow_mut().push(RuntimeCheck { span: w.span, to: w.element.clone(), shape, copy: None });
             } else {
                 let into = who_or(&who, "the list");
                 out.push(Diagnostic::error(
@@ -1289,6 +1292,8 @@ impl<'a> Pass<'a> {
                 };
                 Diagnostic::error(span, format!("{}, but {}", held, what))
             }
+            // A list the call makes for the callee to keep is nobody else's view.
+            Some(Verdict::Copy) if own_list => return,
             Some(Verdict::Copy) => Diagnostic::error(
                 span,
                 format!("{}, but {} keeps or returns its `{}` parameter, so a later write through it could reach {}", held, callee, shown(&declared), who),
@@ -1543,6 +1548,34 @@ fn inline_type(t: &Type) -> String {
     }
 }
 
+/// The fields in which record `to` differs from `from`, the inline record type that would share a
+/// `from` for a function declared to take a `to`, and whether that type leaves fields out: one whose
+/// type differs by a record it holds cannot be shared.
+fn record_difference(from: &Type, to: &Type) -> (Vec<String>, String, bool) {
+    let (Type::Object { fields: from, .. }, Type::Object { fields: to_fields, sealed, .. }) = (unfolded(from), unfolded(to)) else {
+        return (Vec::new(), inline_type(to), false);
+    };
+    let mut differs: Vec<String> = to_fields.iter().filter(|(k, t)| from.get(*k) != Some(t)).map(|(k, _)| format!("`{k}`")).collect();
+    differs.extend(from.keys().filter(|k| !to_fields.contains_key(*k)).map(|k| format!("`{k}`")));
+    let kept: indexmap::IndexMap<String, Type> = to_fields
+        .iter()
+        .filter(|(k, t)| from.get(*k) == Some(t) || !names_a_type(t))
+        .map(|(k, t)| (k.clone(), t.clone()))
+        .collect();
+    let left_out = kept.len() < to_fields.len();
+    (differs, inline_type(&Type::Object { fields: kept, sealed, name: None }), left_out)
+}
+
+fn names_a_type(t: &Type) -> bool {
+    match t {
+        Type::Named(_) => true,
+        Type::Union(ts) | Type::FixedArray(ts) => ts.iter().any(names_a_type),
+        Type::Array(t) | Type::Map { value: t, .. } => names_a_type(t),
+        Type::Object { fields, .. } => fields.values().any(names_a_type),
+        _ => false,
+    }
+}
+
 fn is_fresh(e: &TypedExpr) -> bool {
     match e {
         TypedExpr::MakeObject { .. } | TypedExpr::MakeArray { .. } => true,
@@ -1621,7 +1654,16 @@ pub struct RuntimeCheck {
     /// The named types of `to`, where the value's kind does not show that it fits.
     shape: Option<Vec<(String, Type)>>,
     /// The argument is a tuple that the callee keeps: give it a list of type `to` instead.
-    copy: bool,
+    copy: Option<ListCopy>,
+}
+
+/// How a tuple argument is made into a list of its own.
+#[derive(Clone, Copy)]
+enum ListCopy {
+    /// The list's representation differs from the tuple's, so converting makes a new one.
+    Converted,
+    /// The representation is the tuple's: the elements are spread into a new list.
+    Spread,
 }
 
 /// Check each such argument where the call makes it, as `a[0] = v` checks `v`. The argument keeps its type.
@@ -1649,9 +1691,13 @@ pub fn insert_checks(module: &mut TypedModule, imports: &HashMap<String, TypedMo
             let Some(check) = checks.iter().find(|c| c.span == span) else { continue };
             let from = a.ty();
             let value = std::mem::replace(a, TypedExpr::NullLit(span));
-            if check.copy {
+            if let Some(copy) = check.copy {
                 let tuple = strip_coerce(&value).clone();
-                *a = TypedExpr::MakeArray { elements: Vec::new(), spreads: vec![(0, tuple)], ty: check.to.clone(), span };
+                let to = check.to.clone();
+                *a = match copy {
+                    ListCopy::Converted => TypedExpr::Coerce { from: tuple.ty(), expr: Box::new(tuple), to, span },
+                    ListCopy::Spread => TypedExpr::MakeArray { elements: Vec::new(), spreads: vec![(0, tuple)], ty: to, span },
+                };
                 continue;
             }
             let value = match &check.shape {

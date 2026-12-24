@@ -7592,7 +7592,7 @@ print("done")
     let list = "Runtime error: the value stored in the list is not of the list's element type";
     let flat = "Runtime error: cannot store a String into a flat Int32 array";
     let map = "Runtime error: the value stored in the map is not of the map's element type";
-    let field = "Runtime error: the value written to the record field `a` is not of the field's type. For parsed data, decode into a type that allows the value with `T.fromJson(value)`";
+    let field = "Runtime error: the value written to the record field `a` is not of the field's type (it takes Int32, not a String)";
     let record = "Runtime error: cannot push a non-record value into a sealed-ptr record array";
     let mut expected: Vec<String> = [
         ("push list", flat),
@@ -11812,5 +11812,106 @@ fn test_a_function_value_that_grows_a_tuple_faults() {
         );
         let stderr = run_expecting_fault(&src);
         assert!(stderr.contains("cannot grow a tuple"), "{ty}: {stderr}");
+    }
+}
+
+#[test]
+fn test_the_list_a_callee_keeps_of_a_tuple_may_grow() {
+    let out = run(r#"import { print } from "std/io"
+import { push, set } from "std/array"
+
+val keepN: Int32[][] = []
+val storeN = (l: Int32[]): Null => keepN.push(l)
+val idN = (l: Int32[]): Int32[] => l
+val mapN = (l: Int32[]): { String: Int32[] } =>
+  val m: { String: Int32[] } = {}
+  m["k"] = l
+  return m
+val recN = (l: Int32[]): { "l": Int32[] } => { "l": l }
+val clsN = (l: Int32[]): () => Int32[] => () => l
+val viaN = (l: Int32[]): Int32[] => idN(l)
+
+val keepS: String[][] = []
+val storeS = (l: String[]): Null => keepS.push(l)
+val idS = (l: String[]): String[] => l
+val mapS = (l: String[]): { String: String[] } =>
+  val m: { String: String[] } = {}
+  m["k"] = l
+  return m
+val recS = (l: String[]): { "l": String[] } => { "l": l }
+val clsS = (l: String[]): () => String[] => () => l
+
+type P = { "n": Int32 }
+val idP = (l: P[]): P[] => l
+val idU = (l: (String | Int32)[]): (String | Int32)[] => l
+val set0 = (l: String[]): Null => l[0] = "f"
+val passKeep = (l: String[], f: (String[]) => Null): String[] =>
+  f(l)
+  return l
+
+val main = (): Null =>
+  val n: [Int32, Int32] = [1, 2]
+  val s: [String, String] = ["a", "b"]
+  val p: [P, P] = [{ "n": 1 }, { "n": 2 }]
+  val x: [String, Int32] = ["a", 1]
+
+  val a = idN(n)
+  a.push(3)
+  storeN(n)
+  keepN[0].push(4)
+  val m = mapN(n)
+  val e = m["k"]
+  if e != null then e.push(5)
+  val r = recN(n)
+  r["l"].push(6)
+  val c = clsN(n)
+  c().push(7)
+  val v = viaN(n)
+  v.push(8)
+  print("${a} ${keepN} ${m} ${r} ${c()} ${v} ${n}")
+
+  val b = idS(s)
+  b.push("c")
+  storeS(s)
+  keepS[0].push("d")
+  val ms = mapS(s)
+  val es = ms["k"]
+  if es != null then es.push("e")
+  val rs = recS(s)
+  rs["l"].push("f")
+  val cs = clsS(s)
+  cs().push("g")
+  print("${b} ${keepS} ${ms} ${rs} ${cs()} ${s}")
+
+  val q = idP(p)
+  q.push({ "n": 3 })
+  val u = idU(x)
+  u.push(2)
+  print("${q} ${p} ${u} ${x}")
+
+  val pk = passKeep(s, set0)
+  print("${pk} ${s}")
+
+main()
+"#);
+    assert_eq!(
+        out,
+        vec![
+            r#"[1, 2, 3] [[1, 2, 4]] {"k": [1, 2, 5]} {"l": [1, 2, 6]} [1, 2, 7] [1, 2, 8] [1, 2]"#,
+            r#"["a", "b", "c"] [["a", "b", "d"]] {"k": ["a", "b", "e"]} {"l": ["a", "b", "f"]} ["a", "b", "g"] ["a", "b"]"#,
+            r#"[{"n": 1}, {"n": 2}, {"n": 3}] [{"n": 1}, {"n": 2}] ["a", 1, 2] ["a", 1]"#,
+            r#"["f", "b"] ["f", "b"]"#,
+        ]
+    );
+}
+
+#[test]
+fn test_growing_a_tuple_that_came_back_from_a_function_value_or_was_written_through_faults() {
+    for (body, call) in [
+        ("val g = (l: Int32[], f: (Int32[]) => Int32[]): Int32[] => f(l)", "val t: [Int32, Int32] = [1, 2]\n  g(t, x => x).push(3)"),
+        ("val g = (l: String[]): String[] =>\n  l[0] = \"w\"\n  return l", "val t: [String, String] = [\"a\", \"b\"]\n  g(t).push(\"c\")"),
+    ] {
+        let stderr = run_expecting_fault(&format!("import {{ push }} from \"std/array\"\n{body}\nval main = (): Null =>\n  {call}\n\nmain()\n"));
+        assert!(stderr.contains("cannot grow a tuple"), "{body}: {stderr}");
     }
 }

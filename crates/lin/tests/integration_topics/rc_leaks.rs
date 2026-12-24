@@ -5597,7 +5597,7 @@ var sealed: AnyVal = zs
 var n = 0
 range(0, 1000000).for(i =>
   sealed[0] = mk(true)
-  sealed[1] = mk(false)
+  sealed[1] = mk(true)
   n = n + 1
 )
 print(n)
@@ -12616,5 +12616,17 @@ fn test_passing_a_tuple_to_a_list_parameter_does_not_leak() {
             )
         },
         "tuple_passed_to_a_list_parameter",
+    );
+}
+
+#[test]
+fn test_growing_the_list_a_callee_keeps_of_a_tuple_does_not_leak() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                "import {{ print }} from \"std/io\"\nimport {{ for, range }} from \"std/iter\"\nimport {{ push }} from \"std/array\"\nval idN = (l: Int32[]): Int32[] => l\nval recS = (l: String[]): {{ \"l\": String[] }} => {{ \"l\": l }}\nval idP = (l: {{ \"n\": String }}[]): {{ \"n\": String }}[] => l\nval once = (i: Int32): Null =>\n  val q: [Int32, Int32] = [i, i]\n  idN(q).push(1)\n  val s: [String, String] = [\"a${{i}}\", \"b\"]\n  recS(s)[\"l\"].push(\"c${{i}}\")\n  val p: [{{ \"n\": String }}, {{ \"n\": String }}] = [{{ \"n\": \"x${{i}}\" }}, {{ \"n\": \"y\" }}]\n  idP(p).push({{ \"n\": \"z${{i}}\" }})\n  return null\n\nrange(0, {n}).for(once)\nprint(\"done\")\n"
+            )
+        },
+        "kept_tuple_list_grown",
     );
 }

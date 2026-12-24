@@ -5061,7 +5061,11 @@ impl<'ctx> Codegen<'ctx> {
                                             self.emit_record_stamp(result, from_ty);
                                         }
                                     }
-                                    (true, false) if Self::is_dynamic_source(from_ty) => self.emit_shape_stamp(sv, to_ty),
+                                    // A tuple taken from a dynamic value is a copy: its source keeps
+                                    // whatever its owner declared.
+                                    (true, false) if Self::is_dynamic_source(from_ty) && !matches!(to_ty, Type::FixedArray(_)) => {
+                                        self.emit_shape_stamp(sv, to_ty)
+                                    }
                                     _ => {}
                                 }
                                 temp_map.insert(*dst, result);

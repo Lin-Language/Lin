@@ -1345,7 +1345,13 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
                                 },
                             }
                             for (tm, tf) in targets {
-                                let ps = params_of(tm, tf);
+                                // A direct call of a closure passes its env as the first argument.
+                                let all = &mods[tm].module.functions[tf].params;
+                                let ps: Vec<TRef> = if args.len() == all.len() {
+                                    all.iter().map(|(t, ty)| TRef { m: tm, f: tf, t: t.0, ty: ty.clone() }).collect()
+                                } else {
+                                    params_of(tm, tf)
+                                };
                                 for (a, p) in args.iter().zip(ps.iter()) {
                                     st.mv(&tr(a), p, false);
                                 }

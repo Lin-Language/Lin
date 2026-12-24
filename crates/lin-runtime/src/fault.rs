@@ -89,6 +89,7 @@ where
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
     if result.is_err() {
         crate::entry_once::poison_from(inits_before);
+        crate::copy_memo::reset();
     }
     result
 }

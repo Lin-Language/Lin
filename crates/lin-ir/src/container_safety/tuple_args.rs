@@ -1,11 +1,11 @@
 //! A tuple passed where a list is expected.
 //!
 //! A tuple's length is fixed, so a callee that adds to the list is refused. A callee that keeps the
-//! list and writes nothing is given a list of its own. Where the parameter's representation makes
+//! list and writes nothing is given a list of its own, which may grow. Where the parameter's representation makes
 //! the call copy the tuple, a callee that writes elements is refused, as the write would be lost.
 //! A function that cannot be traced is accepted; growing the tuple there faults when it runs.
 
-use super::{strip_coerce, value_name, for_each_child, ModIndex, Pass, Res, RuntimeCheck};
+use super::{for_each_child, strip_coerce, value_name, ListCopy, ModIndex, Pass, Res, RuntimeCheck};
 use lin_check::typed_ir::{TypedExpr, TypedStmt};
 use lin_check::types::Type;
 use lin_common::Diagnostic;
@@ -17,6 +17,8 @@ struct Effects {
     grows: bool,
     writes: bool,
     keeps: bool,
+    /// It hands the list to a function that cannot be traced.
+    passes_on: bool,
 }
 
 impl Effects {
@@ -24,6 +26,7 @@ impl Effects {
         self.grows |= other.grows;
         self.writes |= other.writes;
         self.keeps |= other.keeps;
+        self.passes_on |= other.passes_on;
     }
 }
 
@@ -63,7 +66,7 @@ impl<'a> Pass<'a> {
             Res::Std(path, name) => {
                 let Some((writes, keeps)) = crate::stdlib_effects::lookup(&path, &name) else { return Effects::default() };
                 let grows = path == "std/array" && name == "push" && idx == 0;
-                Effects { grows, writes: !grows && writes.contains(&idx), keeps: keeps.contains(&idx) }
+                Effects { grows, writes: !grows && writes.contains(&idx), keeps: keeps.contains(&idx), passes_on: false }
             }
             Res::Def { func: def, module, bound, .. } => {
                 let TypedExpr::Function { params, body, .. } = def else { return Effects::default() };
@@ -75,7 +78,7 @@ impl<'a> Pass<'a> {
                 self.visit_body(&module, body, true, &mut b, seen);
                 b.found
             }
-            Res::Unknown => Effects::default(),
+            Res::Unknown => Effects { passes_on: true, ..Effects::default() },
         }
     }
 
@@ -125,7 +128,7 @@ impl<'a> Pass<'a> {
                         let mut found = self.list_effects(key, func, i, seen);
                         // Only a callee certainly given the parameter certainly changes it.
                         if !b.must(a) {
-                            found = Effects { keeps: found.keeps, ..Effects::default() };
+                            found = Effects { keeps: found.keeps, passes_on: found.passes_on, ..Effects::default() };
                         }
                         b.found.add(found);
                     }
@@ -150,21 +153,22 @@ impl<'a> Pass<'a> {
         }
     }
 
-    pub(super) fn check_tuple_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
+    /// Whether the call gives the callee a list of its own.
+    pub(super) fn check_tuple_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) -> bool {
         let inner = strip_coerce(arg);
         if matches!(inner, TypedExpr::MakeArray { .. }) {
-            return;
+            return false;
         }
         let tuple = inner.ty();
-        let Type::FixedArray(elements) = &tuple else { return };
+        let Type::FixedArray(elements) = &tuple else { return false };
         if elements.is_empty() {
-            return;
+            return false;
         }
-        let Some(Type::Array(element)) = lin_check::compat::list_slot_for(&tuple, param) else { return };
+        let Some(Type::Array(element)) = lin_check::compat::list_slot_for(&tuple, param) else { return false };
         let element = match (**element).clone() {
             Type::TypeVar(_) if elements.windows(2).all(|w| w[0] == w[1]) => elements[0].clone(),
             Type::TypeVar(_) => Type::Union(elements.clone()),
-            e if e.contains_type_var() => return,
+            e if e.contains_type_var() => return false,
             e => e,
         };
         let list = Type::Array(Box::new(element));
@@ -197,8 +201,12 @@ impl<'a> Pass<'a> {
                 Diagnostic::error(inner.span(), message)
                     .with_help(format!("pass a list of its own (`val list: {list} = {of}`); changes then reach the list, not {who}")),
             );
-        } else if found.keeps && !found.writes && !copied {
-            self.checks.borrow_mut().push(RuntimeCheck { span: inner.span(), to: list, shape: None, copy: true });
+        } else if found.keeps && !found.writes && (copied || !found.passes_on) {
+            // An untraceable function may write elements, which must reach a tuple the call would share.
+            let copy = if copied { ListCopy::Converted } else { ListCopy::Spread };
+            self.checks.borrow_mut().push(RuntimeCheck { span: inner.span(), to: list, shape: None, copy: Some(copy) });
+            return true;
         }
+        false
     }
 }
