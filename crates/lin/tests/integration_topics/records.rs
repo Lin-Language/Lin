@@ -9646,7 +9646,8 @@ push(vs, v)"#,
 push(ys, v)"#,
     ] {
         let err = run_expecting_fault(&anyval_number_store(store));
-        assert!(err.contains("is not of the field's type") || err.contains("cannot store"), "{store}: {err}");
+        let refused = ["is not of the field's type", "is not of the list's element type", "cannot store"];
+        assert!(refused.iter().any(|m| err.contains(m)), "{store}: {err}");
     }
 }
 
