@@ -926,6 +926,32 @@ impl Type {
         }
     }
 
+    /// Whether the declaration `name` is of a sealed record with exactly these field names.
+    fn is_declared_layout(name: &str, fields: &IndexMap<String, Type>) -> bool {
+        RECORD_ALIASES.with(|m| {
+            m.borrow().get(name).is_some_and(|v| v.iter().any(|f| f.len() == fields.len() && fields.keys().all(|k| f.contains_key(k))))
+        })
+    }
+
+    /// `self` with every declared record written out inside it replaced by its name, so that the
+    /// spellings of one type (by name, or unfolded any number of levels) are equal.
+    pub fn by_name(&self) -> Type {
+        let go = |t: &Type| Box::new(t.by_name());
+        match self {
+            Type::Object { name: Some(name), fields, .. } if Type::is_declared_layout(name, fields) => Type::Named(name.clone()),
+            Type::Object { fields, sealed, .. } => Type::Object {
+                fields: fields.iter().map(|(k, t)| (k.clone(), t.by_name())).collect(),
+                sealed: *sealed,
+                name: None,
+            },
+            Type::Array(t) => Type::Array(go(t)),
+            Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(Type::by_name).collect()),
+            Type::Union(ts) => Type::Union(ts.iter().map(Type::by_name).collect()),
+            Type::Map { key, value, .. } => Type::Map { key: go(key), value: go(value), name: None },
+            other => other.clone(),
+        }
+    }
+
     /// True when two record field lists have the SAME PHYSICAL LAYOUT: the same names, and per field
     /// the same slot representation (`layout_eq`). Field order is no part of it
     /// (`lin_common::layout`). `Type ==` is not enough: it ignores the `sealed` flag (a sealed nested
@@ -1015,6 +1041,9 @@ impl Type {
     /// side and not on the other is NOT equal.
     pub fn layout_eq(&self, other: &Type) -> bool {
         match (self, other) {
+            (Type::Named(n), Type::Object { name: Some(m), fields, .. })
+            | (Type::Object { name: Some(m), fields, .. }, Type::Named(n))
+                if n == m && Type::is_declared_layout(m, fields) => true,
             (Type::Object { fields: fa, .. }, Type::Object { fields: fb, .. }) => {
                 let (pa, pb) = (Type::sealed_fields(self).is_some(), Type::sealed_fields(other).is_some());
                 if pa != pb {

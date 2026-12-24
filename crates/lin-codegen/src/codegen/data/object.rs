@@ -199,7 +199,7 @@ impl<'ctx> Codegen<'ctx> {
                 {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
-                    format!("{:?}", fty).hash(&mut h);
+                    format!("{:?}", fty.by_name()).hash(&mut h);
                     format!("~{:x}", h.finish())
                 } else if let Some(n) = Self::other_named_record(all_fields, fty) {
                     format!("~{}", n.0)
