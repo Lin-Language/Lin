@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use crate::types::Type;
 use crate::typed_ir::{TypedExpr, TypedModule, TypedStmt};
 
@@ -12,6 +12,15 @@ pub struct OverloadExport {
     pub symbol: String,
 }
 
+/// Writes a map in name order, so that equal signatures serialize to equal bytes: `content_hash`
+/// is part of each dependent's cache key.
+fn sorted_by_name<S: serde::Serializer, V: serde::Serialize>(
+    map: &HashMap<String, V>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.collect_map(map.iter().collect::<BTreeMap<_, _>>())
+}
+
 /// The public interface of a compiled Lin module — just the exported name→type map.
 /// Dependents only need this, not the full TypedModule, to type-check imports.
 /// If the signature is unchanged, dependents do not need to re-check even if the
@@ -20,14 +29,15 @@ pub struct OverloadExport {
 pub struct ModuleSignature {
     /// Exported (or top-level visible) name → type pairs. For an overloaded name this holds the
     /// PRIMARY (first) overload; the full set lives in `overloads`.
+    #[serde(serialize_with = "sorted_by_name")]
     pub exports: HashMap<String, Type>,
     /// Exported `type` decls: name → (type params, resolved body). Lets dependents resolve an
     /// imported type name used in a type annotation. Empty for modules with no exported types.
-    #[serde(default)]
+    #[serde(default, serialize_with = "sorted_by_name")]
     pub type_exports: HashMap<String, (Vec<String>, Type)>,
     /// Exported function overload sets (ADR-014), name → all members (primary first). Only present
     /// for names with ≥2 exported function definitions; absent (empty) for ordinary single exports.
-    #[serde(default)]
+    #[serde(default, serialize_with = "sorted_by_name")]
     pub overloads: HashMap<String, Vec<OverloadExport>>,
     /// The module's identity tag (see `TypedModule::module_tag`): importers rebuild the declaration
     /// id of an imported type as `Name@<tag>`.
