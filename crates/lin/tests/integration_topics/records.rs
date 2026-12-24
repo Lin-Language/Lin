@@ -13416,3 +13416,23 @@ if v is W then
     );
     assert_eq!(out, vec!["5"]);
 }
+
+#[test]
+fn test_a_literal_in_a_recursive_slot_is_not_made_a_read_only_static_record() {
+    let out = run(
+        r#"import { print } from "std/io"
+type D = { "in": E[] | Int32 }
+type One = { "t": "one", "d": D }
+type Two = { "t": "two", "v": Int32 }
+type E = One | Two
+val write = (s: E): Null => s["d"]["in"] = 5
+val once = (): Null =>
+  val a: E = { "t": "one", "d": { "in": 1 } }
+  write(a)
+  print(a)
+once()
+once()
+"#,
+    );
+    assert_eq!(out, [r#"{"t": "one", "d": {"in": 5}}"#, r#"{"t": "one", "d": {"in": 5}}"#]);
+}
