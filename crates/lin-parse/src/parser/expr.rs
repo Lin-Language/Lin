@@ -1,4 +1,4 @@
-use lin_common::Diagnostic;
+use lin_common::{Diagnostic, Span};
 use lin_lex::TokenKind;
 use crate::ast::*;
 use super::Parser;
@@ -8,6 +8,29 @@ use super::Parser;
 /// compilation leaves it unset, so trailing commas in array/object literals stay an error.
 fn allow_trailing_comma() -> bool {
     std::env::var_os("LIN_FMT_ALLOW_TRAILING_COMMA").is_some()
+}
+
+fn op_text(op: &BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Mod => "%",
+        BinOp::Eq => "==",
+        BinOp::NotEq => "!=",
+        BinOp::Lt => "<",
+        BinOp::LtEq => "<=",
+        BinOp::Gt => ">",
+        BinOp::GtEq => ">=",
+        BinOp::And => "&&",
+        BinOp::Or => "||",
+        BinOp::BAnd => "&",
+        BinOp::BOr => "|",
+        BinOp::BXor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
+    }
 }
 
 impl Parser {
@@ -46,9 +69,8 @@ impl Parser {
                 self.error_mixed_coalesce(span);
             }
             self.advance();
-            self.skip_newlines();
             self.produced_unparenthesized_logical = false;
-            let right = self.parse_or_expr();
+            let right = self.parse_operand("??", span, Self::parse_or_expr);
             // `a ?? b || c` / `a ?? b && c`: the right operand mixed unparenthesised.
             if self.produced_unparenthesized_logical {
                 self.error_mixed_coalesce(span);
@@ -64,6 +86,49 @@ impl Parser {
         }
         self.produced_unparenthesized_logical = saved_logical;
         left
+    }
+
+    /// The right-hand side of the binary operator `op`, with the cursor just past it. Outside
+    /// `()`/`[]`/`{}` (where no layout tokens exist) it must start on the operator's line.
+    fn parse_operand(&mut self, op: &str, op_span: Span, operand: fn(&mut Self) -> Expr) -> Expr {
+        if !matches!(
+            self.tokens.get(self.pos).map(|t| &t.kind),
+            None | Some(TokenKind::Indent | TokenKind::Dedent | TokenKind::Newline | TokenKind::Eof)
+        ) {
+            return operand(self);
+        }
+        let help = if op == "&&" || op == "||" {
+            format!("put the right-hand side on the same line, or begin the next line with `{op}`")
+        } else {
+            "put the right-hand side on the same line".to_string()
+        };
+        self.diagnostics.push(
+            Diagnostic::error(op_span, format!("`{op}` ends the line, so it has no right-hand side"))
+                .with_help(help),
+        );
+        // Still consume an operand on a following line, so that it raises no further errors.
+        self.skip_newlines();
+        match self.tokens.get(self.pos).map(|t| &t.kind) {
+            None | Some(TokenKind::Dedent | TokenKind::Eof) => Expr::NullLit(op_span),
+            Some(TokenKind::Indent) => self.parse_block(),
+            _ => operand(self),
+        }
+    }
+
+    /// A line or the file ends where an expression or pattern is required.
+    pub(super) fn error_missing_expression(&mut self) {
+        if self.diagnostics.len() > self.error_count_at_stmt_start {
+            return;
+        }
+        let last = self.tokens[..self.pos]
+            .iter()
+            .rev()
+            .find(|t| !matches!(t.kind, TokenKind::Indent | TokenKind::Dedent | TokenKind::Newline));
+        let span = last.map_or_else(|| self.current_span(), |t| t.span);
+        self.diagnostics.push(
+            Diagnostic::error(span, "something is missing after this")
+                .with_help("put it on the same line"),
+        );
     }
 
     fn error_mixed_coalesce(&mut self, span: lin_common::Span) {
@@ -140,8 +205,7 @@ impl Parser {
             self.produced_unparenthesized_logical = true;
             let span = self.current_span();
             self.advance();
-            self.skip_newlines();
-            let right = self.parse_and_expr();
+            let right = self.parse_operand("||", span, Self::parse_and_expr);
             left = Expr::BinaryOp {
                 left: Box::new(left),
                 op: BinOp::Or,
@@ -160,8 +224,7 @@ impl Parser {
             self.produced_unparenthesized_logical = true;
             let span = self.current_span();
             self.advance();
-            self.skip_newlines();
-            let right = self.parse_bitor_expr();
+            let right = self.parse_operand("&&", span, Self::parse_bitor_expr);
             left = Expr::BinaryOp {
                 left: Box::new(left),
                 op: BinOp::And,
@@ -180,8 +243,7 @@ impl Parser {
             if !self.check(TokenKind::Pipe) { break; }
             let span = self.current_span();
             self.advance();
-            self.skip_newlines();
-            let right = self.parse_bitxor_expr();
+            let right = self.parse_operand("|", span, Self::parse_bitxor_expr);
             left = Expr::BinaryOp {
                 left: Box::new(left),
                 op: BinOp::BOr,
@@ -200,8 +262,7 @@ impl Parser {
             if !self.check(TokenKind::Caret) { break; }
             let span = self.current_span();
             self.advance();
-            self.skip_newlines();
-            let right = self.parse_bitand_expr();
+            let right = self.parse_operand("^", span, Self::parse_bitand_expr);
             left = Expr::BinaryOp {
                 left: Box::new(left),
                 op: BinOp::BXor,
@@ -220,8 +281,7 @@ impl Parser {
             if !self.check(TokenKind::Amp) { break; }
             let span = self.current_span();
             self.advance();
-            self.skip_newlines();
-            let right = self.parse_equality_expr();
+            let right = self.parse_operand("&", span, Self::parse_equality_expr);
             left = Expr::BinaryOp {
                 left: Box::new(left),
                 op: BinOp::BAnd,
@@ -255,8 +315,7 @@ impl Parser {
             };
             let span = self.current_span();
             self.advance();
-            self.skip_newlines();
-            let right = self.parse_comparison_expr();
+            let right = self.parse_operand(op_text(&op), span, Self::parse_comparison_expr);
             left = Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right), span };
         }
         left
@@ -274,8 +333,7 @@ impl Parser {
             };
             let span = self.current_span();
             self.advance();
-            self.skip_newlines();
-            let right = self.parse_shift_expr();
+            let right = self.parse_operand(op_text(&op), span, Self::parse_shift_expr);
             left = Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right), span };
         }
         left
@@ -331,8 +389,7 @@ impl Parser {
             let span = self.current_span();
             self.advance(); // first < or >
             self.advance(); // second < or >
-            self.skip_newlines();
-            let right = self.parse_additive_expr();
+            let right = self.parse_operand(op_text(&op), span, Self::parse_additive_expr);
             left = Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right), span };
         }
         left
@@ -348,8 +405,7 @@ impl Parser {
             };
             let span = self.current_span();
             self.advance();
-            self.skip_newlines();
-            let right = self.parse_multiplicative_expr();
+            let right = self.parse_operand(op_text(&op), span, Self::parse_multiplicative_expr);
             left = Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right), span };
         }
         left
@@ -366,8 +422,7 @@ impl Parser {
             };
             let span = self.current_span();
             self.advance();
-            self.skip_newlines();
-            let right = self.parse_unary_expr();
+            let right = self.parse_operand(op_text(&op), span, Self::parse_unary_expr);
             left = Expr::BinaryOp { left: Box::new(left), op, right: Box::new(right), span };
         }
         left
@@ -655,9 +710,9 @@ impl Parser {
             _ => {
                 let span = self.current_span();
                 let got = self.peek_kind();
-                // Layout tokens (Indent/Dedent/Newline) can appear here during
-                // error recovery; don't treat them as parse errors themselves.
-                if !matches!(got, TokenKind::Indent | TokenKind::Dedent | TokenKind::Newline) {
+                if matches!(got, TokenKind::Indent | TokenKind::Dedent | TokenKind::Newline) {
+                    self.error_missing_expression();
+                } else {
                     self.diagnostics.push(Diagnostic::error(
                         span,
                         format!("unexpected token {:?}", got),

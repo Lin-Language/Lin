@@ -5520,7 +5520,18 @@ impl Checker {
                         self.literal_trial_depth += 1;
                         let typed = self
                             .shared_literal_fields(fields, &structural_candidates)
-                            .map(|shared| self.check_object_fields(fields, &shared, false, span))
+                            .map(|shared| {
+                                // A literal only one record can be is checked as that record.
+                                let mut agreeing = structural_candidates.iter().filter(|(record, _)| {
+                                    shared.iter().all(|(key, ty)| record.get(key).is_none_or(|want| want == ty))
+                                });
+                                match (agreeing.next(), agreeing.next()) {
+                                    (Some((record, sealed)), None) => {
+                                        self.check_object_fields(fields, record, *sealed, span)
+                                    }
+                                    _ => self.check_object_fields(fields, &shared, false, span),
+                                }
+                            })
                             .transpose();
                         self.literal_trial_depth -= 1;
                         if self.literal_trial_depth == 0 {
@@ -5613,23 +5624,32 @@ impl Checker {
                 }
             }
         }
-        let shared: IndexMap<String, Type> =
+        let mut shared: IndexMap<String, Type> =
             shared.into_iter().map(|(key, types)| (key, Type::flatten_union(types))).collect();
-        // A literal typed by several records at once must still be one of them: one that declares,
-        // itself, every type the others add.
+        // A literal typed by several records at once must still be one of them: one that holds every
+        // type the others add, whose types it then takes.
         let members = |ty: &Type| match ty {
             Type::Union(members) => members.clone(),
             other => vec![other.clone()],
         };
-        let one_of_them = records.iter().any(|(record, _)| {
+        let (record, _) = records.iter().find(|(record, _)| {
             shared.iter().all(|(key, ty)| {
                 record.get(key).is_none_or(|want| {
                     let declared = members(want);
-                    members(ty).iter().all(|member| declared.contains(member))
+                    members(ty).iter().all(|member| {
+                        declared.contains(member)
+                            || matches!(member, Type::StrLit(_) | Type::IntLit(_))
+                                && declared.iter().any(|d| self.types_compatible(member, d))
+                    })
                 })
             })
-        });
-        (!shared.is_empty() && one_of_them).then_some(shared)
+        })?;
+        for (key, ty) in &mut shared {
+            if let Some(want) = record.get(key) {
+                *ty = want.clone();
+            }
+        }
+        (!shared.is_empty()).then_some(shared)
     }
 
     /// `check_expr`, done once per type for a value made of literals alone, which checks the same

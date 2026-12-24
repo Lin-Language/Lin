@@ -172,18 +172,25 @@ fn float_payload(tag: u8, f: f64) -> u64 {
     }
 }
 
-/// Run one store, after which the copies its conversions shared between their parts are forgotten.
+/// Run one store, after which the copies its conversions shared between their parts are forgotten, also
+/// when it faults and the thread carries on.
 #[inline(always)]
 pub(crate) unsafe fn one_store<R>(store: impl FnOnce() -> R) -> R {
-    let result = store();
-    crate::decode::end_conversion();
-    result
+    let _end = crate::decode::EndConversion;
+    store()
+}
+
+/// Whether `value` is already a number of the one numeric type `shape` accepts.
+#[inline(always)]
+fn is_the_shapes_number(shape: &Shape, value: &TaggedVal) -> bool {
+    value.tag != TAG_NULL && value.tag as u32 == shape.number && shape.accepts & bits::RECURSIVE == 0 && shape.schema.is_null()
 }
 
 /// Check `value` against `shape`, converting it where a typed reader needs another representation.
 /// The value is borrowed.
+#[inline]
 pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conformed {
-    if shape.is_null() {
+    if shape.is_null() || is_the_shapes_number(&*shape, value) {
         return Ok(None);
     }
     if !matches!(value.tag, TAG_ARRAY | TAG_MAP | TAG_RECORD) {

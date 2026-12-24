@@ -231,7 +231,7 @@ fn held_elsewhere(e: &TypedExpr) -> bool {
 /// ask for a copy.
 pub fn is_choice(t: &Type) -> bool {
     let t = unfolded(&non_null(t));
-    matches!(t, Type::Union(_)) && !Type::sum_type_eligible(&t)
+    matches!(t, Type::Union(_)) && !stored_as_sum(&t)
 }
 
 /// Whether the record typed `from`, converted to `to`, loses a field at some depth, as opposed to
@@ -263,7 +263,7 @@ pub fn param_copy_target(ty: &Type) -> Option<Type> {
         return Some(record.clone());
     }
     let held = unfolded(&non_null(ty));
-    Type::sum_type_eligible(&held).then_some(held)
+    stored_as_sum(&held).then_some(held)
 }
 
 /// The record a parameter of type `ty` holds: `ty` itself, or the record of a `R | Null`.
@@ -289,7 +289,7 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
         return false;
     }
     if f.is_any_val() {
-        return matches!(&t, Type::Object { fields, .. } if !fields.is_empty()) || Type::sum_type_eligible(&t);
+        return matches!(&t, Type::Object { fields, .. } if !fields.is_empty()) || stored_as_sum(&t);
     }
     if same_shape(&f, &t) || same_shape(&t, &f) {
         return false;
@@ -300,7 +300,7 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     // A record put into a union is that record unless the union has to copy it.
     if let Type::Union(ms) = &t {
         let has_record = ms.iter().any(|m| Type::sealed_fields(&unfolded(m)).is_some());
-        if Type::sealed_fields(&f).is_some() && has_record && !Type::sum_type_eligible(&t) {
+        if Type::sealed_fields(&f).is_some() && has_record && !stored_as_sum(&t) {
             return !t.union_keeps_record_packed(&f);
         }
     }
@@ -310,15 +310,21 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
         (Type::Map { .. }, Type::Object { fields, .. }) => return !fields.is_empty(),
         _ => {}
     }
-    if !(matches!(&t, Type::Object { fields, .. } if !fields.is_empty()) || Type::sum_type_eligible(&t)) {
+    if !(matches!(&t, Type::Object { fields, .. } if !fields.is_empty()) || stored_as_sum(&t)) {
         return false;
     }
-    match crate::lower::plan(&f, &t) {
+    match crate::lower::plan(&crate::lit_erase::erase_type(&f), &crate::lit_erase::erase_type(&t)) {
         None => false,
         Some(ConvKind::Unbox | ConvKind::NullableRecordProject | ConvKind::NamedNullableBox) => leaves_box_as_copy(&f, &t),
         Some(ConvKind::Box | ConvKind::FlatUnionBox | ConvKind::NullableRecordBox) => false,
         Some(_) => true,
     }
+}
+
+/// Whether a value of type `t` is stored as a packed sum node rather than in a box: the answer lowering
+/// and code generation get, who see the type with its literal types erased.
+pub(crate) fn stored_as_sum(t: &Type) -> bool {
+    Type::sum_type_eligible(&crate::lit_erase::erase_type(t))
 }
 
 /// A record narrowed out of a boxed value of type `f` to `t`: a copy unless the box can only hold `t`'s
@@ -331,10 +337,16 @@ pub fn may_hold_wider(origin: &Type, declared: &Type) -> bool {
         return true;
     }
     let Type::Union(ms) = origin else { return false };
-    if Type::sum_type_eligible(&unfolded(origin)) {
+    if stored_as_sum(&unfolded(origin)) {
         return false;
     }
-    let declared = unfolded(declared);
+    let declared = unfolded(&non_null(declared));
+    // A union holding the whole of the narrower one, as `T | E` holds `T`, holds its value as it is.
+    if let Type::Union(ds) = &declared {
+        if ds.iter().map(unfolded).all(|d| ms.iter().map(unfolded).any(|m| same_shape(&m, &d))) {
+            return true;
+        }
+    }
     may_hold_sum_node(ms, &declared)
         || ms.iter().map(unfolded).any(|m| matches!(m, Type::Object { name: None, .. }) && same_shape(&m, &declared))
 }
@@ -345,15 +357,20 @@ pub fn may_hold_wider(origin: &Type, declared: &Type) -> bool {
 fn may_hold_sum_node(ms: &[Type], t: &Type) -> bool {
     let members: Vec<Type> = ms.iter().map(unfolded).collect();
     members.iter().any(|m| same_shape(m, t))
-        && members.iter().any(|m| !same_shape(m, t) && Type::sum_type_eligible(&Type::Union(vec![m.clone(), t.clone()])))
+        && members.iter().any(|m| !same_shape(m, t) && stored_as_sum(&Type::Union(vec![m.clone(), t.clone()])))
 }
 
 fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
-    if f.is_any_val() || Type::sum_type_eligible(f) {
+    if f.is_any_val() || stored_as_sum(f) {
         return true;
     }
     let Type::Union(ms) = f else { return false };
     let Type::Object { fields: tf, .. } = t else { return false };
+    // A recursive union type holds each variant as that variant exactly, whichever of the two was
+    // declared first.
+    if Type::sum_recursive_self_name(&unfolded(&non_null(f))).is_some() && ms.iter().any(|m| same_shape(&unfolded(m), t)) {
+        return false;
+    }
     may_hold_sum_node(ms, t) || ms.iter().map(|raw| (matches!(raw, Type::Named(_)), unfolded(raw))).any(|(by_name, m)| match &m {
         // An inline record member holds the caller's own record, which may be wider. A member naming
         // a record type is a record type, however its written-out form is labelled.

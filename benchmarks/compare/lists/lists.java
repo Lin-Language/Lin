@@ -1,9 +1,12 @@
-// lists.java — everyday list and iteration operations over numbers, strings and records.
+// lists.java — everyday list and iteration operations over numbers, strings and records,
+// and in-place edits of lists.
 // Prints "RESULT=<int>". See lists.lin for the definition.
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
+import java.util.Collections;
 import java.util.List;
+import java.util.function.BiFunction;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 
@@ -16,6 +19,10 @@ public class lists {
     static final int PARTICLES = 50000;
     static final int PRODUCTS = 20000;
     static final int SHORT_RECORDS = 1000;
+    static final int EDIT_REPS = 100;
+    static final int EDITS = 4;
+    static final int SORTED = 1000;
+    static final int QUEUE = 3000;
     static final String[] SYLLABLES = {"ka", "lo", "mi", "ne", "ru", "sa", "ti", "vo"};
 
     // Not a record: its score field is updated in place.
@@ -397,6 +404,89 @@ public class lists {
         return text.length() * 100 + text.charAt(salt % text.length());
     }
 
+    // Stacks, edits by index and queues
+
+    static int brackets(int[] xs, int salt) {
+        List<Integer> open = new ArrayList<>();
+        int matched = 0;
+        int unmatched = 0;
+        for (int x : xs) {
+            int token = (x + salt) % 6;
+            if (token < 3) {
+                open.add(token);
+            } else if (!open.isEmpty() && open.remove(open.size() - 1) == token - 3) {
+                matched++;
+            } else {
+                unmatched++;
+            }
+        }
+        return matched * 10000 + open.size() * 100 + unmatched;
+    }
+
+    static int undo(int[] xs, int salt) {
+        List<Integer> history = new ArrayList<>();
+        int total = 0;
+        for (int x : xs) {
+            if ((x + salt) % 4 == 0) {
+                if (!history.isEmpty()) total -= history.remove(history.size() - 1);
+            } else {
+                history.add(x);
+                total += x;
+            }
+        }
+        int top = history.isEmpty() ? 0 : history.remove(history.size() - 1);
+        return (total + top * 7 + history.size()) % 1000003;
+    }
+
+    // Removes and reinserts EDITS items by index, then drops one.
+    static <T> List<T> editList(List<T> work, int salt, BiFunction<T, Integer, T> bump) {
+        for (int k = 0; k < EDITS; k++) {
+            T item = work.remove((salt + k * 5) % work.size());
+            work.add((salt * 3 + k * 7) % work.size(), bump.apply(item, k));
+        }
+        work.remove(salt % work.size());
+        return work;
+    }
+
+    static int editNumbers(List<Integer> xs, int salt) {
+        List<Integer> work = editList(new ArrayList<>(xs), salt, (item, k) -> item + k);
+        return work.get(0) + work.get(salt % work.size()) * 3 + work.get(work.size() / 2) * 7;
+    }
+
+    static int editWords(List<String> ws, int salt) {
+        List<String> work = editList(new ArrayList<>(ws), salt, (item, k) -> item);
+        return work.get(0).charAt(1) + work.get(salt % work.size()).charAt(3) * 128
+            + work.get(work.size() / 2).charAt(5) * 16384;
+    }
+
+    static int editParticles(List<Particle> rows, int salt) {
+        List<Particle> work = editList(new ArrayList<>(rows), salt, (item, k) -> item);
+        int at = salt % work.size();
+        return (work.get(0).id + work.get(at).x * 3 + work.get(work.size() / 2).id * 7) % 1000003;
+    }
+
+    static int sortedInsert(int[] xs, int salt) {
+        List<Integer> sorted = new ArrayList<>();
+        for (int i = 0; i < SORTED; i++) {
+            int item = (xs[i] * 7 + salt + i) % 10000;
+            int at = Collections.binarySearch(sorted, item);
+            sorted.add(at < 0 ? -at - 1 : at, item);
+        }
+        return sorted.get(0) + sorted.get(SORTED / 2) * 3 + sorted.get(salt % SORTED) * 7
+            + sorted.get(SORTED - 1) * 11;
+    }
+
+    static int drain(int[] xs, int salt) {
+        List<Integer> queue = Arrays.stream(xs, salt, salt + QUEUE).boxed()
+            .collect(Collectors.toCollection(ArrayList::new));
+        int acc = 0;
+        for (int i = 0; i < QUEUE; i++) {
+            int item = queue.remove(0);
+            acc = (acc + item * (i % 7 + 1)) % 1000003;
+        }
+        return acc;
+    }
+
     public static void main(String[] args) {
         int[][] shorts = new int[SHORTS][];
         for (int g = 0; g < SHORTS; g++) {
@@ -490,6 +580,25 @@ public class lists {
             check = mix(check, searchProducts(productsByPrice, salt));
             check = mix(check, byCategory(products, salt));
             check = mix(check, labels(productsByPrice, salt));
+        }
+
+        List<List<Integer>> shortNumbers = Arrays.stream(shorts)
+            .map(xs -> Arrays.stream(xs).boxed().toList())
+            .toList();
+        List<List<String>> shortWords = new ArrayList<>(SHORTS);
+        for (int g = 0; g < SHORTS; g++) {
+            shortWords.add(new ArrayList<>(words.subList(g, g + 8 + g % 9)));
+        }
+        for (int r = 0; r < EDIT_REPS; r++) {
+            int salt = draw(1000);
+
+            for (int[] xs : shorts) check = mix(check, brackets(xs, salt));
+            check = mix(check, undo(numbers, salt));
+            for (List<Integer> xs : shortNumbers) check = mix(check, editNumbers(xs, salt));
+            for (List<String> ws : shortWords) check = mix(check, editWords(ws, salt));
+            for (List<Particle> rows : shortParticles) check = mix(check, editParticles(rows, salt));
+            check = mix(check, sortedInsert(numbers, salt));
+            check = mix(check, drain(numbers, salt));
         }
 
         System.out.println("RESULT=" + check);

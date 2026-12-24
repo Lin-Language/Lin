@@ -1634,7 +1634,7 @@ pub(crate) unsafe fn fits(value: &crate::tagged::TaggedVal, desc: *const u8) -> 
 /// A copy of `value` with its whole floats made the integers the type of `desc` wants, for a value
 /// that [`fits`] only by that conversion. The walk is the decoder's under a map, which reaches every
 /// part.
-/// The error names the part that is not of the type. [`end_conversion`] closes the store it is part of.
+/// The error names the part that is not of the type. [`EndConversion`] closes the store it is part of.
 pub(crate) unsafe fn with_whole_floats_converted(
     value: &crate::tagged::TaggedVal,
     desc: *const u8,
@@ -1672,10 +1672,14 @@ thread_local! {
 
 /// Forget the copies of the store that has just ended. A store that converted nothing pays only for the
 /// test.
-#[inline(always)]
-pub(crate) fn end_conversion() {
-    if SCOPE_STATE.get() != NO_SCOPE {
-        forget_copies();
+pub(crate) struct EndConversion;
+
+impl Drop for EndConversion {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if SCOPE_STATE.get() != NO_SCOPE {
+            forget_copies();
+        }
     }
 }
 

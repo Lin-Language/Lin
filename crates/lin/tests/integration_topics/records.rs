@@ -16199,6 +16199,153 @@ main()
     }
 }
 
+#[test]
+fn test_a_literal_only_one_record_can_be_is_shared_wherever_it_is_held() {
+    for (decl, read) in [
+        (r#"val h: [U, Int32] = [{ "n": 9 }, 1]"#, "h[0]"),
+        (r#"val h: U[] = [{ "n": 9 }]"#, "h[0]"),
+        (r#"val h: { "u": U } = { "u": { "n": 9 } }"#, r#"h["u"]"#),
+        (r#"val h: { String: U } = { "u": { "n": 9 } }"#, r#"h["u"]"#),
+        (r#"val h: [[U, Int32], Int32] = [[{ "n": 9 }, 1], 2]"#, "h[0][0]"),
+    ] {
+        for order in ["B | A", "A | B"] {
+            let out = run(&format!(
+                "import {{ print }} from \"std/io\"\ntype A = {{ \"n\": 1 | 2 }}\ntype B = {{ \"n\": Int32 }}\ntype U = {order}\n{decl}\nval v = {read}\nif v != null then\n  match v\n    is B =>\n      val l: B[] = [v]\n      l[0][\"n\"] = 7\n    else => null\n  print(v[\"n\"])\nval again = {read}\nif again != null then print(again[\"n\"])\n"
+            ));
+            assert_eq!(out, vec!["7", "7"], "{decl} {order}");
+        }
+    }
+}
+
+#[test]
+fn test_a_literal_takes_the_types_of_the_record_that_holds_the_other_records_literals() {
+    let out = run(r#"
+import { print } from "std/io"
+type A = { "s": "c" | "d", "n": Int32 }
+type B = { "s": String | Null, "n": Int32 }
+val w: A | B = { "s": "c", "n": 1 }
+if w is B then w["s"] = null
+print(w)
+"#);
+    assert_eq!(out, vec![r#"{"s": null, "n": 1}"#]);
+}
+
+/// A name bound to `null` holds its declared type: a read through it finds a container the ownership pass knows.
+const READS_THROUGH_A_NULL_NAME: &str = r##"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+import { at } from "std/array"
+type S = { "s": String }
+type L = { "sub": S | Null, "items": S[] | Null, "m": { String: S } | Null }
+type Node = { "name": String, "next": Node | Null }
+type Tree = { "t": "leaf", "v": String } | { "t": "node", "l": Tree, "r": Tree }
+
+val top: L | Null = null
+var held: L | Null = null
+
+val returned = (): L | Null => null
+
+val tail = (n: Int32): S | Null =>
+  val l: L | Null = null
+  if n == 0 then
+    return l["sub"]
+  else
+    return tail(n - 1)
+
+val main = (): Null =>
+  val l: L | Null = null
+  var v: L | Null = null
+  print(top["sub"])
+  print(held["sub"])
+  print(l["sub"])
+  print(v["sub"])
+  print(l["sub"]["s"])
+  print(l["items"])
+  print(l["m"])
+  val s = l["sub"] ?? { "s": "d" }
+  print(s["s"])
+  val alias = l
+  print(alias["sub"])
+  print(returned()["sub"])
+  print(tail(3))
+  range(0, 2).for(i => print(l["sub"]))
+  print(range(0, 3).reduce(l, (acc, i) => acc)["sub"])
+  val xs: L[] = []
+  print(xs.at(0)["sub"]["s"])
+  val node: Node | Null = null
+  print(node["next"]["next"]["name"])
+  val tree: Tree | Null = null
+  print(tree["t"])
+  v = { "sub": { "s": "v" }, "items": [{ "s": "i" }], "m": null }
+  print(v["items"])
+  v = null
+  print(v["sub"])
+  return null
+
+main()
+"##;
+
+#[test]
+fn test_reading_a_field_through_a_name_bound_to_null() {
+    let mut expected = vec!["null"; 7];
+    expected.push("d");
+    expected.extend(vec!["null"; 9]);
+    expected.extend([r#"[{"s": "i"}]"#, "null"]);
+    assert_eq!(run_rc_exact(READS_THROUGH_A_NULL_NAME), expected);
+    for env in [&[][..], &[("LIN_VERIFY_IMMUT", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(READS_THROUGH_A_NULL_NAME, None, true, true, true, env) {
+            assert_eq!(out, expected);
+        }
+    }
+}
+
+#[test]
+fn test_a_key_outside_its_literal_type_faults_where_the_record_has_no_null_to_give() {
+    for (record, key, bad) in [
+        (r#"{ "a": Int64, "b": Int64 }"#, r#""a" | "b""#, r#""z""#),
+        (r#"{ "a": String, "b": String }"#, r#""a" | "b""#, r#""z""#),
+        (r#"{ "0": String, "1": String }"#, "0 | 1", "9"),
+        (r#"{ "0": Int64, "1": Int64 }"#, "0 | 1", "-1"),
+    ] {
+        let number = !key.starts_with('"');
+        let (first, value) = (if number { "0" } else { r#""a""# }, if record.contains("Int64") { "1" } else { r#""x""# });
+        let names = if number { [r#""0""#, r#""1""#] } else { [r#""a""#, r#""b""#] };
+        let err = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\ntype U = {key}\ntype M = {record}\ntype D = {{ \"k\": U }}\nval m: M = {{ {}: {value}, {}: {value} }}\nval d: D = {{ \"k\": {first} }}\nval any = (v: AnyVal): AnyVal => v\nany(d)[\"k\"] = {bad}\nprint(m[d[\"k\"]])\n",
+            names[0], names[1]
+        ));
+        assert!(err.contains("the key is not of its type"), "{record} {key}: {err}");
+    }
+}
+
+#[test]
+fn test_a_missing_string_key_of_a_record_stays_null() {
+    for (field, value) in [
+        ("AnyVal", "1"),
+        ("AnyVal | String", r#""s""#),
+        ("Int32", "1"),
+        ("Int32 | Null", "1"),
+        ("Boolean", "true"),
+        ("String", r#""s""#),
+        ("Int32[]", "[1]"),
+        (r#"{ "n": Int32 }"#, r#"{ "n": 1 }"#),
+    ] {
+        let out = run(&format!(
+            "import {{ print }} from \"std/io\"\ntype R = {{ \"a\": {field} }}\nval key = (s: String): String => s\nval r: R = {{ \"a\": {value} }}\nval read = (o: R, j: String): AnyVal => o[j]\nval k = key(\"nope\")\nprint(r[k])\nprint(read(r, k))\nif r[k] == null then print(\"none\") else print(\"some\")\nval d: {field} = {value}\nprint((r[k] ?? d) == d)\n"
+        ));
+        assert_eq!(out, vec!["null", "null", "none", "true"], "{field}");
+    }
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "a": Int32 }
+val key = (s: String): String => s
+val m: AnyVal = { "a": 1 }
+if m is R then
+  print(m[key("nope")])
+  print(m[key("nope")] ?? 5)
+"#);
+    assert_eq!(out, vec!["null", "5"]);
+}
+
 /// #1355: a packed record list written through `AnyVal` into a list whose element type is not a
 /// plain record is held to that type, as one written into a `P[]` is.
 #[test]
@@ -16292,4 +16439,30 @@ val get = (x: AnyVal): AnyVal => x["kids"][0]["a"]
 print(get(cyclic))
 "#;
     assert_eq!(run(src), vec!["9", "stored", "7"]);
+}
+
+/// #1311: a store that faults forgets the copies it had made, so a later store in the same thread does
+/// not get the copy of a value that has changed since.
+#[test]
+fn test_a_faulting_store_forgets_its_copies() {
+    let src = r#"import { print } from "std/io"
+import { expect, toBe, test, suite, report } from "std/test"
+type R = { "a": Int32, "kids": R[], "n": Int32 }
+val put = (x: AnyVal, v: AnyVal): Null => x[0] = v
+val peek = (x: AnyVal): AnyVal => x[0]["kids"][0]["a"]
+val m: R[] = [{ "a": 0, "kids": [], "n": 0 }]
+val child: AnyVal = { "a": 4.0, "kids": [], "n": 0 }
+val faulting = test("faults after converting the shared child", () =>
+  put(m, { "a": 1, "kids": [child], "n": "x" })
+  return [expect(1).toBe(1)])
+val after = test("stores the changed child", () =>
+  child["a"] = 5.0
+  put(m, { "a": 1, "kids": [child], "n": 0 })
+  print("read ${peek(m)}")
+  return [expect(1).toBe(1)])
+val failed = suite("stores", [faulting, after]).report()
+print("failed ${failed}")
+"#;
+    let out = run(src);
+    assert!(out.iter().any(|l| l == "read 5") && out.iter().any(|l| l == "failed 1"), "{out:?}");
 }

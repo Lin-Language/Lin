@@ -1,20 +1,23 @@
 // lists.lin — everyday list and iteration operations over numbers, strings and small records:
 // range, map, filter, reduce, flatMap, some/every/find, indexed callbacks, sum/min/max,
 // take/drop/slice, concat, reverse, zip, sliding, chunk, unique, sortBy, indexOf and join,
-// on many short lists (8 to 16 items) and medium ones (1,000 to 5,000).
+// on many short lists (8 to 16 items) and medium ones (1,000 to 5,000); and in-place edits:
+// lists used as stacks (push, pop), removing and inserting by index, inserting into a sorted
+// list, and taking items off the front.
 //
 // A Park-Miller MINSTD generator (seed 4321) builds the stored lists once. Each repetition
 // draws a salt that every operation depends on, and every result is folded into a modular
 // checksum. Prints exactly one stdout line "RESULT=<int>".
 //
 // Parameters (identical across all languages): REPS=570, SHORTS=1000, NUMBERS=5000,
-// WORDS=2000, ROUNDS=88, PARTICLES=50000, PRODUCTS=20000, SHORT_RECORDS=1000.
+// WORDS=2000, ROUNDS=88, PARTICLES=50000, PRODUCTS=20000, SHORT_RECORDS=1000,
+// EDIT_REPS=100, EDITS=4, SORTED=1000, QUEUE=3000.
 import { print } from "std/io"
 import { toString, join, contains, startsWith, charCode } from "std/string"
 import { toInt32 } from "std/number"
 import { values } from "std/object"
 import { range, map, filter, reduce, flatMap, some, every, find, for, take, drop, sliding, concat } from "std/iter"
-import { push, length, slice, sum, min, max, reverse, zip, chunk, unique, sortBy, indexOf, minBy, maxBy, groupBy } from "std/array"
+import { push, length, slice, sum, min, max, reverse, zip, chunk, unique, sortBy, indexOf, minBy, maxBy, groupBy, pop, removeAt, insertAt, lowerBound } from "std/array"
 
 val REPS = 570
 val SHORTS = 1000
@@ -24,6 +27,10 @@ val ROUNDS = 88
 val PARTICLES = 50000
 val PRODUCTS = 20000
 val SHORT_RECORDS = 1000
+val EDIT_REPS = 100
+val EDITS = 4
+val SORTED = 1000
+val QUEUE = 3000
 
 // Particle holds only numbers and a boolean; Product also holds strings.
 type Particle = { "id": Int32, "x": Int32, "y": Int32, "weight": Int32, "score": Int32, "alive": Boolean }
@@ -74,6 +81,7 @@ val products: Product[] = range(0, PRODUCTS).map(i => {
   "stock": draw(100)
 })
 val productsByPrice = products.sortBy(p => p["price"] * 100000 + p["id"])
+val shortWords = range(0, SHORTS).map(g => words.slice(g, g + 8 + g % 9))
 
 // Short lists
 
@@ -372,6 +380,89 @@ val labels = (rows: Product[], salt: Int32): Int32 =>
     .join(";")
   return length(text) * 100 + text.charCode(salt % length(text))
 
+// Stacks, edits by index and queues
+
+val brackets = (xs: Int32[], salt: Int32): Int32 =>
+  val open: Int32[] = []
+  var matched = 0
+  var unmatched = 0
+  xs.for(x =>
+    val token = (x + salt) % 6
+    if token < 3 then
+      open.push(token)
+    else if open.pop() == token - 3 then
+      matched = matched + 1
+    else
+      unmatched = unmatched + 1
+  )
+  return matched * 10000 + length(open) * 100 + unmatched
+
+val undo = (xs: Int32[], salt: Int32): Int32 =>
+  val history: Int32[] = []
+  var total = 0
+  xs.for(x =>
+    if (x + salt) % 4 == 0 then
+      val last = history.pop()
+      if last != null then total = total - last
+    else
+      history.push(x)
+      total = total + x
+  )
+  val latest = history.pop()
+  val top = match latest
+    is Null => 0
+    else => latest
+  return (total + top * 7 + length(history)) % 1000003
+
+val editNumbers = (xs: Int32[], salt: Int32): Int32 =>
+  val work = xs.slice(0, length(xs))
+  range(0, EDITS).for(k =>
+    val item = work.removeAt((salt + k * 5) % length(work))
+    if item != null then
+      work.insertAt((salt * 3 + k * 7) % length(work), item + k)
+  )
+  work.removeAt(salt % length(work))
+  return work[0] + work[salt % length(work)] * 3 + work[length(work) / 2] * 7
+
+val editWords = (ws: String[], salt: Int32): Int32 =>
+  val work = ws.slice(0, length(ws))
+  range(0, EDITS).for(k =>
+    val item = work.removeAt((salt + k * 5) % length(work))
+    if item != null then work.insertAt((salt * 3 + k * 7) % length(work), item)
+  )
+  work.removeAt(salt % length(work))
+  val first = work[0].charCode(1)
+  val picked = work[salt % length(work)].charCode(3)
+  val middle = work[length(work) / 2].charCode(5)
+  return first + picked * 128 + middle * 16384
+
+val editParticles = (rows: Particle[], salt: Int32): Int32 =>
+  val work = rows.slice(0, length(rows))
+  range(0, EDITS).for(k =>
+    val item = work.removeAt((salt + k * 5) % length(work))
+    if item != null then work.insertAt((salt * 3 + k * 7) % length(work), item)
+  )
+  work.removeAt(salt % length(work))
+  val at = salt % length(work)
+  return (work[0]["id"] + work[at]["x"] * 3 + work[length(work) / 2]["id"] * 7) % 1000003
+
+val sortedInsert = (xs: Int32[], salt: Int32): Int32 =>
+  val sorted: Int32[] = []
+  range(0, SORTED).for(i =>
+    val item = (xs[i] * 7 + salt + i) % 10000
+    sorted.insertAt(sorted.lowerBound(item, (a, b) => a - b), item)
+  )
+  return sorted[0] + sorted[SORTED / 2] * 3 + sorted[salt % SORTED] * 7 + sorted[SORTED - 1] * 11
+
+val drain = (xs: Int32[], salt: Int32): Int32 =>
+  val queue = xs.slice(salt, salt + QUEUE)
+  return range(0, QUEUE).reduce(0, (acc, i) =>
+    val item = queue.removeAt(0)
+    return match item
+      is Null => acc
+      else => (acc + item * (i % 7 + 1)) % 1000003
+  )
+
 val foldShorts = (lists: Int32[][], salt: Int32, h0: Int64, f: (Int32[], Int32) => Int32): Int64 =>
   lists.reduce(h0, (h, xs) => mix(h, f(xs, salt)))
 
@@ -435,6 +526,18 @@ range(0, ROUNDS).for(_ =>
   check = mix(check, searchProducts(productsByPrice, salt))
   check = mix(check, byCategory(products, salt))
   check = mix(check, labels(productsByPrice, salt))
+)
+
+range(0, EDIT_REPS).for(_ =>
+  val salt = draw(1000)
+
+  check = foldShorts(shorts, salt, check, brackets)
+  check = mix(check, undo(numbers, salt))
+  check = foldShorts(shorts, salt, check, editNumbers)
+  check = shortWords.reduce(check, (h, ws) => mix(h, editWords(ws, salt)))
+  check = shortParticles.reduce(check, (h, rows) => mix(h, editParticles(rows, salt)))
+  check = mix(check, sortedInsert(numbers, salt))
+  check = mix(check, drain(numbers, salt))
 )
 
 print("RESULT=${toString(check)}")
