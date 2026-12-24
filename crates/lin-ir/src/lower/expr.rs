@@ -275,6 +275,32 @@ pub(crate) fn try_lower_sum_disc_read(
     Some(result_dst)
 }
 
+/// Whether some value a `field` slot holds, other than `null`, could be a `result`.
+fn shares_a_shape(result: &Type, field: &Type) -> bool {
+    fn holds(result: &Type, value: &Type) -> bool {
+        match (result, value) {
+            (Type::Union(members), _) => members.iter().any(|m| holds(m, value)),
+            (Type::Map { value: held, .. }, Type::Object { fields, .. }) => {
+                fields.values().all(|f| holds(held, f))
+            }
+            (_, Type::Union(members)) => members.iter().any(|m| holds(result, m)),
+            (Type::Object { fields: want, .. }, Type::Object { fields, .. }) => {
+                want.len() == fields.len()
+                    && want.iter().all(|(k, w)| fields.get(k).is_some_and(|f| holds(w, f)))
+            }
+            (Type::Array(want), Type::Array(element)) => holds(want, element),
+            _ => value.may_overlap(result) || (value.is_numeric() && result.is_numeric()),
+        }
+    }
+    match field {
+        Type::Union(members) => {
+            let mut values = members.iter().filter(|m| !matches!(m, Type::Null)).peekable();
+            values.peek().is_none() || values.any(|m| holds(result, m))
+        }
+        _ => holds(result, field),
+    }
+}
+
 /// PERFORMANCE.md § Nullable record fields in sums (issue #87 stage 3): read `object["name"]` straight off a `*SumNode` receiver that the
 /// borrowed narrowed-slot fast path does not serve — an un-narrowed sum or `S | Null` value (a
 /// param, a call result, a map read), a sub-union-narrowed local, or a narrowed top-level `val`
@@ -454,7 +480,13 @@ pub(crate) fn try_lower_sum_field_read(
             obj_ty: fobj_ty,
             result_ty: fty.clone(),
         });
-        let out = if borrowed {
+        let out = if !shares_a_shape(result_type, &fty) {
+            // Narrowing leaves the receiver typed as the sum, so this arm may be one it ruled out,
+            // with no conversion between the two types: go through the dynamic form.
+            let any = Type::TypeVar(u32::MAX);
+            let boxed = coerce_to_slot_type(v, &fty, &any, builder);
+            coerce_to_slot_type(boxed, &any, result_type, builder)
+        } else if borrowed {
             coerce_to_slot_type(v, &fty, result_type, builder)
         } else if packed_ptr(&fty) && !type_repr_differs(&fty, result_type) {
             // The same pointer in the result: take the arm's own reference.

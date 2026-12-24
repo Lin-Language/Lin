@@ -2645,7 +2645,7 @@ impl<'ctx> Codegen<'ctx> {
     /// The borrowed `*SumNode` in the recursive child slot `field` of a node holding the variant
     /// with `variant_payload`. Variants lay their fields out independently, so the offset is that
     /// variant's own.
-    fn sumnode_child_load(
+    pub(crate) fn sumnode_child_load(
         &mut self,
         node: BasicValueEnum<'ctx>,
         field: &str,
