@@ -3752,22 +3752,20 @@ impl CsvAssembler {
     }
 }
 
-/// Build a boxed `String[]` (TAG_ARRAY of TAG_STR) from a record's byte-vector fields. Each field
-/// becomes a fresh LinString that the array owns (push_tagged copies the stack TaggedVal inline and
-/// takes ownership of the inner value — the io.rs/fs.rs idiom, no box shell to free).
+/// Build a boxed `String[]` (TAG_ARRAY of TAG_STR) from a record's fields, sized to them and
+/// written slot by slot: the list is new, so none of what a push tests can hold of it.
 unsafe fn record_to_string_array(asm: &CsvAssembler, record: std::ops::Range<usize>) -> *mut u8 {
-    use crate::array::{lin_array_alloc, lin_array_push_tagged};
-    use crate::string::lin_string_from_bytes;
-    use crate::tagged::{alloc_tagged, TAG_ARRAY, TAG_STR};
-    let arr = lin_array_alloc(record.len().max(1) as u64);
-    for i in record {
-        let f = asm.field(i);
-        let s = lin_string_from_bytes(f.as_ptr(), f.len() as u32);
-        let mut tv: TaggedVal = std::mem::zeroed();
-        tv.tag = TAG_STR;
-        tv.payload = s as u64;
-        lin_array_push_tagged(arr, &tv as *const TaggedVal as *const u8);
+    use crate::tagged::{alloc_tagged, TaggedVal, TAG_ARRAY, TAG_STR};
+    let len = record.len();
+    let arr = crate::array::lin_array_alloc(len as u64);
+    let slots = (*arr).data as *mut TaggedVal;
+    for (at, i) in record.enumerate() {
+        let mut value: TaggedVal = std::mem::zeroed();
+        value.tag = TAG_STR;
+        value.payload = crate::string::text_string(asm.field(i)) as u64;
+        slots.add(at).write(value);
     }
+    (*arr).len = len as u64;
     alloc_tagged(TAG_ARRAY, arr as u64)
 }
 

@@ -2141,3 +2141,58 @@ print(t)
     );
     run_asan_case(src, true, true);
 }
+
+/// Empty and one-ASCII-character fields from `split` and `std/csv` `rows` are shared strings, which
+/// must compare, hash, grow and travel as any other.
+#[test]
+fn test_shared_short_fields_behave_as_strings() {
+    let file = TempProject::new("short_fields", &[("in.csv", "a,,\"\",é,1\n,b,\"q\",,xy\n")]);
+    let source = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { split } from "std/string"
+import { rows } from "std/csv"
+import { readStream } from "std/stream"
+import { for, map } from "std/iter"
+import { push, length } from "std/array"
+import { async, await } from "std/async"
+
+var kept: String[][] = []
+readStream("INPUT").rows().for(row => kept.push(row))
+print(toString(kept))
+val first = kept[0]
+first[1] = "changed"
+first.push("z")
+print(toString(kept))
+
+var text = kept[1][1]
+text = "${text}c"
+var empty = kept[1][0]
+empty = "${empty}d"
+print(toString([text, empty, kept[1][1], kept[1][0]]))
+
+var seen: { String: Int32 } = {}
+for(",a,,a".split(","), part => seen[part] = (seen[part] ?? 0) + 1)
+print(toString(seen))
+print(toString("abé".split("")))
+
+val shout = (sent: String[]): Null =>
+  val back = async(() => sent.map(field => "${field}!"))
+  print(toString(await(back)))
+  print(toString(sent))
+
+shout(kept[1])
+"#;
+    assert_eq!(
+        run(&source.replace("INPUT", &file.path("in.csv"))),
+        vec![
+            r#"[["a", "", "", "é", "1"], ["", "b", "q", "", "xy"]]"#,
+            r#"[["a", "changed", "", "é", "1", "z"], ["", "b", "q", "", "xy"]]"#,
+            r#"["bc", "d", "b", ""]"#,
+            r#"{"": 2, "a": 2}"#,
+            r#"["a", "b", "é"]"#,
+            r#"["!", "b!", "q!", "!", "xy!"]"#,
+            r#"["", "b", "q", "", "xy"]"#,
+        ]
+    );
+}

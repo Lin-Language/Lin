@@ -215,6 +215,14 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     super::register_borrowed_val_wrapper(&wrapper);
                     ctx.import_val_slots.insert(b.slot, (wrapper, b.ty.clone()));
                     ctx.import_val_borrowed.insert(b.slot);
+                    if let (Some(end), Type::Function { params, .. }) = (b.alias.last(), &b.ty) {
+                        if super::alias_holds(&b.alias, None, ctx) {
+                            if let Some(path) = &end.module {
+                                let sym = format!("{}_{}", mangle_module_key(path), end.symbol);
+                                ctx.alias_syms.insert(b.slot, (sym, params.clone()));
+                            }
+                        }
+                    }
                 }
             }
         }

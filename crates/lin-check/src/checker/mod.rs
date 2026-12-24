@@ -133,6 +133,8 @@ pub struct Checker {
     /// `(import path, export name)` of imported exports that are values rather than function
     /// declarations (see `ImportSlot::is_value`).
     pub import_value_exports: std::collections::HashSet<(String, String)>,
+    /// The imported values that only name a function (`ModuleSignature::fn_aliases`).
+    pub import_aliases: std::collections::HashMap<(String, String), Vec<crate::fn_alias::Hop>>,
     /// `(import path, export)` pairs whose use from another thread touches the exporting module's
     /// shared mutable state (`TypedModule::shared_state_exports` of the imports).
     pub import_shared_state: std::collections::HashSet<(String, String)>,
@@ -580,6 +582,7 @@ impl Checker {
             import_types: std::collections::HashMap::new(),
             import_overloads: std::collections::HashMap::new(),
             import_value_exports: std::collections::HashSet::new(),
+            import_aliases: std::collections::HashMap::new(),
             import_shared_state: std::collections::HashSet::new(),
             shared_state_exports: std::collections::BTreeSet::new(),
             thread_bound_imports: std::collections::BTreeSet::new(),

@@ -430,6 +430,8 @@ mod chain_order;
 #[path = "integration_topics/fused_endings.rs"] mod fused_endings;
 #[path = "integration_topics/name_clash.rs"]
 mod name_clash;
+#[path = "integration_topics/fn_alias.rs"]
+mod fn_alias;
 
 struct TempProject(PathBuf);
 

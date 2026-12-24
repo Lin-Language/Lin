@@ -1073,6 +1073,21 @@ fn tag_of(identity: &str, root: &Path) -> String {
     Type::module_tag_for(&Type::rel_module_path(identity, root))
 }
 
+/// Files the function aliases `path` exports for its importer, to whom the module's own bindings are
+/// bindings of `path`.
+fn collect_aliases(
+    into: &mut HashMap<(String, String), Vec<lin_check::fn_alias::Hop>>,
+    path: &str,
+    aliases: std::collections::BTreeMap<String, Vec<lin_check::fn_alias::Hop>>,
+) {
+    for (name, mut hops) in aliases {
+        for hop in &mut hops {
+            hop.module.get_or_insert_with(|| path.to_string());
+        }
+        into.insert((path.to_string(), name), hops);
+    }
+}
+
 /// Build an import_types map from already-typed imported modules, then type-check `ast_module`.
 /// Uses `ModuleSignature` for each import — only needs the public name→type map, not the full IR.
 /// On success returns the `TypedModule` together with the checker's non-error diagnostics
@@ -1090,12 +1105,14 @@ fn check_module_with_imports(
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
     let mut import_module_tags: HashMap<String, String> = HashMap::new();
     let mut import_value_exports: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut import_aliases = HashMap::new();
     let mut import_shared_state: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for (path, imp_module) in imported_modules {
         let sig = ModuleSignature::from_module(imp_module);
         for name in &sig.value_exports {
             import_value_exports.insert((path.clone(), name.clone()));
         }
+        collect_aliases(&mut import_aliases, path, sig.fn_aliases);
         for name in &imp_module.shared_state_exports {
             import_shared_state.insert((path.clone(), name.clone()));
         }
@@ -1124,6 +1141,7 @@ fn check_module_with_imports(
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.import_value_exports = import_value_exports;
+    checker.import_aliases = import_aliases;
     checker.import_shared_state = import_shared_state;
     checker.stdlib_export_index = build_stdlib_export_index();
     checker.import_type_decls = import_type_decls;
@@ -1175,6 +1193,7 @@ fn check_module_with_seeded_imports(
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
     let mut import_module_tags: HashMap<String, String> = peer_tags.clone();
     let mut import_value_exports: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
+    let mut import_aliases = HashMap::new();
     let mut import_shared_state: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // Already-resolved (acyclic) imports first.
     for (path, imp_module) in imported_modules {
@@ -1182,6 +1201,7 @@ fn check_module_with_seeded_imports(
         for name in &sig.value_exports {
             import_value_exports.insert((path.clone(), name.clone()));
         }
+        collect_aliases(&mut import_aliases, path, sig.fn_aliases);
         for name in &imp_module.shared_state_exports {
             import_shared_state.insert((path.clone(), name.clone()));
         }
@@ -1221,6 +1241,7 @@ fn check_module_with_seeded_imports(
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.import_value_exports = import_value_exports;
+    checker.import_aliases = import_aliases;
     checker.import_shared_state = import_shared_state;
     checker.stdlib_export_index = build_stdlib_export_index();
     checker.import_type_decls = import_type_decls;
