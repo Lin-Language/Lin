@@ -1834,7 +1834,8 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 let v = self.sealed_field_get(*obj, k, src_fields, fty);
                 self.note_tagged_target_shell(src_fields, k, fty, v, shells);
-                (v, fty.clone(), false)
+                let converted = !Self::field_slot(fty).is_tagged() && Self::list_coercion_is_fresh(&src_fty, fty);
+                (v, fty.clone(), converted)
             }
             // A boxed `TAG_RECORD` whose layout is not statically known: by-name runtime readers.
             FieldSource::ByName { sealed_ptr } => {
