@@ -142,6 +142,12 @@ impl<'ctx> Codegen<'ctx> {
         go(fields, &mut Vec::new())
     }
 
+    /// Whether `fty` is a literal type, or a union of integer literals, held in a slot of the type that
+    /// stores it, so that its row states the values it takes.
+    fn is_literal_slot(fty: &Type) -> bool {
+        matches!(fty, Type::StrLit(_) | Type::IntLit(_)) || (matches!(fty, Type::Union(_)) && fty.int_lit_storage().is_some())
+    }
+
     /// Emit (and cache) the static NAMED full-field descriptor global for a sealed record (PERFORMANCE.md § Representation is determined by the type
     /// Stage 3b mechanism (i)) and return a pointer to it. UNLIKE `sealed_descriptor` (heap-only,
     /// nameless), this lists EVERY field — scalar and heap — with its NAME, struct-relative byte
@@ -155,12 +161,6 @@ impl<'ctx> Codegen<'ctx> {
     /// `nested_named_desc_ptr` is the nested record's NamedDesc (only for `NKIND_SEALED`; NULL else),
     /// making materialize recurse. Cached by the field (name, offset, kind) sequence so identical
     /// record types share one descriptor. Never NULL — a sealed array always carries a named desc.
-    /// Whether `fty` is a literal type, or a union of integer literals, held in a slot of the type that
-    /// stores it, so that its row states the values it takes.
-    fn is_literal_slot(fty: &Type) -> bool {
-        matches!(fty, Type::StrLit(_) | Type::IntLit(_)) || (matches!(fty, Type::Union(_)) && fty.int_lit_storage().is_some())
-    }
-
     pub(crate) fn sealed_named_descriptor(&mut self, fields: &indexmap::IndexMap<String, Type>) -> inkwell::values::PointerValue<'ctx> {
         self.sealed_named_descriptor_of(fields, None)
     }
