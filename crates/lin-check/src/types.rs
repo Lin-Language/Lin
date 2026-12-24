@@ -889,7 +889,7 @@ impl Type {
     }
 
     /// True when `AnyVal` appears anywhere in `self`'s structure.
-    fn mentions_any_val(&self) -> bool {
+    pub(crate) fn mentions_any_val(&self) -> bool {
         match self {
             Type::TypeVar(n) => *n == u32::MAX,
             Type::Array(inner)
@@ -1185,6 +1185,13 @@ impl Type {
         if names.len() == 1 { names.into_iter().next() } else { None }
     }
 
+    /// A 128-bit key for this exact form, including what `PartialEq` ignores.
+    fn fingerprint(&self) -> u128 {
+        let mut f = Fingerprint(0, 1);
+        f.ty(self);
+        (u128::from(f.0) << 64) | u128::from(f.1)
+    }
+
     /// THE Stage-1 sum-type gate. Returns the discriminant key iff `ty` is a `Type::Union` of 2+
     /// variants sharing a distinct `StrLit` discriminant and all other fields are sealed-eligible
     /// or a recursive self-child. Any violation → `None` → boxed union (fail-safe).
@@ -1195,9 +1202,7 @@ impl Type {
             return None;
         }
         let guard_hits = NR_GUARD_HITS.with(|h| h.get());
-        let Ok(key) = bincode::serialize(ty) else {
-            return Type::sum_type_discriminant_uncached(ty);
-        };
+        let key = ty.fingerprint();
         let generation = ALIAS_GENERATION.with(|g| g.get());
         let hit = SUM_DISCRIMINANT_MEMO.with(|m| {
             let mut m = m.borrow_mut();
@@ -2007,6 +2012,29 @@ impl Type {
     /// `Num | Neg | Add`) or a variant with a different payload (`{k:"a", x:Int64, v:Int32}` vs
     /// `{k:"a", v:Int32}`) does not.
     pub fn same_sum_tags(a: &Type, b: &Type) -> bool {
+        Type::same_sum_tags_in(a, b, &mut Vec::new())
+    }
+
+    /// Two recursive children, compared by what they hold. A pair met again is taken to agree.
+    fn same_sum_child(a: &Type, b: &Type, seen: &mut Vec<(Type, Type)>) -> bool {
+        if a == b || seen.iter().any(|(x, y)| x == a && y == b) {
+            return true;
+        }
+        seen.push((a.clone(), b.clone()));
+        let body = |t: &Type| match t {
+            Type::Named(n) => Type::alias_body(n).or_else(|| Type::unique_sum_alias_body(n)),
+            _ => Some(t.clone()),
+        };
+        match (body(a), body(b)) {
+            (Some(x), Some(y)) => x == y || Type::same_sum_tags_in(&x, &y, seen),
+            _ => {
+                debug_assert!(false, "no expansion recorded for an alias: {a} vs {b}");
+                false
+            }
+        }
+    }
+
+    fn same_sum_tags_in(a: &Type, b: &Type, seen: &mut Vec<(Type, Type)>) -> bool {
         let (Some(sa), Some(sb)) = (Type::sum_of(a), Type::sum_of(b)) else { return false };
         let (sa, sb) = (Type::sum_canon(&sa), Type::sum_canon(&sb));
         let (Some(ka), Some(kb)) = (Type::sum_type_discriminant(&sa), Type::sum_type_discriminant(&sb)) else {
@@ -2023,7 +2051,9 @@ impl Type {
         va.iter().zip(vb.iter()).all(|(x, y)| match (x, y) {
             (Type::Object { fields: fx, .. }, Type::Object { fields: fy, .. }) => {
                 fx.len() == fy.len()
-                    && fx.iter().all(|(n, tx)| fy.get(n).is_some_and(|ty| (child(tx) && child(ty)) || tx == ty))
+                    && fx.iter().all(|(n, tx)| {
+                        fy.get(n).is_some_and(|ty| tx == ty || (child(tx) && child(ty) && Type::same_sum_child(tx, ty, seen)))
+                    })
             }
             _ => false,
         })
@@ -2038,9 +2068,9 @@ thread_local! {
     /// Bumped whenever an alias registry changes, so a memoised sum-eligibility answer is only reused
     /// against the registries it was computed under.
     static ALIAS_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// `sum_type_discriminant` answers by the type's exact serialized form (the generation they are valid for, then the map).
+    /// `sum_type_discriminant` answers by the fingerprint of the type's exact form (the generation they are valid for, then the map).
     /// An answer that relied on the recursion guard is not recorded.
-    static SUM_DISCRIMINANT_MEMO: RefCell<(u64, std::collections::HashMap<Vec<u8>, Option<String>>)> = RefCell::new((0, std::collections::HashMap::new()));
+    static SUM_DISCRIMINANT_MEMO: RefCell<(u64, std::collections::HashMap<u128, Option<String>>)> = RefCell::new((0, std::collections::HashMap::new()));
     /// Declared opaque type ids grouped by source name (see `Type::register_opaque_id`).
     static OPAQUE_IDS: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> =
         RefCell::new(std::collections::HashMap::new());
@@ -2208,6 +2238,20 @@ mod layout_tests {
         Type::Object { fields: m, sealed, name: None }
     }
 
+    #[test]
+    fn a_fingerprint_keeps_apart_what_equality_ignores() {
+        let open = rec(&[("ab", Type::Str)], false);
+        let sealed = rec(&[("ab", Type::Str)], true);
+        assert_eq!(open, sealed);
+        assert_ne!(open.fingerprint(), sealed.fingerprint());
+        assert_eq!(open.fingerprint(), open.clone().fingerprint());
+        assert_ne!(open.fingerprint(), rec(&[("a", Type::Str)], false).fingerprint());
+        assert_ne!(
+            Type::Union(vec![Type::StrLit("a".into()), Type::StrLit("b".into())]).fingerprint(),
+            Type::Union(vec![Type::StrLit("ab".into()), Type::StrLit(String::new())]).fingerprint(),
+        );
+    }
+
     fn fields(t: &Type) -> &IndexMap<String, Type> {
         match t {
             Type::Object { fields, .. } => fields,
@@ -2315,6 +2359,140 @@ mod display_tests {
             "(Int32) => String | Null"
         );
         assert_eq!(Type::Array(Box::new(Type::Str)).to_string(), "String[]");
+    }
+}
+
+/// Two multiply-fold lanes over the words of a type.
+struct Fingerprint(u64, u64);
+
+impl Fingerprint {
+    #[inline]
+    fn word(&mut self, x: u64) {
+        let fold = |a: u64, k: u64| {
+            let p = u128::from(a) * u128::from(k);
+            (p as u64) ^ ((p >> 64) as u64)
+        };
+        self.0 = fold(self.0 ^ x, 0x9E37_79B9_7F4A_7C15).wrapping_add(x.rotate_left(32));
+        self.1 = fold(self.1 ^ x, 0xC2B2_AE3D_27D4_EB4F).wrapping_add(x.rotate_left(17));
+    }
+
+    fn text(&mut self, s: &str) {
+        self.word(s.len() as u64);
+        let mut chunks = s.as_bytes().chunks_exact(8);
+        for c in &mut chunks {
+            self.word(u64::from_le_bytes(c.try_into().unwrap()));
+        }
+        let rest = chunks.remainder();
+        if !rest.is_empty() {
+            self.word(rest.iter().fold(0, |w, &b| (w << 8) | u64::from(b)));
+        }
+    }
+
+    fn list(&mut self, types: &[Type]) {
+        self.word(types.len() as u64);
+        for t in types {
+            self.ty(t);
+        }
+    }
+
+    fn name(&mut self, name: &Option<String>) {
+        match name {
+            Some(n) => {
+                self.word(1);
+                self.text(n);
+            }
+            None => self.word(0),
+        }
+    }
+
+    // No arm may use `..`: a new field of `Type` has to be added here.
+    fn ty(&mut self, ty: &Type) {
+        let tag = match ty {
+            Type::Null => 0,
+            Type::Bool => 1,
+            Type::Int8 => 2,
+            Type::Int16 => 3,
+            Type::Int32 => 4,
+            Type::Int64 => 5,
+            Type::UInt8 => 6,
+            Type::UInt16 => 7,
+            Type::UInt32 => 8,
+            Type::UInt64 => 9,
+            Type::Float32 => 10,
+            Type::Float64 => 11,
+            Type::Str => 12,
+            Type::StrLit(_) => 13,
+            Type::IntLit(_) => 14,
+            Type::Array(_) => 15,
+            Type::FixedArray(_) => 16,
+            Type::Object { .. } => 17,
+            Type::Map { .. } => 18,
+            Type::Union(_) => 19,
+            Type::Function { .. } => 20,
+            Type::Iterator(_) => 21,
+            Type::Shared(_) => 22,
+            Type::Stream(_) => 23,
+            Type::Promise(_) => 24,
+            Type::Opaque(_, _) => 25,
+            Type::TypeVar(_) => 26,
+            Type::Never => 27,
+            Type::Named(_) => 28,
+        };
+        self.word(tag);
+        match ty {
+            Type::Null
+            | Type::Bool
+            | Type::Int8
+            | Type::Int16
+            | Type::Int32
+            | Type::Int64
+            | Type::UInt8
+            | Type::UInt16
+            | Type::UInt32
+            | Type::UInt64
+            | Type::Float32
+            | Type::Float64
+            | Type::Str
+            | Type::Never => {}
+            Type::StrLit(s) | Type::Named(s) => self.text(s),
+            Type::IntLit(v) => self.word(*v as u64),
+            Type::TypeVar(v) => self.word(u64::from(*v)),
+            Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => self.ty(t),
+            Type::FixedArray(ts) | Type::Union(ts) => self.list(ts),
+            Type::Opaque(n, ts) => {
+                self.text(n);
+                self.list(ts);
+            }
+            Type::Object { fields, sealed, name } => {
+                self.word(u64::from(*sealed));
+                self.name(name);
+                self.word(fields.len() as u64);
+                for (k, t) in fields {
+                    self.text(k);
+                    self.ty(t);
+                }
+            }
+            Type::Map { key, value, name } => {
+                self.name(name);
+                self.ty(key);
+                self.ty(value);
+            }
+            Type::Function { params, ret, required, lset, opaque } => {
+                self.list(params);
+                self.ty(ret);
+                self.word(*required as u64);
+                self.word(u64::from(*opaque));
+                match lset {
+                    LambdaSet::Top => self.word(0),
+                    LambdaSet::Known(ids) => {
+                        self.word(1 + ids.len() as u64);
+                        for id in ids {
+                            self.word(u64::from(*id));
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 

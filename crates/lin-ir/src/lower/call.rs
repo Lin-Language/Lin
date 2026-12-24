@@ -464,6 +464,15 @@ pub(crate) fn lower_call(
                 .enumerate()
                 .map(|(i, a)| {
                     let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
+                    // A parameter the callee itself types by a recursive record's name (a generic
+                    // specialization) takes a box; a written-out record enters one that shares it.
+                    if let Some(named) = ctx.global_fn_params.get(slot).and_then(|d| d.get(i)) {
+                        if crate::lower::conv::boxes_into_name(&a.ty(), named) {
+                            let boxed = builder.alloc_temp(named.clone());
+                            builder.emit(Instruction::Coerce { dst: boxed, src: arg, from_ty: a.ty(), to_ty: named.clone() });
+                            return boxed;
+                        }
+                    }
                     // D3b: cross-module monomorphized spec (e.g. push$Obj_type_String) receiving a
                     // wider unsealed boxed-object arg — project into a fresh narrower copy so the
                     // extra fields are not visible inside the callee or through the stored element.
@@ -566,7 +575,11 @@ pub(crate) fn lower_call(
             }
         }
     }
-    let fn_temp = lower_expr(func, builder, ctx);
+    // As above: only a function's call of itself is a jump.
+    let own = matches!(func, TypedExpr::LocalGet { slot, .. }
+        if builder.self_call.as_ref().is_some_and(|sc| sc.slot == *slot) && !builder.slots.contains_key(slot));
+    // A jump has no callee to evaluate.
+    let fn_temp = (!(is_tail && own)).then(|| lower_expr(func, builder, ctx));
     // Box concrete args to AnyVal/union params (a Function-typed argument is only borrowed), matching the
     // closure's declared parameter types — exactly as the named/imported call paths above.
     // Without this, e.g. an Array passed to an `AnyVal` closure param reaches the callee as a
@@ -626,9 +639,6 @@ pub(crate) fn lower_call(
         })
         .collect();
 
-    // As above: only a function's call of itself is a jump.
-    let own = matches!(func, TypedExpr::LocalGet { slot, .. }
-        if builder.self_call.as_ref().is_some_and(|sc| sc.slot == *slot) && !builder.slots.contains_key(slot));
     if is_tail && own {
         // `rc_insert` releases the per-iteration temps on the live block before the jump; an
         // owned arg's +1 moves into the param slot.
@@ -641,7 +651,7 @@ pub(crate) fn lower_call(
         return builder.alloc_temp(result_type.clone());
     }
 
-    emit_closure_call(fn_temp, lowered_args, result_type, builder)
+    emit_closure_call(fn_temp.expect("a call that is not a jump"), lowered_args, result_type, builder)
 }
 
 pub(crate) fn lower_intrinsic_call(

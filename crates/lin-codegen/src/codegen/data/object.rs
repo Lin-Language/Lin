@@ -758,7 +758,9 @@ impl<'ctx> Codegen<'ctx> {
         // restride, `to_map`, nullable-record project) already returns a fresh +1.
         let coerce_borrowed = repr_change
             && matches!(lin_ir::conv_convert(val_ty, fld_ty), Some(p) if p.result == lin_ir::Ownership::Borrowed);
-        let owned = (how.owned || repr_change) && !coerce_borrowed;
+        // A change of type that left the pointer alone made nothing new to own.
+        let converted = repr_change && stored != val;
+        let owned = (how.owned || converted) && !coerce_borrowed;
         if !owned && stored.is_pointer_value() {
             self.emit_rc_retain_inline(stored.into_pointer_value());
         }
@@ -1747,16 +1749,6 @@ impl<'ctx> Codegen<'ctx> {
                 // A numeric field that differs in WIDTH/KIND between the two layouts is read at the
                 // SOURCE type, then converted.
                 let src_fty = src_fields.get(k).cloned().unwrap_or_else(|| fty.clone());
-                if let Some(graph) = lin_ir::map_copy::map_record_copy(&src_fty, fty) {
-                    let ptr_ty = self.context.ptr_type(AddressSpace::default());
-                    let value = self.sealed_field_get(*obj, k, src_fields, &src_fty);
-                    let node = self.map_copy_nodes(&graph);
-                    let name = if Self::is_union_type(&src_fty) { "lin_record_copy_boxed" } else { "lin_record_copy_map" };
-                    let copy = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                    let copied = self.builder.call(copy, &[value.into(), node.into()], "sproj_copy")
-                        .try_as_basic_value().unwrap_basic();
-                    return (copied, fty.clone(), true);
-                }
                 if src_fty.is_numeric() && fty.is_numeric() && src_fty != *fty {
                     let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
                     let v = self.compile_numeric_convert(raw, &src_fty, fty);
@@ -1828,6 +1820,30 @@ impl<'ctx> Codegen<'ctx> {
                     let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                     if let Some(v) = self.reproject_nullable_record(raw, &src_fty, fty, llvm_fn) {
                         return (v, fty.clone(), true);
+                    }
+                }
+                if Self::field_slot(&src_fty) == FieldSlot::Ptr(PtrSlot::SumNode) {
+                    let nullable = Self::nullable_sum_type(fty);
+                    // A sum node read into its own nullable type is the same pointer, borrowed.
+                    if nullable.as_ref().is_some_and(|s| Type::same_sum_tags(&src_fty, s)) {
+                        let node = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                        return (node, fty.clone(), false);
+                    }
+                    // Into a sum laid out differently: a node of its own.
+                    let target = nullable.clone().or_else(|| Self::is_sum_type(fty).then(|| fty.clone()));
+                    if let Some(target) = target.filter(|t| !Type::same_sum_tags(&src_fty, t)) {
+                        let node = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                        let map = self.sumnode_materialize_to_object(node, &src_fty, llvm_fn);
+                        let boxed = self.box_map_of(map);
+                        let copy = self.sumnode_project_from_boxed(boxed, &any, &target, llvm_fn);
+                        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                        if !Self::field_slot(fty).is_tagged() {
+                            return (copy, fty.clone(), true);
+                        }
+                        let tagged = self.box_nullable_sumnode(copy.into_pointer_value(), &target, llvm_fn);
+                        self.emit_release(copy, &target);
+                        return (tagged, any, true);
                     }
                 }
                 // A nullable record is held as a raw pointer, which a union slot cannot take as it is.

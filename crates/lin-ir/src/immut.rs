@@ -229,52 +229,116 @@ fn named_sum(n: &str) -> Option<Type> {
 
 /// A canonical string for a whole type: equal for two types whose values the analysis treats alike.
 pub fn ty_key(ty: &Type, rk: RecordKey) -> String {
-    let list = |ts: &[Type]| ts.iter().map(|t| ty_key(t, rk)).collect::<Vec<_>>();
+    let mut out = String::new();
+    write_key(ty, rk, &mut out);
+    out
+}
+
+fn write_list(ts: &[Type], separator: char, rk: RecordKey, out: &mut String) {
+    for (i, t) in ts.iter().enumerate() {
+        if i > 0 {
+            out.push(separator);
+        }
+        write_key(t, rk, out);
+    }
+}
+
+fn write_wrapped(open: &str, inner: &Type, close: char, rk: RecordKey, out: &mut String) {
+    out.push_str(open);
+    write_key(inner, rk, out);
+    out.push(close);
+}
+
+/// Appends [`ty_key`] of `ty` to `out`.
+fn write_key(ty: &Type, rk: RecordKey, out: &mut String) {
+    use std::fmt::Write;
     match ty {
-        Type::Null => "Null".into(),
-        Type::Never => "Never".into(),
-        Type::StrLit(s) => format!("'{s}'"),
-        Type::IntLit(i) => format!("#{i}"),
+        Type::Null => out.push_str("Null"),
+        Type::Never => out.push_str("Never"),
+        Type::StrLit(s) => {
+            out.push('\'');
+            out.push_str(s);
+            out.push('\'');
+        }
+        Type::IntLit(i) => write!(out, "#{i}").unwrap(),
         Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32
-        | Type::UInt64 | Type::Float32 | Type::Float64 | Type::Str => format!("{ty}"),
-        Type::Array(e) => format!("[{}]", ty_key(e, rk)),
-        Type::FixedArray(es) => format!("[{}]", list(es).join(";")),
+        | Type::UInt64 | Type::Float32 | Type::Float64 | Type::Str => write!(out, "{ty}").unwrap(),
+        Type::Array(e) => write_wrapped("[", e, ']', rk, out),
+        Type::FixedArray(es) => {
+            out.push('[');
+            write_list(es, ';', rk, out);
+            out.push(']');
+        }
         Type::Object { fields, .. } => {
             if Type::sealed_fields(ty).is_some() {
-                record_node_key(&rk(fields))
+                out.push_str(&record_node_key(&rk(fields)));
             } else {
-                let parts: Vec<String> = fields.iter().map(|(k, t)| format!("{k}:{}", ty_key(t, rk))).collect();
-                format!("O{{{}}}", parts.join(","))
+                out.push_str("O{");
+                for (i, (k, t)) in fields.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(k);
+                    out.push(':');
+                    write_key(t, rk, out);
+                }
+                out.push('}');
             }
         }
-        Type::Map { key, value, .. } => format!("M{{{}:{}}}", ty_key(key, rk), ty_key(value, rk)),
+        Type::Map { key, value, .. } => {
+            out.push_str("M{");
+            write_key(key, rk, out);
+            out.push(':');
+            write_key(value, rk, out);
+            out.push('}');
+        }
         Type::Union(ms) => {
             if Type::sum_type_eligible(ty) {
-                return sum_key(ty, rk);
+                out.push_str(&sum_key(ty, rk));
+                return;
             }
-            let mut parts = list(ms);
+            let mut parts: Vec<String> = ms.iter().map(|t| ty_key(t, rk)).collect();
             parts.sort();
             parts.dedup();
-            format!("({})", parts.join("|"))
+            out.push('(');
+            out.push_str(&parts.join("|"));
+            out.push(')');
         }
         Type::Function { params, ret, .. } => {
             if ty.is_opaque_function() {
-                return "Fn".into();
+                out.push_str("Fn");
+                return;
             }
-            format!("fn({})->{}", list(params).join(","), ty_key(ret, rk))
+            out.push_str("fn(");
+            write_list(params, ',', rk, out);
+            out.push_str(")->");
+            write_key(ret, rk, out);
         }
-        Type::Iterator(e) => format!("It<{}>", ty_key(e, rk)),
-        Type::Shared(e) => format!("Sh<{}>", ty_key(e, rk)),
-        Type::Stream(e) => format!("St<{}>", ty_key(e, rk)),
-        Type::Promise(e) => format!("Pr<{}>", ty_key(e, rk)),
-        Type::Opaque(n, xs) => format!("Op:{n}<{}>", list(xs).join(",")),
+        Type::Iterator(e) => write_wrapped("It<", e, '>', rk, out),
+        Type::Shared(e) => write_wrapped("Sh<", e, '>', rk, out),
+        Type::Stream(e) => write_wrapped("St<", e, '>', rk, out),
+        Type::Promise(e) => write_wrapped("Pr<", e, '>', rk, out),
+        Type::Opaque(n, xs) => {
+            out.push_str("Op:");
+            out.push_str(n);
+            out.push('<');
+            write_list(xs, ',', rk, out);
+            out.push('>');
+        }
         Type::TypeVar(n) => {
-            if *n == u32::MAX { "Any".into() } else { format!("?{n}") }
+            if *n == u32::MAX {
+                out.push_str("Any");
+            } else {
+                write!(out, "?{n}").unwrap();
+            }
         }
         // A recursive record's own reference: the name stands for the record, so the key stays finite.
         Type::Named(n) => match named_record(n) {
-            Some(f) => record_node_key(&rk(&f)),
-            None => format!("@{n}"),
+            Some(f) => out.push_str(&record_node_key(&rk(&f))),
+            None => {
+                out.push('@');
+                out.push_str(n);
+            }
         },
     }
 }
@@ -901,6 +965,31 @@ struct TRef {
     f: usize,
     t: u32,
     ty: Type,
+}
+
+/// Records hold exactly their own fields, so two record types can describe one object only when they name
+/// the same fields and no field is of a different machine type in each.
+fn may_be_one_object(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
+    a.len() == b.len()
+        && a.iter().all(|(k, x)| {
+            b.get(k).is_some_and(|y| match (machine_type(x), machine_type(y)) {
+                (Some(x), Some(y)) => x == y,
+                _ => true,
+            })
+        })
+}
+
+/// The kind of value a field of type `ty` holds, where the type alone settles it. An integer literal does
+/// not: it is stored as whichever integer type the slot declares.
+fn machine_type(ty: &Type) -> Option<std::mem::Discriminant<Type>> {
+    let ty = match ty {
+        Type::StrLit(_) => &Type::Str,
+        Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32
+        | Type::UInt64 | Type::Float32 | Type::Float64 | Type::Str | Type::Array(_) | Type::Object { .. } => ty,
+        Type::FixedArray(_) => return machine_type(&Type::Array(Box::new(Type::Null))),
+        _ => return None,
+    };
+    Some(std::mem::discriminant(ty))
 }
 
 fn is_dyn_ty(ty: &Type) -> bool {
@@ -1726,6 +1815,27 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
         for l in held {
             let r = st.find(l);
             class_taint.entry(r).or_insert(Taint { reason, site: site.clone(), via: via.clone() });
+        }
+    }
+    // A record's static type does not fix the layout of the object behind it: a literal keeps its own narrower
+    // layout in a wider slot, and a recursive record is spelled by name or by body. A write through one reaches
+    // every record layout that could describe the same object.
+    let written: Vec<(IndexMap<String, Type>, Taint)> = (0..st.layouts.len())
+        .filter_map(|l| {
+            let r = st.find(l);
+            let t = class_taint.get(&r)?;
+            State::fields_of(&st.layouts[l].ty).map(|f| (f, t.clone()))
+        })
+        .collect();
+    for l in 0..st.layouts.len() {
+        let r = st.find(l);
+        if class_taint.contains_key(&r) {
+            continue;
+        }
+        let Some(fields) = State::fields_of(&st.layouts[l].ty) else { continue };
+        if let Some((_, t)) = written.iter().find(|(w, _)| may_be_one_object(w, &fields)) {
+            let via = "may be the object written under another type".to_string();
+            class_taint.insert(r, Taint { via, ..t.clone() });
         }
     }
     let dyn_held: HashSet<usize> = st.boxes[DYN].contents.clone();

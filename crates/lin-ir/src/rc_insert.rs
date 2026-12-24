@@ -2249,6 +2249,23 @@ pub(crate) fn all_args_scalar_or_str(types: &HashMap<Temp, Type>, args: &[Temp])
 /// `lin_strbuf_finish`) or acts on a raw handle passed as an integer (`lin_ffi_poke_*`, `lin_ffi_free`) takes only
 /// scalars and strings too, and still mutates or frees.
 const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
+    "lin_to_int32",
+    "lin_to_float64",
+    "lin_to_float32",
+    "lin_to_uint8",
+    "lin_to_int8",
+    "lin_to_uint16",
+    "lin_to_int16",
+    "lin_to_uint32",
+    "lin_to_int64",
+    "lin_to_uint64",
+    "lin_narrow_uint8",
+    "lin_narrow_int8",
+    "lin_narrow_uint16",
+    "lin_narrow_int16",
+    "lin_narrow_uint32",
+    "lin_narrow_int32",
+    "lin_narrow_uint64",
     "lin_parse_int32",
     "lin_parse_int64",
     "lin_parse_uint8",

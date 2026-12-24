@@ -393,11 +393,12 @@ impl Checker {
                     };
                     typed_fields.push((key, fslot, field_ty));
                 }
+                let mut rest_bind = None;
                 let rest_slot = obj_rest.as_ref().map(|rest_name| {
                     self.check_shadowing(rest_name, span);
-                    // KEEP: the rest `...x` of an object destructure collects all remaining fields
-                    // as an open record whose shape is statically unknown → AnyVal is correct here.
-                    self.env.define(rest_name.clone(), Type::TypeVar(u32::MAX), false)
+                    let (slot, bind) = self.define_object_rest(rest_name, value_ty, &typed_fields, span);
+                    rest_bind = bind;
+                    slot
                 });
                 out.push(TypedStmt::Destructure {
                     obj_slot: value_slot,
@@ -407,6 +408,7 @@ impl Checker {
                     rest: rest_slot,
                     span,
                 });
+                out.extend(rest_bind);
                 for (s, pat, ty) in nested {
                     self.bind_destructure_param(&pat, s, &ty, span, out)?;
                 }
@@ -644,6 +646,7 @@ impl Checker {
             let slot = self.env.define_at(name.clone(), ty.clone(), false, name_span);
             self.note_inferred_slot(slot, name_span);
             self.note_poisoned_param(slot, param.type_ann.as_ref());
+            self.note_declared_anyval(slot, param.type_ann.as_ref().map(|_| &ty), None);
             // Record a definition-site type entry for this parameter (LSP inlay hints). The `ty`
             // may still be an unsolved TypeVar here; it is zonked to its final solution when
             // appended to `span_type_map` at the end of `check_module`. Done for every parameter
@@ -705,11 +708,7 @@ impl Checker {
         let prev_discard = std::mem::replace(&mut self.discard_tail, block_body);
         // Function body is always in tail position of itself.
         self.in_tail_position = self.current_function.is_some() || block_body;
-        // Push the self-slot for this function so infer_ident can suppress self-capture.
-        // A forward-declared inner function (e.g. a local TCO recursive `val f = (...) => f(...)`)
-        // references itself in its own body, but the closure env is built BEFORE the closure value
-        // exists — a self-reference would require the env to contain a pointer to itself (circular).
-        // The self-call resolves via the LLVM symbol directly, not through the env.
+        // A forward-declared function's own slot, for its recursive references.
         let self_slot: Option<usize> = fn_name
             .and_then(|n| self.env.lookup(n).map(|info| info.slot))
             .filter(|&s| self.forward_declared.contains(&s));
@@ -991,7 +990,11 @@ impl Checker {
         self.unbind_type_params(type_param_guard);
 
         self.function_scope_depths.pop();
-        let captures_map = self.capture_stack.pop().unwrap_or_default();
+        let mut captures_map = self.capture_stack.pop().unwrap_or_default();
+        // The env is built before the closure it belongs to exists, so it cannot hold it.
+        if let Some(s) = self_slot {
+            captures_map.remove(&s);
+        }
         self.fn_starts.pop();
         let frame_assigned = self.frame_assigned.pop().unwrap_or_default();
         self.leave_closure(closure_flow_mark, frame_assigned);
@@ -1215,6 +1218,7 @@ impl Checker {
             let slot = self.env.define(name.clone(), ty.clone(), false);
             self.note_inferred_slot(slot, name_span);
             self.note_poisoned_param(slot, param.type_ann.as_ref());
+            self.note_declared_anyval(slot, param.type_ann.as_ref().map(|_| &ty), None);
             // Record a definition-site type entry for this parameter (LSP inlay hints). Here `ty`
             // is usually already the resolved hint from the call context (e.g. a `for` callback's
             // element type); any residual TypeVar is zonked when appended to `span_type_map` at
@@ -1596,7 +1600,11 @@ impl Checker {
         self.unbind_type_params(type_param_guard);
 
         self.function_scope_depths.pop();
-        let captures_map = self.capture_stack.pop().unwrap_or_default();
+        let mut captures_map = self.capture_stack.pop().unwrap_or_default();
+        // The env is built before the closure it belongs to exists, so it cannot hold it.
+        if let Some(s) = self_slot {
+            captures_map.remove(&s);
+        }
         self.fn_starts.pop();
         let frame_assigned = self.frame_assigned.pop().unwrap_or_default();
         self.leave_closure(closure_flow_mark, frame_assigned);

@@ -19,7 +19,6 @@ pub mod lower;
 pub mod immut;
 pub mod liveness;
 pub mod lit_erase;
-pub mod map_copy;
 pub mod monomorphize;
 mod mono_verify;
 pub mod ownership_verify;

@@ -919,8 +919,8 @@ impl<'ctx> Codegen<'ctx> {
             if Self::is_flat_scalar(result_ty) && matches!(obj_ty, Type::FixedArray(_)) {
                 return self.tuple_scalar_get(container, idx, result_ty, proven_inbounds);
             }
-            let tagged = self.tagged_array_slot(container, idx);
-            return self.unbox_tagged_val_to_type(tagged, result_ty);
+            let slot = self.tagged_array_slot(container, idx);
+            return self.unbox_slot_to_type(slot, result_ty);
         }
         // Sealed record indexed by a NON-LITERAL key (`p[k]`). A sealed record is a packed,
         // header-prefixed struct with NO runtime key table, so a dynamic key can't resolve a slot
@@ -1459,7 +1459,7 @@ impl<'ctx> Codegen<'ctx> {
             }).unwrap_or(lin_check::types::Type::TypeVar(u32::MAX)),
             _ => lin_check::types::Type::TypeVar(u32::MAX),
         };
-        let value_tag = Self::type_tag(&elem_ty);
+        let value_tag = Self::fixed_tag(&elem_ty).unwrap_or(lin_common::tags::TAG_NULL);
 
         // Unbox the map pointer if the container is union-typed.
         let map_ptr = if Self::is_union_type(obj_ty) {

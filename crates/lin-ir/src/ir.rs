@@ -271,11 +271,6 @@ pub enum Intrinsic {
     /// A new box owning a reference to the sum node argument (null for a null node), so that a tuple
     /// slot holds the value itself and not a copy of it.
     BoxSum,
-    /// The record argument, held as a map, with the fields `graph` names copied. Returns an owned
-    /// reference.
-    MapRecordCopy {
-        graph: Box<crate::map_copy::CopyGraph>,
-    },
     /// The `AnyVal` argument converted to the tuple or list `target`: itself where what it was
     /// declared with fits, otherwise a copy. Returns an owned reference.
     ConvertContainer {
@@ -1179,50 +1174,84 @@ impl CopiedRecords {
     }
 }
 
-/// Whether the program really spawns an async boundary: some function reachable from the entry module's top level
-/// (through direct calls, closures, named imports, and the init of every module whose code is reached) calls an
-/// intrinsic that does. Merely importing a library that can spawn does not count. `modules` is the entry module
-/// first, then the imports.
-pub fn program_spawns_threads(modules: &[&LinModule]) -> bool {
+/// The functions, as (module, index), reachable from the entry module's top level through direct calls,
+/// closures, default-argument entries, named imports and the init of every module whose code is reached.
+/// `modules` is the entry module first, then the imports; `roots` are further functions that are reached.
+fn reachable_functions(modules: &[&LinModule], roots: impl IntoIterator<Item = (usize, usize)>) -> std::collections::HashSet<(usize, usize)> {
     use std::collections::{HashSet, VecDeque};
-    let mut by_name: HashMap<&str, (usize, usize)> = HashMap::new();
+    let mut by_name: HashMap<&str, Vec<(usize, usize)>> = HashMap::new();
     for (m, module) in modules.iter().enumerate() {
         for (f, func) in module.functions.iter().enumerate() {
             if let Some(n) = &func.name {
-                by_name.entry(n.as_str()).or_insert((m, f));
+                by_name.entry(n.as_str()).or_default().push((m, f));
             }
         }
     }
-    let init_of = |m: usize| modules[m].functions.iter().position(|f| f.id == FuncId(0));
+    let by_id: Vec<HashMap<FuncId, usize>> =
+        modules.iter().map(|m| m.functions.iter().enumerate().map(|(f, func)| (func.id, f)).collect()).collect();
     let mut seen: HashSet<(usize, usize)> = HashSet::new();
     let mut reached_modules: HashSet<usize> = HashSet::new();
-    let mut work: VecDeque<(usize, usize)> = VecDeque::new();
-    if let Some(f) = init_of(0) {
-        work.push_back((0, f));
-    }
+    let mut work: VecDeque<(usize, usize)> = roots.into_iter().collect();
+    work.extend(by_id.first().and_then(|ids| ids.get(&FuncId(0))).map(|&f| (0, f)));
     while let Some((m, f)) = work.pop_front() {
         if !seen.insert((m, f)) {
             continue;
         }
         if reached_modules.insert(m) {
-            if let Some(init) = init_of(m) {
+            if let Some(&init) = by_id[m].get(&FuncId(0)) {
                 work.push_back((m, init));
             }
         }
-        let module = modules[m];
-        let local = |id: FuncId| module.functions.iter().position(|g| g.id == id).map(|g| (m, g));
+        let local = |id: FuncId| by_id[m].get(&id).map(|&g| (m, g));
+        if let Some(desc) = modules[m].default_descriptors.get(&modules[m].functions[f].id) {
+            work.extend(desc.entries.iter().copied().filter_map(local));
+        }
         for instr in modules[m].functions[f].blocks.iter().flat_map(|b| b.instructions.iter()) {
             match instr {
-                Instruction::CallIntrinsic { intrinsic, .. } if intrinsic.spawns_threads() => return true,
                 Instruction::Call { callee: CallTarget::Direct(id), .. } | Instruction::MakeClosure { func: id, .. } => {
                     work.extend(local(*id));
                 }
                 Instruction::Call { callee: CallTarget::Named(n), .. } | Instruction::MakeNamedClosure { sym: n, .. } => {
-                    work.extend(by_name.get(n.as_str()).copied());
+                    work.extend(by_name.get(n.as_str()).into_iter().flatten().copied());
                 }
                 _ => {}
             }
         }
     }
-    false
+    seen
+}
+
+/// Removes from every imported module the functions the program cannot reach, so that no later pass and
+/// no part of code generation works on them. The entry module keeps all of its own.
+pub fn prune_unreachable(entry: &LinModule, imports: &mut [&mut LinModule]) {
+    let reached = {
+        let modules: Vec<&LinModule> = std::iter::once(entry).chain(imports.iter().map(|m| &**m)).collect();
+        reachable_functions(&modules, (0..entry.functions.len()).map(|f| (0, f)))
+    };
+    for (m, module) in imports.iter_mut().enumerate() {
+        let mut index = 0;
+        let mut removed = std::collections::HashSet::new();
+        module.functions.retain(|func| {
+            let keep = reached.contains(&(m + 1, index));
+            index += 1;
+            if !keep {
+                removed.insert(func.id);
+            }
+            keep
+        });
+        module.global_fn_slots.retain(|_, id| !removed.contains(id));
+        module.default_descriptors.retain(|id, _| !removed.contains(id));
+        module.initialises.retain(|id, _| !removed.contains(id));
+    }
+}
+
+/// Whether the program really spawns an async boundary: some function reachable from the entry module's top level
+/// calls an intrinsic that does. Merely importing a library that can spawn does not count. `modules` is the entry
+/// module first, then the imports.
+pub fn program_spawns_threads(modules: &[&LinModule]) -> bool {
+    reachable_functions(modules, []).into_iter().any(|(m, f)| {
+        modules[m].functions[f].blocks.iter().flat_map(|b| &b.instructions).any(|instr| {
+            matches!(instr, Instruction::CallIntrinsic { intrinsic, .. } if intrinsic.spawns_threads())
+        })
+    })
 }
