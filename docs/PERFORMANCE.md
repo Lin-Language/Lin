@@ -658,6 +658,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Inline flat-array reads** instead of runtime accessor calls; the bounds check is one unsigned compare | codegen `data/index.rs` | `4905054c`, `b9829914` | |
 | **Inline tagged-array reads.** The slot of a `String` (or other tagged) list is addressed inline after the same bounds check | codegen `tagged_array_slot` | | |
 | **Inline flat-array push and set**, guarded on a non-null array of the exact width | codegen `data/array.rs` | `bf31df1f`, #623 | |
+| **Inline record stores.** `xs[i] = record` on an `R[]` retains, stores and releases in place; an immortal, shared or read-only list goes to the runtime | codegen `sealed_ptr_array_set` | | a binary heap of records (2M pops and pushes) 248 to 180 ms |
 | **Open-coded array length** as a TBAA-tagged header load | codegen | #616 | |
 | **Bounds-check elision.** A forward dataflow proves `0 <= i < len` (also for `arrayAllocateFilled` lengths and range-for reads, with IRCE) and emits a plain load; this lets LLVM vectorise flat loops | `lin-ir/src/bounds_elide.rs` | `7bc94d4e`, `7dd2883f`, `bb36459b`, `ef1ce4ac` | nbody −10% |
 | **Cold out-of-bounds paths** are `noreturn` and TBAA-tagged so LICM hoists around them | codegen | `ede1f22a` | |
@@ -788,6 +789,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Threads.** Scalar worker replies and cached-box messages cross threads without a copy | runtime | #449 | |
 | **`std/datetime`** day-of-year from a month table | runtime | `9c93a602` | |
 | **Stream buffers taken by cursor.** `lines`, `chunks` and the archive readers advance a start index and drop the consumed bytes only before the next chunk is appended; draining the front per item moved the rest of a 64 KiB chunk for every line | runtime `stream.rs` `ByteQueue` | | streaming a 1M-line file: 360 to 71 ns a line |
+| **Compiled templates kept.** `renderWith` keeps the last 16 templates each thread compiled (sources up to 64 KB) | runtime `template.rs` | | 400,000 renders of a four-line template 741 to 390 ms |
 | **Stream file sinks buffered where no one can tell.** `writeLines`/`writeStream` write a line and its newline in one call; a chain with no Lin callback, reading only regular files and lists, into a regular file, is written in 64 KiB blocks of whole lines, flushed at the end, before an error and at exit | runtime `stream.rs` `drive_sink` | | copying 1M lines: 573 to 53 ms, 2,000,001 to 563 writes (Rust with `BufWriter` 54 ms, 4,493) |
 | **File content written without a copy.** `writeFile`/`appendFile` borrow the string and skip the UTF-8 check for one known to be ASCII | runtime `fs.rs` `borrow_content` | | 40 MB written 20 times: 405M to 98M instructions |
 | **Dates without temporaries.** `std/time` `toIso`/`format`/`parse`/`fromIso` write digits straight into the result and split by iterator | runtime `time.rs` | | toIso 172 to 57 ns, format 188 to 72, fromIso 91 to 48, parse 100 to 53 |

@@ -1930,11 +1930,8 @@ impl<'ctx> Codegen<'ctx> {
                     } else {
                         (value, false)
                     };
-                    // `lin_sealed_ptr_array_set(arr, idx, sptr)` retains the new struct and releases
-                    // the old slot. Borrowing semantics: the caller's ref is NOT consumed.
-                    let set_fn = self.get_or_declare_fn("lin_sealed_ptr_array_set",
-                        self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
-                    self.builder.call(set_fn, &[obj.into(), idx.into(), sealed_val.into()], "");
+                    // The slot takes its own reference; the caller's is not consumed.
+                    self.sealed_ptr_array_set(obj, idx, sealed_val, &elem_fields);
                     if owned_here {
                         // We own the projected struct — release our ref (the set already retained its own).
                         self.emit_sealed_release(sealed_val, &elem_fields);

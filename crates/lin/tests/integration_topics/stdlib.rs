@@ -4916,3 +4916,23 @@ val show = (path: String, cap: Int32): Null =>
 
 // A runtime function declared `Scalar | Null` or `Scalar | Error` returns a register pair, not a box
 // (`lin_ir::repr::has_pair_abi`): the result still behaves wherever it is stored or tested.
+
+/// Compiled templates are reused: each render still sees its own template and data, past the number
+/// kept, and a template that does not parse reports its error every time.
+#[test]
+fn test_templates_rendered_repeatedly_and_in_turn() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce } from "std/iter"
+import { renderWith } from "std/template"
+val draw = (tpl: String, n: Int32): String =>
+  val out = renderWith(tpl, { "n": n })
+  return if out is Error then "error" else out
+val go = () =>
+  val all = range(0, 100).reduce("", (acc: String, i): String => "${acc}${draw("<${i % 20}:{{ n }}>", i)}")
+  val same = range(0, 3).reduce("", (acc: String, i): String => "${acc}${draw("{{ n }}", i)}")
+  val bad = range(0, 3).reduce("", (acc: String, i): String => "${acc}${draw("{% if %}", i)} ")
+  print("${all == range(0, 100).reduce("", (acc: String, i): String => "${acc}<${i % 20}:${i}>")} ${same} ${bad}")
+go()
+"#;
+    assert_eq!(run(src), vec!["true 012 error error error "]);
+}

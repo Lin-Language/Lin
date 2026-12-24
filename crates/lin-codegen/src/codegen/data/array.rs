@@ -897,6 +897,61 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(ok_b);
     }
 
+    /// `arr[i] = record` on a list of record pointers, `idx` already bounds-checked: the slot takes a
+    /// reference and gives up the old record's. An immortal, shared or read-only list, and a null list or
+    /// record, go to `lin_sealed_ptr_array_set`, which does the same and what those need besides.
+    pub(crate) fn sealed_ptr_array_set(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, record: BasicValueEnum<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
+        // `LinArray` header offsets, held to the runtime's layout by its own assertions.
+        const READ_ONLY: u64 = 7;
+        const FIXED_LENGTH: u64 = 4;
+        const DATA: u64 = 24;
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let (i8_ty, i32_ty, i64_ty) = (self.context.i8_type(), self.context.i32_type(), self.context.i64_type());
+        let set_fn = self.get_or_declare_fn("lin_sealed_ptr_array_set",
+            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+        if !arr.is_pointer_value() || !record.is_pointer_value() {
+            self.builder.call(set_fn, &[arr.into(), idx.into(), record.into()], "");
+            return;
+        }
+        let (arr_ptr, record_ptr) = (arr.into_pointer_value(), record.into_pointer_value());
+        let idx = if idx.get_type().get_bit_width() == 64 { idx } else { self.builder.int_s_extend(idx, i64_ty, "rset_idx64") };
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let header_bb = self.context.append_basic_block(llvm_fn, "rset_header");
+        let store_bb = self.context.append_basic_block(llvm_fn, "rset_store");
+        let slow_bb = self.context.append_basic_block(llvm_fn, "rset_slow");
+        let cont_bb = self.context.append_basic_block(llvm_fn, "rset_cont");
+
+        let no_arr = self.builder.build_is_null(arr_ptr, "rset_nullarr").unwrap();
+        let no_record = self.builder.build_is_null(record_ptr, "rset_nullrec").unwrap();
+        let either = self.builder.or(no_arr, no_record, "rset_null");
+        self.builder.conditional_branch(either, slow_bb, header_bb);
+
+        self.builder.position_at_end(header_bb);
+        let flags_ptr = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(READ_ONLY, false)], "rset_flags_p") };
+        let flags = self.builder.load(i8_ty, flags_ptr, "rset_flags").into_int_value();
+        let read_only = self.builder.and(flags, i8_ty.const_int(!FIXED_LENGTH & 0xff, false), "rset_ro");
+        let writable = self.builder.int_compare(IntPredicate::EQ, read_only, i8_ty.const_zero(), "rset_writable");
+        let count = self.builder.load(i32_ty, arr_ptr, "rset_rc").into_int_value();
+        let plain = self.builder.int_compare(IntPredicate::SGE, count, i32_ty.const_zero(), "rset_plain");
+        let fast = self.builder.and(writable, plain, "rset_fast");
+        self.builder.conditional_branch(fast, store_bb, slow_bb);
+
+        self.builder.position_at_end(store_bb);
+        self.emit_rc_retain_inline(record_ptr);
+        let data_ptr = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(DATA, false)], "rset_data_p") };
+        let data = self.builder.load(ptr_ty, data_ptr, "rset_data").into_pointer_value();
+        let slot = unsafe { self.builder.gep(ptr_ty, data, &[idx], "rset_slot") };
+        let old = self.builder.load(ptr_ty, slot, "rset_old").into_pointer_value();
+        self.builder.store(slot, record_ptr);
+        self.emit_sealed_release_inline(old, fields);
+        self.builder.unconditional_branch(cont_bb);
+
+        self.builder.position_at_end(slow_bb);
+        self.builder.call(set_fn, &[arr.into(), idx.into(), record.into()], "");
+        self.builder.unconditional_branch(cont_bb);
+        self.builder.position_at_end(cont_bb);
+    }
+
     /// `arr[i] = flag` on a `Boolean[]`, which holds tagged slots. Stored inline where `lin_array_set` would
     /// do no more than that: a plain tagged list with no declared element shape, neither immortal (a
     /// module value, frozen or shared between threads) nor a read-only copy, an index in bounds and a slot
