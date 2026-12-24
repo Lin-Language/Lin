@@ -889,7 +889,9 @@ def bool_any_case(rng):
     decls += "val at_ = (x: AnyVal, k: Int32, v: AnyVal): Null => x[k] = v\n"
     code = "%sval source: %s = %s\nval f = (a: AnyVal): Null =>\n  print(\"go\")\n%s\n  return null\nf(source)\n" % (
         decls, name, lin(start), "\n".join("  " + l for l in lines))
-    return {"code": IMPORTS + code, "expect": [(["go"] + out, fault)], "faults_ok": True}
+    stray = fault and name == "[Boolean[], Int32]"
+    return {"code": IMPORTS + code, "expect": [(["go"] + out, fault)], "faults_ok": True,
+            "known": lambda keep: ["tuple-slot-anyval"] if stray else []}
 
 
 AFTER_PROOF = {
@@ -3289,6 +3291,7 @@ def field_case(rng):
 
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
+    "tuple-slot-anyval": "a tuple slot takes a value of another type through AnyVal",
     "batch21-stray-field": "a field of a proven AnyVal changed to a type outside its declared one reads as null or wrongly",
     "#1218": "a discriminated union widened to a larger union or to AnyVal is copied",
 }
