@@ -13217,3 +13217,28 @@ print(a)
 {"g": {"f": 31}}"##;
     assert_eq!(run(src).join("\n"), expected);
 }
+
+#[test]
+fn test_a_sum_field_converted_into_its_nullable_type_keeps_its_node() {
+    let src = r##"
+import { print } from "std/io"
+type S = { "t": "x", "n": Int32 } | { "t": "y", "s": String }
+type A = { "g": S }
+type B = { "g": S | Null }
+type Nested = { "o": A | Null, "z": Int32 }
+type Wider = { "o": B | Null, "z": Int32 }
+val f = (a: A, n: Nested): Null =>
+  val b: B = a
+  val w: Wider = n
+  print("${b} ${w}")
+  return null
+val a: A = { "g": { "t": "y", "s": "q" } }
+f(a, { "o": a, "z": 1 })
+f(a, { "o": null, "z": 2 })
+print(a)
+"##;
+    let expected = r##"{"g": {"t": "y", "s": "q"}} {"o": {"g": {"t": "y", "s": "q"}}, "z": 1}
+{"g": {"t": "y", "s": "q"}} {"o": null, "z": 2}
+{"g": {"t": "y", "s": "q"}}"##;
+    assert_eq!(run(src).join("\n"), expected);
+}
