@@ -253,7 +253,7 @@ pub(crate) fn lower_call(
         }
     } else if matches!(func.ty(), Type::Function { ref params, required, .. } if required < params.len()) {
         // The result keeps the defaults of the parameters it leaves, which the function's value carries.
-        return lower_value_call(func, args, result_type, false, partial, builder, ctx);
+        return lower_value_call(func, args, result_type, false, builder, ctx);
     }
     // Check if this is an intrinsic call.
     if let TypedExpr::LocalGet { slot, .. } = func {
@@ -569,7 +569,7 @@ pub(crate) fn lower_call(
             }
         }
     }
-    lower_value_call(func, args, result_type, is_tail, partial, builder, ctx)
+    lower_value_call(func, args, result_type, is_tail, builder, ctx)
 }
 
 /// A call of a function value.
@@ -578,7 +578,6 @@ fn lower_value_call(
     args: &[TypedExpr],
     result_type: &Type,
     is_tail: bool,
-    partial: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {

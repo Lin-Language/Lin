@@ -214,3 +214,25 @@ print(if async(() => work(1)).await() is Error then "fault" else "value")
         assert_eq!(out, ["kept0 0d", "fault"]);
     }
 }
+
+#[test]
+fn test_a_local_function_passing_itself_keeps_its_defaults() {
+    let src = r##"import { print } from "std/io"
+
+val outer = (): Null =>
+  val step = 10
+  val apply = (f: Function, n: Int32): Int32 => f(n)
+  val down = (n: Int32, by: Int32 = step): Int32 =>
+    if n <= 0 then return by
+    val held = down
+    val part = down(n - by,)
+    return apply(down, n - by) + held(0) + part()
+  print(down(25))
+  print([down][0](25))
+  return null
+outer()
+"##;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, ["150", "150"]);
+    }
+}
