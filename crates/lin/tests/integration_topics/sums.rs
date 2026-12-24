@@ -14168,3 +14168,82 @@ print(h)
     assert_eq!(run(&src), [r#"{"type": "r", "u": 2, "next": null}"#]);
     run_asan_case(&src, true, true);
 }
+
+// A box built in the frame for a `T | Null` or `T | U` join must go to the heap once something may
+// keep or release it. A generic over its specialisation budget takes its argument as a type variable,
+// so the call converts the box without changing it.
+#[test]
+fn test_a_joined_value_passed_on_is_not_released_from_the_frame() {
+    let src = r#"import { print } from "std/io"
+import { find, findMap, for } from "std/iter"
+import { at, push, findLast } from "std/array"
+import { toString } from "std/string"
+
+val show = <U>(x: U): Null => print(toString(x))
+val dyn = (x: AnyVal): Null => print(toString(x))
+val same = <U>(x: U): U => x
+
+val joins = <T>(a: T, b: T, c: Boolean): T | Null =>
+  val xs: T[] = [a, b]
+  val m: { String: T } = {}
+  m["k"] = a
+  val found = if c then xs.find(x => true) else xs.find(x => false)
+  val last = if c then xs.findLast(x => true) else xs.at(5)
+  val mapped = if c then xs.findMap(x => x) else null
+  val read = if c then m["k"] else null
+  val picked = if c then a else null
+  val either = if c then a else b
+  show(xs.at(1))
+  val kept: (T | Null)[] = []
+  show(found)
+  show(last)
+  show(mapped)
+  show(read)
+  show(picked)
+  show(either)
+  dyn(found)
+  dyn(either)
+  push(kept, found)
+  push(kept, either)
+  show(kept)
+  show(same(mapped))
+  show(same(either))
+  return found
+
+val mixed = (c: Boolean): Int32 | String =>
+  val xs: (Int32 | String)[] = [1, "u"]
+  val found = if c then xs.find(x => true) else xs.find(x => false)
+  val either: Int32 | String = if c then 2 else "v"
+  show(found)
+  show(either)
+  dyn(either)
+  show(same(either))
+  val kept: (Int32 | String | Null)[] = [found, either]
+  show(kept)
+  return either
+
+show(true)
+[true, false].for(c =>
+  show(joins(5, 6, c))
+  show(joins(2.5, 3.5, c))
+  show(joins(true, false, c))
+  show(joins("s", "t", c))
+  show(joins({ "n": 1 }, { "n": 2 }, c))
+  show(mixed(c))
+)
+"#
+    ;
+    let want = run(&src);
+    assert_eq!(&want[..3], ["true", "6", "5"], "{want:?}");
+    for budget in ["1", "50"] {
+        let env = [("LIN_SPEC_BUDGET", budget)];
+        for asan in [false, true] {
+            if let Some(out) = run_asan_case_full_env(&src, None, asan, asan, true, &env) {
+                assert_eq!(out, want, "budget {budget}, asan {asan}");
+            }
+        }
+        if let Some((live, _)) = leak_counts_with_leak_runtime_env(&src, "stack_join", &env) {
+            assert!(live < 16, "budget {budget}: live_allocs={live}");
+        }
+    }
+}
