@@ -3999,6 +3999,10 @@ impl<'ctx> Codegen<'ctx> {
                                 Some((src, slot, expected))
                             });
                             let first_spread = usize::from(reuse.is_some());
+                            let cap = match reuse {
+                                None => self.literal_capacity(func, spreads, elements.len(), &temp_map).unwrap_or(cap),
+                                Some(_) => cap,
+                            };
                             let mut pins = Vec::new();
                             if reuse.is_some() {
                                 // A keep-packed element is a raw node with a reference of its own, not a box.

@@ -305,6 +305,33 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.build_int_add(len, more, "spread_cap").unwrap()
     }
 
+    /// The slots a list literal with spread lists needs, so that appending them never grows it.
+    /// `None` without spreads, or when a part's length is not at hand before the parts are read.
+    pub(crate) fn literal_capacity(
+        &mut self,
+        func: &lir::LinFunction,
+        spreads: &[(usize, lir::Temp)],
+        elements: usize,
+        temps: &HashMap<lir::Temp, BasicValueEnum<'ctx>>,
+    ) -> Option<IntValue<'ctx>> {
+        let sources: Vec<_> = spreads
+            .iter()
+            .map(|(_, t)| temps.get(t).copied().filter(|v| v.is_pointer_value() && matches!(func.temp_types.get(t), Some(Type::Array(_)))))
+            .collect::<Option<_>>()?;
+        if sources.is_empty() {
+            return None;
+        }
+        let i64_ty = self.context.i64_type();
+        let mut total = i64_ty.const_int(elements as u64, false);
+        for src in sources {
+            let len = self.array_len_inline(src);
+            total = self.builder.build_int_add(total, len, "spread_cap").unwrap();
+        }
+        let least = i64_ty.const_int(4, false);
+        let small = self.builder.build_int_compare(inkwell::IntPredicate::ULT, total, least, "spread_small").unwrap();
+        Some(self.builder.build_select(small, least, total, "spread_room").unwrap().into_int_value())
+    }
+
     /// `take`, `drop` or `slice` of a list, cutting it down in place when `plan` allows and the
     /// runtime finds nothing else holding it, and copying otherwise.
     #[allow(clippy::too_many_arguments)]
