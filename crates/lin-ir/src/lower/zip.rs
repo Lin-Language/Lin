@@ -269,9 +269,7 @@ fn is_entries(func: &TypedExpr, ctx: &LowerCtx) -> bool {
 pub(crate) fn map_walk_source<'a>(e: &'a TypedExpr, ctx: &LowerCtx) -> Option<(&'a TypedExpr, bool)> {
     let TypedExpr::Call { func, args, partial: false, .. } = e else { return None };
     if let Some(map) = values_map_arg(func, args, ctx) {
-        let Type::Map { value, .. } = map.ty() else { return None };
-        let read = is_union_ty(&value) || value.is_integer() || matches!(*value, Type::Float64 | Type::Str);
-        return read.then_some((map, false));
+        return Some((map, false));
     }
     let is_keys = matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. } if ctx.keys_spec_slots.contains(slot))
         || other_library_callee(func, ctx).is_some_and(|sym| sym.split('$').next() == Some("std_object_keys"));

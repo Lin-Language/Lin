@@ -820,6 +820,18 @@ impl Checker {
         }
     }
 
+    /// `name`, just bound to `value`, holds the same value, so what `is` tests have proven of an
+    /// `AnyVal` variable read there holds of it too.
+    pub(crate) fn carry_proofs(&mut self, value: &Expr, name: &str) {
+        let Expr::Ident(source, _) = value else { return };
+        let Some(info) = self.env.lookup(source) else { return };
+        if info.proven.is_empty() || !(info.ty.is_any_val() || is_type_param(&info.ty)) {
+            return;
+        }
+        let proven = info.proven.clone();
+        self.env.define_proven(name, proven.into_iter());
+    }
+
     /// The type an `is` test has proven of the `AnyVal` variable `expr` that makes it usable as
     /// `target`, where an unchecked `AnyVal` is refused for `target`.
     pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
@@ -1336,6 +1348,12 @@ impl Checker {
         // representation when the value is stored into the union slot and read back as the tuple —
         // silent element corruption (the all-scalar-tuple-in-union-map bug). Picking the tuple member
         // also surfaces a proper per-position type error if an element's type is wrong.
+        // A list literal expected at a recursive union named by itself is checked against its members.
+        if let (Expr::Array(..), Type::Named(n)) = (expr, expected) {
+            if let Some(body @ Type::Union(_)) = self.expand_alias_record(n) {
+                return self.check_expr(expr, &body);
+            }
+        }
         if let (Expr::Array(elements, _, _), Type::Union(variants)) = (expr, expected) {
             let plain_count = elements.iter().filter(|e| matches!(e, ArrayElement::Expr(_))).count();
             if let Some(member) = variants
@@ -1352,7 +1370,8 @@ impl Checker {
         // type (the numeric-invariance rule, ADR-020, would otherwise reject the default `Int32[]`).
         // A member that fails to accept the literal is skipped; if none does, fall through.
         if let (Expr::Array(..), Type::Union(variants)) = (expr, expected) {
-            for member in variants.iter().filter(|v| matches!(v, Type::Array(_))) {
+            let lists: Vec<Type> = variants.iter().map(|v| self.written_out(v.clone())).filter(|v| matches!(v, Type::Array(_))).collect();
+            for member in &lists {
                 let snap = self.checker_state_snapshot();
                 match self.check_expr(expr, member) {
                     Ok(t) => return Ok(t),
@@ -2137,14 +2156,9 @@ impl Checker {
         // closure (depth N) captures a variable from depth D < N, ALL intermediate
         // closures also need to capture it so each can pass it down to its inner closure.
         // Global scope (depth 0) is always accessible directly — never captured.
-        //
-        // SELF-CAPTURE SUPPRESSION: a forward-declared inner function that references itself (e.g.
-        // for TCO: `val f = (...) => ... f(...)`) must NOT capture its own slot. The closure env
-        // is built BEFORE the closure value exists, so a self-reference would require the env to
-        // contain a circular pointer to itself. The self-call is lowered as a direct jump (TCO) or
-        // direct call — it resolves via the LLVM symbol, not through the env.
-        let is_self_ref = self.current_fn_self_slots.last().map(|e| e.0) == Some(slot);
-        if var_scope_depth > 0 && !is_self_ref {
+        // A function's reference to itself is recorded like any other, for the closures nested in
+        // it, and then removed from the function's own captures.
+        if var_scope_depth > 0 {
             // Shared with the dot-call method-callee path (`record_dot_call_capture`) — the multi-
             // level capture rule lives in one place; see `record_capture_in_enclosing_fns`.
             // The env holds the binding as it was declared; a narrowed read inside the closure
@@ -2247,6 +2261,8 @@ impl Checker {
         let fact = self.lookup_index_narrowing(object, key).filter(|n| !coalesced || !self.only_removes_null(n));
         match fact.map(|n| (n.ty.clone(), n.dropped)) {
             Some((narrowed, None)) => {
+                // A recursive record is typed as every other read of its place types it.
+                let narrowed = self.unroll_named_record_elem(narrowed);
                 if let Some(read) = self.stored_field_read(&typed_obj, object, &typed_key, &narrowed, span) {
                     return Ok(read);
                 }
@@ -2480,6 +2496,12 @@ impl Checker {
                 // declaration table (keyed by source name) use the display form.
                 let display = Type::decl_display_name(name);
                 if let Some(resolved) = self.resolve_named_body(&obj_ty) {
+                    // A record held by its alias is read by a runtime key as an `AnyVal` is.
+                    let typed_obj = if matches!(resolved, Type::Object { .. }) && !matches!(typed_key, TypedExpr::StringLit(..)) {
+                        TypedExpr::Coerce { span: typed_obj.span(), expr: Box::new(typed_obj), from: obj_ty.clone(), to: Type::TypeVar(u32::MAX) }
+                    } else {
+                        typed_obj
+                    };
                     return self.infer_index_into(typed_obj, typed_key, &resolved, span);
                 }
                 // resolve_named_body returned None: either the decl has generic params (can't
@@ -2686,6 +2708,26 @@ impl Checker {
             Some(body) if matches!(body, Type::Object { sealed: true, .. }) && Type::sealed_fields(&body).is_some() => body,
             _ => ty,
         }
+    }
+
+    /// An alias for a record, map or list written out one level (its own references stay `Named`),
+    /// also through `| Null`. A recursive type's value can be typed by its name alone, so a rule that
+    /// matches on the shape of a type reads it through this.
+    pub(crate) fn written_out(&self, ty: Type) -> Type {
+        match ty {
+            Type::Named(ref n) => match self.expand_alias_record(n) {
+                Some(body @ (Type::Object { .. } | Type::Map { .. } | Type::Array(_) | Type::FixedArray(_))) => body,
+                _ => ty,
+            },
+            Type::Union(members) if members.len() == 2 && members.contains(&Type::Null) => {
+                Type::Union(members.into_iter().map(|m| self.written_out(m)).collect())
+            }
+            other => other,
+        }
+    }
+
+    fn spread_source_ty(&self, t: &TypedExpr) -> Type {
+        self.written_out(spread_source_bound(t))
     }
 
     pub(crate) fn resolve_named_body(&self, ty: &Type) -> Option<Type> {
@@ -4590,18 +4632,18 @@ impl Checker {
                     typed_fields.push((key, typed_val));
                 }
                 MapLitEntry::Spread(typed_spread, _) => {
-                    spread_shadows.push(if spread_holds_exactly_its_type(&spread_source_ty(&typed_spread)) {
+                    spread_shadows.push(if spread_holds_exactly_its_type(&self.spread_source_ty(&typed_spread)) {
                         Vec::new()
                     } else {
-                        let own: Vec<String> = match spread_source_ty(&typed_spread) {
+                        let own: Vec<String> = match self.spread_source_ty(&typed_spread) {
                             Type::Object { ref fields, .. } => fields.keys().cloned().collect(),
                             _ => Vec::new(),
                         };
                         obj_type.keys().filter(|k| !own.contains(k)).cloned().collect()
                     });
-                    if let Type::Object { ref fields, .. } = spread_source_ty(&typed_spread) {
+                    if let Type::Object { ref fields, .. } = self.spread_source_ty(&typed_spread) {
                         for (k, v) in fields { obj_type.insert(k.clone(), v.clone()); }
-                    } else if matches!(strip_null(&spread_source_ty(&typed_spread)), Type::TypeVar(_)) {
+                    } else if matches!(strip_null(&self.spread_source_ty(&typed_spread)), Type::TypeVar(_)) {
                         // A spread of a dynamic value may replace any earlier field with a value of
                         // another type, so none of them can promise a static type.
                         for v in obj_type.values_mut() {
@@ -5121,10 +5163,7 @@ impl Checker {
                     spread += 1;
                 }
                 ObjectField::Spread(_) => {
-                    let ty = typed.get(spread).and_then(Option::as_ref).and_then(|t| match spread_source_ty(t) {
-                        Type::Named(n) => self.expand_alias_record(&n),
-                        ty => Some(ty),
-                    });
+                    let ty = typed.get(spread).and_then(Option::as_ref).and_then(|t| Some(self.spread_source_ty(t)));
                     match ty {
                         Some(Type::Object { fields: held, .. }) => {
                             for (key, ty) in held {
@@ -5655,19 +5694,18 @@ impl Checker {
         let mut typed_key = self.infer_expr(key)?;
         // An integer-LITERAL key into a record whose fields are the closed integer-literal key set
         // (`type M = { 1 | 2: String }`, fields "1" and "2") names the field by its decimal string.
-        if let (Type::Object { fields, .. }, TypedExpr::IntLit(n, _, kspan)) = (&typed_obj.ty(), &typed_key) {
+        if let (Type::Object { fields, .. }, TypedExpr::IntLit(n, _, kspan)) = (&self.written_out(typed_obj.ty()), &typed_key) {
             let name = n.to_string();
             if fields.contains_key(&name) {
                 typed_key = TypedExpr::StringLit(name.clone(), Type::StrLit(name), *kspan);
             }
         }
-        let obj_ty = typed_obj.ty();
-        let obj_ty = crate::compat::declared_object_type(&obj_ty);
+        let obj_ty = self.written_out(crate::compat::declared_object_type(&typed_obj.ty()));
         // Only a nullable field of a RECORD parent (declared string-literal key) is rejected; map
         // and array element places keep their existing (vivifying / lenient) behaviour.
         let was_nullable = matches!(&obj_ty, Type::Union(vs) if vs.iter().any(|t| matches!(t, Type::Null)))
             && match &typed_obj {
-                TypedExpr::Index { object: parent, key: pk, .. } => match (parent.ty(), pk.as_ref()) {
+                TypedExpr::Index { object: parent, key: pk, .. } => match (self.written_out(parent.ty()), pk.as_ref()) {
                     (Type::Object { fields, .. }, TypedExpr::StringLit(name, _, _)) => !fields.is_empty() && fields.contains_key(name),
                     _ => false,
                 },
@@ -6001,6 +6039,10 @@ impl Checker {
             let obj = TypedExpr::LocalGet { slot, ty: map_ty.clone(), span: span_o };
             return Ok(TypedExpr::IndexSet { object: Box::new(obj), key: Box::new(typed_key), value: Box::new(value), obj_ty: map_ty, span });
         }
+        // A value typed by its alias alone is held boxed, whatever the alias's shape, so once the write
+        // is checked against the shape it is made as a write to an `AnyVal` is.
+        let by_name = typed_obj.ty().without_null().unwrap_or_else(|| typed_obj.ty());
+        let stored_target = stored_target.or_else(|| matches!(by_name, Type::Named(_)).then(|| typed_obj.clone()));
         if let Some(chain) = stored_target {
             let any = Type::TypeVar(u32::MAX);
             let from = typed_value.ty();
@@ -6479,7 +6521,7 @@ impl Checker {
                 MapLitEntry::Computed(k, v, s) => { keys.push((k.ty(), *s, false)); val_types.push(v.ty()); }
                 MapLitEntry::Spread(src, s) => {
                     let mut vs = Vec::new();
-                    self.map_spread_contribution(&spread_source_ty(src), *s, &mut keys, &mut vs, is_exact_record_source(src), 0)?;
+                    self.map_spread_contribution(&self.spread_source_ty(src), *s, &mut keys, &mut vs, is_exact_record_source(src), 0)?;
                     spread_vals.extend(vs.iter().map(|t| (t.clone(), *s)));
                     val_types.extend(vs);
                 }
@@ -6554,7 +6596,7 @@ impl Checker {
                 self.infer_expr(expr)?
             }
         };
-        let ty = spread_source_ty(&typed);
+        let ty = self.spread_source_ty(&typed);
         let exact = is_exact_record_source(&typed);
         match self.map_spread_source_problem(&ty, key_ty, val_ty, exact, 0) {
             None => Ok(typed),
@@ -6705,7 +6747,7 @@ impl Checker {
 /// branch to be compatible with the expected type (it does not wrap map/record branches in a
 /// `Coerce`), and the branch types flow into the `if`'s `result_type` unchanged. No program
 /// reaching the nested case was found.
-fn spread_source_ty(t: &TypedExpr) -> Type {
+fn spread_source_bound(t: &TypedExpr) -> Type {
     let ty = match t {
         TypedExpr::Coerce { from, .. } => from.clone(),
         other => other.ty(),

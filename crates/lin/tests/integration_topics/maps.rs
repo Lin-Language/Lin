@@ -3570,3 +3570,105 @@ if x is M then
     let main = format!("{head}import {{ show }} from \"./{{LIB}}\"\nshow()\n{tail}");
     assert_eq!(run_asan_case_lib(&main, Some(&lib), false, false).expect("build"), want);
 }
+
+#[test]
+fn test_values_walk_of_every_value_type_makes_no_list() {
+    let source = r#"import { print } from "std/io"
+import { range, for, map, filter, reduce, some, find, while } from "std/iter"
+import { toString, join } from "std/string"
+import { toFloat32 } from "std/number"
+import { values } from "std/object"
+import { length, push } from "std/array"
+type P = { "name": String, "n": Int32 }
+
+val run = (round: Int32): Null =>
+  val recs: { String: P } = {}
+  val flags: { String: Boolean } = {}
+  val lists: { String: Int32[] } = {}
+  val inner: { String: { String: Int32 } } = {}
+  val floats: { Int32: Float32 } = {}
+  val ints: { String: Int32 } = {}
+  val words: { Int32: String } = {}
+  val opt: { String: String | Null } = {}
+  val any: { String: AnyVal } = {}
+  range(0, 3).for(i =>
+    val k = "key ${ i + round }"
+    recs[k] = { "name": "name ${ i }", "n": i }
+    flags[k] = i % 2 == 0
+    lists[k] = [i, i + 1]
+    inner[k] = { "a": i }
+    floats[i] = i.toFloat32()
+    ints[k] = i * 10
+    words[i] = "word ${ i }"
+    opt[k] = if i == 1 then null else "o${ i }"
+    any[k] = if i == 1 then [1, 2] else { "x": "y ${ i }" })
+  recs.values().for(r => r["n"] = r["n"] + 100)
+  print(recs.values().map(r => "${ r["name"] }=${ r["n"] }").join(","))
+  val kept: P[] = recs.values().filter(r => r["n"] > 101)
+  print(kept)
+  print(recs.values().find(r => r["n"] == 101))
+  print(flags.values().some(f => !f))
+  print(lists.values().reduce(0, (a, l) => a + length(l)))
+  lists.values().for(l => l.push(9))
+  print(lists)
+  print(inner.values().map(m => m))
+  print(floats.values().reduce(0.0, (a, f) => a + f))
+  print(ints.values().reduce(0, (a, n) => a + n))
+  print(words.values().map(w => w))
+  print(opt.values().map(o => o ?? "none"))
+  var seen: AnyVal[] = []
+  any.values().for(v => seen.push(v))
+  print(seen)
+  var n = 0
+  flags.values().while(f =>
+    n = n + 1
+    return f)
+  print(n)
+  kept.for(r => r["n"] = 7)
+  print(recs.values().filter(r => r["n"] > 0).map(r => r["n"]))
+  ints.values().for(v => ints["new ${ v }"] = v)
+  print(ints.values().reduce(0, (a, v) => a + v))
+  return null
+
+run(0)
+run(7)
+"#;
+    let once = [
+        "name 0=100,name 1=101,name 2=102",
+        r#"[{"name": "name 2", "n": 102}]"#,
+        r#"{"name": "name 1", "n": 101}"#,
+        "true",
+        "6",
+    ];
+    let rest = |round: i32| {
+        vec![
+            format!(
+                r#"{{"key {}": [0, 1, 9], "key {}": [1, 2, 9], "key {}": [2, 3, 9]}}"#,
+                round,
+                round + 1,
+                round + 2
+            ),
+            r#"[{"a": 0}, {"a": 1}, {"a": 2}]"#.to_string(),
+            "3.0".to_string(),
+            "30".to_string(),
+            r#"["word 0", "word 1", "word 2"]"#.to_string(),
+            r#"["o0", "none", "o2"]"#.to_string(),
+            r#"[{"x": "y 0"}, [1, 2], {"x": "y 2"}]"#.to_string(),
+            "2".to_string(),
+            "[100, 101, 7]".to_string(),
+            "60".to_string(),
+        ]
+    };
+    let want: Vec<String> = [0, 7]
+        .into_iter()
+        .flat_map(|round| once.iter().map(|s| s.to_string()).chain(rest(round)))
+        .collect();
+    assert_eq!(run(source), want);
+    // Only the loop whose callback writes the map takes a list.
+    let body = ir_function(&build_ir(source), "run");
+    let lists = body.matches("@\"values$").count() + body.matches("@lin_map_values(").count();
+    assert_eq!(lists, 1, "a list was made:\n{body}");
+    if let Some(out) = run_asan_case_full(source, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}

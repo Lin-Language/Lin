@@ -3109,3 +3109,5 @@ mod spread_sum_append;
 mod sum_pattern_reads;
 #[path = "integration_topics/nullable_record_dynamic_read.rs"]
 mod nullable_record_dynamic_read;
+#[path = "integration_topics/default_values.rs"]
+mod default_values;

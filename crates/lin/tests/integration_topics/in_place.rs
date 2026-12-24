@@ -879,3 +879,503 @@ appended()
         assert_eq!(out, want);
     }
 }
+
+// `take`, `drop` and `slice` cut their list down in place when nothing else can see it.
+
+const CUT_SRC: &str = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, take, drop, filter } from "std/iter"
+import { length, push, slice } from "std/array"
+
+type R = { "n": Int32, "s": String }
+type H = { "items": String[] }
+
+var glob: String[] = ["g0", "g1", "g2", "g3"]
+
+val names = (n: Int32) => range(0, n).map(i => "s${i}")
+val recs = (n: Int32) => range(0, n).map(i => { "n": i, "s": "r${i}" })
+
+val pops = () =>
+  var a = names(6)
+  var b = range(0, 6).map(i => i * 10)
+  var c: R[] = recs(6)
+  var d = range(0, 6).map(i => names(i))
+  range(0, 4).for(_ =>
+    val ta = a[length(a) - 1]
+    val tc = c[length(c) - 1]
+    val td = d[length(d) - 1]
+    a = a.slice(0, length(a) - 1)
+    b = b.slice(0, -1)
+    c = c.slice(0, -1)
+    d = d.take(length(d) - 1)
+    print("${toString(ta)} ${toString(tc)} ${toString(td)}")
+    push(a, "p")
+    push(b, 1)
+    push(c, { "n": 100, "s": "p" })
+    a = a.drop(1)
+    b = b.drop(1)
+    c = c.drop(1)
+    d = d.drop(0)
+    print("${toString(a)} ${toString(b)} ${toString(c)} ${toString(d)}"))
+  return 0
+
+val aliased = () =>
+  var a = names(4)
+  val kept = a
+  a = a.slice(1, 3)
+  print("${toString(kept)} ${toString(a)}")
+  var b = names(4)
+  val any: AnyVal = b
+  b = b.drop(2)
+  print("${toString(any)} ${toString(b)}")
+  var c: R[] = recs(4)
+  val held: R[][] = []
+  held.push(c)
+  c = c.take(1)
+  print("${toString(held)} ${toString(c)}")
+  val h: H = { "items": names(4) }
+  val l = h["items"]
+  h["items"] = h["items"].drop(1)
+  print("${toString(l)} ${toString(h)}")
+  val h2 = h
+  h["items"] = h["items"].drop(1)
+  print("${toString(h2)} ${toString(h)}")
+  return 0
+
+val inParam = (xs: String[]) =>
+  var mine = xs
+  mine = mine.drop(2)
+  return "${toString(mine)} ${toString(xs.take(1))} ${toString(xs)}"
+
+val captured = () =>
+  var s = names(5)
+  val before = s
+  val pop = () =>
+    s = s.slice(0, length(s) - 1)
+    return length(s)
+  print("${pop()} ${pop()} ${toString(s)} ${toString(before)}")
+  var t = names(5)
+  val cut = () =>
+    t = t.drop(1)
+    return 0
+  cut()
+  cut()
+  print(t)
+  return 0
+
+val walkedLocal = () =>
+  var xs = names(4)
+  xs.for(x =>
+    xs = xs.drop(1)
+    print("${x} ${toString(xs)}"))
+  var ys = names(4)
+  ys.for(y =>
+    ys = ys.slice(0, length(ys) - 1)
+    print("${y} ${toString(ys)}"))
+  var zs = names(4)
+  print(zs.map(z =>
+    zs = zs.drop(1)
+    return "${z}:${length(zs)}"))
+  var ws = names(4)
+  print(ws.filter(w =>
+    ws = ws.take(1)
+    return true))
+  return 0
+
+val edges = () =>
+  val bounds = [-100, -5, -4, -2, -1, 0, 1, 2, 4, 5, 100, 2147483647, -2147483647]
+  bounds.for(n =>
+    var a = names(4)
+    a = a.take(n)
+    var b = names(4)
+    b = b.drop(n)
+    var c = names(4)
+    c = c.slice(n)
+    print("${n} ${toString(a)} ${toString(b)} ${toString(c)}")
+    bounds.for(m =>
+      var d = range(0, 4).map(i => i)
+      d = d.slice(n, m)
+      push(d, 9)
+      print("${n} ${m} ${toString(d)}")))
+  return 0
+
+pops()
+aliased()
+val outer = names(4)
+print(inParam(outer))
+print(outer)
+captured()
+walkedLocal()
+edges()
+val gk = glob
+glob = glob.drop(1)
+print("${toString(gk)} ${toString(glob)}")
+glob = glob.drop(1)
+print(glob)
+range(0, 1).for(_ =>
+  glob.for(g =>
+    glob = glob.drop(1)
+    print("${g} ${toString(glob)}")))
+"##;
+
+const CUT_OUT: &str = r##"s5 {"n": 5, "s": "r5"} ["s0", "s1", "s2", "s3", "s4"]
+["s1", "s2", "s3", "s4", "p"] [10, 20, 30, 40, 1] [{"n": 1, "s": "r1"}, {"n": 2, "s": "r2"}, {"n": 3, "s": "r3"}, {"n": 4, "s": "r4"}, {"n": 100, "s": "p"}] [[], ["s0"], ["s0", "s1"], ["s0", "s1", "s2"], ["s0", "s1", "s2", "s3"]]
+p {"n": 100, "s": "p"} ["s0", "s1", "s2", "s3"]
+["s2", "s3", "s4", "p"] [20, 30, 40, 1] [{"n": 2, "s": "r2"}, {"n": 3, "s": "r3"}, {"n": 4, "s": "r4"}, {"n": 100, "s": "p"}] [[], ["s0"], ["s0", "s1"], ["s0", "s1", "s2"]]
+p {"n": 100, "s": "p"} ["s0", "s1", "s2"]
+["s3", "s4", "p"] [30, 40, 1] [{"n": 3, "s": "r3"}, {"n": 4, "s": "r4"}, {"n": 100, "s": "p"}] [[], ["s0"], ["s0", "s1"]]
+p {"n": 100, "s": "p"} ["s0", "s1"]
+["s4", "p"] [40, 1] [{"n": 4, "s": "r4"}, {"n": 100, "s": "p"}] [[], ["s0"]]
+["s0", "s1", "s2", "s3"] ["s1", "s2"]
+["s0", "s1", "s2", "s3"] ["s2", "s3"]
+[[{"n": 0, "s": "r0"}, {"n": 1, "s": "r1"}, {"n": 2, "s": "r2"}, {"n": 3, "s": "r3"}]] [{"n": 0, "s": "r0"}]
+["s0", "s1", "s2", "s3"] {"items": ["s1", "s2", "s3"]}
+{"items": ["s2", "s3"]} {"items": ["s2", "s3"]}
+["s2", "s3"] ["s0"] ["s0", "s1", "s2", "s3"]
+["s0", "s1", "s2", "s3"]
+4 3 ["s0", "s1", "s2"] ["s0", "s1", "s2", "s3", "s4"]
+["s2", "s3", "s4"]
+s0 ["s1", "s2", "s3"]
+s1 ["s2", "s3"]
+s2 ["s3"]
+s3 []
+s0 ["s0", "s1", "s2"]
+s1 ["s0", "s1"]
+s2 ["s0"]
+s3 []
+["s0:3", "s1:2", "s2:1", "s3:0"]
+["s0", "s1", "s2", "s3"]
+-100 [] ["s0", "s1", "s2", "s3"] ["s0", "s1", "s2", "s3"]
+-100 -100 [9]
+-100 -5 [9]
+-100 -4 [9]
+-100 -2 [0, 1, 9]
+-100 -1 [0, 1, 2, 9]
+-100 0 [9]
+-100 1 [0, 9]
+-100 2 [0, 1, 9]
+-100 4 [0, 1, 2, 3, 9]
+-100 5 [0, 1, 2, 3, 9]
+-100 100 [0, 1, 2, 3, 9]
+-100 2147483647 [0, 1, 2, 3, 9]
+-100 -2147483647 [9]
+-5 [] ["s0", "s1", "s2", "s3"] ["s0", "s1", "s2", "s3"]
+-5 -100 [9]
+-5 -5 [9]
+-5 -4 [9]
+-5 -2 [0, 1, 9]
+-5 -1 [0, 1, 2, 9]
+-5 0 [9]
+-5 1 [0, 9]
+-5 2 [0, 1, 9]
+-5 4 [0, 1, 2, 3, 9]
+-5 5 [0, 1, 2, 3, 9]
+-5 100 [0, 1, 2, 3, 9]
+-5 2147483647 [0, 1, 2, 3, 9]
+-5 -2147483647 [9]
+-4 [] ["s0", "s1", "s2", "s3"] ["s0", "s1", "s2", "s3"]
+-4 -100 [9]
+-4 -5 [9]
+-4 -4 [9]
+-4 -2 [0, 1, 9]
+-4 -1 [0, 1, 2, 9]
+-4 0 [9]
+-4 1 [0, 9]
+-4 2 [0, 1, 9]
+-4 4 [0, 1, 2, 3, 9]
+-4 5 [0, 1, 2, 3, 9]
+-4 100 [0, 1, 2, 3, 9]
+-4 2147483647 [0, 1, 2, 3, 9]
+-4 -2147483647 [9]
+-2 [] ["s0", "s1", "s2", "s3"] ["s2", "s3"]
+-2 -100 [9]
+-2 -5 [9]
+-2 -4 [9]
+-2 -2 [9]
+-2 -1 [2, 9]
+-2 0 [9]
+-2 1 [9]
+-2 2 [9]
+-2 4 [2, 3, 9]
+-2 5 [2, 3, 9]
+-2 100 [2, 3, 9]
+-2 2147483647 [2, 3, 9]
+-2 -2147483647 [9]
+-1 [] ["s0", "s1", "s2", "s3"] ["s3"]
+-1 -100 [9]
+-1 -5 [9]
+-1 -4 [9]
+-1 -2 [9]
+-1 -1 [9]
+-1 0 [9]
+-1 1 [9]
+-1 2 [9]
+-1 4 [3, 9]
+-1 5 [3, 9]
+-1 100 [3, 9]
+-1 2147483647 [3, 9]
+-1 -2147483647 [9]
+0 [] ["s0", "s1", "s2", "s3"] ["s0", "s1", "s2", "s3"]
+0 -100 [9]
+0 -5 [9]
+0 -4 [9]
+0 -2 [0, 1, 9]
+0 -1 [0, 1, 2, 9]
+0 0 [9]
+0 1 [0, 9]
+0 2 [0, 1, 9]
+0 4 [0, 1, 2, 3, 9]
+0 5 [0, 1, 2, 3, 9]
+0 100 [0, 1, 2, 3, 9]
+0 2147483647 [0, 1, 2, 3, 9]
+0 -2147483647 [9]
+1 ["s0"] ["s1", "s2", "s3"] ["s1", "s2", "s3"]
+1 -100 [9]
+1 -5 [9]
+1 -4 [9]
+1 -2 [1, 9]
+1 -1 [1, 2, 9]
+1 0 [9]
+1 1 [9]
+1 2 [1, 9]
+1 4 [1, 2, 3, 9]
+1 5 [1, 2, 3, 9]
+1 100 [1, 2, 3, 9]
+1 2147483647 [1, 2, 3, 9]
+1 -2147483647 [9]
+2 ["s0", "s1"] ["s2", "s3"] ["s2", "s3"]
+2 -100 [9]
+2 -5 [9]
+2 -4 [9]
+2 -2 [9]
+2 -1 [2, 9]
+2 0 [9]
+2 1 [9]
+2 2 [9]
+2 4 [2, 3, 9]
+2 5 [2, 3, 9]
+2 100 [2, 3, 9]
+2 2147483647 [2, 3, 9]
+2 -2147483647 [9]
+4 ["s0", "s1", "s2", "s3"] [] []
+4 -100 [9]
+4 -5 [9]
+4 -4 [9]
+4 -2 [9]
+4 -1 [9]
+4 0 [9]
+4 1 [9]
+4 2 [9]
+4 4 [9]
+4 5 [9]
+4 100 [9]
+4 2147483647 [9]
+4 -2147483647 [9]
+5 ["s0", "s1", "s2", "s3"] [] []
+5 -100 [9]
+5 -5 [9]
+5 -4 [9]
+5 -2 [9]
+5 -1 [9]
+5 0 [9]
+5 1 [9]
+5 2 [9]
+5 4 [9]
+5 5 [9]
+5 100 [9]
+5 2147483647 [9]
+5 -2147483647 [9]
+100 ["s0", "s1", "s2", "s3"] [] []
+100 -100 [9]
+100 -5 [9]
+100 -4 [9]
+100 -2 [9]
+100 -1 [9]
+100 0 [9]
+100 1 [9]
+100 2 [9]
+100 4 [9]
+100 5 [9]
+100 100 [9]
+100 2147483647 [9]
+100 -2147483647 [9]
+2147483647 ["s0", "s1", "s2", "s3"] [] []
+2147483647 -100 [9]
+2147483647 -5 [9]
+2147483647 -4 [9]
+2147483647 -2 [9]
+2147483647 -1 [9]
+2147483647 0 [9]
+2147483647 1 [9]
+2147483647 2 [9]
+2147483647 4 [9]
+2147483647 5 [9]
+2147483647 100 [9]
+2147483647 2147483647 [9]
+2147483647 -2147483647 [9]
+-2147483647 [] ["s0", "s1", "s2", "s3"] ["s0", "s1", "s2", "s3"]
+-2147483647 -100 [9]
+-2147483647 -5 [9]
+-2147483647 -4 [9]
+-2147483647 -2 [0, 1, 9]
+-2147483647 -1 [0, 1, 2, 9]
+-2147483647 0 [9]
+-2147483647 1 [0, 9]
+-2147483647 2 [0, 1, 9]
+-2147483647 4 [0, 1, 2, 3, 9]
+-2147483647 5 [0, 1, 2, 3, 9]
+-2147483647 100 [0, 1, 2, 3, 9]
+-2147483647 2147483647 [0, 1, 2, 3, 9]
+-2147483647 -2147483647 [9]
+["g0", "g1", "g2", "g3"] ["g1", "g2", "g3"]
+["g2", "g3"]
+g2 ["g3"]
+g3 []"##;
+
+#[test]
+fn test_cutting_a_list_never_changes_a_value_held_elsewhere() {
+    let expected: Vec<&str> = CUT_OUT.lines().collect();
+    assert_eq!(run_rc_exact(CUT_SRC), expected);
+    if let Some(out) = run_asan_case(CUT_SRC, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_cutting_a_list_that_only_its_variable_holds_is_in_place() {
+    let head = r##"import { print } from "std/io"
+import { range, for, map, reduce, take, drop } from "std/iter"
+import { toString } from "std/string"
+import { length, slice } from "std/array"
+val numbers = () => range(0, 2000).map(i => i)
+val words = () => range(0, 2000).map(i => "s${i}")
+val records = () => range(0, 2000).map(i => { "n": i, "s": "r${i}" })
+"##;
+    let forms: &[(&str, &str)] = &[
+        ("pop", r##"var q = words()
+range(0, 1000).for(i => q = q.slice(0, length(q) - 1))
+print(length(q))"##),
+        ("drop_local", r##"val f = () =>
+  var q = numbers()
+  range(0, 1000).for(i => q = q.drop(1))
+  return length(q)
+print(f())"##),
+        ("take_records", r##"var q = records()
+range(0, 1000).for(i => q = q.take(length(q) - 1))
+print(length(q))"##),
+        ("reduce_drop", r##"print(length(range(0, 1000).reduce(numbers(), (acc, i) => acc.drop(1))))"##),
+        ("field", r##"val box: { "items": String[] } = { "items": words() }
+range(0, 1000).for(i => box["items"] = box["items"].drop(1))
+print(length(box["items"]))"##),
+    ];
+    for (name, body) in forms {
+        if let Some(cut) = extended_in_place(&format!("{head}{body}"), &format!("cut_{name}")) {
+            assert!(cut >= 990, "{name}: only {cut} steps were in place");
+        }
+    }
+}
+
+// A pop drops one element of a list its variable holds alone, releasing whatever that element owns; a list
+// anything else holds keeps it.
+const POP_SRC: &str = r##"import { print } from "std/io"
+import { range, for, map, take, drop, reduce } from "std/iter"
+import { toString } from "std/string"
+import { length, push, slice } from "std/array"
+import { async, await, frozen } from "std/async"
+
+type R = { "n": Int32, "s": String }
+type S = { "type": "a", "s": String } | { "type": "b", "n": Int32[] }
+type U = String | Int32 | Int32[]
+
+val words: String[] = []
+words.push("lit")
+val make = (i: Int32): String => "w${i}"
+val shape = (i: Int32): S => if i % 2 == 0 then { "type": "a", "s": make(i) } else { "type": "b", "n": [i] }
+
+val run = (round: Int32): Null =>
+  var strs: String[] = [make(0), "lit", make(2), make(3), make(4)]
+  var recs: R[] = range(0, 5).map(i => { "n": i, "s": make(i) })
+  var sums: S[] = range(0, 5).map(shape)
+  var unions: U[] = [make(0), 1, [2], make(3), [4]]
+  var lists: String[][] = range(0, 5).map(i => [make(i)])
+  var nullable: (String | Null)[] = [make(0), null, make(2), null, make(4)]
+  var numbers: Int32[] = [0, 1, 2, 3, 4]
+  val kept = strs
+  strs = strs.slice(0, length(strs) - 1)
+  print(toString(kept))
+  val held = [recs]
+  recs = recs.take(length(recs) - 1)
+  print(toString(held))
+  range(0, 3).for(i =>
+    strs = strs.slice(0, length(strs) - 1)
+    recs = recs.slice(0, -1)
+    sums = sums.take(length(sums) - 1)
+    unions = unions.slice(0, length(unions) - 1)
+    lists = lists.take(length(lists) - 1)
+    nullable = nullable.slice(0, -1)
+    numbers = numbers.take(length(numbers) - 1))
+  print("${toString(strs)} ${toString(recs)} ${toString(sums)}")
+  print("${toString(unions)} ${toString(lists)} ${toString(nullable)} ${toString(numbers)}")
+  range(0, 4).for(i =>
+    strs = strs.take(length(strs) - 1)
+    recs = recs.take(length(recs) - 1)
+    sums = sums.slice(0, -1)
+    unions = unions.slice(0, -100)
+    lists = lists.slice(0, length(lists) - 1)
+    nullable = nullable.take(-1)
+    numbers = numbers.slice(0, -1))
+  print("${toString(strs)} ${toString(recs)} ${toString(sums)} ${toString(unions)} ${toString(lists)} ${toString(numbers)}")
+  var stack: String[] = []
+  var depth = 0
+  range(0, 200).for(i =>
+    if i % 3 == 2 then
+      stack = stack.slice(0, length(stack) - 1)
+    else
+      stack.push(make(i))
+    if length(stack) > depth then depth = length(stack))
+  range(0, 60).for(i => stack = stack.take(length(stack) - 1))
+  print("${depth} ${toString(stack)}")
+  var captured: String[] = [make(1), make(2)]
+  val read = () => toString(captured)
+  captured = captured.take(length(captured) - 1)
+  print(read())
+  val ice: String[] = frozen([make(5), make(6)])
+  var thawed = ice
+  thawed = thawed.take(length(thawed) - 1)
+  print("${toString(ice)} ${toString(thawed)}")
+  return null
+
+val global: String[] = [make(7), "lit", make(8)]
+run(0)
+val job = async(() =>
+  var mine = global
+  mine = mine.slice(0, length(mine) - 1)
+  mine = mine.take(length(mine) - 1)
+  val local: String[] = [make(9)]
+  local.push("lit")
+  local.push(global[0])
+  return "${toString(mine)} ${toString(local)}")
+val r = job.await()
+print(if r is Error then "error" else r)
+print(toString(global))
+"##;
+
+const POP_OUT: &str = r##"["w0", "lit", "w2", "w3", "w4"]
+[[{"n": 0, "s": "w0"}, {"n": 1, "s": "w1"}, {"n": 2, "s": "w2"}, {"n": 3, "s": "w3"}, {"n": 4, "s": "w4"}]]
+["w0"] [{"n": 0, "s": "w0"}] [{"type": "a", "s": "w0"}, {"type": "b", "n": [1]}]
+["w0", 1] [["w0"], ["w1"]] ["w0", null] [0, 1]
+[] [] [] [] [] []
+68 ["w0", "w3", "w6", "w9", "w12", "w15", "w18", "w21"]
+["w1"]
+["w5", "w6"] ["w5"]
+["w7"] ["w9", "lit", "w7"]
+["w7", "lit", "w8"]"##;
+
+#[test]
+fn test_popping_releases_every_kind_of_element_and_leaves_shared_lists_alone() {
+    let expected: Vec<&str> = POP_OUT.lines().collect();
+    assert_eq!(run_rc_exact(POP_SRC), expected);
+    if let Some(out) = run_asan_case(POP_SRC, true, true) {
+        assert_eq!(out, expected);
+    }
+}

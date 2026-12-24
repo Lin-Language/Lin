@@ -1,5 +1,5 @@
-indexOf$Int32: lin_array_get_value=1 lin_flat_array_oob_at=1 lin_tagged_drop_value=1 lin_unbox_int32=1
-kernel: lin_array_get_value=4 lin_array_release=2 lin_flat_array_alloc_i32=4 lin_flat_array_oob_at=5 lin_flat_array_push_i32=2 lin_panic=5 lin_tagged_drop_value=5 lin_unbox_int32=5
+indexOf$Int32: lin_array_borrow_value=1 lin_flat_array_oob_at=1 lin_tagged_drop_value=1 lin_unbox_int32=1
+kernel: lin_array_borrow_value=4 lin_array_release=2 lin_flat_array_alloc_i32=4 lin_flat_array_oob_at=5 lin_flat_array_push_i32=2 lin_panic=5 lin_tagged_drop_value=5 lin_unbox_int32=5
 main: lin_box_str=3 lin_closure_release=4 lin_string_build_parts=3 lin_string_release=3 lin_tagged_free_box=3
 push$Int32: lin_box_int32=1 lin_flat_array_push_i32=1 lin_push_dyn=1 lin_tagged_release=1
 run: lin_array_release=1 lin_flat_array_alloc_i32=1

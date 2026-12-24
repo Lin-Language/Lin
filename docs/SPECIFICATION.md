@@ -447,7 +447,7 @@ type AnyVal =
 
 The last form above is informal shorthand: an `AnyVal`-valued object is any object whose fields are themselves `AnyVal`. A *typed* index signature with a concrete value type does exist as real syntax — `{ String: T }` (§5.1.1).
 
-`AnyVal` is **JSON-shaped and cannot smuggle an opaque handle**: `Stream<T>`, `Promise<T>`, `Shared<T>`, and `TarEntry` are rejected from widening into it (a live handle has RC/identity/serialization semantics a dynamic value type cannot honour). Code that must hold or forward an opaque or shape-agnostic value uses a **generic `<T>`** (a real type parameter *does* carry handles) or a **union** for a closed set — not `AnyVal`. There is intentionally no universal `Any` top type. A function value does not widen into `AnyVal` either, by any route: not by a store or `push` through an `AnyVal`, not as the result of a function literal whose context expects `AnyVal`, and not through a type parameter: a generic function that converts a `T` to `AnyVal` accepts data and is a compile-time error where `T` is, or holds, a function. `Iterator` currently still does.
+`AnyVal` is **JSON-shaped and cannot smuggle an opaque handle**: `Stream<T>`, `Promise<T>`, `Shared<T>`, and `TarEntry` are rejected from widening into it (a live handle has RC/identity/serialization semantics a dynamic value type cannot honour). Code that must hold or forward an opaque or shape-agnostic value uses a **generic `<T>`** (a real type parameter *does* carry handles) or a **union** for a closed set — not `AnyVal`. There is intentionally no universal `Any` top type. A call of an `AnyVal` is therefore a compile-time error. A function value does not widen into `AnyVal` either, by any route: not by a store or `push` through an `AnyVal`, not as the result of a function literal whose context expects `AnyVal`, and not through a type parameter: a generic function that converts a `T` to `AnyVal` accepts data and is a compile-time error where `T` is, or holds, a function. `Iterator` currently still does.
 
 `Error` is a built-in structural alias for the conventional error value `{ "type": "error", "message": String }` (§20). It composes in unions and is discriminated with `is Error`. As a structural alias it is **not** a sealed named record (§5.9.1): an `Error`-typed value may carry extra fields, and `is Error` permits them. Its `"type"` field is the literal `"error"`, the tag `is Error` tests at runtime, so a record with any other tag (`{ "type": "parse", "message": ... }`) is not an `Error` and is a compile error where one is expected. Annotate a record bound to a `val` (`val e: Error = { "type": "error", ... }`) so its tag keeps the literal type instead of widening to `String`.
 
@@ -2197,6 +2197,9 @@ Rules:
 - Default-fill applies uniformly to direct calls, dot-application
   (`x.f(...)`, §16), and calls through a first-class function value
   (`val g = greet; g("World")`).
+- The defaults belong to the function value. A `var`, list or parameter can hold
+  functions that require different numbers of arguments; a call that passes fewer
+  arguments than the value requires is a runtime error.
 - To partially apply a function that has defaults — rather than fill them — use
   an explicit trailing comma (§15.2): `greet("World",)` yields a function
   awaiting `greeting`.

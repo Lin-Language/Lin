@@ -200,6 +200,8 @@ impl<'ctx> Codegen<'ctx> {
                     let mut h = std::collections::hash_map::DefaultHasher::new();
                     format!("{:?}", fty).hash(&mut h);
                     format!("~{:x}", h.finish())
+                } else if let Some(n) = Self::other_named_record(all_fields, fty) {
+                    format!("~{}", n.0)
                 } else {
                     String::new()
                 };
@@ -213,14 +215,24 @@ impl<'ctx> Codegen<'ctx> {
         // field write tests it. Descriptors that share this global share the layout key, so the
         // verdict is the same for all of them.
         let immut_flag: u64 = self.verify_immut.as_ref().is_some_and(|set| set.contains(&lin_ir::immut::record_node_key(&Self::record_layout_key(layout)))) as u64;
-        // Resolve nested named-desc pointers BEFORE adding this global (recursion). `None` marks a
-        // SELF-recursive nullable field (`next: T | Null` surviving as `Union([Named(T), Null])`): it
-        // points back at THIS descriptor (patched in once the global exists). The array packing gate
-        // (`Type::sealed_array_elem`) only admits the Named form when it names the element itself, so
-        // "the enclosing record" is exactly what it refers to. A resolved nullable record
+        // Declared before the nested descriptors are resolved, so a recursive type refers back to it.
+        // Member TYPES do not depend on the pointer values, so null pointers fix the global's type.
+        let row_count = fields.len();
+        let desc_ty = {
+            let mut tys: Vec<inkwell::types::BasicTypeEnum<'ctx>> = vec![i32_ty.into(), i32_ty.into()];
+            let mut unused = Vec::new();
+            for k in fields.keys() {
+                tys.extend([i32_ty.into(), i32_ty.into(), ptr_ty.into()] as [inkwell::types::BasicTypeEnum<'ctx>; 3]);
+                self.push_named_row_name(&mut unused, &mut tys, k);
+            }
+            self.context.struct_type(&tys, true) // PACKED
+        };
+        let global = self.module.add_global(desc_ty, None, &key);
+        // `None` marks a nullable field naming THIS record (`next: T | Null` surviving as
+        // `Union([Named(T), Null])`): it points back at this descriptor. A resolved nullable record
         // (`In | Null`) gets the inner record's descriptor via `nullable_sealed_record_type` (the
         // nested row is otherwise NULL and the runtime's boxed-element packer / materializer faults).
-        let mut nested_ptrs: Vec<Option<inkwell::values::PointerValue<'ctx>>> = Vec::with_capacity(fields.len());
+        let mut nested_ptrs: Vec<Option<inkwell::values::PointerValue<'ctx>>> = Vec::with_capacity(row_count);
         for fty in fields.values() {
             if Self::sealed_named_field_kind(fty) == Some(Self::NKIND_SEALED) {
                 if let Some(nf) = Self::sealed_fields(fty).or_else(|| Self::nullable_sealed_record_type(fty)) {
@@ -229,7 +241,8 @@ impl<'ctx> Codegen<'ctx> {
                     continue;
                 }
                 if Self::is_named_nullable_union(fty) {
-                    nested_ptrs.push(None);
+                    let other = Self::other_named_record(all_fields, fty);
+                    nested_ptrs.push(other.map(|(_, f)| self.sealed_named_descriptor(&f)));
                     continue;
                 }
             }
@@ -259,8 +272,6 @@ impl<'ctx> Codegen<'ctx> {
         // it lands on an 8-byte boundary. The runtime reads the blob byte-by-byte (offset-walked, not
         // strided), so it is agnostic to this padding as long as it skips the header pad and rounds the
         // row stride up to 8 — see `read_named_field` / the `cur` init in `lin-runtime/src/sealed.rs`.
-        // Built twice: member TYPES do not depend on pointer values, so pass 1 (self = null) fixes the
-        // global's type, pass 2 fills in the self-reference.
         let build = |self_ptr: inkwell::values::PointerValue<'ctx>| {
         let mut members: Vec<inkwell::values::BasicValueEnum<'ctx>> = Vec::new();
         let mut member_tys: Vec<inkwell::types::BasicTypeEnum<'ctx>> = Vec::new();
@@ -286,15 +297,27 @@ impl<'ctx> Codegen<'ctx> {
         }
         (members, member_tys)
         };
-        let (_, member_tys) = build(ptr_ty.const_null());
-        let desc_ty = self.context.struct_type(&member_tys, true); // PACKED
-        let global = self.module.add_global(desc_ty, None, &key);
         let (members, _) = build(global.as_pointer_value());
         let desc_val = self.context.const_struct(&members, true);
         global.set_initializer(&desc_val);
         global.set_constant(true);
         global.set_alignment(8); // macOS ld64: pointer fixups in the blob must be 8-byte aligned.
         global.as_pointer_value()
+    }
+
+    /// The record a `Named(n) | Null` field refers to, where that is not the enclosing record
+    /// (`enclosing`): a recursive type reached through an inline record or another type.
+    fn other_named_record(
+        enclosing: &indexmap::IndexMap<String, Type>,
+        fty: &Type,
+    ) -> Option<(String, indexmap::IndexMap<String, Type>)> {
+        let Type::Union(ms) = fty else { return None };
+        if !Self::is_named_nullable_union(fty) {
+            return None;
+        }
+        let name = ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n) } else { None })?;
+        let fields = Type::nullable_record_fields(fty)?;
+        (!Type::same_layout(&fields, enclosing)).then(|| (name.clone(), fields))
     }
 
     /// Append the field-name tail of a NamedField row: an inline immortal `LinString`
@@ -1820,6 +1843,30 @@ impl<'ctx> Codegen<'ctx> {
                     let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
                     if let Some(v) = self.reproject_nullable_record(raw, &src_fty, fty, llvm_fn) {
                         return (v, fty.clone(), true);
+                    }
+                }
+                if Self::field_slot(&src_fty) == FieldSlot::Ptr(PtrSlot::SumNode) {
+                    let nullable = Self::nullable_sum_type(fty);
+                    // A sum node read into its own nullable type is the same pointer, borrowed.
+                    if nullable.as_ref().is_some_and(|s| Type::same_sum_tags(&src_fty, s)) {
+                        let node = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                        return (node, fty.clone(), false);
+                    }
+                    // Into a sum laid out differently: a node of its own.
+                    let target = nullable.clone().or_else(|| Self::is_sum_type(fty).then(|| fty.clone()));
+                    if let Some(target) = target.filter(|t| !Type::same_sum_tags(&src_fty, t)) {
+                        let node = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                        let map = self.sumnode_materialize_to_object(node, &src_fty, llvm_fn);
+                        let boxed = self.box_map_of(map);
+                        let copy = self.sumnode_project_from_boxed(boxed, &any, &target, llvm_fn);
+                        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                        if !Self::field_slot(fty).is_tagged() {
+                            return (copy, fty.clone(), true);
+                        }
+                        let tagged = self.box_nullable_sumnode(copy.into_pointer_value(), &target, llvm_fn);
+                        self.emit_release(copy, &target);
+                        return (tagged, any, true);
                     }
                 }
                 // A nullable record is held as a raw pointer, which a union slot cannot take as it is.

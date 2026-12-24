@@ -189,6 +189,14 @@ fn is_nullable_narrowing(from: &Type, to: &Type) -> bool {
     }
 }
 
+/// Whether a written-out record of type `from` going into a slot typed by a recursive record's name
+/// has to be boxed.
+pub(crate) fn boxes_into_name(from: &Type, to: &Type) -> bool {
+    matches!(from, Type::Object { .. })
+        && matches!(to, Type::Named(n) if !Type::is_sum_alias_name(n)
+            && (Type::named_record_fields(n).is_some() || matches!(Type::alias_body(n), Some(Type::Object { .. }))))
+}
+
 /// The `type_repr_differs` half: the box / project / re-layout boundary between pointer-ish
 /// representations. `None` = identity.
 pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
@@ -202,6 +210,11 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
             return None;
         }
         return if Type::same_sum_tags(from, to) { None } else { Some(NullableSumConv) };
+    }
+    // A value typed by a recursive record's name alone is held boxed: a written-out record going
+    // there (a parameter or element typed by the name) enters a box that shares it.
+    if boxes_into_name(from, to) {
+        return Some(Box);
     }
     // A sealed scalar record flowing into (or out of) a `Named` type reference: same physical
     // representation (an opaque struct ptr), no conversion.
@@ -237,7 +250,8 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
         // An alias that does not resolve falls through to the arms below, as before.
         if named_side {
             if let (Some(a), Some(b)) = (Type::nullable_record_fields(from), Type::nullable_record_fields(to)) {
-                return if Type::same_layout(&a, &b) { None } else { Some(NullableRecordReproject) };
+                let shared = Type::same_layout(&a, &b) && crate::anon_safety::declared_alike(from, to);
+                return if shared { None } else { Some(NullableRecordReproject) };
             }
         }
         if is_nullable_sealed_record(from) && !is_nullable_sealed_record(to) {
