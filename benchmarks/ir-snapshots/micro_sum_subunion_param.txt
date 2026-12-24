@@ -3,4 +3,4 @@ __lin_fn_4: lin_obj_alloc=3 lin_panic=1
 build: lin_obj_alloc=3 lin_panic=1
 eval: lin_panic=1
 evalOp: lin_panic=1
-main: lin_box_int64=1 lin_closure_release=3 lin_global_root=1 lin_tagged_release=1
+main: lin_args_init=1 lin_box_int64=1 lin_closure_release=3 lin_global_root=1 lin_tagged_release=1

@@ -55,6 +55,34 @@ pub fn sum_relayout(from: &Type, to: &Type) -> bool {
     Type::sum_type_or_null(&from) && Type::sum_type_or_null(&to) && !Type::same_sum_tags(&from, &to)
 }
 
+/// Whether a sum node going into `to`, a union not held as a node, has to be made a record of its
+/// own: a record `to` can be takes writes in a field that the node's record of the same keys cannot.
+pub fn sum_widens(from: &Type, to: &Type) -> bool {
+    let from = Type::sum_canon(from);
+    if !Type::sum_type_or_null(&from) || Type::sum_type_or_null(&Type::sum_canon(to)) {
+        return false;
+    }
+    let records = |t: &Type| match unfolded(t) {
+        Type::Union(members) => flat_members(&members)
+            .iter()
+            .filter_map(|m| match unfolded(m) {
+                Type::Object { fields, .. } => Some(fields),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let targets = records(to);
+    records(&from).iter().any(|s| {
+        targets.iter().any(|t| {
+            s.len() == t.len()
+                && t.keys().all(|k| s.contains_key(k))
+                && literal_fields_agree(s, t)
+                && t.iter().any(|(k, field)| !within(field, &s[k]))
+        })
+    })
+}
+
 /// Whether a tuple of `from` has to be made again to be a `to`: it holds records that `to` lays out
 /// differently, which would otherwise be copied afresh by every read.
 pub fn tuple_relayout(from: &Type, to: &Type) -> bool {
@@ -333,7 +361,7 @@ fn node(from: &Type, to: &Type, declared: bool, graph: &mut CopyGraph, seen: &mu
     let pairs: Vec<(&IndexMap<String, Type>, &IndexMap<String, Type>)> = sources
         .iter()
         .flat_map(|s| targets.iter().filter(move |t| t.keys().all(|k| s.contains_key(k))).map(move |t| (s, t)))
-        .filter(|(s, t)| t.iter().any(|(k, ty)| !stays(&s[k], ty, declared)) && literal_fields_agree(s, t))
+        .filter(|(s, t)| t.iter().any(|(k, ty)| !shared_field(&s[k], ty, declared)) && literal_fields_agree(s, t))
         .collect();
     if pairs.is_empty() {
         return None;
@@ -345,7 +373,11 @@ fn node(from: &Type, to: &Type, declared: bool, graph: &mut CopyGraph, seen: &mu
     for (source, target) in pairs {
         for (name, to_field) in target {
             let from_field = &source[name];
-            if stays(from_field, to_field, declared) || fields.iter().any(|(n, _)| n == name) {
+            if shared_field(from_field, to_field, declared) || fields.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            // The copied record holds its own scalar, so a write of another kind stays with it.
+            if stays(from_field, to_field, declared) && immutable(from_field) {
                 continue;
             }
             if Type::sum_type_or_null(from_field) && Type::sum_type_or_null(to_field) {
@@ -364,6 +396,21 @@ fn node(from: &Type, to: &Type, declared: bool, graph: &mut CopyGraph, seen: &mu
     }
     graph.0[at] = fields;
     Some(at)
+}
+
+/// Whether a record field of type `from` can be read and written as a `to` with the old record still
+/// holding it: it needs no other form, and whatever is written as a `to` is a `from`.
+fn shared_field(from: &Type, to: &Type, declared: bool) -> bool {
+    // One shape spelled two ways is one type, which `within` does not always see.
+    same(from, to, declared || both_named(from, to)) || stays(from, to, declared) && within(to, from)
+}
+
+/// Whether nothing can be written into a value of type `ty`.
+fn immutable(ty: &Type) -> bool {
+    match ty {
+        Type::Union(members) => flat_members(members).iter().all(immutable),
+        ty => ty.is_numeric() || matches!(ty, Type::Bool | Type::Str | Type::Null | Type::StrLit(_) | Type::IntLit(_)),
+    }
 }
 
 /// Whether no literal-typed field tells the two records apart.

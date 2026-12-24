@@ -164,6 +164,8 @@ pub struct Codegen<'ctx> {
     array_ptr_type: inkwell::types::PointerType<'ctx>,
     // Named functions (for call resolution and TCO detection)
     named_fns: HashMap<String, FunctionValue<'ctx>>,
+    /// Symbols of Lin functions declared by a call or closure before their module defined them.
+    forward_syms: std::collections::HashSet<String>,
     /// Sealed record bodies by alias name, harvested from every temp type of every compiled module.
     /// A `Named(n) | Null` field (the cycle-breaking self/outer/mutual reference, PERFORMANCE.md § Nullable records) hides
     /// record `n`'s fields from the type it appears in and codegen has no type environment, so a
@@ -425,6 +427,7 @@ impl<'ctx> Codegen<'ctx> {
             string_ptr_type,
             array_ptr_type,
             named_fns: HashMap::new(),
+            forward_syms: std::collections::HashSet::new(),
             named_records: HashMap::new(),
             intrinsic_slots: HashMap::new(),
             closure_count: 0,
@@ -1551,6 +1554,10 @@ impl<'ctx> Codegen<'ctx> {
             for (_, ty) in &func.params {
                 param_types.push(self.llvm_param_type(ty));
             }
+            // The C entry point takes the command line.
+            if func.id == lir::FuncId(0) && self.ir_anon_prefix.is_empty() {
+                param_types = vec![i32_ty.into(), ptr_ty.into()];
+            }
             let name = if func.name.as_deref() == Some("main") || func.name.is_none() {
                 if func.id == lir::FuncId(0) && self.ir_anon_prefix.is_empty() { "main".to_string() }
                 // Prefix anonymous functions with the module key when compiling an import, so
@@ -1563,7 +1570,18 @@ impl<'ctx> Codegen<'ctx> {
             // Local closures are named after their binding, so two top-level functions that each
             // bind a local `k` collide on the symbol and the second silently reuses the first's
             // body (and boxed-ABI wrapper, which is named after the symbol). Keep them distinct.
-            let name = if func.name.is_some() && !seen_fn_names.insert(name.clone()) {
+            // Every module is compiled into one LLVM module, so a name another function already
+            // has is only this function's if it was declared for it.
+            let taken = self.module.get_function(&name).is_some_and(|f| {
+                f.count_basic_blocks() > 0 || !self.forward_syms.contains(&name)
+            });
+            // An import's own symbols carry its prefix. A bare name is a local's binding, whose text can
+            // be another module's symbol, one not yet declared here. The main module is compiled last
+            // and defines the mocks of replaced exports under their symbols.
+            let prefix = self.ir_anon_prefix.as_str();
+            let squats = !prefix.is_empty()
+                && func.name.as_deref().is_some_and(|n| !n.starts_with(prefix) && may_be_module_symbol(n));
+            let name = if func.name.is_some() && (!seen_fn_names.insert(name.clone()) || taken || squats) {
                 format!("{}{}__lin_dup_{}", self.ir_anon_prefix, name, func.id.0)
             } else {
                 name
@@ -1838,7 +1856,10 @@ impl<'ctx> Codegen<'ctx> {
             let mut slice_byte_map: StdMap<lir::Temp, (BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>)> = StdMap::new();
             let interp_scalar = intrinsics::interp_scalar_parts(func);
             let string_appends = string_append::plans(func, &interp_scalar);
+            let appended: std::collections::HashSet<lir::Temp> =
+                string_appends.values().flat_map(|p| p.members.iter().copied()).collect();
             let spread_reuses = spread_reuse::plans(func);
+            let fresh = Self::fresh_containers(func);
             // Temps rebound to a moved string for the rest of its block, with their old values.
             let mut moved_strings: Vec<(lir::Temp, BasicValueEnum<'ctx>)> = Vec::new();
             // Get-set fusion (getset_map_fuse pass): for each fused Index, stores the raw slot
@@ -2051,6 +2072,12 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.position_at_end(bb);
                 temp_map.extend(moved_strings.drain(..));
 
+                if func.id == lir::FuncId(0) && self.ir_anon_prefix.is_empty() && block.id == func.blocks[0].id {
+                    let init = self.get_or_declare_fn("lin_args_init", void_ty.fn_type(&[i32_ty.into(), ptr_ty.into()], false));
+                    let params: Vec<_> = llvm_fn.get_params().into_iter().map(|p| p.into()).collect();
+                    self.builder.build_call(init, &params, "").unwrap();
+                }
+
                 if self.seal_globals
                     && func.id == lir::FuncId(0)
                     && self.ir_anon_prefix.is_empty()
@@ -2145,6 +2172,7 @@ impl<'ctx> Codegen<'ctx> {
                     if !copy_phis_pending.is_empty() && !matches!(instr, Instruction::Phi { .. }) {
                         self.copy_phis_arrive(func, &mut copy_phis_pending, &copy_stage, &temp_map);
                     }
+                    self.stamp_dynamic_stores(instr, &fresh, &func.temp_types, &temp_map);
                     match instr {
                         Instruction::Const { dst, val } => {
                             let llvm_val = match val {
@@ -2511,7 +2539,11 @@ impl<'ctx> Codegen<'ctx> {
                             else if let Some(&v) = temp_map.get(val) {
                                 // PART C: release shape from the pass-proven representation, not Type.
                                 let repr = func.repr_of(*val).clone();
-                                self.emit_release_repr(v, ty, &repr);
+                                if appended.contains(val) && matches!(ty, Type::Str | Type::StrLit(_)) && v.is_pointer_value() {
+                                    self.release_appended_string(v.into_pointer_value(), ty, &repr);
+                                } else {
+                                    self.emit_release_repr(v, ty, &repr);
+                                }
                             }
                         }
                         Instruction::CloneBox { dst, src, ty } => {
@@ -3006,6 +3038,13 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 }
                                 CallTarget::Named(name)
+                                    if string_index::CharRead::unchecked(name).is_some()
+                                        && string_index::CharRead::accepts(&arg_vals) =>
+                                {
+                                    let read = string_index::CharRead::unchecked(name).expect("guarded");
+                                    self.emit_ascii_read(read, &arg_vals)
+                                }
+                                CallTarget::Named(name)
                                     if string_index::CharRead::of(name).is_some()
                                         && string_index::CharRead::accepts(&arg_vals) =>
                                 {
@@ -3110,6 +3149,7 @@ impl<'ctx> Codegen<'ctx> {
                                             } else {
                                                 self.llvm_type(ret_ty).fn_type(&param_types, false)
                                             };
+                                            self.forward_syms.insert(name.clone());
                                             self.module.add_function(name, fn_ty, None)
                                         }
                                     };
@@ -3459,7 +3499,7 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 };
                                 if let (Some(parts), Some((slot, expected))) = (parts, target) {
-                                    let (result, moved) = self.compile_string_append(&parts, slot, expected);
+                                    let (result, moved) = self.compile_inline_append(&parts, slot, expected);
                                     for m in &plan.members {
                                         if let Some(old) = temp_map.get_mut(m) {
                                             moved_strings.push((*m, *old));
@@ -4305,6 +4345,7 @@ impl<'ctx> Codegen<'ctx> {
                                     } else {
                                         self.llvm_type(&ret_ty).fn_type(&llvm_params, false)
                                     };
+                                    self.forward_syms.insert(sym.clone());
                                     self.module.add_function(sym, fn_ty, None)
                                 }
                             };
@@ -4610,7 +4651,7 @@ impl<'ctx> Codegen<'ctx> {
                                 if !first_store && (Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) {
                                     let old = self.builder
                                         .load(llvm_ty, glob.as_pointer_value(), "ir_gv_old");
-                                    self.emit_release(old, ty);
+                                    self.release_overwritten(old, ty, string_appends.contains_key(value), &func.repr_of(*value));
                                 }
                                 // Globals hold the uniform boxed representation; the classifier
                                 // boxes flat temps stored here at their definition.
@@ -4725,7 +4766,7 @@ impl<'ctx> Codegen<'ctx> {
                                         let llvm_ty = self.llvm_type(ty);
                                         let old = self.builder
                                             .load(llvm_ty, c.into_pointer_value(), "ir_cell_old");
-                                        self.emit_release(old, ty);
+                                        self.release_overwritten(old, ty, string_appends.contains_key(value), &func.repr_of(*value));
                                     }
                                     debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a cell");
                                     let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);
@@ -4931,7 +4972,11 @@ impl<'ctx> Codegen<'ctx> {
                                 }
                                 // Only a value entering a union is boxed; one already in a union keeps its box.
                                 if self.scratch_temps.contains(dst) && !matches!(from_ty, Type::Null | Type::Union(_)) && !from_ty.is_any_val() {
-                                    temp_map.insert(*dst, self.build_tagged_val_alloca(&sv, from_ty).into());
+                                    let boxed = self.build_tagged_val_alloca(&sv, from_ty).into();
+                                    if Self::is_union_type(to_ty) {
+                                        self.emit_shape_stamp(boxed, from_ty);
+                                    }
+                                    temp_map.insert(*dst, boxed);
                                     continue;
                                 }
                                 let mut sv = sv;
@@ -5734,4 +5779,14 @@ mod tbaa_tests {
         assert_ne!(ElemClass::of(&Type::Int64), ElemClass::of(&Type::Float64));
         assert_eq!(ElemClass::of(&Type::Str), None);
     }
+}
+
+/// Whether `name` has the form of a standard-library, runtime or imported-module symbol.
+fn may_be_module_symbol(name: &str) -> bool {
+    name.starts_with("std_")
+        || name.starts_with("lin_")
+        || name.match_indices("_h").any(|(i, _)| {
+            let rest = &name.as_bytes()[i + 2..];
+            rest.len() > 16 && rest[16] == b'_' && rest[..16].iter().all(u8::is_ascii_hexdigit)
+        })
 }

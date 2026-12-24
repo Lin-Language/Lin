@@ -1176,3 +1176,176 @@ fn a_tuple_whose_records_differ_only_by_a_literal_type_is_shared() {
     let program = "import { print } from \"std/io\"\ntype R = { \"n\": Int32, \"k\": String, \"m\": Int32 }\ntype W = { \"n\": Int32, \"k\": \"a\", \"m\": 1 | 2 }\nval f = (p: [R, Int32]): Null =>\n  p[0][\"n\"] = 9\n  return null\nval v: [W, Int32] = [{ \"n\": 1, \"k\": \"a\", \"m\": 1 }, 2]\nf(v)\nprint(v[0][\"n\"])\n";
     assert_eq!(run(program), vec!["9"]);
 }
+
+/// A packed variant narrowed to its record is a copy, wherever a call takes it (#1360). The writes
+/// should arrive once a shared sum is kept boxed; these warnings then go.
+#[test]
+fn test_a_write_to_a_narrowed_packed_variant_that_came_through_a_call_is_warned_about() {
+    let forms = [
+        "  val e = [g].map(x => x)\n  e[0][\"u\"] = 2\n",
+        "  val e = [g].filter(x => true)\n  e[0][\"u\"] = 2\n",
+        "  val e = [g].reduce(g, (a, x) => x)\n  e[\"u\"] = 2\n",
+        "  val d: R[] = []\n  val e = add(d, g)\n  e[0][\"u\"] = 2\n",
+        "  val f = (): R => g\n  val e = f()\n  e[\"u\"] = 2\n",
+        "  call(y =>\n    y[\"u\"] = 2\n    return null\n  , g)\n",
+    ];
+    for form in forms {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+import {{ map, filter, reduce }} from "std/iter"
+type L = {{ "type": "l", "n": Int32 }}
+type T = L | R
+type R = {{ "type": "r", "u": Int32 }}
+val add = <E>(a: E[], x: E): E[] =>
+  a.push(x)
+  return a
+val call = (f: (R) => Null, x: R): Null => f(x)
+val g: T | Null = {{ "type": "r", "u": 1 }}
+if g is L || g == null then
+  print("l")
+else
+{form}print(g)
+"#
+        );
+        let (ok, text) = check(&src);
+        assert!(ok && text.contains("may go to a copy"), "expected a warning for:\n{src}\ngot: {text}");
+        assert_eq!(run(&src), &[r#"{"type": "r", "u": 1}"#], "{src}");
+    }
+}
+
+#[test]
+fn test_a_write_to_what_a_call_built_afresh_from_a_narrowed_variant_is_not_reported() {
+    let src = r#"import { print } from "std/io"
+import { map } from "std/iter"
+type L = { "type": "l", "n": Int32 }
+type T = L | R
+type R = { "type": "r", "u": Int32 }
+val g: T | Null = { "type": "r", "u": 1 }
+if g is L || g == null then
+  print("l")
+else
+  val e = [g].map(x => { ...x })
+  e[0]["u"] = 2
+  print(e[0]["u"])
+  print([g].map(x => x["u"] + 1))
+"#;
+    let (ok, text) = check(src);
+    assert!(ok && !text.contains("copy"), "{text}");
+    assert_eq!(run(src), ["2", "[2]"]);
+}
+
+/// Records held as maps that are widened only in a scalar field, beside a field whose type keeps them
+/// held as maps: the declarations, and the literal of an `S`.
+const MAP_HELD: [(&str, &str); 2] = [
+    (
+        "type L = { \"t\": \"l\", \"n\": Int32 }\ntype N = { \"t\": \"n\", \"c\": E[] }\ntype E = L | N\ntype S = { \"k\": \"a\", \"v\": Int32, \"kids\": E[] | Null }\ntype T = { \"k\": \"a\", \"v\": Int32 | String, \"kids\": E[] | Null }",
+        "{ \"k\": \"a\", \"v\": 5, \"kids\": null }",
+    ),
+    (
+        "type R = { \"n\": Int32, \"kids\": R[] | Null }\ntype S = { \"k\": \"a\", \"v\": Int32, \"kids\": R[] | Null }\ntype T = { \"k\": \"a\", \"v\": Int32 | String, \"kids\": R[] | Null }",
+        "{ \"k\": \"a\", \"v\": 5, \"kids\": null }",
+    ),
+];
+
+#[test]
+fn a_record_held_as_a_map_is_copied_where_a_field_is_widened() {
+    let binds = [
+        "val w: T = leaf",
+        "var w: T = leaf",
+        "val ws: T[] = [leaf]\nval w = ws[0]",
+        "val ws: T[] = []\nws.push(leaf)\nval w = ws[0]",
+        "val e: T[] = []\nval ws: T[] = e.concat([leaf])\nval w = ws[0]",
+        "val h: { \"g\": T } = { \"g\": leaf }\nval w = h[\"g\"]",
+        "val f = (x: S): T => x\nval w = f(leaf)",
+    ];
+    for (types, leaf) in MAP_HELD {
+        let declared: Vec<&str> = types.lines().collect();
+        for types in [declared.join("\n"), declared.iter().rev().copied().collect::<Vec<_>>().join("\n")] {
+            for bind in binds {
+                let program = format!(
+                    "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nimport {{ concat }} from \"std/iter\"\n{types}\nval leaf: S = {leaf}\n{bind}\nif w is Null then print(\"?\") else\n  w[\"v\"] = \"text\"\n  print(\"${{w[\"v\"]}} ${{leaf[\"v\"] + 1}}\")\n"
+                );
+                assert_eq!(run(&program), vec!["text 6"], "{program}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_record_held_as_a_map_is_not_passed_to_a_parameter_that_writes_a_widened_field() {
+    let types = "type D = { \"n\": Int32, \"in\": D[] | Int32 }\ntype W = { \"n\": Int32 | String, \"in\": D[] | Int32 }\nval d: D = { \"n\": 1, \"in\": 1 }";
+    let writing = format!("{types}\nval f = (w: W): Null => w[\"n\"] = \"text\"\nf(d)\n");
+    let (ok, errors) = check(&writing);
+    assert!(!ok && errors.contains("that write would not reach `d`"), "{errors}");
+    let reading = format!(
+        "import {{ print }} from \"std/io\"\n{types}\nval f = (w: W): Null => print(w[\"n\"])\nf(d)\n"
+    );
+    assert_eq!(run(&reading), vec!["1"]);
+}
+
+#[test]
+fn a_record_held_as_a_map_is_shared_with_a_parameter_only_where_nothing_can_write_it() {
+    let head = "import { print } from \"std/io\"\nimport { for } from \"std/iter\"\ntype D = { \"n\": Int32, \"in\": D[] | Int32 }\ntype W = { \"n\": Int32 | String, \"in\": D[] | Int32 }\nval d: D = { \"n\": 1, \"in\": 1 }\nval write = (x: W): Null => x[\"n\"] = \"text\"";
+    for refused in [
+        "val f = (w: W): Null => write(w)",
+        "val f = (w: W): Null =>\n  val a = if true then w else w\n  a[\"n\"] = \"text\"\n  return null",
+        "val f = (w: W): Null =>\n  val g = (): Null => w[\"n\"] = \"text\"\n  return g()",
+        "val f = (w: W): Null =>\n  val o = { \"x\": w }\n  write(o[\"x\"])\n  return null",
+    ] {
+        let program = format!("{head}\n{refused}\nf(d)\n");
+        let (ok, errors) = check(&program);
+        assert!(!ok && errors.contains("that write would not reach `d`"), "{program}\n{errors}");
+    }
+    // Where the write cannot be traced the callee is handed a copy.
+    for copied in [
+        "val f = (w: W, g: (W) => Null): Null => g(w)\nf(d, write)",
+        "val f = (w: W): Null => [w].for(y => write(y))\nf(d)",
+    ] {
+        let program = format!("{head}\n{copied}\nprint(d[\"n\"] + 1)\n");
+        assert_eq!(run(&program), vec!["2"], "{program}");
+    }
+}
+
+#[test]
+fn a_sum_converted_to_one_that_widens_a_variant_field_is_copied() {
+    let head = "import { print } from \"std/io\"\nimport { push } from \"std/array\"\ntype L = { \"t\": \"l\", \"v\": Int32 }\ntype N = { \"t\": \"n\", \"v\": Int32, \"c\": E[] }\ntype E = L | N\ntype WL = { \"t\": \"l\", \"v\": Int32 | String }\ntype W = WL | N\nval leaf: E = { \"t\": \"l\", \"v\": 5 }\nval none: W = { \"t\": \"n\", \"v\": 0, \"c\": [] }";
+    for bind in [
+        "val w: W = leaf",
+        "var w: W = leaf",
+        "val h: { \"g\": W } = { \"g\": leaf }\nval w = h[\"g\"]",
+        "val ws: W[] = [leaf]\nval w = ws[0]",
+        "val ws: W[] = []\nws.push(leaf)\nval w = ws[0]",
+        "val ws: { String: W } = { \"a\": leaf }\nval w = ws[\"a\"] ?? none",
+        "val f = (): W => leaf\nval w = f()",
+        "val e: E | Null = leaf\nval n: W | Null = e\nval w = n ?? none",
+    ] {
+        let program = format!("{head}\n{bind}\nif w is WL then w[\"v\"] = \"text\"\nif w is WL then print(w[\"v\"])\nif leaf is L then print(leaf[\"v\"] + 1)\n");
+        assert_eq!(run(&program), vec!["text", "6"], "{program}");
+    }
+    // Where every value of the wider type is one of the sum's, the record is the same one.
+    let shared = format!("{head}\nval w: E | String = leaf\nif w is L then w[\"v\"] = 8\nif leaf is L then print(leaf[\"v\"])\n");
+    assert_eq!(run(&shared), vec!["8"]);
+}
+
+#[test]
+fn a_write_that_is_only_possibly_lost_is_a_warning() {
+    let head = "import { print } from \"std/io\"\nimport { for } from \"std/iter\"\ntype D = { \"n\": Int32, \"in\": D[] | Int32 }\ntype W = { \"n\": Int32 | String, \"in\": D[] | Int32 }\nval d: D = { \"n\": 1, \"in\": 1 }\nval write = (x: W): Null => x[\"n\"] = \"text\"";
+    let message = "`d` is a D, but 'f' takes a `W`, which holds exactly its own fields, so the call passes a copy of `d`; 'f' may write a record in `w`, and that write may not reach `d`";
+    for body in [
+        // The callback beside `w` is assumed to be handed it.
+        "val call = (a: W, g: (W) => Null): Null => g({ \"n\": 2, \"in\": 1 })\nval f = (w: W): Null => call(w, y => write(y))",
+        "val f = (w: W): Null => [w].for(y => write(y))",
+    ] {
+        let program = format!("{head}\n{body}\nf(d)\nprint(d[\"n\"] + 1)\n");
+        let (ok, text) = check(&program);
+        assert!(ok && text.contains(message), "{program}\n{text}");
+        assert_eq!(run(&program), vec!["2"], "{program}");
+    }
+}
+
+#[test]
+fn a_nested_record_is_not_refused_over_a_write_that_is_only_possibly_lost() {
+    let program = "import { print } from \"std/io\"\ntype D = { \"n\": Int32 }\nval write = (x: D): Null => x[\"n\"] = 9\nval call = (a: D, g: (D) => Null): Null => g({ \"n\": 2 })\nval f = (w: { \"in\": D }): Null => call(w[\"in\"], y => write(y))\nval d = { \"in\": { \"n\": 1, \"z\": 1 } }\nf(d)\nprint(d[\"in\"][\"n\"])\n";
+    assert_eq!(run(program), vec!["1"]);
+}

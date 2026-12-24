@@ -3817,3 +3817,93 @@ print(trim("  hi "))
     assert!(!defines("std_string_split("));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_printing_or_comparing_a_value_that_contains_itself_faults() {
+    let rings = [
+        "val v: AnyVal = { \"c\": null }\nv[\"c\"] = [v]\n",
+        "type N = { \"c\": N[] | Null }\nval v: N = { \"c\": null }\nv[\"c\"] = [v]\n",
+        "type N = { \"n\": N | Null, \"k\": Int32 }\nval v: N = { \"n\": null, \"k\": 1 }\nv[\"n\"] = v\n",
+        "type N = { \"m\": { String: N } }\nval v: N = { \"m\": {} }\nv[\"m\"][\"x\"] = v\n",
+        "type L = { \"type\": \"l\" }\ntype P = { \"type\": \"p\", \"n\": T | Null }\ntype T = L | P\nval v: P = { \"type\": \"p\", \"n\": null }\nv[\"n\"] = v\n",
+    ];
+    let uses = [
+        ("print(v)", "cannot be printed"),
+        ("print(\"${v}\")", "cannot be printed"),
+        ("print(toString(v))", "cannot be printed"),
+        ("print(toJson(v))", "cannot be converted to JSON"),
+        ("print([v, v].unique().length())", "cannot be compared"),
+    ];
+    for ring in rings {
+        for (use_, message) in uses {
+            let err = run_expect_err(&format!(
+                "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nimport {{ toJson }} from \"std/json\"\nimport {{ unique, length }} from \"std/array\"\n{ring}{use_}\n"
+            ));
+            assert!(err.contains("a value that contains itself") && err.contains(message), "{ring}{use_}: {err}");
+        }
+        let second = ring.lines().filter(|l| !l.starts_with("type")).map(|l| l.replace("val v", "val w").replace("v[", "w[").replace("= v\n", "= w\n").replace("= v", "= w").replace("[v]", "[w]")).collect::<Vec<_>>().join("\n");
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{ring}{second}\nprint(v == w)\n"));
+        assert!(err.contains("a value that contains itself cannot be compared"), "{ring}: {err}");
+    }
+}
+
+#[test]
+fn test_a_value_shared_twice_or_very_deep_still_prints_and_compares() {
+    let out = run(r#"
+import { print } from "std/io"
+import { toJson } from "std/json"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+val leaf: AnyVal = [1]
+val pair: AnyVal = [leaf, leaf]
+print(pair)
+print(toJson(pair))
+print(pair == [[1], [1]])
+var a: AnyVal = [1]
+var b: AnyVal = [1]
+range(0, 200000).for(i =>
+  a = [a]
+  b = [b]
+)
+print("${a}".length() > 400000)
+print(toJson(a).length() > 400000)
+print(a == b)
+"#);
+    assert_eq!(out, vec!["[[1], [1]]", "[[1],[1]]", "true", "true", "true", "true"]);
+}
+
+const ARGS_PROGRAM: &str = r#"import { args, print } from "std/io"
+import { length } from "std/array"
+val a = args()
+print("${length(a)} ${a}")
+"#;
+
+#[test]
+fn test_args_none_several_and_spaces_and_accents() {
+    assert_eq!(run_with_args(ARGS_PROGRAM, &[]), "0 []");
+    assert_eq!(
+        run_with_args(ARGS_PROGRAM, &["one", "two words é", ""]),
+        "3 [\"one\", \"two words é\", \"\"]"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_args_that_are_not_utf8_are_replaced() {
+    use std::os::unix::ffi::OsStrExt;
+    let bin = compiled_ok(lin_cmd(), ARGS_PROGRAM);
+    let out = Command::new(&bin).arg(std::ffi::OsStr::from_bytes(b"x\xffy")).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1 [\"x\u{fffd}y\"]\n");
+}
+
+#[test]
+fn bundled_toolchain_program_sees_its_arguments() {
+    let Some(tc) = bundled_toolchain_dir() else { return };
+    let empty = empty_path_dir();
+    let bin = compiled_ok(bundled_lin_cmd(&tc, empty.as_os_str(), true), ARGS_PROGRAM);
+    let out = Command::new(&bin).args(["one", "two words é"]).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "2 [\"one\", \"two words é\"]\n");
+}

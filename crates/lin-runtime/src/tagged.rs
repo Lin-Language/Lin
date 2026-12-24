@@ -606,12 +606,7 @@ pub unsafe extern "C-unwind" fn lin_tagged_eq(a: *const u8, b: *const u8) -> u8 
     let a_dynobj = at == TAG_MAP || at == TAG_RECORD || at == TAG_SUMNODE;
     let b_dynobj = bt == TAG_MAP || bt == TAG_RECORD || bt == TAG_SUMNODE;
     if (at == TAG_MAP || bt == TAG_MAP) && a_dynobj && b_dynobj {
-        let am = crate::map::dynamic_to_map(av);
-        let bm = crate::map::dynamic_to_map(bv);
-        let eq = crate::map::lin_map_eq(am, bm);
-        crate::map::lin_map_release(am);
-        crate::map::lin_map_release(bm);
-        return eq;
+        return copies_eq(av, bv);
     }
     // Two packed records of one layout compare slot by slot with no map or box (`None` = a slot kind or a
     // layout this cannot decide, which takes the materialising path below).
@@ -627,12 +622,7 @@ pub unsafe extern "C-unwind" fn lin_tagged_eq(a: *const u8, b: *const u8) -> u8 
         let a_dynobj = at == TAG_MAP || at == TAG_RECORD || at == TAG_SUMNODE;
         let b_dynobj = bt == TAG_MAP || bt == TAG_RECORD || bt == TAG_SUMNODE;
         if !a_dynobj || !b_dynobj { return 0; }
-        let am = crate::map::dynamic_to_map(av);
-        let bm = crate::map::dynamic_to_map(bv);
-        let eq = crate::map::lin_map_eq(am, bm);
-        crate::map::lin_map_release(am);
-        crate::map::lin_map_release(bm);
-        return eq;
+        return copies_eq(av, bv);
     }
     let ap = (*av).payload;
     let bp = (*bv).payload;
@@ -662,6 +652,19 @@ pub unsafe extern "C-unwind" fn lin_tagged_eq(a: *const u8, b: *const u8) -> u8 
         }
         _ => (ap == bp) as u8,
     }
+}
+
+/// Equality of two objects held in different forms, read from the map each is copied to.
+unsafe fn copies_eq(a: *const TaggedVal, b: *const TaggedVal) -> u8 {
+    let (x, y) = ((*a).payload as usize, (*b).payload as usize);
+    crate::deep::walk_into(x, y | crate::deep::BY_COPY, || {
+        let am = crate::map::dynamic_to_map(a);
+        let bm = crate::map::dynamic_to_map(b);
+        let eq = crate::map::lin_map_eq(am, bm);
+        crate::map::lin_map_release(am);
+        crate::map::lin_map_release(bm);
+        eq
+    })
 }
 
 /// Ordering comparison for two TaggedVal* values. Returns -1, 0, or 1.

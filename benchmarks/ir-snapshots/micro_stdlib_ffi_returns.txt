@@ -1,1 +1,1 @@
-main: lin_array_release=6 lin_box_str=1 lin_get_tag=1 lin_global_root=2 lin_string_build_parts=1 lin_string_release=1 lin_tagged_clone=1 lin_tagged_free_box=1 lin_tagged_release=1 lin_tagged_release_payload=2 lin_value_field_is_str=1 lin_value_has_field=1
+main: lin_args_init=1 lin_array_release=6 lin_box_str=1 lin_get_tag=1 lin_global_root=2 lin_string_build_parts=1 lin_string_release=1 lin_tagged_clone=1 lin_tagged_free_box=1 lin_tagged_release=1 lin_tagged_release_payload=2 lin_value_field_is_str=1 lin_value_has_field=1

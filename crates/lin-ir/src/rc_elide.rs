@@ -511,6 +511,7 @@ fn instr_is_interference(
             }
             true
         }
+        Instruction::Call { callee: CallTarget::Named(sym), .. } if crate::rc_insert::runtime_symbol_borrows_args(sym) => false,
         // Named call to an imported function: look up in the cross-module convention table.
         // When ALL argument positions where `temp` appears have Borrow/Inout convention, the
         // callee does not create an independent owner and is not interference. When the symbol
@@ -1181,6 +1182,7 @@ impl Writes {
         match instr {
             Instruction::GlobalValSet { slot, .. } => *slot == key,
             Instruction::CellSet { .. } => key == Self::CELL,
+            Instruction::Call { .. } if crate::rc_insert::leaf_runtime_call(types, instr) => false,
             // a variable nothing in this module assigns may belong to an import: any call that is not
             // provably pure can write it
             Instruction::Call { .. } | Instruction::CallIntrinsic { .. } if !local => match instr {
