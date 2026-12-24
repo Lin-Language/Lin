@@ -1744,6 +1744,7 @@ impl<'ctx> Codegen<'ctx> {
         // ---- Pass 2: compile each function body ----
         let copied = self.copied_functions.remove(&self.ir_anon_prefix).unwrap_or_default();
         let own_fault_source = self.fault_source.clone();
+        let heap_effects = std::cell::OnceCell::new();
         for func in &module.functions {
             let llvm_fn = ir_fn_to_llvm[&func.id];
             self.fault_source = match copied.get(&func.id) {
@@ -2040,7 +2041,12 @@ impl<'ctx> Codegen<'ctx> {
             self.set_fallback_debug_location(func.id);
             let tested = anyval_tested_in_block(func);
             self.scratch_candidates = lin_ir::elem_scratch::elem_scratch_temps(func);
-            self.scratch_borrowed = lin_ir::elem_scratch::borrowed_elem_temps(func, &self.scratch_candidates);
+            self.scratch_borrowed = if self.scratch_candidates.is_empty() {
+                Default::default()
+            } else {
+                let effects = heap_effects.get_or_init(|| lin_ir::elem_scratch::HeapEffects::of(module));
+                lin_ir::elem_scratch::borrowed_elem_temps(func, &self.scratch_candidates, effects)
+            };
             // A join's values are stack-held or not as a whole, known before any of them is emitted.
             self.scratch_temps = lin_ir::elem_scratch::join_scratch_temps(func);
             self.scratch_candidates.extend(self.scratch_temps.iter().copied());
