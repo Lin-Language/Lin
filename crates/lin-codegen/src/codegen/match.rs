@@ -601,6 +601,11 @@ impl<'ctx> Codegen<'ctx> {
                 if matches!(from_ty, Type::Null) || !val.is_pointer_value() {
                     return Some(self.context.ptr_type(inkwell::AddressSpace::default()).const_null().into());
                 }
+                // A sum node is not a box: read the variant's fields out of the node.
+                if let Some(sum) = src_repr.sumnode_sum_ty() {
+                    let fields = Self::nullable_sealed_record_type(to_ty)?.clone();
+                    return Some(self.sumnode_project_to_sealed(val, sum, &fields));
+                }
                 // A boxed/union source -> project into the sealed inner type, null-guarded (the record's
                 // fields come from `named_nullable_record`, which resolves BOTH the inline `{...} | Null`
                 // form and the self-recursive `Named("T") | Null` alias, #181). `None` falls through.
