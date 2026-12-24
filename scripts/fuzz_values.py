@@ -3296,6 +3296,186 @@ def field_case(rng):
             "known": lambda keep: sorted({ops[i].known for i in keep if ops[i].known})}
 
 
+# ---------------------------------------------------------------- hold
+
+HOLD_ELEMS = {
+    "Int32": ("", lambda k: str(k % 90)),
+    "String": ("", lambda k: '"s${%d}-%s"' % (k, "x" * (k % 40))),
+    "R": ('type R = { "n": Int32, "s": String }\n', lambda k: '{ "n": %d, "s": "r${%d}" }' % (k, k)),
+    "Int32[]": ("", lambda k: "[%d, %d]" % (k, k + 1)),
+}
+
+
+def hold_case(rng):
+    """Writes into a list while what holds it lets it go. No model: a reference compiler gives the output."""
+    elem = rng.choice(sorted(HOLD_ELEMS))
+    decls, make = HOLD_ELEMS[elem]
+    count = [0]
+
+    def new():
+        count[0] += 1
+        return make(count[0])
+
+    def fresh():
+        return "[%s]" % ", ".join(new() for _ in range(rng.randint(1, 3)))
+
+    # Lists and what holds them. Every list keeps at least one element.
+    holders = ["g[0]", "g[1]", 'h["l"]', 'm["a"]', "v", "d[0][0]", 't["g"][0]']
+
+    def replacer():
+        """Statements after which some holder has let a list go, or has moved."""
+        form = rng.choice(["slot", "slot", "outer", "grow", "field", "key", "keys", "var", "alias", "deep", "any", "record"])
+        if form == "slot":
+            return ["g[%d] = %s" % (rng.randrange(2), fresh())]
+        if form == "outer":
+            return ["g = [%s, %s]" % (fresh(), fresh())]
+        if form == "grow":
+            return ["range(0, %d).for(q => g.push(%s))" % (rng.choice([1, 9, 40]), fresh())]
+        if form == "field":
+            return ['h["l"] = %s' % fresh()]
+        if form == "key":
+            return ['m["a"] = %s' % fresh()]
+        if form == "keys":
+            count[0] += 1
+            return ['range(0, 40).for(q => m["k%d_${q}"] = %s)' % (count[0], fresh())]
+        if form == "var":
+            return ["v = %s" % fresh()]
+        if form == "alias":
+            count[0] += 1
+            name = "al%d" % count[0]
+            which = rng.choice(['g', 'h', 'm'])
+            if which == "g":
+                return ["val %s: %s[][] = g" % (name, elem), "%s[0] = %s" % (name, fresh())]
+            if which == "h":
+                return ['val %s: H = h' % name, '%s["l"] = %s' % (name, fresh())]
+            return ["val %s: { String: %s[] } = m" % (name, elem), '%s["a"] = %s' % (name, fresh())]
+        if form == "deep":
+            return rng.choice([["d[0] = [%s]" % fresh()], ["d[0][0] = %s" % fresh()], ["d = [[%s]]" % fresh()],
+                               ["d[0].push(%s)" % fresh(), "d[0][0] = %s" % fresh()]])
+        if form == "any":
+            count[0] += 1
+            name = "an%d" % count[0]
+            return ["val %s: AnyVal = %s" % (name, rng.choice(["g", "d[0]"])), "%s[0] = %s" % (name, fresh())]
+        return rng.choice([['t["g"] = [%s]' % fresh()], ['t["g"][0] = %s' % fresh()], ["t = { \"g\": [%s] }" % fresh()]])
+
+    def held(holder):
+        return '(m["a"] ?? [])' if holder == 'm["a"]' else holder
+
+    functions = []
+
+    def thunk(result, returns):
+        """A way to run a replacer while an expression is being evaluated."""
+        count[0] += 1
+        name = "r%d" % count[0]
+        body = [l for _ in range(rng.randint(1, 2)) for l in replacer()]
+        style = rng.choice(["plain", "plain", "nested", "callback"])
+        if style == "callback":
+            body = ["range(0, 1).for(z =>"] + ["  " + l for l in body] + ["  return null", ")"]
+        text = ["val %s = (): %s =>" % (name, returns)] + ["  " + l for l in body] + ["  return %s" % result]
+        functions.append("\n".join(text))
+        if style == "nested":
+            count[0] += 1
+            outer = "r%d" % count[0]
+            functions.append("val %s = (): %s => %s()" % (outer, returns, name))
+            return outer + "()"
+        return name + "()"
+
+    lines = []
+    for n in range(rng.randint(3, 9)):
+        written = rng.choice(holders)
+        # A map lookup is nullable everywhere but under an indexed write.
+        target = held(written)
+        other = held(rng.choice(holders))
+        k = "length(%s) - 1" % target if rng.random() < 0.3 else "0"
+        form = rng.choice(["set", "set", "set", "push", "push", "copy", "two", "index", "view", "both", "spin",
+                           "generic", "read", "walk", "map", "arg", "self"])
+        w = "w%d" % n
+        if form == "set":
+            lines.append("%s[%s] = %s" % (written, k, thunk(new(), elem)))
+        elif form == "push":
+            lines.append("%s.push(%s)" % (target, thunk(new(), elem)))
+        elif form == "copy":
+            lines.append("%s[%s] = %s[%s]" % (written, k, other, thunk("0", "Int32")) if "??" not in other else
+                         "%s[%s] = pickTwo(%s[0], %s, 0)" % (written, k, other, new()))
+        elif form == "two":
+            first = "(%s[0] ?? %s)" % (written, new()) if written == 'm["a"]' else "%s[0]" % written
+            lines.append("%s[%s] = pickTwo(%s, %s, %s)" % (written, k, first, first, thunk("0", "Int32")))
+        elif form == "index":
+            lines.append("%s[%s] = %s" % (written, thunk("0", "Int32"), new()))
+        elif form == "view":
+            functions.append("\n".join(
+                ["val %s = (xs: %s[], gg: %s[][]): Null =>" % (w, elem, elem),
+                 "  gg[0] = %s" % fresh(), "  xs[0] = %s" % new(), "  print(toString(xs))", "  xs.push(%s)" % new(),
+                 "  gg[0].push(%s)" % new(), "  gg[0] = %s" % fresh(), "  xs.push(xs[0])", "  print(toString(xs))",
+                 "  return null"]))
+            lines.append(rng.choice(["%s(g[0], g)", "%s(g[%s], g)" % ("%s", thunk("1", "Int32")), "%s(d[0][0], d[0])",
+                                     '%s(t["g"][0], t["g"])']) % w)
+        elif form == "both":
+            body = rng.sample(["a[0] = b[0]", "b.push(a[0])", "b[0] = %s" % new(), "a.push(b[0])",
+                               "a[0] = %s" % new(), "g[0] = %s" % fresh(), "b[0] = a[length(a) - 1]",
+                               'h["l"] = %s' % fresh()], rng.randint(2, 5))
+            functions.append("\n".join(["val %s = (a: %s[], b: %s[]): Null =>" % (w, elem, elem)] +
+                                       ["  " + l for l in body] +
+                                       ["  print(toString(a))", "  print(toString(b))", "  return null"]))
+            lines.append("%s(%s, %s)" % (w, target, rng.choice([other, target])))
+        elif form == "spin":
+            body = rng.sample(["x[0] = %s" % new(), "a[0] = %s" % fresh(), "y.push(x[0])", "y[0] = x[0]",
+                               "a[1] = y", "x.push(%s)" % new()], rng.randint(2, 4))
+            args = rng.choice(["a, y, x", "a, y, a[0]", "a, a[0], y", "a, a[1], x"])
+            functions.append("\n".join(["val %s = (a: %s[][], x: %s[], y: %s[], n: Int32): Null =>" % (w, elem, elem, elem),
+                                        "  if n == 0 then return null"] + ["  " + l for l in body] +
+                                       ["  print(toString(x[0]))", "  return %s(%s, n - 1)" % (w, args)]))
+            lines.append("%s(g, %s, %s, %d)" % (w, target, other, rng.randint(1, 4)))
+        elif form == "generic":
+            fn = thunk(new(), elem)[:-2]
+            lines.append("genericSet(%s, %s, %s)" % (target, k, fn))
+        elif form == "read":
+            default = " ?? %s" % new() if written == 'm["a"]' else ""
+            lines += ["val %s: %s = %s[%s]%s" % (w, elem, written, k, default),
+                      "%s[%s] = %s" % (written, k, thunk(new(), elem)), "print(toString(%s))" % w]
+        elif form == "walk":
+            lines += ["val %s: %s[] = []" % (w, elem),
+                      "%s.for(x => %s.push(pickTwo(x, x, %s)))" % (target, w, thunk("0", "Int32")),
+                      "print(toString(%s))" % w]
+        elif form == "map":
+            lines.append("print(toString(%s.map(x => pickTwo(x, x, %s))))" % (target, thunk("0", "Int32")))
+        elif form == "arg":
+            functions.append("\n".join(["val %s = (xs: %s[], k: Int32, e: %s): Null =>" % (w, elem, elem),
+                                        "  xs[k] = e", "  xs.push(xs[k])", "  print(toString(xs))", "  return null"]))
+            lines.append("%s(%s, %s, %s)" % (w, target, thunk("0", "Int32"), thunk(new(), elem)))
+        else:
+            lines += ["val %s: AnyVal[] = [%s, %s]" % (w, new(), new()), "%s[1] = %s" % (w, w),
+                      "%s[0] = %s" % (w, thunk(new(), elem)), "print(toString(length(%s)))" % w, "%s[1] = 0" % w,
+                      "print(toString(%s))" % w]
+        lines.append('print("${g} ${h} ${m["a"]} ${v} ${d} ${t}")')
+
+    text = HOLD_IMPORTS + decls
+    text += 'type H = { "l": %s[], "n": Int32 }\ntype T = { "g": %s[][] }\n' % (elem, elem)
+    state = ["var g: %s[][] = [%s, %s]" % (elem, fresh(), fresh()),
+             'val h: H = { "l": %s, "n": 0 }' % fresh(),
+             "val m: { String: %s[] } = { \"a\": %s }" % (elem, fresh()),
+             "var v: %s[] = %s" % (elem, fresh()),
+             "var d: %s[][][] = [[%s]]" % (elem, fresh()),
+             "var t: T = { \"g\": [%s] }" % fresh()]
+    text += "\n".join(state) + "\n"
+    text += "val pickTwo = (a: %s, b: %s, k: Int32): %s => if k == 0 then a else b\n" % (elem, elem, elem)
+    text += "val genericSet = <X>(xs: X[], k: Int32, f: () => X): Null => xs[k] = f()\n"
+    text += "\n".join(functions) + "\n"
+    if rng.random() < 0.6:
+        body = "\n".join("  " + l for line in lines for l in line.split("\n"))
+        text += "val main = (): Null =>\n%s\n  return null\nmain()\n" % body
+    else:
+        text += "\n".join(lines) + "\n"
+    return {"code": text, "differential": True}
+
+
+HOLD_IMPORTS = """import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for } from "std/iter"
+import { push, length } from "std/array"
+"""
+
+
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
     "#1257": "a tuple slot takes a value of another type through AnyVal",
@@ -3658,7 +3838,7 @@ def writes_case(rng):
 
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case, "hold": hold_case}
 
 
 def render(case, keep):
@@ -4007,6 +4187,14 @@ def main():
                 if probe(case, case["probe"], "ref-%d" % index, ref)[0] == "ok":
                     kind += "+ref-ok"
             return index, family, kind, detail, text
+        if case.get("differential"):
+            if not ref:
+                return index, family, "skip-needs-ref", "", ""
+            expected = outcome(ref, case["code"], "expect-%d" % index)
+            if expected[0] != "ran":
+                return index, family, "skip-ref-" + expected[0], "", ""
+            kind, detail = runner.check(case["code"], [(expected[1], False)], str(index))
+            return index, family, kind, detail, case["code"]
         try:
             text, expect = render(case, keep)
         except (KeyError, IndexError):
