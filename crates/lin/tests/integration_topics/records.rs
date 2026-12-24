@@ -14391,3 +14391,59 @@ print(z)
 "#);
     assert_eq!(out, vec!["5", r#"{"a": 1, "kids": [{"a": 4, "kids": []}]}"#]);
 }
+
+// #1285: a tuple position of a self-referencing record type converts what goes into it at every depth.
+#[test]
+fn test_a_self_referencing_record_put_into_a_tuple_position_is_converted_at_every_depth() {
+    let out = run(r#"
+import { print } from "std/io"
+type D = { "n": Int32, "x": String, "in": D | Null }
+type W = { "n": Int32, "in": W | Null }
+val d: D = { "n": 1, "x": "x", "in": { "n": 2, "x": "y", "in": null } }
+val a: [D, Int32] = [d, 1]
+val t: [W, Int32] = a
+val i = t[0]["in"]
+if i != null then
+  val s: W = i
+  s["in"] = { "n": 3, "in": null }
+  print(s)
+print(d)
+val mk = (v: D): [W, Int32] => [v, 2]
+print(mk(d)[0])
+val l: [W, Int32][] = [[d, 3]]
+print(l[0][0])
+d["in"] = d
+val cyc = mk(d)
+val c = cyc[0]["in"]
+if c != null then print(c["n"])
+d["in"] = null
+"#);
+    let w = r#"{"n": 1, "in": {"n": 2, "in": null}}"#;
+    assert_eq!(out, vec![
+        r#"{"n": 2, "in": {"n": 3, "in": null}}"#,
+        r#"{"n": 1, "x": "x", "in": {"n": 2, "x": "y", "in": null}}"#,
+        w,
+        w,
+        "1",
+    ]);
+}
+
+// Two records that differ only inside a nullable record field are two layouts.
+#[test]
+fn test_records_differing_only_inside_a_nullable_field_are_not_read_as_one() {
+    let out = run(r#"
+import { print } from "std/io"
+type P = { "x": String, "n": Int32 }
+type Q = { "n": Int32 }
+type H = { "p": P | Null }
+type G = { "p": Q | Null }
+val h: H = { "p": { "x": "z", "n": 5 } }
+val gs: [G, Int32] = [h, 1]
+val gp = gs[0]["p"]
+if gp != null then print(gp["n"])
+val g: G = h
+print(g)
+print(h)
+"#);
+    assert_eq!(out, vec!["5", r#"{"p": {"n": 5}}"#, r#"{"p": {"x": "z", "n": 5}}"#]);
+}

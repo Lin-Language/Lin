@@ -192,8 +192,9 @@ impl<'ctx> Codegen<'ctx> {
                 // nested layout (field ORDER included) is part of the key too: `{ "in": { "y", "x" } }`
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
                 // silently inherit the first's nested layout).
-                // A list, map or union row carries the field's shape, so its type is part of the key.
-                let nested = if (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
+                // A list, map or union row carries the field's shape, so its type is part of the key, and so
+                // does the descriptor of a nullable record.
+                let nested = if Self::nullable_sealed_record_type(fty).is_some() || (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
                     && (matches!(fty, Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. }) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
                 {
                     use std::hash::{Hash, Hasher};
@@ -2131,6 +2132,14 @@ impl<'ctx> Codegen<'ctx> {
                         .try_as_basic_value().unwrap_basic().into_int_value();
                     let i32_val = self.builder.int_truncate_or_bit_cast(raw_i64, self.context.i32_type(), "sproj_ilu_i32").into();
                     return (i32_val, fty.clone(), false);
+                }
+                // A nullable record's layout may differ from the target's, as a nested record's may.
+                if let Some((name, fields)) = self.named_nullable_record(fty) {
+                    let rec_box = self.builder.call(self.rt.record_get_field, &[(*sealed_ptr).into(), key_str.into()], "sproj_rgf_n")
+                        .try_as_basic_value().unwrap_basic();
+                    let child = self.project_named_nullable_field(rec_box, &name, &fields);
+                    self.builder.call(self.rt.tagged_release, &[rec_box.into()], "");
+                    return (child, fty.clone(), true);
                 }
                 match slot {
                     // `lin_record_get_field` boxes a tagged field as an OWNED +1 `TaggedVal*`; the new
