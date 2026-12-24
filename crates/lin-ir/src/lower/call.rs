@@ -251,6 +251,9 @@ pub(crate) fn lower_call(
         if let Some(out) = lower_applied_lambda(func, args, result_type, builder, ctx) {
             return out;
         }
+    } else if matches!(func.ty(), Type::Function { ref params, required, .. } if required < params.len()) {
+        // The result keeps the defaults of the parameters it leaves, which the function's value carries.
+        return lower_value_call(func, args, result_type, false, partial, builder, ctx);
     }
     // Check if this is an intrinsic call.
     if let TypedExpr::LocalGet { slot, .. } = func {
@@ -566,6 +569,19 @@ pub(crate) fn lower_call(
             }
         }
     }
+    lower_value_call(func, args, result_type, is_tail, partial, builder, ctx)
+}
+
+/// A call of a function value.
+fn lower_value_call(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    is_tail: bool,
+    partial: bool,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Temp {
     let fn_temp = lower_expr(func, builder, ctx);
     // Box concrete args to AnyVal/union params (a Function-typed argument is only borrowed), matching the
     // closure's declared parameter types — exactly as the named/imported call paths above.

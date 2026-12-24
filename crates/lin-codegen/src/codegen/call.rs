@@ -325,7 +325,8 @@ impl<'ctx> Codegen<'ctx> {
         thread_bound: bool,
     ) -> BasicValueEnum<'ctx> {
         let wrapper_fn = self.boxed_abi_wrapper_ret(named_fn, lin_ret_ty, lin_param_tys);
-        let desc_name = descriptor.map(|d| d.get_name().to_string_lossy().into_owned()).unwrap_or_default();
+        let descriptor = descriptor.unwrap_or_else(|| self.plain_descriptor(wrapper_fn.count_params() as usize - 1));
+        let desc_name = descriptor.get_name().to_string_lossy().into_owned();
         let bound = if thread_bound { "_tb" } else { "" };
         let key = format!("__scls_{}_{}_{}{bound}", wrapper_fn.get_name().to_string_lossy(), desc_name, typed.map_or(0, |t| t.0));
         if let Some(g) = self.module.get_global(&key) {
@@ -341,7 +342,7 @@ impl<'ctx> Codegen<'ctx> {
             wrapper_fn.as_global_value().as_pointer_value().into(),
             ptr_ty.const_null().into(),
             i64_ty.const_zero().into(),
-            descriptor.unwrap_or_else(|| ptr_ty.const_null()).into(),
+            descriptor.into(),
             if thread_bound { self.emit_capture_descriptor(&[], true) } else { ptr_ty.const_null() }.into(),
             typed_fn.into(),
         ];
@@ -476,10 +477,8 @@ impl<'ctx> Codegen<'ctx> {
         self.add_fn_attrs(wrapper_fn, &["alwaysinline"]);
 
         let cls_struct_ty = self.closure_struct_type();
-        // CLOSURE_SIZE bytes: header (32) + env_size@24 + default-arg descriptor@32 (null — a
-        // partial application has no default args) + capture descriptor@40 (null — partial-app
-        // captures use BORROW semantics; the inner closure / partial args are released by their
-        // own owners, not by this closure's free). All closures are one fixed size.
+        // CLOSURE_SIZE bytes: header (32) + env_size@24 + default-arg descriptor@32 + capture descriptor@40.
+        // All closures are one fixed size.
         let cls_ptr = self.alloc_closure();
         let rc_field = self.builder.struct_gep(cls_struct_ty, cls_ptr, 0, "papp_cls_rc");
         self.builder.store(rc_field, self.context.i32_type().const_int(1, false));
@@ -493,11 +492,12 @@ impl<'ctx> Codegen<'ctx> {
             self.context.i8_type(), cls_ptr, &[self.context.i64_type().const_int(24, false)], "papp_env_sz_f"
         ) };
         self.builder.store(env_sz_gep, env_size_i64);
-        // Null default-arg descriptor at offset 32 + null capture descriptor at offset 40.
+        // A function with parameters left to default is applied through its value instead (`lower_call`).
+        let descriptor = self.plain_descriptor(remaining_params.len());
         let desc_gep = unsafe { self.builder.gep(
             self.context.i8_type(), cls_ptr, &[self.context.i64_type().const_int(32, false)], "papp_desc_f"
         ) };
-        self.builder.store(desc_gep, ptr_ty.const_null());
+        self.builder.store(desc_gep, descriptor);
         let capdesc = if kinds.is_empty() { ptr_ty.const_null() } else { self.emit_capture_descriptor(kinds, false) };
         self.store_capture_descriptor(cls_ptr, capdesc);
 
@@ -575,6 +575,122 @@ impl<'ctx> Codegen<'ctx> {
         cls_ptr.into()
     }
 
+    /// A default-argument descriptor `{ i32 total, i32 required, [ptr; total - required + 1] }`: entry `i` is the
+    /// boxed-ABI function taking `required + i` arguments.
+    pub(crate) fn default_descriptor(&mut self, name: &str, total: usize, required: usize, entries: &[PointerValue<'ctx>]) -> PointerValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let init = self.context.const_struct(
+            &[
+                i32_ty.const_int(total as u64, false).into(),
+                i32_ty.const_int(required as u64, false).into(),
+                ptr_ty.const_array(entries).into(),
+            ],
+            false,
+        );
+        let g = self.module.add_global(init.get_type(), None, name);
+        g.set_linkage(inkwell::module::Linkage::Internal);
+        g.set_constant(true);
+        g.set_initializer(&init);
+        g.as_pointer_value()
+    }
+
+    /// The descriptor of an imported function held as a value: its defining module exports `{sym}$default{k}` for
+    /// each arity that omits a default.
+    pub(crate) fn named_default_descriptor(&mut self, sym: &str, ty: &Type) -> Option<PointerValue<'ctx>> {
+        let Type::Function { params, ret, required, .. } = ty else { return None };
+        let (total, required) = (params.len(), *required);
+        if required >= total {
+            return None;
+        }
+        let name = format!("{sym}$defaults");
+        if let Some(g) = self.module.get_global(&name) {
+            return Some(g.as_pointer_value());
+        }
+        let entries: Vec<PointerValue<'ctx>> = (required..=total)
+            .map(|arity| {
+                let symbol = if arity == total { sym.to_string() } else { format!("{sym}$default{arity}") };
+                let entry = self.module.get_function(&symbol).unwrap_or_else(|| {
+                    let llvm_params: Vec<BasicMetadataTypeEnum> = params[..arity].iter().map(|t| self.llvm_param_type(t)).collect();
+                    let fn_ty = if matches!(ret.as_ref(), Type::Null | Type::Never) {
+                        self.context.void_type().fn_type(&llvm_params, false)
+                    } else {
+                        self.llvm_type(ret).fn_type(&llvm_params, false)
+                    };
+                    self.module.add_function(&symbol, fn_ty, None)
+                });
+                self.boxed_abi_wrapper_ret(entry, Some(ret), Some(&params[..arity])).as_global_value().as_pointer_value()
+            })
+            .collect();
+        Some(self.default_descriptor(&name, total, required, &entries))
+    }
+
+    /// The descriptor of a function of `arity` parameters none of which may be omitted, shared by all of them.
+    pub(crate) fn plain_descriptor(&mut self, arity: usize) -> PointerValue<'ctx> {
+        let name = format!("__lin_desc_plain_{arity}");
+        match self.module.get_global(&name) {
+            Some(g) => g.as_pointer_value(),
+            None => self.default_descriptor(&name, arity, arity, &[]),
+        }
+    }
+
+    /// The boxed-ABI function to call on the closure `cls` with `supplied` arguments, fewer than the type it is held
+    /// at may take. How many the VALUE requires is read from its descriptor (offset 32): it faults when that is more
+    /// than `supplied`, and takes the default-filling entry when it has one for `supplied`, else `fn_ptr`.
+    pub(crate) fn default_fill_entry(&mut self, cls: PointerValue<'ctx>, supplied: usize, fn_ptr: PointerValue<'ctx>) -> PointerValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let function = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let described = self.context.append_basic_block(function, "dflt_desc");
+        let missing = self.context.append_basic_block(function, "dflt_missing");
+        let enough = self.context.append_basic_block(function, "dflt_enough");
+        let fill = self.context.append_basic_block(function, "dflt_fill");
+        let done = self.context.append_basic_block(function, "dflt_done");
+
+        let slot = unsafe { self.builder.gep(i8_ty, cls, &[i64_ty.const_int(32, false)], "dflt_desc_p") };
+        let desc = self.builder.load(ptr_ty, slot, "dflt_descriptor").into_pointer_value();
+        let none = self.builder.int_compare(inkwell::IntPredicate::EQ, desc, ptr_ty.const_null(), "dflt_none");
+        let start = self.builder.get_insert_block().unwrap();
+        self.builder.conditional_branch(none, done, described);
+
+        self.builder.position_at_end(described);
+        let total = self.builder.load(i32_ty, desc, "dflt_total").into_int_value();
+        let required_p = unsafe { self.builder.gep(i8_ty, desc, &[i64_ty.const_int(4, false)], "dflt_required_p") };
+        let required = self.builder.load(i32_ty, required_p, "dflt_required").into_int_value();
+        let given = i32_ty.const_int(supplied as u64, false);
+        let short = self.builder.int_compare(inkwell::IntPredicate::ULT, given, required, "dflt_too_few");
+        self.builder.conditional_branch(short, missing, enough);
+
+        self.builder.position_at_end(missing);
+        let message = self.compile_string_lit(&format!(
+            "Runtime error: the call does not pass argument {}, and the function has no default for it",
+            supplied + 1
+        ));
+        let loc = self.fault_loc_arg();
+        self.builder.call(self.rt.panic, &[message.into(), loc.into()], "");
+        self.builder.unreachable();
+
+        self.builder.position_at_end(enough);
+        let index = self.builder.int_sub(given, required, "dflt_index");
+        let omitted = self.builder.int_sub(total, required, "dflt_omitted");
+        let short = self.builder.int_compare(inkwell::IntPredicate::ULT, index, omitted, "dflt_short");
+        self.builder.conditional_branch(short, fill, done);
+
+        self.builder.position_at_end(fill);
+        let index = self.builder.int_z_extend(index, i64_ty, "dflt_index64");
+        let entries = unsafe { self.builder.gep(i8_ty, desc, &[i64_ty.const_int(8, false)], "dflt_entries") };
+        let entry_p = unsafe { self.builder.gep(ptr_ty, entries, &[index], "dflt_entry_p") };
+        let entry = self.builder.load(ptr_ty, entry_p, "dflt_entry").into_pointer_value();
+        self.builder.unconditional_branch(done);
+
+        self.builder.position_at_end(done);
+        let phi = self.builder.phi(ptr_ty, "dflt_fn");
+        phi.add_incoming(&[(&fn_ptr, start), (&fn_ptr, enough), (&entry, fill)]);
+        phi.as_basic_value().into_pointer_value()
+    }
+
     /// Value-input port of `build_closure_call`'s partial-application branch (LinIR path).
     /// Under-applying a closure *value* (`step1(2)` where `step1: (Int,Int)=>Int`) yields a
     /// new closure capturing the inner closure + the supplied args, taking the remaining
@@ -586,6 +702,7 @@ impl<'ctx> Codegen<'ctx> {
         partial_args: &[BasicValueEnum<'ctx>],
         arg_kinds: &[u8],
         remaining_params: &[Type],
+        required: usize,
     ) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i64_ty = self.context.i64_type();
@@ -609,62 +726,25 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.store(f, *val);
         }
 
-        // Wrapper: (env_ptr, ...remaining_args) -> ptr (uniform boxed ABI: every remaining arg
-        // arrives as a boxed TaggedVal* / ptr). The stored partials are already boxed ptrs.
-        let wrapper_name = format!("__papp_cls_ir_{}", self.closure_count);
-        self.closure_count += 1;
-        let mut wrapper_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
-        for _ in remaining_params {
-            wrapper_param_types.push(ptr_ty.into());
-        }
-        let wrapper_fn_ty = ptr_ty.fn_type(&wrapper_param_types, false);
-        let wrapper_fn = self.module.add_function(&wrapper_name, wrapper_fn_ty, None);
-        self.mark_user_fn_nounwind(wrapper_fn);
-        // alwaysinline: thin closure-env-load + indirect call → box result shim.
-        self.add_fn_attrs(wrapper_fn, &["alwaysinline"]);
-
-        let saved_block = self.builder.get_insert_block().unwrap();
-        let saved_dbg = self.enter_helper_fn_dbg();
-        let wrapper_entry = self.context.append_basic_block(wrapper_fn, "entry");
-        self.builder.position_at_end(wrapper_entry);
-
-        let w_env_ptr = wrapper_fn.get_nth_param(0).unwrap().into_pointer_value();
-        let cls_fp = self.builder.struct_gep(env_struct_ty, w_env_ptr, 1, "wcls_p");
-        let inner_cls_ptr = self.builder.load(ptr_ty, cls_fp, "inner_cls").into_pointer_value();
-
-        // Load the inner closure's fn_ptr / env_ptr.
-        let cls_ty = self.closure_struct_type();
-        let inner_fn_gep = self.builder.struct_gep(cls_ty, inner_cls_ptr, 2, "inner_fp");
-        let inner_fn_ptr = self.builder.load(ptr_ty, inner_fn_gep, "inner_fnp").into_pointer_value();
-        let inner_env_gep = self.builder.struct_gep(cls_ty, inner_cls_ptr, 3, "inner_ep");
-        let inner_env_ptr = self.builder.load(ptr_ty, inner_env_gep, "inner_envp");
-
-        // Complete the call: inner_fn(inner_env, stored_args..., remaining_params...).
-        let mut call_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
-        let mut call_args: Vec<BasicMetadataValueEnum> = vec![inner_env_ptr.into()];
-        for (i, ty) in arg_types.iter().enumerate() {
-            let fp = self.builder.struct_gep(env_struct_ty, w_env_ptr, (i + 2) as u32, "warg_p");
-            let v = self.builder.load(*ty, fp, "warg");
-            call_param_types.push((*ty).into());
-            call_args.push(v.into());
-        }
-        for i in 0..remaining_params.len() {
-            // Each remaining arg is already a boxed ptr (uniform ABI) — forward as-is.
-            let p = wrapper_fn.get_nth_param((i + 1) as u32).unwrap();
-            call_param_types.push(ptr_ty.into());
-            call_args.push(p.into());
-        }
-        // Inner closure uses the uniform boxed ABI: returns a TaggedVal* (ptr).
-        let inner_fn_ty = ptr_ty.fn_type(&call_param_types, false);
-        let inner_call = self.builder.indirect_call(inner_fn_ty, inner_fn_ptr, &call_args, "papp_inner");
-        let inner_result = inner_call.try_as_basic_value().unwrap_basic();
-        self.builder.r#return(Some(&inner_result));
-        self.builder.position_at_end(saved_block);
-        self.leave_helper_fn_dbg(saved_dbg);
+        let total = remaining_params.len();
+        let stored = partial_args.len();
+        let wrapper_fn = self.partial_closure_wrapper(env_struct_ty, &arg_types, total, false);
+        // The parameters left that may be omitted: one entry per shorter arity, filling through the inner closure.
+        let required = required.saturating_sub(stored);
+        let descriptor = if required < total {
+            let mut entries: Vec<PointerValue<'ctx>> = (required..total)
+                .map(|given| self.partial_closure_wrapper(env_struct_ty, &arg_types, given, true).as_global_value().as_pointer_value())
+                .collect();
+            entries.push(wrapper_fn.as_global_value().as_pointer_value());
+            let name = format!("{}__papp_desc_{}", self.ir_anon_prefix, self.closure_count);
+            self.closure_count += 1;
+            self.default_descriptor(&name, total, required, &entries)
+        } else {
+            self.plain_descriptor(total)
+        };
 
         // Build the outer closure struct { rc, sig, fn_ptr, env_ptr, ... } (CLOSURE_SIZE bytes; the
-        // offset-32 default-arg descriptor is null: a partial application has no defaults; the offset-40
-        // capture descriptor releases the inner closure and the supplied arguments).
+        // offset-40 capture descriptor releases the inner closure and the supplied arguments).
         let cls_struct_ty = self.closure_struct_type();
         let cls_ptr = self.alloc_closure();
         let rc_field = self.builder.struct_gep(cls_struct_ty, cls_ptr, 0, "papp_cls_rc");
@@ -679,16 +759,75 @@ impl<'ctx> Codegen<'ctx> {
             self.context.i8_type(), cls_ptr, &[self.context.i64_type().const_int(24, false)], "papp_env_sz_f"
         ) };
         self.builder.store(env_sz_gep, env_size_i64);
-        // Null default-arg descriptor at offset 32 + null capture descriptor at offset 40.
         let desc_gep = unsafe { self.builder.gep(
             self.context.i8_type(), cls_ptr, &[self.context.i64_type().const_int(32, false)], "papp_desc_f"
         ) };
-        self.builder.store(desc_gep, ptr_ty.const_null());
+        self.builder.store(desc_gep, descriptor);
         let mut kinds: Vec<u8> = vec![4]; // the inner closure
         kinds.extend_from_slice(arg_kinds); // per argument: an owned boxed `TaggedVal*`, or an owned raw packed pointer
         let capdesc = self.emit_capture_descriptor(&kinds, false);
         self.store_capture_descriptor(cls_ptr, capdesc);
         cls_ptr.into()
+    }
+
+    /// `(env, a1..a_given) -> ptr` completing a partial application: the inner closure called with the stored
+    /// arguments then the `given` ones, filling its defaults when that leaves some out (`fill`).
+    fn partial_closure_wrapper(
+        &mut self,
+        env_struct_ty: inkwell::types::StructType<'ctx>,
+        arg_types: &[BasicTypeEnum<'ctx>],
+        given: usize,
+        fill: bool,
+    ) -> FunctionValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let wrapper_name = format!("__papp_cls_ir_{}", self.closure_count);
+        self.closure_count += 1;
+        // Every argument arrives boxed (the uniform closure ABI); the stored partials are boxed ptrs already.
+        let wrapper_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into(); given + 1];
+        let wrapper_fn = self.module.add_function(&wrapper_name, ptr_ty.fn_type(&wrapper_param_types, false), None);
+        self.mark_user_fn_nounwind(wrapper_fn);
+        // alwaysinline: thin closure-env-load + indirect call → box result shim.
+        self.add_fn_attrs(wrapper_fn, &["alwaysinline"]);
+
+        let saved_block = self.builder.get_insert_block().unwrap();
+        let saved_dbg = self.enter_helper_fn_dbg();
+        let wrapper_entry = self.context.append_basic_block(wrapper_fn, "entry");
+        self.builder.position_at_end(wrapper_entry);
+
+        let w_env_ptr = wrapper_fn.get_nth_param(0).unwrap().into_pointer_value();
+        let cls_fp = self.builder.struct_gep(env_struct_ty, w_env_ptr, 1, "wcls_p");
+        let inner_cls_ptr = self.builder.load(ptr_ty, cls_fp, "inner_cls").into_pointer_value();
+
+        let cls_ty = self.closure_struct_type();
+        let inner_fn_gep = self.builder.struct_gep(cls_ty, inner_cls_ptr, 2, "inner_fp");
+        let mut inner_fn_ptr = self.builder.load(ptr_ty, inner_fn_gep, "inner_fnp").into_pointer_value();
+        if fill {
+            inner_fn_ptr = self.default_fill_entry(inner_cls_ptr, arg_types.len() + given, inner_fn_ptr);
+        }
+        let inner_env_gep = self.builder.struct_gep(cls_ty, inner_cls_ptr, 3, "inner_ep");
+        let inner_env_ptr = self.builder.load(ptr_ty, inner_env_gep, "inner_envp");
+
+        let mut call_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
+        let mut call_args: Vec<BasicMetadataValueEnum> = vec![inner_env_ptr.into()];
+        for (i, ty) in arg_types.iter().enumerate() {
+            let fp = self.builder.struct_gep(env_struct_ty, w_env_ptr, (i + 2) as u32, "warg_p");
+            let v = self.builder.load(*ty, fp, "warg");
+            call_param_types.push((*ty).into());
+            call_args.push(v.into());
+        }
+        for i in 0..given {
+            let p = wrapper_fn.get_nth_param((i + 1) as u32).unwrap();
+            call_param_types.push(ptr_ty.into());
+            call_args.push(p.into());
+        }
+        // Inner closure uses the uniform boxed ABI: returns a TaggedVal* (ptr).
+        let inner_fn_ty = ptr_ty.fn_type(&call_param_types, false);
+        let inner_call = self.builder.indirect_call(inner_fn_ty, inner_fn_ptr, &call_args, "papp_inner");
+        let inner_result = inner_call.try_as_basic_value().unwrap_basic();
+        self.builder.r#return(Some(&inner_result));
+        self.builder.position_at_end(saved_block);
+        self.leave_helper_fn_dbg(saved_dbg);
+        wrapper_fn
     }
 
     /// Allocate one closure struct (`CLOSURE_SIZE` = 56 bytes). Layout: rc@0, sig@4, fn@8,

@@ -1644,8 +1644,6 @@ impl<'ctx> Codegen<'ctx> {
         // dispatches to the right adapter. Cleared per module.
         self.cls_descriptors.clear();
         {
-            let ptr_ty = self.context.ptr_type(AddressSpace::default());
-            let i32_ty = self.context.i32_type();
             let mut descriptors: Vec<_> = module.default_descriptors.iter().collect();
             descriptors.sort_by_key(|(fid, _)| fid.0);
             for (real_fid, desc) in descriptors {
@@ -1670,25 +1668,10 @@ impl<'ctx> Codegen<'ctx> {
                     })
                     .collect();
                 if entry_ptrs.len() != desc.entries.len() { continue; }
-                let entries_arr = ptr_ty.const_array(
-                    &entry_ptrs.iter().map(|v| v.into_pointer_value()).collect::<Vec<_>>()
-                );
-                let desc_struct_ty = self.context.struct_type(
-                    &[i32_ty.into(), i32_ty.into(), ptr_ty.array_type(desc.entries.len() as u32).into()],
-                    false,
-                );
-                let desc_val = self.context.const_struct(
-                    &[
-                        i32_ty.const_int(desc.total as u64, false).into(),
-                        i32_ty.const_int(desc.required as u64, false).into(),
-                        entries_arr.into(),
-                    ],
-                    false,
-                );
-                let g = self.module.add_global(desc_struct_ty, None, &format!("{}__lin_desc_{}", self.ir_anon_prefix, real_fid.0));
-                g.set_constant(true);
-                g.set_initializer(&desc_val);
-                self.cls_descriptors.insert(*real_fid, g.as_pointer_value());
+                let entries: Vec<PointerValue<'ctx>> = entry_ptrs.iter().map(|v| v.into_pointer_value()).collect();
+                let name = format!("{}__lin_desc_{}", self.ir_anon_prefix, real_fid.0);
+                let descriptor = self.default_descriptor(&name, desc.total, desc.required, &entries);
+                self.cls_descriptors.insert(*real_fid, descriptor);
             }
         }
 
@@ -3112,8 +3095,11 @@ impl<'ctx> Codegen<'ctx> {
                                                 _ => args.len(),
                                             };
                                             let is_under_application = args.len() < callee_arity;
+                                            // A call that fills defaults has the callee's own result type, which may
+                                            // itself be a function.
+                                            let fills_defaults = matches!(&callee_ty, Type::Function { ret, .. } if **ret == *ret_ty);
                                             if let Type::Function { params: remaining, .. } = ret_ty {
-                                              if is_under_application {
+                                              if is_under_application && !fills_defaults {
                                                 // Box each supplied partial into a TaggedVal* (ptr)
                                                 // so the partial-application wrapper forwards it to
                                                 // the inner closure under the uniform all-ptr boxed
@@ -3161,92 +3147,30 @@ impl<'ctx> Codegen<'ctx> {
                                                         (boxed, 5)
                                                     })
                                                     .unzip();
+                                                let required = match &callee_ty {
+                                                    Type::Function { required, .. } => *required,
+                                                    _ => callee_arity,
+                                                };
                                                 let r = self.build_closure_partial_application_values(
-                                                    cls_ptr.into_pointer_value(), &partials, &partial_kinds, remaining);
+                                                    cls_ptr.into_pointer_value(), &partials, &partial_kinds, remaining, required);
                                                 temp_map.insert(*dst, r);
                                                 continue;
                                               }
                                             }
                                             let cls_ty = self.closure_struct_type();
                                             let cls_ptr_v = cls_ptr.into_pointer_value();
-                                            // Default-fill through a function VALUE: the result type is concrete
-                                            // (handled above if it were still a Function) but fewer args than the
-                                            // value's declared arity are supplied. Dispatch through the closure's
-                                            // descriptor (offset 32): entries[k - required] is a boxed-ABI adapter
-                                            // that fills the omitted trailing defaults. The descriptor is null for
-                                            // functions without defaults, so this only fires when one is present.
-                                            let callee_total = match &callee_ty {
-                                                Type::Function { params, .. } => params.len(),
-                                                _ => args.len(),
-                                            };
-                                            let callee_required = match &callee_ty {
-                                                Type::Function { required, .. } => *required,
-                                                _ => args.len(),
-                                            };
-                                            // The bare `Function` annotation never default-fills: its
-                                            // params/required are placeholders, and the closure's
-                                            // descriptor is null for a function without defaults.
-                                            let callee_opaque = matches!(&callee_ty, Type::Function { opaque: true, .. });
-                                            if !callee_opaque && args.len() < callee_total && args.len() >= callee_required {
-                                                let desc_gep = unsafe { self.builder.gep(
-                                                    self.context.i8_type(), cls_ptr_v,
-                                                    &[i64_ty.const_int(32, false)], "ir_desc_p"
-                                                ) };
-                                                let desc_ptr = self.builder.load(ptr_ty, desc_gep, "ir_desc").into_pointer_value();
-                                                // entries array begins at descriptor offset 8 (after i32 total,
-                                                // i32 required). Select entry index = k - required.
-                                                let entry_idx = args.len() - callee_required;
-                                                let entry_gep = unsafe { self.builder.gep(
-                                                    self.context.i8_type(), desc_ptr,
-                                                    &[i64_ty.const_int((8 + entry_idx * 8) as u64, false)], "ir_entry_p"
-                                                ) };
-                                                let entry_fn = self.builder.load(ptr_ty, entry_gep, "ir_entry").into_pointer_value();
-                                                let env_gep = self.builder.struct_gep(cls_ty, cls_ptr_v, 3, "ir_ep");
-                                                let env_ptr = self.builder.load(ptr_ty, env_gep, "ir_envp");
-                                                // Adapter uses the uniform boxed ABI: (env, k boxed
-                                                // TaggedVal* args...) -> ptr. Box each supplied arg
-                                                // (already-boxed union/AnyVal args pass through) so
-                                                // the all-ptr adapter wrapper unboxes them correctly.
-                                                let mut fn_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
-                                                let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
-                                                let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
-                                                let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                                for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
-                                                    let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                    let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
-                                                    if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
-                                                    else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
-                                                    fn_param_types.push(ptr_ty.into());
-                                                    call_args.push(boxed.into());
-                                                }
-                                                let returns_void = matches!(ret_ty, Type::Null | Type::Never);
-                                                let fn_ty = if returns_void {
-                                                    void_ty.fn_type(&fn_param_types, false)
-                                                } else {
-                                                    ptr_ty.fn_type(&fn_param_types, false)
-                                                };
-                                                let call = self.with_arg_boxes_unwind(&scalar_arg_shells, &owned_arg_boxes, |cg| cg.builder.indirect_call(fn_ty, entry_fn, &call_args, "ir_desc_call"));
-                                                let result = if returns_void {
-                                                    self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
-                                                    self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
-                                                    ptr_ty.const_null().into()
-                                                } else {
-                                                    let boxed = call.try_as_basic_value().unwrap_basic();
-                                                    self.free_arg_shells_if_distinct(&scalar_arg_shells, boxed);
-                                                    self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, boxed);
-                                                    if Self::is_union_type(ret_ty) { boxed }
-                                                    else {
-                                                        let r = self.unbox_tagged_val_to_type(boxed, ret_ty);
-                                                        self.free_indirect_ret_shell(boxed, ret_ty);
-                                                        r
-                                                    }
-                                                };
-                                                temp_map.insert(*dst, result);
-                                                continue;
-                                            }
                                             // Build closure call: load fn_ptr from offset 2 of closure struct.
                                             let fn_gep = self.builder.struct_gep(cls_ty, cls_ptr_v, 2, "ir_fp");
-                                            let fn_ptr = self.builder.load(ptr_ty, fn_gep, "ir_fnp").into_pointer_value();
+                                            let mut fn_ptr = self.builder.load(ptr_ty, fn_gep, "ir_fnp").into_pointer_value();
+                                            // A value may take more arguments than a call supplies: one with
+                                            // defaults, held at its own type or at the bare `Function`.
+                                            let may_omit = match &callee_ty {
+                                                Type::Function { params, opaque, .. } => *opaque || args.len() < params.len(),
+                                                _ => false,
+                                            };
+                                            if may_omit {
+                                                fn_ptr = self.default_fill_entry(cls_ptr_v, args.len(), fn_ptr);
+                                            }
                                             let env_gep = self.builder.struct_gep(cls_ty, cls_ptr_v, 3, "ir_ep");
                                             let env_ptr = self.builder.load(ptr_ty, env_gep, "ir_envp");
 
@@ -4206,7 +4130,10 @@ impl<'ctx> Codegen<'ctx> {
                             if let Some(&callee_fn) = ir_fn_to_llvm.get(fid) {
                                 // If this function has default arguments, attach its descriptor
                                 // so an indirect under-arity call fills the omitted defaults.
-                                let descriptor = self.cls_descriptors.get(fid).copied();
+                                let descriptor = match self.cls_descriptors.get(fid).copied() {
+                                    Some(d) => Some(d),
+                                    None => module.function(*fid).map(|f| self.plain_descriptor(f.user_params().len())),
+                                };
                                 let cls = if captures.is_empty() {
                                     // The target was lowered as a non-closure (no env param 0),
                                     // but closure call sites invoke fn_ptr(env, args...) -> ptr.
@@ -4312,8 +4239,9 @@ impl<'ctx> Codegen<'ctx> {
                                     self.module.add_function(sym, fn_ty, None)
                                 }
                             };
+                            let descriptor = self.named_default_descriptor(sym, ty);
                             let cls = self.wrap_named_fn_as_static_closure(
-                                named_fn, None, Some(&ret_ty), Some(&param_tys), None, *thread_bound);
+                                named_fn, descriptor, Some(&ret_ty), Some(&param_tys), None, *thread_bound);
                             temp_map.insert(*dst, cls);
                         }
                         Instruction::Index { dst, object, key, obj_ty, key_ty, result_ty, nonneg: _, proven_inbounds } => {
