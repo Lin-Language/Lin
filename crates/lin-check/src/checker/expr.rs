@@ -729,6 +729,18 @@ impl Checker {
         }
     }
 
+    /// `name`, just bound to `value`, holds the same value, so what `is` tests have proven of an
+    /// `AnyVal` variable read there holds of it too.
+    pub(crate) fn carry_proofs(&mut self, value: &Expr, name: &str) {
+        let Expr::Ident(source, _) = value else { return };
+        let Some(info) = self.env.lookup(source) else { return };
+        if info.proven.is_empty() || !(info.ty.is_any_val() || is_type_param(&info.ty)) {
+            return;
+        }
+        let proven = info.proven.clone();
+        self.env.define_proven(name, proven.into_iter());
+    }
+
     /// The type an `is` test has proven of the `AnyVal` variable `expr` that makes it usable as
     /// `target`, where an unchecked `AnyVal` is refused for `target`.
     pub(crate) fn proven_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
