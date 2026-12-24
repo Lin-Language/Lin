@@ -15460,3 +15460,23 @@ print(strings)
 "#);
     assert_eq!(out, ["2", "3", "4", "5", "6", "7", "[1, \"two\"]"]);
 }
+
+/// Unions written in different orders at every level are compared in time linear in the depth.
+#[test]
+fn test_deeply_nested_unions_in_different_orders_compile_quickly() {
+    const DEPTH: usize = 48;
+    let mut src = String::from("import { print } from \"std/io\"\n");
+    src += "type A0 = { \"x\": Int32 | String | Null, \"k\": Int32 }\n";
+    src += "type B0 = { \"x\": Null | String | Int32, \"k\": Int32 }\n";
+    let mut value = String::from("{ \"x\": 1, \"k\": 0 }");
+    for i in 1..DEPTH {
+        src += &format!("type A{i} = {{ \"x\": A{} | String | Null, \"k\": Int32 }}\n", i - 1);
+        src += &format!("type B{i} = {{ \"x\": Null | String | B{}, \"k\": Int32 }}\n", i - 1);
+        value = format!("{{ \"x\": {value}, \"k\": {i} }}");
+    }
+    let top = DEPTH - 1;
+    src += &format!("val a: A{top} = {value}\nval b: B{top} = a\nb[\"k\"] = 99\nprint(a[\"k\"])\n");
+    let started = std::time::Instant::now();
+    assert_eq!(run(&src), ["99"]);
+    assert!(started.elapsed() < std::time::Duration::from_secs(60), "took {:?}", started.elapsed());
+}

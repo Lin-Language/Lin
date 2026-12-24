@@ -936,15 +936,79 @@ impl Type {
 
     /// Whether two unions have members that pair off under `alike`. The order the members are written
     /// in is no part of a layout, except in a sum, whose tags follow it.
+    ///
+    /// Partners are chosen without `alike`, which recurses, so that it runs once per member: asking it
+    /// about several candidates would double the work at every level of a nested type.
     pub fn union_members_match(a: &Type, b: &Type, mut alike: impl FnMut(&Type, &Type) -> bool) -> bool {
         let (Type::Union(xs), Type::Union(ys)) = (a, b) else { return false };
         if xs.len() != ys.len() {
             return false;
         }
-        if Type::sum_type_eligible(a) || Type::sum_type_eligible(b) {
-            return xs.iter().zip(ys).all(|(x, y)| alike(x, y));
+        let mut taken = vec![false; ys.len()];
+        let mut partners = Vec::with_capacity(xs.len());
+        for (i, x) in xs.iter().enumerate() {
+            let mut candidates = (0..ys.len()).filter(|&j| !taken[j] && x.may_be_alike(&ys[j]));
+            let Some(first) = candidates.next() else { return false };
+            let others: Vec<usize> = candidates.collect();
+            let chosen = if others.is_empty() {
+                first
+            } else {
+                let key = x.order_free_hash();
+                std::iter::once(i)
+                    .filter(|&j| j == first || others.contains(&j))
+                    .chain(std::iter::once(first))
+                    .chain(others.iter().copied())
+                    .find(|&j| ys[j].order_free_hash() == key)
+                    .unwrap_or(first)
+            };
+            taken[chosen] = true;
+            partners.push(chosen);
         }
-        xs.iter().all(|x| ys.iter().any(|y| alike(x, y))) && ys.iter().all(|y| xs.iter().any(|x| alike(x, y)))
+        let reordered = partners.iter().enumerate().any(|(i, &j)| i != j);
+        if reordered && (Type::sum_type_eligible(a) || Type::sum_type_eligible(b)) {
+            return false;
+        }
+        xs.iter().zip(partners).all(|(x, j)| alike(x, &ys[j]))
+    }
+
+    /// Whether two types are of one kind, records also of the same field names: what can be told of
+    /// two union members without looking inside them.
+    fn may_be_alike(&self, other: &Type) -> bool {
+        match (self, other) {
+            (Type::Named(_), _) | (_, Type::Named(_)) => true,
+            (Type::Object { fields: a, .. }, Type::Object { fields: b, .. }) => {
+                a.len() == b.len() && a.keys().all(|k| b.contains_key(k))
+            }
+            _ => std::mem::discriminant(self) == std::mem::discriminant(other),
+        }
+    }
+
+    /// A hash that does not see the order of a union's members or of a record's fields.
+    fn order_free_hash(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::mem::discriminant(self).hash(&mut hasher);
+        match self {
+            Type::Object { fields, .. } => {
+                let mut rows: Vec<(&String, u64)> = fields.iter().map(|(k, t)| (k, t.order_free_hash())).collect();
+                rows.sort_unstable();
+                rows.hash(&mut hasher);
+            }
+            Type::Union(members) => {
+                let mut rows: Vec<u64> = members.iter().map(Type::order_free_hash).collect();
+                rows.sort_unstable();
+                rows.hash(&mut hasher);
+            }
+            Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => {
+                t.order_free_hash().hash(&mut hasher)
+            }
+            Type::Map { key, value, .. } => (key.order_free_hash(), value.order_free_hash()).hash(&mut hasher),
+            Type::FixedArray(ts) => ts.iter().for_each(|t| t.order_free_hash().hash(&mut hasher)),
+            Type::Named(n) | Type::StrLit(n) => n.hash(&mut hasher),
+            Type::IntLit(n) => n.hash(&mut hasher),
+            _ => {}
+        }
+        hasher.finish()
     }
 
     /// Structural equality that also respects physical layout: a nested object that is packed on one
