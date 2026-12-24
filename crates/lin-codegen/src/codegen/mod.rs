@@ -1838,6 +1838,8 @@ impl<'ctx> Codegen<'ctx> {
             let mut slice_byte_map: StdMap<lir::Temp, (BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>)> = StdMap::new();
             let interp_scalar = intrinsics::interp_scalar_parts(func);
             let string_appends = string_append::plans(func, &interp_scalar);
+            let appended: std::collections::HashSet<lir::Temp> =
+                string_appends.values().flat_map(|p| p.members.iter().copied()).collect();
             let spread_reuses = spread_reuse::plans(func);
             // Temps rebound to a moved string for the rest of its block, with their old values.
             let mut moved_strings: Vec<(lir::Temp, BasicValueEnum<'ctx>)> = Vec::new();
@@ -2511,7 +2513,11 @@ impl<'ctx> Codegen<'ctx> {
                             else if let Some(&v) = temp_map.get(val) {
                                 // PART C: release shape from the pass-proven representation, not Type.
                                 let repr = func.repr_of(*val).clone();
-                                self.emit_release_repr(v, ty, &repr);
+                                if appended.contains(val) && matches!(ty, Type::Str | Type::StrLit(_)) && v.is_pointer_value() {
+                                    self.release_appended_string(v.into_pointer_value(), ty, &repr);
+                                } else {
+                                    self.emit_release_repr(v, ty, &repr);
+                                }
                             }
                         }
                         Instruction::CloneBox { dst, src, ty } => {
@@ -3466,7 +3472,7 @@ impl<'ctx> Codegen<'ctx> {
                                     }
                                 };
                                 if let (Some(parts), Some((slot, expected))) = (parts, target) {
-                                    let (result, moved) = self.compile_string_append(&parts, slot, expected);
+                                    let (result, moved) = self.compile_inline_append(&parts, slot, expected);
                                     for m in &plan.members {
                                         if let Some(old) = temp_map.get_mut(m) {
                                             moved_strings.push((*m, *old));
@@ -4617,7 +4623,7 @@ impl<'ctx> Codegen<'ctx> {
                                 if !first_store && (Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) {
                                     let old = self.builder
                                         .load(llvm_ty, glob.as_pointer_value(), "ir_gv_old");
-                                    self.emit_release(old, ty);
+                                    self.release_overwritten(old, ty, string_appends.contains_key(value), &func.repr_of(*value));
                                 }
                                 // Globals hold the uniform boxed representation; the classifier
                                 // boxes flat temps stored here at their definition.
@@ -4732,7 +4738,7 @@ impl<'ctx> Codegen<'ctx> {
                                         let llvm_ty = self.llvm_type(ty);
                                         let old = self.builder
                                             .load(llvm_ty, c.into_pointer_value(), "ir_cell_old");
-                                        self.emit_release(old, ty);
+                                        self.release_overwritten(old, ty, string_appends.contains_key(value), &func.repr_of(*value));
                                     }
                                     debug_assert!(!v.is_struct_value(), "flat nullable temp stored to a cell");
                                     let v = self.slot_value_for_raw_nullable_record(v, &func.repr_of(*value), ty);

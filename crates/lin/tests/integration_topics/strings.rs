@@ -1976,3 +1976,42 @@ run(3)
 "#);
     assert_eq!(output, ["abc979899", "[2]"]);
 }
+
+/// The inline append writes into the room it computes from the length, so pieces of every width are
+/// appended across many size classes, with other strings allocated beside them and aliases kept.
+#[test]
+fn test_appending_pieces_of_every_width_across_size_classes() {
+    let src = r#"import { print } from "std/io"
+import { substring, join } from "std/string"
+import { for, range, map } from "std/iter"
+import { push, length } from "std/array"
+
+val letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+val piece = (i: Int32): String => letters.substring(0, (i * 7) % 41)
+
+val pieces: String[] = []
+val kept: String[] = []
+var s = ""
+var t = "-"
+range(0, 30000).for(i =>
+  val p = piece(i)
+  pieces.push(p)
+  s = "${s}${p}"
+  t = "${t}${p}|${p}"
+  if i % 997 == 0 then
+    kept.push(s)
+    s = "${s}"
+  if i % 4999 == 0 then t = "-"
+)
+print(s == pieces.join(""))
+print(s.length())
+print(t.length())
+print(kept.map(k => k.length()))
+val last = kept[kept.length() - 1]
+print(s.substring(0, last.length()) == last)
+"#;
+    let out = run(src);
+    assert_eq!(out[0], "true");
+    assert_eq!(out[4], "true");
+    run_asan_case(src, true, true);
+}

@@ -952,6 +952,11 @@ pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *
     })
 }
 
+/// Whether a string's allocation is at least the size class of its length, which generated code
+/// relies on to append without asking: true under mimalloc, unless allocations are accounted by size.
+#[no_mangle]
+pub static lin_string_room_is_class: u8 = cfg!(all(feature = "mimalloc-allocator", not(feature = "leak-count"))) as u8;
+
 /// [`lin_string_build_parts`] for an interpolation whose first part is a string the caller is about
 /// to drop. When the only references to it are the `expected` ones the caller will give up (its own,
 /// and that of `slot` when that variable is about to be overwritten with the result), the other parts
@@ -3671,6 +3676,36 @@ mod trim_tests {
                     let text = format!("{a}{b}{c}");
                     assert_eq!(super::trim_text(&text), text.trim(), "{text:?}");
                 }
+            }
+        }
+    }
+}
+
+#[cfg(all(test, feature = "mimalloc-allocator", not(feature = "leak-count")))]
+mod inline_append_room_tests {
+    /// The room generated code assumes a string of `asked` bytes has (`compile_inline_append`).
+    fn class_room(asked: usize) -> usize {
+        let words = asked.div_ceil(8);
+        let shift = if words <= 8 { 0 } else { (words - 1).ilog2() - 2 };
+        ((((words - 1) >> shift) + 1) << shift) * 8
+    }
+
+    #[test]
+    fn test_every_allocation_has_at_least_the_room_of_its_class() {
+        extern "C" {
+            fn mi_malloc_aligned(size: usize, align: usize) -> *mut std::ffi::c_void;
+            fn mi_realloc_aligned(p: *mut std::ffi::c_void, size: usize, align: usize) -> *mut std::ffi::c_void;
+            fn mi_usable_size(p: *const std::ffi::c_void) -> usize;
+            fn mi_free(p: *mut std::ffi::c_void);
+        }
+        for asked in 16..=512 * 1024 {
+            unsafe {
+                let fresh = mi_malloc_aligned(asked, 8);
+                assert!(mi_usable_size(fresh) >= class_room(asked), "{asked}");
+                // A block shrunk or grown in place keeps the property for its new size.
+                let moved = mi_realloc_aligned(fresh, asked - asked / 3, 8);
+                assert!(mi_usable_size(moved) >= class_room(asked - asked / 3), "shrunk from {asked}");
+                mi_free(moved);
             }
         }
     }
