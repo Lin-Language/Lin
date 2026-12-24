@@ -228,6 +228,8 @@ pub struct Codegen<'ctx> {
     /// Typed-closure-entry signature ids for signatures outside the nibble-encodable set, interned
     /// program-wide (one `Codegen` compiles every module) so equal signatures share an id.
     closure_sig_intern: HashMap<String, u32>,
+    /// Out-of-line boxed closure calls, by the types of the call.
+    boxed_closure_calls: HashMap<String, FunctionValue<'ctx>>,
     /// True if the whole program may spawn an async boundary (it references any of the
     /// concurrency intrinsics). When set, user-emitted Lin functions are NOT marked
     /// `nounwind`: a runtime fault inside an async thunk unwinds through Lin frames to the
@@ -462,6 +464,7 @@ impl<'ctx> Codegen<'ctx> {
             fault_span: None,
             cls_descriptors: HashMap::new(),
             closure_sig_intern: HashMap::new(),
+            boxed_closure_calls: HashMap::new(),
             cov_import_file_idx: HashMap::new(),
             debug,
             debug_info: None,
@@ -3271,12 +3274,12 @@ impl<'ctx> Codegen<'ctx> {
                                             // Typed entry: when the callee's static type is concrete over the v1 set,
                                             // call `(env, T...) -> R` directly if the closure carries the matching
                                             // signature id; any other closure takes the boxed path below.
+                                            let arg_tys: Vec<Type> = args
+                                                .iter()
+                                                .map(|a| func.temp_types.get(a).cloned().unwrap_or(Type::Null))
+                                                .collect();
                                             let typed_arm = {
-                                                let arg_tys_now: Vec<Type> = args
-                                                    .iter()
-                                                    .map(|a| func.temp_types.get(a).cloned().unwrap_or(Type::Null))
-                                                    .collect();
-                                                let sig = self.typed_call_sig(&callee_ty, &arg_tys_now, ret_ty).filter(|_| {
+                                                let sig = self.typed_call_sig(&callee_ty, &arg_tys, ret_ty).filter(|_| {
                                                     // Every argument must already have the LLVM type the typed entry takes.
                                                     let Type::Function { params: cp, ret: cr, .. } = &callee_ty else { return false };
                                                     let want = self.typed_closure_fn_type(cp, cr).get_param_types();
@@ -3318,54 +3321,17 @@ impl<'ctx> Codegen<'ctx> {
                                                 }
                                             };
 
-                                            // Uniform boxed closure-call ABI: env_ptr + one boxed
-                                            // TaggedVal* (ptr) per argument. EVERY function value
-                                            // (capture-less named fn, capturing closure, partial
-                                            // application) is stored as a boxed-ABI wrapper that
-                                            // declares all params `ptr` and unboxes them, so each
-                                            // arg MUST arrive boxed. The IR only boxes args up to
-                                            // the value's *declared* arity (an opaque `Function`
-                                            // declares ONE param), so a multi-arg call through such
-                                            // a value reaches here with later args still concrete —
-                                            // box them so the all-ptr wrapper ABI agrees (otherwise
-                                            // raw bits are reinterpreted as a ptr → garbage /
-                                            // misaligned deref — the wrapper-ABI bug). Already-boxed
-                                            // union/AnyVal args pass through (no double-box).
-                                            let mut fn_param_types: Vec<BasicMetadataTypeEnum> = vec![ptr_ty.into()];
-                                            let mut scalar_arg_shells: Vec<BasicValueEnum> = Vec::new();
-                                            let mut owned_arg_boxes: Vec<BasicValueEnum> = Vec::new();
-                                            let mut call_args: Vec<BasicMetadataValueEnum> = vec![env_ptr.into()];
-                                            for (ai, (av, a_temp)) in arg_vals.iter().zip(args.iter()).enumerate() {
-                                                let arg_ty = func.temp_types.get(a_temp).cloned().unwrap_or(Type::Null);
-                                                let boxed = self.box_arg_for_closure_abi(*av, &arg_ty, Self::closure_param_ty(&callee_ty, ai));
-                                                if Self::is_scalar_boxed_by_abi(&arg_ty) { scalar_arg_shells.push(boxed); }
-                                            else if matches!(arg_ty, Type::Object { .. }) && Self::box_value_yields_fresh_owned(&arg_ty) { owned_arg_boxes.push(boxed); }
-                                                fn_param_types.push(ptr_ty.into());
-                                                call_args.push(boxed.into());
-                                            }
-                                            // Closures use the uniform boxed ABI (return ptr,
-                                            // except void). Call with ptr return, then unbox to ret_ty.
-                                            let returns_void = matches!(ret_ty, Type::Null | Type::Never);
-                                            let fn_ty = if returns_void {
-                                                void_ty.fn_type(&fn_param_types, false)
+                                            // With a typed arm the boxed path is the rare one, and inline it
+                                            // costs the typed call registers. A program with unwind cleanup keeps
+                                            // it here, under this frame's cleanup.
+                                            let outline = typed_arm.is_some()
+                                                && !(self.uses_async && self.unwind_pads)
+                                                && self.debug_info.is_none()
+                                                && self.coverage.is_none();
+                                            let boxed_result = if outline {
+                                                self.outlined_boxed_closure_call(cls_ptr_v, &arg_vals, &arg_tys, &callee_ty, ret_ty)
                                             } else {
-                                                ptr_ty.fn_type(&fn_param_types, false)
-                                            };
-                                            let call = self.with_arg_boxes_unwind(&scalar_arg_shells, &owned_arg_boxes, |cg| cg.builder.indirect_call(fn_ty, fn_ptr, &call_args, "ir_ind"));
-                                            let boxed_result: BasicValueEnum = if returns_void {
-                                                self.free_arg_shells_if_distinct(&scalar_arg_shells, ptr_ty.const_null().into());
-                                                self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, ptr_ty.const_null().into());
-                                                ptr_ty.const_null().into()
-                                            } else {
-                                                let boxed = call.try_as_basic_value().unwrap_basic();
-                                                self.free_arg_shells_if_distinct(&scalar_arg_shells, boxed);
-                                                self.release_owned_arg_boxes_if_distinct(&owned_arg_boxes, boxed);
-                                                if Self::is_union_type(ret_ty) { boxed }
-                                                else {
-                                                    let r = self.unbox_tagged_val_to_type(boxed, ret_ty);
-                                                    self.free_indirect_ret_shell(boxed, ret_ty);
-                                                    r
-                                                }
+                                                self.boxed_closure_call(fn_ptr, env_ptr, &arg_vals, &arg_tys, &callee_ty, ret_ty)
                                             };
                                             match typed_arm {
                                                 Some((merge_bb, tres, typed_pred)) => {

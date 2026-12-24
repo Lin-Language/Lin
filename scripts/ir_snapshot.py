@@ -49,11 +49,13 @@ def is_user_function(name):
     # Functions from the embedded stdlib are monomorphised into the module with a `std_` prefix.
     n = name.strip('"')
     # `__cls_wrap*` / `__cls_typed*` are synthesised per closure-creation site and named after the
-    # numbered body function, so their names shift whenever unrelated stdlib code changes.
+    # numbered body function, so their names shift whenever unrelated stdlib code changes. `__cls_boxed_*`
+    # are numbered in the order the call sites are compiled.
     return not (
         n.startswith("std_")
         or n.startswith("__cls_wrap")
         or n.startswith("__cls_typed")
+        or n.startswith("__cls_boxed")
         or n.startswith("lin_")
         or n.startswith("llvm.")
     )
