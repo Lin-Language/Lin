@@ -1146,8 +1146,9 @@ pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide:
 }
 
 /// The values of a chain of field reads that nothing keeps: `(phi, field read)` where the phi joins
-/// that read with `null` (`a["b"]` of a nullable `a`), and the phi itself is only read, straight
-/// away, with nothing else run in between.
+/// that read with `null` (`a["b"]` of a nullable `a`), and the phi itself is only read. What runs
+/// between the join and a read may not release a reference or write anything but scalars: tests,
+/// arithmetic, other field reads, box clones and calls that leave the heap alone.
 fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes) -> Vec<(Temp, Temp)> {
     let mut out = Vec::new();
     for block in &func.blocks {
