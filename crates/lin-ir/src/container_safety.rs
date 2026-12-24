@@ -834,7 +834,7 @@ impl<'a> Pass<'a> {
             let (w, h) = (from, &declared);
             let name = self.callee_name(key, inner);
             let RejectReason::WriteToCopy { path, .. } = &wr.reason else { continue };
-            let may = may_hold_wider(&w, &h);
+            let may = may_hold_wider(&w, &h) || (matches!(inner, TypedExpr::Function { .. }) && !(plain_record(&w) && plain_record(h)));
             let may_pass = if may { "may pass" } else { "passes" };
             let (how, help) = if binding {
                 let holds = if Type::sum_type_eligible(&unfolded(h)) {
@@ -887,7 +887,7 @@ impl<'a> Pass<'a> {
             out.push(
                 lost_write(
                     literal.span(),
-                    may_hold_wider(given, ty),
+                    may_hold_wider(given, ty) || !(plain_record(given) && plain_record(ty)),
                     format!("this function is used as one that takes a {given}, but it declares a `{ty}`, so each call passes it a copy; it writes `{path}` of its parameter, and that write would not reach the {given}"),
                 )
                 .with_help(format!("declare the parameter as `{given}`, or give the function type the parameter it declares and pass it values of that type")),
@@ -1634,6 +1634,12 @@ fn subst_tvars(t: &Type, binds: &HashMap<u32, Type>) -> Type {
 
 /// The error, or for a value that may be exactly the target type at run time the warning, for a write
 /// that goes to a copy.
+/// A record type that is no union and no sum, so converting between two of them always copies.
+fn plain_record(ty: &Type) -> bool {
+    let ty = unfolded(&crate::anon_safety::non_null(ty));
+    matches!(ty, Type::Object { .. }) && !Type::sum_type_eligible(&ty)
+}
+
 fn lost_write(span: lin_common::Span, may: bool, message: String) -> Diagnostic {
     if may { Diagnostic::warning(span, message) } else { Diagnostic::error(span, message) }
 }

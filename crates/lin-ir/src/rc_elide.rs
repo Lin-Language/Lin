@@ -2292,6 +2292,7 @@ mod tests {
             intrinsics: std::collections::HashMap::new(),
             default_descriptors: std::collections::HashMap::new(),
             heap_facts: None, immutable: None, imported: false, initialises: Default::default(),
+            reading_params: Default::default(),
         }
     }
 
