@@ -6371,3 +6371,87 @@ fn test_calling_a_name_whose_definition_failed_adds_no_error() {
     assert!(!ok);
     assert!(errors.contains("Too few arguments") && !errors.contains("Cannot call"), "{errors}");
 }
+
+/// An `is V` arm covers the member `V` of a union, although a recursive type is spelled at another
+/// depth in the arm than in the scrutinee (#1275).
+#[test]
+fn test_an_arm_covers_a_recursive_member_in_any_union() {
+    let out = run(r#"import { print } from "std/io"
+type L = { "t": "lit", "v": Int32 }
+type Add = { "t": "add", "l": E, "r": E }
+type E = L | Add
+val tagged = (x: E | Int32): Int32 =>
+  return match x
+    is L => x["v"]
+    is Add => 100
+    is Int32 => x
+type P = { "a": Int32, "next": F | Null }
+type Q = { "b": Int32, "next": F | Null }
+type F = P | Q
+val untagged = (x: F | Int32): Int32 =>
+  return match x
+    is P => x["a"]
+    is Q => x["b"] + 10
+    is Int32 => x
+val alone = (x: F): Int32 =>
+  return match x
+    is Q => 2
+    is P => 1
+val add: E = { "t": "add", "l": { "t": "lit", "v": 1 }, "r": { "t": "lit", "v": 2 } }
+val lit: E = { "t": "lit", "v": 7 }
+val p: F = { "a": 3, "next": { "b": 4, "next": null } }
+val q: F = { "b": 4, "next": p }
+print("${tagged(add)} ${tagged(lit)} ${tagged(5)}")
+print("${untagged(p)} ${untagged(q)} ${untagged(5)}")
+print("${alone(p)} ${alone(q)}")
+"#);
+    assert_eq!(out, ["100 7 5", "3 14 5", "1 2"]);
+}
+
+#[test]
+fn test_arms_cover_mutually_recursive_members_in_either_order() {
+    let out = run(r#"import { print } from "std/io"
+type A = { "n": Int32, "b": B | Null }
+type B = { "s": String, "a": A | Null }
+val first = (x: A | B): String =>
+  return match x
+    is A => "A"
+    is B => "B"
+val second = (x: B | A | Int32): String =>
+  return match x
+    is B => "B"
+    is A => "A"
+    is Int32 => "int"
+val a: A = { "n": 1, "b": { "s": "x", "a": null } }
+val b: B = { "s": "y", "a": a }
+print("${first(a)} ${first(b)} ${second(a)} ${second(b)} ${second(1)}")
+"#);
+    assert_eq!(out, ["A B A B int"]);
+}
+
+/// The members here differ from the arms only inside a recursive field.
+#[test]
+fn test_a_member_missing_an_arm_is_refused_however_deep_it_differs() {
+    for (decls, member, arm) in [
+        (
+            "type A = { \"next\": A | Null, \"v\": Int32 }\ntype B = { \"next\": B | Null, \"v\": String }",
+            "A | B",
+            "A",
+        ),
+        (
+            "type A = { \"in\": { \"d\": A | Null, \"k\": \"a\" } }\ntype B = { \"in\": { \"d\": B | Null, \"k\": \"a\" | \"b\" } }",
+            "A | B",
+            "A",
+        ),
+        (
+            "type A = { \"next\": A | Null }\ntype B = { \"next\": B | Null, \"extra\": Int32 }",
+            "A | B",
+            "B",
+        ),
+    ] {
+        let stderr = run_expect_err(&format!(
+            "{decls}\nval f = (x: {member} | Int32): Int32 =>\n  return match x\n    is {arm} => 1\n    is Int32 => x\n"
+        ));
+        assert!(stderr.contains("non-exhaustive"), "{decls}: {stderr}");
+    }
+}
