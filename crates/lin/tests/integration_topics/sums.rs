@@ -12821,12 +12821,47 @@ val sum_arms = (v: S | Null): Int32 =>
     else => 2
 val record_whole = (v: R | Null): Boolean => v is R
 val record_null = (v: R | Null): Boolean => !(v is Null)
-print("${sum_null(null)} ${sum_whole(null)} ${sum_arms(null)} ${record_whole(null)} ${record_null(null)}")
+val variant = (v: S | Null): Boolean => v is B
+print("${sum_null(null)} ${sum_whole(null)} ${sum_arms(null)} ${record_whole(null)} ${record_null(null)} ${variant(null)}")
 "#,
     );
-    for name in ["sum_null", "sum_whole", "sum_arms", "record_whole", "record_null"] {
+    for name in ["sum_null", "sum_whole", "sum_arms", "record_whole", "record_null", "variant"] {
         let body = ir_function(&ir, name);
         assert!(!body.contains("lin_box") && !body.contains("lin_summat"), "{name} boxes its operand:\n{body}");
+    }
+}
+
+/// `is` one variant of a sum that may be null reads the tag off the node.
+#[test]
+fn test_variant_test_on_a_nullable_sum() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type A = { "type": "a", "x": Int32 }
+type B = { "type": "b", "s": String }
+type S = A | B
+val make = (i: Int32): S | Null =>
+  if i % 3 == 0 then null
+  else if i % 3 == 1 then { "type": "a", "x": i }
+  else { "type": "b", "s": "s${i}" }
+val read = (v: S | Null): String =>
+  if v is A && v["x"] > 0 then
+    return "x${v["x"]}"
+  if !(v is B) then
+    return "-"
+  return "b"
+range(0, 6).for(i =>
+  val v = make(i)
+  print("${v is A} ${v is B} ${v is Null} ${read(v)}"))
+"##;
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, [
+            "false false true -",
+            "true false false x1",
+            "false true false b",
+            "false false true -",
+            "true false false x4",
+            "false true false b",
+        ]);
     }
 }
 
