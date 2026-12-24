@@ -97,6 +97,29 @@ pub unsafe extern "C-unwind" fn lin_sumnode_materialize(node: *mut u8) -> *mut u
     matfn(node)
 }
 
+/// [`lin_sumnode_materialize`] with the recursive children materialised too, so that a copy built
+/// from the map owns all of them: a node met through a map view is read-only.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_sumnode_materialize_plain(node: *mut u8) -> *mut u8 {
+    let map = lin_sumnode_materialize(node) as *mut crate::map::LinMap;
+    if map.is_null() {
+        return std::ptr::null_mut();
+    }
+    let mut children = Vec::new();
+    crate::map::map_for_each_slot(map, |key, value| {
+        if value.tag == crate::tagged::TAG_SUMNODE {
+            children.push((key as *mut crate::string::LinString, value.payload as *mut u8));
+        }
+    });
+    for (key, child) in children {
+        let plain = lin_sumnode_materialize_plain(child);
+        let value = crate::tagged::TaggedVal { tag: crate::tagged::TAG_MAP, _pad: [0; 7], payload: plain as u64 };
+        crate::map::lin_map_set(map, key, &value);
+        crate::map::lin_map_release(plain as *mut crate::map::LinMap);
+    }
+    map as *mut u8
+}
+
 /// Zero-copy read of a keep-packed sum element: when `arr` is a tagged array whose slot `idx`
 /// holds a `TAG_SUMNODE` node of descriptor `want_desc`, return the
 /// node retained (+1); otherwise null, and the caller takes the general read path (which also owns

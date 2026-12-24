@@ -498,3 +498,71 @@ print(t)
         vec![w, w, w, w, r#"[{"k": "a", "n": 9}, null]"#, r#"[{"k": "a", "n": 9}, 1]"#]
     );
 }
+
+#[test]
+fn test_a_record_converted_to_another_sum_layout_is_writable_at_every_depth() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type C = { "c": "p", "n": Int32 } | { "c": "q", "s": String }
+type D = { "c": "p", "n": Int32 | String } | { "c": "q", "s": String }
+type S = { "k": "a", "ch": C } | { "k": "b", "s": String }
+type X = { "k": "a", "ch": D } | { "k": "b", "s": String }
+type H = { "g": S }
+type HN = { "g": S | Null }
+type W = { "g": X | Null }
+val write = (w: W): Null =>
+  val k = w["g"]
+  if k != null then
+    if k["k"] == "a" then
+      val ch = k["ch"]
+      if ch["c"] == "p" then ch["n"] = "deep"
+  print(w)
+  return null
+val h: H = { "g": { "k": "a", "ch": { "c": "p", "n": 5 } } }
+val a: W = h
+write(a)
+print(h)
+val hn: HN = { "g": { "k": "a", "ch": { "c": "p", "n": 5 } } }
+val b: W = hn
+write(b)
+print(hn)
+val empty: HN = { "g": null }
+val c: W = empty
+write(c)
+"#,
+    );
+    let copy = r#"{"g": {"k": "a", "ch": {"c": "p", "n": "deep"}}}"#;
+    let own = r#"{"g": {"k": "a", "ch": {"c": "p", "n": 5}}}"#;
+    assert_eq!(out, vec![copy, own, copy, own, r#"{"g": null}"#]);
+}
+
+#[test]
+fn test_a_write_through_a_converted_nullable_sum_field_stays_in_the_right_record() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type C = { "c": "p", "n": Int32 } | { "c": "q", "s": String }
+type D = { "c": "p", "n": Int32 | String } | { "c": "q", "s": String } | { "c": "r", "z": Float64 }
+type S = { "k": "a", "ch": C } | { "k": "b", "s": String }
+type X = { "k": "a", "ch": D } | { "k": "b", "s": String }
+type H = { "g": S }
+type W = { "g": X | Null }
+val put = (g: X): Null =>
+  if g["k"] == "a" then g["ch"] = { "c": "r", "z": 1.5 }
+  return null
+val own: W = { "g": { "k": "a", "ch": { "c": "p", "n": 5 } } }
+val g = own["g"]
+if g != null then put(g)
+print(own)
+val h: H = { "g": { "k": "a", "ch": { "c": "p", "n": 5 } } }
+val w: W = h
+val k = w["g"]
+if k != null then put(k)
+print(w)
+print(h)
+"#,
+    );
+    let written = r#"{"g": {"k": "a", "ch": {"c": "r", "z": 1.5}}}"#;
+    assert_eq!(out, vec![written, written, r#"{"g": {"k": "a", "ch": {"c": "p", "n": 5}}}"#]);
+}

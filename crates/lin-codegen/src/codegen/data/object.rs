@@ -1721,6 +1721,61 @@ impl<'ctx> Codegen<'ctx> {
         self.project_fields(&FieldSource::Map { container, getter }, target_fields)
     }
 
+    /// The map `node` holds, with every child in it a map too.
+    fn sumnode_plain_map(&mut self, node: BasicValueEnum<'ctx>) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let plain = self.get_or_declare_fn("lin_sumnode_materialize_plain", ptr_ty.fn_type(&[ptr_ty.into()], false));
+        self.builder.call(plain, &[node.into()], "plain_map").try_as_basic_value().unwrap_basic()
+    }
+
+    /// A new `*SumNode` of `sum` holding what the boxed sum at `slot` holds, or null for a null slot.
+    fn copy_tagged_sum(
+        &mut self,
+        slot: inkwell::values::PointerValue<'ctx>,
+        sum: &Type,
+        llvm_fn: inkwell::values::FunctionValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let tag = self.builder.call(self.rt.get_tag, &[slot.into()], "nsum_tag").try_as_basic_value().unwrap_basic().into_int_value();
+        let is_null = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, tag, self.context.i8_type().const_int(lin_common::tags::TAG_NULL as u64, false), "nsum_isnull");
+        let null_bb = self.context.append_basic_block(llvm_fn, "nsum_null");
+        let copy_bb = self.context.append_basic_block(llvm_fn, "nsum_copy");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "nsum_merge");
+        self.builder.conditional_branch(is_null, null_bb, copy_bb);
+        self.builder.position_at_end(null_bb);
+        self.builder.unconditional_branch(merge_bb);
+        // A node is materialised from the node itself: the runtime's map view of one is read-only.
+        self.builder.position_at_end(copy_bb);
+        let is_node = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, tag, self.context.i8_type().const_int(lin_common::tags::TAG_SUMNODE as u64, false), "nsum_isnode");
+        let node_bb = self.context.append_basic_block(llvm_fn, "nsum_node");
+        let other_bb = self.context.append_basic_block(llvm_fn, "nsum_other");
+        let map_bb = self.context.append_basic_block(llvm_fn, "nsum_mapped");
+        self.builder.conditional_branch(is_node, node_bb, other_bb);
+        self.builder.position_at_end(node_bb);
+        let held = self.builder.call(self.rt.unbox_ptr, &[slot.into()], "nsum_held").try_as_basic_value().unwrap_basic();
+        let from_node = self.sumnode_plain_map(held);
+        let from_node_bb = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(map_bb);
+        self.builder.position_at_end(other_bb);
+        let from_box = self.builder.call(self.rt.map_force, &[slot.into()], "nsum_map").try_as_basic_value().unwrap_basic();
+        self.builder.unconditional_branch(map_bb);
+        self.builder.position_at_end(map_bb);
+        let map = self.builder.phi(ptr_ty, "nsum_obj");
+        map.add_incoming(&[(&from_node, from_node_bb), (&from_box, other_bb)]);
+        let map = map.as_basic_value();
+        let boxed = self.box_map_of(map);
+        let node = self.sumnode_project_from_boxed(boxed, &Type::TypeVar(u32::MAX), sum, llvm_fn);
+        self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+        let copied = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty, "nsum_phi");
+        phi.add_incoming(&[(&ptr_ty.const_null(), null_bb), (&node, copied)]);
+        phi.as_basic_value()
+    }
+
     /// THE record-slot LOAD for a projection (simplification stage 8): read field `k` of a source into
     /// the value `sealed_construct` / `store_field_slot` will store into a target slot of type `fty`.
     /// The read-side twin of `store_field_slot`: every projection of a record (a known packed source,
@@ -1834,10 +1889,28 @@ impl<'ctx> Codegen<'ctx> {
                     if let Some(target) = target.filter(|t| !Type::same_sum_tags(&src_fty, t)) {
                         let node = self.sealed_field_get(*obj, k, src_fields, &src_fty);
                         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                        let map = self.sumnode_materialize_to_object(node, &src_fty, llvm_fn);
+                        let map = self.sumnode_plain_map(node);
                         let boxed = self.box_map_of(map);
                         let copy = self.sumnode_project_from_boxed(boxed, &any, &target, llvm_fn);
                         self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                        if !Self::field_slot(fty).is_tagged() {
+                            return (copy, fty.clone(), true);
+                        }
+                        let tagged = self.box_nullable_sumnode(copy.into_pointer_value(), &target, llvm_fn);
+                        self.emit_release(copy, &target);
+                        return (tagged, any, true);
+                    }
+                }
+                // A nullable sum is held boxed. Into a sum laid out differently it too takes a node of its own.
+                if let (Some(source), true) = (Self::nullable_sum_type(&src_fty), Self::field_slot(&src_fty).is_tagged()) {
+                    let target = Self::nullable_sum_type(fty).or_else(|| Self::is_sum_type(fty).then(|| fty.clone()));
+                    if let Some(target) = target.filter(|t| !Type::same_sum_tags(&source, t)) {
+                        let (off, _) = Self::sealed_field_layout(src_fields, k);
+                        let slot = unsafe {
+                            self.builder.gep(self.context.i8_type(), obj.into_pointer_value(), &[self.context.i64_type().const_int(off, false)], "nsum_slot")
+                        };
+                        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                        let copy = self.copy_tagged_sum(slot, &target, llvm_fn);
                         if !Self::field_slot(fty).is_tagged() {
                             return (copy, fty.clone(), true);
                         }
