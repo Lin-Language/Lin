@@ -4041,6 +4041,10 @@ type HttpOptions = {
 }
 ```
 
+A response from the client functions has its header names in lowercase. A header sent more than once has its values joined with `", "`. Headers that describe the connection (`Connection`, `Transfer-Encoding` and the like) are not included, nor is a `Content-Length` that differs from the length of `body` (except for `HEAD`). The body arrives whole: one that is cut short, or longer than 2147483647 bytes, is an `Error`.
+
+A `GET`, `HEAD` or `OPTIONS` request without a body reuses an open connection to the same scheme, host and port, and is sent again if the server closed that connection. Any other request opens its own connection and is sent once.
+
 `HttpOptions` fields are all optional — omitted fields use defaults (`"GET"`, empty headers, empty body). `headers` takes a `{ String: String }` map or a header record such as `{ "Content-Type": "application/json" }`, so an options record bound to a `val` first also fits.
 
 ---
