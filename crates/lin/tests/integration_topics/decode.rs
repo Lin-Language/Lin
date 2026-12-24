@@ -716,7 +716,7 @@ either({ "body": "[" })
         r#"{"type": "error", "message": "expected String at $.tags[0]", "path": "$.tags[0]"}"#,
         r#"{"type": "error", "message": "trailing characters at line 1 column 23"}"#,
         r#"{"type": "error", "message": "EOF while parsing a value at line 1 column 7"}"#,
-        r#"{"message": "m", "type": "error"}"#,
+        r#"{"type": "error", "message": "m"}"#,
         r#"{"type": "error", "message": "expected an object at $", "path": "$"}"#,
         r#"{"type": "error", "message": "EOF while parsing a value at line 1 column 0"}"#,
         r#"{"v": 1}"#,
@@ -725,4 +725,28 @@ either({ "body": "[" })
         r#"{"type": "error", "message": "EOF while parsing a list at line 1 column 1"}"#,
     ];
     assert_eq!(output, expected);
+}
+
+/// A body parsed straight into a type (`lin_parse_json_typed`) lists a map's keys in the order of the text, a record's in its type's.
+#[test]
+fn test_one_pass_parse_of_a_body_keeps_document_order() {
+    let src = r##"import { print } from "std/io"
+import { fromJson, toJson } from "std/json"
+import { parseBody } from "std/http"
+type Counts = { String: Int32 }
+type Row = { "b": Int32, "a": Int32 }
+val counts = (text: String) =>
+  val c = Counts.fromJson(parseBody({ "body": text }))
+  if c is Error then return print("error")
+  print(toJson(c))
+val rows = (text: String) =>
+  val r = Row[].fromJson(parseBody({ "body": text }))
+  if r is Error then return print("error")
+  print(toJson(r))
+counts("{\"zoe\":1,\"10\":2,\"adam\":3,\"2\":4,\"zoe\":9}")
+rows("[{\"a\":1,\"b\":2},{\"b\":3,\"a\":4}]")
+"##;
+    let fused = run_built(src, &[]);
+    assert_eq!(fused, "{\"zoe\":9,\"10\":2,\"adam\":3,\"2\":4}\n[{\"b\":2,\"a\":1},{\"b\":3,\"a\":4}]\n");
+    assert_eq!(fused, run_built(src, &[("LIN_NO_JSON_SOURCE_FUSE", "1")]));
 }

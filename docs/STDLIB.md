@@ -3720,7 +3720,8 @@ val bytes = readFileBytes("image.png")
 val readJson: (path: String) -> AnyVal | Error
 ```
 
-Reads and parses the file at `path` as JSON.
+Reads and parses the file at `path` as JSON. An object's keys keep the order they have in the file; a
+repeated key keeps its first place and takes its last value.
 
 To load it as a type, decode the result with [`fromJson`](#fromJson), which also passes a read
 `Error` on unchanged:
