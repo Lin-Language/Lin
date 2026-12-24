@@ -3674,7 +3674,7 @@ run(7)
 }
 
 // A write through a variable holding `{ K: V } | Null` borrows the box the variable holds: a `Null`
-// variable makes it a no-op, and the map written is the one held before the key and value are computed.
+// variable makes it a no-op, and the map written is the one held once the key and value are computed.
 #[test]
 fn test_writing_through_a_nullable_map_variable() {
     let src = r##"import { print } from "std/io"
