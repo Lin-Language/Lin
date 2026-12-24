@@ -12650,10 +12650,12 @@ fn test_passing_a_tuple_to_a_list_parameter_does_not_leak() {
     );
 }
 
-/// #1316: `std/test` catches a fault in a test body, so the unwound frames release what they hold.
+/// #1316: `std/test` catches a fault in a test body; under a sanitiser the unwound frames release what they hold, and
+/// a `withLock` lock is free for the next test.
 #[test]
 fn test_a_fault_caught_by_std_test_releases_the_unwound_frames() {
     let source = r##"import { expect, toBe, test, suite, run } from "std/test"
+import { shared, withLock } from "std/async"
 
 val inner = (held: String[]): String =>
   val xs: String[] = []
@@ -12664,7 +12666,17 @@ val body = () =>
   val held = ["held ${1}"]
   return [expect(inner(held)).toBe("")]
 
-run(suite("leak", [test("a fault inside a test", body)]))
+val counter = shared(0)
+
+val holds = () => [expect(counter.withLock(n => inner(["locked ${n}"]))).toBe("")]
+
+val takes = () => [expect(counter.withLock(n => n + 1)).toBe(1)]
+
+run(suite("leak", [
+  test("a fault inside a test", body),
+  test("a fault inside withLock", holds),
+  test("needs the lock", takes)
+]))
 "##;
     // The failed test makes the program exit non-zero, so run it here rather than through `run_asan_case`.
     let ws = workspace_root();
@@ -12688,6 +12700,6 @@ run(suite("leak", [test("a fault inside a test", body)]))
     let out = Command::new(&bin).env("ASAN_OPTIONS", "detect_leaks=1").output().unwrap();
     let _ = fs::remove_file(&bin);
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(String::from_utf8_lossy(&out.stdout).contains("a fault inside a test"), "{err}");
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ok  needs the lock"), "{err}");
     assert!(!err.contains("Sanitizer"), "{err}");
 }

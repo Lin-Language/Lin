@@ -1300,13 +1300,13 @@ pub fn prune_unreachable(entry: &LinModule, imports: &mut [&mut LinModule]) {
 }
 
 /// Whether the program can reach a boundary that catches a fault and carries on: an intrinsic that spawns a
-/// thread, or `std/test`'s guard around a test body. Merely importing a library that has one does not count.
-/// `modules` is the entry module first, then the imports.
-pub fn program_catches_faults(modules: &[&LinModule]) -> bool {
+/// thread or, with `test_guards`, `std/test`'s guard around a test body. Merely importing a library that has one
+/// does not count. `modules` is the entry module first, then the imports.
+pub fn program_catches_faults(modules: &[&LinModule], test_guards: bool) -> bool {
     reachable_functions(modules, []).into_iter().any(|(m, f)| {
         modules[m].functions[f].blocks.iter().flat_map(|b| &b.instructions).any(|instr| match instr {
             Instruction::CallIntrinsic { intrinsic, .. } => intrinsic.spawns_threads(),
-            Instruction::Call { callee: CallTarget::Named(n), .. } => n == "lin_test_guard",
+            Instruction::Call { callee: CallTarget::Named(n), .. } => test_guards && n == "lin_test_guard",
             _ => false,
         })
     })
