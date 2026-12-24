@@ -15576,3 +15576,84 @@ print(k["c"][0]["n"])
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out, ["2", "8"]);
 }
+
+/// A union declared before the record it recurses through is boxed: a record read out of it is the
+/// one the union holds, wherever it is written.
+#[test]
+fn test_a_record_of_a_union_declared_first_is_shared_wherever_it_is_put() {
+    let out = run(r#"
+import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+type L = { "type": "l", "n": Int32 }
+type T = L | R
+type R = { "type": "r", "u": Int32, "next": T | Null }
+val set = (r: R): Null =>
+  r["u"] = r["u"] + 1
+  return null
+val h: T | Null = { "type": "r", "u": 1, "next": null }
+val show = (): Null =>
+  if h is R then print(h["u"])
+  return null
+val g = h
+if g is R then
+  set(g)
+  show()
+  val xs: R[] = []
+  xs.push(g)
+  val x = xs[0]
+  x["u"] = 3
+  show()
+  val rec: { "f": R } = { "f": g }
+  rec["f"]["u"] = 4
+  show()
+  val l: R[] = [g]
+  l.for(e =>
+    e["u"] = 5
+  )
+  show()
+  val m: { String: R } = { "k": g }
+  val d = m["k"]
+  if d != null then d["u"] = 6
+  show()
+  val t: [R, Int32] = [g, 1]
+  t[0]["u"] = 7
+  show()
+  val f = (): Null =>
+    g["u"] = 8
+    print(g["u"])
+    return null
+  f()
+  val v: AnyVal = g
+  v["u"] = 9
+  show()
+"#);
+    assert_eq!(out, ["2", "3", "4", "5", "6", "7", "8", "9"]);
+}
+
+/// A field of a record narrowed from a nullable union is read inside a closure, in either order of
+/// declaration.
+#[test]
+fn test_reading_a_narrowed_nullable_union_inside_a_closure_in_either_declaration_order() {
+    let union = "type T = L | R";
+    let record = r#"type R = { "type": "r", "u": Int32, "next": T | Null }"#;
+    for (first, second) in [(union, record), (record, union)] {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type L = {{ "type": "l", "n": Int32 }}
+{first}
+{second}
+val h: T | Null = {{ "type": "r", "u": 1, "next": null }}
+val g = h
+if g is R then
+  val f = (): Null =>
+    print(g["u"])
+    return null
+  f()
+"#
+        ));
+        assert_eq!(out, ["1"], "{first}");
+    }
+}
+
