@@ -233,6 +233,9 @@ fn conversion_copies_at(from: &Type, to: &Type, depth: usize) -> bool {
     if same_shape(&f, &t) || same_shape(&t, &f) {
         return false;
     }
+    if crate::map_copy::map_record_copy(&f, &t).is_some() {
+        return true;
+    }
     // A record put into a union is that record unless the union has to copy it.
     if let Type::Union(ms) = &t {
         let has_record = ms.iter().any(|m| Type::sealed_fields(&unfolded(m)).is_some());
@@ -397,14 +400,14 @@ pub fn set_decls<'a>(modules: impl IntoIterator<Item = &'a lin_check::typed_ir::
 
 fn unfold(t: &Type) -> Option<Type> {
     match t {
-        Type::Named(n) => DECLS.with(|d| d.borrow().get(n).cloned()),
+        Type::Named(n) => DECLS.with(|d| d.borrow().get(n).cloned()).or_else(|| Type::alias_body(n)),
         _ => None,
     }
 }
 
 /// Whether `a` is `b` up to type variables in `b` (which stand for whatever the caller passes) and up
 /// to unfolding named types.
-fn same_shape(a: &Type, b: &Type) -> bool {
+pub(crate) fn same_shape(a: &Type, b: &Type) -> bool {
     same_shape_in(a, b, &mut HashSet::new())
 }
 
@@ -431,6 +434,10 @@ fn same_shape_in(a: &Type, b: &Type, seen: &mut HashSet<(String, String)>) -> bo
             f1.len() == f2.len() && f1.iter().all(|(k, x)| f2.get(k).is_some_and(|y| same_shape_in(x, y, seen)))
         }
         (Type::Union(xs), Type::Union(ys)) => {
+            if !seen.insert((a.to_string(), b.to_string())) {
+                return true;
+            }
+            let (xs, ys) = (flat_members(xs), flat_members(ys));
             xs.iter().all(|x| ys.iter().any(|y| same_shape_in(x, y, seen))) && ys.iter().all(|y| xs.iter().any(|x| same_shape_in(x, y, seen)))
         }
         (
@@ -439,6 +446,22 @@ fn same_shape_in(a: &Type, b: &Type, seen: &mut HashSet<(String, String)>) -> bo
         ) => p1.len() == p2.len() && p1.iter().zip(p2).all(|(x, y)| same_shape_in(x, y, seen)) && same_shape_in(r1, r2, seen),
         _ => false,
     }
+}
+
+/// The members of a union, with those of any named union among them in its place.
+pub(crate) fn flat_members(members: &[Type]) -> Vec<Type> {
+    fn add(member: &Type, depth: u32, out: &mut Vec<Type>) {
+        match unfold(member) {
+            Some(Type::Union(inner)) if depth < 8 => inner.iter().for_each(|m| add(m, depth + 1, out)),
+            _ => match member {
+                Type::Union(inner) => inner.iter().for_each(|m| add(m, depth, out)),
+                other => out.push(other.clone()),
+            },
+        }
+    }
+    let mut out = Vec::new();
+    members.iter().for_each(|m| add(m, 0, &mut out));
+    out
 }
 
 /// True when the record the caller passes (`real`) is typed exactly as the record a parameter declares.

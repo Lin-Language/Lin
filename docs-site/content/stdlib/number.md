@@ -251,7 +251,7 @@ val toInt32 = (v: Float64): Int32
 
 Convert a Float64 to an Int32 by truncation toward zero.
 - **`v`** — the float to convert.
-- **Returns** the truncated Int32. Runtime error if `v` cannot be represented as an Int32.
+- **Returns** the truncated Int32. A value outside the Int32 range gives the nearest bound, and NaN gives 0.
 
 **Example:**
 

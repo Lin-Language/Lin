@@ -2060,7 +2060,8 @@ val toInt32: (v: Float64) -> Int32   // and  (v: Int64) -> Int32
 ```
 
 Converts to `Int32`, overloaded by argument type (ADR-014): a `Float64` is truncated toward
-zero; a signed `Int64` is truncated to its low 32 bits (two's-complement). See [Narrowing
+zero (outside the `Int32` range it gives the nearest bound, and `NaN` gives `0`); a signed `Int64`
+is truncated to its low 32 bits (two's-complement). See [Narrowing
 casts](#narrowing-casts) for the integer overloads of the whole `to*` family.
 
 ```txt

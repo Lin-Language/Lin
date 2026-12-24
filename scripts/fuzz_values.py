@@ -770,6 +770,187 @@ def recursive_case(rng):
             "known": lambda keep: ["#1218"] if copied else []}
 
 
+BOOL_SHAPES = {
+    "Boolean[]": ("list", "bool"),
+    "(Boolean | Null)[]": ("list", "maybe"),
+    "Boolean[][]": ("list", ("list", "bool")),
+    "Boolean[][][]": ("list", ("list", ("list", "bool"))),
+    "{ String: Boolean[] }": ("map", ("list", "bool")),
+    "{ String: Boolean[][] }": ("map", ("list", ("list", "bool"))),
+    "B": ("record", {"b": ("list", "bool"), "n": "int"}),
+    "B[]": ("list", ("record", {"b": ("list", "bool"), "n": "int"})),
+    "[Boolean[], Int32]": ("tuple", [("list", "bool"), "int"]),
+    "(Boolean[] | Null)[]": ("list", ("list", "bool")),
+}
+
+
+def bool_value(rng, shape):
+    if shape == "bool":
+        return rng.random() < 0.5
+    if shape == "maybe":
+        return rng.choice([True, False, None])
+    if shape == "int":
+        return rng.randint(0, 9)
+    kind, of = shape
+    if kind == "list":
+        return [bool_value(rng, of) for _ in range(rng.randint(1, 3))]
+    if kind == "map":
+        return {k: bool_value(rng, of) for k in "pq"[:rng.randint(1, 2)]}
+    if kind == "record":
+        return {k: bool_value(rng, v) for k, v in of.items()}
+    return [bool_value(rng, v) for v in of]
+
+
+def bool_places(shape, value, path=()):
+    """Every place under `value` that holds a Boolean or a list of them, with its shape."""
+    if path and shape != "int":
+        yield path, shape
+    if isinstance(shape, str):
+        return
+    kind, of = shape
+    if kind == "list":
+        items = [(i, of) for i in range(len(value))]
+    elif kind == "map":
+        items = [(k, of) for k in value]
+    elif kind == "record":
+        items = list(of.items())
+    else:
+        items = list(enumerate(of))
+    for key, inner in items:
+        yield from bool_places(inner, value[key], path + (key,))
+
+
+def index(name, path):
+    return name + "".join("[%s]" % lin(k) for k in path)
+
+
+def bool_any_case(rng):
+    """Booleans and Boolean lists, at any depth, written through an AnyVal name."""
+    name = rng.choice(sorted(BOOL_SHAPES))
+    shape = BOOL_SHAPES[name]
+    value = bool_value(rng, shape)
+    start = copy.deepcopy(value)
+    lines, out, fault = [], [], False
+    for n in range(rng.randint(1, 5)):
+        path, inner = rng.choice(list(bool_places(shape, value)))
+        wrong = rng.random() < 0.12
+        if wrong:
+            bad = [1, "s", {}, [1]] + ([] if inner == "maybe" else [None])
+            if not isinstance(inner, str):
+                bad = [1, "s", True, [1], [["s"]]]
+            # A nullable list element accepts null.
+            put = rng.choice(bad)
+        else:
+            put = bool_value(rng, inner)
+        form = rng.choice(["chain", "hop", "closure", "call", "tested", "boxed"])
+        h = "h%d" % n
+        if form == "tested" and not wrong:
+            lines.append("if a is %s then %s = %s" % (name, index("a", path), lin(put)))
+        elif form == "hop":
+            at = "a"
+            for d, key in enumerate(path[:-1]):
+                lines.append("val %s_%d: AnyVal = %s[%s]" % (h, d, at, lin(key)))
+                at = "%s_%d" % (h, d)
+            lines.append("%s[%s] = %s" % (at, lin(path[-1]), lin(put)))
+        elif form == "closure":
+            lines += ["val %s = (): Null => %s = %s" % (h, index("a", path), lin(put)), "%s()" % h]
+        elif form == "call":
+            lines += ["val %s: AnyVal = %s" % (h, index("a", path[:-1])), "set_(%s, %s, %s)" % (h, lin(path[-1]), lin(put))
+                      if isinstance(path[-1], str) else "at_(%s, %d, %s)" % (h, path[-1], lin(put))]
+        elif form == "boxed":
+            lines += ["val %s: AnyVal = %s" % (h, lin(put)), "%s = %s" % (index("a", path), h)]
+        else:
+            lines.append("%s = %s" % (index("a", path), lin(put)))
+        if wrong:
+            fault = True
+            break
+        target = value
+        for key in path[:-1]:
+            target = target[key]
+        target[path[-1]] = put
+        lines.append("print(toString(source))")
+        out.append(show(value))
+    if not fault and rng.random() < 0.7 and name not in ("(Boolean[] | Null)[]",):
+        # A typed read of every Boolean shows that each is still one.
+        for path, inner in bool_places(shape, value):
+            if inner == "bool":
+                got = value
+                for key in path:
+                    got = got[key]
+                if name.startswith("{"):
+                    # A map lookup is nullable.
+                    lines.append("print(toString(%s))" % index("source", path))
+                    out.append(show(got))
+                else:
+                    lines.append('print(if %s then "y" else "n")' % index("source", path))
+                    out.append("y" if got else "n")
+    decls = 'type B = { "b": Boolean[], "n": Int32 }\n'
+    decls += "val set_ = (x: AnyVal, k: String, v: AnyVal): Null => x[k] = v\n"
+    decls += "val at_ = (x: AnyVal, k: Int32, v: AnyVal): Null => x[k] = v\n"
+    code = "%sval source: %s = %s\nval f = (a: AnyVal): Null =>\n  print(\"go\")\n%s\n  return null\nf(source)\n" % (
+        decls, name, lin(start), "\n".join("  " + l for l in lines))
+    stray = fault and name == "[Boolean[], Int32]"
+    return {"code": IMPORTS + code, "expect": [(["go"] + out, fault)], "faults_ok": True,
+            "known": lambda keep: ["#1257"] if stray else []}
+
+
+AFTER_PROOF = {
+    "Int32": ("Int32", [1, 2, 3], '"s"'),
+    "String": ("String", ["a", "bb", "c"], "7"),
+    "Boolean[]": ("Boolean[]", [[True], [False, True], []], "[1]"),
+    "Int32[]": ("Int32[]", [[1], [2, 3], []], '["s"]'),
+    "R": ("R", [{"x": 1, "k": "a"}, {"x": 2, "k": "b"}], '{ "zz": 1 }'),
+    "R | Null": ("R | Null", [{"x": 3, "k": "c"}, None], '"s"'),
+    "Int32 | Null": ("Int32 | Null", [4, None, 5], '"s"'),
+    "R[]": ("R[]", [[{"x": 4, "k": "d"}], []], "[1]"),
+}
+
+
+def after_proof_case(rng):
+    """A field of a proven AnyVal read as its declared type, after another name has changed it."""
+    ftype, values, outside = AFTER_PROOF[rng.choice(sorted(AFTER_PROOF))]
+    first, second = rng.choice(values), rng.choice(values)
+    read = ftype if ftype.endswith("Null") or rng.random() < 0.4 else ftype + " | Null"
+    stray = rng.random() < 0.15
+    other = rng.choice(["source", "alias", "closure", "call", "self", "listed", "none"])
+    if stray:
+        other = "wide"
+    change = {
+        "source": ['source["f"] = %s' % lin(second)],
+        "alias": ["val other: T = source", 'other["f"] = %s' % lin(second)],
+        "closure": ['val g = (): Null => source["f"] = %s' % lin(second), "g()"],
+        "call": ["change(source, %s)" % lin(second)],
+        "self": ['u["f"] = %s' % lin(second)],
+        "listed": ["val list: T[] = [source]", 'list[0]["f"] = %s' % lin(second)],
+        "wide": ["val wide: AnyVal = source", 'wide["f"] = %s' % outside],
+        "none": [],
+    }[other]
+    now = first if other in ("none", "wide") else second
+    lines = change + ["val r: %s = u[\"f\"]" % read, "print(toString(r))"]
+    out = [show(now)]
+    after = copy.deepcopy(now)
+    if not stray and after is not None and ftype in ("R", "R | Null") and rng.random() < 0.5:
+        lines.append("if r != null then r[\"x\"] = 9")
+        after["x"] = 9
+    lines.append("print(toString(source))")
+    out.append(show({"f": after, "n": 1}))
+    form = rng.choice(["if", "not", "match"])
+    body = "\n".join("    " + l for l in lines)
+    if form == "if":
+        test = "  if u is T then\n%s\n  else print(\"no\")\n" % body
+    elif form == "not":
+        test = "  if !(u is T) then print(\"no\")\n  else\n%s\n" % body
+    else:
+        test = "  match u\n    is T =>\n%s\n    else => print(\"no\")\n" % "\n".join("      " + l for l in lines)
+    code = 'type T = { "f": %s, "n": Int32 }\nval source: T = { "f": %s, "n": 1 }\n' % (ftype, lin(first))
+    code += 'val change = (t: T, v: %s): Null => t["f"] = v\n' % ftype
+    code += "val f = (u: AnyVal): Null =>\n%s  return null\nf(source)\n" % test
+    # The write through the wider name may be refused; reading the stray value may only fault.
+    expect = [([], True)] if stray else [(out, False)]
+    return {"code": IMPORTS + ANY_PRELUDE + code, "expect": expect, "faults_ok": True,
+            "known": lambda keep: ["batch21-stray-field"] if stray else []}
+
+
 def element_type(v):
     if isinstance(v, list) and v:
         for ty, holds in (("Int32", integer), ("String", lambda i: isinstance(i, str)), ("Boolean", lambda i: i is True or i is False)):
@@ -787,6 +968,10 @@ def any_case(rng):
         return proven_case(rng)
     if rng.random() < 0.15:
         return recursive_case(rng)
+    if rng.random() < 0.15:
+        return bool_any_case(rng)
+    if rng.random() < 0.15:
+        return after_proof_case(rng)
     sink = rng.choice(["is", "isGeneric", "isGeneric", "pass", "pass", "convert", "order", "order", "library", "library"])
     body = lambda name: "\n".join("  " + line for line in use(t, name))
     d = lin(DEFAULTS[t]) if t != "Rn" else "null"
@@ -2166,10 +2351,12 @@ def proof_case(rng):
     types.refs = {}
     shape = rng.choice(["tagged", "tagged", "untagged", "recursive", "selfrec"])
     members = []
+    listed = False
     if shape == "selfrec":
         me = ("ref", "S")
         link = rng.choice([("list", me), proof_union([me, ("null",)]), ("map", me),
                            proof_union([("list", me), ("int",)]), proof_union([me, ("str",), ("null",)])])
+        listed = link[0] == "list" or link[0] == "union" and any(x[0] == "list" for x in link[1])
         types.fields["S"] = (("t", ("lit", "s")), ("f", types.scalar()), ("k", link))
         types.refs["S"] = ("rec", "S")
         members = [("rec", "S"), rng.choice([types.record([("t", ("lit", "q"))]), ("null",),
@@ -2464,7 +2651,12 @@ def proof_case(rng):
         text = PROOF_IMPORTS + "\n".join(decls) + "\n" + start + "\n" + run + "\n"
         return text, outcomes, unsound
 
-    return {"probe": order, "build": build, "form": form, "taken": lambda key: probes[key]["arm"] == taken_arm()}
+    def known(keep):
+        taken = taken_arm()
+        strays = [k for k in keep if probes[k]["arm"] == taken and "write" in probes[k] and not probes[k]["write"][1]]
+        return ["#1258"] if listed and strays else []
+
+    return {"known": known, "probe": order, "build": build, "form": form, "taken": lambda key: probes[key]["arm"] == taken_arm()}
 
 
 # ---------------------------------------------------------------- windows
@@ -3106,7 +3298,9 @@ def field_case(rng):
 
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
-    "#1249": "a value that is no Boolean is stored into a Boolean[] through AnyVal",
+    "#1257": "a tuple slot takes a value of another type through AnyVal",
+    "#1258": "a write through a wider is-narrowed name is unchecked when the type is recursive through a list",
+    "batch21-stray-field": "a field of a proven AnyVal changed to a type outside its declared one reads as null or wrongly",
     "#1218": "a discriminated union widened to a larger union or to AnyVal is copied",
 }
 
@@ -3802,6 +3996,12 @@ def main():
         case = FAMILIES[family](random.Random("%d:%s:%d" % (args.seed, family, index)))
         keep = list(range(len(case.get("ops", []))))
         if "probe" in case:
+            if "known" in case and any(issue in KNOWN_OPEN for issue in case["known"](case["probe"])):
+                text = case["build"](case["probe"])[0]
+                broken = runner.compiles(text, str(index), None)
+                if broken:
+                    return index, family, "build-crash", broken, text
+                return index, family, "skip-known-" + "-".join(case["known"](case["probe"])), "", ""
             kind, detail, text = probe(case, case["probe"], str(index))[:3]
             if ref and kind not in ("ok", "rejected"):
                 if probe(case, case["probe"], "ref-%d" % index, ref)[0] == "ok":

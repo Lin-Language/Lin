@@ -1747,6 +1747,16 @@ impl<'ctx> Codegen<'ctx> {
                 // A numeric field that differs in WIDTH/KIND between the two layouts is read at the
                 // SOURCE type, then converted.
                 let src_fty = src_fields.get(k).cloned().unwrap_or_else(|| fty.clone());
+                if let Some(graph) = lin_ir::map_copy::map_record_copy(&src_fty, fty) {
+                    let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                    let value = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    let node = self.map_copy_nodes(&graph);
+                    let name = if Self::is_union_type(&src_fty) { "lin_record_copy_boxed" } else { "lin_record_copy_map" };
+                    let copy = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                    let copied = self.builder.call(copy, &[value.into(), node.into()], "sproj_copy")
+                        .try_as_basic_value().unwrap_basic();
+                    return (copied, fty.clone(), true);
+                }
                 if src_fty.is_numeric() && fty.is_numeric() && src_fty != *fty {
                     let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
                     let v = self.compile_numeric_convert(raw, &src_fty, fty);
@@ -1819,6 +1829,16 @@ impl<'ctx> Codegen<'ctx> {
                     if let Some(v) = self.reproject_nullable_record(raw, &src_fty, fty, llvm_fn) {
                         return (v, fty.clone(), true);
                     }
+                }
+                // A nullable record is held as a raw pointer, which a union slot cannot take as it is.
+                if Self::is_union_type(fty)
+                    && Self::field_slot(fty).is_tagged()
+                    && !Self::field_slot(&src_fty).is_tagged()
+                    && Self::nullable_sealed_record_type(&src_fty).is_some()
+                {
+                    let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    let boxed = self.box_value_repr(raw, &src_fty, true);
+                    return (boxed, fty.clone(), true);
                 }
                 let v = self.sealed_field_get(*obj, k, src_fields, fty);
                 self.note_tagged_target_shell(src_fields, k, fty, v, shells);

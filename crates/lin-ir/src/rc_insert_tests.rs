@@ -1379,9 +1379,18 @@ fn a_call_of_a_pure_callee_leaves_the_view_unpinned() {
 
 #[test]
 fn a_call_of_a_callee_that_stores_through_something_it_calls_pins_the_view() {
+    // handed the parent and the view, it stores into the parent
+    let writer = callee(2, vec![store_into_param(), const1()], 0);
+    let mut via = callee(1, vec![call_to(5, 2)], 1);
+    via.param_conventions = vec![Convention::Borrow, Convention::Borrow];
+    assert_eq!(retains_around_call(vec![via, writer], true), 1);
+}
+
+#[test]
+fn a_call_of_a_callee_that_only_stores_into_the_view_leaves_it_unpinned() {
     let writer = callee(2, vec![store_into_param(), const1()], 0);
     let via = callee(1, vec![call_to(5, 2)], 0);
-    assert_eq!(retains_around_call(vec![via, writer], false), 1);
+    assert_eq!(retains_around_call(vec![via, writer], false), 0);
 }
 
 #[test]

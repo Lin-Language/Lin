@@ -2289,6 +2289,21 @@ pub(crate) fn runtime_symbol_borrows_args(name: &str) -> bool {
     RUNTIME_BORROWS_UNION_ARGS.contains(&name) || LEAF_RUNTIME_SYMBOLS.contains(&name)
 }
 
+/// The container a store writes into, when storing is all the instruction does. Such a write runs no
+/// user code and replaces nothing but a slot of that container, so where it is the only container stored
+/// into, a view of that container itself needs no reference of its own across the write: whatever holds
+/// the container is held for as long as the view. (A view of what holds it is pinned as across any other
+/// write.)
+pub(crate) fn written_container(instr: &Instruction) -> Option<Temp> {
+    match instr {
+        Instruction::IndexSet { object, .. } | Instruction::FieldSet { object, .. } => Some(*object),
+        Instruction::CallIntrinsic { intrinsic, args, .. } => intrinsic_conventions(intrinsic)
+            .filter(|c| c.params.first() == Some(&Convention::Inout))
+            .and_then(|_| args.first().copied()),
+        _ => None,
+    }
+}
+
 /// Whether an instruction may mutate or free what a borrowed view points into.
 pub(crate) fn clobbers(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
     use Instruction::*;
@@ -3186,8 +3201,17 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                     // A call of a function that provably stores nothing and makes no opaque call cannot change what a
                     // view points at; it still invalidates a view whose container the call itself consumes.
                     let leaves_heap = writes.call_leaves_heap(&func.temp_types, &func.blocks[b].instructions[k]);
+                    // The view being all that is stored into: were a container it was read from stored into as
+                    // well, under this or any other name, the slot it came from could be replaced.
+                    let stored: BTreeSet<Option<usize>> = writes.stored_containers(&func.blocks[b].instructions[k]).into_iter().map(cls).collect();
+                    let written = match stored.first() {
+                        Some(&Some(w)) if stored.len() == 1 => Some(w).filter(|w| {
+                            !classes[*w].is_union && e.cons.iter().all(|(x, _, _)| x != w) && e.consp.iter().all(|(x, _, _)| x != w)
+                        }),
+                        _ => None,
+                    };
                     for c in across.iter() {
-                        if classes[c].parent.is_some() {
+                        if classes[c].parent.is_some() && written != Some(c) {
                             let mut pin = !leaves_heap;
                             if leaves_heap {
                                 let mut a = classes[c].parent;

@@ -13140,3 +13140,160 @@ fn test_an_annotation_of_the_narrowed_type_does_not_ask_for_a_copy() {
     assert_eq!(run(&shared).join("\n"), "{\"t\": \"q\", \"z\": 4}");
 }
 
+const JOINED_UNION_VALUES: &str = r##"import { print } from "std/io"
+import { range, for, map, reduce, filter, while, find } from "std/iter"
+import { length, push, at } from "std/array"
+import { toString, join } from "std/string"
+import { async, await } from "std/async"
+
+val xs: String[] = range(0, 8).map(i => "s${i}")
+val keep = (s: String | Null): String | Null => s
+val show = (s: String | Null): String => if s == null then "-" else s
+
+val carried = (n: Int32): String =>
+  var cur: String | Null = null
+  var out = ""
+  range(0, n).for(i =>
+    val prev = cur
+    cur = if i % 3 == 0 then null else "c${i}"
+    out = "${out}${show(prev)}>${show(cur)};")
+  return "${out}${show(cur)}"
+
+val carriedBefore = (n: Int32): String =>
+  var cur: String | Null = null
+  var out = ""
+  range(0, n).for(i =>
+    val next: String | Null = if i % 2 == 0 then "n${i}" else null
+    out = "${out}${show(cur)},"
+    cur = next)
+  return out
+
+val last = (n: Int32): String | Null =>
+  var best: String | Null = null
+  range(0, n).for(i =>
+    best = if i % 2 == 0 then xs[i % 8] else best)
+  return best
+
+val kept = (n: Int32): String =>
+  val into: (String | Null)[] = []
+  val objs: { "s": String | Null }[] = []
+  range(0, n).for(i =>
+    val v: String | Null = if i % 2 == 0 then "k${i}" else null
+    into.push(v)
+    val w: String | Null = if i % 2 == 0 then "o${i}" else null
+    objs.push({ "s": w })
+  )
+  return "${into.map(show).join("|")} ${objs.map(o => show(o["s"])).join("|")}"
+
+val closures = (n: Int32): String =>
+  val fs: (() => String)[] = []
+  range(0, n).for(i =>
+    val v: String | Null = if i % 2 == 0 then "f${i}" else null
+    fs.push(() => show(v)))
+  return fs.map(f => f()).join("|")
+
+val scalars = (i: Int32): String =>
+  val a: Int32 | String = if i % 2 == 0 then 0 - i else "x${i}"
+  val b: Boolean | Null = if i % 3 == 0 then null else i % 3 == 1
+  val c: Float64 | String = if i % 2 == 0 then 1.5 else "y"
+  val d: Int64 | Null = if i % 2 == 0 then 9000000000 else null
+  val e: Int32[] | Null = if i % 2 == 0 then [i, i] else null
+  val f: { String: Int32 } | Null = if i % 2 == 0 then { "k": i } else null
+  return "${a} ${b} ${c} ${d} ${e} ${f}"
+
+val asyncs = (i: Int32): String =>
+  val v: String | Null = if i % 2 == 0 then "a${i}" else null
+  val p = async(() => "${show(v)}!")
+  val got = await(p)
+  return "${got}${show(v)}"
+
+val chainq = (i: Int32): String =>
+  val v: String | Null = if i % 2 == 0 then xs.at(i) else "odd"
+  val w: String | Null = if i % 3 == 0 then v else null
+  val z = w ?? v ?? "none"
+  return "${z} ${show(keep(v))} ${show(w)}"
+
+var held: String | Null = null
+val hold = (s: String | Null): Null =>
+  held = s
+  return null
+val stored = (n: Int32): String =>
+  var out = ""
+  range(0, n).for(i =>
+    val v: String | Null = if i % 2 == 0 then "h${i}" else held
+    hold(v)
+    val w: String | Null = if i % 3 == 0 then "w${i}" else null
+    out = "${out}${show(held)}/${show(w)};")
+  return out
+print(stored(7))
+print(carried(7))
+print(carriedBefore(6))
+print(show(last(7)))
+print(show(last(0)))
+print(kept(5))
+print(closures(5))
+range(0, 4).for(i => print(scalars(i)))
+range(0, 4).for(i => print(asyncs(i)))
+range(0, 12).for(i => print(chainq(i)))
+print(show(xs.find(s => s == "s5")))
+print(show(xs.find(s => s == "zz")))
+var t = 0
+range(0, 100000).for(i =>
+  t = (t + length(carried(5)) + length(carriedBefore(5)) + length(show(last(5)))) % 1000)
+print("${t}")
+"##;
+
+/// Values boxed into a join are held on the stack only while nothing can read an earlier one from the
+/// same slot: loop-carried, stored, captured, returned and async uses answer as heap boxes did.
+#[test]
+fn test_joined_union_values() {
+    if let Some(out) = run_asan_case_full(JOINED_UNION_VALUES, None, true, true, true) {
+        assert_eq!(out, [
+            "h0/w0;h0/-;h2/-;h2/w3;h4/-;h4/-;h6/w6;",
+            "->-;->c1;c1>c2;c2>-;->c4;c4>c5;c5>-;-",
+            "-,n0,-,n2,-,n4,",
+            "s6",
+            "-",
+            "k0|-|k2|-|k4 o0|-|o2|-|o4",
+            "f0|-|f2|-|f4",
+            "0 null 1.5 9000000000 [0, 0] {\"k\": 0}",
+            "x1 true y null null null",
+            "-2 false 1.5 9000000000 [2, 2] {\"k\": 2}",
+            "x3 null y null null null",
+            "a0!a0",
+            "-!-",
+            "a2!a2",
+            "-!-",
+            "s0 s0 s0",
+            "odd odd -",
+            "s2 s2 -",
+            "odd odd odd",
+            "s4 s4 -",
+            "odd odd -",
+            "s6 s6 s6",
+            "odd odd -",
+            "none - -",
+            "odd odd odd",
+            "none - -",
+            "odd odd -",
+            "s5",
+            "-",
+            "0",
+        ]);
+    }
+}
+
+#[test]
+fn test_joined_union_value_read_in_place_does_not_allocate() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { length } from "std/array"
+val f = (s: String, c: Boolean): Int32 =>
+  val v: String | Null = if c then s else null
+  return if v == null then 0 else length(v)
+print("${f("ab", true)}")
+"#,
+    );
+    let body = ir_function(&ir, "f");
+    assert!(!body.contains("lin_box_str"), "the joined value is boxed on the heap:\n{body}");
+}
