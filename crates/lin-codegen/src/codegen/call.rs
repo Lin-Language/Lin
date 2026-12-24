@@ -101,7 +101,9 @@ impl<'ctx> Codegen<'ctx> {
         let mut projected_sealed_args: Vec<(BasicValueEnum<'ctx>, indexmap::IndexMap<String, Type>)> = Vec::new();
         let mut projected_nr_args: Vec<(BasicValueEnum<'ctx>, indexmap::IndexMap<String, Type>)> = Vec::new();
         let mut forced_map_args: Vec<BasicValueEnum<'ctx>> = Vec::new();
+        let symbol = named_fn.get_name().to_string_lossy().into_owned();
         for i in 0..n_args {
+            self.converting_for_reader = self.reading_params.contains(&(symbol.clone(), i));
             let boxed_arg = wf.get_nth_param((i + 1) as u32).unwrap();
             // Concrete param type for the body's nth real argument. Prefer the true Lin type;
             // otherwise infer from the body's concrete LLVM param type (skipping the env slot).
@@ -139,6 +141,7 @@ impl<'ctx> Codegen<'ctx> {
             // struct, or null) and release it after the call — the body only borrows it (#191).
             if let Some(fields) = Self::nr_like_fields(&lin_ty) {
                 let proj = self.project_nr_from_box(boxed_arg.into(), &fields);
+                self.mark_wrapper_call_copy(proj, boxed_arg, &fields);
                 projected_nr_args.push((proj, fields));
                 fwd_args.push(proj.into());
                 continue;
@@ -157,6 +160,7 @@ impl<'ctx> Codegen<'ctx> {
                 if let Some(sb) = saved_block {
                     self.builder.position_at_end(sb);
                 }
+                self.converting_for_reader = false;
                 self.leave_helper_fn_dbg(saved_dbg);
                 return wf;
             }
@@ -173,6 +177,9 @@ impl<'ctx> Codegen<'ctx> {
             // A sum-typed arg is projected into a FRESH `*SumNode` the wrapper owns; the body only
             // borrows it, so the wrapper releases it after the call.
             // (PERFORMANCE.md § Nullable sums: likewise a `S | Null` arg — a fresh +1 node or null; the release is null-safe.)
+            if unboxed.is_pointer_value() && (Self::is_sum_type(&lin_ty) || Self::nullable_sum_type(&lin_ty).is_some()) {
+                self.mark_wrapper_sum_copy(unboxed, boxed_arg);
+            }
             if unboxed.is_pointer_value() && Self::is_sum_type(&lin_ty) {
                 projected_sum_args.push((unboxed, lin_ty.clone()));
             } else if unboxed.is_pointer_value() {
@@ -182,11 +189,13 @@ impl<'ctx> Codegen<'ctx> {
             }
             if unboxed.is_pointer_value() {
                 if let Some(f) = Self::sealed_scalar_fields(&lin_ty) {
+                    self.mark_wrapper_call_copy(unboxed, boxed_arg, f);
                     projected_sealed_args.push((unboxed, f.clone()));
                 }
             }
             fwd_args.push(unboxed.into());
         }
+        self.converting_for_reader = false;
         let release_projected = |cg: &mut Self| {
             for (node, fields) in &projected_sealed_args {
                 cg.emit_sealed_release(*node, fields);
@@ -520,6 +529,9 @@ impl<'ctx> Codegen<'ctx> {
                 // forwarding to the direct-ABI `llvm_fn` (union/AnyVal params pass through).
                 let p = wrapper_fn.get_nth_param(1 + i as u32).unwrap();
                 let unboxed = self.unbox_value(p, rp);
+                if let Some(fields) = Self::sealed_scalar_fields(rp) {
+                    self.mark_wrapper_call_copy(unboxed, p, fields);
+                }
                 call_args.push(unboxed.into());
             }
             // A sum / PERFORMANCE.md § Nullable sums `S | Null` param is PROJECTED from its box into a fresh +1 node the
@@ -691,6 +703,33 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value().into_pointer_value()
     }
 
+    /// Mark the record a function value's wrapper converted out of its boxed argument, where the
+    /// program gives such a function value wider records (`Intrinsic::MarkCallCopy`).
+    fn mark_wrapper_call_copy(&mut self, copy: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
+        if self.converting_for_reader || !self.copied_records.marks_call_copies(fields.keys()) || !copy.is_pointer_value() || !boxed.is_pointer_value() {
+            return;
+        }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let mark = self.get_or_declare_fn(
+            "lin_record_mark_boxed_call_copy",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+        );
+        self.builder.call(mark, &[copy.into(), boxed.into()], "");
+    }
+
+    /// [`Self::mark_wrapper_call_copy`] for an argument converted to a sum's node.
+    fn mark_wrapper_sum_copy(&mut self, node: BasicValueEnum<'ctx>, boxed: BasicValueEnum<'ctx>) {
+        if self.converting_for_reader || !self.copied_records.marks_sum_call_copies() || !boxed.is_pointer_value() {
+            return;
+        }
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let mark = self.get_or_declare_fn(
+            "lin_sumnode_mark_boxed_call_copy",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+        );
+        self.builder.call(mark, &[node.into(), boxed.into()], "");
+    }
+
     /// Value-input port of `build_closure_call`'s partial-application branch (LinIR path).
     /// Under-applying a closure *value* (`step1(2)` where `step1: (Int,Int)=>Int`) yields a
     /// new closure capturing the inner closure + the supplied args, taking the remaining
@@ -768,6 +807,110 @@ impl<'ctx> Codegen<'ctx> {
         let capdesc = self.emit_capture_descriptor(&kinds, false);
         self.store_capture_descriptor(cls_ptr, capdesc);
         cls_ptr.into()
+    }
+
+    /// A new function value that calls `inner`, handing it and taking from it the copies `copy` names.
+    pub(crate) fn compile_function_copy(&mut self, inner: PointerValue<'ctx>, copy: &lin_ir::map_copy::FunctionCopy) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let given = copy.params.len();
+        let env_struct_ty = self.context.struct_type(&[i64_ty.into(), ptr_ty.into()], false);
+        let env_size = i64_ty.const_int(16, false);
+        let env = self.builder.call(self.rt.alloc, &[env_size.into()], "fnc_env").try_as_basic_value().unwrap_basic().into_pointer_value();
+        let header = self.builder.struct_gep(env_struct_ty, env, 0, "fnc_hdr");
+        self.builder.store(header, env_size);
+        self.emit_rc_retain_inline(inner);
+        let held = self.builder.struct_gep(env_struct_ty, env, 1, "fnc_inner_p");
+        self.builder.store(held, inner);
+
+        use lin_ir::map_copy::ValueCopy;
+        let nodes: Vec<Option<PointerValue<'ctx>>> = copy
+            .params
+            .iter()
+            .map(|c| match c {
+                Some(ValueCopy::Records(g)) => Some(self.map_copy_nodes(g)),
+                _ => None,
+            })
+            .collect();
+        let ret_node = match &copy.ret {
+            Some(ValueCopy::Records(g)) => Some(self.map_copy_nodes(g)),
+            _ => None,
+        };
+        let name = format!("{}__fn_copy_{}", self.ir_anon_prefix, self.closure_count);
+        self.closure_count += 1;
+        let wrapper = self.module.add_function(&name, ptr_ty.fn_type(&vec![ptr_ty.into(); given + 1], false), None);
+        wrapper.set_linkage(inkwell::module::Linkage::Internal);
+        let saved_block = self.builder.get_insert_block().unwrap();
+        let saved_dbg = self.enter_helper_fn_dbg();
+        let entry = self.context.append_basic_block(wrapper, "entry");
+        self.builder.position_at_end(entry);
+        let held = self.builder.struct_gep(env_struct_ty, wrapper.get_nth_param(0).unwrap().into_pointer_value(), 1, "fnc_inner_p");
+        let inner_cls = self.builder.load(ptr_ty, held, "fnc_inner").into_pointer_value();
+        let cls_ty = self.closure_struct_type();
+        let fn_p = self.builder.struct_gep(cls_ty, inner_cls, 2, "fnc_fn_p");
+        let fn_ptr = self.builder.load(ptr_ty, fn_p, "fnc_fn").into_pointer_value();
+        let fn_ptr = self.default_fill_entry(inner_cls, given, fn_ptr);
+        let env_p = self.builder.struct_gep(cls_ty, inner_cls, 3, "fnc_env_p");
+        let inner_env = self.builder.load(ptr_ty, env_p, "fnc_inner_env");
+
+        let copy_fn = self.get_or_declare_fn("lin_record_copy_boxed", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let release = self.get_or_declare_fn("lin_tagged_release", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![inner_env.into()];
+        let mut made = Vec::new();
+        for (i, node) in nodes.iter().enumerate() {
+            let arg = wrapper.get_nth_param(i as u32 + 1).unwrap();
+            match node {
+                Some(node) => {
+                    let copied = self.builder.call(copy_fn, &[arg.into(), (*node).into()], "fnc_arg").try_as_basic_value().unwrap_basic();
+                    made.push(copied);
+                    args.push(copied.into());
+                }
+                None => match &copy.params[i] {
+                    Some(ValueCopy::Sum(to)) => {
+                        let copied = self.sum_box_copy(arg.into(), to);
+                        made.push(copied);
+                        args.push(copied.into());
+                    }
+                    _ => args.push(arg.into()),
+                },
+            }
+        }
+        let call_ty = ptr_ty.fn_type(&vec![ptr_ty.into(); given + 1], false);
+        let mut result = self.builder.indirect_call(call_ty, fn_ptr, &args, "fnc_call").try_as_basic_value().unwrap_basic();
+        if let Some(node) = ret_node {
+            let copied = self.builder.call(copy_fn, &[result.into(), node.into()], "fnc_ret").try_as_basic_value().unwrap_basic();
+            self.builder.call(release, &[result.into()], "");
+            result = copied;
+        }
+        if let Some(ValueCopy::Sum(to)) = &copy.ret {
+            let copied = self.sum_box_copy(result, to);
+            self.builder.call(release, &[result.into()], "");
+            result = copied;
+        }
+        for value in made {
+            self.builder.call(release, &[value.into()], "");
+        }
+        self.builder.r#return(Some(&result));
+        self.builder.position_at_end(saved_block);
+        self.leave_helper_fn_dbg(saved_dbg);
+
+        let cls_ty = self.closure_struct_type();
+        let cls = self.alloc_closure();
+        let rc = self.builder.struct_gep(cls_ty, cls, 0, "fnc_rc");
+        self.builder.store(rc, self.context.i32_type().const_int(1, false));
+        let field = self.builder.struct_gep(cls_ty, cls, 2, "fnc_cls_fn");
+        self.builder.store(field, wrapper.as_global_value().as_pointer_value());
+        let field = self.builder.struct_gep(cls_ty, cls, 3, "fnc_cls_env");
+        self.builder.store(field, env);
+        let byte = self.context.i8_type();
+        let field = unsafe { self.builder.gep(byte, cls, &[i64_ty.const_int(24, false)], "fnc_env_size") };
+        self.builder.store(field, env_size);
+        let field = unsafe { self.builder.gep(byte, cls, &[i64_ty.const_int(32, false)], "fnc_desc") };
+        let descriptor = self.plain_descriptor(given);
+        self.builder.store(field, descriptor);
+        let captures = self.emit_capture_descriptor(&[4], false);
+        self.store_capture_descriptor(cls, captures);
+        cls.into()
     }
 
     /// `(env, a1..a_given) -> ptr` completing a partial application: the inner closure called with the stored

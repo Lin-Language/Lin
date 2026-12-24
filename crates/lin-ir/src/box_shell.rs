@@ -65,7 +65,7 @@ pub(crate) fn allocates_fresh_result(i: &Intrinsic) -> bool {
             | StreamReduce | StreamFind | StreamSome | StreamEvery | StreamWhile
             // `lin_from_json` (decode.rs): a rebuilt value, `lin_tagged_clone` of the input (a new `alloc_tagged` box, or a
             // cached static scalar box nothing frees) or a new decode `Error`; never the input box itself
-    ) || matches!(i, FromJson { .. } | Narrow { boxed: true, .. } | ConvertContainer { .. } | MapRecordCopy { .. })
+    ) || matches!(i, FromJson { .. } | Narrow { boxed: true, .. } | ConvertContainer { .. })
 }
 
 /// Runtime symbols audited in `lin-runtime` to return a FRESH value on every path (a new `alloc_tagged` box, a
@@ -555,13 +555,14 @@ mod tests {
             tco_exact_slots: Vec::new(),
             consumed_global_slots: Vec::new(),
             alias_boxes: Default::default(),
+            borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
         }
     }
 
     fn module(functions: Vec<LinFunction>) -> LinModule {
-        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() }
+        LinModule { functions, global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default() }
     }
 
     fn caller(callee: CallTarget) -> LinFunction {

@@ -91,8 +91,10 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // container (not a fresh +1 — this is exactly why `rc_insert` clones it before it escapes).
         // Both operands are read-only. CONFIDENT.
         ObjectGet => IntrinsicConv::new(vec![Borrow, Borrow], Borrow),
+        // lin_record_mark_call_copy(copy, source): sets a flag on the copy and reads the source.
+        MarkCallCopy { .. } => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // lin_sumnode_box_retained(node): retains the node, returns a fresh box.
-        BoxSum | MapRecordCopy { .. } => IntrinsicConv::new(vec![Borrow], Own),
+        BoxSum => IntrinsicConv::new(vec![Borrow], Own),
         // lin_sealed_return(record): copies a stack record or retains the record.
         ReturnRecord => IntrinsicConv::new(vec![Borrow], Own),
         // lin_object_has(obj, key) -> bool: read-only membership test. CONFIDENT.
@@ -163,7 +165,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         FlatArrayPush(_) => IntrinsicConv::new(vec![Inout, Own], Own),
         FlatArrayWrite(_) => IntrinsicConv::new(vec![Inout, Own, Own], Own),
         FlatArraySetLen => IntrinsicConv::new(vec![Inout, Own], Own),
-        FlatArrayIsPacked(_) | ArrayIsRecords => IntrinsicConv::new(vec![Borrow], Own),
+        FlatArrayIsPacked(_) | ArrayIsRecords | ArrayHoldsRecordPointers => IntrinsicConv::new(vec![Borrow], Own),
         FlatArrayGetChecked(_) => IntrinsicConv::new(vec![Borrow, Own], Own),
         CheckIndex => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // The runtime copy retains every element it takes; the operand is only read.
@@ -180,6 +182,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // (Map ops are routed via Index/IndexSet opcodes today, but list for completeness.)
         // lin_array set-by-index: arr inout, value transferred.
         ArraySetDyn => IntrinsicConv::new(vec![Inout, Own, Own], Own),
+        ListRemoveAt | ListMoveLast => IntrinsicConv::new(vec![Inout, Own], Own),
+        ListInsertIndex => IntrinsicConv::new(vec![Borrow, Own], Own),
         // FlatArrayGet(kind)(arr, i) -> scalar: reads, scalar out.
         FlatArrayGet(_) => IntrinsicConv::new(vec![Borrow, Own], Own),
 
@@ -1132,6 +1136,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             consumed_global_slots: Vec::new(),
             alias_boxes: Default::default(),
+            borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
         }

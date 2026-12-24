@@ -2028,6 +2028,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             consumed_global_slots: Vec::new(),
             alias_boxes: Default::default(),
+            borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
         }
@@ -2056,6 +2057,7 @@ mod tests {
             default_descriptors: HashMap::new(),
             heap_facts: None,
             imported: false, initialises: Default::default(),
+            reading_params: Default::default(),
             immutable: None,
         };
         let analysis = analyze(&[ModuleInput { path: "t", module: &module }], &Options { record_key: key, user_foreign: HashSet::new(), debug: false });

@@ -9,7 +9,42 @@ use super::*;
 /// (non-union, non-void) return type, the closure is compiled to return that concrete type
 /// (so an AST-compiled higher-order callee receives a raw value), bypassing the uniform
 /// boxed-return ABI.
-pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+pub(crate) fn mark_call_copy(args: Vec<Temp>, target: &Type, builder: &mut FuncBuilder) {
+    let dst = builder.alloc_temp(Type::Null);
+    builder.emit(Instruction::CallIntrinsic {
+        dst,
+        intrinsic: Intrinsic::MarkCallCopy { target: Box::new(target.clone()) },
+        args,
+        ret_ty: Type::Null,
+    });
+}
+
+/// Where a function value taking a record is given as one taking a wider record, its wrapper converts
+/// each argument by copying. A `source` function known only to read the copy needs no mark, and nor
+/// does one that never writes a copy whose fields are only typed differently: whoever it hands that
+/// copy to holds a value of its own.
+pub(crate) fn note_widened_params(source: &TypedExpr, from: &Type, to: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
+    let (Type::Function { params: takes, .. }, Type::Function { params: given, .. }) = (from, to) else { return };
+    let mut source = source;
+    while let TypedExpr::Coerce { expr, .. } = source {
+        source = expr;
+    }
+    for (i, (take_ty, give)) in takes.iter().zip(given).enumerate() {
+        let unwritten = match source {
+            TypedExpr::LocalGet { slot, .. } => ctx.unwritten_params.get(&(*slot, i)).copied(),
+            _ => None,
+        };
+        if unwritten == Some(true) || (unwritten.is_some() && !crate::anon_safety::drops_fields(give, take_ty)) {
+            continue;
+        }
+        let Some(take) = crate::anon_safety::param_copy_target(take_ty) else { continue };
+        if crate::anon_safety::conversion_copies(give, &take) {
+            mark_call_copy(Vec::new(), &take, builder);
+        }
+    }
+}
+
+pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, only_reads: bool, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     if let (TypedExpr::Function { name, params, body, ret_type, captures, thread_bound, .. },
             Some(Type::Function { params: cb_params, ret: cb_ret, .. })) = (a, param_ty)
     {
@@ -71,6 +106,13 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
     let widened = widen_narrowed_sum_arg(a, param_ty, builder);
     let a = widened.as_ref().unwrap_or(a);
     let t = lower_expr(a, builder, ctx);
+    // A callee that keeps or writes what it is given gets a value of its own where the slot's
+    // fields are typed differently.
+    if let Some(p) = param_ty {
+        if super::coerce::needs_own_copy(&a.ty(), p) && !only_reads {
+            return super::coerce::copy_map_record(t, &a.ty(), p, builder);
+        }
+    }
     let coerced = lower_coerce_arg(t, &a.ty(), param_ty, builder);
     coerced
 }
@@ -142,6 +184,7 @@ pub(crate) fn lower_call_arg_tracked(
     param_ty: Option<&Type>,
     i: usize,
     cb_idx: Option<usize>,
+    only_reads: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
@@ -150,6 +193,9 @@ pub(crate) fn lower_call_arg_tracked(
         .filter(|p| p.is_any_val() && matches!(a, TypedExpr::MakeObject { .. }))
         .and_then(|p| super::coerce::retag_for_slot(a, p));
     let a = retagged.as_ref().unwrap_or(a);
+    if let Some(p) = param_ty {
+        note_widened_params(a, &a.ty(), p, builder, ctx);
+    }
     // Sealed record literal → `Named` param: construct the sealed struct directly (see helper).
     // Checked BEFORE the boxed-shell branch below, which would otherwise box the literal as AnyVal.
     if let Some(t) = try_lower_sealed_literal_into_named(a, param_ty, builder, ctx) {
@@ -164,11 +210,11 @@ pub(crate) fn lower_call_arg_tracked(
     // Combinator callback position: enable the safe captured-cell context while lowering.
     if cb_idx == Some(i) {
         ctx.safe_callback_depth += 1;
-        let t = lower_call_arg(a, param_ty, builder, ctx);
+        let t = lower_call_arg(a, param_ty, only_reads, builder, ctx);
         ctx.safe_callback_depth -= 1;
         return t;
     }
-    lower_call_arg(a, param_ty, builder, ctx)
+    lower_call_arg(a, param_ty, only_reads, builder, ctx)
 }
 
 /// A non-tail self-call of a local function `val` (see [`SelfCall`]): a direct call of the function
@@ -178,7 +224,7 @@ pub(crate) fn lower_call_arg_tracked(
 fn lower_self_call(sc: &SelfCall, args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let mut lowered: Vec<Temp> = if sc.is_closure { vec![Temp(0)] } else { Vec::new() };
     for (i, a) in args.iter().enumerate() {
-        lowered.push(lower_call_arg_tracked(a, sc.params.get(i), i, None, builder, ctx));
+        lowered.push(lower_call_arg_tracked(a, sc.params.get(i), i, None, false, builder, ctx));
     }
     let same = sc.ret == *result_type || matches!(sc.ret, Type::Null | Type::Never) || conv::aliases_source(&sc.ret, result_type);
     let call_ty = if same { result_type.clone() } else { sc.ret.clone() };
@@ -383,7 +429,8 @@ pub(crate) fn lower_call(
                 .iter()
                 .enumerate()
                 .map(|(i, a)| {
-                    let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
+                    let only_reads = ctx.effects.only_reads(func, i);
+                    let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, only_reads, builder, ctx);
                     arg
                 })
                 .collect();
@@ -466,7 +513,8 @@ pub(crate) fn lower_call(
                 .iter()
                 .enumerate()
                 .map(|(i, a)| {
-                    let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
+                    let only_reads = ctx.effects.only_reads(func, i);
+                    let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, only_reads, builder, ctx);
                     // A parameter the callee itself types by a recursive record's name (a generic
                     // specialization) takes a box; a written-out record enters one that shares it.
                     if let Some(named) = ctx.global_fn_params.get(slot).and_then(|d| d.get(i)) {
@@ -610,7 +658,23 @@ fn lower_value_call(
         .map(|(i, a)| {
             // Indirect call through a closure value: the callee is not a known synchronous
             // combinator, so cb_idx is None (no safe captured-cell context — conservative).
-            let arg = lower_call_arg_tracked(a, param_tys.get(i), i, None, builder, ctx);
+            let only_reads = ctx.effects.only_reads(func, i);
+            let arg = lower_call_arg_tracked(a, param_tys.get(i), i, None, only_reads, builder, ctx);
+            // A record someone else holds, converted for the call: a write to the copy is lost.
+            if let Some(param_ty) = param_tys.get(i).and_then(crate::anon_safety::param_copy_target) {
+                let param_ty = &param_ty;
+                let mut held = a;
+                while let TypedExpr::Coerce { expr, .. } = held {
+                    held = expr;
+                }
+                if matches!(held, TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. })
+                    && crate::anon_safety::conversion_copies(&crate::anon_safety::non_null(&held.ty()), param_ty)
+                {
+                    if let Some(source) = builder.coerce_source(arg) {
+                        mark_call_copy(vec![arg, source], param_ty, builder);
+                    }
+                }
+            }
             // D3b: indirect (stored-closure) call with a WIDER unsealed object arg — project into
             // a fresh narrower copy so extra fields are not visible inside the callee and the
             // caller's mutation can't affect the closure's copy after the call.
@@ -712,6 +776,7 @@ pub(crate) fn lower_intrinsic_call(
             Intrinsic::FlatArrayIsPacked(kind.expect("only asked of a number list"))
         }
         "lin_array_is_records" => Intrinsic::ArrayIsRecords,
+        "lin_array_holds_record_pointers" => Intrinsic::ArrayHoldsRecordPointers,
         "lin_list_copy" => Intrinsic::ListCopy,
         "lin_list_windows" => Intrinsic::ListWindows,
         "lin_list_reversed" => Intrinsic::ListReversed,
@@ -720,6 +785,9 @@ pub(crate) fn lower_intrinsic_call(
         "lin_push" => Intrinsic::Push,
         "lin_object_set" => Intrinsic::ObjectSetDyn,
         "lin_array_set" => Intrinsic::ArraySetDyn,
+        "lin_list_remove_at" => Intrinsic::ListRemoveAt,
+        "lin_list_insert_index" => Intrinsic::ListInsertIndex,
+        "lin_list_move_last" => Intrinsic::ListMoveLast,
         "lin_keys" => Intrinsic::Keys,
         "lin_value_key" => Intrinsic::ValueKey,
         "lin_to_json" => Intrinsic::ToJson,

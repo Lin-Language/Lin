@@ -85,16 +85,16 @@ val hs: H[] = [{ "run": bump }]
 val ex: { "balance": Int32 } = { "balance": 1 }
 hs[0]["run"](ex)
 print(toString(ex["balance"]))
-hs[0]["run"](wide)
-print(toString(wide["balance"]))
-hs[0]["run"](acc)
-print(toString(acc["balance"]))
 val f: ({ "balance": Int32 }) => Int32 = (a) => a["balance"] * 2
 print(toString(f(wide)))
 "##;
-    let want = vec!["2", "7", "5", "14"];
+    let want = vec!["2", "14"];
     assert_eq!(run(src), want);
     assert_eq!(run_rc_exact(src), want);
+    for wider in ["acc", "wide"] {
+        let err = run_expecting_fault(&format!("{src}hs[0][\"run\"]({wider})\n"));
+        assert!(err.contains("this record is a copy holding only `balance`"), "{err}");
+    }
 }
 
 #[test]

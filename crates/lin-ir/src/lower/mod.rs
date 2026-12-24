@@ -30,6 +30,7 @@ mod match_;
 mod narrowed_chain;
 mod func;
 mod effects;
+mod read_only;
 mod fused_ends;
 mod zip;
 mod find_position;
@@ -153,6 +154,7 @@ pub fn lower_entry_module_with_imports(
     // A mocked export is not the body the module declares.
     if replaced.is_empty() {
         ctx.effects = EffectIndex::new(module, imports);
+        ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports);
     }
     ctx.intrinsics = module.intrinsics.clone();
 
@@ -399,16 +401,21 @@ pub fn lower_entry_module_with_imports(
     // is keyed by the spec's top-level slot; `global_fn_slots` maps that to its FuncId.
     set_coverage_origins(&mut ctx.functions, &global_fn_slots, &module.spec_origins);
 
+    let reading_params = reading_functions(&ctx.unwritten_params, &global_fn_slots);
     let lin_module = LinModule {
         functions: ctx.functions,
         global_fn_slots,
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
-        heap_facts: None, immutable: None, imported: false, initialises: std::mem::take(&mut ctx.initialises),
+        heap_facts: None, immutable: None, imported: false, initialises: std::mem::take(&mut ctx.initialises), reading_params,
     };
     // Lowering errors recorded by this module (and by imports lowered before it on this thread).
     diagnostics.extend(take_lowering_errors());
     (lin_module, diagnostics)
+}
+
+fn reading_functions(params: &HashMap<(usize, usize), bool>, slots: &HashMap<usize, FuncId>) -> Vec<(FuncId, usize)> {
+    params.iter().filter(|(_, only_reads)| **only_reads).filter_map(|((slot, i), _)| Some((*slots.get(slot)?, *i))).collect()
 }
 
 /// The module's `var`s, thread-bound imports and the top-level functions reaching either.
@@ -760,6 +767,7 @@ pub fn lower_import_module_with_imports(
     ctx.replaced_syms = replaced_symbols(all_replaced);
     if all_replaced.is_empty() {
         ctx.effects = EffectIndex::new(module, imports);
+        ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports);
     }
     ctx.intrinsics = module.intrinsics.clone();
 
@@ -1021,12 +1029,13 @@ pub fn lower_import_module_with_imports(
     // generic from a further module, e.g. `examples/report` → `std/array.reduce`).
     set_coverage_origins(&mut ctx.functions, &global_fn_slots, &module.spec_origins);
 
+    let reading_params = reading_functions(&ctx.unwritten_params, &global_fn_slots);
     LinModule {
         functions: ctx.functions,
         global_fn_slots,
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
-        heap_facts: None, immutable: None, imported: true, initialises: std::mem::take(&mut ctx.initialises),
+        heap_facts: None, immutable: None, imported: true, initialises: std::mem::take(&mut ctx.initialises), reading_params,
     }
 }
 
@@ -1040,6 +1049,8 @@ pub(crate) struct LowerCtx {
     func_counter: u32,
     /// What each function may do that another step of a combinator chain could see.
     effects: EffectIndex,
+    /// See [`crate::monomorphize::unwritten_params`].
+    unwritten_params: HashMap<(usize, usize), bool>,
     /// Bindings made by lowering itself, numbered far above any source slot.
     synthetic_slots: usize,
     /// Sources `version_over_packed_source` has already decided to read tag-checked.
@@ -1048,6 +1059,8 @@ pub(crate) struct LowerCtx {
     checked_source_slots: std::collections::HashSet<usize>,
     /// Bindings of a record list whose storage `version_over_record_source` is testing.
     records_source_slots: std::collections::HashSet<usize>,
+    /// Bindings of a record list known to hold its records by pointer.
+    record_pointer_slots: std::collections::HashSet<usize>,
     intrinsics: HashMap<usize, String>,
     global_fn_slots: HashMap<usize, FuncId>,
     /// Top-level function slot → its DECLARED parameter types (the resolved types the callee's body
@@ -1261,10 +1274,12 @@ impl LowerCtx {
             pending_functions: Vec::new(),
             func_counter: 0,
             effects: Default::default(),
+            unwritten_params: Default::default(),
             synthetic_slots: 0,
             tagged_source_slots: Default::default(),
             checked_source_slots: Default::default(),
             records_source_slots: Default::default(),
+            record_pointer_slots: Default::default(),
             intrinsics: HashMap::new(),
             global_fn_slots: HashMap::new(),
             global_fn_params: HashMap::new(),
@@ -1353,6 +1368,8 @@ pub(crate) struct FuncBuilder {
     flat_val_slots: std::collections::HashSet<usize>,
     /// The temps a `checked_source_slots` binding has been read into.
     checked_read_temps: std::collections::HashSet<Temp>,
+    /// The temps a `record_pointer_slots` binding has been read into.
+    record_pointer_temps: std::collections::HashSet<Temp>,
     /// The window loops of the function, and the windows bound now (`windows`).
     window_loops: Vec<WindowLoop>,
     windows: HashMap<usize, Window>,
@@ -1491,6 +1508,7 @@ impl FuncBuilder {
             intrinsic_slots,
             flat_val_slots: std::collections::HashSet::new(),
             checked_read_temps: Default::default(),
+            record_pointer_temps: Default::default(),
             window_loops: Vec::new(),
             windows: Default::default(),
             window_keys: Default::default(),
@@ -1558,6 +1576,15 @@ impl FuncBuilder {
             }
         }
         false
+    }
+
+    /// The value `dst` was converted from, where a conversion made it in the current block.
+    fn coerce_source(&self, dst: Temp) -> Option<Temp> {
+        let block = self.blocks.iter().find(|b| b.id == self.current_block)?;
+        block.instructions.iter().rev().find_map(|i| match i {
+            Instruction::Coerce { dst: d, src, .. } if *d == dst => Some(*src),
+            _ => None,
+        })
     }
 
     fn emit(&mut self, mut instr: Instruction) {
@@ -1761,6 +1788,7 @@ impl FuncBuilder {
             tco_exact_slots: Vec::new(),
             consumed_global_slots: Vec::new(),
             alias_boxes: Default::default(),
+            borrowed_record_lists: self.record_pointer_temps,
             ret_may_alias: false,
             rc_taken: Default::default(),
         }

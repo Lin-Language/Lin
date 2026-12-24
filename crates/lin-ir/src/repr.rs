@@ -1916,6 +1916,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             consumed_global_slots: Vec::new(),
             alias_boxes: Default::default(),
+            borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
         }

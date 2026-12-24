@@ -681,6 +681,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.flat_array_is_packed(args[0], &kind.elem_type()).into()
             }
             Intrinsic::ArrayIsRecords => self.array_is_records(args[0]).into(),
+            Intrinsic::ArrayHoldsRecordPointers => self.array_holds_record_pointers(args[0]).into(),
             Intrinsic::ListJoined { first, second, reversed } => {
                 let i8_ty = self.context.i8_type();
                 let i64_ty = self.context.i64_type();
@@ -1643,6 +1644,28 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 ptr_ty.const_null().into()
             }
+            Intrinsic::ListRemoveAt | Intrinsic::ListInsertIndex | Intrinsic::ListMoveLast => {
+                let list_ty = arg_tys.first().cloned().unwrap_or(Type::Null);
+                let list = if Self::is_union_type(&list_ty) {
+                    self.builder.call(self.rt.unbox_ptr, &[args[0].into()], "list_unbox").try_as_basic_value().unwrap_basic()
+                } else {
+                    args[0]
+                };
+                let idx_ty = arg_tys.get(1).cloned().unwrap_or(Type::Int32);
+                let idx = self.array_index_to_i64(args[1], &idx_ty);
+                let i64_ty = self.context.i64_type();
+                let params = [ptr_ty.into(), i64_ty.into()];
+                if matches!(intrinsic, Intrinsic::ListInsertIndex) {
+                    let f = self.get_or_declare_fn("lin_list_insert_index", i64_ty.fn_type(&params, false));
+                    let at = self.builder.call(f, &[list.into(), idx.into()], "insert_at").try_as_basic_value().unwrap_basic();
+                    self.builder.int_truncate(at.into_int_value(), self.context.i32_type(), "insert_at32").into()
+                } else {
+                    let name = if matches!(intrinsic, Intrinsic::ListRemoveAt) { "lin_list_remove_at" } else { "lin_list_move_last" };
+                    let f = self.get_or_declare_fn(name, self.context.void_type().fn_type(&params, false));
+                    self.builder.call(f, &[list.into(), idx.into()], "");
+                    ptr_ty.const_null().into()
+                }
+            }
             // lin_keys(obj) => K[].
             // Dispatch: result `K[]` with a FLAT-SCALAR integer `K` (a non-`String`-keyed map,
             //   e.g. `{ UInt8: V }.keys() : UInt8[]`) → box the map as TAG_MAP and call
@@ -1976,17 +1999,6 @@ impl<'ctx> Codegen<'ctx> {
                 let boxer = self.get_or_declare_fn(boxer, ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(boxer, &[args[0].into()], "box_sum").try_as_basic_value().unwrap_basic()
             }
-            Intrinsic::MapRecordCopy { graph } => {
-                let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
-                let node = self.map_copy_nodes(graph);
-                let boxed = arg_tys.first().is_some_and(Self::is_union_type);
-                let name = if boxed { "lin_record_copy_boxed" } else { "lin_record_copy_map" };
-                let copy = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                self.builder
-                    .call(copy, &[value.into(), node.into()], "record_copy")
-                    .try_as_basic_value()
-                    .unwrap_basic()
-            }
             Intrinsic::ConvertContainer { target } => {
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let shape = self.shape_of(target).unwrap_or_else(|| ptr_ty.const_null());
@@ -2006,6 +2018,32 @@ impl<'ctx> Codegen<'ctx> {
                     .call(narrow, &[value.into(), shape.into()], "narrow")
                     .try_as_basic_value()
                     .unwrap_basic()
+            }
+            Intrinsic::MarkCallCopy { target } => {
+                if Self::is_sum_type(target) {
+                    if let (Some(&copy), Some(&source), Some(source_ty)) = (args.first(), args.get(1), arg_tys.get(1)) {
+                        let name = if Self::is_union_type(source_ty) && !Self::is_sum_type(source_ty) {
+                            "lin_sumnode_mark_boxed_call_copy"
+                        } else {
+                            "lin_sumnode_mark_call_copy"
+                        };
+                        let mark = self.get_or_declare_fn(name, self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                        self.builder.call(mark, &[copy.into(), source.into()], "");
+                    }
+                } else if let (Some(&copy), Some(&source), Some(source_ty), true) =
+                    (args.first(), args.get(1), arg_tys.get(1), Self::sealed_scalar_fields(target).is_some())
+                {
+                    let (name, source) = if Self::sealed_scalar_fields(source_ty).is_some() {
+                        ("lin_record_mark_call_copy", source)
+                    } else if Self::is_union_type(source_ty) {
+                        ("lin_record_mark_boxed_call_copy", source)
+                    } else {
+                        ("lin_record_mark_call_copy", ptr_ty.const_null().into())
+                    };
+                    let mark = self.get_or_declare_fn(name, self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                    self.builder.call(mark, &[copy.into(), source.into()], "");
+                }
+                ptr_ty.const_null().into()
             }
             Intrinsic::CheckShape { target, named_defs } => {
                 if let Some(value) = args.first().copied() {

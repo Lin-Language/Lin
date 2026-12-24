@@ -327,6 +327,8 @@ pub struct Codegen<'ctx> {
     pub import_named_convs: HashMap<String, Vec<lin_ir::ir::Convention>>,
     /// Whether imports run `json_source_fuse` (`PassSet::json_source_fuse`).
     pub json_source_fuse: bool,
+    /// Whether imports run `bounds_elide` (`PassSet::bounds_elide`).
+    pub bounds_elide: bool,
     /// Per exported symbol of the already-compiled import modules: may its result alias one of its arguments?
     /// (`lin_ir::box_shell`). Absent means unknown.
     pub import_ret_alias: HashMap<String, bool>,
@@ -337,6 +339,10 @@ pub struct Codegen<'ctx> {
     /// that mode, where every record field write checks the written object's layout against it.
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     copied_records: lin_ir::ir::CopiedRecords,
+    /// The parameters of emitted functions that only read a converted copy, by symbol and position.
+    reading_params: std::collections::HashSet<(String, usize)>,
+    /// Set while a record is converted for a parameter that only reads it, which needs no mark.
+    converting_for_reader: bool,
     marks_record_copies: bool,
 }
 
@@ -480,10 +486,13 @@ impl<'ctx> Codegen<'ctx> {
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
             json_source_fuse: true,
+            bounds_elide: true,
             import_ret_alias: HashMap::new(),
             rc_untaken: Vec::new(),
             verify_immut: None,
             copied_records: Default::default(),
+            reading_params: Default::default(),
+            converting_for_reader: false,
             marks_record_copies: false,
         }
     }
@@ -843,7 +852,7 @@ impl<'ctx> Codegen<'ctx> {
         replaced_exports: &std::collections::HashSet<String>,
     ) {
         let module_key = lin_ir::mangle_module_key(path);
-        let rc = lin_ir::pipeline::run(&mut ir_module, &self.import_ret_alias, &self.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse: self.json_source_fuse, ..lin_ir::pipeline::PassSet::IMPORTED });
+        let rc = lin_ir::pipeline::run(&mut ir_module, &self.import_ret_alias, &self.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse: self.json_source_fuse, bounds_elide: self.bounds_elide, ..lin_ir::pipeline::PassSet::IMPORTED });
         self.rc_untaken.extend(rc.untaken);
         lin_ir::rc_insert::dump_final_if_requested(&ir_module);
         // Static RC-balance verifier (Cluster 2) — VERIFICATION ONLY, gated on `LIN_VERIFY_RC=1`,
@@ -1562,6 +1571,8 @@ impl<'ctx> Codegen<'ctx> {
             } else {
                 name
             };
+
+            self.reading_params.extend(module.reading_params.iter().filter(|(f, _)| *f == func.id).map(|(_, i)| (name.clone(), *i)));
 
             let llvm_fn = if matches!(ret_ty, Type::Null | Type::Never) {
                 let fn_ty = void_ty.fn_type(&param_types, false);
@@ -4353,7 +4364,11 @@ impl<'ctx> Codegen<'ctx> {
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
                                     self.scratch_request = self.scratch_candidates.contains(dst);
                                     self.borrow_read = self.scratch_borrowed.contains(dst);
-                                    result = Some(self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds));
+                                    result = Some(if func.borrows_record(*object, key_ty, result_ty) {
+                                        self.record_pointer_elem(obj_v, key_v.into_int_value())
+                                    } else {
+                                        self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds)
+                                    });
                                     // A request still pending was not taken: that read owns a box.
                                     if !std::mem::take(&mut self.scratch_request) && self.scratch_candidates.contains(dst) {
                                         self.scratch_temps.insert(*dst);

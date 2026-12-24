@@ -258,6 +258,9 @@ struct Pass<'a> {
     fn_cache: RefCell<HashMap<usize, Rc<TypedExpr>>>,
     /// The dynamic arguments that must be checked against the element type they are stored as.
     checks: RefCell<Vec<RuntimeCheck>>,
+    call_copies: RefCell<Vec<Type>>,
+    /// Functions built to analyse a converted parameter, kept alive because visits are keyed by address.
+    rewritten: RefCell<Vec<Rc<TypedExpr>>>,
 }
 
 impl<'a> Pass<'a> {
@@ -430,6 +433,9 @@ impl<'a> Pass<'a> {
 
     /// What `func` does with a copy (typed `declared`, of a caller's `caller`) passed as its `idx`th argument.
     fn copy_use(&self, key: &str, func: &TypedExpr, idx: usize, declared: &Type, caller: &Type) -> Option<CopyUse> {
+        if let literal @ TypedExpr::Function { .. } = strip_coerce(func) {
+            return self.copy_use_def(key, literal, idx, declared, caller);
+        }
         match self.resolve(key, func) {
             Res::Std(path, name) => match crate::stdlib_effects::lookup(&path, &name) {
                 Some((writes, keeps)) => Some(CopyUse {
@@ -753,9 +759,10 @@ impl<'a> Pass<'a> {
     fn check_function_value_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, arg: &TypedExpr, param: &Type, binding: bool, out: &mut Vec<Diagnostic>) {
         let (Type::Function { params: want, .. }, Type::Function { params: have, .. }) = (param, arg.ty()) else { return };
         let inner = strip_coerce(arg);
-        if !matches!(inner, TypedExpr::LocalGet { .. } | TypedExpr::Call { partial: true, .. }) {
+        if !matches!(inner, TypedExpr::LocalGet { .. } | TypedExpr::Call { partial: true, .. } | TypedExpr::Function { .. }) {
             return;
         }
+        self.check_converted_params(key, inner, out);
         let mut binds: HashMap<u32, Type> = HashMap::new();
         if let (Type::Function { params: all, .. }, TypedExpr::Call { args, .. }) = (func.ty(), self.current_call.borrow().unwrap_or(arg)) {
             for (p, a) in all.iter().zip(args) {
@@ -819,11 +826,15 @@ impl<'a> Pass<'a> {
                 continue;
             };
             self.copy_visiting.borrow_mut().clear();
+            if !matches!(inner, TypedExpr::Function { .. }) && matches!(self.resolve(key, inner), Res::Unknown) && crate::anon_safety::param_copy_target(&declared).is_some() {
+                self.call_copies.borrow_mut().push(declared);
+                continue;
+            }
             let Some(wr) = self.copy_use(key, inner, j, &declared, &from).and_then(|u| u.write) else { continue };
             let (w, h) = (from, &declared);
             let name = self.callee_name(key, inner);
             let RejectReason::WriteToCopy { path, .. } = &wr.reason else { continue };
-            let may = may_hold_wider(&w, &h);
+            let may = may_hold_wider(&w, &h) || (matches!(inner, TypedExpr::Function { .. }) && !(plain_record(&w) && plain_record(h)));
             let may_pass = if may { "may pass" } else { "passes" };
             let (how, help) = if binding {
                 let holds = if Type::sum_type_eligible(&unfolded(h)) {
@@ -844,6 +855,42 @@ impl<'a> Pass<'a> {
             out.push(
                 lost_write(inner.span(), may, format!("{how}; {name} writes `{p}{path}`, and that write would not reach the {w}", p = wr.param))
                     .with_help(help),
+            );
+        }
+    }
+
+    /// A lambda whose annotated parameter is narrower than the type it is used at converts it on
+    /// entry. A write through the converted record would not reach the caller's.
+    fn check_converted_params(&self, key: &str, literal: &TypedExpr, out: &mut Vec<Diagnostic>) {
+        let TypedExpr::Function { params, body, .. } = literal else { return };
+        let TypedExpr::Block { stmts, .. } = body.as_ref() else { return };
+        for (n, stmt) in stmts.iter().enumerate() {
+            let TypedStmt::Val { slot, name: None, value: TypedExpr::LocalGet { slot: from, .. }, ty, annotated: false, .. } = stmt else { continue };
+            let Some(idx) = params.iter().position(|p| p.slot == *from) else { continue };
+            let given = &params[idx].ty;
+            if !conversion_copies(given, ty) {
+                continue;
+            }
+            let mut rewritten = literal.clone();
+            if let TypedExpr::Function { params, body, .. } = &mut rewritten {
+                params[idx].slot = *slot;
+                params[idx].ty = ty.clone();
+                if let TypedExpr::Block { stmts, .. } = body.as_mut() {
+                    stmts.remove(n);
+                }
+            }
+            let rewritten = Rc::new(rewritten);
+            self.rewritten.borrow_mut().push(rewritten.clone());
+            self.copy_visiting.borrow_mut().clear();
+            let Some(wr) = self.copy_use_def(key, &rewritten, idx, ty, given).and_then(|u| u.write) else { continue };
+            let RejectReason::WriteToCopy { path, .. } = &wr.reason else { continue };
+            out.push(
+                lost_write(
+                    literal.span(),
+                    may_hold_wider(given, ty) || !(plain_record(given) && plain_record(ty)),
+                    format!("this function is used as one that takes a {given}, but it declares a `{ty}`, so each call passes it a copy; it writes `{path}` of its parameter, and that write would not reach the {given}"),
+                )
+                .with_help(format!("declare the parameter as `{given}`, or give the function type the parameter it declares and pass it values of that type")),
             );
         }
     }
@@ -1587,6 +1634,12 @@ fn subst_tvars(t: &Type, binds: &HashMap<u32, Type>) -> Type {
 
 /// The error, or for a value that may be exactly the target type at run time the warning, for a write
 /// that goes to a copy.
+/// A record type that is no union and no sum, so converting between two of them always copies.
+fn plain_record(ty: &Type) -> bool {
+    let ty = unfolded(&crate::anon_safety::non_null(ty));
+    matches!(ty, Type::Object { .. }) && !Type::sum_type_eligible(&ty)
+}
+
 fn lost_write(span: lin_common::Span, may: bool, message: String) -> Diagnostic {
     if may { Diagnostic::warning(span, message) } else { Diagnostic::error(span, message) }
 }
@@ -1691,7 +1744,17 @@ pub(crate) struct NestedCheck<'a> {
 impl<'a> NestedCheck<'a> {
     pub(crate) fn new(main: &'a TypedModule, imports: &'a HashMap<String, TypedModule>) -> Self {
         set_decls(std::iter::once(main).chain(imports.values()));
-        NestedCheck { pass: Pass { main, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) } }
+        NestedCheck { pass: Pass { main, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), call_copies: RefCell::new(Vec::new()), rewritten: RefCell::new(Vec::new()), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) } }
+    }
+
+    /// What `func`, in the module being compiled, does with the converted copy it is given as its
+    /// `idx`th argument: `None` where it may write it, `Some(true)` where it also returns and stores
+    /// none of it.
+    pub(crate) fn unwritten_copy(&self, func: &TypedExpr, idx: usize, declared: &Type) -> Option<bool> {
+        self.pass.copy_visiting.borrow_mut().clear();
+        self.pass.depth.set(0);
+        let u = self.pass.copy_use(MAIN, func, idx, declared, declared)?;
+        (u.write.is_none() && u.passed_unknown.is_none()).then_some(!u.returned && !u.kept)
     }
 
     /// Whether the function `func` names, in the module `origin`, takes the caller's own record at `idx`.
@@ -1733,13 +1796,20 @@ impl<'a> NestedCheck<'a> {
 /// Diagnostics for every call in `module` that passes a non-fresh array or map as a looser view of
 /// itself to a function that might write through it. `imports` holds the modules `module` imports,
 /// by import path.
-pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> (Vec<Diagnostic>, Vec<RuntimeCheck>) {
+pub fn check_module(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> Findings {
     set_decls(std::iter::once(module).chain(imports.values()));
-    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()) };
+    let pass = Pass { main: module, imports, index: RefCell::new(HashMap::new()), depth: Cell::new(0), copy_visiting: RefCell::new(HashSet::new()), current_call: RefCell::new(None), fn_cache: RefCell::new(HashMap::new()), checks: RefCell::new(Vec::new()), call_copies: RefCell::new(Vec::new()), rewritten: RefCell::new(Vec::new()) };
     let mut out = Vec::new();
     pass.check_module(MAIN, &mut out);
     pass.check_narrowed_copies(MAIN, &mut out);
-    (out, pass.checks.into_inner())
+    Findings { diagnostics: out, checks: pass.checks.into_inner(), call_copies: pass.call_copies.into_inner() }
+}
+
+pub struct Findings {
+    pub diagnostics: Vec<Diagnostic>,
+    pub checks: Vec<RuntimeCheck>,
+    /// The record types that a function value the compiler cannot trace converts wider records to.
+    pub call_copies: Vec<Type>,
 }
 
 /// A dynamic argument that a call stores into a container of `to`.
@@ -1780,7 +1850,29 @@ pub fn insert_checks(module: &mut TypedModule, imports: &HashMap<String, TypedMo
     }
     fn visit(e: &mut TypedExpr, checks: &[RuntimeCheck]) {
         lin_check::typed_ir::for_each_child_mut(e, &mut |c| visit(c, checks));
-        let TypedExpr::Call { args, .. } = e else { return };
+        // A function body that goes into its declared return as a copy says so, for the callers that
+        // inline the body.
+        if let TypedExpr::Function { body, ret_type, .. } = e {
+            let from = body.ty();
+            if crate::lower::needs_own_copy(&from, ret_type) {
+                let span = body.span();
+                let value = std::mem::replace(body.as_mut(), TypedExpr::NullLit(span));
+                **body = TypedExpr::Coerce { expr: Box::new(value), from, to: ret_type.clone(), span };
+            }
+        }
+        let TypedExpr::Call { func, args, result_type, .. } = e else { return };
+        // A generic argument that may be handed back is taken at the type the call gives the result,
+        // which a function that is not specialised does not convert to itself.
+        if let Type::Function { params, ret, .. } = func.ty() {
+            for (a, p) in args.iter_mut().zip(&params) {
+                let from = a.ty();
+                if matches!(p, Type::TypeVar(n) if *n != u32::MAX) && *p == *ret && crate::lower::needs_own_copy(&from, result_type) {
+                    let span = a.span();
+                    let value = std::mem::replace(a, TypedExpr::NullLit(span));
+                    *a = TypedExpr::Coerce { expr: Box::new(value), from, to: result_type.clone(), span };
+                }
+            }
+        }
         for a in args.iter_mut() {
             let span = strip_coerce(a).span();
             let Some(check) = checks.iter().find(|c| c.span == span) else { continue };
