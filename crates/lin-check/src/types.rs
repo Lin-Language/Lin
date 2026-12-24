@@ -934,6 +934,19 @@ impl Type {
         a.len() == b.len() && a.iter().all(|(k, ta)| b.get(k).is_some_and(|tb| ta.layout_eq(tb)))
     }
 
+    /// Whether two unions have members that pair off under `alike`. The order the members are written
+    /// in is no part of a layout, except in a sum, whose tags follow it.
+    pub fn union_members_match(a: &Type, b: &Type, mut alike: impl FnMut(&Type, &Type) -> bool) -> bool {
+        let (Type::Union(xs), Type::Union(ys)) = (a, b) else { return false };
+        if xs.len() != ys.len() {
+            return false;
+        }
+        if Type::sum_type_eligible(a) || Type::sum_type_eligible(b) {
+            return xs.iter().zip(ys).all(|(x, y)| alike(x, y));
+        }
+        xs.iter().all(|x| ys.iter().any(|y| alike(x, y))) && ys.iter().all(|y| xs.iter().any(|x| alike(x, y)))
+    }
+
     /// Structural equality that also respects physical layout: a nested object that is packed on one
     /// side and not on the other is NOT equal.
     pub fn layout_eq(&self, other: &Type) -> bool {
@@ -954,7 +967,7 @@ impl Type {
             | (Type::Stream(a), Type::Stream(b))
             | (Type::Promise(a), Type::Promise(b)) => a.layout_eq(b),
             (Type::Map { key: ka, value: va, .. }, Type::Map { key: kb, value: vb, .. }) => ka == kb && va.layout_eq(vb),
-            (Type::Union(a), Type::Union(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.layout_eq(y)),
+            (Type::Union(_), Type::Union(_)) => Type::union_members_match(self, other, |x, y| x.layout_eq(y)),
             (Type::FixedArray(a), Type::FixedArray(b)) => a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.layout_eq(y)),
             _ => self == other,
         }
@@ -1112,6 +1125,7 @@ impl Type {
             (Type::FixedArray(xs), Type::FixedArray(ys)) => {
                 xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| Type::same_child_storage(x, y))
             }
+            (Type::Union(_), Type::Union(_)) => Type::union_members_match(a, b, Type::same_child_storage),
             (Type::Map { value: x, .. }, Type::Map { value: y, .. }) => Type::same_child_storage(x, y),
             _ => a == b,
         }

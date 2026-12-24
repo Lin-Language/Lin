@@ -793,7 +793,8 @@ impl Walker<'_> {
                 };
                 match slots {
                     Some((pd, ld, full)) => {
-                        if pd == ld {
+                        let typed = !matches!(pd, Type::TypeVar(_)) && !matches!(ld, Type::TypeVar(_));
+                        if pd == ld || typed && same_shape(&ld, &pd) {
                             self.may_write = true;
                         } else if self.reject.is_none() {
                             self.reject = Some(Reject {
