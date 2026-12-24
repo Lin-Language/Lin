@@ -3431,17 +3431,27 @@ pub unsafe extern "C" fn lin_tar_body(e: *const u8) -> *mut u8 {
 /// Cap on the in-flight record buffer before failing in-band (default 64 MiB, à la `MAX_LINE_BYTES`).
 const MAX_CSV_RECORD_BYTES: usize = 64 * 1024 * 1024;
 
-/// The stateful byte-level CSV row assembler. Fed bytes (in chunks), it emits complete records as
-/// `Vec<Vec<u8>>` (fields are raw UTF-8 byte vectors). State carries across chunk boundaries.
+/// The stateful byte-level CSV row assembler. Chunks are appended to `buf` and records are found in
+/// place: a field is a span of `buf`, and a field whose bytes are not contiguous in the input (a
+/// `""` escape, text after a closing quote) is closed up over the bytes it drops. State carries
+/// across chunk boundaries.
 struct CsvAssembler {
     delim: u8,
-    /// The field currently being built.
-    field: Vec<u8>,
-    /// Fields accumulated so far for the in-flight record.
-    record: Vec<Vec<u8>>,
-    /// Free-list of cleared `Vec<u8>` buffers recycled from consumed records. Popped in
-    /// `end_field` so the next field reuses existing capacity instead of allocating fresh.
-    pool: Vec<Vec<u8>>,
+    /// Input from the start of the oldest record not yet handed out.
+    buf: Vec<u8>,
+    /// Next byte of `buf` to scan.
+    pos: usize,
+    /// Start of the record being scanned.
+    record_start: usize,
+    /// The field being built is `buf[field_start..field_end]`.
+    field_start: usize,
+    field_end: usize,
+    /// Spans of the finished fields, completed records first.
+    fields: Vec<(usize, usize)>,
+    /// For each completed record, the end of its fields in `fields`.
+    ends: Vec<usize>,
+    /// Index into `ends` of the next record to hand out.
+    next: usize,
     /// True while the scanner is INSIDE a quoted field (a newline here is field content).
     in_quotes: bool,
     /// True just after a closing quote of a quoted field — a following `"` is an escaped quote;
@@ -3455,10 +3465,45 @@ struct CsvAssembler {
     /// True if the byte just consumed was a CR that ended a record: a single following LF (CRLF) is
     /// then ignored rather than starting a spurious empty record.
     skip_next_lf: bool,
-    /// Total bytes buffered in the in-flight record for the cap check.
+    /// Field bytes of the in-flight record, for the cap check.
     buffered: usize,
-    /// Latched malformed-input flag (stray quote in an unquoted field). Surfaced at the next emit.
-    malformed: bool,
+}
+
+/// The high bit of each byte of `word` that is a delimiter, quote, CR or LF. `delim` is the
+/// delimiter byte repeated in all eight positions.
+#[inline]
+fn csv_specials(word: &[u8], delim: u64) -> u64 {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const LOW: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    #[inline]
+    fn zeros(w: u64) -> u64 {
+        !(((w & LOW) + LOW) | w | LOW)
+    }
+    let w = u64::from_le_bytes(word.try_into().unwrap());
+    zeros(w ^ delim)
+        | zeros(w ^ (ONES * b'"' as u64))
+        | zeros(w ^ (ONES * b'\r' as u64))
+        | zeros(w ^ (ONES * b'\n' as u64))
+}
+
+/// The offset of the first delimiter, quote, CR or LF in `hay`, or its length.
+#[inline]
+fn find_csv_special(hay: &[u8], delim: u8) -> usize {
+    let d = u64::from_le_bytes([delim; 8]);
+    let mut words = hay.chunks_exact(8);
+    let mut at = 0;
+    for word in &mut words {
+        let hit = csv_specials(word, d);
+        if hit != 0 {
+            return at + (hit.trailing_zeros() / 8) as usize;
+        }
+        at += 8;
+    }
+    let tail = words.remainder();
+    at + tail
+        .iter()
+        .position(|&b| b == delim || b == b'"' || b == b'\r' || b == b'\n')
+        .unwrap_or(tail.len())
 }
 
 impl CsvAssembler {
@@ -3466,140 +3511,248 @@ impl CsvAssembler {
         let d = if delim == 0 { b',' } else { delim };
         CsvAssembler {
             delim: d,
-            field: Vec::new(),
-            record: Vec::new(),
-            pool: Vec::new(),
+            buf: Vec::new(),
+            pos: 0,
+            record_start: 0,
+            field_start: 0,
+            field_end: 0,
+            fields: Vec::new(),
+            ends: Vec::new(),
+            next: 0,
             in_quotes: false,
             after_quote: false,
             field_quoted: false,
             record_started: false,
             skip_next_lf: false,
             buffered: 0,
-            malformed: false,
         }
     }
 
-    /// Finish the current field, pushing it onto the in-flight record, and install a recycled
-    /// (or fresh) buffer as the next `self.field` so the next field has preallocated capacity.
+    /// Drop the records already handed out, ahead of appending the next chunk to `buf`. Only valid
+    /// once every completed record has been taken.
+    fn compact(&mut self) {
+        debug_assert_eq!(self.next, self.ends.len());
+        let done = self.ends.last().copied().unwrap_or(0);
+        self.fields.drain(..done);
+        self.ends.clear();
+        self.next = 0;
+        let cut = self.record_start;
+        if cut > 0 {
+            self.buf.drain(..cut);
+            self.pos -= cut;
+            self.field_start -= cut;
+            self.field_end -= cut;
+            for f in &mut self.fields {
+                f.0 -= cut;
+                f.1 -= cut;
+            }
+            self.record_start = 0;
+        }
+    }
+
+    /// Move the next `n` scanned bytes onto the end of the current field.
+    #[inline]
+    fn take_plain(&mut self, n: usize) -> Result<(), String> {
+        if self.field_end != self.pos {
+            self.buf.copy_within(self.pos..self.pos + n, self.field_end);
+        }
+        self.field_end += n;
+        self.pos += n;
+        self.buffered += n;
+        self.record_started = true;
+        self.check_cap()
+    }
+
+    #[inline]
+    fn check_cap(&self) -> Result<(), String> {
+        if self.buffered > MAX_CSV_RECORD_BYTES {
+            return Err(format!(
+                "csv: a single record exceeded {} bytes without a terminator — refusing to buffer unbounded input",
+                MAX_CSV_RECORD_BYTES
+            ));
+        }
+        Ok(())
+    }
+
     fn end_field(&mut self) {
-        // Swap in a recycled buffer as the new `self.field`; take the old one for the record.
-        let next = self.pool.pop().unwrap_or_default();
-        let done = std::mem::replace(&mut self.field, next);
-        self.record.push(done);
+        self.fields.push((self.field_start, self.field_end));
         self.field_quoted = false;
         self.after_quote = false;
     }
 
-    /// Return a completed record's inner Vecs to the pool so their capacity is reused.
-    /// Call this immediately after `record_to_object_*` has consumed the record (borrowed it).
-    fn recycle_record(&mut self, mut rec: Vec<Vec<u8>>) {
-        for mut v in rec.drain(..) {
-            v.clear();
-            self.pool.push(v);
-        }
-        // rec itself (the outer Vec) is dropped here; only the inner Vecs are pooled.
-    }
-
-    /// Finish the current record, returning its fields. Resets per-record state.
-    fn end_record(&mut self) -> Vec<Vec<u8>> {
+    fn end_record(&mut self) {
         self.end_field();
+        self.ends.push(self.fields.len());
         self.record_started = false;
         self.buffered = 0;
-        std::mem::take(&mut self.record)
     }
 
-    /// Feed one byte. Returns `Some(record)` when a record completes (newline outside quotes).
-    /// Sets `self.malformed` on a stray quote in an unquoted field.
-    fn push_byte(&mut self, b: u8) -> Option<Vec<Vec<u8>>> {
-        // CRLF: a LF immediately after a record-ending CR is swallowed (not a new empty record).
-        if self.skip_next_lf {
-            self.skip_next_lf = false;
-            if b == b'\n' {
-                return None;
-            }
+    /// Scan the unscanned part of `buf`, completing every record that ends in it. On an error the
+    /// rest of the input is dropped.
+    fn scan(&mut self) -> Result<(), String> {
+        let result = self.scan_to_end();
+        if result.is_err() {
+            self.buf.truncate(self.pos);
         }
-        if self.in_quotes {
-            self.record_started = true;
-            if b == b'"' {
+        result
+    }
+
+    /// The unquoted case, eight bytes at a time: end every field and LF-terminated record in the
+    /// whole words ahead, stopping at a quote or CR. The current field must end at `pos`.
+    fn scan_plain(&mut self) -> Result<(), String> {
+        let d = u64::from_le_bytes([self.delim; 8]);
+        let mut at = self.pos;
+        // Bytes before this one are already counted in `buffered`.
+        let mut counted = self.pos;
+        let stop = 'words: loop {
+            let Some(word) = self.buf.get(at..at + 8) else {
+                break at;
+            };
+            let mut hits = csv_specials(word, d);
+            while hits != 0 {
+                let i = at + (hits.trailing_zeros() / 8) as usize;
+                let b = self.buf[i];
+                if b == b'"' || b == b'\r' {
+                    break 'words i;
+                }
+                self.buffered += i - counted;
+                counted = i + 1;
+                if self.buffered > MAX_CSV_RECORD_BYTES {
+                    self.pos = i;
+                    return self.check_cap();
+                }
+                self.fields.push((self.field_start, i));
+                if b != self.delim {
+                    self.ends.push(self.fields.len());
+                    self.record_start = i + 1;
+                    self.buffered = 0;
+                }
+                self.field_start = i + 1;
+                hits &= hits - 1;
+            }
+            at += 8;
+        };
+        self.buffered += stop - counted;
+        self.pos = stop;
+        self.field_end = stop;
+        self.record_started = stop > self.record_start;
+        self.check_cap()
+    }
+
+    fn scan_to_end(&mut self) -> Result<(), String> {
+        let delim = self.delim;
+        while self.pos < self.buf.len() {
+            if self.skip_next_lf {
+                self.skip_next_lf = false;
+                if self.buf[self.pos] == b'\n' {
+                    self.pos += 1;
+                    self.record_start = self.pos;
+                    self.field_start = self.pos;
+                    self.field_end = self.pos;
+                    continue;
+                }
+            }
+            if self.in_quotes {
+                let rest = &self.buf[self.pos..];
+                let n = memchr::memchr(b'"', rest).unwrap_or(rest.len());
+                if n > 0 {
+                    self.take_plain(n)?;
+                    continue;
+                }
                 // Closing quote OR first of an escaped pair: defer the decision to after_quote.
                 self.in_quotes = false;
                 self.after_quote = true;
-            } else {
-                self.field.push(b);
-                self.buffered += 1;
+                self.record_started = true;
+                self.pos += 1;
+                continue;
             }
-            return None;
-        }
-        if self.after_quote {
-            // We just saw a `"` that closed a quoted run.
-            self.after_quote = false;
-            if b == b'"' {
-                // Escaped quote: emit a literal `"` and re-enter the quoted field.
-                self.field.push(b'"');
-                self.buffered += 1;
-                self.in_quotes = true;
-                return None;
+            if self.after_quote {
+                self.after_quote = false;
+                if self.buf[self.pos] == b'"' {
+                    // Escaped quote: emit a literal `"` and re-enter the quoted field.
+                    self.buf[self.field_end] = b'"';
+                    self.field_end += 1;
+                    self.pos += 1;
+                    self.buffered += 1;
+                    self.in_quotes = true;
+                    self.check_cap()?;
+                    continue;
+                }
+                // Otherwise the quoted field is closed.
             }
-            // Otherwise the quoted field is closed; fall through to handle `b` structurally.
-        }
-        if b == b'"' {
+            if self.field_end == self.pos {
+                self.scan_plain()?;
+                if self.pos == self.buf.len() {
+                    break;
+                }
+            }
+            let n = find_csv_special(&self.buf[self.pos..], delim);
+            if n > 0 {
+                self.take_plain(n)?;
+                continue;
+            }
+            let b = self.buf[self.pos];
+            self.pos += 1;
             self.record_started = true;
-            if self.field.is_empty() && !self.field_quoted {
-                // Opening quote of a quoted field.
+            if b == b'"' {
+                if self.field_end != self.field_start || self.field_quoted {
+                    // A `"` in the middle of an unquoted field is a stray-quote error (RFC 4180).
+                    return Err("csv: malformed input (stray quote in an unquoted field)".to_string());
+                }
                 self.field_quoted = true;
                 self.in_quotes = true;
+            } else if b == delim {
+                self.end_field();
             } else {
-                // A `"` in the middle of an unquoted field is a stray-quote error (RFC 4180).
-                self.malformed = true;
+                self.skip_next_lf = b == b'\r';
+                self.end_record();
+                self.record_start = self.pos;
             }
-            return None;
+            self.field_start = self.pos;
+            self.field_end = self.pos;
         }
-        if b == self.delim {
-            self.record_started = true;
-            self.end_field();
-            return None;
-        }
-        if b == b'\n' {
-            self.record_started = true;
-            return Some(self.end_record());
-        }
-        if b == b'\r' {
-            self.record_started = true;
-            self.skip_next_lf = true;
-            return Some(self.end_record());
-        }
-        // Ordinary field byte.
-        self.record_started = true;
-        self.field.push(b);
-        self.buffered += 1;
-        None
+        Ok(())
     }
 
-    /// At EOF, flush a final unterminated record (if any bytes were started). Returns the last
-    /// record, or None if the buffer is clean (a spurious trailing newline left nothing). The
-    /// caller must check `in_quotes` FIRST — an EOF inside quotes is the unterminated-quote Error.
-    fn finish(&mut self) -> Option<Vec<Vec<u8>>> {
-        if self.after_quote {
-            // A closed quoted field with nothing after it: a valid final field.
-            self.after_quote = false;
+    /// At EOF, complete a final unterminated record if any of it was started (a trailing newline
+    /// leaves nothing). The caller must check `in_quotes` FIRST — an EOF inside quotes is the
+    /// unterminated-quote Error.
+    fn finish(&mut self) {
+        self.after_quote = false;
+        if self.record_started
+            || self.field_end != self.field_start
+            || self.fields.len() != self.ends.last().copied().unwrap_or(0)
+        {
+            self.end_record();
+            self.field_start = self.field_end;
         }
-        if self.record_started || !self.field.is_empty() || !self.record.is_empty() {
-            Some(self.end_record())
-        } else {
-            None
-        }
+    }
+
+    /// The next completed record, as a range of field numbers for `field`.
+    fn next_record(&mut self) -> Option<std::ops::Range<usize>> {
+        let end = *self.ends.get(self.next)?;
+        let start = if self.next == 0 { 0 } else { self.ends[self.next - 1] };
+        self.next += 1;
+        Some(start..end)
+    }
+
+    #[inline]
+    fn field(&self, i: usize) -> &[u8] {
+        let (start, end) = self.fields[i];
+        &self.buf[start..end]
     }
 }
 
 /// Build a boxed `String[]` (TAG_ARRAY of TAG_STR) from a record's byte-vector fields. Each field
 /// becomes a fresh LinString that the array owns (push_tagged copies the stack TaggedVal inline and
 /// takes ownership of the inner value — the io.rs/fs.rs idiom, no box shell to free).
-unsafe fn record_to_string_array(fields: &[Vec<u8>]) -> *mut u8 {
+unsafe fn record_to_string_array(asm: &CsvAssembler, record: std::ops::Range<usize>) -> *mut u8 {
     use crate::array::{lin_array_alloc, lin_array_push_tagged};
     use crate::string::lin_string_from_bytes;
     use crate::tagged::{alloc_tagged, TAG_ARRAY, TAG_STR};
-    let arr = lin_array_alloc(fields.len().max(1) as u64);
-    for f in fields {
+    let arr = lin_array_alloc(record.len().max(1) as u64);
+    for i in record {
+        let f = asm.field(i);
         let s = lin_string_from_bytes(f.as_ptr(), f.len() as u32);
         let mut tv: TaggedVal = std::mem::zeroed();
         tv.tag = TAG_STR;
@@ -3609,12 +3762,12 @@ unsafe fn record_to_string_array(fields: &[Vec<u8>]) -> *mut u8 {
     alloc_tagged(TAG_ARRAY, arr as u64)
 }
 
-/// Raw record outcome from `CsvRowsSource::next_raw` — bypasses the boxed-String[] round-trip
-/// used by `rows()`, letting `CsvRecordsSource` work directly with byte vectors.
+/// Outcome of `CsvRowsSource::next_raw`: a record still in the assembler's buffer, which
+/// `CsvRecordsSource` reads without building a `String[]`.
 enum RawRecord {
     Eof,
     Err(String),
-    Item(Vec<Vec<u8>>),
+    Item(std::ops::Range<usize>),
 }
 
 /// `rows(s)`: a `Stream<String[]>` over a byte stream, quote-aware (see CsvAssembler). Buffers only
@@ -3622,69 +3775,17 @@ enum RawRecord {
 struct CsvRowsSource {
     up: Upstream,
     asm: CsvAssembler,
-    /// Completed rows decoded from the current buffer, awaiting emission (one per pull).
-    queue: std::collections::VecDeque<Vec<Vec<u8>>>,
     upstream_done: bool,
     /// True once the final EOF flush has run.
     flushed: bool,
 }
 
 impl CsvRowsSource {
-    /// Feed a chunk's bytes through the assembler, enqueueing every completed record. Returns an
-    /// Err message on a stray-quote fault or a buffer-cap overflow.
-    fn feed(&mut self, chunk: &[u8]) -> Result<(), String> {
-        let delim = self.asm.delim;
-        let mut pos = 0;
-        while pos < chunk.len() {
-            // Fast path: when NOT inside quotes, NOT after_quote, and NOT skip_next_lf, bulk-copy
-            // runs of plain (non-special) bytes with a single extend_from_slice instead of
-            // per-byte dispatch.
-            if !self.asm.in_quotes && !self.asm.after_quote && !self.asm.skip_next_lf {
-                let rest = &chunk[pos..];
-                // Scan for the first interesting byte: delimiter, quote, CR, or LF.
-                let span = rest
-                    .iter()
-                    .position(|&b| b == delim || b == b'"' || b == b'\r' || b == b'\n')
-                    .unwrap_or(rest.len());
-                if span > 0 {
-                    self.asm.field.extend_from_slice(&rest[..span]);
-                    self.asm.buffered += span;
-                    self.asm.record_started = true;
-                    pos += span;
-                    if self.asm.buffered > MAX_CSV_RECORD_BYTES {
-                        return Err(format!(
-                            "csv: a single record exceeded {} bytes without a terminator — refusing to buffer unbounded input",
-                            MAX_CSV_RECORD_BYTES
-                        ));
-                    }
-                    continue;
-                }
-            }
-            // Slow path: one special (or state-gated) byte through the existing state machine.
-            let b = chunk[pos];
-            pos += 1;
-            if let Some(rec) = self.asm.push_byte(b) {
-                self.queue.push_back(rec);
-            }
-            if self.asm.malformed {
-                return Err("csv: malformed input (stray quote in an unquoted field)".to_string());
-            }
-            if self.asm.buffered > MAX_CSV_RECORD_BYTES {
-                return Err(format!(
-                    "csv: a single record exceeded {} bytes without a terminator — refusing to buffer unbounded input",
-                    MAX_CSV_RECORD_BYTES
-                ));
-            }
-        }
-        Ok(())
-    }
-
-    /// Pull one raw record (no boxing) from the assembler/queue, threading EOF/Err.
-    /// `CsvRowsSource::read_tagged` wraps this into a boxed String[]; `CsvRecordsSource` calls
-    /// this directly to avoid building and immediately tearing down that box.
+    /// Pull one record from the assembler, threading EOF/Err. The record stays readable until the
+    /// next call.
     unsafe fn next_raw(&mut self) -> RawRecord {
         loop {
-            if let Some(rec) = self.queue.pop_front() {
+            if let Some(rec) = self.asm.next_record() {
                 return RawRecord::Item(rec);
             }
             if self.upstream_done {
@@ -3698,19 +3799,20 @@ impl CsvRowsSource {
                         "csv: unterminated quoted field at end of input".to_string(),
                     );
                 }
-                if let Some(rec) = self.asm.finish() {
-                    return RawRecord::Item(rec);
-                }
-                return RawRecord::Eof;
+                self.asm.finish();
+                return match self.asm.next_record() {
+                    Some(rec) => RawRecord::Item(rec),
+                    None => RawRecord::Eof,
+                };
             }
             match self.up.pull() {
                 TaggedOutcome::Eof => self.upstream_done = true,
                 TaggedOutcome::Err(m) => return RawRecord::Err(m),
                 TaggedOutcome::Item(item) => {
-                    let mut bytes: Vec<u8> = Vec::new();
-                    append_u8_array_to(&mut bytes, item);
+                    self.asm.compact();
+                    append_u8_array_to(&mut self.asm.buf, item);
                     crate::tagged::lin_tagged_release(item);
-                    if let Err(m) = self.feed(&bytes) {
+                    if let Err(m) = self.asm.scan() {
                         return RawRecord::Err(m);
                     }
                 }
@@ -3731,12 +3833,7 @@ impl StreamSource for CsvRowsSource {
         match self.next_raw() {
             RawRecord::Eof => TaggedOutcome::Eof,
             RawRecord::Err(m) => TaggedOutcome::Err(m),
-            RawRecord::Item(rec) => {
-                let item = record_to_string_array(&rec);
-                // Recycle the field Vecs back into the assembler's pool.
-                self.asm.recycle_record(rec);
-                TaggedOutcome::Item(item)
-            }
+            RawRecord::Item(rec) => TaggedOutcome::Item(record_to_string_array(&self.asm, rec)),
         }
     }
     fn close(&mut self) {
@@ -3753,7 +3850,7 @@ impl StreamSource for CsvRowsSource {
 /// projected slot list (`proj`) maps each kept column to its original row-field index.
 struct CsvRecordsSource {
     inner: CsvRowsSource,
-    header: Option<Vec<Vec<u8>>>,
+    has_header: bool,
     /// Pre-built LinString pointers for the header keys, one per column (full path).
     /// Each pointer holds a persistent ref (refcount 1); `lin_map_set` takes its own additional
     /// ref on each fresh insert, so we must NOT release these until the source drops.
@@ -3770,7 +3867,7 @@ struct CsvRecordsSource {
 
 impl CsvRecordsSource {
     /// Pull one raw record from the inner rows source, threading EOF/Err.
-    unsafe fn pull_record(&mut self) -> Result<Option<Vec<Vec<u8>>>, String> {
+    unsafe fn pull_record(&mut self) -> Result<Option<std::ops::Range<usize>>, String> {
         match self.inner.next_raw() {
             RawRecord::Eof => Ok(None),
             RawRecord::Err(m) => Err(m),
@@ -3806,7 +3903,11 @@ unsafe impl Send for CsvRecordsSource {}
 /// has a persistent ref owned by `CsvRecordsSource`; `lin_map_set` takes an additional ref per
 /// fresh insert, so we do NOT release keys here. Values are interned via `intern_csv_field_bytes`
 /// so equal byte sequences share ONE immortal LinString (pointer-identity key compare in map gets).
-unsafe fn record_to_object_cached(keys: &[*mut crate::string::LinString], row: &[Vec<u8>]) -> *mut u8 {
+unsafe fn record_to_object_cached(
+    keys: &[*mut crate::string::LinString],
+    asm: &CsvAssembler,
+    row: std::ops::Range<usize>,
+) -> *mut u8 {
     use crate::map::{lin_map_alloc, map_store};
     use crate::string::{intern_csv_field_in, with_csv_intern_table};
     use crate::tagged::{alloc_tagged, TAG_MAP, TAG_STR, TaggedVal};
@@ -3817,9 +3918,10 @@ unsafe fn record_to_object_cached(keys: &[*mut crate::string::LinString], row: &
             if i >= row.len() {
                 break; // short row: omit the trailing keys
             }
+            let field = asm.field(row.start + i);
             // Intern the value so equal strings (StopId, RouteId, …) share one immortal pointer.
             // lin_map_set retains the value; lin_string_release is a no-op for immortal strings.
-            let v = intern_csv_field_in(tbl, row[i].as_ptr(), row[i].len() as u32);
+            let v = intern_csv_field_in(tbl, field.as_ptr(), field.len() as u32);
             let mut tv: TaggedVal = std::mem::zeroed();
             tv.tag = TAG_STR;
             tv.payload = v as u64;
@@ -3833,7 +3935,11 @@ unsafe fn record_to_object_cached(keys: &[*mut crate::string::LinString], row: &
 
 /// Build a projected `{ String: String }` LinMap from `(row_index, interned_key)` pairs.
 /// Only the selected columns are materialized; others are never allocated.
-unsafe fn record_to_object_projected(proj: &[(usize, *mut crate::string::LinString)], row: &[Vec<u8>]) -> *mut u8 {
+unsafe fn record_to_object_projected(
+    proj: &[(usize, *mut crate::string::LinString)],
+    asm: &CsvAssembler,
+    row: std::ops::Range<usize>,
+) -> *mut u8 {
     use crate::map::{lin_map_alloc_str_values, map_store};
     use crate::string::{intern_csv_field_in, with_csv_intern_table};
     use crate::tagged::{alloc_tagged, TAG_MAP, TAG_STR, TaggedVal};
@@ -3844,7 +3950,8 @@ unsafe fn record_to_object_projected(proj: &[(usize, *mut crate::string::LinStri
             if row_idx >= row.len() {
                 continue; // ragged row: this column is absent, skip
             }
-            let v = intern_csv_field_in(tbl, row[row_idx].as_ptr(), row[row_idx].len() as u32);
+            let field = asm.field(row.start + row_idx);
+            let v = intern_csv_field_in(tbl, field.as_ptr(), field.len() as u32);
             let mut tv: TaggedVal = std::mem::zeroed();
             tv.tag = TAG_STR;
             tv.payload = v as u64;
@@ -3863,7 +3970,9 @@ impl StreamSource for CsvRecordsSource {
             match self.pull_record() {
                 Err(m) => return TaggedOutcome::Err(m),
                 Ok(None) => return TaggedOutcome::Eof, // empty stream: no header, no rows
-                Ok(Some(h)) => {
+                Ok(Some(rec)) => {
+                    let asm = &self.inner.asm;
+                    let h: Vec<&[u8]> = rec.map(|i| asm.field(i)).collect();
                     match &self.wanted {
                         None => {
                             // Full path: intern every header column.
@@ -3879,7 +3988,7 @@ impl StreamSource for CsvRecordsSource {
                             // A wanted name absent from the header simply contributes no slot (lenient).
                             let mut proj = Vec::with_capacity(names.len());
                             for (col_idx, col_bytes) in h.iter().enumerate() {
-                                if names.iter().any(|n| n == col_bytes) {
+                                if names.iter().any(|n| n.as_slice() == *col_bytes) {
                                     let k = crate::string::lin_string_from_bytes(
                                         col_bytes.as_ptr(), col_bytes.len() as u32,
                                     );
@@ -3889,12 +3998,12 @@ impl StreamSource for CsvRecordsSource {
                             self.proj = proj;
                         }
                     }
-                    self.header = Some(h);
+                    self.has_header = true;
                 }
             }
         }
         // No header (e.g. an empty stream that ended before yielding one) => Eof.
-        if self.header.is_none() {
+        if !self.has_header {
             return TaggedOutcome::Eof;
         }
         match self.pull_record() {
@@ -3902,12 +4011,10 @@ impl StreamSource for CsvRecordsSource {
             Ok(None) => TaggedOutcome::Eof,
             Ok(Some(row)) => {
                 let item = if self.wanted.is_none() {
-                    record_to_object_cached(&self.header_keys, &row)
+                    record_to_object_cached(&self.header_keys, &self.inner.asm, row)
                 } else {
-                    record_to_object_projected(&self.proj, &row)
+                    record_to_object_projected(&self.proj, &self.inner.asm, row)
                 };
-                // Recycle the field Vecs back into the assembler's pool.
-                self.inner.asm.recycle_record(row);
                 TaggedOutcome::Item(item)
             }
         }
@@ -3924,7 +4031,6 @@ pub unsafe extern "C" fn lin_stream_csv_rows(s: *const u8, delim: i32) -> *mut u
     StreamBox::new_boxed(Box::new(CsvRowsSource {
         up,
         asm: CsvAssembler::new(delim as u8),
-        queue: std::collections::VecDeque::new(),
         upstream_done: false,
         flushed: false,
     }))
@@ -3937,13 +4043,12 @@ pub unsafe extern "C" fn lin_stream_csv_records(s: *const u8, delim: i32) -> *mu
     let inner = CsvRowsSource {
         up,
         asm: CsvAssembler::new(delim as u8),
-        queue: std::collections::VecDeque::new(),
         upstream_done: false,
         flushed: false,
     };
     StreamBox::new_boxed(Box::new(CsvRecordsSource {
         inner,
-        header: None,
+        has_header: false,
         header_keys: Vec::new(),
         proj: Vec::new(),
         wanted: None,
@@ -3997,13 +4102,12 @@ pub unsafe extern "C-unwind" fn lin_stream_csv_records_projected(
     let inner = CsvRowsSource {
         up,
         asm: CsvAssembler::new(delim as u8),
-        queue: std::collections::VecDeque::new(),
         upstream_done: false,
         flushed: false,
     };
     StreamBox::new_boxed(Box::new(CsvRecordsSource {
         inner,
-        header: None,
+        has_header: false,
         header_keys: Vec::new(),
         proj: Vec::new(),
         wanted,
@@ -5650,6 +5754,207 @@ mod tests {
                 10_000,
                 reps
             );
+        }
+    }
+
+    type CsvOutcome = (Vec<Vec<Vec<u8>>>, Option<String>);
+
+    /// The RFC 4180 rules one byte at a time, as the oracle for `CsvAssembler`.
+    #[derive(Default)]
+    struct CsvModel {
+        field: Vec<u8>,
+        record: Vec<Vec<u8>>,
+        in_quotes: bool,
+        after_quote: bool,
+        field_quoted: bool,
+        record_started: bool,
+        skip_next_lf: bool,
+    }
+
+    impl CsvModel {
+        fn end_field(&mut self) {
+            self.record.push(std::mem::take(&mut self.field));
+            self.field_quoted = false;
+            self.after_quote = false;
+        }
+
+        fn end_record(&mut self) -> Vec<Vec<u8>> {
+            self.end_field();
+            self.record_started = false;
+            std::mem::take(&mut self.record)
+        }
+
+        fn push(&mut self, b: u8, delim: u8, out: &mut Vec<Vec<Vec<u8>>>) -> Result<(), String> {
+            if std::mem::take(&mut self.skip_next_lf) && b == b'\n' {
+                return Ok(());
+            }
+            if self.in_quotes {
+                self.record_started = true;
+                if b == b'"' {
+                    self.in_quotes = false;
+                    self.after_quote = true;
+                } else {
+                    self.field.push(b);
+                }
+                return Ok(());
+            }
+            if std::mem::take(&mut self.after_quote) && b == b'"' {
+                self.field.push(b'"');
+                self.in_quotes = true;
+                return Ok(());
+            }
+            self.record_started = true;
+            if b == b'"' {
+                if !self.field.is_empty() || self.field_quoted {
+                    return Err("csv: malformed input (stray quote in an unquoted field)".to_string());
+                }
+                self.field_quoted = true;
+                self.in_quotes = true;
+            } else if b == delim {
+                self.end_field();
+            } else if b == b'\n' || b == b'\r' {
+                self.skip_next_lf = b == b'\r';
+                let record = self.end_record();
+                out.push(record);
+            } else {
+                self.field.push(b);
+            }
+            Ok(())
+        }
+    }
+
+    fn csv_model(text: &[u8], delim: u8, chunk: usize) -> CsvOutcome {
+        let delim = if delim == 0 { b',' } else { delim };
+        let mut model = CsvModel::default();
+        let mut records = Vec::new();
+        for piece in text.chunks(chunk) {
+            let mut ready = Vec::new();
+            for &b in piece {
+                if let Err(m) = model.push(b, delim, &mut ready) {
+                    return (records, Some(m));
+                }
+            }
+            records.append(&mut ready);
+        }
+        if model.in_quotes {
+            return (records, Some("csv: unterminated quoted field at end of input".to_string()));
+        }
+        if model.record_started || !model.field.is_empty() || !model.record.is_empty() {
+            let last = model.end_record();
+            records.push(last);
+        }
+        (records, None)
+    }
+
+    fn csv_assembled(text: &[u8], delim: u8, chunk: usize) -> CsvOutcome {
+        fn take(asm: &mut CsvAssembler, out: &mut Vec<Vec<Vec<u8>>>) {
+            while let Some(rec) = asm.next_record() {
+                out.push(rec.map(|i| asm.field(i).to_vec()).collect());
+            }
+        }
+        let mut asm = CsvAssembler::new(delim);
+        let mut records = Vec::new();
+        for piece in text.chunks(chunk) {
+            asm.compact();
+            asm.buf.extend_from_slice(piece);
+            if let Err(m) = asm.scan() {
+                return (records, Some(m));
+            }
+            take(&mut asm, &mut records);
+        }
+        if asm.in_quotes {
+            return (records, Some("csv: unterminated quoted field at end of input".to_string()));
+        }
+        asm.finish();
+        take(&mut asm, &mut records);
+        (records, None)
+    }
+
+    fn assert_csv_matches(text: &[u8], delim: u8, chunks: std::ops::RangeInclusive<usize>) {
+        for chunk in chunks.chain([text.len().max(1)]) {
+            assert_eq!(
+                csv_assembled(text, delim, chunk),
+                csv_model(text, delim, chunk),
+                "text {:?}, delimiter {:?}, chunk {}",
+                String::from_utf8_lossy(text),
+                delim as char,
+                chunk
+            );
+        }
+    }
+
+    #[test]
+    fn csv_assembler_matches_model_on_every_short_text() {
+        let alphabet = [b'a', b',', b'"', b'\r', b'\n'];
+        for len in 0..=7u32 {
+            for mut n in 0..alphabet.len().pow(len) {
+                let text: Vec<u8> = (0..len)
+                    .map(|_| {
+                        let b = alphabet[n % alphabet.len()];
+                        n /= alphabet.len();
+                        b
+                    })
+                    .collect();
+                assert_csv_matches(&text, b',', 1..=len as usize);
+            }
+        }
+    }
+
+    #[test]
+    fn csv_assembler_matches_model_at_every_chunk_size() {
+        let pieces: [&str; 18] = [
+            "a", "abcdefgh", "0123456789012345678901", "é€", "\u{feff}", " ", ",", ",", ",", ";", "\t",
+            "|", "\"", "\"\"", "\r", "\n", "\r\n", "\"q,\r\nq\"\"q\"",
+        ];
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut rand = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for round in 0..4000 {
+            let delim = [b',', b';', b'\t', b'|', 0, b'"', b'\n', b'\r', b'a'][if round % 3 == 0 { rand(9) } else { 0 }];
+            // Every other text has no quote, so that it runs to the end.
+            let quotes = round % 2 == 0;
+            let text: String = (0..rand(40))
+                .map(|_| pieces[rand(pieces.len())])
+                .filter(|p| quotes || !p.contains('"'))
+                .collect();
+            assert_csv_matches(text.as_bytes(), delim, 1..=64);
+        }
+    }
+
+    /// A record far larger than a chunk is scanned once: nothing is scanned again or moved when the
+    /// next chunk arrives.
+    #[test]
+    fn csv_field_much_larger_than_a_chunk() {
+        const SIZE: usize = 50 << 20;
+        const CHUNK: usize = 64 << 10;
+        for quote in ["", "\""] {
+            // Quoted: with an escaped quote in every chunk, so the field is also closed up in place.
+            let piece = if quote.is_empty() { "a".repeat(1024) } else { format!("{}\"\"\n", "a".repeat(1021)) };
+            let field = piece.repeat(SIZE / 1024);
+            let text = format!("x\ny,{quote}{field}{quote},z\n").into_bytes();
+            let mut asm = CsvAssembler::new(b',');
+            let mut records = Vec::new();
+            for (n, chunk) in text.chunks(CHUNK).enumerate() {
+                asm.compact();
+                if n > 0 && records.len() == 1 {
+                    assert_eq!(asm.record_start, 0, "the partial record moved again");
+                }
+                asm.buf.extend_from_slice(chunk);
+                asm.scan().unwrap();
+                assert_eq!(asm.pos, asm.buf.len());
+                while let Some(rec) = asm.next_record() {
+                    records.push(rec.map(|i| asm.field(i).to_vec()).collect::<Vec<_>>());
+                }
+            }
+            let expected = if quote.is_empty() { field } else { field.replace("\"\"", "\"") };
+            assert_eq!(records, vec![
+                vec![b"x".to_vec()],
+                vec![b"y".to_vec(), expected.into_bytes(), b"z".to_vec()],
+            ]);
         }
     }
 }
