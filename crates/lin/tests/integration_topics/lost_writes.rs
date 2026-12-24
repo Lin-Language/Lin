@@ -632,3 +632,32 @@ if old is A then print(old["n"] + 1)
 "#;
     assert_eq!(run(program), vec!["text", "2"]);
 }
+
+#[test]
+fn test_a_literal_in_an_inline_record_union_slot_is_read_back_as_itself() {
+    let types = r#"
+import { print } from "std/io"
+type Leaf = { "type": "leaf" }
+type Node = { "type": "node", "f0": Tree | Null, "n": Int32 }
+type Tree = Leaf | Node
+type R = { "t": Tree | Null }
+"#;
+    let node = r#"{ "type": "node", "f0": null, "n": 1 }"#;
+    let write = |read: &str| format!("val g = {read}\nif g is Node then g[\"n\"] = 63\nprint(v)\n");
+    let written = r#"{"t": {"type": "node", "f0": null, "n": 63}}"#;
+    let inline = r#"{ "t": Tree | Null }"#;
+    let literal = format!("{{ \"t\": {node} }}");
+    for bind in [
+        format!("val v: {inline} = {literal}\n"),
+        format!("var v: {inline} = {literal}\n"),
+        format!("var v: {inline} = {{ \"t\": null }}\nv = {literal}\n"),
+        format!("val base: {inline} = {{ \"t\": null }}\nval v: {inline} = {{ ...base, \"t\": {node} }}\n"),
+        format!("val make = (): {inline} => {literal}\nval v = make()\n"),
+        format!("val v: R = {literal}\n"),
+    ] {
+        let program = format!("{types}{bind}{}", write("v[\"t\"]"));
+        assert_eq!(run(&program), vec![written], "{program}");
+    }
+    let nested = format!("{types}val v: {{ \"o\": {inline} }} = {{ \"o\": {literal} }}\n{}", write("v[\"o\"][\"t\"]"));
+    assert_eq!(run(&nested), vec![format!("{{\"o\": {written}}}")], "{nested}");
+}
