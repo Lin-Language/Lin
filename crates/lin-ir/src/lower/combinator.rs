@@ -1132,12 +1132,6 @@ impl LoopSource {
 /// `iterable[i]` as a combinator loop reads it.
 pub(crate) fn read_element(iterable: Temp, iterable_ty: &Type, elem_ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
     let elem = builder.alloc_temp(elem_ty.clone());
-    if builder.record_pointer_temps.contains(&iterable) && *elem_ty == iter_elem_type(iterable_ty) {
-        builder.emit(Instruction::CallIntrinsic {
-            dst: elem, intrinsic: Intrinsic::RecordElem, args: vec![iterable, i], ret_ty: elem_ty.clone(),
-        });
-        return elem;
-    }
     match FlatElemKind::from_type(elem_ty).filter(|_| builder.checked_read_temps.contains(&iterable)) {
         Some(kind) => builder.emit(Instruction::CallIntrinsic {
             dst: elem, intrinsic: Intrinsic::FlatArrayGetChecked(kind), args: vec![iterable, i], ret_ty: elem_ty.clone(),

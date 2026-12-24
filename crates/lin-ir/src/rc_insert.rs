@@ -1752,9 +1752,6 @@ pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
                 // own pointer sealed immortal (no count to manage)
                 return one(*dst, freeze_def(func, args));
             }
-            if matches!(intrinsic, Intrinsic::RecordElem) && is_rc(func, args[0]) {
-                return one(*dst, Def::View(args[0]));
-            }
             match intrinsic_conventions(intrinsic).map(|c| c.ret) {
                 Some(Convention::Own) => one(*dst, Def::Owned),
                 Some(Convention::Borrow) => one(*dst, Def::RetainAtDef),

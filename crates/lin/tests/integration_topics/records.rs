@@ -15841,9 +15841,10 @@ fn test_a_read_only_step_over_a_record_list_takes_no_reference_per_record() {
 import { toString } from "std/string"
 import { range, map, reduce } from "std/iter"
 type R = { "size": Int32 }
-val total = (rs: R[]): Int32 => rs.reduce(0, (a, r) => a + r["size"])
+val size = (r: R): Int32 => r["size"]
+val total = (rs: R[]): Int32 => rs.reduce(0, (a, r) => a + size(r))
 print(toString(total(range(0, 10).map(i => { "size": i }))))
 "#,
     );
-    assert!(ir.lines().any(|l| l.contains("rec_elem")), "no record was borrowed:\n{ir}");
+    assert!(ir.lines().any(|l| l.contains("rec_slot")), "no record was borrowed:\n{ir}");
 }

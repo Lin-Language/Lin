@@ -256,6 +256,7 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let i8_ty = self.context.i8_type();
         let arr_ptr = arr.into_pointer_value();
+        let idx = if idx.get_type().get_bit_width() == 64 { idx } else { self.builder.int_s_extend(idx, i64_ty, "rec_idx64") };
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let data_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(24, false)], "rec_data_pp") };
         let data = self.builder.load(ptr_ty, data_pp, "rec_data");

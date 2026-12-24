@@ -1359,6 +1359,9 @@ pub(crate) fn field_get_fresh(func: &LinFunction, object: Temp, obj_ty: &Type, f
 /// calling that fresh would have `rc_insert` free the map's own slot. `rc_insert` depends on this agreeing with codegen.
 pub(crate) fn index_instr_fresh(func: &LinFunction, object: Temp, obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
     use crate::lower::is_sealed_scalar_repr;
+    if func.borrows_record(object, key_ty, result_ty) {
+        return false;
+    }
     // The receiver's static type may be narrowed from `R | Null` while its value stays the raw nullable
     // record.
     if is_sealed_scalar_repr(obj_ty) {
@@ -1493,7 +1496,6 @@ fn view_links(func: &LinFunction, cls: &mut Classes) -> (Vec<(Temp, Temp)>, Hash
             Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, obj_ty, field) && !tagged_open_object_field_read(obj_ty, field, result_ty) && !crate::rc_insert::sum_read_out_of_non_sum(result_ty, obj_ty, field) => views.push((*dst, *object)),
             Instruction::SealedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } if is_tracked_temp(func, *dst) && !crate::rc_insert::sum_read_out_of_non_sum(result_ty, arr_ty, field) => views.push((*dst, *array)),
             Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } if is_tracked_temp(func, *dst) && !index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => views.push((*dst, *object)),
-            Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::RecordElem, args, .. } if is_tracked_temp(func, *dst) => views.push((*dst, args[0])),
             Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } => {
                 made.insert(cls.find(*dst));
             }
@@ -2226,6 +2228,7 @@ pub(crate) mod tests {
             tco_exact_slots: Vec::new(),
             consumed_global_slots: Vec::new(),
             alias_boxes: Default::default(),
+            borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
         }

@@ -165,7 +165,6 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         FlatArraySetLen => IntrinsicConv::new(vec![Inout, Own], Own),
         FlatArrayIsPacked(_) | ArrayIsRecords | ArrayHoldsRecordPointers => IntrinsicConv::new(vec![Borrow], Own),
         FlatArrayGetChecked(_) => IntrinsicConv::new(vec![Borrow, Own], Own),
-        RecordElem => IntrinsicConv::new(vec![Borrow, Borrow], Borrow),
         CheckIndex => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // The runtime copy retains every element it takes; the operand is only read.
         ListCopy => IntrinsicConv::new(vec![Borrow, Own, Own], Own),
@@ -1133,6 +1132,7 @@ mod tests {
             tco_exact_slots: Vec::new(),
             consumed_global_slots: Vec::new(),
             alias_boxes: Default::default(),
+            borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
         }

@@ -191,6 +191,13 @@ fn version_over_record_pointers(
     if inlined.is_none() {
         bare_fn_call_target(&args[callback], builder, ctx)?;
     }
+    // A callback that only reads scalar fields of its record already reads them in place.
+    let element = usize::from(name == "lin_reduce");
+    if stages.is_empty() && matches!(name, "lin_for" | "lin_map" | "lin_reduce")
+        && inlined.as_ref().is_some_and(|(params, body)| params.get(element).is_some_and(|p| elem_view_eligible(p.slot, body, ctx)))
+    {
+        return None;
+    }
     if terminal_effects(&args[callback], &extra_args(name, args), builder, ctx).writes_lists() {
         return None;
     }
