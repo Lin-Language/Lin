@@ -3023,6 +3023,12 @@ impl<'ctx> Codegen<'ctx> {
                     let disc_key = Self::sum_type_discriminant(sum_ty).unwrap_or_default();
                     if variant_fields.contains_key(field) && field != disc_key {
                         let payload = Self::sumnode_variant_payload_fields(variant_fields, &disc_key);
+                        let canon = Type::sum_canon(sum_ty);
+                        let is_child = Self::sum_recursive_self_name(&canon)
+                            .is_some_and(|n| Self::is_sum_recursive_child(&payload[field], &n));
+                        if is_child {
+                            return self.sumnode_child_load(obj, field, &payload);
+                        }
                         return self.sumnode_field_get(obj, field, &payload, result_ty);
                     }
                 }

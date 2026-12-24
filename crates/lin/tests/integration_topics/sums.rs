@@ -13297,3 +13297,170 @@ print("${f("ab", true)}")
     let body = ir_function(&ir, "f");
     assert!(!body.contains("lin_box_str"), "the joined value is boxed on the heap:\n{body}");
 }
+
+#[test]
+fn test_a_narrowed_read_of_a_field_the_other_variant_holds_as_another_type() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "t": "p", "g": String }
+type Q = { "t": "q", "g": Int32 }
+val f = (u: P | Q): Null =>
+  if !(u is Q) then
+    return null
+  print("q")
+  val g: Int32 = u["g"]
+  print(toString(g))
+  return null
+val h = (u: P | Q): Null =>
+  if !(u is P) then
+    return null
+  print("p")
+  print(u["g"])
+  return null
+f({ "t": "q", "g": 7 })
+f({ "t": "p", "g": "s" })
+h({ "t": "q", "g": 7 })
+h({ "t": "p", "g": "s" })
+"#);
+    assert_eq!(out, ["q", "7", "p", "s"]);
+}
+
+#[test]
+fn test_a_narrowed_read_whose_type_no_other_variant_field_converts_to() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type S = { "t": "s", "f": Int32, "k": S[] }
+type F = { "h": Boolean }
+type Q = { "t": "q", "f": F }
+val chained = (u: S | Q): Null =>
+  if u is Q then
+    val h: Boolean = u["f"]["h"]
+    print(toString(h))
+  return null
+type P = { "t": "p", "g": F | Null }
+type M = { "t": "m", "g": { String: Int32 } }
+val mapped = (u: P | M): Null =>
+  if u is M then
+    val g: { String: Int32 } = u["g"]
+    print(toString(g))
+  return null
+chained({ "t": "q", "f": { "h": true } })
+chained({ "t": "s", "f": 1, "k": [] })
+mapped({ "t": "m", "g": { "z": 1 } })
+mapped({ "t": "p", "g": { "h": false } })
+mapped({ "t": "p", "g": null })
+"#);
+    assert_eq!(out, ["true", "{\"z\": 1}"]);
+}
+
+#[test]
+fn test_a_nested_read_after_narrowing_past_a_variant_with_another_record_in_the_field() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type N1 = { "t": "p", "g": { "h": Int32 } | Null }
+type N3 = { "t": "q", "g": { "f": Int32 } }
+val f = (u: N1 | N3): Null =>
+  if u is N3 then
+    print(toString(u["g"]["f"]))
+  return null
+f({ "t": "q", "g": { "f": 7 } })
+f({ "t": "p", "g": null })
+f({ "t": "p", "g": { "h": 1 } })
+"#);
+    assert_eq!(out, ["7"]);
+}
+
+#[test]
+fn test_recursive_reads_of_a_sum_narrowed_by_early_returns() {
+    let out = run(r#"import { print } from "std/io"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "left": Tree | Null, "right": Tree | Null }
+type Tree = Leaf | Node
+val count = (t: Tree | Null): Int32 =>
+  if t is Node then
+    return 100 + count(t["left"]) + count(t["right"])
+  if t is Leaf then
+    return t["n"]
+  return 1
+val tree = (d: Int32): Tree | Null =>
+  if d == 0 then null
+  else if d % 2 == 0 then { "type": "leaf", "n": d }
+  else { "type": "node", "left": tree(d - 1), "right": tree(d - 2 + d % 2) }
+print("${count(tree(3))}")
+"#);
+    assert_eq!(out, ["104"]);
+}
+
+#[test]
+fn test_a_nullable_sum_narrowed_to_one_variant_or_null() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "left": Tree | Null, "right": Tree | Null }
+type Tree = Leaf | Node
+val value = (l: Leaf | Null): Int32 => if l is Leaf then l["n"] else 1
+val passed = (t: Tree | Null): Int32 =>
+  if t is Node then
+    return 100
+  return value(t)
+val bound = (t: Tree | Null): Null =>
+  if t is Node then
+    return null
+  val w: Leaf | Null = t
+  print(toString(w))
+  return null
+val leaf: Tree | Null = { "type": "leaf", "n": 4 }
+val nothing: Tree | Null = null
+print(toString(passed(leaf)))
+print(toString(passed(nothing)))
+bound(leaf)
+bound(nothing)
+"#);
+    assert_eq!(out, ["4", "1", "{\"type\": \"leaf\", \"n\": 4}", "null"]);
+}
+
+#[test]
+fn test_nested_type_tests_on_a_nullable_recursive_sum() {
+    let out = run(r#"import { print } from "std/io"
+type Q = { "t": "q" }
+type N = { "t": "p", "k": UN | Null, "n": Int32 }
+type UN = N | Q
+val see = (x: UN | Null): String =>
+  if x != null && x is N then
+    val k = x["k"]
+    if k != null && k is N then
+      return "${x["n"]}/${k["n"]}"
+    return "${x["n"]}"
+  return "-"
+val a: N = { "t": "p", "k": null, "n": 5 }
+val b: N = { "t": "p", "k": a, "n": 7 }
+print(see(b))
+print(see(a))
+print(see(null))
+"#);
+    assert_eq!(out, ["7/5", "5", "-"]);
+}
+
+#[test]
+fn test_variant_tests_in_either_order_after_early_returns() {
+    let program = |first: &str, extra: &str, rest: &str| {
+        let leaf = "  if t is Leaf then\n    return t[\"n\"]\n";
+        let node = "  if t is Node then\n    return 100 + f(t[\"left\"])\n";
+        let (a, b) = if first == "Leaf" { (leaf, node) } else { (node, leaf) };
+        format!(
+            r#"import {{ print }} from "std/io"
+type Leaf = {{ "type": "leaf", "n": Int32 }}
+type Node = {{ "type": "node", "left": Tree | {extra} }}
+type Tree = Leaf | Node
+val f = (t: Tree | {extra}): Int32 =>
+{a}{b}  return 1
+print("${{f({{ "type": "node", "left": {{ "type": "leaf", "n": 3 }} }})}}")
+print("${{f({rest})}}")
+"#
+        )
+    };
+    for first in ["Leaf", "Node"] {
+        assert_eq!(run(&program(first, "Null", "null")), ["103", "1"], "{first} first");
+        assert_eq!(run(&program(first, "Int32", "9")), ["103", "1"], "{first} first, Int32");
+    }
+}
