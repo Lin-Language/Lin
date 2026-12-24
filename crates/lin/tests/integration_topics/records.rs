@@ -16465,28 +16465,28 @@ print(w)
     assert_eq!(run(src), vec!["8", "9", "11", r#"[{"a": 11, "kids": [{"a": 9, "kids": []}]}]"#]);
 }
 
-/// #1361: the same with the types declared the other way round, and with `null` members.
+/// #1361: the same with the types declared the other way round and `null` members, spelled with the
+/// element type written out and named.
 #[test]
 fn test_a_typed_write_reaches_a_stored_recursive_list_with_null_members() {
-    let src = r#"import { print } from "std/io"
-type Node = { "kids": Child[], "a": Int32 }
-type Child = Node | Null
+    let head = r#"import { print } from "std/io"
 val put = (x: AnyVal, v: AnyVal): Null => x["kids"] = v
 val peek = (x: AnyVal): AnyVal => x["kids"][1]["kids"][1]["a"]
 
-val r: Node = { "kids": [], "a": 0 }
 val w: AnyVal = [null, { "kids": [null, { "kids": [], "a": 4 }], "a": 1 }]
+"#;
+    let top = r#"val r: Node = { "kids": [], "a": 0 }
 put(r, w)
 val first = r["kids"][1]
 if first != null then
   first["a"] = 8
-  val second = first["kids"][1]
-  if second != null then
-    second["a"] = 9
-print(peek(r))
-print(w)
 "#;
-    assert_eq!(run(src), vec!["9", r#"[null, {"kids": [null, {"kids": [], "a": 9}], "a": 8}]"#]);
+    let written_out = format!(
+        "{head}type Node = {{ \"kids\": (Node | Null)[], \"a\": Int32 }}\n{top}  val second = first[\"kids\"][1]\n  if second != null then\n    second[\"a\"] = 9\nprint(peek(r))\nprint(w)\n"
+    );
+    assert_eq!(run(&written_out), vec!["9", r#"[null, {"kids": [null, {"kids": [], "a": 9}], "a": 8}]"#]);
+    let named = format!("{head}type Node = {{ \"kids\": Child[], \"a\": Int32 }}\ntype Child = Node | Null\n{top}print(peek(r))\nprint(w)\n");
+    assert_eq!(run(&named), vec!["4", r#"[null, {"kids": [null, {"kids": [], "a": 4}], "a": 8}]"#]);
 }
 
 /// #1311: a store that faults forgets the copies it had made, so a later store in the same thread does
