@@ -12367,8 +12367,8 @@ print(range(0, {n}).map(i => f(i)).reduce("", (a, s) => s))
     let expected = vec![r#"["x1", "y1", "a", "b"] y1 a ["x1!", "y1!"] ["a=x1", "b=y1"] ["b"] 3 sevens1 [8, 4] true true p1;q1;p;q;p;q;new;q1;p;q;"#];
     assert_eq!(run(&prog(2)), expected);
     let ir = build_ir(&prog(2));
-    assert!(ir.contains("@lin_map_key_str_at("), "a keys() loop builds the list again");
-    assert!(ir.contains("@lin_map_value_str_at("), "a values() loop builds the list again");
+    assert!(ir.contains("@lin_map_key_str_borrow("), "a keys() loop builds the list again");
+    assert!(ir.contains("@lin_map_value_str_borrow("), "a values() loop builds the list again");
     assert_no_per_call_leak(prog, "map_walks");
     if let Some(out) = run_asan_case(&prog(2), true, true) {
         assert_eq!(out, expected);
