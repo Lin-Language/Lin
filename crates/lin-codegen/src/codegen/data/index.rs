@@ -306,6 +306,24 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
+    /// Whether no value of type `ty` is null.
+    fn excludes_null(ty: &Type) -> bool {
+        match ty {
+            Type::Union(members) => members.iter().all(Self::excludes_null),
+            Type::Null | Type::Named(_) | Type::TypeVar(_) => false,
+            _ => true,
+        }
+    }
+
+    /// Fault where a read by key found no field and its type has no `null` to give: the key's literal
+    /// type names only fields, so the value was written through an `AnyVal`.
+    fn fault_unless_null_fits(&mut self, result_ty: &Type) {
+        if Self::excludes_null(result_ty) {
+            let message = self.compile_string_lit("Runtime error: the key is not of its type: the record has no such field");
+            self.builder.call(self.rt.type_fault, &[message.into()], "");
+        }
+    }
+
     pub(crate) fn compile_ir_index(&mut self, obj: BasicValueEnum<'ctx>, key: BasicValueEnum<'ctx>, obj_ty: &Type, key_ty: &Type, result_ty: &Type, obj_repr: &lin_ir::repr::Repr, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         if !obj.is_pointer_value() {
@@ -1006,6 +1024,7 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.conditional_branch(oob, oob_b, ok_b);
                         // OOB → null (safe-bracket §6.1).
                         self.builder.position_at_end(oob_b);
+                        self.fault_unless_null_fits(result_ty);
                         let null_v = ptr_ty.const_null();
                         self.builder.unconditional_branch(mrg_b);
                         let oob_exit = self.builder.get_insert_block().unwrap();
@@ -1028,8 +1047,6 @@ impl<'ctx> Codegen<'ctx> {
                         self.builder.position_at_end(mrg_b);
                         // Scalar result (Bool/int): phi between 0 (OOB sentinel) and the loaded value.
                         // Heap/pointer result: phi between null and coerced pointer.
-                        // The type system (integer-literal-union key in a closed range) ensures
-                        // OOB never fires in valid programs; the zero/null is a safe fallback.
                         if coerced.is_int_value() {
                             let int_ty = coerced.into_int_value().get_type();
                             let zero_v = int_ty.const_zero();
@@ -1072,6 +1089,18 @@ impl<'ctx> Codegen<'ctx> {
                 // record, not copied.
                 let get_fn = self.get_or_declare_fn("lin_record_get_field", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let owned = self.builder.call(get_fn, &[obj.into(), key_str.into()], "sealed_dynk_get").try_as_basic_value().unwrap_basic();
+                if Self::excludes_null(result_ty) {
+                    let missing = self.builder.ptr_to_int(owned.into_pointer_value(), self.context.i64_type(), "sealed_dynk_p");
+                    let missing = self.builder.int_compare(IntPredicate::EQ, missing, self.context.i64_type().const_zero(), "sealed_dynk_missing");
+                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                    let miss_b = self.context.append_basic_block(llvm_fn, "sealed_dynk_miss");
+                    let found_b = self.context.append_basic_block(llvm_fn, "sealed_dynk_found");
+                    self.builder.conditional_branch(missing, miss_b, found_b);
+                    self.builder.position_at_end(miss_b);
+                    self.fault_unless_null_fits(result_ty);
+                    self.builder.unconditional_branch(found_b);
+                    self.builder.position_at_end(found_b);
+                }
                 // Release the temporary int-to-string result if we created one.
                 if int_key_str_to_release {
                     self.builder.call(self.rt.string_release, &[key_str.into()], "");

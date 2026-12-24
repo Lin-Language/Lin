@@ -15818,3 +15818,22 @@ print(f())
         ["6 c200", "c300 [\"t300\"]", "c5 [\"t5\"]", "c7 [\"t7\"]", "c7", "other c8", "[\"c8\"]", "c10"]
     );
 }
+
+#[test]
+fn test_a_key_outside_its_literal_type_faults_where_the_record_has_no_null_to_give() {
+    for (record, key, bad) in [
+        (r#"{ "a": Int64, "b": Int64 }"#, r#""a" | "b""#, r#""z""#),
+        (r#"{ "a": String, "b": String }"#, r#""a" | "b""#, r#""z""#),
+        (r#"{ "0": String, "1": String }"#, "0 | 1", "9"),
+        (r#"{ "0": Int64, "1": Int64 }"#, "0 | 1", "-1"),
+    ] {
+        let number = !key.starts_with('"');
+        let (first, value) = (if number { "0" } else { r#""a""# }, if record.contains("Int64") { "1" } else { r#""x""# });
+        let names = if number { [r#""0""#, r#""1""#] } else { [r#""a""#, r#""b""#] };
+        let err = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\ntype U = {key}\ntype M = {record}\ntype D = {{ \"k\": U }}\nval m: M = {{ {}: {value}, {}: {value} }}\nval d: D = {{ \"k\": {first} }}\nval any = (v: AnyVal): AnyVal => v\nany(d)[\"k\"] = {bad}\nprint(m[d[\"k\"]])\n",
+            names[0], names[1]
+        ));
+        assert!(err.contains("the key is not of its type"), "{record} {key}: {err}");
+    }
+}
