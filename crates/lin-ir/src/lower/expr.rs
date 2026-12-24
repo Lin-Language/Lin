@@ -1748,6 +1748,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 Some(re) => (lower_expr(re, builder, ctx), re.ty()),
                 None => (lower_expr(expr, builder, ctx), from.clone()),
             };
+            let src = super::coerce::copy_map_record(src, &from_ty, to, builder);
             let dst = builder.alloc_temp(to.clone());
             builder.emit(Instruction::Coerce {
                 dst,
@@ -1998,6 +1999,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let target = match ty {
                             Type::Object { fields, .. } => fields.get(k),
                             _ => None,
+                        };
+                        let t = match target {
+                            Some(field_ty) => super::coerce::copy_map_record(t, &vty, field_ty, builder),
+                            None => t,
                         };
                         let t = coerce_tuple_field_to_flat(t, &vty, target, builder);
                         let slot = match ty {
