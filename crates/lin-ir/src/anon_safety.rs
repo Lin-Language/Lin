@@ -311,7 +311,13 @@ pub fn may_hold_wider(origin: &Type, declared: &Type) -> bool {
     if Type::sum_type_eligible(&unfolded(origin)) {
         return false;
     }
-    let declared = unfolded(declared);
+    let declared = unfolded(&non_null(declared));
+    // A union holding the whole of the narrower one, as `T | E` holds `T`, holds its value as it is.
+    if let Type::Union(ds) = &declared {
+        if ds.iter().map(unfolded).all(|d| ms.iter().map(unfolded).any(|m| same_shape(&m, &d))) {
+            return true;
+        }
+    }
     may_hold_sum_node(ms, &declared)
         || ms.iter().map(unfolded).any(|m| matches!(m, Type::Object { name: None, .. }) && same_shape(&m, &declared))
 }
@@ -331,6 +337,11 @@ fn leaves_box_as_copy(f: &Type, t: &Type) -> bool {
     }
     let Type::Union(ms) = f else { return false };
     let Type::Object { fields: tf, .. } = t else { return false };
+    // A recursive union type holds each variant as that variant exactly, whichever of the two was
+    // declared first.
+    if Type::sum_recursive_self_name(&unfolded(&non_null(f))).is_some() && ms.iter().any(|m| same_shape(&unfolded(m), t)) {
+        return false;
+    }
     may_hold_sum_node(ms, t) || ms.iter().map(|raw| (matches!(raw, Type::Named(_)), unfolded(raw))).any(|(by_name, m)| match &m {
         // An inline record member holds the caller's own record, which may be wider. A member naming
         // a record type is a record type, however its written-out form is labelled.

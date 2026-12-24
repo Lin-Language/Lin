@@ -13793,3 +13793,143 @@ if g is R then
     );
     run_asan_case(src, true, true);
 }
+
+/// A recursive sum whose variant has a literal-union field is held boxed, by the checks as by
+/// lowering, so a write to its records arrives and is not refused (#1330).
+#[test]
+fn test_a_recursive_sum_with_a_literal_union_field_is_shared() {
+    for (field, first, second) in [(r#"1 | 2"#, "1", "2"), (r#""x" | "y""#, r#""x""#, r#""y""#)] {
+        let head = format!(
+            r#"import {{ print }} from "std/io"
+type L = {{ "type": "l", "n": Int32 }}
+type R = {{ "type": "r", "u": {field}, "next": T | Null }}
+type T = L | R
+val h: T = {{ "type": "r", "u": {first}, "next": null }}
+"#
+        );
+        let written = format!(r#"{{"type": "r", "u": {second}, "next": null}}"#);
+        let stored = format!(
+            r#"{head}val g = h
+match g
+  is R =>
+    val e: R[] = [{{ "type": "r", "u": {first}, "next": null }}]
+    e[0] = g
+    e[0]["u"] = {second}
+  else => null
+print(h)
+"#
+        );
+        assert_eq!(run(&stored), [written.clone()]);
+        let narrowed = format!(
+            r#"{head}val g: T | Null = h
+if g is L then
+  print("l")
+else
+  g["u"] = {second}
+print(h)
+"#
+        );
+        let (ok, out) = check_source(&narrowed);
+        assert!(ok, "{out}");
+        assert_eq!(run(&narrowed), [written]);
+        run_asan_case(&narrowed, true, true);
+    }
+}
+
+/// A packed node bound from a name narrowed to a nullable variant was read as a box and crashed
+/// (#1334).
+#[test]
+fn test_a_nullable_variant_narrowed_from_a_packed_sum_is_bound_and_tested() {
+    for (sum_first, recursive) in [(true, false), (false, false), (true, true), (false, true)] {
+        let sum = "type T = L | R";
+        let (next, lit) = if recursive { (r#", "next": T | Null"#, r#", "next": null"#) } else { ("", "") };
+        let variant = format!(r#"type R = {{ "type": "r", "u": Int32{next} }}"#);
+        let (first, second) = if sum_first { (sum, variant.as_str()) } else { (variant.as_str(), sum) };
+        let written = format!(r#"{{"type": "r", "u": 2{lit}}}"#);
+        let untouched = format!(r#"{{"type": "r", "u": 1{lit}}}"#);
+        for test in ["g is L || g == null", "g == null || g is L"] {
+            for in_match in [false, true] {
+                let body = |pad: &str| {
+                    format!(
+                        "val e: T | Null = g\n{pad}if e is R then\n{pad}  e[\"u\"] = 2\n{pad}print(e)\n"
+                    )
+                };
+                let narrow = if in_match {
+                    format!(
+                        "match g\n  is L => print(\"l\")\n  is Null => print(\"null\")\n  else =>\n    {}",
+                        body("    ")
+                    )
+                } else {
+                    format!("if {test} then\n  print(\"l\")\nelse\n  {}", body("  "))
+                };
+                let src = format!(
+                    r#"import {{ print }} from "std/io"
+type L = {{ "type": "l", "n": Int32 }}
+{first}
+{second}
+val h: T = {{ "type": "r", "u": 1{lit} }}
+val g: T | Null = h
+{narrow}print(h)
+"#
+                );
+                // A `match` arm reads a copy of a packed node. A recursive sum declared before
+                // its variant is boxed, so there the write arrives.
+                let kept = if in_match && !(sum_first && recursive) { &untouched } else { &written };
+                assert_eq!(run(&src), [written.clone(), kept.clone()], "{src}");
+                run_asan_case(&src, true, true);
+            }
+        }
+    }
+}
+
+/// A union holding the whole of a sum, as `T | E` holds `T`, holds its node as it is.
+#[test]
+fn test_a_sum_narrowed_out_of_a_wider_union_is_not_refused() {
+    let src = r#"import { print } from "std/io"
+type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "l": S | Null }
+type TA = { "k": "a", "v": Int32 | String }
+type TB = { "k": "b", "l": T | Null }
+type S = A | B
+type T = TA | TB
+val leaf: S = { "k": "a", "v": 5 }
+val make = (): T | Error => leaf
+val r = make()
+if r is Error then print("err")
+else
+  val w: T = r
+  if w is TA then
+    w["v"] = "text"
+  if w is TA then print(w["v"])
+if leaf is A then print("leaf ${leaf["v"] + 1}")
+"#;
+    assert_eq!(run(src), ["text", "leaf 6"]);
+    run_asan_case(src, true, true);
+}
+
+#[test]
+fn test_writing_a_variant_narrowed_from_a_boxed_recursive_sum_is_not_warned_about() {
+    let l = r#"type L = { "type": "l", "n": Int32 }"#;
+    let t = "type T = L | R";
+    let r = r#"type R = { "type": "r", "u": 1 | 2, "next": T | Null }"#;
+    for (first, second) in [(t, r), (r, t)] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ for }} from "std/iter"
+{l}
+{first}
+{second}
+val h: T = {{ "type": "r", "u": 1, "next": null }}
+val g = h
+if g is R then
+  [g].for(x =>
+    x["u"] = 2
+  )
+print(h)
+"#
+        );
+        let (ok, out) = check_source(&src);
+        assert!(ok && !out.contains("may go to a copy"), "{src}\n{out}");
+        assert_eq!(run(&src), [r#"{"type": "r", "u": 2, "next": null}"#], "{src}");
+    }
+}

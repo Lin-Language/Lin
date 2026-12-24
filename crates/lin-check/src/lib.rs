@@ -2,6 +2,7 @@ pub mod checker;
 pub mod classify;
 pub mod compat;
 pub mod env;
+pub mod erase;
 pub mod exhaustiveness;
 pub mod lambda_set_stats;
 pub mod program_check;
