@@ -77,7 +77,7 @@ fn index_expr<'a>(e: &'a TypedExpr, ix: &mut ModIndex<'a>) {
         if !ix.converting_call {
             if let Type::Function { params, .. } = func.ty() {
                 let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_));
-                ix.converting_call = args.iter().zip(&params).any(|(a, p)| aggregate(p) && !p.contains_type_var() && a.ty() != *p);
+                ix.converting_call = args.iter().zip(&params).any(|(a, p)| aggregate(p) && !p.contains_type_var() && *a.ty_ref() != *p);
             }
         }
     }
@@ -423,7 +423,7 @@ impl<'a> Pass<'a> {
             })
             .collect();
         if found.len() > 1 {
-            found.retain(|f| f.ty().erase_lambda_sets() == want);
+            found.retain(|f| f.ty_ref().erase_lambda_sets() == want);
         }
         match found.as_slice() {
             [f] => Some(f),
@@ -448,7 +448,7 @@ impl<'a> Pass<'a> {
                     ..CopyUse::default()
                 }),
                 None => {
-                    let def = self.export_def(&path, &name, &func.ty())?;
+                    let def = self.export_def(&path, &name, &func.ty_ref())?;
                     self.copy_use_def(&path, def, idx, declared, caller)
                 }
             },
@@ -743,7 +743,7 @@ impl<'a> Pass<'a> {
     /// writes through the parameter: the write would land on the copy.
     fn check_copy_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
         let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::TypeVar(_) | Type::Function { .. });
-        if !aggregate(&arg.ty()) {
+        if !aggregate(&arg.ty_ref()) {
             return;
         }
         let callee = self.callee_name(key, func);
@@ -767,7 +767,7 @@ impl<'a> Pass<'a> {
         if let (Type::Function { params: all, .. }, TypedExpr::Call { args, .. }) = (func.ty(), self.current_call.borrow().unwrap_or(arg)) {
             for (p, a) in all.iter().zip(args) {
                 if !matches!(p, Type::Function { .. }) {
-                    bind_tvars(p, &a.ty(), &mut binds);
+                    bind_tvars(p, &a.ty_ref(), &mut binds);
                 }
             }
         }
@@ -1099,7 +1099,7 @@ impl<'a> Pass<'a> {
                         if let Some((_, keeps)) = crate::stdlib_effects::lookup(&path, &name) {
                             let kept = keeps.iter().any(|i| args.get(*i).is_some_and(|a| is_param(a, param.slot)));
                             let into_param = args.iter().any(|a| owner.iter().any(|o| o.slot != param.slot && is_param(a, o.slot)));
-                            if kept && into_param && !args.iter().any(|a| holds(&a.ty(), &param.ty)) {
+                            if kept && into_param && !args.iter().any(|a| holds(&a.ty_ref(), &param.ty)) {
                                 *found = Some(format!("'{}'", name));
                             }
                         }
@@ -1173,14 +1173,14 @@ impl<'a> Pass<'a> {
         if let TypedExpr::Call { func, args, .. } = e {
             self.check_stored_params(key, ix, func, args, out);
             if let Type::Function { params, .. } = func.ty() {
-                if args.iter().any(|a| matches!(a.ty(), Type::Function { .. })) {
+                if args.iter().any(|a| matches!(*a.ty_ref(), Type::Function { .. })) {
                     *self.current_call.borrow_mut() = Some(e);
                 } else {
                     *self.current_call.borrow_mut() = None;
                 }
                 for (i, a) in args.iter().enumerate() {
                     if let Some(p) = params.get(i) {
-                        if !matches!(a.ty(), Type::Function { .. }) {
+                        if !matches!(*a.ty_ref(), Type::Function { .. }) {
                             self.check_binding(key, ix, a, p, 0, out);
                         }
                         let wide = widened_by_sibling(&params, args, i);
@@ -1571,7 +1571,7 @@ fn widened_by_sibling(params: &[Type], args: &[TypedExpr], idx: usize) -> Option
             return None;
         }
         // An argument already converted from `AnyVal` to the parameter's type has been checked.
-        let dynamic_arg = a.ty().is_any_val();
+        let dynamic_arg = a.ty_ref().is_any_val();
         let a = strip_coerce(a);
         let ty = a.ty();
         let (value, bare) = match p {

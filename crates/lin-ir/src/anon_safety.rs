@@ -733,7 +733,7 @@ impl Walker<'_> {
     /// The kind of `value` once it sits in a slot of type `slot`: a union may have to copy it.
     fn enters(&self, value: &TypedExpr, slot: Option<&Type>, k: Kind) -> Kind {
         match slot {
-            Some(slot) if self.decl.is_some() && matches!(k, Kind::Plain) && copied_into_choice(value, &value.ty(), slot) => {
+            Some(slot) if self.decl.is_some() && matches!(k, Kind::Plain) && copied_into_choice(value, &value.ty_ref(), slot) => {
                 Kind::Copied(slot.clone(), value.ty(), String::new())
             }
             _ => k,
@@ -1052,7 +1052,7 @@ impl Walker<'_> {
         let k = self.eval_inner(e);
         // A write through a narrowing of a boxed value reads the stored value at the dynamic type, and a
         // generic function hands a copy on at its type parameter.
-        let k = if matches!(k, Kind::Copied(..)) && (e.ty().is_any_val() || matches!(e.ty(), Type::TypeVar(_))) { k } else { Self::norm(k, &e.ty()) };
+        let k = if matches!(k, Kind::Copied(..)) && (e.ty_ref().is_any_val() || matches!(*e.ty_ref(), Type::TypeVar(_))) { k } else { Self::norm(k, &e.ty_ref()) };
         match (&k, e.ty()) {
             (Kind::View(..), Type::TypeVar(id)) if lin_check::compat::record_bound(id).is_some() => Kind::AtT(Box::new(k)),
             _ => k,
@@ -1102,15 +1102,15 @@ impl Walker<'_> {
                 let ko = strip_t(self.eval(object));
                 // A literal built in this function is not caller data, so assigning one of its slots is no write through a parameter.
                 // Nor is storing into an array or map the function did not obtain from stored or read data.
-                let stores_into_container = matches!(object.ty(), Type::Map { .. } | Type::Array(_))
+                let stores_into_container = matches!(*object.ty_ref(), Type::Map { .. } | Type::Array(_))
                     && matches!(object.as_ref(), TypedExpr::LocalGet { slot, .. } if !self.may_alias.contains(slot));
                 self.any_index_set |= !matches!(ko, Kind::Cell(_) | Kind::Elems(_)) && !stores_into_container;
                 let kk = self.eval(key);
                 self.escape(&kk);
                 let kv = self.eval(value);
-                let slot = match (unfolded(&object.ty()), key.as_ref()) {
+                let slot = match (unfolded(&object.ty_ref()), key.as_ref()) {
                     (Type::FixedArray(positions), TypedExpr::IntLit(i, ..)) => usize::try_from(*i).ok().and_then(|i| positions.get(i).cloned()),
-                    _ => element_type(&object.ty()),
+                    _ => element_type(&object.ty_ref()),
                 };
                 let kv = self.enters(value, slot.as_ref(), kv);
                 self.escape(&kv);
@@ -1177,7 +1177,7 @@ impl Walker<'_> {
                                 inner = expr;
                             }
                             let named = matches!(inner, TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. });
-                            if named && conversion_copies(&inner.ty(), p) { Kind::Copied(p.clone(), inner.ty(), String::new()) } else { k }
+                            if named && conversion_copies(&inner.ty_ref(), p) { Kind::Copied(p.clone(), inner.ty(), String::new()) } else { k }
                         }
                         _ => k,
                     };
@@ -1214,7 +1214,7 @@ impl Walker<'_> {
                         if !writes.contains(&i) {
                             if keeps.contains(&i) {
                                 if let Some(into) = writes.first().and_then(|&w| args.get(w)) {
-                                    let k = self.enters(a, element_type(&into.ty()).as_ref(), k.clone());
+                                    let k = self.enters(a, element_type(&into.ty_ref()).as_ref(), k.clone());
                                     if let Kind::Copied(..) = k {
                                         self.holds(into, &k);
                                     }
@@ -1460,7 +1460,7 @@ impl Walker<'_> {
                     }
                 };
                 // A record's own field holds the record it is given; only a map may store a copy.
-                let slot = match unfolded(&e.ty()) {
+                let slot = match unfolded(&e.ty_ref()) {
                     Type::Map { value, .. } => Some(*value),
                     _ => None,
                 };
