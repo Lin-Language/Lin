@@ -1839,6 +1839,7 @@ impl<'ctx> Codegen<'ctx> {
             let interp_scalar = intrinsics::interp_scalar_parts(func);
             let string_appends = string_append::plans(func, &interp_scalar);
             let spread_reuses = spread_reuse::plans(func);
+            let fresh = Self::fresh_containers(func);
             // Temps rebound to a moved string for the rest of its block, with their old values.
             let mut moved_strings: Vec<(lir::Temp, BasicValueEnum<'ctx>)> = Vec::new();
             // Get-set fusion (getset_map_fuse pass): for each fused Index, stores the raw slot
@@ -2145,6 +2146,7 @@ impl<'ctx> Codegen<'ctx> {
                     if !copy_phis_pending.is_empty() && !matches!(instr, Instruction::Phi { .. }) {
                         self.copy_phis_arrive(func, &mut copy_phis_pending, &copy_stage, &temp_map);
                     }
+                    self.stamp_dynamic_stores(instr, &fresh, &func.temp_types, &temp_map);
                     match instr {
                         Instruction::Const { dst, val } => {
                             let llvm_val = match val {
@@ -4931,7 +4933,11 @@ impl<'ctx> Codegen<'ctx> {
                                 }
                                 // Only a value entering a union is boxed; one already in a union keeps its box.
                                 if self.scratch_temps.contains(dst) && !matches!(from_ty, Type::Null | Type::Union(_)) && !from_ty.is_any_val() {
-                                    temp_map.insert(*dst, self.build_tagged_val_alloca(&sv, from_ty).into());
+                                    let boxed = self.build_tagged_val_alloca(&sv, from_ty).into();
+                                    if Self::is_union_type(to_ty) {
+                                        self.emit_shape_stamp(boxed, from_ty);
+                                    }
+                                    temp_map.insert(*dst, boxed);
                                     continue;
                                 }
                                 let mut sv = sv;

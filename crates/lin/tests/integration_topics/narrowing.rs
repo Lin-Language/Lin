@@ -2053,3 +2053,85 @@ pass(back(s))
     ));
     assert_eq!(out, vec!["b"; 11]);
 }
+
+/// A program that puts `xs`, a `String[]`, behind `AnyVal` by `body`, then writes through `place`.
+fn write_through_anyval(body: &str, place: &str, write: &str) -> String {
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ push, insertAt, length }} from "std/array"
+import {{ map }} from "std/iter"
+type L = AnyVal[]
+type M = {{ String: AnyVal }}
+val xs: String[] = ["a", "b"]
+{body}
+val v = {place}
+match v
+  is L => {write}
+  else => print("no match")
+print("${{v}} ${{xs}}")
+"#
+    )
+}
+
+const FIELD_L: &str = "match o\n  is M => o[\"l\"]\n  else => null";
+
+#[test]
+fn test_a_string_list_behind_anyval_refuses_another_value() {
+    let routes: &[(&str, &str)] = &[
+        ("val a: AnyVal = xs", "a"),
+        ("val box: { \"v\": AnyVal } = { \"v\": xs }", "box[\"v\"]"),
+        ("val box: { \"v\": AnyVal } = { \"v\": 0 }\nbox[\"v\"] = xs", "box[\"v\"]"),
+        ("val o: AnyVal = { \"l\": xs }", FIELD_L),
+        ("val m: { String: AnyVal } = { \"l\": xs }", "m[\"l\"]"),
+        ("val m: { String: AnyVal } = {}\nm[\"l\"] = xs", "m[\"l\"]"),
+        ("val r = { \"l\": xs }\nval box: { String: AnyVal } = { ...r }", "box[\"l\"]"),
+        ("val w: AnyVal[] = [0]\nw[0] = xs", "w[0]"),
+        ("val w: AnyVal[] = [...[xs]]", "w[0]"),
+        ("val a: AnyVal = if length(xs) > 0 then xs else 1", "a"),
+        ("type R = { \"l\": String[] | Null }\nval r: R = { \"l\": xs }\nval o: AnyVal = r", FIELD_L),
+        (
+            "type A = { \"kind\": \"a\", \"l\": String[] }\ntype B = { \"kind\": \"b\", \"n\": Int32 }\nval s: A | B = if length(xs) > 0 then { \"kind\": \"a\", \"l\": xs } else { \"kind\": \"b\", \"n\": 1 }\nval o: AnyVal = s",
+            FIELD_L,
+        ),
+    ];
+    for (body, place) in routes {
+        let err = run_expecting_fault(&write_through_anyval(body, place, "v.push(1)"));
+        assert!(err.contains("is not of the list's element type"), "{body}: {err}");
+    }
+    for write in ["v[0] = 1", "v.insertAt(0, 1)"] {
+        let err = run_expecting_fault(&write_through_anyval("val box: { \"v\": AnyVal } = { \"v\": xs }", "box[\"v\"]", write));
+        assert!(err.contains("is not of the list's element type"), "{write}: {err}");
+    }
+}
+
+/// A literal written where it is stored has no `String[]` holder and takes any value.
+#[test]
+fn test_a_fresh_literal_behind_anyval_takes_any_value() {
+    let routes: &[(&str, &str)] = &[
+        ("val o: AnyVal = { \"l\": [\"a\"] }", FIELD_L),
+        ("val box: { \"v\": AnyVal } = { \"v\": [\"a\"] }", "box[\"v\"]"),
+        ("val m: { String: AnyVal } = { \"l\": [\"a\"] }", "m[\"l\"]"),
+        ("val w: AnyVal[] = []\nw.push([\"a\"])", "w[0]"),
+        ("val w: AnyVal[] = [...[[\"a\"]]]", "w[0]"),
+        ("val a: AnyVal = if length(xs) > 0 then [\"a\"] else 1", "a"),
+    ];
+    for (body, place) in routes {
+        assert_eq!(run(&write_through_anyval(body, place, "v.push(1)")), [r#"["a", 1] ["a", "b"]"#], "{body}");
+    }
+}
+
+#[test]
+fn test_a_typed_list_or_map_in_an_anyval_field_refuses_another_value() {
+    for (declared, init, narrowed, write, refused) in [
+        ("Boolean[]", "[true]", "L", "v.push(1)", "list"),
+        ("String[][]", "[[\"a\"]]", "L", "v.push(1)", "list"),
+        ("(String | Null)[]", "[\"a\", null]", "L", "v.push(1)", "list"),
+        ("{ String: String }", "{ \"a\": \"b\" }", "M", "v[\"a\"] = 1", "map"),
+    ] {
+        let source = write_through_anyval("val box: { \"v\": AnyVal } = { \"v\": xs }", "box[\"v\"]", write)
+            .replace("val xs: String[] = [\"a\", \"b\"]", &format!("val xs: {declared} = {init}"))
+            .replace("is L =>", &format!("is {narrowed} =>"));
+        let err = run_expecting_fault(&source);
+        assert!(err.contains(&format!("is not of the {refused}'s element type")), "{declared}: {err}");
+    }
+}
