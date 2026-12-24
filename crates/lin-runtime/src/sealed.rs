@@ -2143,7 +2143,10 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
     let slot = sealed.add(offset as usize);
     let null = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
     let given = if val.is_null() { &null } else { &*(val as *const crate::tagged::TaggedVal) };
-    let converted = match crate::shape::conform_row(named_desc, key_bytes, nkind, nested, given) {
+    let end = crate::decode::EndConversion;
+    let converted = crate::shape::conform_row(named_desc, key_bytes, nkind, nested, given);
+    drop(end);
+    let converted = match converted {
         Ok(converted) => converted,
         Err(crate::shape::Misfit::Value(detail) | crate::shape::Misfit::Field(_, detail)) => {
             crate::shape::Misfit::Field(String::from_utf8_lossy(key_bytes).into_owned(), detail).fault("record")

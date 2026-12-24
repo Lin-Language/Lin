@@ -16507,3 +16507,29 @@ print(length(rows))
     let per_call = (more - few) / 10;
     assert!(per_call < 100, "toJson of 400 records allocated {per_call} times");
 }
+
+/// #1311: a store that faults forgets the copies it had made, so a later store in the same thread does
+/// not get the copy of a value that has changed since.
+#[test]
+fn test_a_faulting_store_forgets_its_copies() {
+    let src = r#"import { print } from "std/io"
+import { expect, toBe, test, suite, report } from "std/test"
+type R = { "a": Int32, "kids": R[], "n": Int32 }
+val put = (x: AnyVal, v: AnyVal): Null => x[0] = v
+val peek = (x: AnyVal): AnyVal => x[0]["kids"][0]["a"]
+val m: R[] = [{ "a": 0, "kids": [], "n": 0 }]
+val child: AnyVal = { "a": 4.0, "kids": [], "n": 0 }
+val faulting = test("faults after converting the shared child", () =>
+  put(m, { "a": 1, "kids": [child], "n": "x" })
+  return [expect(1).toBe(1)])
+val after = test("stores the changed child", () =>
+  child["a"] = 5.0
+  put(m, { "a": 1, "kids": [child], "n": 0 })
+  print("read ${peek(m)}")
+  return [expect(1).toBe(1)])
+val failed = suite("stores", [faulting, after]).report()
+print("failed ${failed}")
+"#;
+    let out = run(src);
+    assert!(out.iter().any(|l| l == "read 5") && out.iter().any(|l| l == "failed 1"), "{out:?}");
+}
