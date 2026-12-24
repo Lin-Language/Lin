@@ -82,9 +82,6 @@ pub struct TypedModule {
     /// through a re-export or an imported function's signature (stage 3).
     #[serde(default)]
     pub decls: Vec<(String, Vec<String>, Type)>,
-    /// `(id, one-level body)` of the `decls` that have one (`TypeDecl::one_level`).
-    #[serde(default)]
-    pub one_level_decls: Vec<(String, Type)>,
     /// Whether the checker ran in the trusted-stdlib `lenient_json` mode. The monomorphizer merges
     /// generic argument bindings with the checker's compatibility rule (`compat::keep_established_binding`)
     /// and must evaluate it under the same flag.

@@ -117,7 +117,7 @@ fn test_copy_record_element_read_is_a_snapshot() {
     check(
         include_str!("../copy_records/element_snapshot.lin"),
         &["41", "1003", "1007", "-1", "7", "36"],
-        &[("describe", "Push | Jump | Halt")],
+        &[("describe", "{ \"op\": \"push\", \"arg\": Int64 } | { \"op\": \"jump\", \"target\": Int32 } | { \"op\": \"halt\" }")],
         &[],
     );
 }
@@ -143,7 +143,7 @@ fn test_copy_record_that_escapes_stays_a_reference() {
     check(
         include_str!("../copy_records/escapes_stay_references.lin"),
         &["3", "5", "{\"x\": 105, \"y\": 195}", "20196", "true", "300", "{\"a\": {\"x\": 101, \"y\": 199}, \"b\": {\"x\": 104, \"y\": 196}, \"w\": 5}"],
-        &[("manhattan", "P"), ("shift", "P"), ("len", "P")],
+        &[("manhattan", "P"), ("shift", "P"), ("len", "{ \"x\": Int32, \"y\": Int32 }")],
         &[("viaClosure", "P")],
     );
 }

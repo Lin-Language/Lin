@@ -129,7 +129,7 @@ impl Checker {
     }
 }
 
-pub(super) fn mentions(ty: &TypeExpr, is: &dyn Fn(&str) -> bool) -> bool {
+fn mentions(ty: &TypeExpr, is: &dyn Fn(&str) -> bool) -> bool {
     let any = |types: &[TypeExpr]| types.iter().any(|t| mentions(t, is));
     match ty {
         TypeExpr::Named(name, _) => is(name),
