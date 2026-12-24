@@ -48,7 +48,7 @@ pub extern "C" fn lin_alloc(size: usize) -> *mut u8 {
     }
     unsafe {
         let layout = std::alloc::Layout::from_size_align_unchecked(size, 8);
-        let ptr = std::alloc::alloc(layout);
+        let ptr = crate::alloc_object(layout);
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }

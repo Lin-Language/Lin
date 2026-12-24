@@ -247,7 +247,7 @@ pub extern "C" fn lin_sealed_alloc(size: usize, heap_desc: *const u8, named_desc
         // Zeroed so any unwritten padding/field/payload bytes (incl. heap-field ptr slots that codegen
         // has not yet stored) are deterministic NULL; the allocator zeroes small blocks inline and skips
         // fresh pages, which beats a separate out-of-line memset call.
-        let ptr = alloc_zeroed(layout);
+        let ptr = crate::alloc_object_zeroed(layout);
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
@@ -288,7 +288,7 @@ pub unsafe extern "C" fn lin_sealed_return(ptr: *mut u8) -> *mut u8 {
 pub extern "C" fn lin_obj_alloc(size: usize) -> *mut u8 {
     unsafe {
         let layout = record_layout(size);
-        let ptr = alloc(layout);
+        let ptr = crate::alloc_object(layout);
         if ptr.is_null() {
             std::alloc::handle_alloc_error(layout);
         }

@@ -441,6 +441,19 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(cont_bb);
     }
+    /// Release the last reference to a stack-resident record shell: its heap fields only, since there
+    /// is no count to test and nothing to free. `false` when `ty` needs the ordinary release.
+    pub(crate) fn release_shell_fields(&mut self, ptr: BasicValueEnum<'ctx>, ty: &Type) -> bool {
+        let Some(fields) = Type::sealed_fields(ty) else { return false };
+        if !ptr.is_pointer_value() || !lin_ir::dps::is_dps_record_type(ty) {
+            return false;
+        }
+        let Some(drop_fn) = self.sealed_shell_drop_fn(fields) else { return false };
+        let zero = self.context.i32_type().const_zero();
+        self.builder.call(drop_fn, &[ptr.into(), zero.into()], "");
+        true
+    }
+
     /// At-zero free of a block whose static type has no heap field. The block is freed directly only
     /// when `expected_desc` equals its header descriptor (NULL for a heap-free record, the type's
     /// SumDesc for a sum node); otherwise `fallback` finishes it by the runtime descriptor walk.
@@ -947,11 +960,28 @@ impl<'ctx> Codegen<'ctx> {
     /// below `MAX_DROP_DEPTH` and finish in the runtime's iterative path beyond it. A child whose
     /// layout is not statically resolved (a self-reference) is dispatched on its descriptor pointer.
     pub(crate) fn sealed_drop_fn(&mut self, fields: &indexmap::IndexMap<String, Type>) -> Option<FunctionValue<'ctx>> {
+        self.sealed_drop_fn_of(fields, false)
+    }
+
+    /// [`Self::sealed_drop_fn`] for a record whose storage is known to be a frame's shell: the field
+    /// releases alone. `None` for a self-referencing layout, whose recursion needs the whole drop.
+    fn sealed_shell_drop_fn(&mut self, fields: &indexmap::IndexMap<String, Type>) -> Option<FunctionValue<'ctx>> {
+        let self_referencing = Self::sealed_heap_slots(fields)
+            .iter()
+            .any(|(_, slot, fty)| *slot == FieldSlot::Ptr(PtrSlot::Sealed) && Self::sealed_child_fields(fty).is_none());
+        if self_referencing {
+            return None;
+        }
+        self.sealed_drop_fn_of(fields, true)
+    }
+
+    fn sealed_drop_fn_of(&mut self, fields: &indexmap::IndexMap<String, Type>, shell: bool) -> Option<FunctionValue<'ctx>> {
         let slots = Self::sealed_heap_slots(fields);
         if slots.is_empty() {
             return None;
         }
-        let name = format!("__drop_{}", Self::sealed_drop_key(fields));
+        let prefix = if shell { "__dropf" } else { "__drop" };
+        let name = format!("{prefix}_{}", Self::sealed_drop_key(fields));
         if let Some(f) = self.module.get_function(&name) {
             return Some(f);
         }
@@ -993,15 +1023,19 @@ impl<'ctx> Codegen<'ctx> {
         let depth = f.get_nth_param(1).unwrap().into_int_value();
         let max_depth = i32_ty.const_int(MAX_DROP_DEPTH as u64, false);
         let body_bb = self.context.append_basic_block(f, "drop_body");
-        let fallback_bb = self.context.append_basic_block(f, "drop_fallback");
-        let hdr_desc_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(8, false)], "drop_hdesc_p") };
-        let hdr_desc = self.builder.load(ptr_ty, hdr_desc_p, "drop_hdesc").into_pointer_value();
-        let desc_ok = self.builder.int_compare(IntPredicate::EQ, hdr_desc, own_desc, "drop_desc_ok");
-        self.builder.conditional_branch(desc_ok, body_bb, fallback_bb);
-        self.builder.position_at_end(fallback_bb);
-        let fb_size = self.load_header_size(p);
-        self.builder.call(self.rt.sealed_drop_at_zero_depth, &[p.into(), fb_size.into(), depth.into()], "");
-        self.builder.r#return(None);
+        if shell {
+            self.builder.unconditional_branch(body_bb);
+        } else {
+            let hdr_desc_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(8, false)], "drop_hdesc_p") };
+            let hdr_desc = self.builder.load(ptr_ty, hdr_desc_p, "drop_hdesc").into_pointer_value();
+            let desc_ok = self.builder.int_compare(IntPredicate::EQ, hdr_desc, own_desc, "drop_desc_ok");
+            let fallback_bb = self.context.append_basic_block(f, "drop_fallback");
+            self.builder.conditional_branch(desc_ok, body_bb, fallback_bb);
+            self.builder.position_at_end(fallback_bb);
+            let fb_size = self.load_header_size(p);
+            self.builder.call(self.rt.sealed_drop_at_zero_depth, &[p.into(), fb_size.into(), depth.into()], "");
+            self.builder.r#return(None);
+        }
         self.builder.position_at_end(body_bb);
         let sumnode_release_depth = self.rt.sumnode_release_depth;
         for ((off, slot, fty), child) in slots.iter().zip(&children) {
@@ -1110,6 +1144,14 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.position_at_end(next_bb);
                 }
             }
+        }
+        if shell {
+            self.builder.r#return(None);
+            if let Some(bb) = saved_bb {
+                self.builder.position_at_end(bb);
+            }
+            self.leave_helper_fn_dbg(saved_dbg);
+            return Some(f);
         }
         let sz_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(4, false)], "drop_sz_p") };
         let sz = self.builder.load(i32_ty, sz_p, "drop_sz").into_int_value();

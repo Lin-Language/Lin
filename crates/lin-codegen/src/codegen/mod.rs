@@ -248,6 +248,8 @@ pub struct Codegen<'ctx> {
     scratch_candidates: std::collections::HashSet<lin_ir::ir::Temp>,
     /// Those of them that were read that way: their releases drop the payload and free no box.
     scratch_temps: std::collections::HashSet<lin_ir::ir::Temp>,
+    /// The current function's never-retained record shells (`dps::exclusive_shells`).
+    exclusive_shells: std::collections::HashSet<lin_ir::ir::Temp>,
     /// Set while emitting the `Index` of a candidate, taken by the union element read.
     scratch_request: bool,
     /// The candidates that need no reference of their own (`borrowed_elem_temps`).
@@ -444,6 +446,7 @@ impl<'ctx> Codegen<'ctx> {
             unwind_before_consume: Vec::new(),
             scratch_candidates: Default::default(),
             scratch_temps: Default::default(),
+            exclusive_shells: Default::default(),
             scratch_request: false,
             scratch_borrowed: Default::default(),
             borrow_read: false,
@@ -2041,6 +2044,7 @@ impl<'ctx> Codegen<'ctx> {
             // A join's values are stack-held or not as a whole, known before any of them is emitted.
             self.scratch_temps = lin_ir::elem_scratch::join_scratch_temps(func);
             self.scratch_candidates.extend(self.scratch_temps.iter().copied());
+            self.exclusive_shells = lin_ir::dps::exclusive_shells(func);
             let statically_typed = boxed_temps_of_static_type(func);
             let mut unwind_pads: Vec<UnwindPad<'ctx>> = Vec::new();
             self.unwind_owner = Some(llvm_fn);
@@ -2544,7 +2548,7 @@ impl<'ctx> Codegen<'ctx> {
                                 let repr = func.repr_of(*val).clone();
                                 if appended.contains(val) && matches!(ty, Type::Str | Type::StrLit(_)) && v.is_pointer_value() {
                                     self.release_appended_string(v.into_pointer_value(), ty, &repr);
-                                } else {
+                                } else if !(self.exclusive_shells.contains(val) && self.release_shell_fields(v, ty)) {
                                     self.emit_release_repr(v, ty, &repr);
                                 }
                             }
@@ -3137,16 +3141,14 @@ impl<'ctx> Codegen<'ctx> {
                                             // first) would declare it `ptr`-returning; the later
                                             // definition reuses that decl via `get_function` but emits
                                             // a `{ i1, i64 }` body → "return type does not match".
-                                            // EXCLUDE `lin_*` runtime intrinsics: those use their
-                                            // native Rust ABI (a nullable scalar is returned BOXED as a
-                                            // `ptr`, e.g. `lin_try_parse_uint32: *mut u8`), NOT the
-                                            // Lin-internal flat-union convention.
+                                            // `has_pair_abi` leaves out the other runtime symbols,
+                                            // which return a union as a boxed `ptr`.
                                             let fn_ty = if matches!(ret_ty, Type::Null | Type::Never) {
                                                 void_ty.fn_type(&param_types, false)
-                                            } else if Self::flat_box_scalar_type(ret_ty).is_some() && !name.starts_with("lin_") {
+                                            } else if Self::flat_box_scalar_type(ret_ty).is_some() && lin_ir::repr::has_pair_abi(name) {
                                                 self.fb_struct_type().fn_type(&param_types, false)
                                             } else if Self::flat_union_scalar_type(ret_ty).is_some()
-                                                && !name.starts_with("lin_")
+                                                && lin_ir::repr::has_pair_abi(name)
                                             {
                                                 self.flat_union_struct_type().fn_type(&param_types, false)
                                             } else {

@@ -17003,3 +17003,44 @@ print("fb ${length(fb["items"])} b ${length(b["items"])}")
         }
     }
 }
+
+const SHELL_DROP_SRC: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { async, await } from "std/async"
+type Leaf = { "tag": String }
+type Out = { "name": String, "items": Int32[], "leaf": Leaf, "v": Int32 | String }
+val mk = (i: Int32): Out =>
+  val name = "n${toString(i)}"
+  return { "name": name, "items": [i, i], "leaf": { "tag": "t${toString(i)}" }, "v": if i % 2 == 0 then i else "s${toString(i)}" }
+val relay = (i: Int32): Out => mk(i)
+val sumIt = (n: Int32, at: Int32): Int32 =>
+  var total = 0
+  val xs = [1]
+  range(0, n).for(i =>
+    val c = relay(i)
+    val d = c
+    val bad = if i == at then xs[i] else 0
+    total = total + length(d["name"]) + length(c["items"]) + length(c["leaf"]["tag"]) + bad
+  )
+  return total
+val inWorker = await(async(() => sumIt(ROUNDS, 3)))
+match inWorker
+  is Error => print("caught")
+  else => print("no fault")
+print(toString(sumIt(ROUNDS, -1)))
+"#;
+
+#[test]
+fn test_a_record_shell_drops_its_heap_fields_without_its_header() {
+    let src = SHELL_DROP_SRC.replace("ROUNDS", "100");
+    let ir = build_ir(&src);
+    assert!(ir.contains("@\"__dropf_") || ir.contains("@__dropf_"), "a never-retained shell releases its fields directly:\n{ir}");
+    assert_eq!(run(&src), vec!["caught", "780"]);
+    let few = leak_counts_with_leak_runtime_env(&src, "shell_drop_a", &[]);
+    let many = leak_counts_with_leak_runtime_env(&SHELL_DROP_SRC.replace("ROUNDS", "800"), "shell_drop_b", &[]);
+    if let (Some((live_a, _)), Some((live_b, _))) = (few, many) {
+        assert_eq!(live_a, live_b, "a record shell's fields leaked per iteration");
+    }
+}
