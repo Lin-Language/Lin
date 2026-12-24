@@ -2090,7 +2090,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         MakeClosure { captures, capture_kinds, .. } => {
             for (i, t) in captures.iter().enumerate() {
                 let k = capture_kinds.get(i).copied().unwrap_or(CaptureRelease::None);
-                v.push((*t, if k != CaptureRelease::None { Use::Consume } else { Use::Borrow }));
+                v.push((*t, if k.takes_value() { Use::Consume } else { Use::Borrow }));
             }
         }
         MakeObject { dst, fields, spreads, computed_fields, .. } => {
@@ -3705,7 +3705,7 @@ fn redirect_consumers(instr: &mut Instruction, old: Temp, keep: usize, clones: &
         }
         Instruction::MakeClosure { captures, capture_kinds, .. } => {
             for (i, c) in captures.iter_mut().enumerate() {
-                if capture_kinds.get(i).copied().unwrap_or(CaptureRelease::None) != CaptureRelease::None {
+                if capture_kinds.get(i).copied().unwrap_or(CaptureRelease::None).takes_value() {
                     take(c);
                 }
             }
