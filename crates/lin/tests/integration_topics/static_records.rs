@@ -299,3 +299,42 @@ val run = (f: (W) => Null): Null => f(v)
         assert_eq!(run(&format!("{head}{call}\nprint(v[\"n\"])\n")), vec!["9"], "{call}");
     }
 }
+
+/// #1342: a sum's node written under its variant's record type counts against the sum's layout. The
+/// immutability verifier aborts the program otherwise.
+#[test]
+fn test_a_write_through_a_variants_record_type_counts_against_the_sum() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_{id}"));
+    let program = r##"import { print } from "std/io"
+import { for } from "std/iter"
+type L = { "type": "l", "n": Int32 }
+type R = { "type": "r", "u": Int32, "next": T | Null }
+type T = L | R
+val h: T | Null = { "type": "r", "u": 1, "next": null }
+val g = h
+if g is L then
+  print("l")
+else
+  [g].for(x =>
+    x["u"] = 2
+    return null
+  )
+print(h)
+"##;
+    fs::write(&src, program).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_VERIFY_IMMUT", "1")
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&src);
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    let _ = fs::remove_file(&bin);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), r#"{"type": "r", "u": 2, "next": null}"#);
+}
