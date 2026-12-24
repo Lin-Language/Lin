@@ -12569,6 +12569,170 @@ range(0, {n}).for(f)
     );
 }
 
+// A value read along a chain of nullable records is used after calls. It may stay a view only where
+// nothing run in between can drop it: here each call reassigns a variable it was read from (directly,
+// through a closure or a function value), overwrites the list or map entry holding it, or clears the
+// record it was read out of (through another name, a nested record or AnyVal); or the value outlives
+// the read by being returned, stored, captured, used on every turn of a loop or left by a fault.
+#[test]
+fn test_a_chain_value_read_before_a_call_survives_it() {
+    let src = r#"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+import { length, push, set } from "std/array"
+import { async, await } from "std/async"
+
+type Tls = { "cert": String | Null, "port": Int32 }
+type Server = { "tls": Tls | Null }
+type Config = { "server": Server | Null }
+
+val make = (i: Int32): Config => { "server": { "tls": { "cert": "certificate number ${i}", "port": i } } }
+val churn = (i: Int32): Int32 =>
+  val junk = make(i + 5000)
+  return junk["server"]["tls"]["port"] ?? 0
+
+var total = 0
+var live: Config = make(0)
+val replaceGlobal = (i: Int32): Null =>
+  live = make(i + 100)
+  return null
+
+val rows: Config[] = []
+val byName: { String: Config } = {}
+val overwriteEntry = (i: Int32): Null =>
+  byName["k"] = make(i + 600)
+  return null
+val overwriteRows = (i: Int32): Null =>
+  rows.set(0, make(i + 200))
+  return null
+
+val clear = (c: Config): Null =>
+  c["server"] = null
+val clearTls = (s: Server | Null): Null =>
+  if s != null then s["tls"] = null
+  return null
+val clearDynamic = (a: AnyVal): Null =>
+  if a is Config then a["server"] = null
+  return null
+val apply = (f: () => Null): Null => f()
+
+val globalRoot = (i: Int32): Null =>
+  live = make(i)
+  val kept = live["server"]["tls"]["cert"]
+  replaceGlobal(i)
+  val x = churn(i)
+  if kept != null then total = total + length(kept)
+
+val closureRoot = (i: Int32): Null =>
+  var local = make(i)
+  val replace = (): Null =>
+    local = make(i + 300)
+    return null
+  val kept = local["server"]["tls"]["cert"]
+  replace()
+  val x = churn(i)
+  if kept != null then total = total + length(kept)
+  val again = local["server"]["tls"]["cert"]
+  apply(replace)
+  val y = churn(i)
+  if again != null then total = total + length(again)
+
+val listPop = (i: Int32): Null =>
+  if rows.length() == 0 then rows.push(make(i)) else rows.set(0, make(i))
+  val third = rows[0]["server"]["tls"]["cert"]
+  overwriteRows(i)
+  val z = churn(i)
+  if third != null then total = total + length(third)
+  byName["k"] = make(i)
+  val entry = byName["k"]["server"]["tls"]["cert"]
+  overwriteEntry(i)
+  val w = churn(i)
+  if entry != null then total = total + length(entry)
+
+val parentWrite = (i: Int32): Null =>
+  val c = make(i)
+  val other = c
+  val kept = c["server"]["tls"]["cert"]
+  clear(other)
+  val x = churn(i)
+  if kept != null then total = total + length(kept)
+  val d = make(i + 1)
+  val nested = d["server"]["tls"]["cert"]
+  clearTls(d["server"])
+  val y = churn(i)
+  if nested != null then total = total + length(nested)
+  val e = make(i + 2)
+  val dynamic = e["server"]["tls"]["cert"]
+  clearDynamic(e)
+  val z = churn(i)
+  if dynamic != null then total = total + length(dynamic)
+
+val returned = (i: Int32): String | Null =>
+  var local = make(i)
+  val kept = local["server"]["tls"]["cert"]
+  val x = churn(i)
+  local = make(i + 400)
+  if i % 2 == 0 then return kept
+  val y = churn(i)
+  return kept
+
+val stored = (i: Int32): Null =>
+  val out: (String | Null)[] = []
+  var local = make(i)
+  val kept = local["server"]["tls"]["cert"]
+  val x = churn(i)
+  out.push(kept)
+  val later = (): Null =>
+    if kept != null then total = total + length(kept)
+    return null
+  local = make(i + 500)
+  val y = churn(i)
+  if out[0] != null then total = total + length(out[0])
+  later()
+
+val across = (i: Int32): Null =>
+  live = make(i)
+  val kept = live["server"]["tls"]["cert"]
+  range(0, 3).for(k =>
+    val x = churn(k)
+    if kept != null then total = total + length(kept)
+    replaceGlobal(k))
+
+val boom = (i: Int32): Int32 =>
+  val c = make(i)
+  val kept = c["server"]["tls"]["cert"]
+  val x = churn(i)
+  val n = if kept != null then length(kept) else 0
+  val list = [1]
+  return list[x] + n
+
+range(0, 3).for(i =>
+  globalRoot(i)
+  print("globalRoot ${total}")
+  closureRoot(i)
+  print("closureRoot ${total}")
+  listPop(i)
+  print("listPop ${total}")
+  parentWrite(i)
+  print("parentWrite ${total}")
+  val back = returned(i)
+  if back != null then total = total + length(back)
+  stored(i)
+  print("stored ${total}")
+  across(i)
+  print("across ${total}")
+  val failed = async(() => boom(i))
+  val r = await(failed)
+  if r is Error then print("faulted ${i}"))
+"#;
+    let expected = [
+        "globalRoot 20", "closureRoot 62", "listPop 102", "parentWrite 162", "stored 222", "across 282", "faulted 0", "globalRoot 302",
+        "closureRoot 344", "listPop 384", "parentWrite 444", "stored 504", "across 564", "faulted 1", "globalRoot 584", "closureRoot 626",
+        "listPop 666", "parentWrite 726", "stored 786", "across 846", "faulted 2",
+    ];
+    assert_eq!(run(src), expected);
+}
+
 // A record holding a list passed where the list's elements are a union converts the list, which leaked.
 #[test]
 fn test_passing_a_record_with_a_list_at_a_wider_element_type_does_not_leak() {
