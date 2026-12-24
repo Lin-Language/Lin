@@ -533,6 +533,8 @@ impl Type {
             || (matches!(self, Type::Union(_))
                 && Type::nullable_sealed_record(self)
                     .is_some_and(|f| f.values().all(|v| v.is_sealed_array_field_packable())))
+            // The same field naming its record, which is how a recursive type is written out.
+            || Type::nullable_named_str(self).is_some_and(Type::is_sealed_record_name)
     }
 
     /// Returns true for the `AnyVal` dynamic top type (`TypeVar(u32::MAX)`).
@@ -1336,19 +1338,16 @@ impl Type {
     /// routing (`mentions_sealed`) asks the same question, so it calls this too.
     ///
     /// A nullable field that names a record (`next: T | Null`, the cycle-breaking `Named` form) packs
-    /// like the same field written out, whichever record it names: the array's named descriptor
-    /// points that row at the named record's descriptor, or back at itself.
+    /// like the same field written out, whichever record it names and however deep in the element it
+    /// is: the array's named descriptor points that row at the named record's descriptor, or back at
+    /// itself.
     ///
     /// That is decided by the registry, never by the element's `name`: the monomorphizer (and other
     /// type rebuilds) drop an Object's `name`, so `Tree[]` at a call site and the same type inside
     /// `first<T>` specialized at `Tree` must classify alike (#555).
     pub fn packed_sealed_elem(elem: &Type) -> Option<&IndexMap<String, Type>> {
         let fields = Type::sealed_fields(elem)?;
-        let packable = |f: &Type| {
-            f.is_sealed_array_field_packable()
-                || Type::nullable_named_str(f).is_some_and(Type::is_sealed_record_name)
-        };
-        if fields.values().all(packable) {
+        if fields.values().all(Type::is_sealed_array_field_packable) {
             Some(fields)
         } else {
             None

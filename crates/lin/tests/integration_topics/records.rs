@@ -16558,3 +16558,30 @@ print("${{u["n"]}} ${{u["k"]}} ${{p["n"]}} ${{h["r"]["n"]}} ${{l[0]["n"]}} ${{m[
         }
     }
 }
+
+#[test]
+fn test_a_list_bound_to_a_name_holds_what_is_pushed_through_the_record_field_it_is_put_in() {
+    let a = r#"type A = { "n": Int32, "b": B | Null, "bs": B[] }"#;
+    let b = r#"type B = { "a": A | Null, "as": A[] }"#;
+    for decls in [format!("{a}\n{b}"), format!("{b}\n{a}")] {
+        let src = format!(
+            r#"import {{ length, push }} from "std/array"
+import {{ print }} from "std/io"
+{decls}
+val v: A = {{ "n": 7, "b": null, "bs": [] }}
+val l: A[] = []
+val h: B = {{ "a": null, "as": l }}
+h["as"].push(v)
+print(l)
+val first = l[0]
+print(first["n"])
+v["b"] = h
+val any: AnyVal = v
+match any
+  is A => print("is A")
+  else => print("not A")
+"#
+        );
+        assert_eq!(run(&src), [r#"[{"n": 7, "b": null, "bs": []}]"#, "7", "is A"], "{src}");
+    }
+}
