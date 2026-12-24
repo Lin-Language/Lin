@@ -5291,7 +5291,7 @@ impl Checker {
         // → the parent record is not sealed, triggering an unnecessary map allocation.
         let use_want = !self.mentions_shape_var(want)
             && self.types_compatible(&typed_val.ty(), want)
-            && (Type::sum_type_eligible(want)
+            && (Type::sum_type_or_null(want)
                 // Stage 7 / D2: a TAGGED slot (`Int32 | Null`, `AnyVal`, a function, ...) is a
                 // 16-byte `TaggedVal` in the expected layout, so the literal records the
                 // EXPECTED field type too: a `true` for a `Boolean | Null` field must not make
