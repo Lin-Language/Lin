@@ -6739,3 +6739,33 @@ range(0, 3).for(i =>
         assert_eq!(out, ["s0! s0!", "0", "s1! s1!", "0", "fault"]);
     }
 }
+
+// A local function is built only once the bindings it captures exist, wherever another local
+// function that needs it later is written.
+#[test]
+fn test_local_functions_are_built_after_the_values_they_capture() {
+    let src = r##"import { print } from "std/io"
+
+val main = (): Null =>
+  val inc = (k: Int32): Null => print("inc ${k}")
+  val mk = (): ((Int32) => Null) =>
+    return (k: Int32): Null => inc(k)
+  val g = mk()
+  val f = (): Null => g(9)
+  f()
+  val tag = "t${1}"
+  val outer = (): Null => inner()
+  val mid = "m${2}"
+  val inner = (): Null => print("${tag} ${mid}")
+  val twice = "${mid}${mid}"
+  val last = (): Null =>
+    outer()
+    print(twice)
+  last()
+  return null
+main()
+"##;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, ["inc 9", "t1 m2", "m2m2"]);
+    }
+}

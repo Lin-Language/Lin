@@ -880,18 +880,6 @@ fn lower_index_get_or_create(
     Some((result_dst, read_ty))
 }
 
-/// Lower the statements of a block in dependency order.
-///
-/// The type checker's `forward_declare_functions_in` hoists all inner `val f = () => ...`
-/// declarations so sibling functions can reference each other, regardless of source order.
-/// IR lowering is sequential, so if `processZip` (defined first) captures `addLink` (defined
-/// later), `addLink`'s closure value isn't in `builder.slots` when `processZip` is lowered.
-/// The capture loop in `lower_function_expr_with_id` falls back to `alloc_temp`, producing an
-/// uninitialised temp that codegen's `filter_map` silently drops — the env is undersized vs the
-/// capdesc, and the function body reads heap garbage, triggering the RC misalignment crash.
-///
-/// Fix: lower inner fn stmts in topological order (dependencies before capturers). Non-fn stmts
-/// stay in their original positions; only fn stmts are reordered among themselves.
 /// Lower all statements in a block scope. Returns the list of packed-elem-view slot keys
 /// that were registered into `ctx.packed_elem_slots` during PATH-2 look-ahead. The CALLER is
 /// responsible for removing these entries AFTER it has also lowered the block expression —
@@ -903,7 +891,7 @@ pub(crate) fn lower_block_stmts(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Vec<usize> {
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::HashMap;
 
     // Collect the set of "inner fn slots" — Val stmts whose value is a Function literal and
     // that are NOT already pre-registered as module-level functions (global_fn_slots).
@@ -978,55 +966,11 @@ pub(crate) fn lower_block_stmts(
         return view_slots_added;
     }
 
-    // Order the inner functions so each is lowered after the functions it captures. Functions that
-    // capture each other (mutual recursion) form a strongly connected group, lowered together.
+    // Functions that capture each other (mutual recursion) form a strongly connected group,
+    // lowered together.
     let order = fn_capture_order(stmts, &inner_fn_indices);
-
-    if order.iter().any(|u| u.len() > 1) {
-        lower_block_with_groups(stmts, &inner_fn_indices, &order, builder, ctx);
-        return vec![];
-    }
-
-    let fn_stmt_positions: Vec<usize> = stmts
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| {
-            if let TypedStmt::Val { slot, value: TypedExpr::Function { .. }, .. } = s {
-                inner_fn_indices.contains_key(slot)
-            } else {
-                false
-            }
-        })
-        .map(|(i, _)| i)
-        .collect();
-    let fn_pos_set: HashSet<usize> = fn_stmt_positions.iter().copied().collect();
-
-    let mut unit_iter = order.into_iter();
-    let mut pending_units: VecDeque<Vec<usize>> = VecDeque::new();
-    for (i, stmt) in stmts.iter().enumerate() {
-        if builder.is_current_block_terminated() {
-            break;
-        }
-        if fn_pos_set.contains(&i) {
-            // Each function position takes the next lowering unit (one function, or a whole group
-            // lowered at once and followed by empty units).
-            let unit = pending_units.pop_front().or_else(|| unit_iter.next());
-            if let Some(unit) = unit {
-                let group: Vec<&TypedStmt> = unit.iter().map(|slot| &stmts[inner_fn_indices[slot]]).collect();
-                if group.len() == 1 {
-                    lower_stmt(group[0], builder, ctx);
-                } else if !group.is_empty() {
-                    lower_fn_group(&group, builder, ctx);
-                    for _ in 1..group.len() {
-                        pending_units.push_back(Vec::new());
-                    }
-                }
-            }
-        } else {
-            lower_stmt(stmt, builder, ctx);
-        }
-    }
-    // Slow path (inner fn stmts): no packed-elem views were registered.
+    lower_block_with_local_fns(stmts, &inner_fn_indices, &order, builder, ctx);
+    // No packed-elem views were registered.
     vec![]
 }
 
@@ -3687,12 +3631,14 @@ fn expr_mentions(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
     }
 }
 
-/// Lower a block that contains groups of mutually recursive local functions. A function or group is
-/// lowered at its own position, or as soon after it as everything it captures exists (the earlier
-/// functions it captures and the `val`/`var`/destructured bindings written between its members).
-/// A statement that uses one earlier forces it, lowering the functions it needs first; if a binding
-/// it captures is not initialised by then, that is a use before initialisation.
-fn lower_block_with_groups(
+/// Lower a block that declares local functions. The checker declares them all up front, so a
+/// function may capture one written after it, and every captured value must exist when its closure
+/// is built. A function, or a group of mutually recursive ones, is lowered at its own position, or
+/// as soon after it as everything it captures exists (the functions it captures and the
+/// `val`/`var`/destructured bindings of this block). A statement that uses one earlier forces it,
+/// lowering the functions it needs first; if a binding it captures is not initialised by then, that
+/// is a use before initialisation.
+fn lower_block_with_local_fns(
     stmts: &[TypedStmt],
     inner: &std::collections::HashMap<usize, usize>,
     order: &[Vec<usize>],
@@ -3787,6 +3733,9 @@ fn lower_block_with_groups(
 
     let mut sched = Sched { stmts, inner, units: &units, done: vec![false; units.len()] };
     for (i, stmt) in stmts.iter().enumerate() {
+        if builder.is_current_block_terminated() {
+            return;
+        }
         let is_fn_stmt = matches!(stmt, TypedStmt::Val { slot, value: TypedExpr::Function { .. }, .. } if inner.contains_key(slot));
         if !is_fn_stmt {
             let mut used: HashSet<usize> = HashSet::new();
