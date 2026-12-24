@@ -1302,6 +1302,10 @@ fn fmt_binop_operand(operand: &Expr, parent: &BinOp, is_right: bool, render: imp
         Expr::If { .. } | Expr::Match { .. } | Expr::Function { .. } | Expr::Block(..) => {
             return format!("({})", s)
         }
+        // `is`/`has` read their left operand up to the shift rung, so a tighter operator would take it.
+        Expr::Is { .. } | Expr::Has { .. } if binop_prec(parent) >= binop_prec(&BinOp::Shl) => {
+            return format!("({})", s)
+        }
         _ => {}
     }
     s
@@ -1351,9 +1355,41 @@ fn fmt_coalesce_operand(operand: &Expr, is_right: bool, render: impl Fn(&Expr) -
     let needs = match operand {
         Expr::BinaryOp { op: BinOp::And | BinOp::Or, .. } => true,
         Expr::Coalesce { .. } => is_right,
+        // Their last branch or body would take the `??` with it.
+        Expr::If { .. } | Expr::Match { .. } | Expr::Function { .. } | Expr::Block(..) if !is_right => true,
         _ => source_parenthesized(operand),
     };
     if needs {
+        format!("({})", s)
+    } else {
+        s
+    }
+}
+
+/// The function of a call. `a.k(x)` calls the method `k`, so calling the field's value needs `(a.k)(x)`.
+fn fmt_callee(func: &Expr, render: impl Fn(&Expr) -> String) -> String {
+    if matches!(func, Expr::DotCall { args: None, .. }) {
+        format!("({})", render(func))
+    } else {
+        fmt_postfix_base(func, render)
+    }
+}
+
+/// The `then` branch of a one-line `if`, where a function literal's body would run into the `else`.
+fn fmt_then_inline(branch: &Expr) -> String {
+    let s = fmt_inline(branch);
+    if matches!(branch, Expr::Function { .. }) {
+        format!("({})", s)
+    } else {
+        s
+    }
+}
+
+/// An `if` condition. A function literal needs parentheses, or its body runs into the `then`; so
+/// does a nested `if` or `match`.
+fn fmt_condition(condition: &Expr, render: impl Fn(&Expr) -> String) -> String {
+    let s = render(condition);
+    if matches!(condition, Expr::Function { .. } | Expr::If { .. } | Expr::Match { .. }) {
         format!("({})", s)
     } else {
         s
@@ -1682,42 +1718,50 @@ fn indent_first(s: &str, ind: &str) -> String {
 // ── type expressions ──────────────────────────────────────────────────────────
 
 pub fn fmt_type(ty: &TypeExpr) -> String {
+    fmt_type_in(ty, true)
+}
+
+/// `open_end`: nothing that the type could absorb follows it. A function type's return takes every
+/// `|` and `&` after it, so it needs parentheses wherever something does.
+fn fmt_type_in(ty: &TypeExpr, open_end: bool) -> String {
+    let grouped = |t: &TypeExpr| format!("({})", fmt_type_in(t, true));
+    // The operand of a postfix `[…]`.
+    let postfix_base = |t: &TypeExpr| match t {
+        TypeExpr::Union(..)
+        | TypeExpr::TaggedUnion(..)
+        | TypeExpr::Intersection(..)
+        | TypeExpr::Function(..)
+        | TypeExpr::KeyOf(..) => grouped(t),
+        _ => fmt_type_in(t, true),
+    };
+    let members = |types: &[TypeExpr], sep: &str, needs_parens: fn(&TypeExpr) -> bool| {
+        let parts: Vec<String> = types
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                if needs_parens(t) { grouped(t) } else { fmt_type_in(t, open_end && i + 1 == types.len()) }
+            })
+            .collect();
+        parts.join(sep)
+    };
     match ty {
         TypeExpr::Named(name, _) => name.clone(),
         TypeExpr::Generic(name, params, _) => {
-            // A generic type APPLICATION is spelled `Name<Args>` (the parser reads it with
-            // `<`…`>` — types.rs), NOT `Name[Args]`. Emitting `[ ]` here produced code that no
-            // longer parsed (`val b: Bus<Int32>` round-tripped to `Bus[Int32]`), changing meaning —
-            // a formatter invariant violation. Use angle brackets to round-trip.
             let ps: Vec<String> = params.iter().map(fmt_type).collect();
             format!("{}<{}>", name, ps.join(", "))
         }
-        TypeExpr::Array(inner, _) => {
-            // The postfix `[]` binds tighter than `|`/`&`/`=>`, so an inner union/intersection/
-            // function type MUST be parenthesized to round-trip: `Array(Union(String, Null))` is
-            // `(String | Null)[]`, not `String | Null[]` (which would parse as `String | (Null[])`).
-            let inner_str = fmt_type(inner);
-            match inner.as_ref() {
-                TypeExpr::Union(..)
-                | TypeExpr::TaggedUnion(..)
-                | TypeExpr::Intersection(..)
-                | TypeExpr::Function(..) => format!("({})[]", inner_str),
-                _ => format!("{}[]", inner_str),
-            }
-        }
+        TypeExpr::Array(inner, _) => format!("{}[]", postfix_base(inner)),
         TypeExpr::FixedArray(types, _) => {
             let ts: Vec<String> = types.iter().map(fmt_type).collect();
             format!("[{}]", ts.join(", "))
         }
         TypeExpr::Union(types, _) | TypeExpr::TaggedUnion(types, _) => {
-            let ts: Vec<String> = types.iter().map(fmt_type).collect();
-            ts.join(" | ")
+            members(types, " | ", |t| matches!(t, TypeExpr::Union(..) | TypeExpr::TaggedUnion(..)))
         }
-        TypeExpr::Intersection(types, _) => {
-            // `&` binds tighter than `|` (ADR-013); operands are primaries, so no parens needed.
-            let ts: Vec<String> = types.iter().map(fmt_type).collect();
-            ts.join(" & ")
-        }
+        TypeExpr::Intersection(types, _) => members(types, " & ", |t| {
+            matches!(t, TypeExpr::Union(..) | TypeExpr::TaggedUnion(..) | TypeExpr::Intersection(..))
+        }),
+        TypeExpr::Function(..) if !open_end => grouped(ty),
         TypeExpr::Function(params, ret, _) => {
             let ps: Vec<String> = params.iter().map(fmt_type).collect();
             format!("({}) => {}", ps.join(", "), fmt_type(ret))
@@ -1725,20 +1769,32 @@ pub fn fmt_type(ty: &TypeExpr) -> String {
         TypeExpr::Object(fields, _) => {
             let fs: Vec<String> = fields
                 .iter()
-                .map(|(k, v)| format!("\"{}\": {}", k, fmt_type(v)))
+                .map(|(k, v)| format!("\"{}\": {}", escape_string(k), fmt_type(v)))
                 .collect();
             if fs.is_empty() { "{}".to_string() } else { format!("{{ {} }}", fs.join(", ")) }
         }
         TypeExpr::IndexSig(key, value, _) => format!("{{ {}: {} }}", fmt_type(key), fmt_type(value)),
-        TypeExpr::StringLit(s, _) => format!("\"{}\"", s),
+        TypeExpr::StringLit(s, _) => format!("\"{}\"", escape_string(s)),
         TypeExpr::IntLit(n, _) => format!("{}", n),
-        TypeExpr::KeyOf(inner, _) => {
-            // `keyof` binds looser than postfix `[]`, so a bare operand needs no parens.
-            // A union/intersection/function operand would, but `keyof` is only meaningful
-            // over a record/named type or `T[]`, which all format without parens here.
-            format!("keyof {}", fmt_type(inner))
+        TypeExpr::KeyOf(inner, _) => match inner.as_ref() {
+            TypeExpr::Union(..)
+            | TypeExpr::TaggedUnion(..)
+            | TypeExpr::Intersection(..)
+            | TypeExpr::Function(..) => format!("keyof {}", grouped(inner)),
+            _ => format!("keyof {}", fmt_type(inner)),
+        },
+        TypeExpr::Index(base, key, _) => format!("{}[{}]", postfix_base(base), fmt_type(key)),
+    }
+}
+
+/// A return type annotation. There the parser reads `((A) => B)` as grouping the return type, so a
+/// function type whose only parameter is a function needs a pair of its own.
+fn fmt_return_type(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Function(params, _, _) if matches!(params.as_slice(), [TypeExpr::Function(..)]) => {
+            format!("({})", fmt_type(ty))
         }
-        TypeExpr::Index(base, key, _) => format!("{}[{}]", fmt_type(base), fmt_type(key)),
+        _ => fmt_type(ty),
     }
 }
 
@@ -1759,13 +1815,13 @@ fn fmt_pattern(pat: &Pattern) -> String {
                         let pat_str = fmt_pattern(&f.pattern);
                         if let Some(vp) = &f.value_pattern {
                             // Literal value pattern: "key": "value"
-                            format!("\"{}\": {}", key, fmt_inline(vp))
+                            format!("\"{}\": {}", escape_string(key), fmt_inline(vp))
                         } else if key == &pat_str && is_valid_ident(key) {
                             // Shorthand: key name matches binding name AND is a bare ident
                             key.clone()
                         } else {
                             // Non-shorthand: always use quoted key to ensure valid syntax
-                            format!("\"{}\": {}", key, pat_str)
+                            format!("\"{}\": {}", escape_string(key), pat_str)
                         }
                     } else {
                         fmt_pattern(&f.pattern)
@@ -1893,6 +1949,9 @@ fn is_atomic(expr: &Expr) -> bool {
 /// Used for string interpolation parts, patterns, and cases where we know
 /// the expression fits on one line.
 fn fmt_inline(expr: &Expr) -> String {
+    if in_arg_position() && !matches!(expr, Expr::Function { .. }) {
+        return with_arg_position(false, || fmt_inline(expr));
+    }
     match expr {
         Expr::IntLit(n, suffix, span) => fmt_int_lit(*n, suffix, span),
         Expr::FloatLit(f, suffix, _) => format!("{}{}", format_float(*f), suffix_str(suffix)),
@@ -1922,7 +1981,7 @@ fn fmt_inline(expr: &Expr) -> String {
             format!("{}{}", unaryop_symbol(op), fmt_unary_operand(operand, fmt_inline))
         }
         Expr::Call { func, args, partial, .. } => {
-            let fs = fmt_postfix_base(func, fmt_inline);
+            let fs = fmt_callee(func, fmt_inline);
             let as_: Vec<String> = with_arg_position(true, || args.iter().map(fmt_inline).collect());
             let trailing = if *partial && !args.is_empty() { "," } else { "" };
             format!("{}({}{})", fs, as_.join(", "), trailing)
@@ -1978,8 +2037,8 @@ fn fmt_inline(expr: &Expr) -> String {
         Expr::If { condition, then_branch, else_branch, .. } => {
             format!(
                 "if {} then {} else {}",
-                fmt_inline(condition),
-                fmt_inline(then_branch),
+                fmt_condition(condition, fmt_inline),
+                fmt_then_inline(then_branch),
                 fmt_inline(else_branch)
             )
         }
@@ -1987,7 +2046,7 @@ fn fmt_inline(expr: &Expr) -> String {
             let ps: Vec<String> = params.iter().map(fmt_param).collect();
             let ret = return_type
                 .as_ref()
-                .map(|t| format!(": {}", fmt_type(t)))
+                .map(|t| format!(": {}", fmt_return_type(t)))
                 .unwrap_or_default();
             let generics = fmt_type_params(type_params);
             // A single-ident, non-generic lambda with no type annotations renders BARE only in argument
@@ -2209,6 +2268,9 @@ fn fmt_interp(parts: &[StringPart], span: Span) -> String {
 ///            building child indents and line-length budget).
 /// `is_stmt`— true when this expression is in statement position.
 fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
+    if in_arg_position() && !matches!(expr, Expr::Function { .. }) {
+        return with_arg_position(false, || fmt_expr(expr, is_stmt, ind));
+    }
     let child_ind = format!("{}  ", ind);
 
     match expr {
@@ -2277,7 +2339,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
 
         // ── Call ──────────────────────────────────────────────────────────────
         Expr::Call { func, args, partial, .. } => {
-            let fs = fmt_postfix_base(func, |e| fmt_expr(e, false, ind));
+            let fs = fmt_callee(func, |e| fmt_expr(e, false, ind));
             format!("{}{}", fs, fmt_call_arglist(args, *partial, ind))
         }
 
@@ -2450,7 +2512,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
 
         // ── If ────────────────────────────────────────────────────────────────
         Expr::If { condition, then_branch, else_branch, span, full_span: _ } => {
-            let cond = fmt_expr(condition, false, ind);
+            let cond = fmt_condition(condition, |e| fmt_expr(e, false, ind));
             let is_null_else = matches!(else_branch.as_ref(), Expr::NullLit(_));
             // A statement-position `if` with a NULL else: the `else null` is implicit and may
             // be omitted. Omit it ONLY when the author did NOT write an explicit `else` in the
@@ -2473,7 +2535,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
                 && !if_has_branch_comment(expr)
                 && !expr_has_field_comment(expr)
             {
-                let t = fmt_inline(then_branch);
+                let t = fmt_then_inline(then_branch);
                 let inline = if omit_else {
                     format!("if {} then {}", cond, t)
                 } else {
@@ -2551,7 +2613,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
                 match cur_else {
                     // `else if` — continue the chain flat at the same `ind`.
                     Expr::If { condition, then_branch, else_branch, .. } => {
-                        cur_cond = fmt_expr(condition, false, ind);
+                        cur_cond = fmt_condition(condition, |e| fmt_expr(e, false, ind));
                         cur_then = then_branch;
                         cur_null_else = matches!(else_branch.as_ref(), Expr::NullLit(_));
                         cur_else = else_branch;
@@ -2681,7 +2743,9 @@ fn fmt_param(p: &Param) -> String {
     };
     if let Some(d) = &p.default {
         // A default holding a commented object field renders block-style so the comment survives.
-        let d = if expr_has_field_comment(d) { fmt_expr(d, false, "") } else { fmt_inline(d) };
+        let d = with_arg_position(false, || {
+            if expr_has_field_comment(d) { fmt_expr(d, false, "") } else { fmt_inline(d) }
+        });
         s = format!("{} = {}", s, d);
     }
     s
@@ -2700,7 +2764,7 @@ fn fmt_function(
     let ps: Vec<String> = params.iter().map(fmt_param).collect();
     let ret = return_type
         .as_ref()
-        .map(|t| format!(": {}", fmt_type(t)))
+        .map(|t| format!(": {}", fmt_return_type(t)))
         .unwrap_or_default();
     let generics = fmt_type_params(type_params);
 
@@ -3066,7 +3130,7 @@ fn fmt_type_decl_body(body: &TypeExpr, ind: &str) -> String {
             for cm in &tf.leading[i] {
                 out.push_str(&format!("{}{}\n", child, cm.text));
             }
-            out.push_str(&format!("{}\"{}\": {}", child, k, fmt_type(v)));
+            out.push_str(&format!("{}\"{}\": {}", child, escape_string(k), fmt_type(v)));
             if i + 1 != fields.len() {
                 out.push(',');
             }
