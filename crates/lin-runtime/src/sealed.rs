@@ -1519,9 +1519,10 @@ unsafe fn same_slots_assuming(
             }
             continue;
         }
-        // The pair is recorded only once there is a descriptor to follow, so comparing two flat
-        // records allocates nothing.
-        if na != nb {
+        // Only a record row's nested slot is a descriptor: a literal type's row holds its shape. The
+        // pair is recorded only once there is one to follow, so comparing two flat records allocates
+        // nothing.
+        if ka == lin_common::tags::NKIND_SEALED && na != nb {
             if !assumed.contains(&(a, b)) {
                 assumed.push((a, b));
             }

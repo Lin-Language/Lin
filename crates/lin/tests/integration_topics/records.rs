@@ -15139,3 +15139,97 @@ print("${{c["l"]["n"]}}")
         assert_eq!(out, vec!["99", "24"], "{leaf}");
     }
 }
+
+const LITERAL_SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type D = { "one": "x", "o": "p" | Null, "n": 3, "l": "q"[], "m": { String: "r" } }
+val any = (v: AnyVal): AnyVal => v
+val d: D = { "one": "x", "o": null, "n": 3, "l": ["q"], "m": {} }
+"#;
+
+/// #1290: a write through AnyVal or a generic is held to a literal type.
+#[test]
+fn test_a_value_that_is_not_the_literal_faults_through_any_val() {
+    let writes = [
+        "any(d)[\"one\"] = \"z\"",
+        "any(d)[\"o\"] = \"z\"",
+        "any(d)[\"n\"] = 7",
+        "push(any(d)[\"l\"], \"z\")",
+        "any(d)[\"m\"][\"k\"] = \"z\"",
+        "val poke = <T>(x: T): Null =>\n  var y = x\n  y[\"one\"] = \"z\"\n  return null\npoke(d)",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{LITERAL_SLOTS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+#[test]
+fn test_the_literal_is_written_through_any_val() {
+    let out = run(&format!(
+        r#"{LITERAL_SLOTS}
+any(d)["one"] = "x"
+any(d)["o"] = "p"
+any(d)["n"] = 3
+push(any(d)["l"], "q")
+any(d)["m"]["k"] = "r"
+print(d)
+any(d)["o"] = null
+print(d["o"] == null)
+"#
+    ));
+    assert_eq!(out, vec![r#"{"one": "x", "o": "p", "n": 3, "l": ["q", "q"], "m": {"k": "r"}}"#, "true"]);
+}
+
+const UNNAMED_RECORDS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type T = { "v": Int32, "l": T | Null }
+val any = (v: AnyVal): AnyVal => v
+val t: T = { "v": 1, "l": null }
+val x: { "xs": String[], "m": { String: Int32 }, "a": Int32, "t": T } = { "xs": ["a"], "m": { "a": 1 }, "a": 1, "t": t }
+var y = { "a": 1, "t": t }
+"#;
+
+/// #1291: a record binds its field types whether named, written inline or inferred, also one that
+/// holds a recursive value.
+#[test]
+fn test_an_unnamed_record_holding_a_recursive_value_checks_writes_through_any_val() {
+    let writes = [
+        "push(any(x)[\"xs\"], 1)",
+        "any(x)[\"m\"][\"b\"] = \"s\"",
+        "any(x)[\"a\"] = \"s\"",
+        "any(x)[\"t\"] = \"s\"",
+        "any(y)[\"a\"] = \"s\"",
+        "any(y)[\"t\"] = 5",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{UNNAMED_RECORDS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+#[test]
+fn test_values_of_the_type_are_written_into_an_unnamed_record_through_any_val() {
+    let out = run(&format!(
+        r#"{UNNAMED_RECORDS}
+push(any(x)["xs"], "b")
+any(x)["m"]["b"] = 2
+any(x)["a"] = 3
+any(x)["t"] = {{ "v": 2, "l": null }}
+any(y)["a"] = 4
+print(x)
+print(y)
+"#
+    ));
+    assert_eq!(
+        out,
+        vec![
+            r#"{"xs": ["a", "b"], "m": {"a": 1, "b": 2}, "a": 3, "t": {"v": 2, "l": null}}"#,
+            r#"{"a": 4, "t": {"v": 1, "l": null}}"#
+        ]
+    );
+}
