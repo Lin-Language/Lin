@@ -12725,3 +12725,147 @@ push(any(inner), 3)
 "#);
     assert!(fault.contains("element type"), "{fault}");
 }
+
+const PART_IMPORTS: &str = r#"import { print } from "std/io"
+import { range, map, filter, for, reduce, some, every, find, findMap, take, drop } from "std/iter"
+import { push, length, sort, slice } from "std/array"
+"#;
+
+fn part_views(src: &str) -> usize {
+    build_ir(src).matches("call ptr @lin_list_view(").count()
+}
+
+/// A list nothing else can reach cannot be written by a function the callback calls, whatever it is,
+/// so a part of it is read where it is.
+#[test]
+fn test_a_part_of_a_list_nothing_else_holds_is_not_copied() {
+    let src = format!(
+        r#"{PART_IMPORTS}val best = (rules: ((Int32, Int32) => Boolean)[], xs: Int32[]): Null =>
+  val sorted = xs.sort((a, b) => a - b)
+  print(sorted.filter((a, i) => !sorted.drop(i + 1).some(b => rules.every(r => r(a, b)))))
+  print(sorted.filter((a, i) => sorted.take(i).every(b => rules.every(r => r(b, a)))))
+  print(range(0, sorted.length()).map(i => sorted.slice(i, i + 3).reduce(0, (t, b) => if rules.every(r => r(i, b)) then t + b else t)))
+  print(range(0, 3).map(i => sorted.drop(i).find(b => rules.every(r => r(i, b)))))
+  print(range(0, 3).map(i => sorted.drop(i).findMap(b => if rules.every(r => r(i, b)) then b * 2 else null)))
+  range(0, 2).for(i => sorted.slice(-2).for(b => print(rules.every(r => r(i, b)))))
+  print(range(0, 2).map(i => sorted.drop(i).map(b => if rules.every(r => r(i, b)) then b else 0)))
+  print(range(0, 2).map(i => sorted.drop(i).filter(b => rules.every(r => r(i, b)))))
+
+best([(a, b) => a < b, (a, b) => b % 2 == 0], [5, 2, 8, 1, 4])
+"#
+    );
+    let expected = [
+        "[8]",
+        "[1, 2, 4, 8]",
+        "[6, 6, 12, 8, 8]",
+        "[2, 2, 4]",
+        "[4, 4, 8]",
+        "false",
+        "true",
+        "false",
+        "true",
+        "[[0, 2, 4, 0, 8], [2, 4, 0, 8]]",
+        "[[2, 4, 8], [2, 4, 8]]",
+    ];
+    assert!(part_views(&src) >= 8, "a part is copied: {} views", part_views(&src));
+    assert_eq!(run(&src), expected);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// Where something else can reach the list, the callback may write it, and the part is a copy made
+/// before the loop began.
+#[test]
+fn test_a_part_of_a_list_something_else_holds_is_copied() {
+    let cases = [
+        ("written by its name", "  val xs = range(0, 4).map(i => i)\n  val grow = (b: Int32): Boolean =>\n    xs.push(b + 10)\n    return false\n  print(xs.drop(1).some(grow))\n  print(xs)\n"),
+        ("a second name", "  val xs = range(0, 4).map(i => i)\n  val other = xs\n  print(xs.drop(1).every(b =>\n    other.push(b + 10)\n    return true\n  ))\n  print(xs)\n"),
+        ("passed on", "  val xs = range(0, 4).map(i => i)\n  hold(xs)\n  print(xs.drop(1).every(b => poke(b)))\n  print(xs)\n"),
+        ("stored", "  val xs = range(0, 4).map(i => i)\n  val box = { \"list\": xs }\n  print(xs.drop(1).every(b =>\n    box[\"list\"].push(b + 10)\n    return true\n  ))\n  print(xs)\n"),
+        ("a parameter", "  print(walk(range(0, 4).map(i => i)))\n"),
+        ("a top-level list", "  print(kept.drop(1).every(b => poke(b)))\n  print(kept)\n"),
+    ];
+    for (name, body) in cases {
+        let src = format!(
+            r#"{PART_IMPORTS}var held: Int32[] = []
+val kept = range(0, 4).map(i => i)
+val hold = (xs: Int32[]): Null =>
+  held = xs
+  return null
+val poke = (b: Int32): Boolean =>
+  if held.length() > 0 && held.length() < 9 then held.push(b + 10)
+  if kept.length() < 9 then kept.push(b + 20)
+  return true
+val walk = (xs: Int32[]): Boolean =>
+  held = xs
+  val all = xs.drop(1).every(b => poke(b))
+  print(xs)
+  return all
+val go = (): Null =>
+{body}
+go()
+"#
+        );
+        assert_eq!(part_views(&src), 0, "{name}");
+        let out = run(&src);
+        assert!(out.iter().all(|line| !line.contains("20, 30")), "{name}: {out:?}");
+        if let Some(asan) = run_asan_case(&src, true, true) {
+            assert_eq!(asan, out, "{name}");
+        }
+    }
+}
+
+/// A variable replaced while a part of its list is walked leaves the elements where they were.
+#[test]
+fn test_a_part_outlives_the_variable_that_held_its_list() {
+    let src = format!(
+        r#"{PART_IMPORTS}val go = (): Null =>
+  var xs = range(0, 6).map(i => "s${{i}}")
+  print(xs.drop(2).every(b =>
+    xs = []
+    print(b)
+    return true
+  ))
+  print(xs)
+  xs = range(0, 6).map(i => "t${{i}}")
+  val tail = xs.drop(4)
+  xs = []
+  print(tail)
+
+go()
+"#
+    );
+    let expected = ["s2", "s3", "s4", "s5", "true", "[]", r#"["t4", "t5"]"#];
+    assert_eq!(run(&src), expected);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// A write to a record through an element of the list reads back the same from a part of it.
+#[test]
+fn test_a_record_written_through_a_part_of_a_private_list_is_the_lists_own() {
+    let src = format!(
+        r#"{PART_IMPORTS}type P = {{ "n": Int32 }}
+val go = (touch: (P) => Null): Null =>
+  val xs = range(0, 4).map(i => {{ "n": i }})
+  xs.drop(1).for(p => touch(p))
+  print(xs.drop(2).map(p =>
+    touch(xs[3])
+    return p["n"]
+  ))
+  print(xs)
+
+go(p =>
+  p["n"] = p["n"] + 100
+  return null
+)
+"#
+    );
+    let out = run(&src);
+    assert_eq!(out, [r#"[102, 303]"#, r#"[{"n": 0}, {"n": 101}, {"n": 102}, {"n": 303}]"#]);
+    if let Some(asan) = run_asan_case(&src, true, true) {
+        assert_eq!(asan, out);
+    }
+}

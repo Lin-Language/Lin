@@ -3,7 +3,8 @@
 //! That needs two things: the list made must go nowhere it could be kept, so it is only indexed or
 //! passed to a stdlib function that reads its argument and answers with something else, or to a
 //! function of the program that does no more with it; and no list may be written while it lives,
-//! since the copy would not have seen the write.
+//! since the copy would not have seen the write. No list can be written that nothing else can reach:
+//! one made here and only ever read through its own name.
 
 use super::*;
 use crate::ir::ListRange;
@@ -12,7 +13,7 @@ use crate::monomorphize::for_each_child;
 
 /// Stdlib functions that only read the list given as their first argument and keep no hold of it.
 const READERS: &[&str] = &[
-    "length", "for", "map", "filter", "reduce", "some", "every", "find", "findIndex", "indexOf", "contains", "min",
+    "length", "for", "map", "filter", "reduce", "some", "every", "find", "findMap", "findIndex", "indexOf", "contains", "min",
     "max", "sum", "product", "join",
 ];
 
@@ -84,6 +85,68 @@ fn only_read(slot: usize, expr: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCt
     }
 }
 
+/// Stdlib functions that answer with a list of their own, never one somebody else holds.
+const MAKERS: &[&str] = &["map", "filter", "sort", "sortBy", "reverse", "slice", "take", "drop"];
+
+/// Remember `slot`, bound to `value` ahead of `rest` and `result`, when the list it names is made
+/// there and every use of the name only reads it.
+pub(crate) fn note_private_list(
+    slot: usize,
+    value: &TypedExpr,
+    rest: &[TypedStmt],
+    result: Option<&TypedExpr>,
+    builder: &FuncBuilder,
+    ctx: &mut LowerCtx,
+) {
+    let made = match peel_widening(value) {
+        TypedExpr::MakeArray { .. } => true,
+        TypedExpr::Call { func, partial: false, .. } => {
+            callee_name(func, builder, ctx).is_some_and(|name| MAKERS.contains(&name.as_str()))
+        }
+        _ => false,
+    };
+    // A test's mock of one of those may hand out a list it keeps.
+    if !made || !matches!(value.ty(), Type::Array(_)) || ctx.global_val_slots.contains_key(&slot) || !ctx.replaced_syms.is_empty() {
+        return;
+    }
+    let read = |e: &TypedExpr| reads_only(slot, e, builder, ctx);
+    let stays = rest.iter().all(|stmt| match stmt {
+        TypedStmt::Expr(e) => read(e),
+        TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } => read(value),
+        _ => false,
+    });
+    if stays && result.is_none_or(read) {
+        ctx.private_lists.insert(slot);
+    }
+}
+
+/// Whether every use of the name `slot` in `expr`, in the functions written there too, reads the
+/// list and gives nobody else a hold of it.
+fn reads_only(slot: usize, expr: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    let all = |args: &[TypedExpr]| args.iter().all(|a| reads_only(slot, a, builder, ctx));
+    match expr {
+        TypedExpr::LocalGet { slot: s, .. } => *s != slot,
+        TypedExpr::LocalSet { slot: s, value, .. } => *s != slot && reads_only(slot, value, builder, ctx),
+        TypedExpr::Index { object, key, .. } if is_slot(object, slot) => reads_only(slot, key, builder, ctx),
+        TypedExpr::Call { func, args, partial: false, .. }
+            if args.first().is_some_and(|list| is_slot(list, slot))
+                && callee_name(func, builder, ctx)
+                    .is_some_and(|name| READERS.contains(&name.as_str()) || MAKERS.contains(&name.as_str())) =>
+        {
+            all(&args[1..])
+        }
+        _ => {
+            let mut ok = true;
+            for_each_child(expr, &mut |child| ok = ok && reads_only(slot, child, builder, ctx));
+            ok
+        }
+    }
+}
+
+fn private(list: &TypedExpr, ctx: &LowerCtx) -> bool {
+    matches!(peel_widening(list), TypedExpr::LocalGet { slot, .. } if ctx.private_lists.contains(slot))
+}
+
 fn emit(operand: &Operand, ty: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let list = lower_expr(operand.list, builder, ctx);
     let mut bounds: Vec<Temp> = operand.bounds.iter().map(|b| lower_expr(b, builder, ctx)).collect();
@@ -128,7 +191,9 @@ pub(crate) fn lower_view_binding(
         .collect::<Option<Vec<_>>>()
         .unwrap_or_default();
     if after.len() != rest.len() + result.is_some() as usize
-        || !after.iter().all(|e| only_read(slot, e, builder, ctx) && !ctx.effects.of_body(&[], e).writes_lists())
+        || !after.iter().all(|e| {
+            only_read(slot, e, builder, ctx) && (private(operand.list, ctx) || !ctx.effects.of_body(&[], e).writes_lists())
+        })
     {
         return false;
     }
@@ -162,7 +227,7 @@ pub(crate) fn view_argument(
         partial: false,
         span: first.span(),
     };
-    if ctx.effects.of_body(&[], &call).writes_lists() {
+    if !private(operand.list, ctx) && ctx.effects.of_body(&[], &call).writes_lists() {
         return None;
     }
     let view = emit(&operand, &inner.ty(), builder, ctx);
