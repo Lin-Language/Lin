@@ -87,6 +87,9 @@ pub fn run(
     }
     // Last, so that no rewrite has to know about the hints.
     crate::record_prefetch::run(module);
+    if passes.bounds_elide {
+        crate::in_bounds::run(module);
+    }
     // The flat-nullable proof made before ownership still holds after every pass.
     crate::repr::assert_flat_nullable(module);
     stats

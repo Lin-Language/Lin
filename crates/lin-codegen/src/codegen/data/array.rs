@@ -265,6 +265,7 @@ impl<'ctx> Codegen<'ctx> {
         let len = self.builder.load(i64_ty, len_p, "rec_len");
         self.tbaa_tag_hdr(len);
         let outside = self.builder.int_compare(IntPredicate::UGE, idx, len.into_int_value(), "rec_oob");
+        let outside = self.unless_proven(outside);
         let ok_b = self.context.append_basic_block(llvm_fn, "rec_ok");
         let oob_b = self.context.append_basic_block(llvm_fn, "rec_oob");
         self.builder.conditional_branch(outside, oob_b, ok_b);
@@ -403,6 +404,11 @@ impl<'ctx> Codegen<'ctx> {
 
     /// The slot of element `idx` (an `i64`) in a tagged (0xFF) array: `lin_array_get` inlined, which
     /// is still called to fault on an index out of bounds. The result is borrowed from the array.
+    /// The "index is outside the list" test, false where the index is known to be inside.
+    pub(crate) fn unless_proven(&self, outside: inkwell::values::IntValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        if self.index_proven { self.context.bool_type().const_zero() } else { outside }
+    }
+
     pub(crate) fn tagged_array_slot(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>) -> BasicValueEnum<'ctx> {
         let i8_ty = self.context.i8_type();
         let i64_ty = self.context.i64_type();
@@ -413,6 +419,7 @@ impl<'ctx> Codegen<'ctx> {
         self.tbaa_tag_hdr(len);
         // One unsigned compare also rejects a negative index.
         let oob = self.builder.int_compare(IntPredicate::UGE, idx, len.into_int_value(), "slot_oob");
+        let oob = self.unless_proven(oob);
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let ok_b = self.context.append_basic_block(llvm_fn, "slot_ok");
         let oob_b = self.context.append_basic_block(llvm_fn, "slot_oob");
@@ -532,6 +539,7 @@ impl<'ctx> Codegen<'ctx> {
         let actual = self.unsigned_index(idx);
         let bound = self.index_bound(idx, len);
         let oob = self.builder.int_compare(IntPredicate::UGE, actual, bound, "flat_oob");
+        let oob = self.unless_proven(oob);
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let ok_b = self.context.append_basic_block(llvm_fn, "flat_get_ok");
@@ -770,6 +778,7 @@ impl<'ctx> Codegen<'ctx> {
         let actual = self.unsigned_index(idx);
         let bound = self.index_bound(idx, len);
         let oob = self.builder.int_compare(IntPredicate::UGE, actual, bound, "fset_oob");
+        let oob = self.unless_proven(oob);
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let ok_b = self.context.append_basic_block(llvm_fn, "fset_ok");
@@ -1328,6 +1337,7 @@ impl<'ctx> Codegen<'ctx> {
             let fd_len = self.builder.load(i64_ty, fd_len_p, "smat_fd_len").into_int_value();
             let fd_actual = idx;
             let fd_oob = self.builder.int_compare(IntPredicate::UGE, fd_actual, fd_len, "smat_fd_oob");
+            let fd_oob = self.unless_proven(fd_oob);
             let fd_ok_b = self.context.append_basic_block(llvm_fn, "smat_fd_ok");
             let fd_oob_b = self.context.append_basic_block(llvm_fn, "smat_fd_oob");
             self.builder.conditional_branch(fd_oob, fd_oob_b, fd_ok_b);
@@ -1393,6 +1403,7 @@ impl<'ctx> Codegen<'ctx> {
         let fd_actual = idx;
         // OOB cold path: delegate to the runtime for the fault message (same as 0xFE path above).
         let fd_oob = self.builder.int_compare(IntPredicate::UGE, fd_actual, fd_len, "smat_fd_oob");
+        let fd_oob = self.unless_proven(fd_oob);
         let fd_ok_b  = self.context.append_basic_block(llvm_fn, "smat_fd_ok");
         let fd_oob_b = self.context.append_basic_block(llvm_fn, "smat_fd_oob");
         self.builder.conditional_branch(fd_oob, fd_oob_b, fd_ok_b);

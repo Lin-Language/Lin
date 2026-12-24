@@ -240,6 +240,8 @@ pub struct Codegen<'ctx> {
     /// The references the current instruction is about to consume (an element store's value): released only by a
     /// fault that comes before the consumption, i.e. the checks ahead of the store.
     unwind_before_consume: Vec<UnwindItem<'ctx>>,
+    /// The instruction being emitted reads or writes a list element known to exist (`Instruction::IndexProven`).
+    index_proven: bool,
     /// The current function's list element reads that may use stack storage (`elem_scratch_temps`).
     scratch_candidates: std::collections::HashSet<lin_ir::ir::Temp>,
     /// Those of them that were read that way: their releases drop the payload and free no box.
@@ -437,6 +439,7 @@ impl<'ctx> Codegen<'ctx> {
             unwind_pads: false,
             unwind_items: Vec::new(),
             unwind_before_consume: Vec::new(),
+            index_proven: false,
             scratch_candidates: Default::default(),
             scratch_temps: Default::default(),
             scratch_request: false,
@@ -2076,6 +2079,7 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.store(gep, inc);
                 }
 
+                let mut next_index_proven = false;
                 for (instr_idx, instr) in block.instructions.iter().enumerate() {
                     builder_ext::set_unwind_site(None);
                     self.unwind_items.clear();
@@ -2145,7 +2149,9 @@ impl<'ctx> Codegen<'ctx> {
                     if !copy_phis_pending.is_empty() && !matches!(instr, Instruction::Phi { .. }) {
                         self.copy_phis_arrive(func, &mut copy_phis_pending, &copy_stage, &temp_map);
                     }
+                    self.index_proven = std::mem::take(&mut next_index_proven);
                     match instr {
+                        Instruction::IndexProven => next_index_proven = true,
                         Instruction::Const { dst, val } => {
                             let llvm_val = match val {
                                 Const::Int(v, ty) => self.compile_int_lit(*v, ty),

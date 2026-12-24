@@ -11,7 +11,7 @@ use lin_check::types::Type;
 use lin_parse::ast::BinOp;
 
 /// Identity for temporaries (SSA values within a function).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Temp(pub u32);
 
 /// Identity for basic blocks within a function.
@@ -606,6 +606,9 @@ pub enum Instruction {
     /// Cache hint in front of an element read in a loop over a record list: fetch the record some elements ahead of
     /// `index`. Reads one element pointer inside the list's bounds, writes nothing and cannot fault.
     PrefetchElem { array: Temp, index: Temp, arr_ty: Type },
+    /// The list element the next instruction reads or writes is known to exist (`in_bounds`), so it needs no bounds
+    /// check. Put in place after every other pass.
+    IndexProven,
     /// result = (BOXED `Object[]` array)[index][field] — a single field read of one element of a
     /// BOXED array whose element is a sealed/typed record stored as a heap `LinObject` (the boxed
     /// `Token[]` representation: a record with heap fields, NOT a packed sealed-scalar array).

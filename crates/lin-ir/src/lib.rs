@@ -4,6 +4,7 @@ pub mod elem_scratch;
 pub mod stdlib_effects;
 pub mod array_form;
 pub mod bounds_elide;
+pub mod in_bounds;
 pub mod box_shell;
 pub mod box_unbox_elide;
 pub mod carry;

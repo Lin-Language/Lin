@@ -2780,6 +2780,7 @@ impl<'ctx> Codegen<'ctx> {
         let len = self.builder.load(i64_ty, len_ptr, "sarr_len").into_int_value();
         let actual = idx;
         let oob = self.builder.int_compare(IntPredicate::UGE, actual, len, "sarr_oob");
+        let oob = self.unless_proven(oob);
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let ok_b = self.context.append_basic_block(llvm_fn, "sarr_ok");
