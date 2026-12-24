@@ -1,8 +1,9 @@
 //! A `take`, `drop` or `slice` that is only read is a view of its source instead of a copy of it.
 //!
 //! That needs two things: the list made must go nowhere it could be kept, so it is only indexed or
-//! passed to a stdlib function that reads its argument and answers with something else; and no list
-//! may be written while it lives, since the copy would not have seen the write.
+//! passed to a stdlib function that reads its argument and answers with something else, or to a
+//! function of the program that does no more with it; and no list may be written while it lives,
+//! since the copy would not have seen the write.
 
 use super::*;
 use crate::ir::ListRange;
@@ -47,6 +48,13 @@ pub(crate) fn is_reader(func: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx)
     callee_name(func, builder, ctx).is_some_and(|name| READERS.contains(&name.as_str()))
 }
 
+/// Whether the call hands its first argument to something that keeps no hold of it. A tail call
+/// would leave the frame the view's header lives in.
+fn takes_view(func: &TypedExpr, is_tail: bool, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    // A test's mock of a function is not the body looked at.
+    is_reader(func, builder, ctx) || !is_tail && ctx.replaced_syms.is_empty() && ctx.effects.keeps_no_hold(func, 0)
+}
+
 /// The reader `base` names, for tagging a specialisation of one.
 pub(crate) fn reader_name(base: &str) -> Option<&'static str> {
     READERS.iter().copied().find(|name| *name == base)
@@ -62,8 +70,8 @@ fn only_read(slot: usize, expr: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCt
         TypedExpr::LocalGet { slot: s, .. } => *s != slot,
         TypedExpr::LocalSet { slot: s, value, .. } => *s != slot && only_read(slot, value, builder, ctx),
         TypedExpr::Index { object, key, .. } if is_slot(object, slot) => only_read(slot, key, builder, ctx),
-        TypedExpr::Call { func, args, partial: false, .. }
-            if args.first().is_some_and(|list| is_slot(list, slot)) && is_reader(func, builder, ctx) =>
+        TypedExpr::Call { func, args, partial: false, is_tail, .. }
+            if args.first().is_some_and(|list| is_slot(list, slot)) && takes_view(func, *is_tail, builder, ctx) =>
         {
             args[1..].iter().all(|a| only_read(slot, a, builder, ctx))
         }
@@ -135,13 +143,14 @@ pub(crate) fn view_argument(
     func: &TypedExpr,
     args: &[TypedExpr],
     result_type: &Type,
+    is_tail: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Option<Vec<TypedExpr>> {
     let first = args.first()?;
     let inner = peel_widening(first);
     let operand = viewable(inner, builder, ctx)?;
-    if !is_reader(func, builder, ctx) {
+    if !takes_view(func, is_tail, builder, ctx) {
         return None;
     }
     // The call as a whole: a function passed by value runs, which reading it alone would not show.
