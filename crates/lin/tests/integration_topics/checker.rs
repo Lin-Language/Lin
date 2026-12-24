@@ -6251,3 +6251,30 @@ print(toString(b))
     let written = "{\"l\": [{\"k\": \"b\", \"s\": \"w\"}], \"n\": [[{\"k\": \"b\", \"s\": \"w\"}]], \"m\": {\"x\": {\"k\": \"b\", \"s\": \"w\"}}, \"t\": [{\"k\": \"b\", \"s\": \"w\"}, 5]}";
     assert_eq!(out, [written, written]);
 }
+
+/// The shapes a recursive field can take, each naming the type itself in more than one union member.
+const RECURSIVE_FIELDS: [&str; 3] = ["X | X[]", "X | Null | X[]", "X | { String: X }"];
+
+#[test]
+fn test_two_recursive_types_of_one_shape_compare_in_bounded_time() {
+    for field in RECURSIVE_FIELDS {
+        let (d, w) = (field.replace('X', "D"), field.replace('X', "W"));
+        let (ok, out) = check_source(&format!(
+            "type D = {{ \"n\": Int32, \"in\": {d} }}\ntype W = {{ \"n\": Int32, \"in\": {w} }}\nval f = (d: D): W => d\n"
+        ));
+        assert!(ok, "{field}: {out}");
+    }
+}
+
+#[test]
+fn test_a_difference_inside_two_recursive_types_is_still_refused() {
+    for field in RECURSIVE_FIELDS {
+        let (d, w) = (field.replace('X', "D"), field.replace('X', "W"));
+        for n in ["Int32 | String", "Int8"] {
+            let (ok, out) = check_source(&format!(
+                "type D = {{ \"n\": Int32, \"in\": {d} }}\ntype W = {{ \"n\": {n}, \"in\": {w} }}\nval f = (d: D): W => d\n"
+            ));
+            assert!(!ok && out.contains("Expected type W, got D"), "{field} {n}: {out}");
+        }
+    }
+}
