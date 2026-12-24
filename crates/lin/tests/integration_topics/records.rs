@@ -15588,8 +15588,6 @@ print(k["c"][0]["n"])
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(out, ["2", "8"]);
 }
-    assert!(!body.contains("rcret") && !body.contains("srel_"), "an intermediate record was counted:\n{body}");
-}
 
 /// #1301: a literal nested in a tuple type that refers to itself takes that type.
 #[test]
@@ -15629,6 +15627,3 @@ if next != null then print(next)
         ]
     );
 }
-/// Types that name themselves through a list, map or tuple, and a value of the first.
-const RECURSIVE_SLOTS: &str = r#"
-import { print } from "std/io"
