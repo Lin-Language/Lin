@@ -12922,3 +12922,30 @@ print("done ${xs[0]}")
         "sort_fault",
     );
 }
+
+#[test]
+fn test_a_member_test_by_layout_leaks_nothing() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+
+type Trip = { "origin": String, "trip": String, "calls": Int32[] }
+type Walk = { "origin": String, "duration": Int32, "start": Int32 }
+type Leg = Trip | Walk
+
+val tests = (leg: Leg): String => "${toString(leg is Walk)} ${toString(leg is Trip)}"
+
+range(0, {N}).for(i =>
+  val trip: Leg = { "origin": "a${toString(i)}", "trip": "t", "calls": [i] }
+  val wider = { "origin": "b", "duration": i, "start": 1, "note": "n${toString(i)}" }
+  val walk: Leg = wider
+  print("${tests(trip)} ${tests(walk)}")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "member_test_by_layout",
+    )
+}

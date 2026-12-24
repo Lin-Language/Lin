@@ -1152,8 +1152,15 @@ pub unsafe extern "C" fn lin_value_field_settled(value: *const TaggedVal, key: *
             let record = (*value).payload as *const u8;
             let desc = *(record.add(16) as *const *const u8);
             // A field held as a number, a Boolean or a string is left alone, and reading it would box it.
-            if crate::sealed::record_find_field(desc, (*key).as_str().as_bytes()).is_some_and(|(_, nkind, _)| is_plain_kind(nkind)) {
-                return true;
+            // A list is looked at where it is.
+            match crate::sealed::record_find_field(desc, (*key).as_str().as_bytes()) {
+                None => return true,
+                Some((_, nkind, _)) if is_plain_kind(nkind) => return true,
+                Some((offset, nkind, _)) if nkind & !lin_common::tags::NKIND_NOT_NULL == lin_common::tags::NKIND_ARRAY => {
+                    let list = *(record.add(offset as usize) as *const u64);
+                    return settled(&TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: list }, 0);
+                }
+                Some(_) => {}
             }
             let found = crate::sealed::record_get_field_bytes(record, (*key).as_str().as_bytes());
             if found.is_null() {

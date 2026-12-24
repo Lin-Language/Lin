@@ -778,6 +778,9 @@ pub struct HasDesc {
     /// satisfies the pattern by its declared fields, and no other member is an object at runtime.
     /// The test is then the value's object tag alone, with no field probe.
     pub by_type: bool,
+    /// The record types among the scrutinee's static union members, when the test is for field names
+    /// alone: a record laid out as one of them is answered from its layout, with no lookup.
+    pub layouts: Vec<Type>,
 }
 
 /// Unary operators.

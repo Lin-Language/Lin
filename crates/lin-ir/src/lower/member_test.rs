@@ -80,7 +80,7 @@ fn pattern(shape: &[(&String, Option<Type>)]) -> TypedPattern {
 }
 
 /// The members of the union `ty`, through aliases and nested unions.
-fn members(ty: &Type, named_defs: &[(String, Type)], depth: usize, out: &mut Vec<Type>) -> bool {
+pub(super) fn members(ty: &Type, named_defs: &[(String, Type)], depth: usize, out: &mut Vec<Type>) -> bool {
     if depth > 16 {
         return false;
     }

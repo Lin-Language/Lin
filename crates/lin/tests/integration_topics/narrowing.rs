@@ -2450,3 +2450,55 @@ typed(s)
         }
     }
 }
+
+const LAYOUT_TESTS: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, range, for } from "std/iter"
+import { push } from "std/array"
+
+type Trip = { "origin": String, "trip": String, "calls": Int32[] }
+type Walk = { "origin": String, "duration": Int32, "start": Int32 }
+type Leg = Trip | Walk
+
+val kind = (leg: Leg): String =>
+  return match leg
+    is Walk => "walk ${toString(leg["duration"])}"
+    is Trip => "trip ${leg["trip"]}"
+
+val tests = (leg: Leg): String => "${toString(leg is Walk)} ${toString(leg is Trip)} ${kind(leg)}"
+
+val main = (): Null =>
+  val trip: Trip = { "origin": "a", "trip": "t1", "calls": [1] }
+  val walk: Walk = { "origin": "b", "duration": 5, "start": 0 }
+  val wider = { "origin": "c", "duration": 6, "start": 1, "note": "n" }
+  val reordered = { "start": 2, "duration": 7, "origin": "d" }
+  val both = { "origin": "e", "trip": "t2", "calls": [2], "duration": 8, "start": 3 }
+  val legs: Leg[] = [trip, walk, wider, reordered, both]
+  val any: AnyVal = { "origin": "f", "duration": 9, "start": 4 }
+  match any
+    is Walk => legs.push(any)
+    else => print("no")
+  legs.for(leg => print(tests(leg)))
+
+main()
+"#;
+
+/// A record laid out as a member of the union is told by its layout; any other is looked into, with the
+/// same answers.
+#[test]
+fn test_a_record_is_told_by_its_layout() {
+    let expected = [
+        "false true trip t1",
+        "true false walk 5",
+        "true false walk 6",
+        "true false walk 7",
+        "true true walk 8",
+        "true false walk 9",
+    ];
+    assert_eq!(run(LAYOUT_TESTS), expected);
+    if let Some(asan) = run_asan_case_full(LAYOUT_TESTS, None, true, true, true) {
+        assert_eq!(asan, expected);
+    }
+    let ir = build_ir(LAYOUT_TESTS);
+    assert!(ir.contains("layout_hit"), "no layout is compared:\n{ir}");
+}
