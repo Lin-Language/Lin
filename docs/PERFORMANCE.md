@@ -956,6 +956,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Fusing `min`/`max` into the chain | 2 to 3x slower than building the list first (9 to 30 ms) | The first-element rule, or an extreme start value and a seen flag, stops the loop vectorising. |
 | A fused `flatMap` whose callback builds its list, under a fold | 10x slower (23 to 230 ms) | The fused engine allocates each inner list; the plain `flatMap` pushes literal elements. Written-out lists are now spliced. |
 | 64-byte function alignment for the runtime library (`-align-all-functions=6`, as generated code has) | Over 95 benchmarks a median -0.3% against a -0.7% control; `micro_string_literal_eq` 14–21% slower (controls within 4%); binaries about 10 KB larger | Runtime hot functions move 5–10% on where they land in a cache line (`lin_string_append`); aligning their starts only changes which program is unlucky. |
+| Setting a new string's ASCII state in `replaceAll`/`toUpper`, to save `length` its scan | Not built | The state is part of the cached hash word, so setting it at creation costs a full hash, more than the scan. |
 
 ---
 
