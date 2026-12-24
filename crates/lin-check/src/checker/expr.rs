@@ -5430,23 +5430,32 @@ impl Checker {
                 }
             }
         }
-        let shared: IndexMap<String, Type> =
+        let mut shared: IndexMap<String, Type> =
             shared.into_iter().map(|(key, types)| (key, Type::flatten_union(types))).collect();
-        // A literal typed by several records at once must still be one of them: one that declares,
-        // itself, every type the others add.
+        // A literal typed by several records at once must still be one of them: one that holds every
+        // type the others add, whose types it then takes.
         let members = |ty: &Type| match ty {
             Type::Union(members) => members.clone(),
             other => vec![other.clone()],
         };
-        let one_of_them = records.iter().any(|(record, _)| {
+        let (record, _) = records.iter().find(|(record, _)| {
             shared.iter().all(|(key, ty)| {
                 record.get(key).is_none_or(|want| {
                     let declared = members(want);
-                    members(ty).iter().all(|member| declared.contains(member))
+                    members(ty).iter().all(|member| {
+                        declared.contains(member)
+                            || matches!(member, Type::StrLit(_) | Type::IntLit(_))
+                                && declared.iter().any(|d| self.types_compatible(member, d))
+                    })
                 })
             })
-        });
-        (!shared.is_empty() && one_of_them).then_some(shared)
+        })?;
+        for (key, ty) in &mut shared {
+            if let Some(want) = record.get(key) {
+                *ty = want.clone();
+            }
+        }
+        (!shared.is_empty()).then_some(shared)
     }
 
     /// `check_expr`, done once per type for a value made of literals alone, which checks the same

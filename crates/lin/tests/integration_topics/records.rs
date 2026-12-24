@@ -15971,3 +15971,16 @@ print(v)
 "#);
     assert_eq!(out, vec!["A", r#"{"u": null, "w": null}"#]);
 }
+
+#[test]
+fn test_a_literal_takes_the_types_of_the_record_that_holds_the_other_records_literals() {
+    let out = run(r#"
+import { print } from "std/io"
+type A = { "s": "c" | "d", "n": Int32 }
+type B = { "s": String | Null, "n": Int32 }
+val w: A | B = { "s": "c", "n": 1 }
+if w is B then w["s"] = null
+print(w)
+"#);
+    assert_eq!(out, vec![r#"{"s": null, "n": 1}"#]);
+}
