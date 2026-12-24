@@ -2022,8 +2022,10 @@ impl Type {
         };
         match (body(a), body(b)) {
             (Some(x), Some(y)) => x == y || Type::same_sum_tags_in(&x, &y, seen),
-            // An alias with no recorded expansion cannot be told from a written-out one.
-            _ => matches!(a, Type::Named(_)) != matches!(b, Type::Named(_)),
+            _ => {
+                debug_assert!(false, "no expansion recorded for an alias: {a} vs {b}");
+                false
+            }
         }
     }
 
