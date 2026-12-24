@@ -2542,6 +2542,17 @@ pub unsafe extern "C" fn lin_union_force_to_map(tv: *const u8) -> *mut LinMap {
     dynamic_to_map(tv as *const TaggedVal)
 }
 
+/// The map a `{ K: V } | Null` box holds, with a reference of its own, or null for `Null`. A record in
+/// the box is materialised as [`dynamic_to_map`] does.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_or_null(tv: *const u8) -> *mut LinMap {
+    let tv = tv as *const TaggedVal;
+    if tv.is_null() || (*tv).tag == crate::tagged::TAG_NULL {
+        return std::ptr::null_mut();
+    }
+    dynamic_to_map(tv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

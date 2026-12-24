@@ -966,6 +966,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Setting a new string's ASCII state in `replaceAll`/`toUpper`, to save `length` its scan | Not built | The state is part of the cached hash word, so setting it at creation costs a full hash, more than the scan. |
 | Faster list growth (4x instead of 2x, or a capacity hint) | Not built. The class counter's `memcpy` is 14% of instructions but not time: 48 ms now, 47 with 4x, 49 with a hint (Rust 30). Only one very large list gains: 10M pushes 15 to 11 ms (4x) or 8 (hint), peak memory 119 to 72 or 47 MB | 10M pushes spread over lists of 1k or 100k do not change (18 to 19 ms, 10 ms). mimalloc's `realloc` never grew a buffer in place (every one of 80,000, 1,500, 22 and 48,000 growths moved, up to 64 MB), so each growth is a copy. If memory matters, use 4x only above a few MB. |
 | Borrowing a record and the closures in its fields across calls of those closures (`rule["test"](i)` in a `reduce` over rules) | Not built: ceiling 1.4x (about 85M of 122M instructions; each element is retained once and each closure read out of a field once, about 32 of 59 instructions a rule) | The called closures are unknown, so proving that they write neither the list nor the record needs a whole-program effect summary over closures. |
+| Handing an argument's reference to a function that keeps it on every path (the callee stops retaining, the caller's last use stops releasing) | Not built: at most about 2% of instructions | Of 240 benchmarks, stdlib tests and examples, 136 have such a call whose argument is in its last use (1,063 call sites, 657 of them in the test helpers `expect` and `failCompare`). At about 10 to 15 instructions a pair: `interp` 2% (a push per token), RAPTOR load 0.2% (a push per row); `lists`, `records`, `binarytrees`, `hashjoin`, `analytics` and `closures` have at most one such call per run. Calls through function values and into the runtime were not counted. |
 
 ---
 
@@ -1000,6 +1001,27 @@ Rust's time divided by Lin's, geometric mean: 1.11 over the 13 workloads the tab
 
 `revcomp` runs at one of two speeds: 517 or 668 ms on `459ad6f0` on 2026-12-23, and 666 on both `459ad6f0` and this
 master on 2026-12-24, so the difference from the table below is not a change in the compiler. The cause is not known.
+
+### Merging two sorted lists of records, 2026-12-24
+
+A program that merges two 20,000-element `Event[]` lists by `at` with `out.push(a[i])`, 100 times. Callgrind
+instructions: Lin 469M, Rust with `Vec<Event>` (8-byte copies) 147M, Rust with `Vec<Rc<Event>>` 182M. A Lin record is a
+reference, so the `Rc` program is the one that does the same work: 2.6 times, not 3.2.
+
+| Part of Lin's 469M | Instructions | Per element |
+|---|---:|---:|
+| `merge` | 268M | 67 |
+| the `reduce` over the result | 97M | 24 |
+| `memcpy` | 51M | |
+| releasing the elements | 48M | 12 |
+
+- Releasing the elements is inherent: the result holds a reference to each, and dropping a `Vec<Rc<_>>` does the same.
+- `memcpy` is the result growing by doubling, which `Vec` does too, and callgrind counts `rep movsb` per byte.
+- In `merge`, one retain and release pair per element is redundant (about 10 of the 67): reading `a[i]` takes a
+  reference, the inlined `push` takes another, and the first is dropped. Passing an owned argument into a function that
+  keeps it would remove the pair.
+- The rest is each `a[i]` testing the length, the prefetch distance, the list's layout (packed or pointers) and `null`.
+  Testing the layout outside the loop would be a larger change.
 
 ### All seven languages, 2026-12-23
 
