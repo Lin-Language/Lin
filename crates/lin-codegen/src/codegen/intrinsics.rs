@@ -1955,6 +1955,17 @@ impl<'ctx> Codegen<'ctx> {
                 let boxer = self.get_or_declare_fn(boxer, ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(boxer, &[args[0].into()], "box_sum").try_as_basic_value().unwrap_basic()
             }
+            Intrinsic::MapRecordCopy { graph } => {
+                let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
+                let node = self.map_copy_nodes(graph);
+                let boxed = arg_tys.first().is_some_and(Self::is_union_type);
+                let name = if boxed { "lin_record_copy_boxed" } else { "lin_record_copy_map" };
+                let copy = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                self.builder
+                    .call(copy, &[value.into(), node.into()], "record_copy")
+                    .try_as_basic_value()
+                    .unwrap_basic()
+            }
             Intrinsic::ConvertContainer { target } => {
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let shape = self.shape_of(target).unwrap_or_else(|| ptr_ty.const_null());

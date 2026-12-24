@@ -13233,3 +13233,88 @@ type T = P | Q
     let value = (0..30).fold("null".to_string(), |v, _| format!(r#"{{ "w": 2, "k": {v} }}"#));
     assert!(!check_answers(&format!("{alike}val x: T = {value}\n")));
 }
+
+// #1253: a record held as a map is copied where it goes into a record type with other field types.
+const HELD_AS_MAP: &str = r#"
+import { print } from "std/io"
+type Q = { "t": "q" }
+type S = { "n": Int32 }
+type M = { "t": "p", "k": UM | Null, "n": Int32 }
+type UM = M | Q
+type N = { "t": "p", "k": UN | Null, "s": S, "m": M, "n": Int32 }
+type UN = N | Q
+type S2 = { "n": Int32 | String }
+type M2 = { "t": "p", "k": UM | Null, "n": Int32 | String }
+type W = { "t": "p", "k": UN | Null, "s": S2, "m": M2, "n": Int32 | String }
+type HN = { "h": N, "o": N }
+type HW = { "h": W, "o": N }
+val s: S = { "n": 4 }
+val m: M = { "t": "p", "k": null, "n": 3 }
+val a: N = { "t": "p", "k": null, "s": s, "m": m, "n": 5 }
+val poke = (w: W): Null =>
+  w["n"] = "boom"
+  w["s"]["n"] = "s"
+  w["m"]["n"] = "m"
+  print("${w["n"]} ${w["s"]["n"]} ${w["m"]["n"]}")
+  return null
+val show = (): Null =>
+  print("${a["n"] + 1} ${a["s"]["n"] + 1} ${a["m"]["n"] + 1}")
+  return null
+"#;
+
+#[test]
+fn test_a_map_held_record_converted_to_other_field_types_is_a_copy_at_every_depth() {
+    let writes = "w[\"n\"] = \"boom\"\nw[\"s\"][\"n\"] = \"s\"\nw[\"m\"][\"n\"] = \"m\"\nprint(\"${w[\"n\"]} ${w[\"s\"][\"n\"]} ${w[\"m\"][\"n\"]}\")\nshow()\n";
+    let sites = [
+        "val w: W = a\n",
+        "val l: W[] = [a]\nval w = l[0]\n",
+        "val h: HW = { \"h\": a, \"o\": a }\nval w = h[\"h\"]\n",
+        "val h: HN = { \"h\": a, \"o\": a }\nval g: HW = h\nval w = g[\"h\"]\n",
+    ];
+    for site in sites {
+        assert_eq!(run(&format!("{HELD_AS_MAP}{site}{writes}")), vec!["boom s m", "6 5 4"], "{site}");
+    }
+    let nullable = "val o: N | Null = a\nval g: W | Null = o\nif g != null then\n  poke(g)\nshow()\n";
+    assert_eq!(run(&format!("{HELD_AS_MAP}{nullable}")), vec!["boom s m", "6 5 4"]);
+}
+
+#[test]
+fn test_a_map_held_record_bound_to_its_own_type_is_the_same_record() {
+    let out = run(&format!(
+        r#"{HELD_AS_MAP}
+val x: N = a
+val u: UN | Null = a
+x["n"] = 7
+show()
+"#
+    ));
+    assert_eq!(out, vec!["8 5 4"]);
+}
+
+#[test]
+fn test_a_call_that_writes_a_copied_map_held_record_is_refused() {
+    for program in ["poke(a)\n", "val g = (): W => return a\nval w = g()\nw[\"n\"] = 1\n"] {
+        let err = run_expect_err(&format!("{HELD_AS_MAP}{program}"));
+        assert!(err.contains("cop"), "{program}: {err}");
+    }
+}
+
+#[test]
+fn test_a_sum_typed_value_converted_to_other_field_types_is_not_copied_as_a_map() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type Q = { "t": "q" }
+type N = { "t": "p", "k": UN | Null, "n": Int32 }
+type UN = N | Q
+type W = { "t": "p", "k": UW | Null, "n": Int32 | String }
+type UW = W | Q
+val a: N = { "t": "p", "k": null, "n": 5 }
+val u: UN = a
+val v: UW = u
+if v is W then
+  print("${v["n"]}")
+"#,
+    );
+    assert_eq!(out, vec!["5"]);
+}

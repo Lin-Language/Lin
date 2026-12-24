@@ -260,6 +260,11 @@ pub enum Intrinsic {
     /// A new box owning a reference to the sum node argument (null for a null node), so that a tuple
     /// slot holds the value itself and not a copy of it.
     BoxSum,
+    /// The record argument, held as a map, with the fields `graph` names copied. Returns an owned
+    /// reference.
+    MapRecordCopy {
+        graph: Box<crate::map_copy::CopyGraph>,
+    },
     /// The `AnyVal` argument converted to the tuple or list `target`: itself where what it was
     /// declared with fits, otherwise a copy. Returns an owned reference.
     ConvertContainer {

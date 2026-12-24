@@ -92,7 +92,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // Both operands are read-only. CONFIDENT.
         ObjectGet => IntrinsicConv::new(vec![Borrow, Borrow], Borrow),
         // lin_sumnode_box_retained(node): retains the node, returns a fresh box.
-        BoxSum => IntrinsicConv::new(vec![Borrow], Own),
+        BoxSum | MapRecordCopy { .. } => IntrinsicConv::new(vec![Borrow], Own),
         // lin_object_has(obj, key) -> bool: read-only membership test. CONFIDENT.
         ObjectHas => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // lin_object_eq(a, b) -> i8: deep structural equality, reads both. ret is a scalar bool
