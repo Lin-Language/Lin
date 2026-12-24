@@ -18,7 +18,7 @@ use crate::tagged::*;
 pub(crate) struct Owned(pub(crate) TaggedVal);
 
 impl Owned {
-    fn new(tag: u8, payload: u64) -> Owned {
+    pub(crate) fn new(tag: u8, payload: u64) -> Owned {
         Owned(TaggedVal { tag, _pad: [0; 7], payload })
     }
 
@@ -53,12 +53,46 @@ impl Misfit {
                 detail.map(|d| format!(" ({d})")).unwrap_or_default()
             ),
             Misfit::Field(name, detail) => format!(
-                "Runtime error: the value written to the record field `{name}` is not of the field's type{}. For parsed data, decode into a type that allows the value with `T.fromJson(value)`",
+                "Runtime error: the value written to the record field `{name}` is not of the field's type{}",
                 detail.map(|d| format!(" ({d})")).unwrap_or_default()
             ),
         };
         crate::fault::runtime_fault(&message)
     }
+}
+
+/// `misfit`, saying what the field of `shape` takes and what `value` is where nothing more says so.
+fn describe(misfit: Misfit, shape: &Shape, value: &TaggedVal) -> Misfit {
+    let Misfit::Value(None) = misfit else { return misfit };
+    let taken = if shape.number != 0 {
+        type_name(shape.number as u8).to_string()
+    } else {
+        let kinds = [
+            (bits::BOOL, "a Boolean"),
+            (bits::NUMBER, "a number"),
+            (bits::STRING, "a String"),
+            (bits::LIST, "a list"),
+            (bits::OBJECT, "a record or map"),
+            (bits::FUNCTION, "a function"),
+            (bits::NULL, "null"),
+        ];
+        let taken: Vec<_> = kinds.iter().filter(|(kind, _)| shape.accepts & kind != 0).map(|(_, name)| *name).collect();
+        taken.join(" or ")
+    };
+    let written = match value.tag {
+        TAG_NULL => "null",
+        TAG_BOOL => "a Boolean",
+        TAG_STR => "a String",
+        TAG_ARRAY => "a list",
+        TAG_FUNCTION => "a function",
+        TAG_OBJECT | TAG_MAP | TAG_RECORD | TAG_SUMNODE => "a record or map",
+        _ => "a number",
+    };
+    // A value of the right kind that was still refused differs further in.
+    if taken.is_empty() || taken == written {
+        return Misfit::Value(None);
+    }
+    Misfit::Value(Some(format!("it takes {taken}, not {written}")))
 }
 
 /// `Ok(None)` when the value can be stored as it is.
@@ -253,6 +287,15 @@ unsafe fn stamp_fields(shape: &Shape, map: *mut LinMap) {
     }
 }
 
+/// The misfit of `value` stored into the field `slot`.
+unsafe fn slot_misfit(slot: &Slot, value: &TaggedVal, misfit: Misfit) -> Misfit {
+    let misfit = match slot.shape.as_ref() {
+        Some(shape) => describe(misfit, shape, value),
+        None => misfit,
+    };
+    field_misfit(slot.key, misfit)
+}
+
 /// The misfit of a value stored into the field named `key`.
 unsafe fn field_misfit(key: *const u8, misfit: Misfit) -> Misfit {
     match misfit {
@@ -269,7 +312,7 @@ unsafe fn conform_map_record(shape: &Shape, map: *mut LinMap) -> Conformed {
     for slot in slots_of(shape) {
         let found = crate::map::lin_map_get(map, slot.key as *const LinString);
         let value = if found.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { std::ptr::read(found) };
-        conform(slot.shape, &value).map_err(|e| field_misfit(slot.key, e))?;
+        conform(slot.shape, &value).map_err(|e| slot_misfit(slot, &value, e))?;
     }
     Ok(None)
 }
@@ -292,7 +335,7 @@ unsafe fn record_store(map: *mut LinMap, key: *mut LinString, value: *const Tagg
     };
     let null = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let value = if value.is_null() { &null } else { &*value };
-    let converted = conform(slot.shape, value).unwrap_or_else(|e| field_misfit(slot.key, e).fault("record"));
+    let converted = conform(slot.shape, value).unwrap_or_else(|e| slot_misfit(slot, value, e).fault("record"));
     let stored = converted.as_ref().map_or(value, |c| &c.0);
     if takes_stamp(slot.shape) {
         stamp_value(slot.shape, stored);
@@ -822,10 +865,6 @@ pub(crate) unsafe fn conform_field(nkind: u32, nested: *const u8, value: &Tagged
         schema: std::ptr::null(),
         own: std::ptr::null(),
     };
-    // A row of a scalar or string kind carries a shape when its type is a literal one.
-    if !nested.is_null() && !matches!(nkind, NKIND_ARRAY | NKIND_MAP | NKIND_SEALED | NKIND_TAGGED | NKIND_SUMNODE) {
-        return conform(nested as *const Shape, value);
-    }
     let field = match nkind {
         NKIND_INT8 => plain(bits::NUMBER, TAG_INT8),
         NKIND_INT16 => plain(bits::NUMBER, TAG_INT16),
@@ -843,7 +882,7 @@ pub(crate) unsafe fn conform_field(nkind: u32, nested: *const u8, value: &Tagged
         NKIND_SEALED => Shape { record: nested, ..plain(bits::OBJECT | bits::NULL, 0) },
         NKIND_ARRAY | NKIND_MAP | NKIND_TAGGED => {
             if !nested.is_null() {
-                return conform(nested as *const Shape, value);
+                return conform(nested as *const Shape, value).map_err(|e| describe(e, &*(nested as *const Shape), value));
             }
             match nkind {
                 NKIND_ARRAY => plain(bits::LIST, 0),
@@ -854,7 +893,7 @@ pub(crate) unsafe fn conform_field(nkind: u32, nested: *const u8, value: &Tagged
         // A sum is projected by the pack, which faults on a value that is not of it.
         _ => return Ok(None),
     };
-    conform(&field, value)
+    conform(&field, value).map_err(|e| describe(e, &field, value))
 }
 
 unsafe fn stamp_elements(element_shape: &Shape, shape: *const Shape, arr: *mut LinArray) {

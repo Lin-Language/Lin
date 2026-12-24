@@ -3900,10 +3900,12 @@ fn tuple_entering_list(value: &TypedExpr, container: &Type, key: &TypedExpr) -> 
 }
 
 /// A record stored into a slot of a union or `AnyVal` that holds it by pointer enters it first, as at any
-/// other boundary: stored as it is, it would be copied into a map.
+/// other boundary: stored as it is, it would be copied into a map. So does one going into a
+/// self-referencing record position of another layout, which is converted at every depth.
 fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
     let from = value.ty();
-    let shares = slot.union_keeps_record_packed(&from)
+    let shares = (slot.is_self_referencing_record() && crate::anon_safety::conversion_copies(&from, slot))
+        || slot.union_keeps_record_packed(&from)
         || (slot.is_any_val() && Type::sealed_fields(&from).is_some())
         || (Type::sum_type_or_null(slot) && matches!(from, Type::Object { .. }));
     shares.then(|| TypedExpr::Coerce {
