@@ -15879,3 +15879,169 @@ put(r, wire)
         assert!(fault.contains(field) && fault.contains("not of the field's type"), "{fault}");
     }
 }
+
+/// Stores into a list, map or record that was viewed more widely are checked at run time, as are `is` tests and the
+/// record conversions they make. Each walks a value that holds itself, or shares its parts, once.
+const CYCLIC_STORES: &str = r##"import { push, insertAt, length } from "std/array"
+import { print } from "std/io"
+import { range, for, concat } from "std/iter"
+import { toString } from "std/string"
+
+type N = { "name": String, "kids": N[], "by": { String: N }, "pair": [N | Null, Int32], "l": N | Null, "r": N | Null }
+
+val node = (name: String): N =>
+  val kids: N[] = []
+  val by: { String: N } = {}
+  return { "name": name, "kids": kids, "by": by, "pair": [null, 1], "l": null, "r": null }
+
+val cyclic = (): N =>
+  val n = node("c")
+  n["kids"].push(n)
+  n["kids"].push(n)
+  n["by"]["a"] = n
+  n["by"]["b"] = n
+  n["pair"] = [n, 2]
+  n["l"] = n
+  n["r"] = n
+  return n
+
+val dag = (depth: Int32): N =>
+  var n = node("leaf")
+  range(0, depth).for(i =>
+    val up = node("up")
+    up["l"] = n
+    up["r"] = n
+    up["kids"].push(n)
+    up["kids"].push(n)
+    n = up
+  )
+  return n
+
+val stores = (v: N, label: String): Null =>
+  val xs: N[] = [node("x")]
+  val seenList: AnyVal = xs
+  xs.push(v)
+  print("${label} push")
+  xs[0] = v
+  print("${label} element write")
+  xs.insertAt(0, v)
+  print("${label} insertAt")
+  val ys = xs.concat([v])
+  val zs: N[] = [v, ...xs]
+  val seenBoth: AnyVal = ys
+  ys.push(v)
+  zs.push(v)
+  print("${label} concat spread ${length(ys)} ${length(zs)}")
+  val m: { String: N } = {}
+  val seenMap: AnyVal = m
+  m["k"] = v
+  print("${label} map set")
+  val holder: { "x": N } = { "x": node("x") }
+  val open: AnyVal = holder
+  open["x"] = v
+  print("${label} field write ${holder["x"]["name"]}")
+  val any: AnyVal = v
+  match any
+    is N => print("${label} is")
+    else => print("${label} is not")
+  val listed: AnyVal = [v, v]
+  match listed
+    is N[] => print("${label} is list")
+    else => print("${label} is not list")
+  return null
+
+stores(cyclic(), "cycle")
+stores(dag(40), "dag")
+"##;
+
+#[test]
+fn test_stores_and_is_tests_of_cyclic_and_shared_values_end() {
+    let mut want = Vec::new();
+    for value in ["cycle", "dag"] {
+        for step in ["push", "element write", "insertAt", "concat spread 5 5", "map set", "field write", "is", "is list"] {
+            want.push(match (step, value) {
+                ("field write", "cycle") => "cycle field write c".to_string(),
+                ("field write", _) => "dag field write up".to_string(),
+                _ => format!("{value} {step}"),
+            });
+        }
+    }
+    assert_eq!(run_asan_case(CYCLIC_STORES, false, false).expect("build"), want);
+    if let Some(out) = run_asan_case(CYCLIC_STORES, true, false) {
+        assert_eq!(out, want, "ASan");
+    }
+}
+
+#[test]
+fn test_a_push_of_a_cyclic_record_into_a_widely_viewed_list_ends_in_either_declaration_order() {
+    let source = r##"import { push } from "std/array"
+import { print } from "std/io"
+
+type A = { "b": B | Null, "bs": B[], "t": [A | Null, Int32] }
+type B = { "a": A | Null, "am": { String: A }, "as": A[] }
+type Other = { "o": Int32 }
+type C = B | Other
+
+val main = (): Null =>
+  val v1: A = { "b": null, "bs": [], "t": [null, 0] }
+  val as1: A[] = [v1, v1]
+  val v2: B = { "a": v1, "am": { "k0": v1, "k1": v1 }, "as": as1 }
+  val v3: A = { "b": v2, "bs": [v2, v2], "t": [v1, 1] }
+  val t = v3["bs"][0]["am"]["k0"]
+  if t != null then
+    val w8: { String: A | Other } = { "k": t }
+    val u = w8["k"]
+    if u is A then print("isA")
+  v1["bs"].push(v2)
+  print("push 1")
+  v1["bs"].push(v2)
+  v1["b"] = v2
+  v1["t"] = [v1, 2]
+  v2["a"] = v1
+  v2["am"]["k2"] = v1
+  v2["as"].push(v1)
+  print("typed stores")
+  val any: AnyVal = v1
+  any["b"] = v2
+  print("field write through AnyVal")
+  match any
+    is A => print("is A")
+    else => print("not A")
+  val anyB: AnyVal = v2
+  anyB["am"]["k3"] = v1
+  print("map set through AnyVal")
+  match anyB
+    is B => print("is B")
+    else => print("not B")
+  match any
+    is C => print("B or Other")
+    else => print("neither")
+  val m: AnyVal = v2["am"]
+  match m
+    is { String: A } => print("is map")
+    else => print("not map")
+  val l: AnyVal = v2["as"]
+  match l
+    is A[] => print("is list")
+    else => print("not list")
+  val tu: AnyVal = v1["t"]
+  match tu
+    is [A | Null, Int32] => print("is tuple")
+    else => print("not tuple")
+  return null
+main()
+"##;
+    let mut lines: Vec<&str> = source.split('\n').collect();
+    let want = ["isA", "push 1", "typed stores", "field write through AnyVal", "is A", "map set through AnyVal", "is B", "neither", "is map", "is list", "not tuple"];
+    for order in 0..2 {
+        if order == 1 {
+            let first = lines.iter().position(|l| l.starts_with("type A =")).unwrap();
+            lines.swap(first, first + 1);
+        }
+        let source = lines.join("\n");
+        assert_eq!(run_asan_case(&source, false, false).expect("build"), want, "order {order}");
+        if let Some(out) = run_asan_case(&source, true, false) {
+            assert_eq!(out, want, "ASan, order {order}");
+        }
+    }
+}
