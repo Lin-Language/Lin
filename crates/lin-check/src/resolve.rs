@@ -754,7 +754,13 @@ pub(crate) fn expand_named_body(
             if let Some(n) = entered {
                 visiting.remove(n);
             }
-            Ok(Type::sealed_object(out))
+            let expanded = Type::sealed_object(out);
+            // A recursive declaration is compared with its `Named` references by this name, and an
+            // imported body is already written out, so the name is not reattached from anywhere else.
+            Ok(match name {
+                Some(n) if expanded.mentions_generic_or_named() => expanded.with_type_name(n),
+                _ => expanded,
+            })
         }
         Type::Function { params, ret, required, lset, opaque } => Ok(Type::Function {
             params: params.iter().map(|p| expand_named_body(p, env, visiting)).collect::<Result<_, _>>()?,

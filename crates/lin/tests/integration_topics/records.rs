@@ -16064,3 +16064,38 @@ f({ "t": "all", "v": 1, "c": [n(1)], "d": [[n(2)]], "m": {} })
         ],
     );
 }
+
+/// Mutually recursive record types have one layout in the module that declares them and in one that
+/// imports them, from a fresh check and from the module cache: a record put into another is shared.
+#[test]
+fn test_imported_mutually_recursive_records_are_shared() {
+    let types = [
+        r#"export type A = { "n": Int32, "b": B | Null }"#,
+        r#"export type B = { "s": Int32, "a": A | Null }"#,
+    ];
+    for (i, decls) in [format!("{}\n{}\n", types[0], types[1]), format!("{}\n{}\n", types[1], types[0])]
+        .iter()
+        .enumerate()
+    {
+        let dir = std::env::temp_dir().join(format!("lin_mutrec_import_{}_{i}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::fs::write(dir.join("lib.lin"), decls).unwrap();
+        let main = format!(
+            r#"import {{ print }} from "std/io"
+import {{ A, B }} from "{}/lib"
+val v: B = {{ "s": 30, "a": null }}
+val h: A = {{ "n": 1, "b": v }}
+val c = h["b"]
+if c != null then c["s"] = 444
+print(v["s"])
+print(h["b"]["s"])
+"#,
+            dir.to_str().unwrap()
+        );
+        let fresh = run(&main);
+        let cached = run(&main);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(fresh, ["444", "444"], "{decls}");
+        assert_eq!(cached, ["444", "444"], "{decls}");
+    }
+}
