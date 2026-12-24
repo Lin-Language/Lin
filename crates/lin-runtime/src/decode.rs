@@ -955,6 +955,23 @@ pub(crate) unsafe fn decode(
     path: &mut String,
     in_map: bool,
 ) -> Result<Option<*mut u8>, String> {
+    if !value.is_null()
+        && matches!(*value, TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE)
+        && reached_elsewhere(value)
+        && COPIES.with_borrow(Option::is_some)
+    {
+        return decode_shared(value, desc, node, path, in_map);
+    }
+    decode_value(value, desc, node, path, in_map)
+}
+
+unsafe fn decode_value(
+    value: *const u8,
+    desc: &Desc,
+    node: usize,
+    path: &mut String,
+    in_map: bool,
+) -> Result<Option<*mut u8>, String> {
     let _met = crate::deep::met_scope();
     // Held while the value is decoded, for one deep enough to be part of a cycle.
     let mut _open = None;
@@ -1617,9 +1634,137 @@ pub(crate) unsafe fn fits(value: &crate::tagged::TaggedVal, desc: *const u8) -> 
 /// A copy of `value` with its whole floats made the integers the type of `desc` wants, for a value
 /// that [`fits`] only by that conversion. The walk is the decoder's under a map, which reaches every
 /// part.
-pub(crate) unsafe fn with_whole_floats_converted(value: &crate::tagged::TaggedVal, desc: *const u8) -> Option<*mut u8> {
+/// The error names the part that is not of the type.
+pub(crate) unsafe fn with_whole_floats_converted(
+    value: &crate::tagged::TaggedVal,
+    desc: *const u8,
+) -> Result<Option<*mut u8>, String> {
     let value = value as *const _ as *const u8;
-    decode(value, &Desc { base: desc }, 0, &mut String::new(), true).ok().flatten()
+    let _copies = CopiesScope::start();
+    decode(value, &Desc { base: desc }, 0, &mut "$".to_string(), true)
+}
+
+/// The copies the conversion under way has made of the values it can reach twice, by value and node.
+/// A value shared by two holders is then shared by their copies, and one that holds itself gets a copy
+/// that does.
+struct Converted {
+    /// Held so that the address in the key stays its own.
+    _source: crate::shape::Owned,
+    /// The copy, or `None` when the value serves as it is; while it is being made, the empty container
+    /// given to whatever reached the value again.
+    copy: Option<crate::shape::Owned>,
+    done: bool,
+}
+
+thread_local! {
+    static COPIES: std::cell::RefCell<Option<std::collections::HashMap<(u64, usize), Converted>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct CopiesScope;
+
+impl CopiesScope {
+    /// The scope of one conversion's copies, or `None` inside one.
+    pub(crate) fn start() -> Option<CopiesScope> {
+        COPIES.with_borrow_mut(|copies| {
+            copies.is_none().then(|| {
+                *copies = Some(Default::default());
+                CopiesScope
+            })
+        })
+    }
+}
+
+impl Drop for CopiesScope {
+    fn drop(&mut self) {
+        // Taken out first: releasing the copies must not find the table borrowed.
+        drop(COPIES.take());
+    }
+}
+
+unsafe fn held(value: *const u8) -> crate::shape::Owned {
+    let value = *(value as *const TaggedVal);
+    crate::tagged::retain_tagged_payload_pub(&value);
+    crate::shape::Owned(value)
+}
+
+unsafe fn boxed(value: &crate::shape::Owned) -> *mut u8 {
+    crate::tagged::retain_tagged_payload_pub(&value.0);
+    alloc_tagged(value.0.tag, value.0.payload)
+}
+
+/// [`decode`] for a value the conversion may reach again.
+#[inline(never)]
+unsafe fn decode_shared(
+    value: *const u8,
+    desc: &Desc,
+    node: usize,
+    path: &mut String,
+    in_map: bool,
+) -> Result<Option<*mut u8>, String> {
+    let (tag, payload) = tag_payload(value);
+    let key = (payload as u64, desc.base as usize + node);
+    let met = COPIES.with_borrow_mut(|copies| {
+        let copies = copies.as_mut()?;
+        let Some(met) = copies.get_mut(&key) else {
+            copies.insert(key, Converted { _source: held(value), copy: None, done: false });
+            return None;
+        };
+        if !met.done && met.copy.is_none() {
+            let empty = if tag == TAG_ARRAY {
+                crate::shape::Owned::new(TAG_ARRAY, crate::array::lin_array_alloc(4) as u64)
+            } else {
+                let map = crate::map::lin_map_alloc_mixed(0, crate::map::KEY_KIND_STRING);
+                crate::shape::Owned::new(TAG_MAP, map as u64)
+            };
+            met.copy = Some(empty);
+        }
+        Some(met.copy.as_ref().map(|copy| boxed(copy)))
+    });
+    if let Some(copy) = met {
+        return Ok(copy);
+    }
+    let result = decode_value(value, desc, node, path, in_map);
+    let copy = result.inspect_err(|_| {
+        // Copies made on the way may hold a container that is now never filled.
+        let dropped = COPIES.with_borrow_mut(|copies| copies.as_mut().map(std::mem::take));
+        drop(dropped);
+    })?;
+    let placeholder = COPIES.with_borrow_mut(|copies| copies.as_mut()?.get_mut(&key)?.copy.take());
+    let copy = match (placeholder, copy) {
+        (None, copy) => copy,
+        (Some(empty), Some(made)) if *made == empty.0.tag && matches!(*made, TAG_ARRAY | TAG_MAP) => {
+            // Those already holding the empty container are given the contents made.
+            let from = lin_unbox_ptr(made as *const u8);
+            let to = empty.0.payload as *mut u8;
+            if empty.0.tag == TAG_ARRAY {
+                swap_contents(from as *mut LinArray, to as *mut LinArray, |a| std::ptr::addr_of_mut!((*a).refcount));
+            } else {
+                swap_contents(from as *mut LinMap, to as *mut LinMap, |m| std::ptr::addr_of_mut!((*m).refcount));
+            }
+            crate::tagged::lin_tagged_release(made);
+            Some(boxed(&empty))
+        }
+        (Some(_), made) => {
+            if let Some(made) = made {
+                crate::tagged::lin_tagged_release(made);
+            }
+            return Err(format!("value at {} contains itself", path));
+        }
+    };
+    COPIES.with_borrow_mut(|copies| {
+        if let Some(met) = copies.as_mut().and_then(|copies| copies.get_mut(&key)) {
+            met.copy = copy.map(|copy| held(copy));
+            met.done = true;
+        }
+    });
+    Ok(copy)
+}
+
+/// Exchange two containers' contents, each keeping its own reference count.
+unsafe fn swap_contents<T>(a: *mut T, b: *mut T, refcount: impl Fn(*mut T) -> *mut u32) {
+    std::ptr::swap_nonoverlapping(a, b, 1);
+    std::ptr::swap(refcount(a), refcount(b));
 }
 
 /// Whether `value` passes `is` for the node at `node`, changing nothing.
