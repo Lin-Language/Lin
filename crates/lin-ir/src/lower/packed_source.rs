@@ -61,6 +61,12 @@ pub(crate) fn version_over_packed_source(
         return None;
     }
     let Type::Array(elem) = base.ty() else { return None };
+    if Type::packed_sealed_elem(&elem).is_some() {
+        if size.is_some() {
+            return None;
+        }
+        return version_over_record_pointers(name, args, result_type, &stages, &base, builder, ctx);
+    }
     FlatElemKind::from_type(&elem)?;
     // A source this rewrite has already named keeps the read chosen for it.
     let decided = matches!(&base, TypedExpr::LocalGet { slot, .. }
@@ -91,25 +97,8 @@ pub(crate) fn version_over_packed_source(
         slot, name: None, value, ty, annotated: false, span,
     };
     let call_over = |slot: usize, func_slot: usize| {
-        let mut args = args.to_vec();
-        let mut source = &mut args[0];
-        for _ in 0..stages.len() {
-            let TypedExpr::Call { args: inner, .. } = source else { unreachable!("a fused stage is a call") };
-            source = &mut inner[0];
-        }
-        if size.is_some() {
-            let TypedExpr::Call { args: inner, .. } = source else { unreachable!("a window step is a call") };
-            source = &mut inner[0];
-        }
-        *source = local(slot, &base_ty);
-        TypedExpr::Call {
-            func: Box::new(local(func_slot, &Type::Null)),
-            args,
-            result_type: result_type.clone(),
-            is_tail: false,
-            partial: false,
-            span,
-        }
+        let depth = stages.len() + usize::from(size.is_some());
+        step_over(args, depth, local(slot, &base_ty), local(func_slot, &Type::Null), result_type, span)
     };
 
     let [source, packed_source, is_packed, combinator, test] = std::array::from_fn(|_| ctx.fresh_slot());
@@ -165,6 +154,98 @@ pub(crate) fn version_over_packed_source(
     Some(out)
 }
 
+/// The step `args` calls, `func` applied again, with the list `depth` calls down replaced by `list`.
+fn step_over(args: &[TypedExpr], depth: usize, list: TypedExpr, func: TypedExpr, result_type: &Type, span: Span) -> TypedExpr {
+    let mut args = args.to_vec();
+    let mut source = &mut args[0];
+    for _ in 0..depth {
+        let TypedExpr::Call { args: inner, .. } = source else { unreachable!("a fused stage is a call") };
+        source = &mut inner[0];
+    }
+    *source = list;
+    TypedExpr::Call { func: Box::new(func), args, result_type: result_type.clone(), is_tail: false, partial: false, span }
+}
+
+/// A step over a record list that writes no list. A list that holds its records by pointer is walked
+/// borrowing each one, which spares a reference count per element; the ownership pass takes one
+/// where an element is kept.
+fn version_over_record_pointers(
+    name: &str,
+    args: &[TypedExpr],
+    result_type: &Type,
+    stages: &[FuseStage],
+    base: &TypedExpr,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let callback = if name == "lin_reduce" { 2 } else { 1 };
+    let decided = matches!(base, TypedExpr::LocalGet { slot, .. }
+        if ctx.record_pointer_slots.contains(slot) || ctx.tagged_source_slots.contains(slot)
+            || ctx.records_source_slots.contains(slot));
+    // A walk over a map's slots has no list to test.
+    let walked = map_walk_source(base, ctx).is_some() && ctx.map_walks.contains(&base.span());
+    if decided || walked {
+        return None;
+    }
+    let inlined = inlinable_local_fn(&args[callback], builder, ctx);
+    if inlined.is_none() {
+        bare_fn_call_target(&args[callback], builder, ctx)?;
+    }
+    if terminal_effects(&args[callback], &extra_args(name, args), builder, ctx).writes_lists() {
+        return None;
+    }
+    let copied = inlined.iter().map(|(_, body)| body).chain(stages.iter().map(|stage| {
+        let (FuseStage::Map { body, .. } | FuseStage::Filter { body, .. } | FuseStage::FlatMap { body, .. }) = stage;
+        body
+    }));
+    let copied = copied.chain(args.iter().enumerate().skip(1).filter(|(i, _)| *i != callback).map(|(_, a)| a));
+    let nodes = copied.map(node_count).try_fold(0, |total, n| Some(total + n?))?;
+    if nodes > MAX_DUPLICATED_NODES {
+        return None;
+    }
+
+    let span = base.span();
+    let base_ty = base.ty();
+    let local = |slot: usize, ty: &Type| TypedExpr::LocalGet { slot, ty: ty.clone(), span };
+    let bind = |slot: usize, value: TypedExpr, ty: Type| TypedStmt::Val {
+        slot, name: None, value, ty, annotated: false, span,
+    };
+    let [source, pointers, holds, combinator, test] = std::array::from_fn(|_| ctx.fresh_slot());
+    builder.intrinsic_slots.insert(combinator, name.to_string());
+    builder.intrinsic_slots.insert(test, "lin_array_holds_record_pointers".to_string());
+    ctx.tagged_source_slots.insert(source);
+    ctx.record_pointer_slots.insert(pointers);
+    let over = |slot: usize| {
+        step_over(args, stages.len(), local(slot, &base_ty), local(combinator, &Type::Null), result_type, span)
+    };
+    let check = TypedExpr::Call {
+        func: Box::new(local(test, &Type::Null)),
+        args: vec![local(source, &base_ty)],
+        result_type: Type::Bool,
+        is_tail: false,
+        partial: false,
+        span,
+    };
+    let versioned = TypedExpr::Block {
+        stmts: vec![bind(source, base.clone(), base_ty.clone()), bind(holds, check, Type::Bool)],
+        expr: Box::new(TypedExpr::If {
+            cond: Box::new(local(holds, &Type::Bool)),
+            then_br: Box::new(TypedExpr::Block {
+                stmts: vec![bind(pointers, local(source, &base_ty), base_ty.clone())],
+                expr: Box::new(over(pointers)),
+                ty: result_type.clone(),
+                span,
+            }),
+            else_br: Box::new(over(source)),
+            result_type: result_type.clone(),
+            span,
+        }),
+        ty: result_type.clone(),
+        span,
+    };
+    Some(lower_expr(&versioned, builder, ctx))
+}
+
 /// What a step evaluates besides its list and callback.
 fn extra_args<'a>(name: &str, args: &'a [TypedExpr]) -> Vec<&'a TypedExpr> {
     if name == "lin_reduce" { vec![&args[1]] } else { Vec::new() }
@@ -188,7 +269,9 @@ pub(crate) fn version_over_record_source(
     Type::packed_sealed_elem(elem)?;
     // A walk over a map's slots reads each record as the map holds it.
     let walked = map_walk_source(&args[0], ctx).is_some() && ctx.map_walks.contains(&args[0].span());
-    if walked || matches!(&args[0], TypedExpr::LocalGet { slot, .. } if ctx.records_source_slots.contains(slot)) {
+    if walked || matches!(&args[0], TypedExpr::LocalGet { slot, .. }
+        if ctx.records_source_slots.contains(slot) || ctx.record_pointer_slots.contains(slot))
+    {
         return None;
     }
 

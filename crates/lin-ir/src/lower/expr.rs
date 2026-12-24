@@ -1191,6 +1191,9 @@ pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut 
     if matches!(expr, TypedExpr::LocalGet { slot, .. } if ctx.checked_source_slots.contains(slot)) {
         builder.checked_read_temps.insert(result);
     }
+    if matches!(expr, TypedExpr::LocalGet { slot, .. } if ctx.record_pointer_slots.contains(slot)) {
+        builder.record_pointer_temps.insert(result);
+    }
     result
 }
 

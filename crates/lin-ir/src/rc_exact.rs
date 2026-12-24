@@ -1493,6 +1493,7 @@ fn view_links(func: &LinFunction, cls: &mut Classes) -> (Vec<(Temp, Temp)>, Hash
             Instruction::FieldGet { dst, object, obj_ty, field, result_ty, .. } if is_tracked_temp(func, *dst) && !field_get_fresh(func, *object, obj_ty, field) && !tagged_open_object_field_read(obj_ty, field, result_ty) && !crate::rc_insert::sum_read_out_of_non_sum(result_ty, obj_ty, field) => views.push((*dst, *object)),
             Instruction::SealedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { dst, array, arr_ty, result_ty, field, .. } if is_tracked_temp(func, *dst) && !crate::rc_insert::sum_read_out_of_non_sum(result_ty, arr_ty, field) => views.push((*dst, *array)),
             Instruction::Index { dst, object, obj_ty, key_ty, result_ty, .. } if is_tracked_temp(func, *dst) && !index_instr_fresh(func, *object, obj_ty, key_ty, result_ty) => views.push((*dst, *object)),
+            Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::RecordElem, args, .. } if is_tracked_temp(func, *dst) => views.push((*dst, args[0])),
             Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } => {
                 made.insert(cls.find(*dst));
             }

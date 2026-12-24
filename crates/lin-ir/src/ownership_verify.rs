@@ -163,8 +163,9 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         FlatArrayPush(_) => IntrinsicConv::new(vec![Inout, Own], Own),
         FlatArrayWrite(_) => IntrinsicConv::new(vec![Inout, Own, Own], Own),
         FlatArraySetLen => IntrinsicConv::new(vec![Inout, Own], Own),
-        FlatArrayIsPacked(_) | ArrayIsRecords => IntrinsicConv::new(vec![Borrow], Own),
+        FlatArrayIsPacked(_) | ArrayIsRecords | ArrayHoldsRecordPointers => IntrinsicConv::new(vec![Borrow], Own),
         FlatArrayGetChecked(_) => IntrinsicConv::new(vec![Borrow, Own], Own),
+        RecordElem => IntrinsicConv::new(vec![Borrow, Borrow], Borrow),
         CheckIndex => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // The runtime copy retains every element it takes; the operand is only read.
         ListCopy => IntrinsicConv::new(vec![Borrow, Own, Own], Own),

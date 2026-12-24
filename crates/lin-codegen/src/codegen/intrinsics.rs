@@ -681,6 +681,8 @@ impl<'ctx> Codegen<'ctx> {
                 self.flat_array_is_packed(args[0], &kind.elem_type()).into()
             }
             Intrinsic::ArrayIsRecords => self.array_is_records(args[0]).into(),
+            Intrinsic::ArrayHoldsRecordPointers => self.array_holds_record_pointers(args[0]).into(),
+            Intrinsic::RecordElem => self.record_pointer_elem(args[0], args[1].into_int_value()),
             Intrinsic::ListJoined { first, second, reversed } => {
                 let i8_ty = self.context.i8_type();
                 let i64_ty = self.context.i64_type();

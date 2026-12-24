@@ -83,6 +83,10 @@ pub enum Intrinsic {
     FlatArrayIsPacked(FlatElemKind),
     /// Whether a list holds packed records, rather than tagged values.
     ArrayIsRecords,
+    /// `(arr) -> Bool`: whether a list holds its packed records by pointer.
+    ArrayHoldsRecordPointers,
+    /// `(arr, i)`: record `i` of a list that holds its records by pointer, borrowed from the list.
+    RecordElem,
     /// `(arr, start, end) -> T[]`: a fresh list of `arr[start..end]`, bounds clamped, sharing the elements.
     ListCopy,
     /// The overlapping windows of width `args[1]` (at least 1) of the list `args[0]`, each a copy.
