@@ -164,6 +164,8 @@ pub struct Codegen<'ctx> {
     array_ptr_type: inkwell::types::PointerType<'ctx>,
     // Named functions (for call resolution and TCO detection)
     named_fns: HashMap<String, FunctionValue<'ctx>>,
+    /// Symbols of Lin functions declared by a call or closure before their module defined them.
+    forward_syms: std::collections::HashSet<String>,
     /// Sealed record bodies by alias name, harvested from every temp type of every compiled module.
     /// A `Named(n) | Null` field (the cycle-breaking self/outer/mutual reference, PERFORMANCE.md § Nullable records) hides
     /// record `n`'s fields from the type it appears in and codegen has no type environment, so a
@@ -425,6 +427,7 @@ impl<'ctx> Codegen<'ctx> {
             string_ptr_type,
             array_ptr_type,
             named_fns: HashMap::new(),
+            forward_syms: std::collections::HashSet::new(),
             named_records: HashMap::new(),
             intrinsic_slots: HashMap::new(),
             closure_count: 0,
@@ -1563,7 +1566,12 @@ impl<'ctx> Codegen<'ctx> {
             // Local closures are named after their binding, so two top-level functions that each
             // bind a local `k` collide on the symbol and the second silently reuses the first's
             // body (and boxed-ABI wrapper, which is named after the symbol). Keep them distinct.
-            let name = if func.name.is_some() && !seen_fn_names.insert(name.clone()) {
+            // Every module is compiled into one LLVM module, so a name another function already
+            // has is only this function's if it was declared for it.
+            let taken = self.module.get_function(&name).is_some_and(|f| {
+                f.count_basic_blocks() > 0 || !self.forward_syms.contains(&name)
+            });
+            let name = if func.name.is_some() && (!seen_fn_names.insert(name.clone()) || taken) {
                 format!("{}{}__lin_dup_{}", self.ir_anon_prefix, name, func.id.0)
             } else {
                 name
@@ -3110,6 +3118,7 @@ impl<'ctx> Codegen<'ctx> {
                                             } else {
                                                 self.llvm_type(ret_ty).fn_type(&param_types, false)
                                             };
+                                            self.forward_syms.insert(name.clone());
                                             self.module.add_function(name, fn_ty, None)
                                         }
                                     };
@@ -4305,6 +4314,7 @@ impl<'ctx> Codegen<'ctx> {
                                     } else {
                                         self.llvm_type(&ret_ty).fn_type(&llvm_params, false)
                                     };
+                                    self.forward_syms.insert(sym.clone());
                                     self.module.add_function(sym, fn_ty, None)
                                 }
                             };
