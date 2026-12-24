@@ -281,10 +281,8 @@ pub unsafe extern "C" fn lin_array_release(arr: *mut LinArray) {
 }
 
 /// Release what the `count` elements of `arr` from `from` own, leaving their slots dead.
+#[inline(always)]
 unsafe fn release_elements(arr: *mut LinArray, from: usize, count: usize) {
-    if count == 0 {
-        return;
-    }
     // Flat scalar arrays hold no pointers.
     if (*arr).elem_tag == 0xFF {
         let slots = (*arr).data.add(from);
