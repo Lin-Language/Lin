@@ -19,8 +19,6 @@ val s = suite("std/object", [
     ]
   ),
 
-  // `keys` over a plain `{}`/`AnyVal` record preserves insertion order (TAG_OBJECT). Over a typed
-  // `{ String: T }` map it is hash order — that distinction is covered in the typed-map section.
   test("keys order is insertion order", () =>
     val k = { "x": 1, "y": 2 }.keys()
     return [

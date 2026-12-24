@@ -87,6 +87,7 @@ pub fn rewrite(module: &mut TypedModule, imports: &HashMap<String, TypedModule>,
             ty: facts.variant_ty,
             symbol: None,
             is_value: false,
+            alias: Vec::new(),
         };
         let import = TypedStmt::Import { path: "std/array".to_string(), bindings: vec![binding], span: Span::dummy() };
         module.statements.insert(0, import);

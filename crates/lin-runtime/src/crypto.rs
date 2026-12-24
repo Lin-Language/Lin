@@ -242,7 +242,11 @@ fn make_hasher_state(algorithm: &str) -> Option<HasherState> {
 
 /// newHasher(algorithm) -> Int64 handle (boxed) | Error.
 #[no_mangle]
-pub unsafe extern "C" fn lin_crypto_hasher_new(algorithm: *const u8) -> *mut u8 {
+pub unsafe extern "C" fn lin_pair_crypto_hasher_new(algorithm: *const u8) -> crate::pair::Tagged {
+    crate::pair::Tagged::from_box(crypto_hasher_new_boxed(algorithm), crate::tagged::TAG_INT64)
+}
+
+unsafe fn crypto_hasher_new_boxed(algorithm: *const u8) -> *mut u8 {
     let algo = match resolve_lin_str(algorithm) {
         Some(s) => s,
         None => return make_error_tagged("invalid algorithm name"),

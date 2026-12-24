@@ -114,6 +114,8 @@ val readJson = (path: String): AnyVal | Error
 ```
 
 Read a file and parse its contents as JSON.
+An object's keys keep their order in the file; a repeated key keeps its first place and takes its
+last value.
 To load it as a type, use `T.fromJson(readJson(path))` and match on `is Error`: `fromJson` passes a
 read `Error` on unchanged.
 `is` does not convert `1` to a float: decode with `T.fromJson(value)` when a float is expected.

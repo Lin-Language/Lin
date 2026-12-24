@@ -1,3 +1,4 @@
+pub mod split_fields;
 pub mod anon_safety;
 pub mod container_safety;
 pub mod elem_scratch;
@@ -37,6 +38,7 @@ pub mod sink_pure_val;
 mod to_string;
 mod dynamic_generics;
 pub mod json_source_fuse;
+pub mod sort_columns;
 pub mod sort_first;
 pub mod char_fuse;
 pub mod parse_range_fuse;

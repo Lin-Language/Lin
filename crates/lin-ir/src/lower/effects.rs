@@ -492,6 +492,8 @@ pub(crate) struct EffectIndex {
     hidden: HashSet<usize>,
     /// The function parameters nothing reached through is kept or written.
     read_only: HashSet<super::read_only::Param>,
+    /// The list parameters whose function keeps no hold of the list itself.
+    list_only: HashSet<super::read_only::Param>,
 }
 
 /// The effects of one body in module `module`, without those of the functions it calls, and those calls.
@@ -525,6 +527,27 @@ fn callees(modules: &[Module], paths: &HashMap<String, usize>, module: usize, sl
         Some(Some(_)) if !m.intrinsics.contains_key(&slot) && !m.spec_origins.get(&slot).is_some_and(|p| p.starts_with("std/")) => vec![(module, slot)],
         _ => Vec::new(),
     }
+}
+
+/// What a call of `slot` in `module` does with a list given to it.
+fn takes(modules: &[Module], paths: &HashMap<String, usize>, module: usize, slot: usize) -> super::read_only::Takes {
+    use super::read_only::Takes;
+    let m = &modules[module];
+    let std = |path: &str| matches!(path, "std/array" | "std/iter" | "std/string");
+    let name = if let Some(intrinsic) = m.intrinsics.get(&slot) {
+        intrinsic.strip_prefix("lin_")
+    } else if let Some((_, name)) = m.imports.get(&slot).filter(|(path, _)| std(path)) {
+        Some(name.as_str())
+    } else if m.spec_origins.get(&slot).is_some_and(|path| std(path)) {
+        m.names.get(&slot).map(|name| name.split('$').next().unwrap_or(name))
+    } else {
+        None
+    };
+    if name.and_then(super::slice_view::reader_name).is_some() {
+        return Takes::Reader;
+    }
+    let functions = callees(modules, paths, module, slot);
+    if functions.is_empty() { Takes::Unknown } else { Takes::Functions(functions) }
 }
 
 impl EffectIndex {
@@ -569,7 +592,8 @@ impl EffectIndex {
         }
         let defined: Vec<(Var, &TypedExpr)> = bodies.iter().enumerate().flat_map(|(i, b)| b.iter().map(move |(slot, body)| ((i, *slot), *body))).collect();
         let read_only = super::read_only::read_only_params(&defined, &|module, slot| callees(&modules, &paths, module, slot));
-        EffectIndex { modules, paths, functions, hidden: HashSet::new(), read_only }
+        let list_only = super::read_only::list_only_params(&defined, &|module, slot| takes(&modules, &paths, module, slot));
+        EffectIndex { modules, paths, functions, hidden: HashSet::new(), read_only, list_only }
     }
 
     /// Whether every function `func` can name, in the module being lowered, only reads its argument
@@ -581,6 +605,17 @@ impl EffectIndex {
         }
         let targets = callees(&self.modules, &self.paths, 0, *slot);
         !targets.is_empty() && targets.iter().all(|(m, s)| self.read_only.contains(&(*m, *s, index)))
+    }
+
+    /// Whether every function `func` can name keeps no hold of the list it is given as argument
+    /// `index`.
+    pub(crate) fn keeps_no_hold(&self, func: &TypedExpr, index: usize) -> bool {
+        let TypedExpr::LocalGet { slot, .. } = func else { return false };
+        if self.modules.is_empty() {
+            return false;
+        }
+        let targets = callees(&self.modules, &self.paths, 0, *slot);
+        !targets.is_empty() && targets.iter().all(|(m, s)| self.list_only.contains(&(*m, *s, index)))
     }
 
     /// Leave reads and writes of the container in `slot`, which nothing else can reach, out of the

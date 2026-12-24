@@ -65,17 +65,32 @@ pub unsafe fn resolve_lin_str(ptr: *const u8) -> Option<String> {
 
 /// `resolve_lin_str` without the copy; the borrow lasts as long as the caller's string.
 pub unsafe fn borrow_lin_str<'a>(ptr: *const u8) -> Option<&'a str> {
+    let lin_str = lin_str_of(ptr)?;
+    let slice = std::slice::from_raw_parts((*lin_str).data.as_ptr(), (*lin_str).len as usize);
+    std::str::from_utf8(slice).ok()
+}
+
+/// The string `ptr` is, or boxes.
+unsafe fn lin_str_of(ptr: *const u8) -> Option<*const LinString> {
     if ptr.is_null() {
         return None;
     }
     let head = (ptr as *const u64).read_unaligned();
-    let lin_str = if head == TAG_STR as u64 {
+    Some(if head == TAG_STR as u64 {
         lin_unbox_ptr(ptr) as *const LinString
     } else {
         ptr as *const LinString
-    };
-    let slice = std::slice::from_raw_parts((*lin_str).data.as_ptr(), (*lin_str).len as usize);
-    std::str::from_utf8(slice).ok()
+    })
+}
+
+/// `borrow_lin_str` for text that may be long: a string already known to be ASCII is not read
+/// again to be checked.
+unsafe fn borrow_content<'a>(ptr: *const u8) -> Option<&'a str> {
+    let lin_str = lin_str_of(ptr)?;
+    if LinString::ascii_known(lin_str, (*lin_str).len as usize) == Some(true) {
+        return Some((*lin_str).as_str());
+    }
+    borrow_lin_str(ptr)
 }
 
 /// Read entire file as string. Returns TaggedVal*(Str) or TaggedVal*(Object error) on failure.
@@ -98,7 +113,7 @@ pub unsafe extern "C" fn lin_fs_write_file(path: *const u8, content: *const u8) 
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
     };
-    let content_str = match resolve_lin_str(content) {
+    let content_str = match borrow_content(content) {
         Some(s) => s,
         None => return make_error_tagged("invalid content"),
     };
@@ -116,7 +131,7 @@ pub unsafe extern "C" fn lin_fs_append_file(path: *const u8, content: *const u8)
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
     };
-    let content_str = match resolve_lin_str(content) {
+    let content_str = match borrow_content(content) {
         Some(s) => s,
         None => return make_error_tagged("invalid content"),
     };

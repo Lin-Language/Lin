@@ -254,7 +254,10 @@ export val atStartOfDay = (d: Date): DateTime =>
 // The Unix-millisecond timestamp (UTC) for a `DateTime` — the same canonical value std/time uses,
 // so the two libraries interoperate freely.
 export val toTimestamp = (dt: DateTime): Int64 =>
-  toEpochDay(dateOf(dt)) * MS_PER_DAY + dt["hour"] * 3600000 + dt["minute"] * 60000 + dt["second"] * 1000 + dt["millis"]
+  toEpochDay(dateOf(dt)) * MS_PER_DAY + _millisOfDay(dt)
+
+val _millisOfDay = (t: Time): Int64 =>
+  t["hour"] * 3600000 + t["minute"] * 60000 + t["second"] * 1000 + t["millis"]
 
 // The `DateTime` (UTC) for a Unix-millisecond timestamp — the inverse of `toTimestamp`. Never fails:
 // every Int64 is a valid instant (negative is pre-1970).
@@ -432,16 +435,38 @@ export val compareDate = (a: Date, b: Date): Int64 =>
 
 val isPlainDay = (d: Date): Boolean => d["month"] >= 1 && d["month"] <= 12 && d["day"] >= 1 && d["day"] <= 28
 
+// Whether `year`, `month` and `day` name a calendar day of year 0 or later.
+val _isCalendarDay = (year: Int64, month: Int64, day: Int64): Boolean =>
+  year >= 0 && month >= 1 && month <= 12 && day >= 1 && (day <= 28 || day <= daysInMonth(year, month))
+
+// Whether `hour`, `minute` and `second` name a time on a 24-hour clock.
+val _isClockTime = (hour: Int64, minute: Int64, second: Int64): Boolean =>
+  hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59
+
+// The largest year whose `_orderKey` fits in an `Int64`.
+val MAX_KEY_YEAR: Int64 = 200000000
+
+// Whether every field is in its ordinary range, where `_orderKey` orders as the instants do.
+val _hasOrderKey = (dt: DateTime): Boolean =>
+  val onCalendar = dt["year"] <= MAX_KEY_YEAR && _isCalendarDay(dt["year"], dt["month"], dt["day"])
+  val onClock = _isClockTime(dt["hour"], dt["minute"], dt["second"]) && dt["millis"] >= 0 && dt["millis"] <= 999
+  return onCalendar && onClock
+
+// The fields packed into one number, most significant first. Cheaper than `toTimestamp`.
+val _orderKey = (dt: DateTime): Int64 =>
+  ((dt["year"] * 16 + dt["month"]) * 32 + dt["day"]) * MS_PER_DAY + _millisOfDay(dt)
+
 // Three-way compare of two `DateTime`s by instant: -1 if `a < b`, 0 if equal, 1 if `a > b`.
 export val compare = (a: DateTime, b: DateTime): Int64 =>
-  val ta = toTimestamp(a)
-  val tb = toTimestamp(b)
+  val byKey = _hasOrderKey(a) && _hasOrderKey(b)
+  val ta = if byKey then _orderKey(a) else toTimestamp(a)
+  val tb = if byKey then _orderKey(b) else toTimestamp(b)
   return if ta < tb then -1 else if ta > tb then 1 else 0
 
 // Whether `a` is strictly before `b` (by instant).
-export val isBefore = (a: DateTime, b: DateTime): Boolean => toTimestamp(a) < toTimestamp(b)
+export val isBefore = (a: DateTime, b: DateTime): Boolean => compare(a, b) < 0
 // Whether `a` is strictly after `b` (by instant).
-export val isAfter = (a: DateTime, b: DateTime): Boolean => toTimestamp(a) > toTimestamp(b)
+export val isAfter = (a: DateTime, b: DateTime): Boolean => compare(a, b) > 0
 
 // ── ISO 8601 formatting ─────────────────────────────────────────────────────────────
 // Zero-pad a non-negative number to `width`; render a negative number as "-" + padded magnitude.
@@ -451,13 +476,40 @@ val pad = (n: Int64, width: Int32): String =>
   else
     padStart(toString(n), width, "0")
 
+// The zeros that widen a non-negative `n` to two, three or four digits. Interpolating them beside
+// the number builds the whole text at once, where `pad` makes a string per field.
+val _zeros2 = (n: Int64): String => if n < 10 then "0" else ""
+val _zeros3 = (n: Int64): String => if n < 10 then "00" else if n < 100 then "0" else ""
+val _zeros4 = (n: Int64): String =>
+  if n < 10 then
+    "000"
+  else if n < 100 then
+    "00"
+  else if n < 1000 then
+    "0"
+  else
+    ""
+
 // The ISO 8601 calendar-date string for a `Date`, e.g. "2024-01-15".
 export val toIsoDate = (d: Date): String =>
-  "${pad(d["year"], 4)}-${pad(d["month"], 2)}-${pad(d["day"], 2)}"
+  val year = d["year"]
+  val month = d["month"]
+  val day = d["day"]
+  return if year >= 0 && month >= 0 && day >= 0 then
+    "${_zeros4(year)}${year}-${_zeros2(month)}${month}-${_zeros2(day)}${day}"
+  else
+    "${pad(year, 4)}-${pad(month, 2)}-${pad(day, 2)}"
 
 // The ISO 8601 time string for a `Time`, e.g. "10:30:00.500" (always with milliseconds).
 export val toIsoTime = (t: Time): String =>
-  "${pad(t["hour"], 2)}:${pad(t["minute"], 2)}:${pad(t["second"], 2)}.${pad(t["millis"], 3)}"
+  val hour = t["hour"]
+  val minute = t["minute"]
+  val second = t["second"]
+  val ms = t["millis"]
+  return if hour >= 0 && minute >= 0 && second >= 0 && ms >= 0 then
+    "${_zeros2(hour)}${hour}:${_zeros2(minute)}${minute}:${_zeros2(second)}${second}.${_zeros3(ms)}${ms}"
+  else
+    "${pad(hour, 2)}:${pad(minute, 2)}:${pad(second, 2)}.${pad(ms, 3)}"
 
 // The ISO 8601 date-time string for a `DateTime`, e.g. "2024-01-15T10:30:00.500".
 export val toIso = (dt: DateTime): String => "${toIsoDate(dateOf(dt))}T${toIsoTime(timeOf(dt))}"
@@ -487,9 +539,54 @@ val field = (s: String): Int32 | Null =>
     is Int32 => n
     else => null
 
+// The number written by the `count` ASCII digits from byte `from`, or -1 if one is not a digit.
+val digitsAt = (s: String, from: Int32, count: Int32): Int32 =>
+  var total = 0
+  var digits = true
+  range(from, from + count).for(i =>
+    val d = byteAt(s, i) - 48
+    if d >= 0 && d <= 9 then total = total * 10 + d else digits = false
+  )
+  return if digits then total else -1
+
+// `parseIsoDate` of exactly `YYYY-MM-DD`, read in place. Null for any other text, valid or not,
+// which the general parser then handles.
+val _canonicalDate = (s: String): Date | Null =>
+  if byteAt(s, 4) != 45 || byteAt(s, 7) != 45 || byteAt(s, 10) != -1 then
+    return null
+  val year = digitsAt(s, 0, 4)
+  val month = digitsAt(s, 5, 2)
+  val day = digitsAt(s, 8, 2)
+  if !_isCalendarDay(year, month, day) then return null
+  return {
+    "year": year,
+    "month": month,
+    "day": day
+  }
+
+// `parseIsoTime` of exactly `HH:MM:SS`, optionally with `.mmm`, read in place. Null as for
+// `_canonicalDate`.
+val _canonicalTime = (s: String): Time | Null =>
+  if byteAt(s, 2) != 58 || byteAt(s, 5) != 58 then return null
+  val fraction = byteAt(s, 8) == 46
+  if byteAt(s, if fraction then 12 else 8) != -1 then return null
+  val ms = if fraction then digitsAt(s, 9, 3) else 0
+  val hour = digitsAt(s, 0, 2)
+  val minute = digitsAt(s, 3, 2)
+  val second = digitsAt(s, 6, 2)
+  if !_isClockTime(hour, minute, second) || ms < 0 then return null
+  return {
+    "hour": hour,
+    "minute": minute,
+    "second": second,
+    "millis": ms
+  }
+
 // Parse an ISO 8601 calendar date "YYYY-MM-DD" (years 0000-9999) into a validated `Date`.
 // @returns the `Date`, or an `Error` if the string is malformed or the date is invalid.
 export val parseIsoDate = (s: String): Date | Error =>
+  val canonical = _canonicalDate(s)
+  if canonical != null then return canonical
   val parts = split(s, "-")
   return if parts.length() != 3 then
     error("expected ISO date YYYY-MM-DD, got: ${s}")
@@ -528,6 +625,8 @@ val fractionMillis = (digits: String): Int32 | Null =>
 // The first three digits of the fraction give the milliseconds (".5" is 500); later ones are dropped.
 // @returns the `Time`, or an `Error` if the string is malformed or the time is invalid.
 export val parseIsoTime = (s: String): Time | Error =>
+  val canonical = _canonicalTime(s)
+  if canonical != null then return canonical
   val dot = indexOf(s, ".")
   val hms = if dot < 0 then s else substring(s, 0, dot)
   val parts = split(hms, ":")
@@ -551,16 +650,6 @@ export val parseIsoTime = (s: String): Time | Error =>
           else => error("invalid minutes in ISO time: ${s}")
       else => error("invalid hours in ISO time: ${s}")
 
-// The number written by the `count` ASCII digits from byte `from`, or -1 if one is not a digit.
-val digitsAt = (s: String, from: Int32, count: Int32): Int32 =>
-  var total = 0
-  var digits = true
-  range(from, from + count).for(i =>
-    val d = byteAt(s, i) - 48
-    if d >= 0 && d <= 9 then total = total * 10 + d else digits = false
-  )
-  return if digits then total else -1
-
 // `parseIso` of exactly `YYYY-MM-DDTHH:MM:SS`, optionally with `.mmm` and `Z`, read in place.
 // Null for any other text, valid or not, which the general parser then handles.
 val parseCanonical = (s: String): DateTime | Null =>
@@ -577,9 +666,7 @@ val parseCanonical = (s: String): DateTime | Null =>
   val hour = digitsAt(s, 11, 2)
   val minute = digitsAt(s, 14, 2)
   val second = digitsAt(s, 17, 2)
-  if year < 0 || month < 1 || month > 12 || day < 1 || day > daysInMonth(year, month) then
-    return null
-  if hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59 || ms < 0 then
+  if !_isCalendarDay(year, month, day) || !_isClockTime(hour, minute, second) || ms < 0 then
     return null
   return {
     "year": year,

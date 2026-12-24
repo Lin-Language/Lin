@@ -8,124 +8,169 @@
 //!
 //! We iterate to fixpoint.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use crate::ir::*;
+
+/// A set of the temps of one function, one bit each.
+#[derive(Clone, Default, PartialEq)]
+pub struct TempSet(Vec<u64>);
+
+impl TempSet {
+    fn with_room(temps: usize) -> Self {
+        TempSet(vec![0; temps.div_ceil(64)])
+    }
+
+    fn insert(&mut self, t: Temp) {
+        self.0[t.0 as usize / 64] |= 1 << (t.0 % 64);
+    }
+
+    fn remove(&mut self, t: Temp) {
+        self.0[t.0 as usize / 64] &= !(1 << (t.0 % 64));
+    }
+
+    pub fn contains(&self, t: &Temp) -> bool {
+        self.0.get(t.0 as usize / 64).is_some_and(|word| word & (1 << (t.0 % 64)) != 0)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = Temp> + '_ {
+        self.0.iter().enumerate().flat_map(|(at, &word)| {
+            std::iter::successors((word != 0).then_some(word), |w| Some(w & (w - 1)).filter(|w| *w != 0))
+                .map(move |w| Temp((at * 64) as u32 + w.trailing_zeros()))
+        })
+    }
+}
 
 /// Liveness information for a function.
 pub struct Liveness {
     /// Maps BlockId → set of temps live at the start of the block.
-    pub live_in: HashMap<BlockId, HashSet<Temp>>,
+    pub live_in: HashMap<BlockId, TempSet>,
     /// Maps BlockId → set of temps live at the end of the block.
-    pub live_out: HashMap<BlockId, HashSet<Temp>>,
-    /// Instruction-level liveness: for each (BlockId, instr_index), the live set
-    /// *before* the instruction executes (used by the RC elision pass).
-    pub instr_live_before: HashMap<(BlockId, usize), HashSet<Temp>>,
+    pub live_out: HashMap<BlockId, TempSet>,
+    blocks: HashMap<BlockId, BlockEvents>,
+}
+
+/// What answers whether a temp is live before an instruction of one block, without a set for each.
+struct BlockEvents {
+    len: usize,
+    /// Live after the last instruction: `live_out` and what the terminator uses.
+    at_end: TempSet,
+    /// For each temp an instruction of the block mentions, in order: the instruction, and whether the
+    /// temp is live before it (it is used there) or not (it is only defined there).
+    events: HashMap<Temp, Vec<(u32, bool)>>,
 }
 
 impl Liveness {
     /// Compute liveness for a function.
     pub fn compute(func: &LinFunction) -> Self {
-        let mut live_in: HashMap<BlockId, HashSet<Temp>> = HashMap::new();
-        let mut live_out: HashMap<BlockId, HashSet<Temp>> = HashMap::new();
-
-        for block in &func.blocks {
-            live_in.insert(block.id, HashSet::new());
-            live_out.insert(block.id, HashSet::new());
-        }
-
-        // Build a predecessor map for computing live_out.
-        let successors = compute_successors(func);
+        let temps = temps_of(func);
+        let index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+        let successors: Vec<Vec<usize>> = func
+            .blocks
+            .iter()
+            .map(|b| terminator_successors(&b.terminator).iter().filter_map(|s| index.get(s).copied()).collect())
+            .collect();
+        let empty = TempSet::with_room(temps);
+        let (uses, defs): (Vec<TempSet>, Vec<TempSet>) = func.blocks.iter().map(|b| block_use_def(b, &empty)).unzip();
 
         // A phi operand is used on the edge from its predecessor, so it is live out of that
         // predecessor only. Counting it as used by the phi's block would keep every operand of a
         // many-way join (an exit shared by many `return`s) live through every block before it.
-        let mut edge_uses: HashMap<BlockId, Vec<Temp>> = HashMap::new();
+        let mut edge_uses = vec![empty.clone(); func.blocks.len()];
         for block in &func.blocks {
             for instr in &block.instructions {
                 if let Instruction::Phi { incomings, .. } = instr {
                     for (t, pred) in incomings {
-                        edge_uses.entry(*pred).or_default().push(*t);
+                        if let Some(&p) = index.get(pred) {
+                            edge_uses[p].insert(*t);
+                        }
                     }
                 }
             }
         }
 
         // Iterate to fixpoint.
+        let mut live_in = vec![empty.clone(); func.blocks.len()];
+        let mut live_out = vec![empty.clone(); func.blocks.len()];
+        let mut out = empty.clone();
         let mut changed = true;
         while changed {
             changed = false;
             // Process blocks in reverse order for faster convergence.
-            for block in func.blocks.iter().rev() {
+            for b in (0..func.blocks.len()).rev() {
                 // live_out[b] = union of live_in[s] for all successors s.
-                let mut new_out: HashSet<Temp> = HashSet::new();
-                if let Some(ts) = edge_uses.get(&block.id) {
-                    new_out.extend(ts.iter().copied());
+                out.0.copy_from_slice(&edge_uses[b].0);
+                for &s in &successors[b] {
+                    for (word, from) in out.0.iter_mut().zip(&live_in[s].0) {
+                        *word |= from;
+                    }
                 }
-                for &succ in successors.get(&block.id).unwrap_or(&vec![]) {
-                    if let Some(s_in) = live_in.get(&succ) {
-                        for t in s_in {
-                            new_out.insert(*t);
+                if out != live_out[b] {
+                    changed = true;
+                    live_out[b].0.copy_from_slice(&out.0);
+                }
+                // live_in[b] = use[b] ∪ (live_out[b] − def[b])
+                for (at, word) in out.0.iter().enumerate() {
+                    let new = uses[b].0[at] | (word & !defs[b].0[at]);
+                    if new != live_in[b].0[at] {
+                        changed = true;
+                        live_in[b].0[at] = new;
+                    }
+                }
+            }
+        }
+
+        let blocks = func
+            .blocks
+            .iter()
+            .zip(&live_out)
+            .map(|(block, out)| {
+                let mut at_end = out.clone();
+                for t in terminator_uses(&block.terminator) {
+                    at_end.insert(t);
+                }
+                let mut events: HashMap<Temp, Vec<(u32, bool)>> = HashMap::new();
+                for (i, instr) in block.instructions.iter().enumerate() {
+                    let (uses, defs) = instr_use_def(instr);
+                    let uses = if matches!(instr, Instruction::Phi { .. }) { Vec::new() } else { uses };
+                    for (temp, used) in defs.iter().map(|d| (*d, false)).chain(uses.iter().map(|u| (*u, true))) {
+                        let of = events.entry(temp).or_default();
+                        match of.last_mut() {
+                            Some(last) if last.0 == i as u32 => last.1 |= used,
+                            _ => of.push((i as u32, used)),
                         }
                     }
                 }
+                (block.id, BlockEvents { len: block.instructions.len(), at_end, events })
+            })
+            .collect();
 
-                // live_in[b] = use[b] ∪ (live_out[b] − def[b])
-                let (uses, defs) = block_use_def(block);
-                let mut new_in: HashSet<Temp> = uses;
-                for t in &new_out {
-                    if !defs.contains(t) {
-                        new_in.insert(*t);
-                    }
-                }
-
-                if new_out != *live_out.get(&block.id).unwrap() {
-                    changed = true;
-                    live_out.insert(block.id, new_out);
-                }
-                if new_in != *live_in.get(&block.id).unwrap() {
-                    changed = true;
-                    live_in.insert(block.id, new_in);
-                }
-            }
-        }
-
-        // Compute per-instruction live sets (live before each instruction).
-        let mut instr_live_before: HashMap<(BlockId, usize), HashSet<Temp>> = HashMap::new();
-        for block in &func.blocks {
-            // Start with live_out for this block and walk backwards.
-            let mut live_set = live_out.get(&block.id).cloned().unwrap_or_default();
-
-            // Process terminator uses.
-            for t in terminator_uses(&block.terminator) {
-                live_set.insert(t);
-            }
-
-            // Walk instructions in reverse to compute live-before.
-            for (i, instr) in block.instructions.iter().enumerate().rev() {
-                // Before instruction i, live set is: (live_after_i − def(i)) ∪ use(i)
-                let (uses, defs) = instr_use_def(instr);
-                for d in &defs {
-                    live_set.remove(d);
-                }
-                if !matches!(instr, Instruction::Phi { .. }) {
-                    for u in &uses {
-                        live_set.insert(*u);
-                    }
-                }
-                instr_live_before.insert((block.id, i), live_set.clone());
-            }
-        }
-
-        Liveness { live_in, live_out, instr_live_before }
+        let by_id = |sets: Vec<TempSet>| func.blocks.iter().map(|b| b.id).zip(sets).collect();
+        Liveness { live_in: by_id(live_in), live_out: by_id(live_out), blocks }
     }
 
     /// Returns true if `temp` is live immediately before instruction `idx` in `block`.
     pub fn is_live_before(&self, block: BlockId, idx: usize, temp: Temp) -> bool {
-        self.instr_live_before
-            .get(&(block, idx))
-            .map(|s| s.contains(&temp))
-            .unwrap_or(false)
+        let Some(block) = self.blocks.get(&block).filter(|b| idx < b.len) else { return false };
+        let of = block.events.get(&temp).map_or(&[][..], Vec::as_slice);
+        match of.get(of.partition_point(|&(at, _)| (at as usize) < idx)) {
+            Some(&(_, live)) => live,
+            None => block.at_end.contains(&temp),
+        }
+    }
+
+    /// The temps live immediately before instruction `idx` in `block`.
+    pub fn live_before(&self, block: BlockId, idx: usize) -> TempSet {
+        let Some(block) = self.blocks.get(&block).filter(|b| idx < b.len) else { return TempSet::default() };
+        let mut live = block.at_end.clone();
+        for (&temp, of) in &block.events {
+            match of.get(of.partition_point(|&(at, _)| (at as usize) < idx)) {
+                Some(&(_, true)) => live.insert(temp),
+                Some(&(_, false)) => live.remove(temp),
+                None => {}
+            }
+        }
+        live
     }
 
     /// Returns true if `temp` is live immediately AFTER instruction `idx` in
@@ -142,10 +187,7 @@ impl Liveness {
     /// separately (see `rc_elide::release_is_last_use`).
     pub fn is_live_after(&self, block: BlockId, idx: usize, block_len: usize, temp: Temp) -> bool {
         if idx + 1 < block_len {
-            self.instr_live_before
-                .get(&(block, idx + 1))
-                .map(|s| s.contains(&temp))
-                .unwrap_or(false)
+            self.is_live_before(block, idx + 1, temp)
         } else {
             self.live_out
                 .get(&block)
@@ -159,13 +201,18 @@ impl Liveness {
 // Helpers
 // -------------------------------------------------------------------------
 
-fn compute_successors(func: &LinFunction) -> HashMap<BlockId, Vec<BlockId>> {
-    let mut map: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+/// One past the highest temp the function mentions.
+fn temps_of(func: &LinFunction) -> usize {
+    let mut temps = 0;
+    let mut see = |t: Temp| temps = temps.max(t.0 as usize + 1);
     for block in &func.blocks {
-        let succs = terminator_successors(&block.terminator);
-        map.insert(block.id, succs);
+        for instr in &block.instructions {
+            let (uses, defs) = instr_use_def(instr);
+            uses.into_iter().chain(defs).for_each(&mut see);
+        }
+        terminator_uses(&block.terminator).into_iter().for_each(&mut see);
     }
-    map
+    temps
 }
 
 fn terminator_successors(term: &Terminator) -> Vec<BlockId> {
@@ -192,9 +239,9 @@ pub fn terminator_uses(term: &Terminator) -> Vec<Temp> {
 }
 
 /// Returns (uses, defs) for a block (not per-instruction, for fixpoint).
-fn block_use_def(block: &BasicBlock) -> (HashSet<Temp>, HashSet<Temp>) {
-    let mut uses: HashSet<Temp> = HashSet::new();
-    let mut defs: HashSet<Temp> = HashSet::new();
+fn block_use_def(block: &BasicBlock, empty: &TempSet) -> (TempSet, TempSet) {
+    let mut uses = empty.clone();
+    let mut defs = empty.clone();
 
     for instr in &block.instructions {
         let (u, d) = instr_use_def(instr);

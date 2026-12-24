@@ -90,11 +90,33 @@ impl<'ctx> Codegen<'ctx> {
     /// One `lin_string_build_parts` call: `parts` are `(value, scalar type)` pairs, with `None`
     /// marking an already-built string part.
     pub(crate) fn compile_string_build_typed(&mut self, parts: &[(BasicValueEnum<'ctx>, Option<&Type>)]) -> BasicValueEnum<'ctx> {
+        if let [(value, Some(ty))] = parts {
+            if let Some(text) = self.lone_integer_text(*value, ty) {
+                return text;
+            }
+        }
         let (kinds, vals, n) = self.compile_string_parts(parts);
         self.builder
             .call(self.rt.string_build_parts, &[kinds.into(), vals.into(), n.into()], "ir_bldp")
             .try_as_basic_value()
             .unwrap_basic()
+    }
+
+    /// The text of an integer interpolated on its own, which needs no parts to be assembled.
+    /// Unlike `lin_int_to_string` this does not fill the table of small integers' strings.
+    fn lone_integer_text(&mut self, value: BasicValueEnum<'ctx>, ty: &Type) -> Option<BasicValueEnum<'ctx>> {
+        let format = match ty {
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => self.rt.int_format,
+            Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64 => self.rt.uint_to_string,
+            _ => return None,
+        };
+        let i64_ty = self.context.i64_type();
+        let value = if ty.is_signed() {
+            self.builder.int_s_extend_or_bit_cast(value.into_int_value(), i64_ty, "itos_sext")
+        } else {
+            self.builder.int_z_extend_or_bit_cast(value.into_int_value(), i64_ty, "itos_zext")
+        };
+        Some(self.builder.call(format, &[value.into()], "itos_lone").try_as_basic_value().unwrap_basic())
     }
 
     /// The `kinds` / `vals` / `n` arguments describing `parts` to the runtime.
@@ -1920,13 +1942,18 @@ impl<'ctx> Codegen<'ctx> {
             // descriptor as a static i8 global, then call the generic runtime walker. `args[0]`
             // is the (already boxed-to-AnyVal) input value. The result is owned by the caller
             // (the input retained on success, or a fresh Error).
-            Intrinsic::FromJson { target, named_defs, view, tested, from_file } => {
+            Intrinsic::FromJson { target, named_defs, view, tested, source } => {
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
                 let layout = if *view { None } else { self.typed_layout(target, named_defs) };
-                if *from_file {
+                let parser = match source {
+                    lir::JsonSource::Value => None,
+                    lir::JsonSource::File => Some("lin_read_json_typed"),
+                    lir::JsonSource::Text => Some("lin_parse_json_typed"),
+                };
+                if let Some(parser) = parser {
                     let read_fn = self.get_or_declare_fn(
-                        "lin_read_json_typed",
+                        parser,
                         ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false),
                     );
                     let layout = layout.unwrap_or_else(|| ptr_ty.const_null());
@@ -2612,11 +2639,7 @@ impl<'ctx> Codegen<'ctx> {
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
         let sp = s.into_pointer_value();
-        let word_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(8, false)], "slen_word_p") };
-        let word = self.builder.load(i64_ty, word_p, "slen_word").into_int_value();
-        let shifted = self.builder.right_shift(word, i64_ty.const_int(lin_common::hash::ASCII_STATE_SHIFT as u64, false), false, "slen_state_sh");
-        let state = self.builder.and(shifted, i64_ty.const_int(3, false), "slen_state");
-        let is_ascii = self.builder.int_compare(inkwell::IntPredicate::EQ, state, i64_ty.const_int(lin_common::hash::ASCII_STATE_ASCII, false), "slen_ascii");
+        let is_ascii = self.string_is_ascii(sp);
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let fast_b = self.context.append_basic_block(llvm_fn, "slen_fast");
         let slow_b = self.context.append_basic_block(llvm_fn, "slen_slow");

@@ -7,6 +7,7 @@ pub mod lambda_set_stats;
 pub mod program_check;
 pub mod resolve;
 pub mod signature;
+pub mod fn_alias;
 pub mod stdlib;
 pub mod typed_ir;
 pub mod types;

@@ -1064,7 +1064,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
     }
     let mut st = exit.clone();
     let block = cx.func.block(succ).unwrap();
-    let live_after = cx.live_phi.instr_live_before.get(&(succ, nphi)).or_else(|| cx.live_phi.instr_live_before.get(&(succ, 0))).cloned().unwrap_or_default();
+    let live_after = cx.live_phi.live_before(succ, if nphi < block.instructions.len() { nphi } else { 0 });
     // Read every incoming before writing any phi result (parallel-copy semantics).
     let mut results: Vec<(Temp, Option<Acct>, Option<Temp>)> = Vec::new();
     for i in &block.instructions[..nphi] {
@@ -1087,7 +1087,7 @@ fn apply_phis(cx: &Cx, succ: BlockId, pred: BlockId, exit: &State) -> State {
                     // Liveness is per ALIAS CLASS: an incoming whose own temp is dead but whose class mate lives on (a
                     // narrowing `Coerce` of `m[k]` that is released after the merge, #338) does not give up the class's
                     // whole count: only the one reference the merged value is handed moves.
-                    let moved = !live_after.iter().any(|x| cx.rep(*x) == r) && a.is_some();
+                    let moved = !live_after.iter().any(|x| cx.rep(x) == r) && a.is_some();
                     let given = if moved {
                         // A merged value no longer aliases a particular box: its retained references stand alone.
                         match a {

@@ -164,6 +164,30 @@ pub fn verify_if_enabled(module: &LinModule, where_: &str) {
     }
 }
 
+/// Under `LIN_VERIFY_RC`, report every block whose `instr_spans` no longer lines up with its
+/// instructions: fault positions come from that list. An empty list (a block with no positions) is
+/// allowed. Called between passes, because a later pass may discard a list that does not line up.
+pub fn check_spans(module: &LinModule, stage: &str) {
+    let mode = match std::env::var("LIN_VERIFY_RC") {
+        Ok(v) if v != "0" => v,
+        _ => return,
+    };
+    let mut bad = false;
+    for func in &module.functions {
+        for block in &func.blocks {
+            let (spans, instrs) = (block.instr_spans.len(), block.instructions.len());
+            if spans != 0 && spans != instrs {
+                bad = true;
+                eprintln!("[rc-verify]   span mismatch {stage}: fn={} block={} has {spans} spans for {instrs} instructions", fname(func), block.id.0);
+            }
+        }
+    }
+    if bad && matches!(mode.as_str(), "strict" | "2" | "exact") {
+        eprintln!("[rc-verify] FAILED: instr_spans out of step with instructions");
+        std::process::exit(1);
+    }
+}
+
 fn fname(func: &LinFunction) -> String {
     func.name.clone().unwrap_or_else(|| format!("fn#{}", func.id.0))
 }

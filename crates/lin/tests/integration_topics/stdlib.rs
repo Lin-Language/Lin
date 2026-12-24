@@ -4134,6 +4134,127 @@ print("${f(1.5, 2i64)}")
     }
 }
 
+// A runtime function declared `Scalar | Null` or `Scalar | Error` returns a register pair, not a box
+// (`lin_ir::repr::has_pair_abi`): the result still behaves wherever it is stored or tested.
+#[test]
+fn test_runtime_union_results_returned_as_pairs() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+import { tryParseInt32, tryParseInt64, tryParseUInt8, tryParseUInt16, tryParseUInt32, tryParseUInt64, tryParseFloat32, tryParseFloat64, parseFloat64, parseFloat32 } from "std/number"
+import { fromIso, parse } from "std/time"
+
+val texts = ["0", "-0", "+5", "42", " 42 ", "\t-7\n", "007", "255", "256", "65535", "65536", "4294967295", "4294967296", "2147483647", "2147483648", "-2147483648", "9223372036854775807", "-9223372036854775808", "18446744073709551615", "18446744073709551616", "3.5", " -0.25e3 ", "1e400", "-1e400", "nan", "NaN", "inf", " inf ", "-inf", "infinity", "", " ", "abc", "1 2", "12abc", ".5", "5.", "1_0"]
+
+val show = (s: String): String =>
+  "[${s}] ${toString(tryParseInt32(s))} ${toString(tryParseInt64(s))} ${toString(tryParseUInt8(s))} ${toString(tryParseUInt16(s))} ${toString(tryParseUInt32(s))} ${toString(tryParseUInt64(s))} ${toString(tryParseFloat32(s))} ${toString(tryParseFloat64(s))} ${toString(parseFloat64(s))} ${toString(parseFloat32(s))}"
+
+texts.for(s => print(show(s)))
+
+var keep: Int32 | Null = null
+val run = (s: String): Null =>
+  val n = tryParseInt32(s)
+  val held: Int32 | String | Null = n
+  val list = [tryParseInt32(s), tryParseInt32("x"), tryParseInt32("9")]
+  val wide: AnyVal = tryParseInt64(s)
+  val f = () => n
+  keep = tryParseInt32(s)
+  val m: { String: Float64 | Null } = {}
+  m["a"] = tryParseFloat64(s)
+  val d = tryParseUInt8(s) ?? 3
+  val eq = tryParseInt32(s) == 42
+  val ne = tryParseInt32(s) != null
+  val is32 = if tryParseInt32(s) is Int32 then "int" else "null"
+  val got = match tryParseUInt32(s)
+    is Null => "none"
+    else => "some"
+  print("${toString(held)} ${toString(list)} ${toString(wide)} ${toString(f())} ${toString(keep)} ${toString(m)} ${toString(d)} ${toString(eq)} ${toString(ne)} ${is32} ${got}")
+  return null
+
+["42", "x", "-1", "300"].for(s => run(s))
+print(toString(range(0, 5).map(i => tryParseInt32("${i}") ?? -1)))
+val collected: (Int64 | Null)[] = []
+["1", "no"].for(s => push(collected, tryParseInt64(s)))
+print(toString(collected))
+
+val t = fromIso("2024-01-02T03:04:05Z")
+print(toString(t))
+val bad = fromIso("nonsense")
+print(toString(bad))
+val both = (s: String): Null =>
+  val r = fromIso(s)
+  val stored: AnyVal = r
+  val all = [r, fromIso(s)]
+  val g = () => r
+  val text = match r
+    is Int64 => "ms ${toString(r)}"
+    else => "err ${r["message"]}"
+  print("${text} | ${toString(stored)} | ${toString(all)} | ${toString(g())} | ${toString(r == 0)} ${toString(r is Int64)}")
+  return null
+both("1970-01-01T00:00:01Z")
+both("bad")
+print(toString(parse("2024-03-04", "%Y-%m-%d")))
+"##;
+    let want = vec![
+        r#"[0] 0 0 0 0 0 0 0.0 0.0 0.0 0.0"#,
+        r#"[-0] 0 0 null null null null -0.0 -0.0 -0.0 -0.0"#,
+        r#"[+5] 5 5 5 5 5 5 5.0 5.0 5.0 5.0"#,
+        r#"[42] 42 42 42 42 42 42 42.0 42.0 42.0 42.0"#,
+        r#"[ 42 ] 42 42 42 42 42 42 42.0 42.0 42.0 42.0"#,
+        r#"[	-7"#,
+        r#"] -7 -7 null null null null -7.0 -7.0 -7.0 -7.0"#,
+        r#"[007] 7 7 7 7 7 7 7.0 7.0 7.0 7.0"#,
+        r#"[255] 255 255 255 255 255 255 255.0 255.0 255.0 255.0"#,
+        r#"[256] 256 256 null 256 256 256 256.0 256.0 256.0 256.0"#,
+        r#"[65535] 65535 65535 null 65535 65535 65535 65535.0 65535.0 65535.0 65535.0"#,
+        r#"[65536] 65536 65536 null null 65536 65536 65536.0 65536.0 65536.0 65536.0"#,
+        r#"[4294967295] null 4294967295 null null 4294967295 4294967295 4294967300.0 4294967295.0 4294967295.0 4294967300.0"#,
+        r#"[4294967296] null 4294967296 null null null 4294967296 4294967300.0 4294967296.0 4294967296.0 4294967300.0"#,
+        r#"[2147483647] 2147483647 2147483647 null null 2147483647 2147483647 2147483600.0 2147483647.0 2147483647.0 2147483600.0"#,
+        r#"[2147483648] null 2147483648 null null 2147483648 2147483648 2147483600.0 2147483648.0 2147483648.0 2147483600.0"#,
+        r#"[-2147483648] -2147483648 -2147483648 null null null null -2147483600.0 -2147483648.0 -2147483648.0 -2147483600.0"#,
+        r#"[9223372036854775807] null 9223372036854775807 null null null 9223372036854775807 9223372000000000000 9223372036854776000 9223372036854776000 9223372000000000000"#,
+        r#"[-9223372036854775808] null -9223372036854775808 null null null null -9223372000000000000 -9223372036854776000 -9223372036854776000 -9223372000000000000"#,
+        r#"[18446744073709551615] null null null null null 18446744073709551615 18446744000000000000 18446744073709552000 18446744073709552000 18446744000000000000"#,
+        r#"[18446744073709551616] null null null null null null 18446744000000000000 18446744073709552000 18446744073709552000 18446744000000000000"#,
+        r#"[3.5] null null null null null null 3.5 3.5 3.5 3.5"#,
+        r#"[ -0.25e3 ] null null null null null null -250.0 -250.0 -250.0 -250.0"#,
+        r#"[1e400] null null null null null null inf inf inf inf"#,
+        r#"[-1e400] null null null null null null -inf -inf -inf -inf"#,
+        r#"[nan] null null null null null null NaN NaN NaN NaN"#,
+        r#"[NaN] null null null null null null NaN NaN NaN NaN"#,
+        r#"[inf] null null null null null null inf inf inf inf"#,
+        r#"[ inf ] null null null null null null inf inf inf inf"#,
+        r#"[-inf] null null null null null null -inf -inf -inf -inf"#,
+        r#"[infinity] null null null null null null inf inf inf inf"#,
+        r#"[] null null null null null null null null 0.0 0.0"#,
+        r#"[ ] null null null null null null null null 0.0 0.0"#,
+        r#"[abc] null null null null null null null null 0.0 0.0"#,
+        r#"[1 2] null null null null null null null null 0.0 0.0"#,
+        r#"[12abc] null null null null null null null null 0.0 0.0"#,
+        r#"[.5] null null null null null null 0.5 0.5 0.5 0.5"#,
+        r#"[5.] null null null null null null 5.0 5.0 5.0 5.0"#,
+        r#"[1_0] null null null null null null null null 0.0 0.0"#,
+        r#"42 [42, null, 9] 42 42 42 {"a": 42.0} 42 true true int some"#,
+        r#"null [null, null, 9] null null null {"a": null} 3 false false null none"#,
+        r#"-1 [-1, null, 9] -1 -1 -1 {"a": -1.0} 3 false true int none"#,
+        r#"300 [300, null, 9] 300 300 300 {"a": 300.0} 3 false true int some"#,
+        r#"[0, 1, 2, 3, 4]"#,
+        r#"[1, null]"#,
+        r#"1704164645000"#,
+        r#"{"type": "error", "message": "invalid ISO 8601 datetime: "nonsense""}"#,
+        r#"ms 1000 | 1000 | [1000, 1000] | 1000 | false true"#,
+        r#"err invalid ISO 8601 datetime: "bad" | {"type": "error", "message": "invalid ISO 8601 datetime: "bad""} | [{"type": "error", "message": "invalid ISO 8601 datetime: "bad""}, {"type": "error", "message": "invalid ISO 8601 datetime: "bad""}] | {"type": "error", "message": "invalid ISO 8601 datetime: "bad""} | false false"#,
+        r#"1709510400000"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
 #[test]
 fn test_csv_streamed_rows_with_awkward_input() {
     let dir = tempfile::tempdir().unwrap();
@@ -4457,6 +4578,224 @@ print("${{total > 0}}")
     );
 }
 
+/// Fields either side of the eight bytes compared and interned as one word, each following one it
+/// differs from in one byte or in trailing NULs only.
+#[test]
+fn test_csv_short_fields_keep_their_exact_bytes() {
+    let values = [
+        "", "\0", "\0\0", "abcdefg", "abcdefg\0", "abcdefgh", "abcdefgh\0", "abcdefghi",
+        "abcdefgi", "a", "a\0", "é", "12345678", "12345679", "",
+    ];
+    let row = |i: usize| (values[i % values.len()], values[(i + 1) % values.len()]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("short.csv");
+    let lines: Vec<String> = (0..4 * values.len()).map(|i| format!("{},{}", row(i / 2).0, row(i / 2).1)).collect();
+    std::fs::write(&path, format!("k,v\n{}", lines.join("\n"))).unwrap();
+
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, collect }} from "std/stream"
+import {{ recordRows }} from "std/csv"
+import {{ toJson }} from "std/json"
+import {{ for }} from "std/iter"
+
+val source = () => readStream("{path}").recordRows()
+source().for(r => print(toJson(r)))
+val kept = source().collect()
+if kept is Error then print(kept["message"]) else kept.for(r => print(toJson(r)))
+"#,
+        path = path.display(),
+    );
+    let quoted = |s: &str| format!("\"{}\"", s.replace('\0', "\\u0000"));
+    let expected: Vec<String> = (0..4 * values.len())
+        .map(|i| format!("{{\"k\":{},\"v\":{}}}", quoted(row(i / 2).0), quoted(row(i / 2).1)))
+        .collect();
+    assert_eq!(run(&src), [&expected[..], &expected[..]].concat());
+}
+
+/// A column that is new on every row stops being interned: the values are still right however the
+/// rows are consumed, and they are freed, so what is left live stays far below the row count.
+#[test]
+fn test_csv_unique_column_stops_growing_the_intern_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("unique.csv");
+    let mut text = String::from("id,kind\n");
+    for i in 0..100_000 {
+        text.push_str(&format!("id-{i},k{}\n", i % 3));
+    }
+    std::fs::write(&path, text).unwrap();
+
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream }} from "std/stream"
+import {{ recordRows }} from "std/csv"
+import {{ for }} from "std/iter"
+import {{ push, length }} from "std/array"
+
+val source = () => readStream("{path}").recordRows()
+var n = 0
+var wrong = 0
+source().for(r =>
+  if r["id"] != "id-${{n}}" || r["kind"] != "k${{n % 3}}" then wrong = wrong + 1
+  n = n + 1
+)
+print("${{n}} ${{wrong}}")
+
+val rows: {{ String: String }}[] = []
+val ids: String[] = []
+var m = 0
+source().for(r =>
+  if m % 9000 == 0 then rows.push(r)
+  if m % 9000 == 1 then ids.push(r["id"] ?? "")
+  m = m + 1
+)
+rows.for(r => print("${{r["id"] ?? ""}},${{r["kind"] ?? ""}}"))
+ids.for(id => print(id))
+"#,
+        path = path.display(),
+    );
+    let mut expected = vec!["100000 0".to_string()];
+    expected.extend((0..100_000).step_by(9000).map(|i| format!("id-{i},k{}", i % 3)));
+    expected.extend((0..100_000).skip(1).step_by(9000).map(|i| format!("id-{i}")));
+    assert_eq!(run(&src), expected);
+    if let Some(live) = live_allocs_with_leak_runtime(&src, "csv_unique_column") {
+        // Each of the two readers adds up to 28,928 strings before it stops.
+        assert!(live < 80_000, "{live} allocations still live after 100000 unique values");
+    }
+}
+
+/// Rows and fields of a column that has stopped interning are ordinary counted strings: they are
+/// taken across threads in both directions, held in each kind of shared value, used as keys, and
+/// read after their reader has gone.
+#[test]
+fn test_csv_counted_values_cross_threads() {
+    let dir = tempfile::tempdir().unwrap();
+    // A unique column stops interning at row 28,928, so the later picked rows hold counted strings.
+    let path = dir.path().join("unique.csv");
+    let mut text = String::from("id,kind\n");
+    for i in 0..45_000 {
+        text.push_str(&format!("id-{i},k{}\n", i % 3));
+    }
+    std::fs::write(&path, text).unwrap();
+
+    let program = |rounds: usize| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ readStream, promise }} from "std/stream"
+import {{ recordRows }} from "std/csv"
+import {{ for, map, filter, range }} from "std/iter"
+import {{ push }} from "std/array"
+import {{ keys }} from "std/object"
+import {{ join }} from "std/string"
+import {{ async, await, worker, request, message, close, Worker, shared, get, set, withLock, frozen }} from "std/async"
+
+type Row = {{ String: String }}
+
+val picked = (id: String): Boolean =>
+  return id == "id-0" || id == "id-28000" || id == "id-30000" || id == "id-37000" || id == "id-44999"
+
+val show = (r: Row): String => "${{r["id"] ?? ""}},${{r["kind"] ?? ""}}"
+val showAll = (rs: Row[]): String => rs.map(show).join(" ")
+
+// Each reader is gone when these return.
+val rows = (): Row[] =>
+  val out: Row[] = []
+  readStream("{path}").recordRows().for(r => if picked(r["id"] ?? "") then out.push(r))
+  return out
+val ids = (): String[] =>
+  val out: String[] = []
+  readStream("{path}").recordRows().for(r => if picked(r["id"] ?? "") then out.push(r["id"] ?? ""))
+  return out
+val byId = (rs: Row[]): {{ String: Row }} =>
+  val out: {{ String: Row }} = {{}}
+  rs.for(r => out[r["id"] ?? ""] = r)
+  return out
+
+val here = rows()
+print(showAll(here))
+
+// Made on a thread that has ended.
+val madeRows = await(async(() => rows()))
+if madeRows is Error then print("failed") else print(showAll(madeRows))
+val madeIds = await(async(() => ids()))
+if madeIds is Error then print("failed") else print(madeIds.join(" "))
+val madeIndex = await(async(() => frozen(byId(rows()))))
+if madeIndex is Error then print("failed") else print("${{keys(madeIndex).join(" ")}} ${{showAll(keys(madeIndex).map(k => madeIndex[k] ?? {{}}))}}")
+val cell = shared(here)
+val stored = await(async(() => set(cell, rows())))
+if stored is Error then print("failed") else print(showAll(get(cell)))
+
+// A pipeline driven on its own thread.
+val collected = shared([""])
+val piped = readStream("{path}").recordRows()
+  .map(r => r["id"] ?? "")
+  .filter(picked)
+  .map(id => collected.withLock(all => all.push(id)))
+  .promise()
+val done = await(piped)
+if done is Error then print("failed") else print(get(collected).join(" "))
+
+// Keeps every row it is sent and answers with all it holds.
+val keeping = (): Worker<Row, String> =>
+  val held: Row[] = []
+  return worker((r: Row): String =>
+    if (r["id"] ?? "") != "" then held.push(r)
+    return showAll(held)
+  , () => null)
+
+// Taken into a thread and back.
+val cross = (): Null =>
+  val joined = await(async(() => here.map(r => r["id"] ?? "").join(" ")))
+  if joined is Error then print("failed") else print(joined)
+  val index = byId(here)
+  val looked = await(async(() => keys(index).map(k => show(index[k] ?? {{}})).join(" ")))
+  if looked is Error then print("failed") else print(looked)
+
+  val echo = worker((r: Row): Row => r, () => null)
+  val ask = (r: Row): Null =>
+    val back = request(echo, r)
+    if back is Error then print("failed") else print(show(back))
+  here.for(ask)
+  close(echo)
+  val keeper = keeping()
+  here.for(r => message(keeper, r))
+  val all = request(keeper, {{}})
+  if all is Error then print("failed") else print(all)
+  close(keeper)
+
+  val box = shared(here)
+  val read = await(async(() => showAll(get(box))))
+  if read is Error then print("failed") else print(read)
+
+range(0, {rounds}).for(_ => cross())
+
+// Freezing makes the values themselves immortal, so it comes last.
+val still = frozen(here)
+val seen = await(async(() => showAll(still)))
+if seen is Error then print("failed") else print(seen)
+"#,
+            path = path.display(),
+        )
+    };
+
+    let numbers = [0, 28000, 30000, 37000, 44999];
+    let all = numbers.map(|i| format!("id-{i},k{}", i % 3)).join(" ");
+    let ids = numbers.map(|i| format!("id-{i}")).join(" ");
+    let mut expected = vec![all.clone(), all.clone(), ids.clone(), format!("{ids} {all}"), all.clone(), format!(" {ids}")];
+    expected.extend([ids.clone(), all.clone()]);
+    expected.extend(numbers.map(|i| format!("id-{i},k{}", i % 3)));
+    expected.extend([all.clone(), all.clone(), all.clone()]);
+
+    assert_eq!(run(&program(1)), expected);
+    // The same rows are read in both runs, so a value left behind by a crossing shows.
+    if let (Some(once), Some(often)) = (
+        live_allocs_with_leak_runtime(&program(1), "csv_counted_threads_once"),
+        live_allocs_with_leak_runtime(&program(11), "csv_counted_threads_often"),
+    ) {
+        assert!(often < once + 100, "{once} live after one round, {often} after eleven");
+    }
+}
+
 #[test]
 fn test_csv_row_maps_are_reused_when_dropped() {
     let dir = tempfile::tempdir().unwrap();
@@ -4516,3 +4855,64 @@ print("${{length(range(0, 2000).filter(i => sameValue(back[i], i)))}}")
         assert_eq!(lines, expected);
     }
 }
+
+/// `linesMax` limits each line, not the bytes read ahead: lines up to the cap come through wherever
+/// the reads end, and those before an over-long line come out before its error.
+#[test]
+fn test_lines_max_measures_each_line() {
+    let dir = workspace_root().join("target");
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let write = |name: &str, content: String| {
+        let path = dir.join(format!("lin_lines_max_{id}_{name}"));
+        fs::write(&path, content).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let x = |n: usize| "x".repeat(n);
+    let files = [
+        write("short", "ab\ncd\n".repeat(50_000)),
+        write("exact", format!("{}\n{}\r\n{}\r{}", x(100), x(100), x(100), x(100))),
+        write("over", format!("a\nb\n{}\nc\n", x(101))),
+        write("over_last", format!("a\n{}", x(101))),
+        write("long", format!("a\n{}\r\nb\n{}", x(200_000), x(200_000))),
+        write("long_over", format!("a\n{}\n", x(200_001))),
+        write("split_crlf", format!("{}\r\n{}\r\nz", x(65_535), x(65_535))),
+    ];
+    let caps = [100, 100, 100, 100, 200_000, 200_000, 65_535];
+    let calls: String = files.iter().zip(caps).map(|(f, cap)| format!("show(\"{f}\", {cap})\n")).collect();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ length }} from "std/array"
+import {{ readStream, linesMax }} from "std/stream"
+import {{ for }} from "std/iter"
+
+val show = (path: String, cap: Int32): Null =>
+  var n = 0
+  var bytes = 0
+  val r = readStream(path).linesMax(cap).for(l =>
+    n = n + 1
+    bytes = bytes + l.length())
+  print("${{toString(n)}} ${{toString(bytes)}} ${{if r is Error then "error" else "ok"}}")
+  return null
+
+{calls}"#
+    ));
+    for f in &files {
+        let _ = fs::remove_file(f);
+    }
+    assert_eq!(
+        out,
+        [
+            "100000 200000 ok",
+            "4 400 ok",
+            "2 2 error",
+            "1 1 error",
+            "4 400002 ok",
+            "1 1 error",
+            "3 131071 ok",
+        ]
+    );
+}
+
+// A runtime function declared `Scalar | Null` or `Scalar | Error` returns a register pair, not a box
+// (`lin_ir::repr::has_pair_abi`): the result still behaves wherever it is stored or tested.

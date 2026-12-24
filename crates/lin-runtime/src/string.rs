@@ -20,7 +20,7 @@ use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLO
 pub struct LinString {
     pub refcount: u32,
     pub len: u32,
-    pub hash: u64,   // `lin_common::hash::hash_word` of data (multiply-fold, ASCII state in bits 55-56); 0 = not yet computed
+    pub hash: u64,   // `lin_common::hash::hash_word` of data (multiply-fold, ASCII state in bits 48-49); 0 = not yet computed
     pub data: [u8; 0],
 }
 
@@ -304,14 +304,9 @@ thread_local! {
     /// On a miss the bytes are allocated IMMORTAL (refcount = IMMORTAL_RC) and stored. Immortal
     /// strings are never freed — sound for feed data (load-once, lives the whole run).
     ///
-    /// The table is keyed by the exact bytes (`Box<[u8]>`) using the fast FNV-style hasher, so
-    /// there are no false collisions. One `Box<[u8]>` allocation per DISTINCT string, amortized
-    /// over all rows that share that value.
-    ///
     /// Thread-local (no locking): each thread builds its own table. Immortal pointers from one
     /// thread are safe to pass to another (retain/release no-op on them).
-    static CSV_INTERN_TABLE: RefCell<HashMap<Box<[u8]>, *mut LinString, FastBuildHasher>> =
-        RefCell::new(HashMap::default());
+    static CSV_INTERN_TABLE: RefCell<CsvInternTable> = RefCell::new(CsvInternTable::default());
 
     /// Counters for the intern table: (hits, misses). Reported on request via
     /// `lin_csv_intern_stats`. `thread_local!` so no atomic overhead on the hot path.
@@ -319,22 +314,101 @@ thread_local! {
     static CSV_INTERN_MISSES: RefCell<u64> = RefCell::new(0);
 }
 
-/// Intern `data[..len]` as an immortal `LinString`, returning the shared pointer. Called from the
-/// CSV record-to-object builder for every field value so equal strings are pointer-identical.
-///
-/// SAFETY: `data` must point to `len` valid bytes (the CSV assembler's field byte vector satisfies
-/// this). The returned pointer is an immortal `LinString` (refcount = IMMORTAL_RC); callers MUST
-/// NOT call `lin_string_release` on it (or, if they do, the immortal guard makes it a no-op).
-#[inline]
-pub(crate) unsafe fn intern_csv_field_bytes(data: *const u8, len: u32) -> *mut LinString {
-    CSV_INTERN_TABLE.with(|tbl| intern_csv_field_in(&mut tbl.borrow_mut(), data, len))
+/// The CSV intern table. A field of up to eight bytes is keyed by its bytes packed into a word and
+/// its length, which spares hashing it byte by byte and comparing it through `memcmp`; a longer one
+/// by its exact bytes.
+#[derive(Default)]
+pub(crate) struct CsvInternTable {
+    short: HashMap<ShortField, *mut LinString, std::hash::BuildHasherDefault<ShortFieldHasher>>,
+    long: HashMap<Box<[u8]>, *mut LinString, FastBuildHasher>,
+    /// Lookups of a field the table did not hold.
+    pub(crate) misses: u32,
 }
 
-/// The concrete CSV intern-table type, exposed so the CSV row builder can borrow it ONCE per row
-/// and intern every field under that single borrow (instead of one `thread_local` access + borrow
-/// per field — ~6× thread_local accesses on a wide row like `stop_times`). The `LocalKey::with`
-/// per-field lookup profiled as the #1 LOAD self-time symbol post-mimalloc; this hoists it.
-pub(crate) type CsvInternTable = HashMap<Box<[u8]>, *mut LinString, FastBuildHasher>;
+/// The most strings one thread's table holds, so that reading file after file cannot grow it for
+/// ever.
+const TABLE_LIMIT: usize = 1 << 20;
+
+/// The longest field [`short_word`] holds whole.
+const SHORT_FIELD: usize = 8;
+
+impl CsvInternTable {
+    fn len(&self) -> usize {
+        self.short.len() + self.long.len()
+    }
+
+    fn is_full(&self) -> bool {
+        self.len() >= TABLE_LIMIT
+    }
+}
+
+/// The length keeps a field apart from a longer one that ends in NUL bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShortField {
+    word: u64,
+    len: u32,
+}
+
+impl std::hash::Hash for ShortField {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u64(self.word ^ (self.len as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    }
+}
+
+/// Folds the whole 128-bit product, so that fields differing only in their last bytes still differ
+/// in the low bits that pick a bucket.
+#[derive(Default)]
+struct ShortFieldHasher(u64);
+
+impl std::hash::Hasher for ShortFieldHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _: &[u8]) {
+        unreachable!("a short field hashes as one word")
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        let product = u128::from(i) * 0x2545_F491_4F6C_DD1D;
+        self.0 = product as u64 ^ (product >> 64) as u64;
+    }
+}
+
+/// The bytes of a field of at most [`SHORT_FIELD`] bytes, little end first and zero above them,
+/// read without touching anything outside the field.
+#[inline]
+fn short_word(field: &[u8]) -> u64 {
+    let n = field.len();
+    debug_assert!(n <= SHORT_FIELD);
+    if let (Some(head), Some(tail)) = (field.first_chunk::<4>(), field.last_chunk::<4>()) {
+        // The two reads overlap when n < 8, on equal bytes.
+        u64::from(u32::from_le_bytes(*head)) | u64::from(u32::from_le_bytes(*tail)) << (8 * (n - 4))
+    } else if n > 0 {
+        u64::from(field[0])
+            | u64::from(field[n / 2]) << (8 * (n / 2))
+            | u64::from(field[n - 1]) << (8 * (n - 1))
+    } else {
+        0
+    }
+}
+
+/// Whether the string `s` holds exactly `field`.
+///
+/// SAFETY: `s` must be a live `LinString`.
+#[inline]
+pub(crate) unsafe fn holds_csv_field(s: *const LinString, field: &[u8]) -> bool {
+    if (*s).len as usize != field.len() {
+        return false;
+    }
+    let held = std::slice::from_raw_parts((*s).data.as_ptr(), field.len());
+    if field.len() <= SHORT_FIELD {
+        short_word(held) == short_word(field)
+    } else {
+        held == field
+    }
+}
 
 /// Borrow the CSV intern table once and run `f` against it. Safe to hold across a whole row's
 /// fields because nothing in the row-build path (`lin_map_set`, `lin_string_release`,
@@ -344,28 +418,42 @@ pub(crate) fn with_csv_intern_table<R>(f: impl FnOnce(&mut CsvInternTable) -> R)
     CSV_INTERN_TABLE.with(|tbl| f(&mut tbl.borrow_mut()))
 }
 
-/// Intern one field into an already-borrowed table (batch path). Same semantics as
-/// `intern_csv_field_bytes` (immortal shared LinString, pointer-identity for equal bytes).
-///
-/// SAFETY: `data` must point to `len` valid bytes; returned pointer is immortal — do not release.
+/// A ref to the immortal string `table` holds for `bytes`, so that equal fields are
+/// pointer-identical. A field not there before is counted in [`CsvInternTable::misses`], and a full
+/// table gives it a new counted string.
 #[inline]
-pub(crate) unsafe fn intern_csv_field_in(
-    map: &mut CsvInternTable,
-    data: *const u8,
-    len: u32,
-) -> *mut LinString {
-    let bytes = std::slice::from_raw_parts(data, len as usize);
-    if let Some(&ptr) = map.get(bytes) {
-        return ptr;
+pub(crate) unsafe fn intern_csv_field_in(table: &mut CsvInternTable, bytes: &[u8]) -> *mut LinString {
+    if bytes.len() <= SHORT_FIELD {
+        let key = ShortField { word: short_word(bytes), len: bytes.len() as u32 };
+        if let Some(&ptr) = table.short.get(&key) {
+            return ptr;
+        }
+        table.misses = table.misses.wrapping_add(1);
+        if table.is_full() {
+            return lin_string_from_bytes(bytes.as_ptr(), key.len);
+        }
+        let ptr = immortal_csv_field(bytes);
+        table.short.insert(key, ptr);
+        ptr
+    } else {
+        if let Some(&ptr) = table.long.get(bytes) {
+            return ptr;
+        }
+        table.misses = table.misses.wrapping_add(1);
+        if table.is_full() {
+            return lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+        }
+        let ptr = immortal_csv_field(bytes);
+        table.long.insert(bytes.to_vec().into_boxed_slice(), ptr);
+        ptr
     }
-    // Allocate an immortal LinString and cache it.
-    let ptr = lin_string_alloc(len);
+}
+
+unsafe fn immortal_csv_field(bytes: &[u8]) -> *mut LinString {
+    let ptr = lin_string_alloc(bytes.len() as u32);
     (*ptr).refcount = IMMORTAL_RC;
-    if len > 0 {
-        std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
-    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*ptr).data.as_mut_ptr(), bytes.len());
     LinString::store_hash(ptr, string_hash_word(bytes));
-    map.insert(bytes.to_vec().into_boxed_slice(), ptr);
     #[cfg(feature = "lsan-roots")]
     CSV_INTERNED_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).push(ptr as usize);
     ptr
@@ -384,7 +472,8 @@ pub extern "C" fn lin_csv_intern_report() {
     let (hits, misses, distinct) = CSV_INTERN_TABLE.with(|tbl| {
         let h = CSV_INTERN_HITS.with(|h| *h.borrow());
         let m = CSV_INTERN_MISSES.with(|m| *m.borrow());
-        let d = tbl.borrow().len();
+        let table = tbl.borrow();
+        let d = table.len();
         (h, m, d)
     });
     eprintln!("[csv-intern] hits={hits} misses={misses} distinct_strings={distinct}");
@@ -462,7 +551,7 @@ impl LinString {
     }
 
     /// Return the cached hash word of this string's bytes (`lin_common::hash::hash_word`: multiply-fold
-    /// with the ASCII state in bits 55-56), computing it if absent.
+    /// with the ASCII state in bits 48-49), computing it if absent.
     /// A zero `hash` field means "not yet computed"; this writes the computed value back.
     /// SAFETY: as `hash_cell`; must not be called on a string stored in read-only memory (rodata)
     /// whose word is unpopulated. Callers that deal with potentially-rodata strings
@@ -749,7 +838,7 @@ const HEADER_ALIGN: usize = std::mem::align_of::<u64>();
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_alloc(len: u32) -> *mut LinString {
     let layout = Layout::from_size_align_unchecked(HEADER_SIZE + len as usize, HEADER_ALIGN);
-    let ptr = alloc_zeroed(layout) as *mut LinString;
+    let ptr = crate::alloc_object_zeroed(layout) as *mut LinString;
     (*ptr).refcount = 1;
     (*ptr).len = len;
     ptr
@@ -759,7 +848,7 @@ pub unsafe extern "C" fn lin_string_alloc(len: u32) -> *mut LinString {
 #[inline]
 unsafe fn string_alloc_uninit(len: u32) -> *mut LinString {
     let layout = Layout::from_size_align_unchecked(HEADER_SIZE + len as usize, HEADER_ALIGN);
-    let ptr = std::alloc::alloc(layout) as *mut LinString;
+    let ptr = crate::alloc_object(layout) as *mut LinString;
     if ptr.is_null() {
         std::alloc::handle_alloc_error(layout);
     }
@@ -934,6 +1023,28 @@ unsafe fn write_parts(mut dst: *mut u8, kinds: *const u8, vals: *const u64, slot
         }
         dst = dst.add(len);
     }
+}
+
+/// The length of `n`'s decimal form, for generated code that appends it.
+#[no_mangle]
+pub extern "C" fn lin_dec_len_u64(n: u64) -> u64 {
+    dec_len_u64(n) as u64
+}
+
+#[no_mangle]
+pub extern "C" fn lin_dec_len_i64(n: i64) -> u64 {
+    dec_len_i64(n) as u64
+}
+
+/// Write the `len`-byte decimal form of `n` at `dst`, `len` being its `lin_dec_len_*`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_dec_write_u64(dst: *mut u8, len: u64, n: u64) {
+    write_u64_at(dst, len as usize, n)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_dec_write_i64(dst: *mut u8, len: u64, n: i64) {
+    write_i64_at(dst, len as usize, n)
 }
 
 /// Concatenate `n` typed parts in a single allocation. `kinds[i]` is a `PART_*` tag and `vals[i]`
@@ -1233,7 +1344,14 @@ unsafe fn cursor_range(s: *const LinString, start: i32, end: i32, scan_len: usiz
 /// The text of the codepoint substring `[start, end)` of `s`, borrowed from `s`: the bytes
 /// `lin_string_slice` would copy, without the copy.
 pub(crate) unsafe fn codepoint_slice_str<'a>(s: *const LinString, start: i32, end: i32) -> &'a str {
-    let (b0, b1, _) = codepoint_slice_range(s, start, end);
+    // In a string known to be ASCII, bounds inside it are the byte range itself.
+    let inside = 0 <= start && start <= end && end as u32 <= (*s).len;
+    let (b0, b1) = if inside && LinString::is_ascii_cached(s, false) == Some(true) {
+        (start as usize, end as usize)
+    } else {
+        let (b0, b1, _) = codepoint_slice_range(s, start, end);
+        (b0, b1)
+    };
     std::str::from_utf8_unchecked(std::slice::from_raw_parts((*s).data.as_ptr().add(b0), b1 - b0))
 }
 
@@ -1477,7 +1595,7 @@ fn int_str_cache() -> &'static IntStrCache {
 
 // Immortal one-byte ASCII strings for `charAt`/`at`: same safety contract as `IntStrCache`
 // (immortal refcount, immutable, never freed, benign to share across threads, hash precomputed).
-struct AsciiStrCache([*mut LinString; 128]);
+struct AsciiStrCache([*mut LinString; 128], *mut LinString);
 // SAFETY: every pointer targets an immortal, immutable LinString; nothing writes or frees them.
 unsafe impl Sync for AsciiStrCache {}
 unsafe impl Send for AsciiStrCache {}
@@ -1486,6 +1604,13 @@ static ASCII_STR_CACHE: OnceLock<AsciiStrCache> = OnceLock::new();
 
 #[cold]
 fn build_ascii_str_cache() -> AsciiStrCache {
+    // SAFETY: as below, with no bytes to fill.
+    let empty = unsafe {
+        let ptr = lin_string_alloc(0);
+        (*ptr).refcount = IMMORTAL_RC;
+        LinString::store_hash(ptr, string_hash_word(&[]));
+        ptr
+    };
     let mut a = [std::ptr::null_mut(); 128];
     for (i, slot) in a.iter_mut().enumerate() {
         // SAFETY: lin_string_alloc returns a fresh, owned LinString of the right size.
@@ -1497,7 +1622,7 @@ fn build_ascii_str_cache() -> AsciiStrCache {
             *slot = ptr;
         }
     }
-    AsciiStrCache(a)
+    AsciiStrCache(a, empty)
 }
 
 /// The shared immortal one-character string for ASCII byte `b` (`b < 128`).
@@ -1506,11 +1631,28 @@ fn ascii_char_str(b: u8) -> *mut LinString {
     ASCII_STR_CACHE.get_or_init(|| immortal_scope(build_ascii_str_cache)).0[(b & 0x7f) as usize]
 }
 
+/// A string of `bytes`, which are UTF-8: the shared immortal one for no bytes or one ASCII
+/// character, else a new one with a ref for the caller.
+#[inline]
+pub(crate) unsafe fn text_string(bytes: &[u8]) -> *mut LinString {
+    match *bytes {
+        [] => ASCII_STR_CACHE.get_or_init(|| immortal_scope(build_ascii_str_cache)).1,
+        [byte] if byte < 128 => ascii_char_str(byte),
+        _ => lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32),
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn lin_int_to_string(n: i64) -> *mut LinString {
     if n >= crate::tagged::SMALL_INT_MIN && n < crate::tagged::SMALL_INT_MAX {
         return int_str_cache().0[(n - crate::tagged::SMALL_INT_MIN) as usize];
     }
+    lin_int_format(n)
+}
+
+/// A new string holding `n` in decimal.
+#[no_mangle]
+pub extern "C" fn lin_int_format(n: i64) -> *mut LinString {
     let len = dec_len_i64(n);
     // SAFETY: `write_i64_at` fills all `len` bytes of the fresh string.
     unsafe {
@@ -1830,9 +1972,61 @@ fn json_escapes(w: u64) -> u64 {
     below(w, 0x20) | below(w ^ (ONES * u64::from(b'"')), 1) | below(w ^ (ONES * u64::from(b'\\')), 1)
 }
 
-/// The index of the first byte JSON must escape (a control byte, `"` or `\`), eight bytes a step.
+/// The index of the first byte JSON must escape (a control byte, `"` or `\`), sixteen bytes a step.
 #[inline]
 fn json_escape_at(bytes: &[u8]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(block) = bytes[i..].first_chunk::<16>() {
+        if let Some(at) = json_escape_in_block(block) {
+            return Some(i + at);
+        }
+        i += 16;
+    }
+    json_escape_in_tail(&bytes[i..]).map(|at| i + at)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn json_escape_in_block(block: &[u8; 16]) -> Option<usize> {
+    use std::arch::x86_64::*;
+    // SAFETY: SSE2 is part of x86-64, and the load is of the sixteen bytes of `block`.
+    let hit = unsafe {
+        let v = _mm_loadu_si128(block.as_ptr().cast());
+        // A byte is a control byte if it is the lesser of itself and 0x1f.
+        let control = _mm_cmpeq_epi8(_mm_min_epu8(v, _mm_set1_epi8(0x1f)), v);
+        let quote = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'"' as i8));
+        let backslash = _mm_cmpeq_epi8(v, _mm_set1_epi8(b'\\' as i8));
+        _mm_movemask_epi8(_mm_or_si128(control, _mm_or_si128(quote, backslash)))
+    };
+    (hit != 0).then(|| hit.trailing_zeros() as usize)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+fn json_escape_in_block(block: &[u8; 16]) -> Option<usize> {
+    use std::arch::aarch64::*;
+    // SAFETY: NEON is part of AArch64, and the load is of the sixteen bytes of `block`.
+    let hit = unsafe {
+        let v = vld1q_u8(block.as_ptr());
+        let control = vcltq_u8(v, vdupq_n_u8(0x20));
+        let quote = vceqq_u8(v, vdupq_n_u8(b'"'));
+        let backslash = vceqq_u8(v, vdupq_n_u8(b'\\'));
+        let any = vorrq_u8(control, vorrq_u8(quote, backslash));
+        // Four bits of the result for each byte of the block.
+        vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(any), 4)), 0)
+    };
+    (hit != 0).then(|| hit.trailing_zeros() as usize / 4)
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
+fn json_escape_in_block(block: &[u8; 16]) -> Option<usize> {
+    json_escape_in_tail(block)
+}
+
+/// [`json_escape_at`] for the bytes short of a block, eight bytes a step.
+#[inline]
+fn json_escape_in_tail(bytes: &[u8]) -> Option<usize> {
     let mut chunks = bytes.chunks_exact(8);
     let mut i = 0;
     for chunk in &mut chunks {
@@ -2154,6 +2348,73 @@ pub unsafe extern "C" fn lin_string_pad_end(s: *const LinString, pad: *const Lin
     string_pad(s, pad, needed, true)
 }
 
+/// Call `part` with each part of `split(st, delim)` in order, until it returns false.
+#[inline(always)]
+fn split_parts<'a>(st: &'a str, delim: &str, mut part: impl FnMut(&'a str) -> bool) {
+    if delim.is_empty() {
+        // Each whole UTF-8 sequence, never a broken byte; `"".split("")` is `[]`, where Rust's
+        // `str::split("")` also matches at both ends.
+        for (i, c) in st.char_indices() {
+            if !part(&st[i..i + c.len_utf8()]) {
+                return;
+            }
+        }
+    } else if let [byte] = delim.as_bytes() {
+        let mut from = 0;
+        for at in memchr::memchr_iter(*byte, st.as_bytes()) {
+            if !part(&st[from..at]) {
+                return;
+            }
+            from = at + 1;
+        }
+        part(&st[from..]);
+    } else {
+        for p in st.split(delim) {
+            if !part(p) {
+                return;
+            }
+        }
+    }
+}
+
+/// Part `index` of `split(s, delimiter)`, which the caller has checked is in range.
+pub(crate) unsafe fn split_field<'a>(s: *const LinString, delimiter: *const LinString, index: i64) -> &'a str {
+    let mut left = index;
+    let mut found = "";
+    split_parts((*s).as_str(), (*delimiter).as_str(), |p| {
+        if left == 0 {
+            found = p;
+        }
+        left -= 1;
+        left >= 0
+    });
+    found
+}
+
+/// `length(split(s, delimiter))`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_string_field_count(s: *const LinString, delimiter: *const LinString) -> i64 {
+    let (st, delim) = ((*s).as_str(), (*delimiter).as_str());
+    match delim.as_bytes() {
+        [byte] => memchr::memchr_iter(*byte, st.as_bytes()).count() as i64 + 1,
+        _ => {
+            let mut n = 0;
+            split_parts(st, delim, |_| {
+                n += 1;
+                true
+            });
+            n
+        }
+    }
+}
+
+/// `split(s, delimiter)[index]` without the list, for an index in range.
+#[no_mangle]
+pub unsafe extern "C" fn lin_string_field(s: *const LinString, delimiter: *const LinString, index: i64) -> *mut LinString {
+    let part = split_field(s, delimiter, index);
+    lin_string_from_bytes(part.as_ptr(), part.len() as u32)
+}
+
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter: *const LinString) -> *mut crate::array::LinArray {
     use crate::array::{lin_array_alloc, lin_array_push};
@@ -2162,32 +2423,17 @@ pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter:
     let delim = (*delimiter).as_str();
     let arr = lin_array_alloc(4);
     let push_part = |part: &str| {
-        let part_str = lin_string_from_bytes(part.as_ptr(), part.len() as u32);
+        let part_str = text_string(part.as_bytes());
         let cell = &part_str as *const *mut LinString as *const u8;
         // Tag each element TAG_STR (not 0/TAG_NULL): the array owns the fresh string.
         // A wrong tag makes generic iteration (for/map) read the element as null and
         // leaks the string on array release.
         lin_array_push(arr, cell, TAG_STR);
     };
-    if delim.is_empty() {
-        // Empty delimiter (Go `strings.Split(s, "")` semantics): split into Unicode code points.
-        // Rust's `str::split("")` also matches at both ends and would yield leading/trailing "".
-        // `"".split("")` is `[]`; each piece is a whole UTF-8 sequence, never a broken byte.
-        for (i, c) in st.char_indices() {
-            push_part(&st[i..i + c.len_utf8()]);
-        }
-    } else if let [byte] = delim.as_bytes() {
-        let mut from = 0;
-        for at in memchr::memchr_iter(*byte, st.as_bytes()) {
-            push_part(&st[from..at]);
-            from = at + 1;
-        }
-        push_part(&st[from..]);
-    } else {
-        for part in st.split(delim) {
-            push_part(part);
-        }
-    }
+    split_parts(st, delim, |part| {
+        push_part(part);
+        true
+    });
     arr
 }
 
@@ -2267,14 +2513,55 @@ unsafe fn push_json_record(out: &mut String, sealed: *const u8, named_desc: *con
         out.push('{');
         let mut first = true;
         crate::sealed::record_walk_fields(named_desc, |name_bytes, offset, nkind, nested| {
-            if !first { out.push(','); }
+            let name = std::str::from_utf8_unchecked(name_bytes);
+            if crate::sealed::field_name_is_plain(name_bytes) {
+                push_json_plain_key(out, name, first);
+            } else {
+                if !first { out.push(','); }
+                push_json_escaped(out, name);
+                out.push(':');
+            }
             first = false;
-            push_json_escaped(out, std::str::from_utf8_unchecked(name_bytes));
-            out.push(':');
             push_json_field(out, sealed, offset, nkind, nested);
         });
         out.push('}');
     })
+}
+
+/// `"name":`, after a comma unless it is the `first` field, for a name that needs no escape. A short
+/// name is copied by fixed-size loads and stores, as `memcpy` costs more than the copy.
+#[inline]
+fn push_json_plain_key(out: &mut String, name: &str, first: bool) {
+    let len = name.len();
+    out.reserve(len + 4);
+    // SAFETY: `len + 4` bytes are reserved, every store is within them, and the length is advanced over
+    // what was stored: ASCII punctuation around a whole `str`.
+    unsafe {
+        let buf = out.as_mut_vec();
+        let mut at = buf.as_mut_ptr().add(buf.len());
+        if !first {
+            *at = b',';
+            at = at.add(1);
+        }
+        *at = b'"';
+        let (src, dst) = (name.as_ptr(), at.add(1));
+        if len > SHORT_STRING {
+            std::ptr::copy_nonoverlapping(src, dst, len);
+        } else if len >= 8 {
+            dst.cast::<u64>().write_unaligned(src.cast::<u64>().read_unaligned());
+            dst.add(len - 8).cast::<u64>().write_unaligned(src.add(len - 8).cast::<u64>().read_unaligned());
+        } else if len >= 4 {
+            dst.cast::<u32>().write_unaligned(src.cast::<u32>().read_unaligned());
+            dst.add(len - 4).cast::<u32>().write_unaligned(src.add(len - 4).cast::<u32>().read_unaligned());
+        } else if len > 0 {
+            *dst = *src;
+            *dst.add(len / 2) = *src.add(len / 2);
+            *dst.add(len - 1) = *src.add(len - 1);
+        }
+        *dst.add(len) = b'"';
+        *dst.add(len + 1) = b':';
+        buf.set_len(buf.len() + len + 4 - usize::from(first));
+    }
 }
 
 /// One record field as strict JSON. Scalars and strings are read from the slot; the rest are
@@ -3665,6 +3952,24 @@ mod cursor_tests {
     }
 
     #[test]
+    fn a_slice_of_a_known_ascii_string_agrees_at_every_bound() {
+        unsafe {
+            let s = lin("12, 345, -6");
+            assert_eq!(LinString::is_ascii_cached(s, true), Some(true));
+            let chars: Vec<char> = (*s).as_str().chars().collect();
+            let n = chars.len() as i32;
+            for a in -n - 2..n + 3 {
+                for b in -n - 2..n + 3 {
+                    let clamp = |i: i32| (if i < 0 { i + n } else { i }).clamp(0, n) as usize;
+                    let want: String = chars[clamp(a)..clamp(b).max(clamp(a))].iter().collect();
+                    assert_eq!(codepoint_slice_str(s, a, b), want, "slice {a} {b}");
+                }
+            }
+            lin_string_release(s);
+        }
+    }
+
+    #[test]
     fn a_reused_address_does_not_keep_the_old_position() {
         unsafe {
             for round in 0..50 {
@@ -3710,7 +4015,7 @@ mod json_escape_tests {
     fn finds_the_first_byte_to_escape_at_every_position() {
         let plain = |b: &u8| *b >= 0x20 && *b != b'"' && *b != b'\\';
         for special in 0..=255u8 {
-            for len in 0..20 {
+            for len in 0..52 {
                 for at in 0..len {
                     let mut bytes = vec![b'a'; len];
                     bytes[at] = special;
@@ -3839,24 +4144,117 @@ mod json_quote_tests {
         out
     }
 
-    /// Every length either side of the short path, with a byte at each position that must be escaped,
-    /// sits next to one that must, or is outside ASCII.
+    #[test]
+    fn writes_a_plain_key_of_any_length() {
+        for len in 0..=SHORT_STRING * 3 {
+            let name: String = "abcdefghijklmnopqrstuvwxyz".chars().cycle().take(len).collect();
+            for first in [true, false] {
+                let mut out = String::from("{");
+                super::push_json_plain_key(&mut out, &name, first);
+                let comma = if first { "" } else { "," };
+                assert_eq!(out, format!("{{{comma}\"{name}\":"));
+            }
+        }
+    }
+
+    /// Every ASCII byte and characters of each width, at every offset of texts either side of the short
+    /// path, of one block and of two, with a second byte to escape further on.
     #[test]
     fn agrees_with_escaping_byte_by_byte() {
-        let specials = ['\0', '\x01', '\x08', '\x0c', '\n', '\r', '\t', '\x1f', ' ', '!', '"', '#', '[', '\\', ']', '\x7f', 'é', '日', '😀'];
+        let specials: Vec<String> = (0u8..0x80)
+            .map(|b| char::from(b).to_string())
+            .chain(["é", "日", "😀", "\u{80}", "\u{2028}", "\u{fffd}", "\u{d7ff}", "\u{e000}"].map(String::from))
+            .collect();
         let mut out = String::from("before");
-        for len in 0..=SHORT_STRING * 2 + 3 {
+        for len in 0..=SHORT_STRING * 3 + 3 {
             for at in 0..len.max(1) {
-                for special in specials {
+                for special in &specials {
                     let mut text: String = "a".repeat(len);
                     if len > 0 {
-                        text.replace_range(at..at + 1, &special.to_string());
+                        text.replace_range(at..at + 1, special);
                     }
-                    out.truncate(6);
-                    push_json_escaped(&mut out, &text);
-                    assert_eq!(&out[6..], quoted(&text), "{text:?}");
+                    for second in [false, true] {
+                        if second {
+                            if at + 17 >= len {
+                                continue;
+                            }
+                            text.push('\n');
+                        }
+                        out.truncate(6);
+                        push_json_escaped(&mut out, &text);
+                        assert_eq!(&out[6..], quoted(&text), "{text:?}");
+                    }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod csv_intern_tests {
+    use super::*;
+
+    /// Fields of 0 to 9 bytes, among them ones differing only in one byte or in trailing NULs.
+    fn fields() -> Vec<Vec<u8>> {
+        let mut all = vec![Vec::new()];
+        for n in 1..=9 {
+            all.push(vec![0; n]);
+            all.push((1..=n as u8).collect());
+            for at in 0..n {
+                let mut field: Vec<u8> = (1..=n as u8).collect();
+                field[at] = 0xff;
+                all.push(field);
+                let mut field = vec![0; n];
+                field[at] = 1;
+                all.push(field);
+            }
+        }
+        all.sort();
+        all.dedup();
+        all
+    }
+
+    #[test]
+    fn a_full_table_takes_no_more() {
+        let mut table = CsvInternTable::default();
+        unsafe {
+            let first = intern_csv_field_in(&mut table, b"0");
+            for i in 1..TABLE_LIMIT {
+                intern_csv_field_in(&mut table, i.to_string().as_bytes());
+            }
+            for field in [&b"new"[..], b"a long new field"] {
+                let before = table.misses;
+                let string = intern_csv_field_in(&mut table, field);
+                assert!(table.misses == before + 1 && holds_csv_field(string, field) && (*string).refcount == 1);
+                lin_string_release(string);
+            }
+            assert_eq!(table.len(), TABLE_LIMIT);
+            let before = table.misses;
+            assert_eq!(intern_csv_field_in(&mut table, b"0"), first);
+            assert_eq!(table.misses, before);
+        }
+    }
+
+    #[test]
+    fn equal_fields_and_only_those_share_a_string() {
+        let fields = fields();
+        let mut table = CsvInternTable::default();
+        unsafe {
+            let mut seen = Vec::new();
+            for field in &fields {
+                let boxed = field.clone().into_boxed_slice();
+                seen.push(intern_csv_field_in(&mut table, &boxed));
+            }
+            for (field, &s) in fields.iter().zip(&seen) {
+                let again = field.clone().into_boxed_slice();
+                assert_eq!(s, intern_csv_field_in(&mut table, &again));
+                for other in &fields {
+                    assert_eq!(holds_csv_field(s, other), other == field, "{field:?} {other:?}");
+                }
+            }
+            seen.sort();
+            seen.dedup();
+            assert_eq!(seen.len(), fields.len());
         }
     }
 }

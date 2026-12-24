@@ -415,6 +415,7 @@ fn compile_test(
         coverage,
         debug: false,
         pgo: lin_compile::PgoMode::None,
+        reuse: true,
     };
 
     match compile(&opts) {

@@ -713,26 +713,26 @@ pub fn nested_function_anyval_crossing(value: &Type, target: &Type, env: Option<
     if depth > 8 {
         return false;
     }
-    let resolve = |t: &Type| -> Type {
+    fn resolve<'a>(t: &'a Type, env: Option<&'a TypeEnv>) -> &'a Type {
         match t {
             Type::Named(n) => match env.and_then(|e| e.lookup_type(n)) {
-                Some(decl) if decl.params.is_empty() => decl.body.clone(),
-                _ => t.clone(),
+                Some(decl) if decl.params.is_empty() => &decl.body,
+                _ => t,
             },
-            _ => t.clone(),
+            _ => t,
         }
-    };
-    let (value, target) = (resolve(value), resolve(target));
-    match (&value, &target) {
-        (Type::Union(vs), _) => vs.iter().any(|v| nested_function_anyval_crossing(v, &target, env, depth + 1)),
+    }
+    let (value, target) = (resolve(value, env), resolve(target, env));
+    match (value, target) {
+        (Type::Union(vs), _) => vs.iter().any(|v| nested_function_anyval_crossing(v, target, env, depth + 1)),
         (_, Type::Union(ts)) => {
-            ts.iter().any(|t| nested_function_anyval_crossing(&value, t, env, depth + 1))
+            ts.iter().any(|t| nested_function_anyval_crossing(value, t, env, depth + 1))
                 && !ts.iter().any(|t| {
-                    !nested_function_anyval_crossing(&value, t, env, depth + 1)
-                        && same_container_kind(&value, t)
+                    !nested_function_anyval_crossing(value, t, env, depth + 1)
+                        && same_container_kind(value, t)
                 })
         }
-        (Type::Function { .. }, Type::Function { .. }) => function_signature_anyval_crossing(&value, &target, env),
+        (Type::Function { .. }, Type::Function { .. }) => function_signature_anyval_crossing(value, target, env),
         (Type::Array(v), Type::Array(t)) => nested_function_anyval_crossing(v, t, env, depth + 1),
         (Type::FixedArray(vs), Type::FixedArray(ts)) => vs
             .iter()
@@ -1438,6 +1438,10 @@ fn explain_walk(
 
         // Iterator value vs Array target
         (Type::Iterator(v_elem), Type::Array(t_elem)) => {
+            if is_compatible_env(v_elem, t_elem, env, lenient_json, &mut 0) {
+                out.push(format!("an `Iterator<{v_elem}>` is not an array, though its elements fit; `.map(x => x)` makes the `{t_elem}[]`"));
+                return;
+            }
             out.push("the element type doesn't match:".to_string());
             explain_walk(v_elem, t_elem, env, lenient_json, depth + 1, out, false);
         }

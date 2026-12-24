@@ -8627,19 +8627,26 @@ fn test_a_dynamic_value_stored_by_a_call_is_checked_element_by_element() {
         let cell = |value: &str| {
             format!("{CHECKED_STORE_HEADER}val y: AnyVal = {value}\nval g: {ty} = {good}\nval s = shared(g)\nstore(s, y)\nprint(get(s))\n")
         };
-        let sources = |value: &str| {
-            let mut all: Vec<String> = STORES_BY_CALL.iter().map(|s| list(value, s)).collect();
-            all.push(map(value));
-            all.push(cell(value));
-            all
-        };
-        for src in sources(bad) {
+        let mut bad_sources: Vec<String> = STORES_BY_CALL.iter().map(|s| list(bad, s)).collect();
+        bad_sources.push(map(bad));
+        bad_sources.push(cell(bad));
+        for src in bad_sources {
             let err = run_expect_err(&src);
             assert!(err.contains("Runtime error: an AnyVal value used as") || err.contains("cannot convert"), "{src}{err}");
         }
-        for src in sources(good) {
-            run(&src);
+
+        // Every accepted store in one program, each on its own values.
+        let mut src = CHECKED_STORE_HEADER.to_string();
+        for (k, store) in STORES_BY_CALL.iter().enumerate() {
+            let store = store
+                .replace("(a, ", &format!("(a{k}, "))
+                .replace("a.push", &format!("a{k}.push"))
+                .replace("y)", &format!("y{k})"));
+            src.push_str(&format!("val y{k}: AnyVal = {good}\nval a{k}: ({ty})[] = [{good}]\n{store}\nprint(a{k})\n"));
         }
+        src.push_str(&format!("val ym: AnyVal = {good}\nval m: {{ String: {ty} }} = {{}}\nput(m, \"k\", ym)\nprint(m)\n"));
+        src.push_str(&format!("val yc: AnyVal = {good}\nval g: {ty} = {good}\nval s = shared(g)\nstore(s, yc)\nprint(get(s))\n"));
+        assert_eq!(run(&src).len(), STORES_BY_CALL.len() + 2, "{src}");
     }
 }
 
@@ -12146,6 +12153,78 @@ fn test_resizing_one_list_keeps_the_elision_of_others() {
     assert!(beside >= alone, "{alone} alone, {beside} beside a popped list");
 }
 
+const SORT_BY_COLUMNS: &str = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { sortBy, push, length } from "std/array"
+import { range, map, for, take } from "std/iter"
+
+type P = { "id": Int32, "name": String, "age": Int32, "big": Int64, "score": Float64, "done": Boolean, "maybe": Int32 | Null }
+
+val inf = 1.0e308 * 10.0
+val nan = inf - inf
+val scores: Float64[] = [nan, -0.0, 0.0, inf, -inf, 1.5]
+val names = ["", "a", "ab", "abcdefgh", "abcdefghi", "é"]
+val ages: Int32[] = [-2147483648, 2147483647, 0, -1, 5]
+
+val make = (n: Int32): P[] =>
+  return range(0, n).map((i): P =>
+    val big: Int64 = i % 3
+    val maybe: Int32 | Null = if i % 4 == 0 then null else i % 3
+    return { "id": i, "name": names[(i * 5) % 6], "age": ages[(i * 3) % 5], "big": big + 9007199254740992, "score": scores[(i * 7) % 6], "done": i % 2 == 0, "maybe": maybe })
+
+val show = (xs: P[]): String => xs.map(p => toString(p["id"])).join(",")
+
+val byName = (p: P) => [p["name"], -p["age"]]
+val byDone = (p: P) => [!p["done"], p["age"]]
+val byFresh = (p: P) => ["n${toString(p["age"] % 3)}", p["name"]]
+val byMixed = (p: P) => [p["big"], p["score"]]
+val byScore = (p: P) => [-p["score"], p["id"] % 3]
+val byMaybe = (p: P) => [p["maybe"], p["name"]]
+
+val check = (n: Int32) =>
+  val xs = make(n)
+  print("${show(xs.sortBy(p => [p["name"], -p["age"]]))} ${show(xs.sortBy(byName))}")
+  print("${show(xs.sortBy(p => [!p["done"], p["age"]]))} ${show(xs.sortBy(byDone))}")
+  print("${show(xs.sortBy(p => ["n${toString(p["age"] % 3)}", p["name"]]))} ${show(xs.sortBy(byFresh))}")
+  print("${show(xs.sortBy(p => [p["big"], p["score"]]))} ${show(xs.sortBy(byMixed))}")
+  print("${show(xs.sortBy(p => [-p["score"], p["id"] % 3]))} ${show(xs.sortBy(byScore))}")
+  print("${show(xs.sortBy(p => [p["maybe"], p["name"]]))} ${show(xs.sortBy(byMaybe))}")
+  print("${show(xs.sortBy(p => [p["name"], -p["age"]]).take(2))} ${show(xs.sortBy(byName).take(2))}")
+
+check(0)
+check(1)
+check(30)
+
+var calls: Int32 = 0
+val writes = make(8)
+val order = writes.sortBy(p =>
+  calls = calls + 1
+  print("key ${toString(p["id"])}")
+  val before = p["name"]
+  p["name"] = "w${toString(7 - p["id"])}"
+  writes[(p["id"] + 1) % 8] = writes[p["id"]]
+  return [before, p["name"]])
+print("${toString(calls)} ${show(order)} ${show(writes)}")
+"#;
+
+/// A `sortBy` whose key function ends in a list literal keeps each part in a list of its own, with the
+/// order, calls and writes of sorting by the lists.
+#[test]
+fn test_sort_by_a_list_key_orders_column_by_column() {
+    let out = run(SORT_BY_COLUMNS);
+    for line in &out[..21] {
+        let (columns, lists) = line.split_once(' ').expect("two results");
+        assert_eq!(columns, lists);
+    }
+    assert_eq!(out[7], "0 0");
+    assert_eq!(out[21], "key 0");
+    if let Some(asan) = run_asan_case_full(SORT_BY_COLUMNS, None, true, true, true) {
+        assert_eq!(asan, out);
+    }
+    let ir = build_ir(SORT_BY_COLUMNS);
+    assert!(ir.contains("call ptr @lin_sort_columns("), "the key lists were built:\n{}", ir_function(&ir, "check"));
+}
+
 /// A call whose result is not read skips building it, and `pop`/`removeAt` move the element out: the
 /// list, the side effects and the element count are as if the value had been built and dropped.
 fn unread_removals_prog(n: u32) -> String {
@@ -12205,6 +12284,121 @@ fn test_an_unread_pop_of_a_read_only_copy_still_faults() {
     let src = "import { pop } from \"std/array\"\nval t: [String, String] = [\"a\", \"b\"]\nval f = (xs: String[]): Null =>\n  xs.pop()\n  return null\nval x: AnyVal = t\nmatch x\n  is String[] => f(x)\n  else => null\n";
     let stderr = run_expecting_fault(src);
     assert!(stderr.contains("cannot write to this copy"), "{stderr}");
+}
+
+const ELEMENT_LOOPS: &str = r#"import { arrayAllocateFilled, length } from "std/array"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+
+val fill = (dst: Int32[], value: Int32): Int32[] =>
+  range(0, length(dst)).for(i => dst[i] = value)
+  return dst
+
+val copy = (dst: Int32[], src: Int32[]): Int32[] =>
+  range(0, length(dst)).for(i => dst[i] = src[i])
+  return dst
+
+val add = (dst: Int32[], a: Int32[], b: Int32[]): Int32[] =>
+  range(0, length(dst)).for(i => dst[i] = a[i] + b[i])
+  return dst
+
+// Each element written is read by the next turn, so the loop may not be vectorised over the overlap.
+val carry = (dst: Int32[], src: Int32[]): Int32[] =>
+  range(1, length(dst)).for(i => dst[i] = src[i - 1])
+  return dst
+
+val total = (xs: Int32[]): Int32 =>
+  var sum = 0
+  range(0, length(xs)).for(i => sum = sum + xs[i] * (i + 1))
+  return sum
+
+val fills: ((Int32[], Int32) => Int32[])[] = [fill]
+val copies: ((Int32[], Int32[]) => Int32[])[] = [copy, carry]
+val adds: ((Int32[], Int32[], Int32[]) => Int32[])[] = [add]
+val a: Int32[] = arrayAllocateFilled(100, 3)
+val b: Int32[] = arrayAllocateFilled(100, 4)
+val d: Int32[] = arrayAllocateFilled(100, 0)
+print(total(fills[0](d, 7)))
+print(total(copies[0](d, a)))
+print(total(adds[0](d, a, b)))
+d[0] = 9
+print(total(copies[1](d, d)))
+"#;
+
+#[test]
+fn element_loops_over_number_lists_store_consecutively() {
+    assert_eq!(run(ELEMENT_LOOPS), vec!["35350", "15150", "35350", "45450"]);
+    if !cfg!(target_arch = "x86_64") {
+        return;
+    }
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src = ws.join(format!("target/lin_test_stores_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_stores_{id}"));
+    let ll = ws.join(format!("target/lin_test_stores_{id}.ll"));
+    fs::write(&src, ELEMENT_LOOPS).unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env_remove("LIN_NO_OPT")
+        .env_remove("LIN_SANITIZE")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let ir = fs::read_to_string(&ll).unwrap_or_default();
+    for path in [&src, &bin, &ll] {
+        let _ = fs::remove_file(path);
+    }
+    assert!(out.status.success(), "build failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    assert!(!ir.contains("@llvm.masked.scatter") && !ir.contains("@llvm.masked.gather"), "indexed vector access:\n{ir}");
+    for name in ["fill", "copy", "add"] {
+        let body = ir_function(&ir, &format!("__cls_wrapb_{name}"));
+        assert!(body.lines().any(|l| l.trim_start().starts_with("store <")), "`{name}` is not vectorised:\n{body}");
+    }
+}
+
+#[test]
+fn a_short_list_in_an_element_loop_faults_at_its_own_index() {
+    for (dst, a, b, message) in [
+        (3, 10, 10, "Runtime error: array index 3 out of bounds (len 3)"),
+        (10, 4, 10, "Runtime error: array index 4 out of bounds (len 4)"),
+        (10, 10, 5, "Runtime error: array index 5 out of bounds (len 5)"),
+    ] {
+        let src = format!(
+            r#"import {{ arrayAllocateFilled }} from "std/array"
+import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+
+val d: Int32[] = arrayAllocateFilled({dst}, 0)
+val add = (a: Int32[], b: Int32[]): Null =>
+  range(0, 10).for(i => d[i] = a[i] + b[i])
+
+add(arrayAllocateFilled({a}, 1), arrayAllocateFilled({b}, 1))
+"#
+        );
+        let stderr = run_expecting_fault(&src);
+        assert!(stderr.contains(message), "{stderr}");
+    }
+}
+
+#[test]
+fn a_list_that_grows_between_two_indexes_is_read_from_where_it_moved() {
+    let out = run(r#"import { push, length } from "std/array"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+
+val grow = (a: Int32[], b: Int32[]): Int32 =>
+  var sum = 0
+  range(0, 1000).for(i =>
+    val first = a[0]
+    push(b, i)
+    sum = sum + first + b[length(b) - 1]
+  )
+  return sum
+
+print(grow([1], [0]))
+"#);
+    assert_eq!(out, vec!["500500"]);
 }
 
 #[test]
@@ -12276,4 +12470,258 @@ fn test_sort_of_a_scalar_list_leaves_the_input() {
     let ir = build_ir(SORT_COPIES);
     let body = ir_function(&ir, "show");
     assert!(body.contains("@lin_array_slice_as("), "the input was copied element by element:\n{body}");
+}
+
+const SLICE_PASSED_ON: &str = r#"import { print } from "std/io"
+import { slice, length, push, set } from "std/array"
+import { range, map, reduce, for, take, drop, some, find } from "std/iter"
+type Ride = { "kind": "ride", "from": String }
+type Walk = { "kind": "walk", "minutes": Int32 }
+type Leg = Ride | Walk
+
+val walking = (legs: Leg[]): Int32 =>
+  legs.reduce(0, (total: Int32, leg: Leg) =>
+    match leg
+      is Walk => total + leg["minutes"]
+      else => total
+  )
+val twice = (ls: Leg[]): Int32 => walking(ls) + ls.length()
+val after = (legs: Leg[], i: Int32): Int32 => walking(legs.slice(i + 1, legs.length()))
+val before = (legs: Leg[], i: Int32): Int32 => 0 + twice(legs.slice(0, i))
+val named = (legs: Leg[], i: Int32): Int32 =>
+  val part = legs.drop(i)
+  return 0 + walking(part)
+val deeper = (xs: Int32[]): Int32 => if xs.length() == 0 then 0 else xs[0] + deeper(xs.drop(1))
+val looped = (xs: Int32[], acc: Int32): Int32 =>
+  if xs.length() == 0 then return acc
+  return looped(xs.drop(1), acc + xs[0])
+
+var held: Int32[][] = []
+val keeps = (ls: Int32[]): Int32 =>
+  held.push(ls)
+  return ls.length()
+val hands = (ls: Int32[]): Int32[] => ls
+val captures = (ls: Int32[]): (() => Int32) => () => ls[0]
+val writes = (ls: Int32[]): Int32 =>
+  set(ls, 0, 99)
+  return ls[0]
+
+val leg = (i: Int32): Leg => if i % 3 == 0 then { "kind": "ride", "from": "s${i}" } else { "kind": "walk", "minutes": i }
+val legs: Leg[] = range(0, 9).map(i => leg(i))
+range(-10, 11).for(i => print("${i} ${after(legs, i)} ${before(legs, i)} ${named(legs, i)}"))
+val numbers = range(0, 50).map(i => i)
+print("${deeper(numbers)} ${looped(numbers, 0)}")
+val kept = 0 + keeps(numbers.slice(1, 3))
+val handed = hands(numbers.slice(3, 5))
+val first = captures(numbers.slice(5, 7))
+val written = 0 + writes(numbers.slice(7, 9))
+numbers[1] = -1
+numbers[3] = -1
+numbers[5] = -1
+print("${kept} ${held} ${handed} ${first()} ${written} ${numbers[7]}")
+"#;
+
+/// A slice given to a function that keeps no hold of it is a view; one the function returns, stores,
+/// captures or writes is still a copy.
+#[test]
+fn test_a_slice_passed_to_a_function_that_only_reads_it() {
+    let program = SLICE_PASSED_ON;
+    let walks = |from: i64, to: i64| (from..to).filter(|i| i % 3 != 0).sum::<i64>();
+    let at = |i: i64| (if i < 0 { i + 9 } else { i }).clamp(0, 9);
+    let mut want: Vec<String> = (-10..11)
+        .map(|i| {
+            let part = at(i);
+            format!("{i} {} {} {}", walks(at(i + 1), 9), walks(0, part) + part, walks(i.clamp(0, 9), 9))
+        })
+        .collect();
+    want.push("1225 1225".to_string());
+    want.push("2 [[1, 2]] [3, 4] 5 99 7".to_string());
+    assert_eq!(run_rc_strict(program), want);
+    run_asan_case(program, true, true);
+    let ir = build_ir(program);
+    let views = ir.lines().filter(|l| l.contains("call ") && l.contains("@lin_list_view(")).count();
+    assert_eq!(views, 3, "views of after, before and named");
+}
+
+const SORT_BORROWS: &str = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { sort, push, pop, length } from "std/array"
+import { range, map } from "std/iter"
+import { frozen } from "std/async"
+
+type P = { "id": Int32, "age": Int32, "name": String }
+
+val make = (): P[] => range(0, 6).map((i): P => { "id": i, "age": (i * 5) % 3, "name": "n${toString((i * 5) % 6)}" })
+val show = (xs: P[]): String => xs.map(p => "${toString(p["id"])}:${p["name"]}").join(",")
+
+val kept: P[] = []
+val main = (): Null =>
+  val xs = make()
+  print(show(xs.sort((a, b) => a["age"] - b["age"])))
+  print(show(frozen(make()).sort((a, b) => if a["name"] < b["name"] then -1 else 1)))
+  val s = xs.sort((a, b) =>
+    if a["id"] == 3 || b["id"] == 3 then
+      kept.push(a)
+    xs[0] = { "id": 9, "age": 9, "name": "new" }
+    xs[b["id"] % 6] = b
+    a["name"] = "${a["name"]}!"
+    return b["age"] - a["age"])
+  print(show(s))
+  print(show(kept))
+  print(show(xs))
+  val emptied = make()
+  val t = emptied.sort((a, b) =>
+    emptied.pop()
+    return a["age"] - b["age"])
+  print("${show(t)} ${toString(length(emptied))}")
+
+main()
+"#;
+
+const SORT_BORROWS_OUT: [&str; 6] = [
+    "0:n0,3:n3,2:n4,5:n1,1:n5,4:n2",
+    "0:n0,5:n1,4:n2,3:n3,2:n4,1:n5",
+    "1:n5!!,4:n2!,2:n4!!!,5:n1,0:n0!!!!,3:n3",
+    "2:n4!!!,0:n0!!!!",
+    "9:new,1:n5!!,2:n4!!!,3:n3,4:n2!,5:n1",
+    "0:n0,3:n3,2:n4,5:n1,1:n5,4:n2 0",
+];
+
+/// A record `sort` reads its snapshot's records without counting them: the comparator may write to them,
+/// replace them in the list and keep them.
+#[test]
+fn test_sort_of_records_borrows_from_its_snapshot() {
+    let out = run(SORT_BORROWS);
+    assert_eq!(out, SORT_BORROWS_OUT);
+    if let Some(asan) = run_asan_case_full(SORT_BORROWS, None, true, true, true) {
+        assert_eq!(asan, out);
+    }
+    let ir = build_ir(SORT_BORROWS);
+    let body = ir_function(&ir, "main");
+    assert!(!body.contains("sarr_isfe"), "the comparator tests the storage at each read:\n{body}");
+}
+
+const SEARCH_EXITS: &str = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { some, every, range, map } from "std/iter"
+import { push, pop, length } from "std/array"
+
+type P = { "name": String, "n": Int32 }
+
+val isLong = (s: String) => length([s]) == 1 && s != "w0"
+
+val main = (): Null =>
+  val words = range(0, 5).map(i => "w${toString(i)}")
+  val records: P[] = words.map((w): P => { "name": w, "n": 1 })
+  val any: AnyVal = words
+  val seen: String[] = []
+  val see = (s: String) => seen.push(s)
+  val first = words.some((w): Boolean =>
+    see(w)
+    return w == "w2")
+  print("${toString(first)} ${seen.join(",")}")
+  val all = words.every((w): Boolean =>
+    see(w)
+    return w != "w1")
+  print("${toString(all)} ${seen.join(",")}")
+  print("${toString(words.some(w => w == "no"))} ${toString(words.every(w => w != "no"))}")
+  print("${toString(records.some(p => p["name"] == "w3"))} ${toString(records.every(p => p["n"] == 1))} ${toString(records.every(p => p["name"] == "w0"))}")
+  print("${toString(words.some(isLong))} ${toString(words.every(isLong))}")
+  match any
+    is String[] => print("${toString(any.some(w => w == "w4"))} ${toString(any.every(w => w != "w0"))}")
+    else => print("no")
+  val empty: String[] = []
+  print("${toString(empty.some(w => w == "a"))} ${toString(empty.every(w => w == "a"))}")
+  val shrinking = range(0, 4).map(i => "s${toString(i)}")
+  val found = shrinking.some((w): Boolean =>
+    if w == "s0" then
+      shrinking.pop()
+    return w == "s2")
+  print(toString(found))
+
+main()
+"#;
+
+/// `some` and `every` leave their loop as soon as the predicate decides, with the same calls and answers.
+#[test]
+fn test_search_loops_leave_at_the_first_answer() {
+    let expected = [
+        "true w0,w1,w2",
+        "false w0,w1,w2,w0,w1",
+        "false true",
+        "true true false",
+        "true false",
+        "true false",
+        "false true",
+        "true",
+    ];
+    assert_eq!(run(SEARCH_EXITS), expected);
+    if let Some(asan) = run_asan_case_full(SEARCH_EXITS, None, true, true, true) {
+        assert_eq!(asan, expected);
+    }
+    let ir = build_ir(SEARCH_EXITS);
+    for name in ["some", "every"] {
+        let leaves = ir.lines().any(|l| {
+            l.contains("br i1") && l.contains(&format!("{name}_exit")) && l.contains(&format!("{name}_latch"))
+        });
+        assert!(leaves, "`{name}` carries its answer round the loop:\n{ir}");
+    }
+}
+
+/// A list literal with spread lists is allocated with room for every part, so appending one never
+/// has to grow it, whatever its elements are stored as.
+#[test]
+fn test_a_spread_literal_is_allocated_with_room_for_every_part() {
+    let src = r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+import { length } from "std/array"
+type P = { "n": Int32 }
+val ints = (xs: Int32[], ys: Int32[]): Int32[] => [...xs, 7, ...ys]
+val words = (xs: String[]): String[] => [...xs, "z"]
+val records = (xs: P[]): P[] => [{ "n": 0 }, ...xs]
+val mixed = (xs: (P | String)[]): (P | String)[] => [...xs, "z", ...xs]
+val xs = range(0, 6).map(i => i)
+print(ints(xs, xs))
+print(ints([], []))
+print(words(xs.map(i => "w${i}")))
+print(records(xs.map(i => { "n": i + 1 })))
+val m: (P | String)[] = [{ "n": 1 }, "a", "b"]
+print(mixed(m).length())
+"#;
+    let ir = build_ir(src);
+    for name in ["ints", "words", "records", "mixed"] {
+        let body: String = ir
+            .split("\ndefine ")
+            .find(|f| f.lines().next().is_some_and(|l| l.contains(&format!("@{name}("))))
+            .unwrap_or_else(|| panic!("no function {name}"))
+            .into();
+        assert!(body.contains("spread_room"), "{name} allocates without counting its spreads:\n{body}");
+    }
+    assert_eq!(
+        run(src),
+        [
+            "[0, 1, 2, 3, 4, 5, 7, 0, 1, 2, 3, 4, 5]",
+            "[7]",
+            r#"["w0", "w1", "w2", "w3", "w4", "w5", "z"]"#,
+            r#"[{"n": 0}, {"n": 1}, {"n": 2}, {"n": 3}, {"n": 4}, {"n": 5}, {"n": 6}]"#,
+            "7"
+        ]
+    );
+}
+
+/// The lists a spread source holds still take their element type, so a write through `AnyVal` is
+/// checked, though the records and scalars beside them are passed over.
+#[test]
+fn test_a_list_inside_a_spread_union_list_keeps_its_element_type() {
+    let fault = run_expecting_fault(r#"import { print } from "std/io"
+import { push } from "std/array"
+val join = (xs: (String[] | Int32)[]): (String[] | Int32)[] => [...xs, 9]
+val any = (v: AnyVal): AnyVal => v
+val inner: String[] = ["s"]
+val held: (String[] | Int32)[] = [1, inner, 2]
+val all = join(held)
+print(all)
+push(any(inner), 3)
+"#);
+    assert!(fault.contains("element type"), "{fault}");
 }

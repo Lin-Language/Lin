@@ -994,6 +994,7 @@ fn monomorphize_inner(
     own_replaced: &HashSet<String>,
 ) -> Vec<Diagnostic> {
     crate::sort_first::rewrite(module, imports, replaced);
+    crate::sort_columns::rewrite(module, imports, replaced);
     // 1. Discover top-level generic functions defined in THIS module (slot -> GenericFn).
     let mut generics: HashMap<usize, GenericFn> = HashMap::new();
     // D3: also discover functions with anonymous structural parameters.
@@ -2247,7 +2248,7 @@ fn rehome_import_binding(
     } else {
         state.rehomed_imports.push(TypedStmt::Import {
             path: origin_path.to_string(),
-            bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol, is_value }],
+            bindings: vec![ImportSlot { name: name.to_string(), slot: fresh, ty, symbol, is_value, alias: Vec::new() }],
             span,
         });
     }

@@ -5211,7 +5211,7 @@ fn assert_advice_compiles(stderr: &str, decls: &str) {
 
 #[test]
 fn test_an_anyval_taken_as_a_literal_type_must_equal_a_literal() {
-    let program = |ty: &str, body: &str, value: &str| {
+    let header = |ty: &str, value: &str| {
         format!(
             r#"
 import {{ print }} from "std/io"
@@ -5219,12 +5219,11 @@ import {{ push }} from "std/array"
 type R = {{ "a": {ty} }}
 val give = (v: {ty}): {ty} => v
 val back = (raw: AnyVal): {ty} => raw
-val run = (raw: AnyVal, s: {ty}): Null =>
-  {body}
 val start: {ty} = {value}
 "#
         )
     };
+    let function = |name: &str, ty: &str, body: &str| format!("val {name} = (raw: AnyVal, s: {ty}): Null =>\n  {body}\n");
     let bodies = [
         "val n: TY = raw\n  print(n)",
         "var n = s\n  n = raw\n  print(n)",
@@ -5248,16 +5247,21 @@ val start: {ty} = {value}
         (r#""on" | Null"#, r#""on""#, "null", r#""x""#, r#"got "x""#),
     ];
     for (ty, start, good, bad, message) in types {
-        for body in bodies {
+        // Every accepted value in one program; each fault needs its own.
+        let mut accepted = header(ty, start);
+        for (i, body) in bodies.iter().enumerate() {
             let body = body.replace("TY", ty);
-            let source = |input: &str| format!("{}run({input}, start)\n", program(ty, &body, start));
-            assert_eq!(run(&source(good)), [good.trim_matches('"')], "{ty}: {body}");
-            let err = run_expecting_fault(&source(bad));
+            accepted.push_str(&function(&format!("run{i}"), ty, &body));
+            accepted.push_str(&format!("run{i}({good}, start)\n"));
+
+            let faulting = format!("{}{}run({bad}, start)\n", header(ty, start), function("run", ty, &body));
+            let err = run_expecting_fault(&faulting);
             assert!(err.contains("an AnyVal value used as"), "{ty}: {body}: {err}");
             if !err.contains(message) && message != "integer" {
                 panic!("{ty}: {body}: {err}");
             }
         }
+        assert_eq!(run(&accepted), vec![good.trim_matches('"'); bodies.len()], "{accepted}");
     }
 }
 
@@ -6852,6 +6856,16 @@ fn test_binary_operator_with_nothing_after_it_does_not_mention_lines() {
         let d = parse_diagnostics(src);
         assert_eq!(d.first().map(String::as_str), Some("something is missing after `+`"), "{src:?}: {d:?}");
     }
+}
+
+/// An iterator given where an array is declared is told apart from a wrong element type.
+#[test]
+fn test_iterator_for_an_array_is_not_reported_as_an_element_mismatch() {
+    let (ok, msg) = check_source(
+        "import { range } from \"std/iter\"\nval from = (start: Int32): Int32[] => range(start, start + 2)\n",
+    );
+    assert!(!ok);
+    assert!(msg.contains("is not an array") && !msg.contains("expected `Int32`, found `Int32`"), "{msg}");
 }
 
 const MISS_PICK: &str = r#"import { print } from "std/io"

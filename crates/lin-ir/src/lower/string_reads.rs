@@ -85,7 +85,7 @@ pub(crate) fn version_over_string_reads(
     ctx: &mut LowerCtx,
 ) -> Option<Temp> {
     let (mut callback, mut element) = match name {
-        "lin_for" if args.len() == 2 => (&args[1], 0),
+        "lin_for" | "lin_some" | "lin_every" | "lin_find" if args.len() == 2 => (&args[1], 0),
         "lin_reduce" if args.len() == 3 => (&args[2], 1),
         _ => return None,
     };

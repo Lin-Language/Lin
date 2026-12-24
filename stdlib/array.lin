@@ -18,6 +18,7 @@ import foreign "lin-runtime"
   val lin_tagged_sort_cmp: (AnyVal, AnyVal) => Int32
   val lin_sort_perm: (AnyVal[]) => Int32[]
   val lin_sort_perm_first: (AnyVal[], Int32) => Int32[]
+  val lin_sort_columns: (AnyVal[], Int32, Int32) => Int32[]
 
 // Iterable combinators moved to std/iter (Stage 1 of the std/iter unification). The array-shaped
 // functions below that need them internally (reverse/partition/zip/unique/chunk/sort/scan/groupBy/
@@ -351,6 +352,19 @@ export val _sortByFirst = <T, K>(arr: T[], keyFn: (T) => K, count: Int32): T[] =
   arr.for(item => push(keys, keyFn(item)))
   // A key function that removed elements leaves indexes that must still fault.
   val order: Int32[] = lin_sort_perm_first(keys, if length(arr) < length(keys) then -1 else count)
+  val out: T[] = []
+  order.for(i => push(out, arr[i]))
+  return out
+
+// Do `sortBy` for a key function that builds a list, taking that list apart. The compiler calls this.
+// @param arr      the array to sort.
+// @param keyFn    pushes each part of an element's key to that part's column.
+// @param columns  one empty list per part of the key.
+// @param count    how many leading elements are read; negative for all of them.
+// @returns as `_sortByFirst` does.
+export val _sortByColumns = <T>(arr: T[], keyFn: (T) => Null, columns: AnyVal[], count: Int32): T[] =>
+  arr.for(item => keyFn(item))
+  val order: Int32[] = lin_sort_columns(columns, count, length(arr))
   val out: T[] = []
   order.for(i => push(out, arr[i]))
   return out

@@ -967,7 +967,7 @@ dependencies = [
 
 [[package]]
 name = "lin"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "clap",
  "glob",
@@ -987,7 +987,7 @@ dependencies = [
 
 [[package]]
 name = "lin-check"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "bincode",
  "indexmap",
@@ -1001,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "lin-codegen"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "flate2",
  "indexmap",
@@ -1017,7 +1017,7 @@ dependencies = [
 
 [[package]]
 name = "lin-common"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "ariadne",
  "serde",
@@ -1025,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "lin-compile"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "bincode",
  "cc",
@@ -1037,12 +1037,13 @@ dependencies = [
  "lin-lex",
  "lin-parse",
  "lin-runtime",
+ "serde",
  "sha2",
 ]
 
 [[package]]
 name = "lin-ir"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "indexmap",
  "lin-check",
@@ -1052,14 +1053,14 @@ dependencies = [
 
 [[package]]
 name = "lin-lex"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "lin-common",
 ]
 
 [[package]]
 name = "lin-lsp"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "lin-check",
  "lin-common",
@@ -1072,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "lin-parse"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "lin-common",
  "lin-lex",
@@ -1081,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "lin-runtime"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "digest",
  "flate2",
@@ -1118,7 +1119,7 @@ dependencies = [
 
 [[package]]
 name = "lin-runtime-shared"
-version = "2.0.3"
+version = "2.1.0"
 dependencies = [
  "digest",
  "flate2",

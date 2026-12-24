@@ -28,6 +28,7 @@ mod string_reads;
 mod conv;
 pub use conv::{aliases_source, named_record_projection_is_fresh, nullable_record_projection_is_fresh, nullable_record_target_is_identity, repr_box_is_fresh, repr_projection_is_fresh, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
 mod match_;
+mod member_test;
 mod narrowed_chain;
 mod func;
 mod effects;
@@ -234,6 +235,7 @@ pub fn lower_entry_module_with_imports(
         }
     }
     ctx.global_fn_slots = global_fn_slots.clone();
+    register_call_aliases(module, None, &Default::default(), &mut ctx);
     bind_to_thread(module, &mut ctx);
     // D3b: record cross-module monomorphized spec slots so the call lowering can apply
     // array-element / container-insertion slot projection instead of anon-param sharing.
@@ -710,6 +712,47 @@ fn set_coverage_origins(
     }
 }
 
+/// Whether calls through `hops` may go straight to the last: none before it is mocked, which would
+/// replace what the later ones see.
+fn alias_holds(hops: &[lin_check::fn_alias::Hop], module_key: Option<&str>, ctx: &LowerCtx) -> bool {
+    hops.split_last().is_some_and(|(_, before)| {
+        before.iter().all(|hop| {
+            let key = hop.module.as_deref().map(mangle_module_key).or_else(|| module_key.map(str::to_string));
+            key.is_none_or(|key| !ctx.replaced_syms.contains(&format!("{}_{}", key, hop.symbol)))
+        })
+    })
+}
+
+/// Records the module's top-level `val`s that only name a function, for `lower_call`.
+fn register_call_aliases(
+    module: &TypedModule,
+    module_key: Option<&str>,
+    replaced_exports: &std::collections::HashSet<String>,
+    ctx: &mut LowerCtx,
+) {
+    let aliases = lin_check::fn_alias::function_aliases(module);
+    if aliases.is_empty() {
+        return;
+    }
+    for stmt in &module.statements {
+        let TypedStmt::Val { slot, ty: Type::Function { params, .. }, name, .. } = stmt else { continue };
+        let Some(alias) = aliases.get(slot) else { continue };
+        if name.as_ref().is_some_and(|n| replaced_exports.contains(n)) || !alias_holds(&alias.hops, module_key, ctx) {
+            continue;
+        }
+        match (alias.local, alias.hops.last()) {
+            (Some(function), _) => {
+                ctx.alias_slots.insert(*slot, function);
+            }
+            (None, Some(lin_check::fn_alias::Hop { module: Some(path), symbol })) => {
+                let sym = format!("{}_{}", mangle_module_key(path), symbol);
+                ctx.alias_syms.insert(*slot, (sym, params.clone()));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Lower an IMPORTED TypedModule to a LinModule for the IR pipeline.
 ///
 /// Unlike `lower_module`, this does NOT emit a `main`; instead it lowers every top-level
@@ -865,6 +908,7 @@ pub fn lower_import_module_with_imports(
         }
     }
     ctx.global_fn_slots = global_fn_slots.clone();
+    register_call_aliases(module, Some(module_key), replaced_exports, &mut ctx);
     bind_to_thread(module, &mut ctx);
 
     // A `replace`d `val` is mocked by the test module's owned `{module_key}_{name}__val` wrapper, so
@@ -1075,6 +1119,10 @@ pub(crate) struct LowerCtx {
     /// the symbol already exists; the IR `CallTarget::Named` resolver looks it up by name.
     /// Param types drive arg boxing (concrete → AnyVal param).
     import_fn_slots: HashMap<usize, (String, Vec<Type>)>,
+    /// Slots of `val`s that only name a function (`lin_check::fn_alias`), which a call giving every
+    /// argument calls directly: the function's slot in this module, or its symbol and parameters.
+    alias_slots: HashMap<usize, usize>,
+    alias_syms: HashMap<usize, (String, Vec<Type>)>,
     /// `lin-runtime` FFI slots whose declared return type carries a sealed record: slot -> that
     /// record. A call through one gets the record's descriptors as hidden trailing args (PERFORMANCE.md § Runtime-built records,
     /// `runtime_ffi`).
@@ -1291,6 +1339,8 @@ impl LowerCtx {
             string_read_ranges: std::collections::HashSet::new(),
             thread_visible: std::collections::HashSet::new(),
             import_fn_slots: HashMap::new(),
+            alias_slots: HashMap::new(),
+            alias_syms: HashMap::new(),
             runtime_record_ret_slots: HashMap::new(),
             runtime_flat_ret_slots: std::collections::HashSet::new(),
             import_val_slots: HashMap::new(),

@@ -283,6 +283,7 @@ fn elide_in_block(block: &mut BasicBlock, total_uses: &HashMap<Temp, usize>) {
     }
 
     // Apply: build new instruction + instr_spans lists.
+    block.instr_spans.resize(block.instructions.len(), None);
     let old_instrs = std::mem::take(&mut block.instructions);
     let old_spans = std::mem::take(&mut block.instr_spans);
 

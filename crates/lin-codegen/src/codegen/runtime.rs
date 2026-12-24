@@ -200,6 +200,7 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub rc_shared_retain: FunctionValue<'ctx>,
     pub array_get: FunctionValue<'ctx>,
     pub int_to_string: FunctionValue<'ctx>,
+    pub int_format: FunctionValue<'ctx>,
     pub uint_to_string: FunctionValue<'ctx>,
     pub float_to_string: FunctionValue<'ctx>,
     pub float32_to_string: FunctionValue<'ctx>,
@@ -459,6 +460,11 @@ impl<'ctx> RuntimeFns<'ctx> {
             string_ptr_type.fn_type(&[i64_type.into()], false),
             None,
         );
+        let int_format = decl("lin_int_format", MemClass::AllocatorNoRead, module.add_function(
+            "lin_int_format",
+            string_ptr_type.fn_type(&[i64_type.into()], false),
+            None,
+        ));
         // Unsigned 64-bit → string (the payload bits are interpreted as u64). Used for UInt64
         // values, which lin_int_to_string would print as a negative number when >= 2^63.
         let uint_to_string = decl("lin_uint_to_string", MemClass::AllocatorNoRead, module.add_function(
@@ -715,6 +721,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             rc_shared_retain,
             array_get,
             int_to_string,
+            int_format,
             uint_to_string,
             float_to_string,
             float32_to_string,

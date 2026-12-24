@@ -1,6 +1,1553 @@
 # Changelog
 
 All notable changes to Lin are documented here.
+## [2.1.0](https://github.com/Lin-Language/Lin/compare/v2.0.3...v2.1.0) - 2026-12-24
+
+2.1.0 is mostly about correctness and speed. Many cases where a write was silently lost, a value was read as the wrong type, or a program crashed are fixed. Some programs that 2.0.3 accepted are now refused, or stop with an error: see "What you may have to change".
+
+### What's new
+
+- `pop`, `removeAt` and `insertAt` in `std/array` change a list in place. `pop` and `removeAt` return the removed item, or `null` if there is none.
+
+  ```lin
+  val xs = [1, 3]
+  xs.insertAt(1, 2)   // xs is [1, 2, 3]
+  ```
+
+- `tryMap` in `std/iter` is `map` for a function that can fail. It stops at the first error and returns it. Build the error with `error("...")`.
+
+  ```lin
+  val stops = ids.tryMap(id => if id < 0 then error("bad id") else load(id))   // Stop[] | Error
+  ```
+
+- `contains` in `std/array` tells whether a list holds a value.
+- `flatten` and `findMap` work on streams, and `while` over a stream no longer stops the compiler.
+- `match` and `is` work on list and map types written out, such as `is Int32[]`.
+- `lin run` now says when a program was killed, for example `the program crashed: segmentation fault (signal 11)`.
+- The compiler warns when data from `readJson`, `fetchJson` and similar is tested with `is` for a float type.
+
+### Fixed
+
+- `args()` returns the command line in programs built with the bundled toolchain (an installed Lin on Linux). It was always empty.
+- Functions of the same name in different modules are kept apart. Before, a program could call the wrong one, crash or fail to link, and a module could not export a function with the name of one it imports. A constant shared between modules that import each other keeps its declared type.
+- Records whose types refer to each other are stored the same way however the type is written, so a change made through a list, map or field reaches the original record. This includes a record stored in a map whose values are of the record's own type: before, later writes to it were lost.
+- A value written into a nested record that was stored through `AnyVal` now reaches the record. Before, the write could be lost.
+- A typed list or map stored in an `AnyVal` keeps its element type: adding a value of another type stops with an error instead of storing something else.
+- Printing or converting to JSON a value that contains itself gives an error instead of a crash.
+- Destructuring a field that holds a record of a self-referring type (`val { g } = h`) no longer leaks memory.
+- `lin fmt` keeps brackets that matter, in types such as `((Int32) => Null) | Null` and `(A | B) & C`, and around functions and conditions. Before, it could change what a program means or write code that doesn't parse.
+
+### What you may have to change
+
+**An operator can't end a line.** Before, an indented next line was ignored. Only `&&` and `||` may start a continuation line, and none may end one.
+
+```lin
+val same = price ==    // error: `==` ends the line, so it has no right-hand side
+  tax
+```
+
+**A write that would only reach a copy is refused** in more places. Here `set` would change a list copied from the tuple; before, the write was silently lost.
+
+```lin
+val set = (l: Int32[]) => l[0] = 9
+val t: [Int32, Int32] = [1, 2]
+set(t)    // error: the write would not reach `t`
+```
+
+**`AnyVal` must be checked before it is used as a nested list**, as it already had to be before use as a record. Use `if v is T` or `T.fromJson(v)`.
+
+```lin
+val cfg: AnyVal = [[1]]
+val rows: Int32[][] = cfg    // error: expected Int32[][], got AnyVal
+```
+
+**An `AnyVal` can't be called.**
+
+```lin
+val f: AnyVal = 1
+f()    // error: cannot call non-function type AnyVal
+```
+
+**`is` on a list or tuple type checks every element.** Before, any list passed.
+
+```lin
+type Ints = Int32[]
+val a: AnyVal = ["a"]
+print(a is Ints)    // false
+```
+
+**A parameter with no type takes it from the first use.**
+
+```lin
+val show = (x) => print(x)
+show(1)
+show(2.5)    // error: `x` took its type, Int32, from its first use
+```
+
+**Ordering an `AnyVal` needs two numbers or two strings.**
+
+```lin
+val o: AnyVal = {}
+print(o["missing"] < 5)    // runtime error: cannot order Null against Int32
+```
+
+**A function that uses a module-level `var` can't run on another thread**, even when it gets there through another name.
+
+```lin
+var n = 0
+val bump = () => n = n + 1
+val t = bump
+t.async()    // error: uses module-level `var n`, which every thread shares
+```
+
+**Each step of a list chain finishes before the next starts**, when the order can be seen.
+
+```lin
+val step = (name: String, x: Int32): Int32 =>
+  print("${name} ${x}")
+  return x
+
+[1, 2].map(x => step("a", x)).map(x => step("b", x))
+// a 1, a 2, b 1, b 2   (before: a 1, b 1, a 2, b 2)
+```
+
+**A record keeps its own field order, and is shared rather than copied**, so writes through another name now reach it.
+
+```lin
+val a = { "y": 2, "x": 1 }
+val p: { "x": Int32, "y": Int32 } = a
+p["x"] = 9
+print(a)    // {"y": 2, "x": 9}   (before: {"y": 2, "x": 1})
+```
+
+**`concat` of two lists of one type now has that type**, not `AnyVal`.
+
+```lin
+import { concat } from "std/iter"
+
+val r = [1].concat([2])
+val s: String = r    // error: expected String, got Int32[]
+```
+
+**A write that may be silently lost is now reported.** A value of a tagged union that was tested to be one record type, and then handed through a call (`map`, `filter`, `reduce`, a generic function, a closure), may be a copy. Writing to what comes back may change only the copy. The compiler now warns about it; the program still builds and behaves as before. Write through the name you tested, or make your own copy with `{ ...value }`. A write the compiler can see is certainly lost is still an error. The compiler also warns when a record is copied into a list or map of a tagged union and then written to through its old name, because the copy doesn't change.
+
+```lin
+type L = { "k": "l", "n": Int32 }
+type R = { "k": "r", "u": Int32 }
+
+val go = (g: L | R) =>
+  match g
+    is R =>
+      val e = [g].map(x => x)
+      e[0]["u"] = 2    // warning: this write may go to a copy
+    else => print("l")
+```
+
+Smaller changes:
+
+- A list of records that refer to each other refuses `null` or a record of the wrong shape added through `AnyVal`, as other lists of records do. Before, it was accepted and read back as 0.
+- `datetime.parseIso` reads `.5` as 500 ms (before: 5 ms).
+- `std/csv` `stringifyRecords` now uses the `columns` option, which had no effect before.
+- `unique` compares values, like `==`, rather than printed text.
+- A `slice` that starts before the beginning of a list starts at 0 (before: an empty list).
+- A value converted to a literal type such as `"a" | "b"` is checked when the program runs.
+- Storing a value of the wrong type through an `AnyVal` name stops the program, instead of storing something else.
+- What `is` proves under `&&`, `||` or in a `match` arm no longer applies afterwards.
+- Writing to what `fromJson` returns no longer changes the value it was decoded from.
+- A generic function that receives an `AnyVal` as its type `T` checks it when the program runs.
+- A function that takes or returns a record, stored where a wider record type is expected, converts the record instead of losing or gaining values.
+
+### Faster
+
+The RAPTOR benchmark, which loads the national rail timetable and plans journeys, takes 2.7 s instead of 4.1 s: twice as fast to load and prepare, and 15% faster to query.
+
+- Building a string by appending to it takes linear time instead of copying it at every step.
+- List chains (`map`, `filter`, `reduce`, `flatMap`, `zip`, `some`, `find`) mostly run as one loop without building the lists in between. Examples: `flatMap().reduce()` 78 ms to 2 ms; `zip().map().sum()` 85 ms to 1.4 ms.
+- Sorting by a whole-number key is faster, `sortBy` followed by `take` only sorts what it needs, and searching number lists is much faster.
+- Maps: reading then writing the same key looks it up once, and counting in maps inside maps runs 35% fewer instructions.
+- Strings: indexing non-ASCII text is no longer quadratic; `contains`, `indexOf`, `replace`, `padStart` and regular expressions are faster. Loops over a range that read a string with `charCode(i)` or `at(i)` are four to five times cheaper for plain ASCII, and `contains` and `indexOf` on short text take about 40% less time.
+- `fromJson` decodes into typed records; 2.0.3 converted the data again on every use.
+- Parsed objects with many fields are looked up through an index.
+- `toString`, `toJson`, `std/time` and CSV writing are faster, and streaming lines of a file is about five times faster.
+- Loading a large CSV file with `recordRows` takes about 40% fewer instructions.
+- Type-checking programs with types that refer to each other is much faster (one real program: 58 s to 0.4 s).
+- Recursive functions and functions passed a capturing lambda are compiled more tightly.
+- Very long functions build faster: one with 400 record statements takes 1.6 s instead of 5.2 s.
+
+### Bug Fixes
+
+- Count the iterations of a stepped range so it cannot overflow
+- Pack tuples of one numeric type so they read as T[] (#1057)
+- Drop a branch's val bindings when the branch is lowered
+- Release the box of a record or sum returned by a function value
+- Box a sum value passed from a combinator to a function value
+- Free the string builder of map().join() when a fault unwinds the loop
+- Build the stepped range test only on Linux
+- Narrow a module-level value where a function reads it
+- Is on a list or tuple type checks its elements
+- Store a narrowed number list packed, in place
+- Leave the AnyVal coercion boundary converting to a copy
+- Leave coercion of an un-narrowed AnyVal as it was
+- Never rewrite or fault on a list shared between threads
+- Pack a frozen list of floats before threads can read it
+- Keep record lists stored tagged readable by the array forms
+- Release a merged boxed value when a fault unwinds the frame
+- Build a list literal argument at the parameter's element width
+- Release a retaining record box and a branch's copied box on a fault
+- Check a sole list member's literal once, not twice per level of nesting
+- Carry a directly called reducer's result to the next step
+- Hold sum type results of reduce and find as sum nodes in generic wrappers
+- Release an accumulator released under another name when a fault unwinds
+- Do not box the initial null of a find that carries a box
+- Give concat no array form
+- Read parsed records as maps and shared number lists correctly after `is`
+- Refuse an AnyVal where a list in the expected type would not be converted
+- Type concat of two lists of one element type as a list of it
+- Accept an AnyVal proven by an is test where its lists are wanted
+- Release the value a record array converts on set
+- Check callback parameters inferred from an AnyVal element
+- Leave uninferred what an unsolved callback parameter or an empty literal cannot type
+- Look for later reads of an appended string from the box it came from
+- Register overloaded imports when the language server checks imports of imports and stdlib modules
+- Check a tuple literal against a generic's own type parameter
+- Print the bounds-check total only under LIN_DEBUG_BOUNDS
+- Let a closure capture a shared var cell without owning it, in the exact verifier
+- Check a tuple literal against a generic's type parameter in every position
+- Release the record a destructure projects out of an unsealed object
+- Pass an AnyVal proven by if ... is as a record or map
+- Type a callback over a stream from the stream's element
+- Print the bounds-check total only under LIN_DEBUG_BOUNDS
+- Type a destructured inline record parameter by the record it declares
+- Build fromJson results in the target type's storage
+- Give the typed decode helpers names no other runtime call uses
+- Lay out typed fromJson results with the erased types
+- Keep a record reached through an inline or generic record parameter shared
+- Keep writes to lists of records narrowed with is
+- Share a nested record only where the destination types it as that record
+- Give a callback after a fused filter the position it sees
+- Count only where a callback reads its index
+- Keep a literal argument's records without checking it twice
+- Fault when a store through AnyVal holds a number the slot cannot (#1084)
+- Check and convert stores made through an AnyVal name for a typed container (#1082)
+- Stamp a shape only where one constrains the elements
+- Leave a list literal made as an AnyVal without an element type
+- Keep the element check out of the runtime's own map stores
+- Keep a record shared where its layout already matches
+- Convert a list in place when it is stored into typed record lists
+- Build the typed layout of every container in a narrowed value that typed code reads
+- Write a whole-number key through AnyVal to whatever the value holds
+- Give a literal made as an AnyVal no element or field types at any depth
+- Share the record passed to a generic inline record parameter
+- Compile mutual and swapping recursion through generic record parameters
+- Flatten a typed stream, and do not repeat a failed proven-argument retry at every level
+- Keep the new stream overloads mockable and away from dynamic arguments
+- Refuse a list pushed or set into a list that cannot hold it
+- Keep a multi-arm match off one line when formatting
+- Fill a local function's default parameters through adapters that share its captures
+- Judge a user generic's writes as specialised when another argument widens its element type
+- Type an empty list beside a list of a type parameter as that list
+- Release the map an open record read out of a map is unboxed into
+- Call a local function with omitted arguments from its own body through its default adapters
+- Release the array of records a destructure projects out of an unsealed object
+- Accept an optional value pushed into a list of its type
+- Read a destructured record parameter field at its declared type
+- Pass a load Error through fromJson and name fromJson where AnyVal is refused
+- Keep statements after an if that opens an inline else block in the block
+- A stream result is never its argument's box
+- `is Stream` tests the stream tag, not null's
+- Choose the stream form at run time where a source may be a stream
+- Concat with a stream on either side
+- Keep a nested record of a record parameter shared through a local
+- Lay record fields out by alignment and name, not declaration order
+- A reordered record keeps its identity through lists, freezing and dynamic boundaries
+- An integer-literal field is as wide as the integer that stores it
+- Rebuild a list of wider records that reaches a narrower list type behind a union
+- Refuse an unchecked AnyVal for a union that holds a record
+- Decode one-pass values as below the root
+- Read a sort comparator's records in place only from a packed list
+- Refuse a possibly-null value stored in a list or map that cannot hold null
+- Check an AnyVal stored in a typed list by a call
+- Check an AnyVal stored into a list of a type parameter by index
+- Check function-typed fields in is tests, and refuse a test that cannot prove a signature
+- Tell different handle kinds apart in an is test
+- Check every element when an AnyVal is converted to a list or tuple
+- Project a packed record list of another layout held as an AnyVal
+- Hold an integer literal type to its value in fromJson, is and match
+- Test a packed list's layout only where the check converted an AnyVal
+- Check or refuse an AnyVal that a sibling branch or literal would type
+- Take an AnyVal in a branch where kind-checking it, or the place itself, would
+- Copy a list stamped with an element type before appending to it
+- Read a list's record descriptor only where it has one before extending it in place
+- Add up a flatMap chain or a filtered float chain from the finished list
+- Refuse every route by which a function becomes an AnyVal
+- **time**: FromIso no longer crashes on non-ASCII text, toIso is right before 1970
+- **time**: Declare lin_time_parse C-unwind
+- **run**: Report the signal that killed the program (#1111)
+- Refuse a widening generic passed as a value where it would take a function
+- Bind a sum field with the type of the variant the pattern selected
+- **datetime**: ParseIso and parseIsoTime read a fraction of a second as fromIso does
+- Compare and hash records in unions, field orders and maps alike
+- Check a cursor's position before decoding from it
+- Keep a function that reaches a module var on its own thread
+- Rename no unbound closure globals; give test closures the full layout
+- Mark the synthesised fold function as not thread-bound
+- Refuse a var-reaching function picked from a list or record at runtime
+- Free a stream callback's boxed position
+- Run each step of a combinator chain before the next when their order shows (#1138)
+- Pass the terminal effects when folding sum and product into a chain
+- Strip only the coercion to AnyVal from a toString argument
+- **csv**: StringifyRecords writes the columns option
+- Fold a stream into an AnyVal, union or sum accumulator
+- Check every element of an AnyVal that a call stores
+- Type the result of an AnyVal call as AnyVal, so it is checked where it is used
+- Check an AnyVal passed for a type parameter that is already fixed
+- Give a read through a recursive sum's self-reference the sum's own type
+- Select a union member by an integer-literal tag
+- Mock the overloads of an export that a replace body fits, and call a mocked sum after a chain (#1181)
+- Report a replace body's own errors, and roll back a failed overload attempt (#1181)
+- Release the request object after a serve handler, and map regex findAll offsets in one pass
+- Keep tagged and untagged union members selectable after combining record-literal selection
+- Extend a sum list in place without box-pinning the new node
+- A tail call to another specialisation calls it instead of jumping back
+- Child lists of a recursive sum are one list wherever they are read
+- Free the box a nested pattern read makes off a sum value
+- Bind a nested pattern on a recursive child from the child's node
+- Give a computed-key record read the representation and ownership of its result type
+- A write through a nested record of an inline record parameter reaches the caller or is refused
+- Name the binding that keeps a copy of a nested record
+- Say what the suggested binding keeps
+- Keep the written value's representation and reference right through an AnyVal receiver
+- **check**: Let an argument fix a type parameter over the expected union
+- Run a `match` arm's `is` test on a value held as a raw record
+- Parse a list or map type written out after is
+- Say that a sum-typed field cannot be written through an AnyVal value either
+- Build an object literal as the union member it fits
+- Share a record with every union and every place typed as one
+- Keep sharing a record with extra fields, and refuse every lost write
+- Share a record stored into an AnyVal container
+- Check the values in a generic `is T` that specialises to a map
+- Keep sharing a record with a union whatever its members say about the fields
+- **check**: Refuse a lost write wherever a record is copied into a union, and none where a field holds it
+- Apply a generic replace body to the overloads its instances fit
+- **check**: Let a literal seed fix a type parameter over the expected union
+- **check**: Retry a callback whose result the expected union's hint does not take
+- Fault a write to a record copied out of a list narrowed by is
+- Free a read-only record with its allocated size
+- Fault a write to a union value copied out of parsed data
+- Box a record bound as T | Null as a record when it is stored dynamically
+- Capture the pair components in functions nested in a zip callback
+- Test and convert `is T` in a generic as the type it is instantiated at (#1205)
+- Keep a write to a union value read from a map or tuple
+- **check**: Let a literal seed take the wider type its callback returns
+- **check**: Report a callback's own mistake when neither typing of it fits
+- Read a record in place only while its list slot cannot change
+- Share a record given beside a spread or under a computed key
+- A generic record wrapper holds the record it is given
+- Follow a narrowed sum node in the exact ownership verifier
+- **check**: Say that a callback returns another type than the running value
+- Check an AnyVal met with a type parameter (#1209)
+- Convert a proven list of records where it goes into a union (#1208)
+- Check every kind of target an AnyVal is converted to for a type parameter (#1209)
+- Has compares literals and tests type patterns, as an expression and as a match arm
+- Compile a merge of only null constants
+- Compare an AnyVal without converting it, and report a mismatched one at its argument
+- Let a library function read an AnyVal of another kind as empty
+- Keep concat of two AnyVals, and document which AnyVal arguments are checked
+- Keep the answers AnyVal call results gave, accept whole floats as integers, and check concat's AnyVal sources
+- Fault when an AnyVal ordering compares kinds that have no order
+- Search keys in sortBy's order, answer false for NaN in a union, and name the BigInt comparisons
+- Check the keys an AnyVal call result gives omit
+- Check literal types when an AnyVal is converted or a type parameter is tested (#1216)
+- Store a record literal in a union tuple position as the union (#1217)
+- Keep a union node stored by set or push on a nested list (#1219)
+- Count an arm for a literal as covering that member of a union (#1221)
+- Accept a literal argument for a union that holds its literal type (#1222)
+- Check a field written beside a spread against the expected field type
+- Check a nested literal beside a spread once per level
+- Find the overload that holds a literal argument (#1226)
+- Narrow an index place after the paths that leave it non-null meet
+- Read a narrowed union map entry as it is stored, then convert it
+- Read a sum variant's recursive field at that variant's own offset
+- Read the tag of a tagged union from the node's tag
+- Pass a value an `is` test narrowed as that type, and write through it
+- Store through fields read from recursive unions and records with the right layout
+- A write through a record read from a recursive union or record reaches it
+- A recursive union stored into a union field keeps its tag, and reading a map-backed record does not leak it
+- Unique keeps one of each set of elements == calls equal
+- Unique set names that the unwind check mistook; update IR snapshots and the array reference
+- A function passed by value to a reader of a slice view counts as called; merge batch 17
+- Type a callback's list as a pair where the generic callee wants pairs
+- A record put into a union with a member of its own type is shared in every place it flows
+- The union of a record with itself is not a union a record is shared into
+- Report an unannotated parameter that arithmetic cannot type (#1229)
+- Say where an unannotated parameter got its type, and type it soundly (#1229)
+- Copy a list or map declared wider than the `is` test asks for (#1208)
+- Share a container only where its shape proves it takes no more than the target (#1208)
+- Keep parsed data shared, and narrow tuples and typed records seen as maps (#1208)
+- Tell a parsed record from a declared one by its field shapes when narrowing (#1208)
+- Share a container at its declared type, and refuse every write to a copy an is test made (#1208)
+- Leave implicit conversions reading values as before (#1208)
+- Copy a tested tuple holding a record declared wider (#1208)
+- A partially applied function has callers no call instruction shows
+- Hold an imported module's var while a callback from another module writes it (#1234)
+- Give callbacks and branches the pair hint, and say what to declare a list val as
+- A record returned through a recursive call is not a copy
+- Test the fields as well as the tag when `is` names narrower ones
+- Name the arities a function parameter accepts
+- A failed declaration still binds its names, and check chains of up to eight passes
+- A function whose signature names an unknown type reports nothing further at its calls
+- Copy a tuple converted from AnyVal unless it was declared with that type (#1236)
+- Say why a read-only copy refuses a write (#1208)
+- Copy a record an is test narrows unless it was declared with that type (#1237)
+- Keep parsed records and number tuples as storage a narrowing may reshape (#1236, #1237)
+- A write lost through a function value that can be traced is refused
+- Destructuring a value that cannot hold the pattern is a type error
+- Copy a list converted from AnyVal that was declared to hold more (#1240)
+- Asking for the checked map writers twice no longer renames them twice
+- Keep a member that a narrower `is` test can fail on
+- Read a narrowed union member from a copy at the tested type
+- Leave a boxed union of records shared when an arm narrows it
+- Write a field through a narrowed name into the value itself
+- Refuse a write through a binding annotated with the narrowed type
+- Filling a list with a null record leaves its slots null
+- Give a field of an AnyVal proven by an is test its declared type
+- A Boolean[] viewed as AnyVal takes no other value, and is not packed by a store through that view (#1249)
+- Reading a T that its type argument cannot take is dynamic, not an internal error (#1241)
+- Still evaluate the operand of a type test that a specialisation rules out (#1241)
+- Share a recursive value declared with exactly the type narrowed to (#1237)
+- Make the copy of a tuple converted from AnyVal read-only (#1236)
+- Share a record held as a map only when it was declared as the type tested (#1236)
+- Convert a record list declared with other field types into a read-only copy (#1242)
+- Stamp a map record's declared type only where it becomes an AnyVal
+- Box a nullable record converted into a wider union field
+- Copy a map-held record converted to other field types
+- Refuse a wider write through an is name on a type recursive through a list
+- Read a narrowed sum and convert it to a nullable variant without reading it as something else
+- Refuse a type that unfolds past a size limit instead of using all memory
+- Raise the type size limit so that only a type that would exhaust memory is refused
+- Say what to do about a type that is too large to check
+- A wider union or AnyVal holds a sum's own node, not a copy of it
+- A var captured through nested closures is shared, not cloned as a value
+- Take a field read from a type parameter at the type it is given
+- Check a write into a T against what T was instantiated with
+- A sum field takes any value of its sum written dynamically, and a sum node is boxed for a dynamic write
+- A list or field of a recursive record holds a value however the type is spelled (#1266)
+- Convert a narrowed nullable record bound to another record type
+- Keep every field of a sum variant converted into its sum
+- A record written under one spelling of its type is not immutable under another
+- A literal in a recursive record slot is built as the declared record
+- A sum field read as a boxed value owns the box
+- Calling an AnyVal is a compile error, and calling a non-function read from a T faults (#1245)
+- Type an object rest and an AnyVal partial application that hold functions as holding them (#1245)
+- Only a declared AnyVal is refused a call, and the rest of a union of records is the union of what each leaves (#1245)
+- **closures**: Build a local function only once what it captures exists
+- **closures**: Build a function's own closure where it uses itself as a value
+- **closures**: Capture a function in the closures nested in it
+- LIN_NO_AVX512 also strips GFNI and the other later AVX extensions valgrind cannot decode
+- Compare types resolved, not as spelled, in the repr verifier
+- Keep the sum node when a field is converted into its nullable type
+- Copy a sum node converted into a sum laid out differently
+- Treat two sums as unlike when an alias in one has no expansion
+- Read the shape of a value typed by its recursive type's name
+- Write out a recursive record's type where an assignment has narrowed its place
+- Check a nested list literal against a recursive list type through its name
+- A record put where a recursive type is held by name enters a box that shares it
+- Bind a sub-union to the whole union without copying it
+- An element with no packed layout read out of a list or tuple is owned by the read (#1283)
+- **closures**: A function value fills its own defaults however it is held
+- **checker**: A closure captures a name an is test has proven
+- **checker**: A name bound to a tested AnyVal keeps the proof
+- **closures**: Print the missing-argument fault's prefix once
+- Resolve recursive record fields with the literal types the program is lowered with
+- Copy between recursive records whose declarations differ only in literal types
+- A list converted while its record is converted is owned by the new record (#1276)
+- FromJson and record layouts resolve a recursive type named inside an inline record (#1271)
+- A recursive record with a literal field keeps one layout however its type is spelled (#1271)
+- Take the record registry as it stands for a named field's layout (#1271)
+- Check a store through AnyVal against the slot's declared type
+- Build a literal in a nullable tagged union slot as the union's node
+- Give a record converted into another sum layout nodes it can write
+- Copy a sum that contains itself once into another layout
+- An is arm covers a recursive record member of any union
+- Remember the pairs met when comparing recursive types (#1293)
+- A chain link's successors see what ran after its null test
+- A tuple stored under a list type is a new list (#1298)
+- Keep phi uses on later edges live in the exact ownership verifier
+- Count the accumulator a stream reduce consumes in the exact ownership verifier
+- Compare spelled-out types pair by pair (#1304)
+- Copy a map-held record converted into a record with other field types
+- Name the differing field where a call would write to a copy, and suggest a parameter type that shares
+- Copy a record that holds itself as a graph, and hold a tagged union inside it to the new type
+- Copy a sum field of a copied record into the target's layout
+- Build a literal in an inline record's tagged union field as the union's node
+- Keep the record copier's copies in the conversion's shared table
+- Give a slot that types a record's fields differently a copy of it
+- Check a value written through AnyVal all the way into a recursive type (#1307)
+- Hold a value written into a recursive slot to the AnyVal conversion rule
+- Re-project the nullable records inside a record of another layout
+- Build a literal in an inline record's tagged union field as the union's node
+- A tuple written into a list element, field or entry is a new list (#1298)
+- A tuple returned or stored in a union becomes the list that accepts it (#1298)
+- Hold a write through AnyVal to a single literal type in a record, list or map
+- A record written inline or inferred, holding a recursive value, checks writes through AnyVal (#1291)
+- Keep a record that refers to a boxed record by name boxed, whichever is declared first
+- Convert whole floats and self-referencing tuple positions, and say what a refused field takes
+- See writes through a direct call of a closure in the immutability inference
+- Keep the type of a diverging body when no tuple tail is converted
+- Warn where a call may copy a record out of a union holding a sum and more
+- Do not hold a literal's inferred type against later writes through AnyVal
+- Warn, not refuse, a write to a record narrowed from a nullable sum
+- Keep the shape of a record that contains itself where it is re-projected
+- Copy what passes through a function value taken at other field types
+- Re-project the nullable records inside a record of another layout
+- Unfold mutually recursive types from one-level bodies, never from unfolded ones (#1252)
+- Keep unresolved names Named and write union members out when unfolding one-level bodies (#1252)
+- Give a recursive record type one spelling and share records that hold one (#1252, #1272)
+- Allow a generic type before its declaration and name a generic type that refers to itself (#1296)
+- Write out the record a sum's variant holds wherever the sum is unfolded (#1252)
+- A tuple written into a list element, field or entry is a new list (#1298)
+- A tuple returned or stored in a union becomes the list that accepts it (#1298)
+- Hold a write through AnyVal to a single literal type in a record, list or map
+- A record written inline or inferred, holding a recursive value, checks writes through AnyVal (#1291)
+- Keep a record that refers to a boxed record by name boxed, whichever is declared first
+- Convert whole floats and self-referencing tuple positions, and say what a refused field takes
+- See writes through a direct call of a closure in the immutability inference
+- Keep one layout for a mutually recursive record, so storing one shares it
+- Compare record layouts outside the registry borrow
+- Keep the type of a diverging body when no tuple tail is converted
+- Warn where a call may copy a record out of a union holding a sum and more
+- Do not hold a literal's inferred type against later writes through AnyVal
+- Warn, not refuse, a write to a record narrowed from a nullable sum
+- Keep a recursive union boxed where the records it recurses through are declared after it
+- Read a field of a narrowed nullable sum inside a closure
+- A tuple of mixed or narrower types is stored under a wider list type as a copy (#1300)
+- Convert whole floats and other numbers stored into a flat list through AnyVal
+- Share a record whose type differs only in the order of a union's members (#1320)
+- Pair union members without comparing every candidate inside
+- Refuse binding a writing function to a type that takes a narrower record (#1306)
+- A write through any AnyVal name ends a narrowing it may break (#1302)
+- A nested literal takes a self-referencing tuple type (#1301)
+- Say a sum parameter stores its own copy when refusing a binding
+- A tuple passed to a list parameter keeps its fixed length (#1298)
+- Give a packed sum entering a slot of other field types a node of its own
+- Give every copy of a packed sum at other field types a node of its own
+- Keep a node copied into a slot of its own writable
+- **runtime**: Take the front count along when a list adopts another's contents
+- A generic call takes a tested sum variable as its variant
+- Ask for a sum's tested variant only where something besides the variable can
+- Walk a deep or self-holding value without overflowing the stack (#1313, #1318)
+- Rename the side stack's constructor out of the unwind scan's way
+- Do not hold a thread's first checked value as one met in a cycle
+- Copy nothing where every value of the slot's type is one of the value's
+- A write to a record copied for an untraced function value faults
+- Fault on writes to sum copies made for function values, and refuse them in converting lambdas
+- A copy with its source's fields, passed to a function that never writes it, is its holder's own
+- A write in a lambda over a union narrowed to a member is a warning, not an error
+- Do not retain the list a record copy converts from a differently spelled element type
+- One answer to whether a sum is packed, for checks, lowering and code generation
+- Ask where lowering stores a sum, not how the checker types it
+- A list literal through a generic call takes the expected element type (#1321)
+- A callee result that holds an argument is not the argument (#1330)
+- Only a list a callee makes around an argument holds it apart (#1330)
+- Keep what earlier tests leave of a union, and say how to keep a tested field read
+- Narrow to the members two tests share only where the others cannot pass them
+- Keep what failed type tests ruled out when conditions combine them
+- Store a sum's node, not a copy of the tested variant, where the slot can hold it
+- A record written only through a function value is not frozen
+- A write through a record type counts against every sum whose node it may be, and back (#1342)
+- **ir**: Trust a list's length only where no other name can resize it
+- **ir**: Treat a function as an allocation wrapper only when every exit returns the allocation
+- A closure reads a narrowed sum variant at the stored type without a null arm (#1329)
+- A generic call given two variants of a sum takes the sum (#1326)
+- Convert the lists concat joins into a list of other field types
+- Copy a tuple once where its records are laid out differently
+- Share a tuple's records where only a literal type differs
+- Say how to share a tuple whose write would be lost
+- Serialize module signatures in name order, so unchanged modules hit the cache
+- Remove old module cache entries (#1348)
+- Leave links alone when removing cache entries, and write a signature once
+- Convert a whole float written through AnyVal into a recursive slot (#1311)
+- Walk each shared value of a check once, so a store or test of a cyclic value ends
+- A literal that several records of a union could be takes the types they declare (#1322)
+- Check writes into unnamed and literal-typed fields again (#1291, #1290)
+- An inferred null or empty field binds no later write (#1291)
+- Check each nested literal once, and fault a value a record field cannot hold (#1322, #1291, #1350)
+- Check a literal only one record can be as that record (#1322)
+- **ir**: Return nothing from the copy of a function whose result is not read
+- A literal takes the types of the record that holds the other records' literals (#1322)
+- **ir**: Give a null bound to a nullable record the slot's type
+- A binary operator ending a line is a parse error, not a null right-hand side (#1358)
+- Release the frames of a fault that std/test catches (#1316)
+- Release a faulted test's frames only in a sanitiser build, keeping test builds as fast (#1316)
+- Fault a read by a key outside its literal type where the record has no null to give
+- A missing key faults only where the result type certainly holds no null
+- Hold a packed record list written through AnyVal to the slot's element type (#1355)
+- Convert a shared part once when a store converts, and name the part that is not of the type (#1311)
+- Drop widening conversions from unread-result copies; no line advice for an operator at end of input
+- Warn of a write to a narrowed variant that came through a call
+- Follow a narrowed copy out of the calls that hand it on
+- Convert a function stored where a function of a wider type goes
+- Copy a record held as a map wherever a field is widened, and convert a concat argument
+- Share a field whose two types are one shape spelled two ways
+- Copy a sum converted to a union that widens a field of one of its variants
+- **ir**: Only test a string before a loop where its variable holds one
+- Fault walks over a value that contains itself (#1339)
+- Make the maps of a stored recursive record list records, so typed writes reach them (#1361)
+- Settle optional record lists too, before their elements are checked (#1361)
+- Warn, rather than refuse, where a write is only possibly lost
+- Stamp a typed list or map written straight into a dynamic field, entry or element (#1367)
+- Args() is empty in programs built with the bundled toolchain
+- Lin fmt drops brackets that matter
+- Keep each module's functions apart from the others' of the same name
+- Give one record one layout however its type is spelled
+- Key codegen caches on the one spelling of a type
+- Keep a sum's layout key as it was
+- A record is written out only if its field types are the declared ones
+- Build a list in a record field under the field's declared element type
+- Accept a nested variant literal when the union is declared first
+- Give a recursive union one spelling however often it is expanded
+- An imported recursive record keeps its name when expanded again
+- Keep a write to a union of records that differ only in literal types
+- Pack a record naming another record alike however the name is spelled
+- Stop a local function named like a module symbol taking that function's place
+- Borrow record pointers only in the arm that tested for them
+- Keep the retain that pays for a phi edge or a loop body's take
+- Keep a pair wherever anything between takes the value, under any name
+- A record stored in a map is shared when the value type is its name
+- Warn of a write to a record that was copied into a tagged union
+- Walk no body more than twice when looking for writes to copied records
+- Build the values of a map of recursive records as a record list
+- Write each map value into the caller's own storage
+- Release a record field that destructuring reads out of a map
+- Keep a joined value's box on the heap when it may be handed on
+- Release a sum field that destructuring reads
+
+### Documentation
+
+- **bench**: Refresh the cross-language results for 2026-12-22
+- Say that a narrow packed list truncates a wide integer
+- Update the get-then-set fusion timing
+- Point the append pass at the strings catalogue
+- Regenerate the stdlib page for concat
+- **bench**: Refresh the cross-language results for 2026-12-23
+- Stores through an AnyVal name
+- Correct the Lin guide on return, while, if and match
+- Describe return in the Lin guide's introduction
+- Match the benchmark README to the Lin sources
+- Note that the Lin RAPTOR port sorts trips with sortBy
+- The cost of checking an AnyVal conversion
+- Separate two paragraphs
+- Record the list copy, search and sum-fusion speed-ups
+- Record in-place list and map growth and the memory measurements
+- **spec**: Say what ...others holds in an object pattern
+- A tail call jumps only to the function itself
+- Record the map slot-index layout as measured and not built
+- Leave CLAUDE.md as it is on master
+- Say when a record is read in place
+- Record what get-or-create costs in lookups
+- Union list elements read into the stack
+- Union list read costs
+- Map and tuple union reads
+- Say that toInt32 of a Float64 clamps rather than faults
+- Record the borrowed join of two fields as not worth building
+- **spec**: A function value carries its own defaults
+- One spelling per recursive type, sums apart (#1252, #1272)
+- Where a recursive record is written out
+- Say when a recursive union is a packed sum
+- Setting a new string's ASCII state costs a full hash
+- Faster list growth, measured and not built
+- Record the lists snapshot rise and why closure fields are not borrowed
+- Record the lists snapshot rise and why closure fields are not borrowed
+- Say what may run while a chain value stays borrowed
+- Lin and Rust benchmark results of 24 December
+- How to see that a benchmark run stalled on huge pages
+- Record why a non-scalar map stage is not fused
+- The records timing difference is not in the generated loop
+- Common iteration patterns for the Lin engineer agent
+- Benchmark results of Lin 2.1.0
+
+### Features
+
+- Warn when parsed data is tested with is for a float
+- Type a function's unannotated parameters from its uses, and check its body with them (#1229)
+- Advise on common mistakes: missing imports, swapped arguments, type names, fields, null and more
+- **stdlib**: Pop, removeAt and insertAt on lists
+- Add contains to std/array and tryMap to std/iter
+
+### Other
+
+- Cover the if form
+- Merge commit '23e4c7174f24561657d2ba45e3f7587db58594dc' into fix/is-record-lists
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/rc_leaks.rs
+- Merge commit '2814ff18' into HEAD
+
+# Conflicts:
+#	benchmarks/ir-snapshots/micro_sort_strings.txt
+#	crates/lin/tests/integration_topics/arrays.rs
+- Merge commit 'd79cab16' into HEAD
+- Merge commit '8439c97c' into fix/1082-anyval-stores
+- Stream combinators
+- Merge the fromJson error changes (#1124)
+- Write analytics in current idiom
+- Write async_io in current idiom
+- Write binarytrees in current idiom
+- Write bytecode in current idiom
+- Write closures in current idiom
+- Write csvparse in current idiom
+- Write dijkstra in current idiom
+- Write hashjoin in current idiom
+- Write interp in current idiom
+- Write knucleotide in current idiom
+- Write nbody in current idiom
+- Write optres in current idiom
+- Write parallel in current idiom
+- Write pipeline in current idiom
+- Write records in current idiom
+- Write recursion in current idiom
+- Write revcomp in current idiom
+- Sort raptor trips by key when building indexes
+- Build the Rust RAPTOR for the host CPU
+- Merge commit '885eb0487' into fix/1135-nested-local-write
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge commit '039b717b' into fix/1114-reordered-record-layout
+- Merge commit '885eb0487' into fix/1125-union-anyval
+- Merge commit '885eb0487' into perf/decode-strings
+- Merge commit 'edd54a70' into fix/refuse-null-stores
+- Merge commit '885eb0487' into fix/1133-anyval-checked
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/checker.rs
+- Merge commit '34f4cf72fc6008d919081149df4ebf5da913a0c4' into fix/1133-anyval-checked
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/checker.rs
+- Merge master
+- Merge perf/in-place-accumulators into perf/lists-gap
+- Merge commit '9e2de126f' into fix/1114-reordered-record-layout
+- Merge commit '80aa1136e2908e38a61b6aaece960f4e787594d7' into batch/1
+- Merge commit 'e1ee2f2c2fe40d6476d93357f623f4d72126a36b' into batch/1
+- Merge commit '1ada9fb8961114759dd7324d8687aa8575bd96d2' into batch/1
+- Merge commit 'b7247fb72684cd425d9e6333515b436cd35ad1ef' into batch/2b
+- Merge commit '0b729cce5353c1783a3f4a3d8d71126f5bcb141f' into batch/2b
+- Merge commit '13fd6cb3d60784d13d38ebb001e220d0d06d03d1' into batch/2b
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__analytics__analytics.txt
+#	benchmarks/ir-snapshots/compare__lists__lists.txt
+#	benchmarks/ir-snapshots/micro_generic_combinators.txt
+#	benchmarks/ir-snapshots/micro_sealed_array_passthrough.txt
+#	benchmarks/ir-snapshots/micro_sortby_minby.txt
+#	docs/PERFORMANCE.md
+- Merge commit '2a2d5706dd1ae5ac0aef43572e3865e6f12f8206' into batch/2b
+- Merge commit 'a21bdc5e1' into fix/1152-with-batch-2
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__analytics__analytics.txt
+#	benchmarks/ir-snapshots/compare__lists__lists.txt
+#	crates/lin/tests/integration_topics/records.rs
+- Merge commit 'f6a782ad81aa93c1a2a36c993e9bade3b8ab703c' into batch/3
+- Merge commit 'f43aec9fb180e1390e3620a562e837af88f6d92d' into batch/3
+- Merge commit '9e2de126f' into perf/sort-and-streams
+- Merge commit 'b997665f70fb6714fa385a24afa1ea88d5e72707' into batch/3
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__analytics__analytics.txt
+#	benchmarks/ir-snapshots/micro_generic_combinators.txt
+#	benchmarks/ir-snapshots/micro_sortby_minby.txt
+#	docs/PERFORMANCE.md
+- Merge commit '9e2de126f' into fix/chain-order-1138
+- Merge commit 'd9cb206fcd18df3d6adff38fe3a11a195efb34b6' into batch/3
+- Merge commit 'bebf77a2b7c1261abf6624854ad9a7be4d97cacd' into batch/3
+- Merge commit 'c738c18246f5d02ebd5f8b7dd4ca5cab6be94415' into batch/4
+- Merge commit '762f5cb21fb8c39df0e57965c3ab1b16953ba5fa' into batch/4
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge commit '332d761e0e0424f3214b7cd80644729574121b7a' into batch/4
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__analytics__analytics.txt
+#	benchmarks/ir-snapshots/micro_anon_layout_spec.txt
+#	benchmarks/ir-snapshots/micro_push_record.txt
+#	benchmarks/ir-snapshots/micro_sealed_array_passthrough.txt
+#	benchmarks/ir-snapshots/micro_sort_strings.txt
+#	benchmarks/ir-snapshots/micro_sortby_minby.txt
+#	benchmarks/ir-snapshots/micro_stdlib_ffi_url.txt
+#	benchmarks/ir-snapshots/micro_unique_records.txt
+#	benchmarks/ir-snapshots/record_nullable_fields.txt
+- Merge commit 'aa67da7d10dfeae95ec8cd5287a17c0f97f2db04' into batch/4
+- Merge commit '59bf79730bf27a74c578b98dfe4042f08fbead97' into batch/5
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/rc_leaks.rs
+- Merge perf/lists-gap and master into perf/fuse-endings
+- Merge origin/master into perf/fuse-endings
+- Merge perf/lists-gap into perf/fuse-endings
+- Merge fix/chain-order-1138 into perf/fuse-endings
+- Merge origin/master into perf/fuse-endings
+- Merge commit '756e36d0bc5cbd06b7ba1889cd49ccc53c48e88a' into batch/5
+
+# Conflicts:
+#	crates/lin-ir/src/lower/call.rs
+- Merge commit '68b029ab3d758bf0589d515db04dedbb64f3b18e' into batch/5
+- Merge commit 'a0e8c83aca7a697b5f6d0c1bfbc6296a170964ee' into batch/6
+
+# Conflicts:
+#	crates/lin-runtime/src/string.rs
+#	docs/PERFORMANCE.md
+- Merge commit 'd14f2680e23865fdc015096e100c139c1edd3ce2' into batch/6
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge commit '4b30afa3282a1ca70647233302289e5d5de1c53e' into batch/6
+
+# Conflicts:
+#	crates/lin/tests/integration.rs
+- Merge commit 'd56eed4ac2bf8dbbc4d5add54670a1b44699d231' into batch/6
+
+# Conflicts:
+#	crates/lin-check/src/checker/expr.rs
+#	crates/lin/tests/integration.rs
+- Merge commit 'babb3e8e9ae4115ebe5c816e15471341cc75b28b' into batch/5
+- Merge origin/master into perf/fuse-endings
+- Merge fix/replace-overload into perf/fuse-endings
+- Merge commit '0d16eed5906290447e6d846e5cd49ace167c9325' into batch/6
+- Merge commit 'e8cd6c2360440106d2e5c8c955056c96e2411455' into batch/6
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/stdlib.rs
+- Merge commit 'e7a82c9af0255492c891336b08190bfc1b219109' into batch/6
+
+# Conflicts:
+#	crates/lin/tests/integration.rs
+- Merge commit 'e0844c719c30287bae273c46c20e9cab4fc09b51' into batch/6
+- Merge commit '7827a6672ef5f2b106b91a740e26d0035d1e69fc' into batch/7
+- Merge commit 'e9ba1fe9c8bf9b8100465290ef04dd1a7657f7af' into batch/7
+- Merge commit 'a8994c4ba' into batch/7
+- Merge fix/int-tagged-literal
+- Merge commit 'f9fb1eedb6da8a756a142a3a0d2650e85dcea3fc' into batch/7
+- Merge commit '15e4809a07ff06aed2189bf791dffa439cff78c8' into batch/7
+- Merge commit '028b2aefc94ee95ff1e87aadc0015df8bb198f38' into batch/8
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge commit '610475dc83db43d150260115f375dd3afa51ef77' into batch/8
+- Merge master into perf/join-replace
+
+# Conflicts:
+#	crates/lin-runtime/src/string.rs
+- Merge commit 'fe9ef5c0d616a60af9f36ed4118f27583281fe6a' into batch/8
+- Merge commit 'b02d82bd2cb0bd84bfcbd0a6973470cd6231f5db' into batch/8
+- Merge commit '0f1642b96' into batch/11
+- Merge commit '7093e00fd' into batch/11
+- Merge commit 'd4523ccf8' into batch/11
+- Merge anyval-record-write into batch/11
+- Merge commit 'fe9ef5c0d616a60af9f36ed4118f27583281fe6a' into perf/lists-words
+- Merge commit 'a2c9b77ba' into batch/11
+- Merge commit 'f94d7b0bc' into batch/11
+- Merge commit '1d7312a21' into batch/11
+- Merge 82da2a62f into batch/11
+- Merge commit '9b661ba33' into batch/11
+- Merge 23c6dba6e into batch/11
+- Merge 3ceebdda6 into batch/11
+- Merge e3136d3938e42ce98703c2ff2586deff5b5702e0 into batch/13
+- Merge commit 'da063f4ad6de8be13b4850ecdbb881df98163dea' into batch/13
+- Merge 71efc38b3f6a9e05aeedfb6b97e4e351fffc8dfa into batch/13
+- Merge commit '5ef1bbfc72ed999f54c7ca7e4ff2481af4d60d10' into batch/13
+- Merge commit '0f1642b9697db54251f5fcb75bbc189c000b4c9e' into batch/9
+- Merge commit '7093e00fd36b070c326f250455c52177868e60b5' into batch/9
+- Merge commit 'd4523ccf8b6e25a7830a92ba0d613fca20327f7c' into batch/9
+- Merge commit '6d94eac547c77e2289b93d309411407de5c34bf9' into perf/packed-record-any-union
+
+# Conflicts:
+#	crates/lin-ir/src/anon_safety.rs
+#	crates/lin/tests/integration_topics/records.rs
+- Merge commit 'e404bcd2863e64ead22c2fc5494c1967ef281101' into batch/9
+- Merge commit 'd078e1f5b893926ec8f6ea140bfcd67e323c2932' into batch/9
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge commit '61abb823c' into batch/14
+- Merge commit '4a8faa12a' into batch/14
+- Merge commit 'e3136d393' into fix/expected-union-inference
+- Merge fix/expected-union-inference into batch/14
+- Merge commit 'faf03ab95' into fix/1089-read-only-records
+- Fault typed field stores into copies of parsed data
+- Merge commit '1a03dedfd2c7b9e0850f19fdd597f4046f8bb570' into batch/14
+- Merge perf/indexing-regex
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/strings.rs
+- Merge commit '062b20fd9d8a099fda74fa1cb016398c25dd6425' into batch/14
+- Merge commit 'bd8512982f377338099a0eea6c80874882e00fba' into batch/14
+- Merge 29b2c345104f8f171e223146d3c10a1baaf1019d into batch/14
+- Merge commit 'a1fad6aafd687c9eb725bc14eee4f511cdbd9ede' into batch/14
+- Merge commit '7aa7d2879' into batch/15b
+- Merge commit 'c52ec85fe' into batch/15b
+- Merge fix/literal-seed-widening into batch/15b
+- Merge perf/cursor-step into batch/15b
+- Merge commit 'f938470ad' into batch/15b
+- Merge commit '5ef1bbfc7' into perf/zip-records
+- Merge commit 'ba8920a87' into batch/15b
+- Merge commit 'a608fe8111cbf8c4a64cd03c9d5ce2256c2a3c48' into batch/16
+- Merge commit 'c52ec85fe' into fix/1204-spread-shares-records
+- Merge fix/1206-exact-sum-push into batch/16
+- Merge commit 'f823b3d3321afd3437e65a8b185fee616ff2d967' into batch/16
+- Merge commit '3a7415abf7e99d5105628caaf668870ec479331c' into batch/16
+- Merge commit '4780a927751fd82d4e396aca3792c5599dcc8197' into batch/16
+- Merge commit '8e98f3baaf722a91c07476bd58c1f32ea2eb39b3' into perf/sum-has-pattern
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/sums.rs
+- Merge commit 'e33663814c1ab3edd86f641de1ff3234f730c28c' into batch/16
+- Merge commit '923385e759ccb4f73427866d48d1160ce840f692' into batch/16
+- Merge fix/1207-anyval-ordering into batch/16
+- Merge ece8cc03c51785ca7c70bc6f4ffd77d0bc96c4a7 into batch/17
+- Merge 3fe078a55fbebc601e48882c3a90baa861caa5ac into batch/17
+- Merge commit 'b24ff5a135c7a2116e4b7ef88c355b40452aafdb' into perf/borrowed-elements
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge perf/spread-record into batch/17
+- Merge fix/union-shared-reads into batch/17
+- Merge perf/list-find-flatmap into batch/17
+- Merge commit 'fa27fd916dcc18d68fa9c4a5fdd7866f482b25fe' into batch/17
+- Merge commit '8637bcfd57d83c94d946cbd807f9cc1a64472cbc' into batch/17
+- Merge perf/spread-record into batch/17
+- Merge commit 'af9f2ec3907ab9c6f59b7c6c8b67d6025d4f178f' into batch/17
+- Merge commit 'ced5997bdd250c8c3117d4a02c6d01659165e3b0' into batch/17
+- Merge commit '8e98f3baaf722a91c07476bd58c1f32ea2eb39b3' into perf/map-get-or-create
+- Merge perf/map-get-or-create into batch/17
+- Merge fix/1227-sum-child-offset into batch/17
+- Merge commit '7739b771892601deb6a2a48cb09d5ee2b62b39bf' into batch/17
+- Merge commit '61abb823c' into fix/narrowed-variant-args
+
+# Conflicts:
+#	crates/lin-ir/src/container_safety.rs
+#	crates/lin/tests/integration.rs
+- Merge origin/batch/15 into fix/narrowed-variant-args
+
+# Conflicts:
+#	crates/lin-check/src/checker/expr.rs
+- Merge batch/17 into fix/narrowed-variant-args
+- Merge commit 'e5eba72d1842a536a0635de384cf9018585e9234' into batch/17
+- Merge commit '49db4bde8' into perf/from-entries-fuse
+- Merge perf/from-entries-fuse into batch/18
+- Merge perf/everyday-lists into batch/18
+- Merge commit 'b2eaa3a53b72c2c736015e3710dd1cf002fde01d' into batch/18
+- Merge commit 'b50e4d7d1608abbd17bf16cec313f3e2bdc88846' into batch/18
+- Merge commit '2c4833469094531facee114cb93b4b9660c88ffb' into batch/18
+- Merge commit '6e4c96f02464808f564095d4749831d42b51fde5' into fix/1229-unsolved-params
+- Merge commit '24a5e9f5cb4ae8f7a5968059fb508054345bb174' into fix/1229-unsolved-params
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/checker.rs
+- Merge commit '5227b46c932d10a16a390adf1b3adaf0fb5d1947' into batch/18
+- Merge commit 'c52ec85fe' into fix/1208-maps
+- Merge commit '3a7415abf7e99d5105628caaf668870ec479331c' into fix/1208-maps
+- Merge commit '6e4c96f02' into fix/1208-maps
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/narrowing.rs
+- Merge commit 'acf01fd924de87b886cc1b689024da525aba5709' into batch/18
+- Merge perf/everyday-lists into batch/18
+- Merge batch/18 into fix/1224-followups
+- Merge commit '04e9a76c4b983f7e9a7c865415fbbc44ab5294ab' into batch/18
+- Merge commit '2bc4d4a600cf83445e99a334fddbb1a45acb8d95' into batch/18
+- Merge commit 'd3b11ea58c652123632449819ec38e48d06f443f' into batch/18
+- Merge commit '49db4bde80c376fccbd875626b18ca53580ba813' into perf/union-read
+- Merge commit '6e4c96f02464808f564095d4749831d42b51fde5' into perf/union-read
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__lists__lists.txt
+- Merge commit '708b120a3ddea7aaf6a70be59c5fb36de3aa872b' into batch/19
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__lists__lists.txt
+#	benchmarks/ir-snapshots/micro_generic_combinators.txt
+#	benchmarks/ir-snapshots/micro_sortby_minby.txt
+- Merge commit '213d241632314dc643997f6f0034f93331d48245' into batch/19
+- Merge perf/map-reads into batch/19
+- Merge commit '9f3a28e710b999b8e443ed6a0c58a440a5cdfd2a' into batch/19
+- Merge commit '845466a99f6a977608bf984a2a1868e0df3a0bf2' into batch/19
+- Merge commit '14469b96f5363f73fb9a5dbce1cbecdaad1b7381' into batch/19
+- Merge commit '8aafaebdf67fc8c56b9b6ca8ee74c1d1cfb119e2' into batch/19
+- Merge perf/map-walks into batch/19
+- Merge commit 'b83557cde76fb2a86853927695e8095c1d121b6c' into batch/19
+- Merge commit '73d76231626f89db9e03ea0e1e629136696e489e' into batch/19
+- Merge commit '9edbd578c29a666c10a3130577bfe3765e616168' into batch/20
+- Merge commit 'de900ae453ef1aa6da7afca517d37a10de553ed9' into batch/20
+- Merge perf/is-null into batch/20
+- Merge commit '640d30902' into perf/chunk-sliding-views
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__lists__lists.txt
+#	benchmarks/ir-snapshots/micro_generic_combinators.txt
+#	crates/lin-ir/src/lower/combinator.rs
+- Merge commit 'dd8f5d75473b61ded23e1851b64e261ba0cae7c9' into batch/20
+- Merge commit 'a7fb3b695f992d1903d878e7a4773f16a702658c' into batch/20
+- Merge commit '67025d3230894a802fa0992cd720cd00d7b8fb7c' into batch/20
+- Merge commit '5ee15c06dc18487d64319baaf84066f03240e678' into batch/20
+- Merge commit '5347337d578ff4dc026b0c7b4bf92b1624285f38' into batch/20
+- Merge commit '6d68e84efc98e55063b06ef3b653ea4e49211713' into batch/20
+- Merge commit '213d24163' into fix/1238-narrowed-member
+- Merge commit '16613e15d' into fix/1238-narrowed-member
+- Merge commit 'b83557cde76fb2a86853927695e8095c1d121b6c' into fix/1238-narrowed-member
+- Merge commit '640d30902e9470f5dc7d5ba5038131b9bf2a2022' into fix/1238-narrowed-member
+- Merge fix/1238-narrowed-member into batch/20
+- Merge commit '640d30902e9470f5dc7d5ba5038131b9bf2a2022' into perf/everyday-lists
+- Merge perf/everyday-lists into batch/20
+- Merge commit '9fee8ca1d90d5265ff218797d20837a3924c49b2' into batch/20
+- Merge perf/queue-bfs into batch/20
+- Merge commit 'e097dd6e8745e4fe5d31513a6f90fd0f7703a2f2' into batch/20
+- Merge the AnyVal field read into batch/20
+- Merge perf/everyday-lists into batch/20
+- Merge commit '9ba13758c3946d84c45d21511a1fbc3858610cb9' into batch/20
+- Merge fix/1208-tuple-record into batch/20
+- Merge commit 'b00c8eb7e' into perf/everyday-batch21-reads
+- Merge the nullable record boxing fix into batch/21
+- Merge commit 'a6b10d5343db96f4776e2e55ed9ef0caa24c7de8' into batch/21
+- Merge commit 'b1c4981fcd0bf636b0219bd2b4b40b13a3797f6e' into batch/21
+- Merge the map-held record copy into batch/21
+- Merge commit 'b00c8eb7e9bdc114947b4f0dc66a8ba7a9fb91b2' into perf/everyday-lists
+- Merge commit 'caae10111fd93f4095ad39a7120c33285e3ac405' into batch/21
+- Merge the wider write refusal into batch/21
+- Merge commit 'c8f4fbd89b0d1eeb2a3a47ef931b35937ce0e3f2' into batch/21
+- Merge the narrowed field read fixes into batch/21
+- Merge commit 'd946ba6c109da5bf6df3bf0b88ef91b004acd04f' into batch/21
+- Merge the shared sum node fix into batch/21
+- Merge the capture clone fix into batch/21
+- Merge commit 'b00c8eb7e' into fix/1258-narrowed-recursive
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/narrowing.rs
+- Merge the proven generic field read fix into batch/21
+- Merge commit 'ba9caa3b160691f4c5a0e18a09ea57c6738e65b1' into fix/1250-generic-write
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/sums.rs
+- Merge commit '2282e6f45d5fecf2794a797cb0487ddd0bd59c0c' into batch/21
+- Merge commit 'e29edfecedd23a145cec1b595ad9e82394465414' into batch/21
+- Merge commit '28acee916200bcb3549043b395c0413ab2cc67eb' into batch/21
+- Merge the sum variant conversion fix into batch/21
+- Merge the literal slot and lost write fixes into batch/21
+- Revert "Merge the sum variant conversion fix into batch/21"
+
+This reverts commit e305be7743bc28b42a764471396d0f17656efe4a, reversing
+changes made to 7be154fa95c9db5b15ce79405bd015088f8b75a6.
+- Revert "Merge the map-held record copy into batch/21"
+
+This reverts commit 56b6042bb5377bef9bb713473d73a7a9d9ad75bb, reversing
+changes made to be0ddd3e8f783e61a22722e284258d8d34633a80.
+- Merge the sum field box leak fix into batch/21
+- Merge commit '0d1ca6c30667adae1668098da040de3496b87b60' into batch/22
+- Merge commit 'c000673eb' into perf/matrix-alias-tag
+- Merge perf/matrix-alias-tag into batch/22
+- Merge commit 'a07726f78c3ffa5802e748a50e0edfd29630fb93' into batch/22
+- Merge commit '16d20f972f24ff35c827dd837d3172ef164b3cd9' into batch/22
+- Merge commit 'ff109a63c9b4e6e67dd7103683f3989f526d1c13' into batch/22
+- Merge commit '354f4791938aab9264e4558605caa7dfda931b9b' into batch/22
+- Merge commit '6ed0e7848b778e48755a42b0d72f5cd8dbe22446' into batch/22
+- Merge the verifier sum spelling fix into batch/22
+- Merge commit '82b76403484a7898118f7c6282c3d0690e59242d' into batch/22
+- Merge commit '0ac5048d6c7471c08330345409bd7f67964eb76b' into batch/22
+- Merge commit '65907a6c1f560c142a810bac4d0ce5bddc5eb822' into fix/1263-recursive-name-shape
+- Merge commit 'd943ed646' into fix/1266-box
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge the recursive name shape fixes into batch/22
+- Merge perf/match-fields into batch/22
+- Merge commit 'dd40a21dcf70df2094c85ebd5b717010637d49cb' into batch/22
+- Merge commit 'cd6f3482e946c4ad3b64b2555dcf6553cf43ffef' into batch/22
+- Merge the sub-union binding fix into batch/22
+- Merge commit '6c693426b99e1c0e6119d697842eb055d891fdd4' into batch/22
+- Merge commit 'cb851fd655daf4d26ccee1f69ef436200e617375' into batch/22
+- Merge commit '354f4791938aab9264e4558605caa7dfda931b9b' into fix/fn-value-defaults
+
+# Conflicts:
+#	crates/lin-ir/src/lower/call.rs
+- Merge commit 'aed23797328360aba6e92a7c01f0c90ff014ce38' into fix/fn-value-defaults
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/narrowing.rs
+- Merge commit '01fb8b0ee7677c36906738bd25def34411675262' into batch/22
+- Merge commit 'ea5361afa12d883db97fff5568b9db2cc5ba2011' into batch/22
+- Merge perf/slice-in-place into batch/22
+- Merge commit 'c0f3fc0dee811e6f9d8248d65e7edbf9a238e784' into batch/22
+- Merge commit 'ea5361afa12d883db97fff5568b9db2cc5ba2011' into fix/1271
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge commit 'ffde7d9c58bb28b7bb57746ce4c041744af73bc1' into batch/22
+- Merge commit 'b1e118dd2b71542864e4f2cca5447bf8021c7966' into HEAD
+- Merge commit 'cd6f3482e' into perf/matrix-alias-tag
+- Merge commit '046a3e2f3d30a8390718b3f51fe2b8661f86343c' into HEAD
+- Merge fix/1208-tuple-record into batch/23
+- Merge commit '3fdb665d9cb67f84222d09cf5ffcf314a01099f9' into batch/23
+- Merge fix/batch23-exhaustive into batch/23
+- Merge fix/1293-recursive-compare into batch/23
+- Merge perf/borrowed-chain into batch/23
+- Merge fix/1298-tuple-list-copy into batch/23
+- Merge commit '8ce7b38bec0c8816d8f37888b3f3cf78b1b13213' into batch/23
+- Merge commit '5b2519857d49031db915eea4434c8944547fc5b8' into fix/same-spelled-out
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/checker.rs
+- Merge fix/same-spelled-out into batch/23
+- Merge commit 'd84fa67c5' into fix/1253-sum-field-on-23
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge fix/1307-recursive-shape into batch/23
+- Merge fix/1253-sum-field-on-23 into batch/23-without-1252
+- Merge commit 'ec90875f4' into fix/1303-wide-union
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/lost_writes.rs
+- Merge commit '9549f583e93ce128ea0a695d85efa0b99ce35314' into perf/1252-reexpansion
+- Merge commit '6c693426b99e1c0e6119d697842eb055d891fdd4' into perf/1252-reexpansion
+- Merge commit '7314ee021' into fix/1252-1272
+- Merge origin/batch/23 into fix/1252-1272
+- Merge commit '7ad61a8aaf481dcf5bfbc44bc589f352eccdb2a1' into batch/23
+- Merge fix/1253-sum-field-on-23 into batch/23
+- Merge commit '69f6bf87deb0a07f1e8546704b192f0ef041cb76' into batch/23
+- Merge commit 'e2bce0108665d23283ea18665d4811d0ad74f10a' into batch/23
+- Merge commit '9f0bbdbaa4fd14c58adfda8921465f7ebbce98a4' into fix/1290-literal-writes
+- Merge commit 'cc8e944421a255584aa5b683461c59b75a15b861' into batch/23
+- Merge fix/batch23-1308 into batch/23
+- Merge commit 'de08396e8956b8af6645e1a4220149a2be2f094a' into HEAD
+- Merge fix/1255-one-commit into batch/23
+- Merge fix/batch23-1305 into batch/23
+- Merge fix/recursive-store into batch/23
+- Merge commit '95d21b9bf2725b94c53db88f15b2a6619387efb3' into HEAD
+- Merge commit 'f5c33c74ca7d7b1bd43df00af8fadfdbe4c33ae1' into batch/23
+- Merge the batch without the one-spelling group, keeping the group with its representation rule
+- Merge commit '2b88dd6acb43f6804fa7bb3e4e39aef650daa55b' into batch/24
+- Merge fix/1300 into batch/24
+- Merge commit 'de05923f4' into batch/24
+- Merge commit '2f5f2e8a8' into batch/24
+- Merge commit 'a376c11f5' into batch/24
+- Merge commit '33ad50b1e' into perf/borrowed-chain-last
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge commit '142661034' into batch/24
+- Merge fix/1311 into batch/24
+- Merge commit '257ac2d89' into batch/24
+- Merge commit 'de08396e8' into fix/1320-union-order
+- Merge fix/1320 into batch/24
+- Merge fix/1306 into batch/24
+- Merge perf/window-storage into batch/24
+- Merge commit 'de05923f4' into fix/1298-argument-rule
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/arrays.rs
+- Merge commit 'ec90875f4' into fix/1298-argument-rule
+
+# Conflicts:
+#	crates/lin-check/src/checker/expr.rs
+#	crates/lin-ir/src/lower/coerce.rs
+#	crates/lin/tests/integration_topics/arrays.rs
+#	crates/lin/tests/integration_topics/rc_leaks.rs
+- Merge fix/1298 arguments into batch/24
+- Merge perf/borrowed-chains into batch/24
+- Merge commit '935c43175' into fix/1303-stage2
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/lost_writes.rs
+- Take the storage rule for recursive unions out again
+- Merge commit '58fc7f12a523c3a3d9a93036416a3e1be8a2df27' into fix/1303-stage2
+- Merge fix/1303 stage 1 into batch/25
+- Merge commit '58fc7f12a523c3a3d9a93036416a3e1be8a2df27' into batch/25
+- Merge commit '256a7fdccbef0de70a0563daa9a99ddf180919e8' into batch/25
+- Merge batch 24 into perf/stack-list-ops
+- Merge commit '6c98cbc1c38276ac9f760c0a1ff7998b5b4373a7' into batch/25
+- Merge commit '2b88dd6acb43f6804fa7bb3e4e39aef650daa55b' into fix/1326
+- Merge commit '935c43175' into fix/1326
+- Merge fix/1326 into batch/25
+- Merge commit '935c43175' into perf/borrowed-record-elem
+
+# Conflicts:
+#	crates/lin-ir/src/lower/packed_source.rs
+#	crates/lin/tests/integration_topics/arrays.rs
+#	crates/lin/tests/integration_topics/records.rs
+#	docs/PERFORMANCE.md
+- Merge commit '501f8129c01b7946fe6c32e6042209b46913b4e5' into perf/borrowed-record-elem
+- Merge commit '0b867989dcd283cbe0349c60c7169beaa3fb3655' into batch/25
+- Merge commit 'ef0de5ee6a714d7ce0dfeaea9f65538328e380ec' into batch/25
+- Merge batch/24 into fix/1313-on-23
+- Merge batch/25 into fix/1313-on-23
+- Merge commit '6c8e26ea040d81e3b6472b00087be846500574e3' into batch/25
+- Pop, removeAt, insertAt
+- Merge perf/stack-list-ops into feat/list-remove-insert
+- Merge batch/25 into feat/list-remove-insert
+- Merge batch/25 into feat/list-remove-insert
+- Merge commit '2dc4f511f' into batch/25
+- Merge batch/25 into fix/1235-fault-untraced
+- Merge fix/1235-fault-untraced into batch/25
+- Merge commit 'c558598deb16f5077812062322f26024aca30fd8' into batch/25
+- Merge commit 'aa4154cd4537e37a0232f15b1161754748a24df7' into perf/borrowed-chain-call
+- Merge commit '74f522c44' into batch/26
+- Merge commit 'bc017e03d70aa3e239638f80debb0969b331bcf6' into fix/1330-holders
+- Merge commit '79975e5f1' into fix/1330-holders
+- Merge commit '95c515224f9dcea711595103728a737a72ee1337' into batch/26
+- Merge commit '2b88dd6acb43f6804fa7bb3e4e39aef650daa55b' into fix/1265-narrow-hint
+- Merge commit '501f8129c01b7946fe6c32e6042209b46913b4e5' into fix/1265-narrow-hint
+- Merge batch/25 (bc017e03d) into fix/1265-narrow-hint
+- Merge commit 'aa4154cd4537e37a0232f15b1161754748a24df7' into fix/1265-narrow-hint
+- Merge fix/1265-narrow-hint into batch/26
+- Merge commit 'bc017e03d70aa3e239638f80debb0969b331bcf6' into fix/1328-frozen-fnval
+- Merge commit 'aa4154cd4537e37a0232f15b1161754748a24df7' into fix/1328-frozen-fnval
+- Merge commit 'f522e09747c08b07443c144213bc4f05f3550029' into batch/26
+- Merge commit '313f9e3daacfa0d4396b1eca68799c737deb4223' into batch/26
+- Merge master into perf/removal-bounds-elide
+- Merge commit 'a2c906ccc8e7e9f48aada872d1706ce29c1edf27' into batch/26
+- Merge fix/1329-phi-narrowed-capture into batch/26
+- Merge fix/1326-other-variant into batch/26
+- Merge commit 'aa4154cd4537e37a0232f15b1161754748a24df7' into fix/1336
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/lost_writes.rs
+- Merge commit '6c8f2739467f3d829c1bc03d5f7c96dda8548378' into batch/26
+- Merge commit 'ac095658cdcbc0eb24af10050d9c1c68a8d5fabc' into batch/26
+- Merge commit '3b9c82ccfdf6b6c32797e5b2e8d5809934bb4b10' into batch/26
+- Merge commit 'b9ffcf1c0c7113177074800a8e0d63f30933d992' into batch/26
+- Merge commit '808a40552d6c62661ce896f5fb744e57cf03f773' into batch/26
+- Merge fix/conform-cycle into batch/26
+- Merge commit 'bc017e03d' into fix/1322-literal-slot
+- Merge fix/1322-literal-slot into batch/26
+- Merge commit 'bc8c9a47d0fe46737820f73e230ae8dc0916910c' into fix/1330-storage
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/lost_writes.rs
+#	crates/lin/tests/integration_topics/sums.rs
+- Merge fix/1322-tuple-slot into batch/26
+- In-place list edits in the lists comparison (pop, removeAt, insertAt)
+- Merge bench/list-ends into batch/27
+- Merge perf/nested-counts into batch/27
+- Merge fix/1290-literal-union-writes into batch/27
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge fix/1352-null-receiver into batch/27
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge fix/trailing-operator into batch/27
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/checker.rs
+- Merge fix/1316-test-guard-pads into batch/27
+- Merge fix/literal-key-miss into batch/27
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge fix/1311-shared-conversion into batch/27
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge master into batch/27
+- Merge fix/batch27 into batch/27
+- Merge commit '45729fdb4c025524de6943994c4856eb4b725852' into fix/1330-storage
+- Merge fix/1330-storage into batch/28
+- Merge commit 'a2672afe3539ecf002ff013afd8453ef60342d7d' into fix/1323
+- Merge commit '45729fdb4c025524de6943994c4856eb4b725852' into fix/1323
+- Merge commit '472f5bbdc59bda8e42b4aed8e04d88eac14a3f46' into fix/1323
+- Merge fix/1357 into batch/28
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/lost_writes.rs
+- Merge perf/borrowed-map-read into batch/28
+- Merge perf/raptor-load into batch/28
+- Merge commit '45729fdb4c025524de6943994c4856eb4b725852' into perf/list-edits
+- Merge perf/list-edits into batch/28
+
+# Conflicts:
+#	docs/PERFORMANCE.md
+- Merge perf/string-reads into batch/28
+- Merge perf/append-inline into batch/28
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/strings.rs
+- Merge 538fa67d7 into batch/28
+- Merge perf/entries-tojson into batch/28
+
+# Conflicts:
+#	crates/lin-ir/src/rc_insert.rs
+#	crates/lin-runtime/src/string.rs
+#	crates/lin/tests/integration_topics/maps.rs
+#	crates/lin/tests/integration_topics/records.rs
+- Merge batch/27 into fix/1311-shared-conversion; forget a faulting store's copies as it unwinds
+- Merge fix/1311-shared-conversion into batch/27
+- Merge master into batch/28
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge perf/eq-sort into batch/28
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/arrays.rs
+#	crates/lin/tests/integration_topics/rc_leaks.rs
+#	crates/lin/tests/integration_topics/strings.rs
+#	docs/PERFORMANCE.md
+- Merge commit 'c00fadc278ec7e604866dcca6743510dbf82aec9' into perf/raptor-load
+- Merge perf/raptor-load into batch/28
+- Merge origin/master into fix/1361-chain-write
+- Merge fix/1311-shared-conversion into fix/1361-chain-write
+- Merge fix/1361-chain-write into batch/28
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge origin/master into fix/string-list-stamp
+- Merge fix/string-list-stamp into batch/28
+- Merge fix/args-musl into batch/28
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__csvparse__csvparse.txt
+#	benchmarks/ir-snapshots/compare__lists__lists.txt
+#	benchmarks/ir-snapshots/micro_generic_combinators.txt
+#	benchmarks/ir-snapshots/micro_map_entries.txt
+#	benchmarks/ir-snapshots/micro_sealed_array_passthrough.txt
+#	benchmarks/ir-snapshots/micro_string_index.txt
+#	crates/lin/tests/integration_topics/misc.rs
+- Merge fix/export-imported-name into batch/28
+- Merge commit 'aa4154cd4537e37a0232f15b1161754748a24df7' into fix/1266-1314
+- Merge commit '67b9183a3a03ac1cadaaa54bce53c4c859991f6a' into fix/1266-1314
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+#	crates/lin/tests/integration_topics/sums.rs
+- Merge commit '45729fdb4c025524de6943994c4856eb4b725852' into fix/1266-1314
+- Merge commit '40a5dff3b1746c2376b97a758a4be109aadccad3' into fix/1266-1314
+- Merge fix/1266-1314 into batch/28
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/records.rs
+- Merge fix/export-imported-name into batch/28
+- Merge fix/frozen-nested into batch/28
+- Merge commit '495ac5c1282ce48a034dc5733f478570b4d5a563' into fix/reduce-seed-ownership
+- Merge fix/reduce-seed-ownership into release/2.1.0-fixes
+- Merge fix/union-copy-warning into release/2.1.0-fixes
+- Merge fix/factory-crash into release/2.1.0-fixes
+- Merge perf/long-record-function into release/2.1.0-fixes
+- Merge fix/json-write-ring into release/2.1.0-fixes
+- Merge fix/stack-join-release into release/2.1.0-fixes
+- Merge fix/json-write-ring into release/2.1.0-fixes
+
+### Performance
+
+- **runtime**: Radix sort integer sortBy keys
+- **codegen**: Cap the SLP vectoriser at 128 bits
+- **ir**: Read record element fields in place instead of retaining the element
+- **stdlib**: Drop groupBy's per-row map retain and discarded result boxes
+- Vectorise position-of-minimum/maximum loops over integer arrays
+- Leave short scans on the loop and keep the search out of line
+- Unroll the minimum pass of the position search
+- Count range(a, b) sources of map, filter, some, every and find instead of building them
+- Store a scalar map result straight into its preallocated array
+- Give the range combinator benchmark enough work to measure
+- Read number lists directly in combinators
+- Run the remaining list combinators as direct loops
+- Fuse map read-then-write inside functions
+- Append to a uniquely owned string in place
+- Follow string appends through joins and tail calls
+- Skip appends that cannot happen; tests, micro benchmark and docs
+- Append only to variables and accumulators; snapshot the append benchmark
+- Find the fields of a large parsed object through a hashed index
+- Keep the small-record field search inline
+- Pad strings in one allocation
+- Sort with loops so elements are read unboxed
+- Append in place to map entries and nullable string variables
+- Append to strings held in a top-level record or map
+- Add padding and string sort micro benchmarks and catalogue rows
+- Look a record up once when a map entry is read twice
+- Check a chain over a value that may be a stream in linear time
+- Decode JSON files straight into typed records, match strings without a box, keep compiled patterns
+- Carry record and array reduce accumulators unboxed and count range sources
+- Walk zip's two lists directly when map, reduce or for consume the pairs
+- Sort records under a literal comparator by position
+- Unroll small constant-trip range loop nests
+- Keep range loops that build values looped
+- Document the list-pattern techniques
+- Specialise functions for capturing lambdas and unroll small self recursion
+- Keep destination-passing entries and lifted lambdas intact under specialisation
+- Copy list ranges and reversals in bulk, read tagged elements inline, fold sum/product into their chain
+- Extend a spread literal's dying accumulator in place
+- Extend append, concat and map-entry lists in place too
+- Keep the element kind when a number list is appended to a mixed one
+- Compare a packed array's descriptor inline before asking whether it holds the target
+- **time**: Write and read dates without temporary allocations
+- **stream**: Take lines and blocks from a buffer by cursor, not by draining its front
+- **datetime**: Read canonical ISO text in place in parseIso
+- Cap the compiled size the pattern caches keep
+- Order only what is read after sortBy
+- Make indexing and length of non-ASCII strings cheap, and format integers in place
+- Leave the inline string length to the string search change
+- Keep the short and ASCII string paths out of the cursor's stack frame
+- Keep the substring cursor path out of line
+- Merge positions for any sort comparator
+- Write CSV into one buffer
+- Prefetch records ahead in record-list walks
+- Record branch-free filtering as a measured negative
+- Prefetch only in walks of long record lists that hold one list
+- Correct the branch-free filter measurements
+- Compile toString of a number, boolean or string like its interpolation
+- Fuse map/filter stages into a reduce with any accumulator
+- End a fused chain in length, min, max, some, every, find and while
+- Feed a written-out flatMap list to the next step without building it
+- Leave min and max unfused; record the fold and flatMap results
+- Keep float folds out of loops that skip elements
+- Skip walking a list stamped as holding only strings
+- Serialise JSON without intermediates
+- Keep a record packed in a union with Error
+- Keep a record packed in a union with Error
+- Copy a record that could pass is Error into a union with Error
+- Decode maps, sum types and unions in one pass
+- Splice a literal filter predicate over record lists and lists holding them
+- Keep a find's tag test from reaching later loops over the same number list
+- Test a number list a block at a time in some, every and find
+- Reuse one window when map only reads what sliding or chunk hands it
+- Read a record by a computed key without building a map of it
+- Build concat and reverse of take, drop and slice as one list
+- Share one string searcher and size join in two passes
+- Compare two dates by their fields
+- Append one string to another without measuring interpolation parts
+- Search a number list a block at a time in indexOf
+- Read a map entry's scalar or string key and value without boxing them
+- Take no reference to a list element a string test only reads
+- Compare two string sort keys without ranking their kinds
+- Wake race, parallel and timeout when a promise settles instead of polling
+- Run async thunks on reused threads
+- Block every signal on a parked thread, and give a reused one its caller's mask
+- Cheaper lines and callbacks on lazy streams
+- Sort a String list by position in the compiler, and compare two strings once
+- Update the IR snapshot for the compiler's string sort
+- Scan short strings in place for one-byte needles too
+- Compare characters without building strings, step non-ASCII text, borrow regex subjects
+- Update the micro_string_index IR snapshot
+- Rewrite a chain over zip to one over the positions of its lists
+- Fuse every chain over zip, and zipWith, without building pairs
+- Keep tail calls and argument order when rewriting a chain over zip
+- Build a regex Match with one pass over its fields and one copy of the matched text
+- Test string prefixes and suffixes in line
+- Inline the cursor step of non-ASCII string indexing
+- Fuse a record filter into a chain
+- Read record lists directly in a chain over zip
+- Decide object patterns on a sum by its tag
+- Compare integer, Boolean and String sort keys in place
+- Answer unequal strings before calling the string compare
+- Walk entries(m) without pairs, and sort by a difference comparator as a key sort
+- Build the record a spread of records writes
+- Convert a spread-built record as a whole where a field needs it
+- Convert a spread-built record as a whole where a field needs it
+- Find over records reads in place, and flatMap over part of a list builds no list
+- Keep the long-string searchers out of the short one-byte search
+- Store map(..).fromEntries() entries from the callback, without building pairs
+- Inline a lambda applied where it is written, typing its parameters from the arguments
+- Compare a union with a scalar or string member without boxing it
+- FindIndex and findLastIndex with a literal predicate walk in the caller
+- Benchmark and snapshot the map-building and search loops
+- Benchmark and snapshot the map-building and search loops
+- Type an applied lambda's arguments once
+- Unique hashes and compares values instead of building a key string for each
+- MinBy and maxBy over records read each record in place
+- A take, drop or slice that is only read is a view of its source
+- Join reads a slice view; test views of sources that change, are captured or die
+- Update the lists IR snapshot after merging batch 17
+- Skip a typed record's fields when a map's values cannot hold a container (#1208)
+- Narrow a tested value in place when nothing needs copying (#1208)
+- Read a union list element into stack storage when its box does not escape
+- Read a record element of a union list into stack storage too
+- Return a stack-read list element in registers
+- Release a stack-read element only when it holds a payload
+- Loops over a map's union values read the map as they go, without a list or a box per value
+- Tuple elements of a union type are read into stack storage
+- A once-only initialiser storing what it defines is not a reassignment
+- Keys() and string values() loops walk the map, and at() is a plain read
+- A typed closure entry for any signature a direct call can pass, not only scalars, strings and packed records
+- A type test on a nullable record or sum no longer boxes it
+- Walk the source for a step over chunk or sliding
+- An integer literal type is passed to the typed closure entry as its storage type
+- Read a union field of a record in a list from its slot instead of copying the record
+- Store into a Boolean[] inline
+- Emit number casts as instructions
+- Fill a tagged list in one runtime pass
+- Stop recomputing the sealed-record and sum-type predicates on recursive types
+- A default for a field of a possibly absent record branches on the record
+- A slot of a tagged list is known not to be null
+- A value boxed into a join stays on the stack
+- A list read from a field, list or map holds no reference across a write into itself
+- Look a string key up without a second call
+- Read a character of an ASCII string inline
+- Replace in a string without copying it twice when nothing matches
+- Walk a map's values without a list whatever their type
+- Sort text keys by their bytes, not through the tagged comparator
+- Is one variant of a sum that may be null reads the tag off the node
+- An element read takes no reference while nothing can write its list
+- Read a row's pointer from a list of lists once outside the loop that writes its elements
+- The map statistics check is inline
+- A number cast does not end a borrowed read
+- Read and write canonical ISO 8601 times without the general parser
+- Trim ASCII whitespace by byte
+- Remove imported functions nothing reaches before the IR passes and code generation
+- Cheaper whole-type keys for the sum-discriminant memo and the immutability analysis
+- Compare literal fields of a typed record where they are, without boxing it
+- Stop copying the type environment and function bodies to read them
+- Compare literal fields of a typed record where they are, without boxing it
+- Cut a list in place with take, drop and slice when nothing else can see it
+- Keep the element release of a dropped list inline
+- Record a compared descriptor pair only when there is a nested one to follow
+- Remember the last descriptor pair that compared equal
+- Borrow the records a chain of field reads passes through
+- Take records whose union fields differ only in spelling for one layout
+- Take records whose union fields differ only in spelling for one layout
+- **runtime**: Short paths for a push with room and for a pop
+- Borrow the last value of a chain of field reads when nothing keeps it
+- Replace in a short string without setting up a searcher
+- Test a number list once for a step over its windows
+- Keep a chain's value borrowed while only reads and scalar writes follow it
+- Only views stay unpinned across a scalar store
+- **runtime**: Cut elements from the front of a list without moving the rest
+- **runtime**: Keep a list's front count in the upper half of its stride word
+- Test a number list once for a step over its windows
+- Borrow each record in a step over a record list that writes no list
+- Mark borrowed records on their list, so every ownership pass sees the read; leave field-only callbacks to the in-place read
+- Continue a deep walk when the stack runs low, without counting levels
+- Keep devirtualising callbacks that only read a narrower record
+- A callback that only reads its converted record needs no mark
+- Keep a chain read borrowed past calls and reads that release nothing
+- Bound release depth by the stack address, not a counter
+- Do not build an unread result, and move an element read then removed out of its list
+- Store a number of the shape's own type without checking it
+- Write through a nullable map variable without copying its box
+- Borrow the value read through a nullable map
+- Take the map before the key in a read through a nullable map
+- Parse streamed CSV records in place
+- Specialise private generic helpers of stdlib modules (#1359)
+- Shift scalar slots, not bytes, when inserting into a list (#1359)
+- **runtime**: Search short texts without building a memmem searcher
+- **ir**: Test a string once for a range loop that reads it by index
+- Append to a string in generated code when it has room
+- Guard no walk of a container that holds none
+- Walk a map's entries reading only the parts used, and do so for entries(m, f)
+- Borrow the strings a map walk reads
+- Write toJson fields from their slots and quote short strings in one pass
+- A store that converts nothing pays only a test for the shared-copy table (#1311)
+- Guard the record field store without a closure
+- Branch on each answer of an inline string comparison
+- Copy a scalar sort's input in bulk
+- Fill a dropped CSV row map again for the next row
+- Pack a recursive record with an optional list or map field
+- **ir**: Gather a function's alias facts once when eliding RC
+
+### Refactor
+
+- One coerce for a nullable sum receiver's node
 ## [2.0.3](https://github.com/Lin-Language/Lin/compare/v2.0.2...v2.0.3) - 2026-12-21
 
 ### What can break when upgrading from 2.0.2
