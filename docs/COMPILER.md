@@ -648,6 +648,30 @@ Three tools exist to catch the representation/ownership bug class (a value chang
 - **Full-IR comparison** (`scripts/ir_compare.py BASE_LIN NEW_LIN`). The gate for refactor stages ("byte-identical LLVM IR on the benchmark corpus"): builds every benchmark with both binaries, with and without `LIN_NO_OPT`, and compares the complete IR. It canonicalises definition order (two builds with the same binary already differ in the order of globals and functions) and, unless `--strict-names` is given, the module tags and content hashes that declaration identity (§ Declaration identity) embeds in descriptor/projector symbol names.
 - **Benchmark IR snapshot gate** (`scripts/ir_snapshot.py`, snapshots in `benchmarks/ir-snapshots/`). Per benchmark function, the number of `@lin_*` runtime call sites at `LIN_NO_OPT=1`. `--check` (CI) fails when a count rises; `--update` rewrites the snapshots in the PR that changes them. This catches boxing/allocation/RC/hash-lookup regressions that timing noise on a shared machine hides.
 
+## Build cache
+
+`lin build`, `lin run` and `lin test` keep each linked binary in `.lin-cache/build/` beside the source and, when nothing it was made from has changed, copy it out instead of building (`lin-compile/src/build_cache.rs`). It changes no generated code, and it gains nothing after an edit.
+
+The entry is found by a key over:
+
+- the compiler: its build fingerprint (which covers the embedded stdlib) and the size and modification time of the `lin` executable;
+- the source path as given and as resolved, the working directory, and whether the build optimises;
+- the `LIN_*` variables that only choose what is built (`KEYED_VARS`), and the linker's own variables such as `PATH`;
+- the runtime archives, the bundled toolchain's files and the system `cc`, `clang` and `ld`, by size and modification time;
+- the host CPU name and features.
+
+The entry then records every source file read, by the path each import was written as, the file that led to, and a hash of its content; all must be unchanged. The output path is not part of the key: it does not change the bytes of the binary, and `lin run` and `lin test` use a new one each time. The output is always written again, as a copy renamed into place, so a binary that was since changed or deleted is replaced.
+
+A build is never reused or kept when doubt is possible: any other `LIN_*` variable (they ask for reports, verifiers or different passes), `--debug`, `--emit-ir`, coverage, PGO, a program with `import foreign` libraries, or a build that printed a warning. A damaged or missing entry is a normal build. Each folder holds 200 MB at most, oldest out.
+
+`LIN_BUILD_CACHE=0` turns it off and `LIN_BUILD_CACHE=trace` says on stderr whether a build was reused. The integration tests run with it off.
+
+### Where the time of a full build goes
+
+Measured with a release compiler (2026-12-24), hello world, `examples/report`, the interp and RAPTOR benchmarks: LLVM O2 is 33-39% of the compiler's own instructions for the last three and machine code emission 31-43%; parsing, checking, lowering and the LinIR passes make up the rest. GNU ld adds about 1.2G instructions to every build, which is nearly all of a hello world's; the bundled lld does not.
+
+Emitting machine code from several threads (splitting the optimised module) was estimated at about 30% of RAPTOR's wall time, 20-25% of report's and interp's and nothing for hello world, bounded by the largest functions. Not built: it is much work and would have to be shown to leave the layout and the benchmarks as they are.
+
 ## Runtime flavours: plain and shared-refcount (#673)
 
 `crates/lin-runtime-shared` compiles the same sources as `crates/lin-runtime` (its `[lib] path` points at them) with the `shared-rc` feature, producing `liblin_runtime_shared.a`. The feature adds atomic reference counts for values reachable from module globals (refcount word `0xC000_0000 | count`), the store hooks that promote a value stored into such a container, and the out-of-line `lin_rc_shared_retain` / `lin_sealed_shared_release` / `lin_sumnode_shared_release` / `lin_enable_store_sealing` / `lin_seal_stored` entry points. Without the feature the runtime keeps the original single immortal test in every retain and release.

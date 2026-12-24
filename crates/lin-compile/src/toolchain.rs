@@ -72,7 +72,7 @@ pub fn run_embedded_lld(args: &[String]) -> i32 {
 }
 
 /// Files that must be present in `<toolchain>/sysroot`.
-const REQUIRED_SYSROOT_FILES: &[&str] = &[
+pub(crate) const REQUIRED_SYSROOT_FILES: &[&str] = &[
     "crt1.o",
     "crti.o",
     "crtn.o",

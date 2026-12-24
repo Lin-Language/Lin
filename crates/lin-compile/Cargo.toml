@@ -15,6 +15,7 @@ lin-ir = { path = "../lin-ir" }
 lin-runtime = { path = "../lin-runtime" }
 inkwell = { version = "0.9", features = ["llvm22-1"] }
 bincode = { workspace = true }
+serde = { workspace = true }
 sha2 = { workspace = true }
 
 [features]
