@@ -450,6 +450,147 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Stamp `val`, a `ty` entering a `slot` that is dynamic, which no conversion wraps: a later store
+    /// through the slot is checked against what `ty` declares.
+    fn stamp_entering(&mut self, val: Option<BasicValueEnum<'ctx>>, ty: Option<&Type>, slot: &Type) {
+        let (Some(val), Some(ty)) = (val, ty) else { return };
+        if val.is_pointer_value() && Self::is_union_type(slot) && !Self::is_union_type(ty) && Self::takes_a_shape(ty) {
+            let boxed = self.build_tagged_val_alloca(&val, ty);
+            self.stamp(boxed.into(), ty);
+        }
+    }
+
+    /// Stamp the fields of `val`, a record held as a map whose entries are about to be copied into
+    /// dynamic ones.
+    fn stamp_spread_record(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) {
+        let Type::Object { fields, .. } = ty else { return };
+        if !val.is_pointer_value() || Self::sealed_fields(ty).is_some() || !fields.values().any(Self::takes_a_shape) {
+            return;
+        }
+        let id = Self::type_identity(ty);
+        let name = format!("__shape_spread_{id:x}");
+        let shape = match self.module.get_global(&name) {
+            Some(global) => global.as_pointer_value(),
+            None => {
+                let slots = self.slot_table(fields.iter().map(|(k, t)| (Some(k.as_str()), t)));
+                let i32_ty = self.context.i32_type();
+                let null = self.context.ptr_type(AddressSpace::default()).const_null();
+                let value = self.context.const_struct(
+                    &[
+                        i32_ty.const_int(u64::from(bits::OBJECT), false).into(),
+                        i32_ty.const_zero().into(),
+                        null.into(),
+                        null.into(),
+                        null.into(),
+                        self.context.i64_type().const_int(id, false).into(),
+                        slots.into(),
+                        null.into(),
+                        null.into(),
+                    ],
+                    false,
+                );
+                let global = self.module.add_global(value.get_type(), None, &name);
+                global.set_initializer(&value);
+                global.set_constant(true);
+                global.set_alignment(8);
+                global.as_pointer_value()
+            }
+        };
+        let boxed = self.build_tagged_val_alloca(&val, ty);
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let stamp = self.get_or_declare_fn(
+            "lin_shape_stamp",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+        );
+        self.builder.call(stamp, &[boxed.into(), shape.into()], "");
+    }
+
+    /// [`Self::stamp_entering`] for every value `inst` writes into a field, entry or element. A list
+    /// or map built only to be stored there (`fresh`) has no other holder and takes the slot's type.
+    pub(crate) fn stamp_dynamic_stores(
+        &mut self,
+        inst: &lin_ir::ir::Instruction,
+        fresh: &FreshContainers,
+        temp_types: &std::collections::HashMap<lin_ir::ir::Temp, Type>,
+        temp_map: &std::collections::HashMap<lin_ir::ir::Temp, BasicValueEnum<'ctx>>,
+    ) {
+        use lin_ir::ir::Instruction;
+        let dynamic = Type::TypeVar(u32::MAX);
+        let slot_of = |container: &Type, field: Option<&str>| match container {
+            Type::Map { value, .. } => (**value).clone(),
+            Type::Array(element) => (**element).clone(),
+            // A record that could be packed and is not was written for an `AnyVal`.
+            Type::Object { sealed: true, fields, .. } => {
+                field.and_then(|f| fields.get(f)).cloned().unwrap_or_else(|| dynamic.clone())
+            }
+            _ => dynamic.clone(),
+        };
+        let stored: Vec<(lin_ir::ir::Temp, Type)> = match inst {
+            Instruction::MakeObject { fields, spreads, computed_fields, ty, .. } => {
+                if let Type::Map { value, .. } = ty {
+                    if Self::is_union_type(value) {
+                        for source in spreads {
+                            let (Some(val), Some(source_ty)) = (temp_map.get(source), temp_types.get(source)) else { continue };
+                            self.stamp_entering(Some(*val), Some(source_ty), &dynamic);
+                            self.stamp_spread_record(*val, source_ty);
+                        }
+                    }
+                }
+                fields
+                    .iter()
+                    .map(|(name, t)| (*t, slot_of(ty, Some(name))))
+                    .chain(computed_fields.iter().map(|(_, t)| (*t, slot_of(ty, None))))
+                    .collect()
+            }
+            Instruction::MakeArray { elements, spreads, elem_ty, .. } => {
+                // A spread copies the elements out of its source, so the source is stamped whole.
+                if Self::is_union_type(elem_ty) {
+                    for (_, source) in spreads {
+                        // A source built here gives away only what it holds that others hold too.
+                        let shared = fresh.get(source).map_or(std::slice::from_ref(source), Vec::as_slice);
+                        for t in shared.iter().filter(|t| !fresh.contains_key(t)) {
+                            self.stamp_entering(temp_map.get(t).copied(), temp_types.get(t), &dynamic);
+                        }
+                    }
+                }
+                elements.iter().map(|t| (*t, elem_ty.clone())).collect()
+            }
+            Instruction::IndexSet { value, obj_ty, .. } => vec![(*value, slot_of(obj_ty, None))],
+            Instruction::FieldSet { field, value, obj_ty, .. } => vec![(*value, slot_of(obj_ty, Some(field)))],
+            _ => return,
+        };
+        for (temp, slot) in stored.into_iter().filter(|(t, _)| !fresh.contains_key(t)) {
+            self.stamp_entering(temp_map.get(&temp).copied(), temp_types.get(&temp), &slot);
+        }
+    }
+
+    /// The lists and maps `func` builds and uses once.
+    pub(crate) fn fresh_containers(func: &lin_ir::ir::LinFunction) -> FreshContainers {
+        use lin_ir::ir::Instruction;
+        let mut uses: std::collections::HashMap<lin_ir::ir::Temp, u32> = std::collections::HashMap::new();
+        for block in &func.blocks {
+            for inst in &block.instructions {
+                if !matches!(inst, Instruction::Release { .. } | Instruction::Retain { .. }) {
+                    for used in lin_ir::liveness::instr_use_def(inst).0 {
+                        *uses.entry(used).or_default() += 1;
+                    }
+                }
+            }
+            for used in lin_ir::liveness::terminator_uses(&block.terminator) {
+                *uses.entry(used).or_default() += 1;
+            }
+        }
+        func.blocks
+            .iter()
+            .flat_map(|b| &b.instructions)
+            .filter_map(|inst| match inst {
+                Instruction::MakeArray { dst, elements, .. } => (uses.get(dst) == Some(&1)).then(|| (*dst, elements.clone())),
+                Instruction::MakeObject { dst, .. } => (uses.get(dst) == Some(&1)).then(|| (*dst, Vec::new())),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Stamp on `boxed`, a `ty` becoming an `AnyVal`, the type a record held as a map is declared as.
     pub(crate) fn emit_record_stamp(&mut self, boxed: BasicValueEnum<'ctx>, ty: &Type) {
         let body = match ty {
@@ -475,6 +616,9 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(stamp, &[boxed.into(), shape.into()], "");
     }
 }
+
+/// Each list or map built to be used once, with a list's elements.
+pub(crate) type FreshContainers = std::collections::HashMap<lin_ir::ir::Temp, Vec<lin_ir::ir::Temp>>;
 
 /// A type as a finite graph: an alias is its body, and a union's members are its node's children.
 #[derive(Default)]
