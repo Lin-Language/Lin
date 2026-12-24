@@ -41,6 +41,10 @@ pub(crate) fn version_over_packed_source(
         },
     };
     let base = base.clone();
+    // A window of an enclosing step is read out of its source, not out of a list of its own.
+    if matches!(&base, TypedExpr::LocalGet { slot, .. } if builder.windows.contains_key(slot)) {
+        return None;
+    }
     let Type::Array(elem) = base.ty() else { return None };
     FlatElemKind::from_type(&elem)?;
     // A source this rewrite has already named keeps the read chosen for it.

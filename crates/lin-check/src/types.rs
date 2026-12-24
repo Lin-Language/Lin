@@ -1715,6 +1715,18 @@ impl Type {
         true
     }
 
+    /// Record an expansion of the recursive alias `name`, so that `Named(name)` can be unfolded.
+    pub fn register_alias_body(name: &str, ty: &Type) {
+        ALIAS_BODIES.with(|m| {
+            m.borrow_mut().entry(name.to_string()).or_insert_with(|| ty.clone());
+        });
+    }
+
+    /// An expansion of the recursive alias `name`.
+    pub fn alias_body(name: &str) -> Option<Type> {
+        ALIAS_BODIES.with(|m| m.borrow().get(name).cloned())
+    }
+
     fn insert_sum_alias(name: &str, tags: Vec<String>, ty: Type) {
         bump_alias_generation();
         SUM_ALIASES.with(|m| {
@@ -1908,6 +1920,10 @@ impl Type {
             }
         }
         for (n, ty) in entries {
+            if let Some(alias) = n.strip_prefix(ALIAS_BODY_PREFIX) {
+                Type::register_alias_body(alias, ty);
+                continue;
+            }
             if let Some(un) = n.strip_prefix(UNION_ALIAS_PREFIX) {
                 Type::register_union_alias(un, ty);
                 continue;
@@ -1951,6 +1967,7 @@ impl Type {
         bump_alias_generation();
         SUM_ALIASES.with(|m| m.borrow_mut().clear());
         UNION_ALIASES.with(|m| m.borrow_mut().clear());
+        ALIAS_BODIES.with(|m| m.borrow_mut().clear());
         RECORD_ALIASES.with(|m| m.borrow_mut().clear());
         OPAQUE_IDS.with(|m| m.borrow_mut().clear());
     }
@@ -2036,6 +2053,7 @@ thread_local! {
         RefCell::new(std::collections::HashMap::new());
     /// Names of aliases whose expansion is a multi-variant UNION (an eligible sum or not): a
     /// `Named(n) | Null` slot over one of them is a union, never a raw sealed-record pointer (#224).
+    static ALIAS_BODIES: RefCell<std::collections::HashMap<String, Type>> = RefCell::new(Default::default());
     static UNION_ALIASES: RefCell<std::collections::HashMap<String, Vec<Type>>> =
         RefCell::new(std::collections::HashMap::new());
     /// Resolved non-generic SEALED RECORD aliases (PERFORMANCE.md § Nullable record fields in sums): the sum gate admits a variant field
@@ -2046,6 +2064,8 @@ thread_local! {
 
 /// Prefix marking a `TypedModule.sum_aliases` entry that records a union alias (no sum gate).
 pub const UNION_ALIAS_PREFIX: &str = "union:";
+/// Marks a `TypedModule.sum_aliases` entry that is an alias body.
+pub(crate) const ALIAS_BODY_PREFIX: &str = "body:";
 
 impl Type {
     /// Whether this type must be parenthesised as the operand of a postfix `[]` when displayed:

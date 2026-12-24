@@ -11,7 +11,10 @@ use crate::array::{
 };
 use crate::decode::{number_tag, unwrap_node, Desc, KIND_ARRAY, KIND_FIXED, KIND_MAP, KIND_OBJECT, KIND_UNION};
 use crate::map::LinMap;
-use lin_common::tags::{NKIND_ARRAY, NKIND_MAP, NKIND_SEALED, NKIND_TAGGED};
+use lin_common::tags::{
+    NKIND_ARRAY, NKIND_INT16, NKIND_INT32, NKIND_INT64, NKIND_INT8, NKIND_MAP, NKIND_SEALED, NKIND_TAGGED, NKIND_UINT16,
+    NKIND_UINT32, NKIND_UINT64, NKIND_UINT8,
+};
 use lin_common::shape::{self as shape_bits, Shape};
 use crate::string::LinString;
 use crate::tagged::*;
@@ -257,6 +260,9 @@ pub(crate) unsafe fn view_layout<const TESTED: bool>(value: *const TaggedVal, la
             None
         }
         LIST if tag == TAG_ARRAY && payload != 0 => view_list(payload as *mut LinArray, |_| parts[0].layout, depth, by_layout::<TESTED>),
+        // A tuple a test still sees stamped was declared as the very type tested: a wider one has
+        // already been replaced by a copy.
+        TUPLE if TESTED && tag == TAG_ARRAY && payload != 0 && !crate::shape::list_shape(payload as *const LinArray).is_null() => None,
         TUPLE if tag == TAG_ARRAY && payload != 0 => {
             let part = |i: usize| parts.get(i).map_or(std::ptr::null(), |c| c.layout);
             view_list(payload as *mut LinArray, part, depth, by_layout::<TESTED>)
@@ -318,11 +324,11 @@ unsafe fn within(of: *const Shape, target: *const Shape, depth: u32) -> bool {
     if target.is_null() || same_type(of, target) {
         return true;
     }
-    if of.is_null() || (*target).accepts & shape_bits::UNDESCRIBED != 0 || depth > 32 {
+    if of.is_null() || (*target).accepts & (shape_bits::UNDESCRIBED | shape_bits::LITERAL) != 0 || depth > 32 {
         return false;
     }
     let (of, target) = (&*of, &*target);
-    of.accepts & !target.accepts == 0
+    of.accepts & !(target.accepts | shape_bits::LITERAL) == 0
         && (of.accepts & shape_bits::NUMBER == 0 || target.number == 0 || of.number == target.number)
         && (of.accepts & shape_bits::LIST == 0 || within(of.list, target.list, depth + 1))
         && (of.accepts & shape_bits::OBJECT == 0
@@ -354,7 +360,8 @@ pub(crate) unsafe fn record_within(of: *const u8, target: *const u8, depth: u32)
         let Some((_, _, have)) = rows(of).find(|row| row.0 == name) else { return false };
         match kind {
             NKIND_ARRAY | NKIND_MAP | NKIND_TAGGED => within(have as *const Shape, want as *const Shape, depth + 1),
-            NKIND_SEALED => record_within(have, want, depth + 1),
+            // A pair already being compared is taken to hold.
+            NKIND_SEALED => (have == of && want == target) || record_within(have, want, depth + 1),
             _ => true,
         }
     })
@@ -405,8 +412,8 @@ unsafe fn copy_list(arr: *mut LinArray, element: impl Fn(*const TaggedVal) -> Op
 }
 
 /// An owned box holding the tuple `value` itself where it was declared as the very type of `target`,
-/// and otherwise a copy of it that the declared owner's later writes do not reach. `value` is
-/// borrowed.
+/// and otherwise a read-only copy of it that the declared owner's later writes do not reach. A
+/// tuple of numbers stored as a buffer is rebuilt instead, and stays writable. `value` is borrowed.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *const Shape) -> *mut u8 {
     let held = value as *const TaggedVal;
@@ -416,9 +423,79 @@ pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *con
     if same_type(crate::shape::list_shape((*held).payload as *const LinArray), (*target).list) {
         return lin_tagged_clone(value);
     }
-    let copy = crate::transfer::transfer_clone_value(&*held);
-    crate::shape::clear_shapes(&copy, 0);
-    alloc_tagged(copy.tag, copy.payload)
+    copy_containers(held, 0).unwrap_or_else(|| {
+        let copy = crate::transfer::transfer_clone_value(&*held);
+        crate::shape::clear_shapes(&copy, 0);
+        alloc_tagged(copy.tag, copy.payload)
+    })
+}
+
+/// An owned box holding the list `value` itself where the element shape it was stamped with fits
+/// `target`, or it has none, and otherwise a read-only copy. A list of records fits only the layout
+/// it is stored in. Only a copy walks the list. `value` is borrowed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_convert(value: *const u8, target: *const Shape) -> *mut u8 {
+    let held = value as *const TaggedVal;
+    if held.is_null() || target.is_null() || (*held).tag != TAG_ARRAY || (*held).payload == 0 || (*target).list.is_null() {
+        return lin_tagged_clone(value);
+    }
+    let arr = (*held).payload as *mut LinArray;
+    let element = (*target).list;
+    let fits = match (*arr).elem_tag {
+        0xFF => {
+            let of = crate::shape::list_shape(arr);
+            of.is_null() || within(of, element, 0)
+        }
+        // A list of records states what they were declared in its descriptor.
+        SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG => {
+            let of = (*arr).elem_named_desc;
+            let target = (*element).record;
+            of.is_null()
+                || target.is_null()
+                || crate::sealed::lin_named_desc_same(of, target) != 0 && !declared_wider(of, target, 0)
+        }
+        _ => true,
+    };
+    if fits {
+        return lin_tagged_clone(value);
+    }
+    if matches!((*arr).elem_tag, SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) {
+        let record = (*element).record;
+        return copy_list(arr, |v| unsafe {
+            let copy = copy_containers(v, 1);
+            if let Some(copy) = copy {
+                whole_floats(&*(copy as *const TaggedVal), record, 0);
+            }
+            copy
+        });
+    }
+    copy_list(arr, |v| unsafe { narrow_containers(v, element, 1) })
+}
+
+/// Make every whole float of `value`, a copy of a record held as a map, an integer where the record
+/// `desc` has an integer field, as a conversion to it does.
+unsafe fn whole_floats(value: &TaggedVal, desc: *const u8, depth: u32) {
+    if value.tag != TAG_MAP || desc.is_null() || depth > MAX_DEPTH {
+        return;
+    }
+    let map = value.payload as *mut LinMap;
+    crate::sealed::record_walk_fields(desc, |name, _, nkind, nested| {
+        let key = crate::sealed::field_name_key(name);
+        let found = crate::map::lin_map_get(map, key);
+        if found.is_null() {
+            return;
+        }
+        let field = std::ptr::read(found);
+        if nkind == NKIND_SEALED {
+            whole_floats(&field, nested, depth + 1);
+        } else if matches!(field.tag, TAG_FLOAT32 | TAG_FLOAT64)
+            && matches!(nkind, NKIND_INT8 | NKIND_INT16 | NKIND_INT32 | NKIND_INT64 | NKIND_UINT8 | NKIND_UINT16 | NKIND_UINT32 | NKIND_UINT64)
+        {
+            if let Ok(Some(number)) = crate::shape::conform_field(nkind, nested, &field) {
+                crate::map::map_store(map, key, &number.0);
+            }
+        }
+    });
 }
 
 /// A read-only copy of every list, map and record in `value`, for where no shape can prove they may be
@@ -455,6 +532,13 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
         if target_shape.accepts & shape_bits::OPAQUE != 0 {
             // A tuple declared as this very type holds nothing wider.
             if held.tag == TAG_ARRAY && same_type(crate::shape::list_shape(held.payload as *const LinArray), target_shape.list) {
+                return None;
+            }
+            // A record held as a map stays shared when it was declared as this very type.
+            if held.tag == TAG_MAP
+                && (*target_shape).id != 0
+                && crate::shape::declared_record(held.payload as *const LinMap) == (*target_shape).id
+            {
                 return None;
             }
             return copy_containers(value, depth);
@@ -533,6 +617,9 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
 /// Whether the record described by `of` declares a field to hold more than `target` allows. A
 /// parsed record declares nothing.
 unsafe fn declared_wider(of: *const u8, target: *const u8, depth: u32) -> bool {
+    if of == target {
+        return false;
+    }
     depth > 32
         || rows(target).any(|(name, kind, want)| {
             let Some((_, held, have)) = rows(of).find(|row| row.0 == name) else { return false };
@@ -542,7 +629,7 @@ unsafe fn declared_wider(of: *const u8, target: *const u8, depth: u32) -> bool {
                     _ => true,
                 },
                 NKIND_SEALED if kind == NKIND_SEALED && !have.is_null() && !want.is_null() => {
-                    declared_wider(have, want, depth + 1)
+                    (have != of || want != target) && declared_wider(have, want, depth + 1)
                 }
                 _ => false,
             }

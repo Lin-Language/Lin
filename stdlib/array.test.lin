@@ -1168,6 +1168,12 @@ val s = suite("std/array", [
     ]
   ),
 
+  test("chunk of the largest size is the whole array", () =>
+    return [
+      expect([1, 2, 3].chunk(2147483647).toString()).toBe("[[1, 2, 3]]")
+    ]
+  ),
+
   test("chunk whole array in one piece", () =>
     val result = [1, 2, 3].chunk(3)
     return [

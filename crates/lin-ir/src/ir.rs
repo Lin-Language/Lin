@@ -85,6 +85,8 @@ pub enum Intrinsic {
     ArrayIsRecords,
     /// `(arr, start, end) -> T[]`: a fresh list of `arr[start..end]`, bounds clamped, sharing the elements.
     ListCopy,
+    /// The overlapping windows of width `args[1]` (at least 1) of the list `args[0]`, each a copy.
+    ListWindows,
     /// `(arr) -> T[]`: a fresh list of `arr`'s elements last to first.
     ListReversed,
     /// `(a, n, m, b, n2, m2)`: a fresh list of a range of `a` followed by one of `b`, optionally reversed.
@@ -94,6 +96,9 @@ pub enum Intrinsic {
     ListView { range: ListRange },
     /// `(arr, i)`: element `i` unboxed, whether or not the buffer is packed with this kind.
     FlatArrayGetChecked(FlatElemKind),
+    /// Fault as an out-of-range list index does unless `args[0]` is a position in a list of length
+    /// `args[1]` (both `Int64`).
+    CheckIndex,
     FlatArrayGet(FlatElemKind),
     ObjectAlloc,
     ObjectSet,
@@ -266,9 +271,9 @@ pub enum Intrinsic {
     /// A new box owning a reference to the sum node argument (null for a null node), so that a tuple
     /// slot holds the value itself and not a copy of it.
     BoxSum,
-    /// The `AnyVal` argument as the tuple `target`: itself where it was declared as exactly that
-    /// type, otherwise a copy. Returns an owned reference.
-    ConvertTuple {
+    /// The `AnyVal` argument converted to the tuple or list `target`: itself where what it was
+    /// declared with fits, otherwise a copy. Returns an owned reference.
+    ConvertContainer {
         target: Box<Type>,
     },
     /// The list argument, or a read-only copy of it when it was declared with wider elements than
@@ -1082,7 +1087,7 @@ fn view_targets<'a>(modules: &'a [&'a LinModule]) -> impl Iterator<Item = ViewTa
         Instruction::CallIntrinsic { intrinsic: Intrinsic::FromJson { view: true, target, named_defs, .. }, .. } => {
             Some((&**target, named_defs.as_slice()))
         }
-        Instruction::CallIntrinsic { intrinsic: Intrinsic::Narrow { target, .. }, .. } => Some((&**target, &[][..])),
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::Narrow { target, .. } | Intrinsic::ConvertContainer { target }, .. } => Some((&**target, &[][..])),
         _ => None,
     })
 }

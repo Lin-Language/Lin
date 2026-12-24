@@ -754,6 +754,42 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.array_release, &[copy.into()], "");
                 records
             }
+            Intrinsic::ListWindows => {
+                let i8_ty = self.context.i8_type();
+                let i64_ty = self.context.i64_type();
+                let want = match ret_ty {
+                    Type::Array(window) => match window.as_ref() {
+                        Type::Array(elem) if Self::is_flat_scalar(elem) => self.flat_elem_tag(elem),
+                        _ => 0xFF,
+                    },
+                    _ => 0xFF,
+                };
+                let width = self.builder.int_s_extend(args[1].into_int_value(), i64_ty, "window_width");
+                let f = self.get_or_declare_fn("lin_list_windows",
+                    ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into(), i8_ty.into()], false));
+                let want = i8_ty.const_int(want as u64, false);
+                self.builder.call(f, &[args[0].into(), width.into(), want.into()], "list_windows")
+                    .try_as_basic_value().unwrap_basic()
+            }
+            Intrinsic::CheckIndex => {
+                let (index, len) = (args[0].into_int_value(), args[1].into_int_value());
+                let inside = self.builder.int_compare(inkwell::IntPredicate::ULT, index, len, "index_inside");
+                let function = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let fault = self.context.append_basic_block(function, "index_fault");
+                let next = self.context.append_basic_block(function, "index_ok");
+                self.builder.conditional_branch(inside, next, fault);
+                self.builder.position_at_end(fault);
+                let i64_ty = self.context.i64_type();
+                let raise = self.get_or_declare_fn(
+                    "lin_array_index_fault",
+                    self.context.void_type().fn_type(&[i64_ty.into(), i64_ty.into(), ptr_ty.into()], false),
+                );
+                let loc = self.fault_loc_arg();
+                self.builder.call(raise, &[index.into(), len.into(), loc.into()], "");
+                self.builder.unreachable();
+                self.builder.position_at_end(next);
+                ptr_ty.const_null().into()
+            }
             Intrinsic::FlatArrayGetChecked(kind) => {
                 self.tuple_scalar_get(args[0], args[1].into_int_value(), &kind.elem_type(), false)
             }
@@ -1845,43 +1881,9 @@ impl<'ctx> Codegen<'ctx> {
                     } else {
                         self.build_tagged_val_alloca(&fill_val, &fill_ty)
                     };
-                    // Does the fill carry a heap (refcounted) payload? A boxed union/AnyVal arrives as
-                    // a TaggedVal* that may wrap one; a CONCRETE heap type (String/Array/Object/
-                    // Function — `ty_is_concrete_rc`) also does. Either way the SAME heap value is
-                    // stored into all n slots, and `lin_array_release` will release each slot's
-                    // payload, so each slot needs its OWN reference. A flat scalar / Bool / Null fill
-                    // carries no heap payload and needs no retain. (Before generics, `arrayAllocateFilled`
-                    // was `(n, fill: AnyVal)`, so this was ALWAYS the boxed-union case; a monomorphized
-                    // concrete heap fill like `arrayAllocateFilled(3, [1,2])` now hits the concrete-rc
-                    // branch — without this retain, releasing the result double-freed the shared array.)
-                    let fill_has_heap_payload = is_boxed_union || Self::ty_is_concrete_rc(&fill_ty);
-                    let set_fn = self.get_or_declare_fn("lin_array_set",
-                        self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
-                    // `lin_array_set` raw-copies the 16-byte TaggedVal into the slot WITHOUT
-                    // retaining the inner payload (it CONSUMES one owning reference). The caller's
-                    // original borrowed reference is left intact for its own scope.
-                    let retain_fn = self.get_or_declare_fn("lin_tagged_retain",
-                        self.context.void_type().fn_type(&[ptr_ty.into()], false));
-                    let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-                    let i_alloc = self.entry_block_alloca(i64_ty, "ir_fi");
-                    self.builder.store(i_alloc, i64_ty.const_zero());
-                    let check = self.context.append_basic_block(llvm_fn, "ir_fill_check");
-                    let body = self.context.append_basic_block(llvm_fn, "ir_fill_body");
-                    let exit = self.context.append_basic_block(llvm_fn, "ir_fill_exit");
-                    self.builder.unconditional_branch(check);
-                    self.builder.position_at_end(check);
-                    let cur = self.builder.load(i64_ty, i_alloc, "ir_fi_v").into_int_value();
-                    let cond = self.builder.int_compare(inkwell::IntPredicate::SLT, cur, n_i64, "ir_fill_cond");
-                    self.builder.conditional_branch(cond, body, exit);
-                    self.builder.position_at_end(body);
-                    if fill_has_heap_payload {
-                        self.builder.call(retain_fn, &[tagged.into()], "");
-                    }
-                    self.builder.call(set_fn, &[arr.into(), cur.into(), tagged.into()], "");
-                    let next = self.builder.int_add(cur, i64_ty.const_int(1, false), "ir_fi_n");
-                    self.builder.store(i_alloc, next);
-                    self.builder.unconditional_branch(check);
-                    self.builder.position_at_end(exit);
+                    let fill_fn = self.get_or_declare_fn("lin_array_fill",
+                        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                    self.builder.call(fill_fn, &[arr.into(), tagged.into()], "");
                     if boxed_packed_fill.is_some() {
                         self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
                     } else if sumnode_shell.is_some() {
@@ -1974,12 +1976,13 @@ impl<'ctx> Codegen<'ctx> {
                 let boxer = self.get_or_declare_fn(boxer, ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(boxer, &[args[0].into()], "box_sum").try_as_basic_value().unwrap_basic()
             }
-            Intrinsic::ConvertTuple { target } => {
+            Intrinsic::ConvertContainer { target } => {
                 let value = args.first().copied().unwrap_or_else(|| ptr_ty.const_null().into());
                 let shape = self.shape_of(target).unwrap_or_else(|| ptr_ty.const_null());
-                let convert = self.get_or_declare_fn("lin_tuple_convert", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                let name = if matches!(**target, Type::FixedArray(_)) { "lin_tuple_convert" } else { "lin_list_convert" };
+                let convert = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 self.builder
-                    .call(convert, &[value.into(), shape.into()], "tuple_convert")
+                    .call(convert, &[value.into(), shape.into()], "convert")
                     .try_as_basic_value()
                     .unwrap_basic()
             }

@@ -86,6 +86,12 @@ enum Kind {
     Copied(Type, Type, String),
 }
 
+/// Whether `value` is a name a test narrowed from the union `held` to exactly `ty`.
+fn is_narrowed_to(value: &TypedExpr, ty: &Type, held: &Type) -> bool {
+    matches!(value, TypedExpr::LocalGet { ty: t, .. } if t == ty)
+        && matches!(held, Type::Union(members) if !members.iter().any(Type::is_any_val))
+}
+
 /// The type parameter a generic parameter type holds as the element of an array or map.
 fn element_type_param(t: &Type) -> Option<u32> {
     match t {
@@ -1399,6 +1405,7 @@ impl Walker<'_> {
                 let k = self.enters(value, Some(ty), k);
                 // An annotation that names another record type asks for the copy.
                 let k = match k {
+                    Kind::Copied(p, caller, path) if is_narrowed_to(value, ty, &caller) => Kind::Copied(p, caller, path),
                     Kind::Copied(p, ..) if *annotated && self.decl.is_some() && p == *ty && !is_choice(ty) && matches!(value, TypedExpr::LocalGet { .. } | TypedExpr::Coerce { .. }) => Kind::Plain,
                     k => k,
                 };

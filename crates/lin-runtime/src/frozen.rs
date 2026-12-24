@@ -507,10 +507,8 @@ pub(crate) unsafe fn freeze_payload(tag: u8, payload: u64) {
 /// reachable after the global overwrites the field that held it (sealed values are never freed).
 #[inline]
 pub(crate) fn note_global_node(_p: usize) {
-    #[cfg(all(feature = "lsan-roots", feature = "shared-rc"))]
-    if promoting() {
-        FROZEN_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(_p);
-    }
+    #[cfg(feature = "lsan-roots")]
+    FROZEN_ROOTS.lock().unwrap_or_else(|e| e.into_inner()).insert(_p);
 }
 
 #[cfg(not(feature = "shared-rc"))]
@@ -740,6 +738,7 @@ unsafe fn immortalize_closure(ptr: *mut u8) {
     if already_sealed(crate::string::rc_peek(rc)) {
         return;
     }
+    note_global_node(ptr as usize);
     set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
     let env = *(ptr.add(16) as *const *const u8);
     let desc = *(ptr.add(40) as *const *const u8);

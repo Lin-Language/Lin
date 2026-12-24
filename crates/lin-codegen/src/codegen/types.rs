@@ -1228,3 +1228,7 @@ pub(crate) struct SlotStore {
     /// The value is a RAW nullable record pointer (boxed fresh before a tagged slot copies it).
     pub raw_nullable_record: bool,
 }
+
+const _: () = assert!(
+    super::rc::IMMORTAL_RC < Codegen::STACK_RECORD_RC && Codegen::STACK_RECORD_RC < super::rc::SHARED_FLAG
+);
