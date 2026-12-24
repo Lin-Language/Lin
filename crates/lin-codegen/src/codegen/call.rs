@@ -770,6 +770,87 @@ impl<'ctx> Codegen<'ctx> {
         cls_ptr.into()
     }
 
+    /// A new function value that calls `inner`, handing it and taking from it the copies `copy` names.
+    pub(crate) fn compile_function_copy(&mut self, inner: PointerValue<'ctx>, copy: &lin_ir::map_copy::FunctionCopy) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let given = copy.params.len();
+        let env_struct_ty = self.context.struct_type(&[i64_ty.into(), ptr_ty.into()], false);
+        let env_size = i64_ty.const_int(16, false);
+        let env = self.builder.call(self.rt.alloc, &[env_size.into()], "fnc_env").try_as_basic_value().unwrap_basic().into_pointer_value();
+        let header = self.builder.struct_gep(env_struct_ty, env, 0, "fnc_hdr");
+        self.builder.store(header, env_size);
+        self.emit_rc_retain_inline(inner);
+        let held = self.builder.struct_gep(env_struct_ty, env, 1, "fnc_inner_p");
+        self.builder.store(held, inner);
+
+        let nodes: Vec<Option<PointerValue<'ctx>>> = copy.params.iter().map(|g| g.as_ref().map(|g| self.map_copy_nodes(g))).collect();
+        let ret_node = copy.ret.as_ref().map(|g| self.map_copy_nodes(g));
+        let name = format!("{}__fn_copy_{}", self.ir_anon_prefix, self.closure_count);
+        self.closure_count += 1;
+        let wrapper = self.module.add_function(&name, ptr_ty.fn_type(&vec![ptr_ty.into(); given + 1], false), None);
+        wrapper.set_linkage(inkwell::module::Linkage::Internal);
+        let saved_block = self.builder.get_insert_block().unwrap();
+        let saved_dbg = self.enter_helper_fn_dbg();
+        let entry = self.context.append_basic_block(wrapper, "entry");
+        self.builder.position_at_end(entry);
+        let held = self.builder.struct_gep(env_struct_ty, wrapper.get_nth_param(0).unwrap().into_pointer_value(), 1, "fnc_inner_p");
+        let inner_cls = self.builder.load(ptr_ty, held, "fnc_inner").into_pointer_value();
+        let cls_ty = self.closure_struct_type();
+        let fn_p = self.builder.struct_gep(cls_ty, inner_cls, 2, "fnc_fn_p");
+        let fn_ptr = self.builder.load(ptr_ty, fn_p, "fnc_fn").into_pointer_value();
+        let fn_ptr = self.default_fill_entry(inner_cls, given, fn_ptr);
+        let env_p = self.builder.struct_gep(cls_ty, inner_cls, 3, "fnc_env_p");
+        let inner_env = self.builder.load(ptr_ty, env_p, "fnc_inner_env");
+
+        let copy_fn = self.get_or_declare_fn("lin_record_copy_boxed", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let release = self.get_or_declare_fn("lin_tagged_release", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+        let mut args: Vec<BasicMetadataValueEnum<'ctx>> = vec![inner_env.into()];
+        let mut made = Vec::new();
+        for (i, node) in nodes.iter().enumerate() {
+            let arg = wrapper.get_nth_param(i as u32 + 1).unwrap();
+            match node {
+                Some(node) => {
+                    let copied = self.builder.call(copy_fn, &[arg.into(), (*node).into()], "fnc_arg").try_as_basic_value().unwrap_basic();
+                    made.push(copied);
+                    args.push(copied.into());
+                }
+                None => args.push(arg.into()),
+            }
+        }
+        let call_ty = ptr_ty.fn_type(&vec![ptr_ty.into(); given + 1], false);
+        let mut result = self.builder.indirect_call(call_ty, fn_ptr, &args, "fnc_call").try_as_basic_value().unwrap_basic();
+        if let Some(node) = ret_node {
+            let copied = self.builder.call(copy_fn, &[result.into(), node.into()], "fnc_ret").try_as_basic_value().unwrap_basic();
+            self.builder.call(release, &[result.into()], "");
+            result = copied;
+        }
+        for value in made {
+            self.builder.call(release, &[value.into()], "");
+        }
+        self.builder.r#return(Some(&result));
+        self.builder.position_at_end(saved_block);
+        self.leave_helper_fn_dbg(saved_dbg);
+
+        let cls_ty = self.closure_struct_type();
+        let cls = self.alloc_closure();
+        let rc = self.builder.struct_gep(cls_ty, cls, 0, "fnc_rc");
+        self.builder.store(rc, self.context.i32_type().const_int(1, false));
+        let field = self.builder.struct_gep(cls_ty, cls, 2, "fnc_cls_fn");
+        self.builder.store(field, wrapper.as_global_value().as_pointer_value());
+        let field = self.builder.struct_gep(cls_ty, cls, 3, "fnc_cls_env");
+        self.builder.store(field, env);
+        let byte = self.context.i8_type();
+        let field = unsafe { self.builder.gep(byte, cls, &[i64_ty.const_int(24, false)], "fnc_env_size") };
+        self.builder.store(field, env_size);
+        let field = unsafe { self.builder.gep(byte, cls, &[i64_ty.const_int(32, false)], "fnc_desc") };
+        let descriptor = self.plain_descriptor(given);
+        self.builder.store(field, descriptor);
+        let captures = self.emit_capture_descriptor(&[4], false);
+        self.store_capture_descriptor(cls, captures);
+        cls.into()
+    }
+
     /// `(env, a1..a_given) -> ptr` completing a partial application: the inner closure called with the stored
     /// arguments then the `given` ones, filling its defaults when that leaves some out (`fill`).
     fn partial_closure_wrapper(

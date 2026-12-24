@@ -777,6 +777,30 @@ fn test_a_write_to_a_narrowed_variant_declared_before_its_sum() {
 /// leave the source as it was. `{w}` writes through `w`, and `leaf` is the source. A new way in
 /// belongs here.
 const WAYS: &[(&str, &str)] = &[
+    ("fnvalarg", r##"val f = (x: T): T => x
+val g: (S) => T = f
+val w = g(leaf)
+{w}"##),
+    ("fnvalret", r##"val f = (): S => leaf
+val g: () => T = f
+val w = g()
+{w}"##),
+    ("fnvalpassed", r##"val f = (x: T): T => x
+val call = (g: (S) => T): T => g(leaf)
+val w = call(f)
+{w}"##),
+    ("fnvalmap", r##"val f = (x: T): T => x
+val xs: S[] = [leaf]
+val w = xs.map(f)[0]
+{w}"##),
+    ("fnvalstores", r##"val kept: T[] = []
+val f = (x: T): Null =>
+  kept.push(x)
+  return null
+val g: (S) => Null = f
+g(leaf)
+val w = kept[0]
+{w}"##),
     ("val", r##"val w: T = leaf
 {w}"##),
     ("var", r##"var w: T = leaf
@@ -911,14 +935,14 @@ val w = t[0]
 ];
 
 /// Ways a local function takes as they stand only at the top level of a module.
-const TOP_LEVEL: &[&str] = &["genericpair", "destrparam"];
+const TOP_LEVEL: &[&str] = &["destrparam"];
 
 /// A recursive sum declared after its records is a node, and these ways give a copy of it that
 /// faults on a write.
 const READ_ONLY_NODE: &[&str] = &[
     "nullable", "coalesce", "fieldlit", "fieldnamed", "fieldassign", "elemlit", "elemassign", "maplit", "mapassign",
     "concat", "flatmap", "spreadlist", "spreadover", "spreadrec", "reduceinit", "tuple", "mapiter", "mapiterbare",
-    "destrparam", "ifjoin", "retstmt", "async", "capture",
+    "destrparam", "ifjoin", "retstmt", "async", "capture", "fnvalarg", "fnvalret", "fnvalpassed", "fnvalmap", "fnvalstores", "genericpair",
 ];
 
 /// Name, types, source binding, and whether the families are sums, whose write needs an `is`.

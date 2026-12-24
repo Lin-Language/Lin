@@ -45,6 +45,9 @@ pub enum ConvKind {
     /// A record held as a map going into other field types: a copy, then whatever else the crossing
     /// needs. See [`crate::map_copy`].
     MapCopy,
+    /// A function value called at other record field types: a new function that copies what passes
+    /// through it. See [`crate::map_copy::function_copy`].
+    FunctionCopy,
     // ---- nullable records (`T | Null` as a raw nullable pointer) ----
     /// Nullable record -> boxed union / AnyVal (null-guarded box).
     NullableRecordBox,
@@ -204,6 +207,9 @@ pub(crate) fn boxes_into_name(from: &Type, to: &Type) -> bool {
 pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
     if crate::map_copy::map_record_copy(from, to).is_some() {
         return Some(ConvKind::MapCopy);
+    }
+    if crate::map_copy::function_copy(from, to).is_some() {
+        return Some(ConvKind::FunctionCopy);
     }
     representation(from, to)
 }
