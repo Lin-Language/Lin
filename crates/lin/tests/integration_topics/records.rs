@@ -14346,3 +14346,104 @@ print(d["n"])
     assert!(err.contains("differs from `D` in `x`, `in`") && err.contains(r#"`w: { "n": Int32, "x": String }`"#), "{err}");
     assert_eq!(run(&program(r#"{ "n": Int32, "x": String }"#)), vec!["77"]);
 }
+
+// Each way a record can hold itself: the copy holds itself the same way, and the source is left alone.
+// It is read through `AnyVal`, as `is` walks a value without end where it holds itself, and the
+// references are broken again at the end, as a record that contains itself is never freed.
+#[test]
+fn test_a_map_held_record_that_contains_itself_is_copied_keeping_its_identity() {
+    for (holder, store, read) in [
+        ("{N} | Int32", r#"d["s"] = d"#, r#"["s"]"#),
+        ("{N} | String | Null", r#"d["s"] = d"#, r#"["s"]"#),
+    ] {
+        let d_holder = holder.replace("{N}", "D");
+        let w_holder = holder.replace("{N}", "W");
+        let end = if holder.ends_with("Null") { "null" } else { "7" };
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, "x": Int32, "s": {d_holder}, "in": D | Int32 }}
+type W = {{ "n": Int32, "x": Int32 | String, "s": {w_holder}, "in": W | Int32 }}
+val d: D = {{ "n": 1, "x": 2, "s": {end}, "in": 7 }}
+{store}
+val w: W = d
+val v: W = d
+w["n"] = 9
+val a: AnyVal = w
+val b: AnyVal = v
+print("${{a{read}["n"]}} ${{d["n"]}} ${{b{read}["n"]}}")
+a["s"] = null
+b["s"] = null
+d["s"] = {end}
+"#
+        ));
+        assert_eq!(out, vec!["9 1 1"], "{holder} {store}");
+    }
+}
+
+// A tagged union inside a map-held record is held to the other type's spelling of it, also where it
+// is the only thing that differs and where it holds itself.
+#[test]
+fn test_a_tagged_union_inside_a_map_held_record_is_copied_to_a_wider_type() {
+    for leaf in ["Int32", "Null"] {
+        for (build, expected) in [
+            (r#"val x: S = { "k": "a", "n": 1, "in": { "k": "b" } }
+val h: H = { "g": x }"#, "1"),
+            (r#"val x: S = { "k": "a", "n": 1, "in": { "k": "b" } }
+val y: S = { "k": "a", "n": 2, "in": x }
+val h: H = { "g": y }"#, "2"),
+            (r#"val x: S = { "k": "a", "n": 1, "in": { "k": "b" } }
+if x is A then x["in"] = x
+val h: H = { "g": x }"#, "1"),
+        ] {
+            for holder in ["S", "S | Null"] {
+                let wide = holder.replace('S', "T");
+                let out = run(&format!(
+                    r#"
+import {{ print }} from "std/io"
+type A = {{ "k": "a", "n": Int32, "in": S | {leaf} }}
+type S = A | {{ "k": "b" }}
+type TA = {{ "k": "a", "n": Int32 | String, "in": T | {leaf} }}
+type T = TA | {{ "k": "b" }}
+type H = {{ "g": {holder} }}
+type HT = {{ "g": {wide} }}
+{build}
+val w: HT = h
+val g = w["g"]
+if g is TA then g["n"] = "text"
+val o = h["g"]
+if o is A then print(o["n"])
+if g is TA then print(g["n"])
+"#
+                ));
+                assert_eq!(out, vec![expected, "text"], "{leaf} {holder} {build}");
+            }
+        }
+    }
+}
+
+// Read through `AnyVal`: `is` walks a shared record once for every path to it.
+#[test]
+fn test_a_map_held_record_shared_along_many_paths_is_copied_once() {
+    for leaf in ["", r#""x": Int32 | String, "#] {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, "x": Int32, "l": D | Int32, "r": D | Int32 }}
+type W = {{ "n": Int32, {leaf}"l": W | Int32, "r": W | Int32 }}
+val build = (depth: Int32): D =>
+  if depth == 0 then return {{ "n": 0, "x": 0, "l": 0, "r": 0 }}
+  val below = build(depth - 1)
+  return {{ "n": depth, "x": 0, "l": below, "r": below }}
+val d: D = build(25)
+val w: W = d
+val a: AnyVal = w
+a["l"]["n"] = 99
+print("${{a["r"]["n"]}}")
+val c: AnyVal = d
+print("${{c["l"]["n"]}}")
+"#
+        ));
+        assert_eq!(out, vec!["99", "24"], "{leaf}");
+    }
+}

@@ -32,7 +32,38 @@ pub fn map_record_copy(from: &Type, to: &Type) -> Option<CopyGraph> {
     }
     let mut graph = CopyGraph::default();
     node(from, to, false, &mut graph, &mut HashMap::new())?;
-    Some(graph)
+    Some(merged(graph))
+}
+
+/// `graph` with the nodes that copy alike made one. A record reached by two spellings of its type has
+/// a node for each, and the copy tells the records it has already made by their node.
+fn merged(graph: CopyGraph) -> CopyGraph {
+    let mut class = vec![0usize; graph.0.len()];
+    let representatives = loop {
+        let mut representatives: Vec<Vec<(String, CopyField)>> = Vec::new();
+        let next: Vec<usize> = graph
+            .0
+            .iter()
+            .map(|fields| {
+                let mut seen: Vec<(String, CopyField)> = fields.clone();
+                for (_, field) in &mut seen {
+                    if let CopyField::Record(child) = field {
+                        *child = class[*child];
+                    }
+                }
+                seen.sort_by(|a, b| a.0.cmp(&b.0));
+                representatives.iter().position(|r| *r == seen).unwrap_or_else(|| {
+                    representatives.push(seen);
+                    representatives.len() - 1
+                })
+            })
+            .collect();
+        if next == class {
+            break representatives;
+        }
+        class = next;
+    };
+    CopyGraph(representatives)
 }
 
 /// The fields of each record held as a map that a value of type `ty` can be. A sum's variants are
