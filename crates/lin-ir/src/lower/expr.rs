@@ -3829,6 +3829,15 @@ fn lower_block_with_groups(
 fn differently_typed_record_field(object: &TypedExpr, field: &str, result_type: &Type) -> Option<Type> {
     let obj_ty = object.ty();
     let stored = Type::sealed_fields(&obj_ty)?.get(field)?.clone();
+    // A raw sum node read as a boxed value is boxed: a new box, which the conversion owns.
+    if crate::repr::sum_type_eligible(&stored)
+        && !stored.is_sealed_tagged_field()
+        && matches!(result_type, Type::TypeVar(_) | Type::Union(_))
+        && !crate::repr::sum_type_eligible(result_type)
+        && !is_nullable_sum(result_type)
+    {
+        return Some(stored);
+    }
     let (from, to) = match (&stored, result_type) {
         (Type::Array(from), Type::Array(to)) => (from.as_ref(), to.as_ref()),
         (from, to) => (from, to),
