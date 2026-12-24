@@ -12113,12 +12113,12 @@ fn test_a_list_resized_through_another_name_keeps_its_bounds_checks() {
     }
 }
 
-/// Popping one list leaves the loops over other lists without their bounds checks.
+/// Popping one list leaves reads of other lists without their bounds checks.
 #[test]
 fn test_resizing_one_list_keeps_the_elision_of_others() {
     let proven = |extra: &str| -> u64 {
         let src = format!(
-            "import {{ print }} from \"std/io\"\nimport {{ range, for }} from \"std/iter\"\nimport {{ push, pop, set, arrayAllocateFilled }} from \"std/array\"\nimport {{ toString }} from \"std/string\"\nval grid: Int32[] = arrayAllocateFilled(64, 1)\nval main = (): Null =>\n  range(0, 8).for(i => range(0, 8).for(j => grid.set(i * 8 + j, grid[j * 8 + i] + 1)))\n  var total = 0\n  range(0, 64).for(i => total = total + grid[i])\n{extra}  print(toString(total))\n  return null\n\nmain()\n"
+            "import {{ print }} from \"std/io\"\nimport {{ push, pop, set }} from \"std/array\"\nimport {{ toString }} from \"std/string\"\nval x: Float64[] = [1.0, 2.0, 3.0, 4.0, 5.0]\nval vx: Float64[] = [0.0, 0.0, 0.0, 0.0, 0.0]\nval pairs = (i: Int32, j: Int32): Float64 =>\n  if i >= 4 then\n    return 0.0\n  else if j >= 5 then\n    return pairs(i + 1, i + 2)\n  else\n    val dx = x[i] - x[j]\n    vx.set(i, vx[i] - dx)\n    vx.set(j, vx[j] + dx)\n    return dx + pairs(i, j + 1)\n\nval main = (): Null =>\n  val total = pairs(0, 1)\n{extra}  print(toString(total + vx[0]))\n  return null\n\nmain()\n"
         );
         let ws = workspace_root();
         let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -12141,7 +12141,7 @@ fn test_resizing_one_list_keeps_the_elision_of_others() {
             .sum()
     };
     let alone = proven("");
-    assert!(alone > 0, "the loop over the grid should be proven in bounds");
+    assert!(alone > 0, "the reads of the module tables should be proven in bounds");
     let beside = proven("  val stack: Int32[] = []\n  push(stack, 1)\n  val ig = stack.pop()\n");
     assert!(beside >= alone, "{alone} alone, {beside} beside a popped list");
 }
