@@ -1374,8 +1374,8 @@ impl Checker {
             let typed_elements = typed_elements?;
             // The lowerer packs a tuple whose positions share one numeric type, so a position must
             // carry its declared type where that is numeric, generic, or looser than a numeric
-            // element. A discriminated-union position keeps it too: it is stored as the union's
-            // node, which every read of the slot shares.
+            // element. A union position keeps it too: the slot holds any of its members, and a
+            // discriminated one is stored as the union's node, which every read shares.
             let types: Vec<Type> = typed_elements
                 .iter()
                 .zip(expected_elems.iter())
@@ -1385,6 +1385,7 @@ impl Checker {
                         t => {
                             t.is_flat_scalar()
                                 || e.ty().is_flat_scalar()
+                                || matches!(self.expand_named_aliases(t), Type::Union(_))
                                 || Type::sum_type_or_null(&self.expand_named_aliases(t))
                         }
                     };

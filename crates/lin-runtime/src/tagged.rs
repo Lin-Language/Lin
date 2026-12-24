@@ -2256,6 +2256,9 @@ pub unsafe extern "C-unwind" fn lin_union_set_int(tv: *const u8, idx: i64, value
             if (*map).read_only & crate::map::MAP_READ_ONLY != 0 {
                 crate::view::fault_read_only_map(map);
             }
+            if crate::shape::record_store_int(map, idx, tagged) {
+                return;
+            }
             if (*map).key_kind == crate::map::KEY_KIND_STRING {
                 let s = idx.to_string();
                 crate::map::lin_map_set_bytes(map, s.as_ptr(), s.len() as u32, tagged);

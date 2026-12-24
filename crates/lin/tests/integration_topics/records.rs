@@ -13493,3 +13493,136 @@ print(box)
 "#;
     assert_union_case(src, &["9000000003", "6.0", r#"{"w": {"a": 3, "b": 4.0, "c": null, "in": 1}}"#]);
 }
+
+// #1254, #1257, #1261: a value stored through `AnyVal` has the declared type of the slot it goes into.
+const SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Q = { "t": "q" }
+type N = { "t": "p", "k": U | Null, "n": Int32, "s": String, "l": Int32[] }
+type U = N | Q
+type M = { "t": "p", "k": U | Null, "in": N }
+type H = { "p": [String, Int32] }
+type B = { "n": Int32 }
+val s: N = { "t": "p", "k": null, "n": 1, "s": "a", "l": [1] }
+val m: M = { "t": "p", "k": null, "in": s }
+val h: H = { "p": ["a", 1] }
+val t: [String, Int32] = ["abc", 2]
+val fs: [Boolean[], Int32] = [[false], 2]
+val ts: [String, Int32][] = [["abc", 2]]
+val bs: B[] = [{ "n": 1 }]
+val any = (a: AnyVal): AnyVal => return a
+"#;
+
+#[test]
+fn test_a_wrong_value_stored_through_any_val_into_a_typed_slot_faults() {
+    let writes = [
+        "any(s)[\"n\"] = \"boom\"",
+        "any(s)[\"n\"] = 7.5",
+        "any(s)[\"s\"] = null",
+        "any(s)[\"l\"] = [\"x\"]",
+        "any(s)[\"l\"] = [2]\nany(s)[\"l\"][0] = \"x\"",
+        "push(any([s]), { \"t\": \"p\", \"k\": null, \"n\": \"x\", \"s\": \"a\", \"l\": [] })",
+        "any(m)[\"in\"] = { \"t\": \"p\", \"k\": null, \"n\": \"x\", \"s\": \"\", \"l\": [] }",
+        "any(t)[0] = 7",
+        "any(fs)[0] = \"s\"",
+        "any(fs)[0] = [true]\nany(fs)[0][0] = 1",
+        "push(any(ts), [1, 2])",
+        "any(h)[\"p\"][0] = 3",
+        "any(bs)[0] = 1",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{SLOTS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+#[test]
+fn test_a_fitting_value_stored_through_any_val_into_a_typed_slot_is_read_back() {
+    let out = run(&format!(
+        r#"{SLOTS}
+any(s)["n"] = 7.0
+any(s)["s"] = "z"
+any(s)["l"] = [2, 3]
+any(s)["extra"] = 1
+print("${{s["n"] + 1}} ${{s["s"]}} ${{toString(s["l"])}}")
+any(t)[0] = "z"
+any(t)[1] = 5.0
+print("${{t[0]}} ${{t[1] + 1}}")
+any(m)["in"] = s
+any(m)["in"]["n"] = 9
+print("${{s["n"]}}")
+"#
+    ));
+    assert_eq!(out, vec!["8 z [2, 3]", "z 6", "9"]);
+}
+
+// A literal is narrower than the slot it is built for and binds no write: a tuple inside another
+// takes its positions' declared types, and a literal held as `AnyVal` stays open.
+#[test]
+fn test_a_literal_type_does_not_bind_a_later_write() {
+    let out = run(r#"
+import { print } from "std/io"
+val m: [[String | Int32, Int32], Int32] = [["ab", 1], 2]
+val o = m[0]
+o[0] = 5
+val l: [String | Int32, Int32][] = [["ab", 1]]
+val w: AnyVal = l
+w[0][0] = 6
+val free: AnyVal = { "k": "a" }
+free["k"] = null
+print("${m} ${l} ${free}")
+"#);
+    assert_eq!(out, [r#"[[5, 1], 2] [[6, 1]] {"k": null}"#]);
+}
+
+const NAMED_SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Tree = { "v": Int32, "l": Tree | Null }
+type U = { "a": Int32 } | { "b": String }
+val any = (v: AnyVal): AnyVal => v
+val counts: { String: Int32 } = { "a": 1 }
+val tree: Tree = { "v": 1, "l": { "v": 2, "l": null } }
+val us: U[] = [{ "a": 1 }]
+"#;
+
+#[test]
+fn test_a_value_no_member_of_a_slot_type_allows_faults_through_any_val() {
+    let writes = [
+        "any(counts)[\"a\"] = null",
+        "any(counts)[\"new\"] = null",
+        "any(tree)[\"v\"] = \"text\"",
+        "any(tree)[\"l\"] = 5",
+        "any(tree)[\"l\"][\"v\"] = \"text\"",
+        "push(any(us), { \"a\": \"one\" })",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{NAMED_SLOTS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+#[test]
+fn test_a_member_of_a_slot_type_is_stored_through_any_val() {
+    let out = run(&format!(
+        r#"{NAMED_SLOTS}
+any(counts)["new"] = 2
+any(tree)["l"] = {{ "v": 3, "l": null }}
+any(tree)["l"]["l"] = {{ "v": 4, "l": null }}
+push(any(us), {{ "b": "two" }})
+print("${{counts}} ${{tree}} ${{us}}")
+any(tree)["l"] = null
+print(tree["l"] == null)
+"#
+    ));
+    assert_eq!(
+        out,
+        vec![
+            r#"{"a": 1, "new": 2} {"v": 1, "l": {"v": 3, "l": {"v": 4, "l": null}}} [{"a": 1}, {"b": "two"}]"#,
+            "true"
+        ]
+    );
+}
