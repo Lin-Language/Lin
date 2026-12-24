@@ -1108,7 +1108,7 @@ type L = { "type": "l", "n": Int32 }
     let write = "[g].for(x =>\n      x[\"u\"] = 2\n      return null\n    )";
     let matched = format!("match g\n  is R =>\n    {write}\n  else => null");
     let otherwise = format!("if g is L then\n  print(\"l\")\nelse\n  {}", write.replace("\n    ", "\n  "));
-    for (field, ty, arm) in [("1 | 2", "T", &matched), ("1 | 2", "T | Null", &otherwise)] {
+    for (field, ty, arm) in [("1 | 2", "T", &matched), ("1 | 2", "T | Null", &otherwise), ("Int32", "T | Null", &otherwise)] {
         let program = format!(
             "{imports}type R = {{ \"type\": \"r\", \"u\": {field}, \"next\": T | Null }}\ntype T = L | R\nval h: {ty} = {{ \"type\": \"r\", \"u\": 1, \"next\": null }}\nval g = h\n{arm}\nprint(h)\n"
         );
