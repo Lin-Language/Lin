@@ -16229,3 +16229,71 @@ print(w)
 "#);
     assert_eq!(out, vec![r#"{"s": null, "n": 1}"#]);
 }
+
+/// A name bound to `null` holds its declared type: a read through it finds a container the ownership pass knows.
+const READS_THROUGH_A_NULL_NAME: &str = r##"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+import { at } from "std/array"
+type S = { "s": String }
+type L = { "sub": S | Null, "items": S[] | Null, "m": { String: S } | Null }
+type Node = { "name": String, "next": Node | Null }
+type Tree = { "t": "leaf", "v": String } | { "t": "node", "l": Tree, "r": Tree }
+
+val top: L | Null = null
+var held: L | Null = null
+
+val returned = (): L | Null => null
+
+val tail = (n: Int32): S | Null =>
+  val l: L | Null = null
+  if n == 0 then
+    return l["sub"]
+  else
+    return tail(n - 1)
+
+val main = (): Null =>
+  val l: L | Null = null
+  var v: L | Null = null
+  print(top["sub"])
+  print(held["sub"])
+  print(l["sub"])
+  print(v["sub"])
+  print(l["sub"]["s"])
+  print(l["items"])
+  print(l["m"])
+  val s = l["sub"] ?? { "s": "d" }
+  print(s["s"])
+  val alias = l
+  print(alias["sub"])
+  print(returned()["sub"])
+  print(tail(3))
+  range(0, 2).for(i => print(l["sub"]))
+  print(range(0, 3).reduce(l, (acc, i) => acc)["sub"])
+  val xs: L[] = []
+  print(xs.at(0)["sub"]["s"])
+  val node: Node | Null = null
+  print(node["next"]["next"]["name"])
+  val tree: Tree | Null = null
+  print(tree["t"])
+  v = { "sub": { "s": "v" }, "items": [{ "s": "i" }], "m": null }
+  print(v["items"])
+  v = null
+  print(v["sub"])
+  return null
+
+main()
+"##;
+
+#[test]
+fn test_reading_a_field_through_a_name_bound_to_null() {
+    let mut expected = vec!["null"; 7];
+    expected.push("d");
+    expected.extend(vec!["null"; 9]);
+    expected.extend([r#"[{"s": "i"}]"#, "null"]);
+    assert_eq!(run_rc_exact(READS_THROUGH_A_NULL_NAME), expected);
+    for env in [&[][..], &[("LIN_VERIFY_IMMUT", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(READS_THROUGH_A_NULL_NAME, None, true, true, true, env) {
+            assert_eq!(out, expected);
+        }
+    }
+}
