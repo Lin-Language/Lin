@@ -65,6 +65,13 @@ impl Cx {
     }
 }
 
+/// A refusal, worded only where someone reads it: `is` takes the answer alone.
+macro_rules! refuse {
+    ($cx:expr, $($arg:tt)*) => {
+        Err(if $cx.is_mode { String::new() } else { format!($($arg)*) })
+    };
+}
+
 /// Read-only cursor over the descriptor blob. The blob is a static const global (never freed).
 #[derive(Default)]
 pub(crate) struct Desc {
@@ -228,6 +235,10 @@ unsafe fn validate_shared(
     path: &mut String,
     cx: Cx,
 ) -> Result<(), String> {
+    // A record of scalars cannot contain itself, and walking it again costs no more than remembering it.
+    if holds_only_scalars(desc, node) {
+        return validate_node(value, desc, node, path, cx);
+    }
     let Some(mark) = crate::deep::meet(value as *const TaggedVal, desc.base as usize + node, cx.mode()) else {
         return Ok(());
     };
@@ -236,6 +247,21 @@ unsafe fn validate_shared(
         crate::deep::forget_since(mark);
     }
     result
+}
+
+unsafe fn holds_only_scalars(desc: &Desc, node: usize) -> bool {
+    let inner = |node: usize| if desc.u8_at(node) == KIND_CONV { desc.u32_at(node + 1) as usize } else { node };
+    let node = inner(node);
+    if desc.u8_at(node) != KIND_OBJECT {
+        return false;
+    }
+    let mut cur = node + 5;
+    (0..desc.u32_at(node + 1)).all(|_| {
+        let klen = desc.u16_at(cur) as usize;
+        let field = inner(desc.u32_at(cur + 2 + klen + 1) as usize);
+        cur += 2 + klen + 1 + 4;
+        matches!(desc.u8_at(field), KIND_NULL | KIND_BOOL | KIND_STRING | KIND_INT | KIND_FLOAT | KIND_STRLIT)
+    })
 }
 
 unsafe fn validate_node(
@@ -252,7 +278,7 @@ unsafe fn validate_node(
     // refused from the node's discriminant, without building the view.
     if tag == TAG_SUMNODE && kind != KIND_JSON {
         if other_variant(payload as *const u8, desc, node) {
-            return Err(format!("expected another variant at {}", path));
+            return refuse!(cx, "expected another variant at {}", path);
         }
         let m = crate::map::dynamic_to_map(value as *const TaggedVal);
         let boxed = alloc_tagged(TAG_MAP, m as u64);
@@ -267,28 +293,28 @@ unsafe fn validate_node(
             if tag == TAG_FUNCTION {
                 Ok(())
             } else {
-                Err(format!("expected a function at {}", path))
+                refuse!(cx, "expected a function at {}", path)
             }
         }
         KIND_NULL => {
             if tag == TAG_NULL {
                 Ok(())
             } else {
-                Err(format!("expected Null at {}", path))
+                refuse!(cx, "expected Null at {}", path)
             }
         }
         KIND_BOOL => {
             if tag == TAG_BOOL {
                 Ok(())
             } else {
-                Err(format!("expected Boolean at {}", path))
+                refuse!(cx, "expected Boolean at {}", path)
             }
         }
         KIND_STRING => {
             if tag == TAG_STR {
                 Ok(())
             } else {
-                Err(format!("expected String at {}", path))
+                refuse!(cx, "expected String at {}", path)
             }
         }
         KIND_STRLIT => {
@@ -296,20 +322,20 @@ unsafe fn validate_node(
             let lit_len = desc.u16_at(node + 1) as usize;
             let expected = desc.str_at(node + 3, lit_len);
             if tag != TAG_STR {
-                return Err(format!("expected \"{}\" at {}", expected, path));
+                return refuse!(cx, "expected \"{}\" at {}", expected, path);
             }
             let s = &*(payload as *const crate::string::LinString);
             if s.as_str() == expected {
                 Ok(())
             } else {
-                Err(format!("expected \"{}\" at {}, got \"{}\"", expected, path, s.as_str()))
+                refuse!(cx, "expected \"{}\" at {}, got \"{}\"", expected, path, s.as_str())
             }
         }
         KIND_INT => {
             let width = desc.u8_at(node + 1);
             let signed = desc.u8_at(node + 2) != 0;
             if !is_numeric_tag(tag) {
-                return Err(format!("expected an integer at {}", path));
+                return refuse!(cx, "expected an integer at {}", path);
             }
             // A float-tagged number must be integral to satisfy an integer target. Under a map in
             // `is` mode nothing converts, so a float-tagged value cannot be read as an integer.
@@ -317,13 +343,13 @@ unsafe fn validate_node(
             let literal = desc.int_literal(node);
             let float_literal = literal.is_some() && !cx.is_mode && !cx.checking && path != "$";
             if (cx.strict_int || cx.is_mode && cx.in_map || float_literal) && (tag == TAG_FLOAT32 || tag == TAG_FLOAT64) {
-                return Err(format!("expected an integer at {}", path));
+                return refuse!(cx, "expected an integer at {}", path);
             }
             let as_int: i128 = match tag {
                 TAG_FLOAT32 | TAG_FLOAT64 => {
                     let f = tagged_as_f64(tag, payload);
                     if f.fract() != 0.0 || !f.is_finite() {
-                        return Err(format!("expected an integer at {}, got a non-integral number", path));
+                        return refuse!(cx, "expected an integer at {}, got a non-integral number", path);
                     }
                     if cx.checking {
                         WHOLE_FLOAT.with(|seen| seen.set(true));
@@ -334,9 +360,9 @@ unsafe fn validate_node(
             };
             let (lo, hi) = int_range(width, signed);
             if let Some(literal) = literal.filter(|l| as_int != *l as i128) {
-                Err(format!("expected {} at {}, got {}", literal, path, as_int))
+                refuse!(cx, "expected {} at {}, got {}", literal, path, as_int)
             } else if as_int < lo || as_int > hi {
-                Err(format!("integer at {} is out of range for the target type", path))
+                refuse!(cx, "integer at {} is out of range for the target type", path)
             } else {
                 Ok(())
             }
@@ -346,17 +372,17 @@ unsafe fn validate_node(
             // width is required (an integer's bits are not a float's).
             if cx.is_mode && cx.in_map {
                 let exact = if desc.u8_at(node + 1) == 4 { TAG_FLOAT32 } else { TAG_FLOAT64 };
-                return if tag == exact { Ok(()) } else { Err(format!("expected a float at {}", path)) };
+                return if tag == exact { Ok(()) } else { refuse!(cx, "expected a float at {}", path) };
             }
             if is_numeric_tag(tag) {
                 Ok(())
             } else {
-                Err(format!("expected a number at {}", path))
+                refuse!(cx, "expected a number at {}", path)
             }
         }
         KIND_ARRAY => {
             if tag != TAG_ARRAY {
-                return Err(format!("expected an array at {}", path));
+                return refuse!(cx, "expected an array at {}", path);
             }
             let cx = Cx { strict_int: cx.checking || cx.strict_int, ..cx };
             let elem_off = desc.u32_at(node + 1) as usize;
@@ -364,10 +390,10 @@ unsafe fn validate_node(
             let len = if arr.is_null() { 0 } else { lin_array_length(arr) };
             if cx.is_mode && !arr.is_null() {
                 if let Some(fits) = packed_fits(desc, elem_off, (*arr).elem_tag) {
-                    return if fits { Ok(()) } else { Err(format!("expected another element type at {}", path)) };
+                    return if fits { Ok(()) } else { refuse!(cx, "expected another element type at {}", path) };
                 }
                 if (*arr).elem_tag == 0xFF && number_tag(desc, elem_off).is_some() && crate::narrow::is_kept(arr) {
-                    return Err(format!("expected another element type at {}", path));
+                    return refuse!(cx, "expected another element type at {}", path);
                 }
             }
             // A packed list of the target's own element type has nothing left to check.
@@ -415,7 +441,9 @@ unsafe fn validate_node(
                 let base_len = path.len();
                 // Append the index directly into `path` (no throwaway String — this is the hot
                 // success path); the formatted location is only ever read on error.
-                let _ = write!(path, "[{}]", i);
+                if !cx.is_mode {
+                    let _ = write!(path, "[{}]", i);
+                }
                 let r = validate(elem as *const u8, desc, elem_off, path, cx);
                 // lin_array_get_tagged allocates a fresh box we own; free it.
                 crate::tagged::lin_tagged_release(elem as *mut u8);
@@ -434,14 +462,14 @@ unsafe fn validate_node(
         }
         KIND_FIXED => {
             if tag != TAG_ARRAY {
-                return Err(format!("expected a fixed-length array at {}", path));
+                return refuse!(cx, "expected a fixed-length array at {}", path);
             }
             let cx = Cx { strict_int: cx.checking || cx.strict_int, ..cx };
             let count = desc.u32_at(node + 1) as usize;
             let arr = lin_unbox_ptr(value) as *const LinArray;
             let len = if arr.is_null() { 0 } else { lin_array_length(arr) } as usize;
             if len != count {
-                return Err(format!("expected an array of length {} at {}, got length {}", count, path, len));
+                return refuse!(cx, "expected an array of length {} at {}, got length {}", count, path, len);
             }
             // What a declared list or tuple holds is already stored as its owner reads it.
             let declared = !arr.is_null() && (*arr).elem_tag == 0xFF && !crate::shape::list_shape(arr).is_null();
@@ -450,7 +478,9 @@ unsafe fn validate_node(
                 let off = desc.u32_at(node + 5 + i * 4) as usize;
                 let elem = crate::array::lin_array_get_tagged(arr, i as i64);
                 let base_len = path.len();
-                let _ = write!(path, "[{}]", i);
+                if !cx.is_mode {
+                    let _ = write!(path, "[{}]", i);
+                }
                 let r = validate(elem as *const u8, desc, off, path, cx);
                 crate::tagged::lin_tagged_release(elem as *mut u8);
                 r?;
@@ -493,11 +523,15 @@ unsafe fn validate_node(
                         if !field_present {
                             // A key that is present with the value `null` satisfies an `AnyVal` field.
                             if nullable || (!field.is_null() && desc.u8_at(val_off) == KIND_JSON) { continue; }
-                            return Err(format!("missing required field \"{}\" at {}", key, path));
+                            return refuse!(cx, "missing required field \"{}\" at {}", key, path);
                         }
                         let base_len = path.len();
-                        path.push('.');
-                        path.push_str(key);
+                        if !cx.is_mode {
+                            path.push('.');
+                        }
+                        if !cx.is_mode {
+                            path.push_str(key);
+                        }
                         let r = validate(field as *const u8, desc, val_off, path, cx);
                         if r.is_ok() { path.truncate(base_len); }
                         r?;
@@ -509,7 +543,7 @@ unsafe fn validate_node(
             if tag == TAG_RECORD {
                 let sealed = (*(value as *const TaggedVal)).payload as *const u8;
                 if sealed.is_null() {
-                    return Err(format!("expected an object at {}", path));
+                    return refuse!(cx, "expected an object at {}", path);
                 }
                 let nfields = desc.u32_at(node + 1) as usize;
                 let mut cur = node + 5;
@@ -533,11 +567,15 @@ unsafe fn validate_node(
                             // A declared `AnyVal` field reading null is the value `null`; a key the record
                             // does not declare at all is still missing.
                             if nullable || (declared && desc.u8_at(val_off) == KIND_JSON) { continue; }
-                            return Err(format!("missing required field \"{}\" at {}", key, path));
+                            return refuse!(cx, "missing required field \"{}\" at {}", key, path);
                         }
                         let base_len = path.len();
-                        path.push('.');
-                        path.push_str(key);
+                        if !cx.is_mode {
+                            path.push('.');
+                        }
+                        if !cx.is_mode {
+                            path.push_str(key);
+                        }
                         let r = validate(field_box as *const u8, desc, val_off, path, cx);
                         crate::tagged::lin_tagged_release(field_box);
                         if r.is_ok() { path.truncate(base_len); }
@@ -546,7 +584,7 @@ unsafe fn validate_node(
                     Ok(())
                 })();
             }
-            return Err(format!("expected an object at {}", path))
+            return refuse!(cx, "expected an object at {}", path)
         }
         KIND_CONV => validate(value, desc, desc.u32_at(node + 1) as usize, path, cx),
         // An integer-keyed `{ Int32: T }` map (#247): `fromJson` rebuilds it via `decode_int_map`;
@@ -557,7 +595,7 @@ unsafe fn validate_node(
             // decode `Error` object (the discriminant `is Error` uses — a legitimate JSON object of
             // that shape must still decode via `fromJson`). Then every value must conform.
             if !string_map_shape(value, cx.is_mode) {
-                return Err(format!("expected a string-keyed object at {}", path));
+                return refuse!(cx, "expected a string-keyed object at {}", path);
             }
             let val_off = desc.u32_at(node + 1) as usize;
             // `AnyVal` values: nothing to check per entry (keeps `is M` O(1)).
@@ -604,6 +642,9 @@ unsafe fn validate_node(
                 if let (Some(off), None) = (selected.next(), selected.next()) {
                     validate(value, desc, off, path, cx)?;
                 }
+            }
+            if cx.is_mode {
+                return Err(String::new());
             }
             let got = if cx.checking { scalar_text(value) } else { None };
             Err(match got {
@@ -799,8 +840,12 @@ unsafe fn validate_map_values(
             continue;
         };
         let base_len = path.len();
-        path.push('.');
-        path.push_str((*key).as_str());
+        if !cx.is_mode {
+            path.push('.');
+        }
+        if !cx.is_mode {
+            path.push_str((*key).as_str());
+        }
         validate(&v as *const TaggedVal as *const u8, desc, val_off, path, cx)?;
         path.truncate(base_len);
     }
@@ -833,8 +878,12 @@ unsafe fn validate_record_as_map(
             crate::shape::stamp_field(named_desc, name_bytes, boxed as *const TaggedVal);
         }
         let base_len = path.len();
-        path.push('.');
-        path.push_str(std::str::from_utf8_unchecked(name_bytes));
+        if !cx.is_mode {
+            path.push('.');
+        }
+        if !cx.is_mode {
+            path.push_str(std::str::from_utf8_unchecked(name_bytes));
+        }
         let r = validate(boxed as *const u8, desc, val_off, path, cx);
         if !boxed.is_null() {
             crate::tagged::lin_tagged_release(boxed);
@@ -1150,9 +1199,11 @@ unsafe fn validate_int_map(
                 };
                 let k: i128 = if src_unsigned { bits as i128 } else { (bits as i64) as i128 };
                 let base_len = path.len();
-                let _ = write!(path, ".{}", k);
+                if !cx.is_mode {
+                    let _ = write!(path, ".{}", k);
+                }
                 if !int_key_allowed(desc, n, k, lo, hi) {
-                    return Err(format!("key out of range at {}", path));
+                    return refuse!(cx, "key out of range at {}", path);
                 }
                 validate(&v as *const TaggedVal as *const u8, desc, val_off, path, vcx)?;
                 path.truncate(base_len);
@@ -1161,7 +1212,7 @@ unsafe fn validate_int_map(
         }
     }
     if !string_map_shape(value, cx.is_mode) {
-        return Err(format!("expected a string-keyed object at {}", path));
+        return refuse!(cx, "expected a string-keyed object at {}", path);
     }
     let (src, owned) = if tag == TAG_MAP {
         (payload as *const LinMap, false)
@@ -1177,13 +1228,17 @@ unsafe fn validate_int_map(
         };
         let ks = (*key).as_str();
         let base_len = path.len();
-        path.push('.');
-        path.push_str(ks);
+        if !cx.is_mode {
+            path.push('.');
+        }
+        if !cx.is_mode {
+            path.push_str(ks);
+        }
         let ok = ks.parse::<i128>().ok().filter(|k| k.to_string() == ks);
         match ok {
-            None => { result = Err(format!("expected an integer key at {}", path)); break; }
+            None => { result = refuse!(cx, "expected an integer key at {}", path); break; }
             Some(k) if !int_key_allowed(desc, n, k, lo, hi) => {
-                result = Err(format!("key out of range at {}", path));
+                result = refuse!(cx, "key out of range at {}", path);
                 break;
             }
             Some(_) => {}

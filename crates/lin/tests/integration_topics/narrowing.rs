@@ -2325,3 +2325,249 @@ run({}, {}, 4)
 "#;
     assert_eq!(run_rc_exact(src).len(), 1);
 }
+
+#[test]
+fn test_is_a_union_member_is_told_by_its_fields_without_walking_it() {
+    let src = r#"import { print } from "std/io"
+type Call = { "stop": String, "time": Int32 }
+type Ride = { "calls": Call[] }
+type Walk = { "duration": Int32 }
+type Leg = Ride | Walk
+val byIs = (leg: Leg): Int32 =>
+  match leg
+    is Ride => 1
+    else => 0
+print("${byIs({ "calls": [{ "stop": "a", "time": 1 }] })} ${byIs({ "duration": 4 })}")
+"#;
+    let ir = build_ir(src);
+    assert!(ir.contains("lin_value_has_field"), "the fields should decide the test");
+    assert!(ir.contains("lin_matches_schema"), "a value with both members' fields still walks");
+    assert_eq!(run(src), vec!["1 0"]);
+}
+
+/// Overlapping members, a member every value of which is another, optional fields, a field kind,
+/// literal members and a value carrying fields its type does not declare: each answers as the walk
+/// of the same value held as `AnyVal`.
+#[test]
+fn test_is_on_a_union_of_records_answers_as_the_walk_of_the_value() {
+    let src = r#"import { print } from "std/io"
+type A = { "n": Int32 }
+type B = { "n": Int32, "s": String }
+type C = { "s": Boolean }
+type D = { "o": Int32 | Null, "c": Int32[] }
+type E = { "k": "e", "n": String }
+type U = A | B | C | D | E | String | Null
+type Opt = { "n": Int32 | Null }
+type Text = { "s": String }
+val typed = (v: U): String =>
+  val a = if v is A then "A" else "-"
+  val b = if v is B then "B" else "-"
+  val c = if v is C then "C" else "-"
+  val d = if v is D then "D" else "-"
+  val e = if v is E then "E" else "-"
+  val o = if v is Opt then "O" else "-"
+  val t = if v is Text then "T" else "-"
+  return "${a}${b}${c}${d}${e}${o}${t}"
+val walked = (v: AnyVal): String =>
+  val a = if v is A then "A" else "-"
+  val b = if v is B then "B" else "-"
+  val c = if v is C then "C" else "-"
+  val d = if v is D then "D" else "-"
+  val e = if v is E then "E" else "-"
+  val o = if v is Opt then "O" else "-"
+  val t = if v is Text then "T" else "-"
+  return "${a}${b}${c}${d}${e}${o}${t}"
+val both = (v: U): Null => print("${typed(v)} ${walked(v)}")
+val a: A = { "n": 1 }
+val b: B = { "n": 1, "s": "x" }
+val c: C = { "s": true }
+val d: D = { "c": [1] }
+val e: E = { "k": "e", "n": "x" }
+both(a)
+both(b)
+both(c)
+both(d)
+both(e)
+both("s")
+both(null)
+val wide = { "c": [1], "n": "text", "s": 3 }
+both(wide)
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            "A----O- A----O-",
+            "AB---OT AB---OT",
+            "--C--O- --C--O-",
+            "---D-O- ---D-O-",
+            "----E-- ----E--",
+            "------- -------",
+            "------- -------",
+            "---D--- ---D---",
+        ]
+    );
+}
+
+/// A successful `is` leaves a list it walked matched at that element type, so a later test for
+/// another is false. A test its fields decide must not skip that: an empty list would otherwise be
+/// read at two element types.
+#[test]
+fn test_is_told_by_fields_still_holds_a_list_to_one_element_type() {
+    let shapes = [
+        ("E[]", "[]", "v[\"c\"]"),
+        (r#"{ "n": E[] }"#, r#"{ "n": [] }"#, "v[\"c\"][\"n\"]"),
+        (r#"{ "n": E[] }[]"#, r#"[{ "n": [] }]"#, "v[\"c\"][0][\"n\"]"),
+        ("E[][]", "[[]]", "v[\"c\"][0]"),
+    ];
+    for (container, empty, list) in shapes {
+        for (first, second, value) in [("String", "Int32", "\"x\""), ("Int32", "String", "1")] {
+            let member = container.replace('E', first);
+            let other = container.replace('E', second);
+            let written = list.replace("v[", "a[").replacen("a[\"c\"]", "a", 1);
+            let read = list.replace("v[", "b[").replacen("b[\"c\"]", "b", 1);
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type M = {{ "c": {member} }}
+type W = {{ "d": Int32 }}
+type U = M | W
+type T = {{ "c": {other} }}
+val both = (a: {member}, v: AnyVal): Null =>
+  if v is T then
+    val b = v["c"]
+    {written}.push({value})
+    print({read})
+  else print("not T")
+  return null
+val typed = (v: U): Null =>
+  if v is M then both(v["c"], v) else print("not M")
+  return null
+val s: M = {{ "c": {empty} }}
+typed(s)
+"#
+            );
+            assert_eq!(run(&src), vec!["not T"], "{member}");
+        }
+    }
+}
+
+const LAYOUT_TESTS: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { map, range, for } from "std/iter"
+import { push } from "std/array"
+
+type Trip = { "origin": String, "trip": String, "calls": Int32[] }
+type Walk = { "origin": String, "duration": Int32, "start": Int32 }
+type Leg = Trip | Walk
+
+val kind = (leg: Leg): String =>
+  return match leg
+    is Walk => "walk ${toString(leg["duration"])}"
+    is Trip => "trip ${leg["trip"]}"
+
+val tests = (leg: Leg): String => "${toString(leg is Walk)} ${toString(leg is Trip)} ${kind(leg)}"
+
+val main = (): Null =>
+  val trip: Trip = { "origin": "a", "trip": "t1", "calls": [1] }
+  val walk: Walk = { "origin": "b", "duration": 5, "start": 0 }
+  val wider = { "origin": "c", "duration": 6, "start": 1, "note": "n" }
+  val reordered = { "start": 2, "duration": 7, "origin": "d" }
+  val both = { "origin": "e", "trip": "t2", "calls": [2], "duration": 8, "start": 3 }
+  val legs: Leg[] = [trip, walk, wider, reordered, both]
+  val any: AnyVal = { "origin": "f", "duration": 9, "start": 4 }
+  match any
+    is Walk => legs.push(any)
+    else => print("no")
+  legs.for(leg => print(tests(leg)))
+
+main()
+"#;
+
+/// A record laid out as a member of the union is told by its layout; any other is looked into, with the
+/// same answers.
+#[test]
+fn test_a_record_is_told_by_its_layout() {
+    let expected = [
+        "false true trip t1",
+        "true false walk 5",
+        "true false walk 6",
+        "true false walk 7",
+        "true true walk 8",
+        "true false walk 9",
+    ];
+    assert_eq!(run(LAYOUT_TESTS), expected);
+    if let Some(asan) = run_asan_case_full(LAYOUT_TESTS, None, true, true, true) {
+        assert_eq!(asan, expected);
+    }
+    let ir = build_ir(LAYOUT_TESTS);
+    assert!(ir.contains("layout_hit"), "no layout is compared:\n{ir}");
+}
+
+const UNION_FIELD_READS: &str = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map, for } from "std/iter"
+import { push, pop, length } from "std/array"
+
+type In = { "v": String }
+type A = { "name": String, "n": Int32, "tags": String[], "in": In, "by": { String: Int32 }, "a": Int32 }
+type B = { "name": String, "n": Int32, "tags": String[], "in": In, "by": { String: Int32 }, "b": String }
+type U = A | B
+
+val make = (i: Int32): U =>
+  val a: A = { "name": "a${toString(i)}", "n": i, "tags": ["t${toString(i)}"], "in": { "v": "i${toString(i)}" }, "by": { "k": i }, "a": 1 }
+  val b: B = { "name": "b${toString(i)}", "n": i, "tags": ["u${toString(i)}"], "in": { "v": "j${toString(i)}" }, "by": { "k": i }, "b": "x" }
+  if i % 2 == 0 then
+    return a
+  return b
+
+val show = (u: U, us: U[]): String =>
+  val name = u["name"]
+  val tags = u["tags"]
+  val inner = u["in"]
+  val by = u["by"]
+  u["name"] = "${name}!"
+  u["tags"] = ["gone"]
+  u["in"] = { "v": "gone" }
+  u["by"] = { "k": 100 }
+  if length(us) > 0 then
+    us.pop()
+  tags.push("kept")
+  return "${toString(u["n"])} ${name} ${tags.join(",")} ${inner["v"]} ${toString(by["k"])} now ${u["name"]} ${u["tags"].join(",")} ${u["in"]["v"]}"
+
+val read = (u: U): String =>
+  return "${toString(u["n"])} ${u["name"]} ${u["tags"].join(",")} ${u["in"]["v"]} ${toString(u["by"]["k"])}"
+
+val main = (): Null =>
+  val us = range(0, 4).map(i => make(i))
+  print(show(us[3], us))
+  print(show(us[0], us))
+  print(show(make(7), []))
+  val by: { String: Int32 } = { "k": 9 }
+  val wider = { "name": "w", "n": 9, "tags": ["z"], "in": { "v": "y" }, "by": by, "a": 2, "more": true }
+  print(read(wider))
+  val any: AnyVal = { "name": "d", "n": 8, "tags": ["q"], "in": { "v": "r" }, "by": { "k": 8 }, "b": "c" }
+  match any
+    is B => print(read(any))
+    else => print("no")
+
+main()
+"#;
+
+/// A field every member of a union declares alike is loaded from its slot, and what was read outlives
+/// a write to the record and the record's place in its list.
+#[test]
+fn test_a_union_field_is_loaded_from_its_slot() {
+    let expected = [
+        "3 b3 u3,kept j3 3 now b3! gone gone",
+        "0 a0 t0,kept i0 0 now a0! gone gone",
+        "7 b7 u7,kept j7 7 now b7! gone gone",
+        "9 w z y 9",
+        "8 d q r 8",
+    ];
+    assert_eq!(run(UNION_FIELD_READS), expected);
+    if let Some(asan) = run_asan_case_full(UNION_FIELD_READS, None, true, true, true) {
+        assert_eq!(asan, expected);
+    }
+    let ir = build_ir(UNION_FIELD_READS);
+    assert!(ir.contains("%ufield"), "no field is loaded from its slot:\n{ir}");
+}

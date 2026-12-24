@@ -1810,8 +1810,8 @@ impl<'ctx> Codegen<'ctx> {
             // plain boxed union qualify; any other use keeps the box built once at its `Coerce`.
             // Maps boxed temp -> (literal temp, bytes).
             let mut lit_box_cmp: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
+            let mut str_consts: StdMap<lir::Temp, String> = StdMap::new();
             {
-                let mut str_consts: StdMap<lir::Temp, String> = StdMap::new();
                 let mut cands: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
                 for blk in &func.blocks {
                     for ins in &blk.instructions {
@@ -2916,6 +2916,12 @@ impl<'ctx> Codegen<'ctx> {
                             // A pair meets a boxed parameter (or a box meets a pair parameter) at a call whose
                             // callee the pair analysis could not see into: convert by the callee's convention.
                             let mut fb_shells: Vec<PointerValue<'ctx>> = Vec::new();
+                            // Declared here rather than from its first call's arguments, which may be a pair.
+                            if matches!(callee, CallTarget::Named(name) if name == "lin_value_field_settled") {
+                                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                                let signature = self.context.bool_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false);
+                                self.get_or_declare_fn("lin_value_field_settled", signature);
+                            }
                             {
                                 // Every parameter is borrowed (PERFORMANCE.md § Ownership insertion): the caller keeps its reference across the call.
                                 let (callee_llvm, _convs): (Option<FunctionValue<'ctx>>, Vec<lir::Convention>) = match callee {
@@ -4371,8 +4377,14 @@ impl<'ctx> Codegen<'ctx> {
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
                                     self.scratch_request = self.scratch_candidates.contains(dst);
                                     self.borrow_read = self.scratch_borrowed.contains(dst);
+                                    let field = str_consts.get(key).filter(|_| obj_v.is_pointer_value() && obj_repr.nullable_sumnode_sum_ty().is_none());
+                                    let by_layout = field.and_then(|k| Some((k, self.union_field_layouts(obj_ty, k, result_ty)?)));
                                     result = Some(if func.borrows_record(*object, key_ty, result_ty) {
                                         self.record_pointer_elem(obj_v, key_v.into_int_value(), *proven_inbounds)
+                                    } else if let Some((field, layouts)) = by_layout {
+                                        self.union_field_read(obj_v.into_pointer_value(), field, result_ty, &layouts, |cg| {
+                                            cg.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds)
+                                        })
                                     } else {
                                         self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds)
                                     });

@@ -12971,6 +12971,67 @@ print("done ${xs[0]}")
     );
 }
 
+#[test]
+fn test_a_member_test_by_layout_leaks_nothing() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+
+type Trip = { "origin": String, "trip": String, "calls": Int32[] }
+type Walk = { "origin": String, "duration": Int32, "start": Int32 }
+type Leg = Trip | Walk
+
+val tests = (leg: Leg): String => "${toString(leg is Walk)} ${toString(leg is Trip)}"
+
+range(0, {N}).for(i =>
+  val trip: Leg = { "origin": "a${toString(i)}", "trip": "t", "calls": [i] }
+  val wider = { "origin": "b", "duration": i, "start": 1, "note": "n${toString(i)}" }
+  val walk: Leg = wider
+  print("${tests(trip)} ${tests(walk)}")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "member_test_by_layout",
+    )
+}
+
+#[test]
+fn test_a_union_field_loaded_from_its_slot_leaks_nothing() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString, join } from "std/string"
+import { length } from "std/array"
+
+type A = { "name": String, "tags": String[], "in": { "v": String }, "a": Int32 }
+type B = { "name": String, "tags": String[], "in": { "v": String }, "b": String }
+type U = A | B
+
+val show = (u: U): String =>
+  val name = u["name"]
+  val tags = u["tags"]
+  val inner = u["in"]
+  u["name"] = "other"
+  u["tags"] = []
+  u["in"] = { "v": "gone" }
+  return "${name} ${tags.join(",")} ${inner["v"]} ${u["name"]}"
+
+range(0, {N}).for(i =>
+  val a: U = { "name": "a${toString(i)}", "tags": ["t${toString(i)}"], "in": { "v": "v${toString(i)}" }, "a": i }
+  val b: U = { "name": "b", "tags": [], "in": { "v": "w" }, "b": "x${toString(i)}" }
+  print("${show(a)} ${show(b)}")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "union_field_from_slot",
+    )
+}
+
 /// A fold takes a reference of its own to a seed the function goes on using.
 #[test]
 fn test_a_fold_leaves_the_seed_it_starts_from() {

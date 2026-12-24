@@ -42,6 +42,9 @@ fn sealed_seq_int_key_layout(fields: &indexmap::IndexMap<String, Type>) -> Optio
     Some((base, slot_sz, first_ty))
 }
 
+/// A record layout's descriptor, and the fields it places.
+pub(crate) type FieldLayout<'ctx> = (inkwell::values::PointerValue<'ctx>, indexmap::IndexMap<String, Type>);
+
 impl<'ctx> Codegen<'ctx> {
 
     /// An array container, also behind a union whose only other member is `Null` (#713): its element
@@ -2195,6 +2198,84 @@ impl<'ctx> Codegen<'ctx> {
         let check = self.get_or_declare_fn("lin_array_check_store", self.context.void_type().fn_type(
             &[ptr_ty.into(), self.context.i64_type().into(), self.context.i8_type().into()], false));
         self.builder.call(check, &[arr.into(), idx.into(), tag.into()], "");
+    }
+
+    /// The record layouts under which `obj[key]`, with `obj` of the union type `obj_ty`, can be loaded
+    /// from its slot: every record member declares `key` at `result_ty` in a slot holding it as is.
+    /// `None` leaves the read to the lookup by name.
+    pub(crate) fn union_field_layouts(&mut self, obj_ty: &Type, key: &str, result_ty: &Type) -> Option<Vec<FieldLayout<'ctx>>> {
+        /// Past this many layouts the compares cost more code than they save.
+        const MOST: usize = 8;
+        fn records(ty: &Type, depth: usize, out: &mut Vec<Type>) -> bool {
+            match ty {
+                _ if depth > 16 => false,
+                Type::Union(members) => members.iter().all(|m| records(m, depth + 1, out)),
+                Type::Named(name) => Type::alias_body(name).is_some_and(|body| records(&body, depth + 1, out)),
+                Type::Object { .. } => {
+                    out.push(ty.clone());
+                    true
+                }
+                _ => true,
+            }
+        }
+        let plain = result_ty.is_numeric()
+            || matches!(result_ty, Type::Bool | Type::Str | Type::Array(_) | Type::Map { .. })
+            || Self::sealed_fields(result_ty).is_some();
+        let mut members = Vec::new();
+        if !plain || !Self::is_union_type(obj_ty) || Self::is_sum_type(obj_ty) || !records(obj_ty, 0, &mut members) {
+            return None;
+        }
+        if members.is_empty() || members.len() > MOST {
+            return None;
+        }
+        let mut layouts: Vec<FieldLayout<'ctx>> = Vec::new();
+        for member in &members {
+            let fields = Self::sealed_fields(member)?.clone();
+            if fields.get(key) != Some(result_ty) || Self::field_slot(result_ty).is_tagged() {
+                return None;
+            }
+            let desc = self.sealed_named_descriptor(&fields);
+            if layouts.iter().all(|(d, _)| *d != desc) {
+                layouts.push((desc, fields));
+            }
+        }
+        Some(layouts)
+    }
+
+    /// `obj[key]` for a union `obj` whose record is laid out as one of `layouts`, loaded from its slot
+    /// and owned as the lookup by name would hand it back; `other` reads any other value.
+    pub(crate) fn union_field_read(
+        &mut self,
+        obj: inkwell::values::PointerValue<'ctx>,
+        key: &str,
+        result_ty: &Type,
+        layouts: &[FieldLayout<'ctx>],
+        other: impl FnOnce(&mut Self) -> BasicValueEnum<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let done = self.context.append_basic_block(llvm_fn, "ufield_done");
+        let descs: Vec<_> = layouts.iter().map(|(desc, _)| *desc).collect();
+        let (by_name, record, hits) = self.emit_layout_switch(obj, &descs);
+        let mut read = Vec::new();
+        for ((_, fields), hit) in layouts.iter().zip(hits) {
+            self.builder.position_at_end(hit);
+            let value = self.sealed_field_get(record.into(), key, fields, result_ty);
+            if Self::result_is_heap_pointer(result_ty) {
+                self.emit_rc_retain_inline(value.into_pointer_value());
+            }
+            read.push((value, self.builder.get_insert_block().unwrap()));
+            self.builder.unconditional_branch(done);
+        }
+        self.builder.position_at_end(by_name);
+        let value = other(self);
+        read.push((value, self.builder.get_insert_block().unwrap()));
+        self.builder.unconditional_branch(done);
+        self.builder.position_at_end(done);
+        let phi = self.builder.phi(value.get_type(), "ufield");
+        for (value, from) in &read {
+            phi.add_incoming(&[(value, *from)]);
+        }
+        phi.as_basic_value()
     }
 
     /// Owned `+1` box of field `key` of a boxed `TAG_RECORD` or `TAG_SUMNODE` value `obj` (`tag` is its

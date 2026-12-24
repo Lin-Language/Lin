@@ -2009,13 +2009,7 @@ pub unsafe extern "C" fn lin_value_has_field(tagged: *const u8, key: *const crat
             if named_desc.is_null() { return 0; }
             if key.is_null() { return 0; }
             let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
-            let mut found = false;
-            crate::sealed::record_walk_fields(named_desc, |name_bytes, _offset, _nkind, _nested| {
-                if !found && name_bytes == key_bytes {
-                    found = true;
-                }
-            });
-            found as u8
+            crate::sealed::record_find_field(named_desc, key_bytes).is_some() as u8
         }
         TAG_SUMNODE => {
             let m = crate::map::dynamic_to_map(tv);
