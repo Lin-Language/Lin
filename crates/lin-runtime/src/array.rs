@@ -287,6 +287,7 @@ pub unsafe extern "C" fn lin_array_adopt_contents(src: *mut LinArray, fresh: *mu
     core::mem::swap(&mut (*src).len, &mut (*fresh).len);
     core::mem::swap(&mut (*src).cap, &mut (*fresh).cap);
     core::mem::swap(&mut (*src).data, &mut (*fresh).data);
+    core::mem::swap(&mut (*src).front, &mut (*fresh).front);
     core::mem::swap(&mut (*src).elem_stride, &mut (*fresh).elem_stride);
     core::mem::swap(&mut (*src).elem_desc, &mut (*fresh).elem_desc);
     core::mem::swap(&mut (*src).elem_named_desc, &mut (*fresh).elem_named_desc);
@@ -678,6 +679,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_set(arr: *mut LinArray, idx: i6
 /// Make the new list `arr` a read-only copy. It is left full, so that no push reaches it without
 /// passing the growth path, which refuses; the allocator frees it by address alone.
 pub(crate) unsafe fn seal_copy(arr: *mut LinArray) {
+    rebase(arr);
     (*arr)._pad3[2] = 1;
     (*arr).cap = (*arr).len;
 }
@@ -687,6 +689,7 @@ pub(crate) const FIXED_LENGTH: u8 = 4;
 
 /// Give the new list `arr` the fixed length of a tuple. Like a read-only copy it is left full.
 pub(crate) unsafe fn fix_length(arr: *mut LinArray) {
+    rebase(arr);
     (*arr)._pad3[2] |= FIXED_LENGTH;
     (*arr).cap = (*arr).len;
 }
@@ -717,6 +720,7 @@ unsafe fn fault_growth(arr: *const LinArray) -> ! {
 
 /// Make the pointer array `arr` a read-only copy: it faults on a push, as on any other write.
 pub(crate) unsafe fn seal_read_only_copy(arr: *mut LinArray) {
+    rebase(arr);
     let len = (*arr).len;
     (*arr).data = realloc((*arr).data as *mut u8, ptr_array_data_layout((*arr).cap), ptr_array_data_layout(len).size()) as *mut LinArrayElem;
     (*arr).cap = len;
@@ -4158,6 +4162,24 @@ mod free_layout_tests {
 
     unsafe fn floats(list: *const LinArray) -> Vec<f64> {
         std::slice::from_raw_parts((*list).data as *const f64, (*list).len as usize).to_vec()
+    }
+
+    #[test]
+    fn contents_adopted_by_a_list_with_a_front_gap_bring_their_own_front() {
+        unsafe {
+            let list = lin_flat_array_alloc_f64(64);
+            for n in 0..40 {
+                lin_flat_array_push_f64(list, n as f64);
+            }
+            cut_unshared(list, 8, 40);
+            assert_eq!((*list).front, 64);
+            let fresh = lin_flat_array_alloc_f64(4);
+            lin_flat_array_push_f64(fresh, 7.0);
+            assert_eq!(lin_array_adopt_contents(list, fresh), list);
+            assert_eq!(((*list).front, floats(list)), (0, vec![7.0]));
+            lin_array_release(list);
+            lin_array_release(list);
+        }
     }
 
     #[test]

@@ -1521,3 +1521,66 @@ fn test_a_list_dropped_from_the_front_behaves_like_a_copy() {
         "queue",
     );
 }
+
+const GAP_SRC: &str = r##"import { print } from "std/io"
+import { range, for, drop, reduce } from "std/iter"
+import { toString } from "std/string"
+import { length, push } from "std/array"
+import { toJson } from "std/json"
+import { worker, request, close, frozen } from "std/async"
+
+type R = { "n": Int32, "s": String }
+
+val dropped = <T>(make: (Int32) => T): T[] =>
+  var q: T[] = []
+  range(0, 40).for(i => push(q, make(i)))
+  range(0, 37).for(i => q = q.drop(1))
+  return q
+
+val word = (i: Int32): String => "w${i}"
+val number = (i: Int32): Float64 => i * 1.5
+val record = (i: Int32): R => { "n": i, "s": "r${i}" }
+
+val main = (): Null =>
+  val w = worker((xs: R[]): String =>
+    push(xs, record(1))
+    return toString(xs), () => null)
+  val records = dropped(record)
+  val reply = request(w, records)
+  print(if reply is Error then "error" else reply)
+  close(w)
+  print(toString(records))
+  val words: String[] = frozen(dropped(word))
+  val packed: R[] = frozen(dropped(record))
+  print("${toString(words)} ${toString(packed)}")
+  print("${toJson(dropped(word))} ${toJson(dropped(number))} ${toJson(dropped(record))}")
+  val loose: AnyVal = dropped(number)
+  if loose is Float64[] then
+    push(loose, 9.0)
+  print(toString(loose))
+  val mixed: AnyVal = dropped(record)
+  if mixed is R[] then
+    push(mixed, record(2))
+  print(toString(mixed))
+  return null
+
+main()
+"##;
+
+const GAP_OUT: &str = r##"[{"n": 37, "s": "r37"}, {"n": 38, "s": "r38"}, {"n": 39, "s": "r39"}, {"n": 1, "s": "r1"}]
+[{"n": 37, "s": "r37"}, {"n": 38, "s": "r38"}, {"n": 39, "s": "r39"}]
+["w37", "w38", "w39"] [{"n": 37, "s": "r37"}, {"n": 38, "s": "r38"}, {"n": 39, "s": "r39"}]
+["w37","w38","w39"] [55.5,57.0,58.5] [{"n":37,"s":"r37"},{"n":38,"s":"r38"},{"n":39,"s":"r39"}]
+[55.5, 57.0, 58.5, 9.0]
+[{"n": 37, "s": "r37"}, {"n": 38, "s": "r38"}, {"n": 39, "s": "r39"}, {"n": 2, "s": "r2"}]"##;
+
+/// A list with free slots in front of its elements is sent to a worker, frozen, written as JSON and
+/// converted from `AnyVal` like any other.
+#[test]
+fn test_a_list_with_a_front_gap_is_sent_frozen_written_and_converted() {
+    let expected: Vec<&str> = GAP_OUT.lines().collect();
+    assert_eq!(run_rc_exact(GAP_SRC), expected);
+    if let Some(out) = run_asan_case(GAP_SRC, true, true) {
+        assert_eq!(out, expected);
+    }
+}
