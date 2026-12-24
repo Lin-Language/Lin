@@ -111,9 +111,15 @@ pub fn elide_rc(module: &mut LinModule, named_conv_map: &HashMap<String, Vec<Con
         set_slot_ctx(func, &writes);
         // These passes remove instructions only, so one post-dominator tree serves all three.
         let postdom = &PostDom::compute(func);
-        elide_rc_fn(func, postdom, &conv_map, named_conv_map);
-        elide_clonebox_reads_fn(func, postdom, &conv_map, named_conv_map);
-        elide_fieldget_retain_fn(func, postdom, &conv_map, named_conv_map);
+        // Computed by the first pass with a pair to judge, and kept until a pass changes the function.
+        let mut liveness = OnceCell::new();
+        if elide_rc_fn(func, postdom, &liveness, &conv_map, named_conv_map) {
+            liveness = OnceCell::new();
+        }
+        if elide_clonebox_reads_fn(func, postdom, &liveness, &conv_map, named_conv_map) {
+            liveness = OnceCell::new();
+        }
+        elide_fieldget_retain_fn(func, postdom, &liveness, &conv_map, named_conv_map);
     }
     STRICT_VIEWS.with(|c| c.set(false));
     SLOT_CTX.with(|c| *c.borrow_mut() = None);
@@ -121,9 +127,7 @@ pub fn elide_rc(module: &mut LinModule, named_conv_map: &HashMap<String, Vec<Con
     VIEW_CALLS.with(|c| c.borrow_mut().clear());
 }
 
-fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
-    let liveness = Liveness::compute(func);
-
+fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, live: &OnceCell<Liveness>, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) -> bool {
     // Build a map from BlockId → index in func.blocks for fast lookup.
     let block_index: HashMap<BlockId, usize> = func
         .blocks
@@ -137,7 +141,7 @@ fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<Fun
     // A borrowed read whose container a call may change while the read is live keeps its Retain/Release: the pair is
     // what holds the value across that call (#519). The path checks below only walk the post-dominator chain, so a call
     // in a loop body or one arm of a branch would be missed; liveness sees every block.
-    let view_pinned = views_live_across_a_clobber(func, &liveness);
+    let view_pinned = views_live_across_a_clobber(func, live);
     let flow = OnceCell::new();
 
     for block_idx in 0..func.blocks.len() {
@@ -168,7 +172,7 @@ fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<Fun
             {
                 if path_has_no_interference(*retain_val, retain_idx, release_idx, &instrs, conv_map, named_conv_map)
                     && release_is_last_use(
-                        &liveness,
+                        live.get_or_init(|| Liveness::compute(func)),
                         &func.blocks[block_idx],
                         release_idx,
                         *retain_val,
@@ -251,7 +255,7 @@ fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<Fun
                 // Release, so an outer reference already keeps the value alive and
                 // removing the inner pair leaves RC balanced on every path.
                 let last_use = release_is_last_use(
-                    &liveness,
+                    live.get_or_init(|| Liveness::compute(func)),
                     &func.blocks[release_block_idx],
                     release_instr_idx,
                     *retain_val,
@@ -270,6 +274,7 @@ fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<Fun
 
     // Remove instructions in reverse order so indices stay valid.
     remove_marked(func, &to_remove);
+    !to_remove.is_empty()
 }
 
 /// Remove the marked `(block, instruction)` positions, highest index first so the rest stay valid.
@@ -1429,13 +1434,14 @@ fn set_view_calls(func: &LinFunction, writes: &Writes) {
 }
 
 /// The retained borrowed reads of [`VIEW_CALLS`] that are live at (or used by) a call that may change their container.
-fn views_live_across_a_clobber(func: &LinFunction, liveness: &Liveness) -> HashSet<Temp> {
+fn views_live_across_a_clobber(func: &LinFunction, live: &OnceCell<Liveness>) -> HashSet<Temp> {
     VIEW_CALLS.with(|c| {
         let c = c.borrow();
         let mut out = HashSet::new();
         if c.is_empty() {
             return out;
         }
+        let liveness = live.get_or_init(|| Liveness::compute(func));
         for b in &func.blocks {
             for (k, i) in b.instructions.iter().enumerate() {
                 for (v, calls) in c.iter() {
@@ -1612,7 +1618,7 @@ fn alias_roots(func: &LinFunction) -> HashMap<Temp, Temp> {
     keys.into_iter().map(|t| (t, find(&mut p, t))).collect()
 }
 
-fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
+fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, live: &OnceCell<Liveness>, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) -> bool {
     let roots = alias_roots(func);
     let aliased = aliased_temps(func);
     let succs: Vec<Vec<usize>> = {
@@ -1624,8 +1630,6 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: 
     // source is another elided clone (or whose result is the source of one) keeps its box
     let mut elided_dsts: HashSet<Temp> = HashSet::new();
     let mut elided_srcs: HashSet<Temp> = HashSet::new();
-    // Compute liveness and post-dominators once.
-    let liveness = Liveness::compute(func);
     let flow = OnceCell::new();
     let block_index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
 
@@ -1682,6 +1686,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: 
             // - Intermediate blocks: `dst ∈ live_in`.
 
             // Collect all block_indices where dst is live_in (intermediate blocks):
+            let liveness = live.get_or_init(|| Liveness::compute(func));
             let live_blocks: Vec<usize> = func.blocks.iter().enumerate().filter_map(|(bi, b)| {
                 if liveness.live_in.get(&b.id).map_or(false, |s| s.contains(&dst)) {
                     Some(bi)
@@ -1793,7 +1798,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: 
     }
 
     if elisions.is_empty() {
-        return;
+        return false;
     }
 
     // Apply elisions: substitute dst→src in all collected sites, remove CloneBox + Release.
@@ -1817,6 +1822,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: 
 
     // Remove in descending order per block.
     remove_marked(func, &to_remove);
+    true
 }
 
 /// Returns true for union-typed CloneBox — the case where a fresh box is
@@ -1872,8 +1878,7 @@ struct FieldGetElision {
     release_instr_idx: usize,
 }
 
-fn elide_fieldget_retain_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
-    let liveness = Liveness::compute(func);
+fn elide_fieldget_retain_fn(func: &mut LinFunction, postdom: &PostDom, live: &OnceCell<Liveness>, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
     let flow = OnceCell::new();
     let block_index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
 
@@ -1924,6 +1929,7 @@ fn elide_fieldget_retain_fn(func: &mut LinFunction, postdom: &PostDom, conv_map:
             let release_block_id = func.blocks[release_block_idx].id;
 
             // STEP 2: Collect all blocks where `dst` is live_in (intermediate blocks).
+            let liveness = live.get_or_init(|| Liveness::compute(func));
             let live_blocks: Vec<usize> = func.blocks.iter().enumerate().filter_map(|(bi, b)| {
                 if liveness.live_in.get(&b.id).map_or(false, |s| s.contains(&dst)) {
                     Some(bi)
@@ -3570,7 +3576,7 @@ mod tests {
         let named_conv_map = HashMap::new();
         let mut func = make_clonebox_fn(FuncId(0), instrs);
         let postdom = PostDom::compute(&func);
-        elide_clonebox_reads_fn(&mut func, &postdom, &conv_map, &named_conv_map);
+        elide_clonebox_reads_fn(&mut func, &postdom, &OnceCell::new(), &conv_map, &named_conv_map);
         // The CloneBox (Str-typed) must survive the CloneBox-read pass.
         assert_eq!(count_clonebox(&func, Temp(1)), 1, "Non-union CloneBox must not be touched by clonebox-read pass");
     }

@@ -292,7 +292,7 @@ pub(crate) fn plans(func: &lir::LinFunction, scalar_parts: &HashMap<lir::Temp, l
                 .filter(|i| !matches!(i, Instruction::Release { .. }))
                 .flat_map(|i| instr_use_def(i).0)
                 .chain(terminator_uses(&block.terminator))
-                .chain(liveness.live_out.get(&block.id).into_iter().flatten().copied())
+                .chain(liveness.live_out.get(&block.id).into_iter().flat_map(|live| live.iter()))
                 .any(|t| reach.contains(&t));
             if !used_later {
                 out.insert(result, Plan { members, releases, slot });
