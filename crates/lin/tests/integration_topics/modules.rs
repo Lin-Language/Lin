@@ -1155,7 +1155,7 @@ fn test_rebuilding_unchanged_modules_writes_no_new_cache_entries() {
     let bin = dir.join("main_bin");
     let entries = || {
         assert!(lin_cmd().args(["build", main.to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().unwrap().status.success());
-        let mut names: Vec<_> = fs::read_dir(dir.join(".lin-cache")).unwrap().map(|e| e.unwrap().file_name()).collect();
+        let mut names: Vec<_> = fs::read_dir(cache_entry_dir(&dir)).unwrap().map(|e| e.unwrap().file_name()).collect();
         names.sort();
         names
     };

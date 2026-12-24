@@ -1,6 +1,8 @@
 //! Binary production pipeline for Lin.
 //! Orchestrates: source -> lex -> parse -> type check -> LLVM codegen -> link -> binary.
 
+mod cache_dir;
+
 use lin_check::stdlib::source as stdlib_source;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -926,11 +928,18 @@ fn scc_taken_generic_bases(
     taken.into_iter().collect()
 }
 
+/// The directory this compiler build keeps its cache entries in.
+fn entry_dir(base_dir: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let id = format!("{:x}", Sha256::digest(cache_stamp()));
+    cache_dir::entry_dir(base_dir, &id[..16])
+}
+
 /// Try to load a cached `TypedModule` for cache `key` from `.lin-cache/`.
 /// Returns `None` if no cache entry exists, it is unreadable, or its version stamp is incompatible.
 fn load_cache(key: &str, base_dir: &Path) -> Option<TypedModule> {
-    let cache_path = base_dir.join(".lin-cache").join(format!("{}.typed", key));
-    let bytes = std::fs::read(&cache_path).ok()?;
+    let cache_path = entry_dir(base_dir).join(format!("{}.typed", key));
+    let bytes = cache_dir::read(&cache_path)?;
     let payload = verify_stamp(&bytes)?;
     bincode::deserialize(payload).ok()
 }
@@ -954,8 +963,8 @@ fn unique_tmp_path(cache_dir: &Path, key: &str, ext: &str) -> PathBuf {
 /// Save a `TypedModule` to `.lin-cache/` keyed by `key`.
 /// Uses write-to-temp-then-rename for atomic, concurrent-safe cache writes.
 fn save_cache(key: &str, module: &TypedModule, base_dir: &Path) {
-    let cache_dir = base_dir.join(".lin-cache");
-    if std::fs::create_dir_all(&cache_dir).is_err() {
+    let cache_dir = entry_dir(base_dir);
+    if !cache_dir::prepare(&cache_dir) {
         return;
     }
     let final_path = cache_dir.join(format!("{}.typed", key));
@@ -966,13 +975,14 @@ fn save_cache(key: &str, module: &TypedModule, base_dir: &Path) {
             let _ = std::fs::rename(&tmp_path, &final_path);
         }
     }
+    cache_dir::trim_after_write(&cache_dir, key);
 }
 
 /// Save the `ModuleSignature` for a module alongside its TypedModule cache.
 /// Uses write-to-temp-then-rename for atomic, concurrent-safe cache writes.
 fn save_signature(key: &str, sig: &ModuleSignature, base_dir: &Path) {
-    let cache_dir = base_dir.join(".lin-cache");
-    if std::fs::create_dir_all(&cache_dir).is_err() {
+    let cache_dir = entry_dir(base_dir);
+    if !cache_dir::prepare(&cache_dir) {
         return;
     }
     let final_path = cache_dir.join(format!("{}.sig", key));
@@ -988,8 +998,8 @@ fn save_signature(key: &str, sig: &ModuleSignature, base_dir: &Path) {
 /// Load a cached `ModuleSignature` for cache `key`. Returns `None` if not found, unreadable, or
 /// its version stamp is incompatible.
 fn load_signature(key: &str, base_dir: &Path) -> Option<ModuleSignature> {
-    let sig_path = base_dir.join(".lin-cache").join(format!("{}.sig", key));
-    let bytes = std::fs::read(&sig_path).ok()?;
+    let sig_path = entry_dir(base_dir).join(format!("{}.sig", key));
+    let bytes = cache_dir::read(&sig_path)?;
     let payload = verify_stamp(&bytes)?;
     ModuleSignature::from_bytes(payload)
 }
