@@ -1401,13 +1401,11 @@ impl Type {
     fn insert_record_alias(name: &str, ty: &Type) {
         let Type::Object { fields, .. } = ty else { return };
         bump_alias_generation();
-        RECORD_ALIASES.with(|m| {
-            let mut m = m.borrow_mut();
-            let v = m.entry(name.to_string()).or_default();
-            if !v.iter().any(|f| Type::same_record_fields(f, fields)) {
-                v.push(fields.clone());
-            }
-        });
+        // Compared outside a mutable borrow: comparing layouts reads the registry.
+        let known = RECORD_ALIASES.with(|m| m.borrow().get(name).cloned()).unwrap_or_default();
+        if !known.iter().any(|f| Type::same_record_fields(f, fields)) {
+            RECORD_ALIASES.with(|m| m.borrow_mut().entry(name.to_string()).or_default().push(fields.clone()));
+        }
     }
 
     /// Puts the record registry, which recursive record layouts are resolved through, into the spelling
@@ -1415,18 +1413,18 @@ impl Type {
     /// declarations with their literal types.
     pub fn respell_record_registry(spell: impl Fn(&Type) -> Type) {
         bump_alias_generation();
-        RECORD_ALIASES.with(|m| {
-            for layouts in m.borrow_mut().values_mut() {
-                let mut respelt: Vec<IndexMap<String, Type>> = Vec::new();
-                for fields in layouts.drain(..) {
-                    let fields = fields.into_iter().map(|(name, ty)| (name, spell(&ty))).collect();
-                    if !respelt.iter().any(|f| Type::same_record_fields(f, &fields)) {
-                        respelt.push(fields);
-                    }
+        let mut records = RECORD_ALIASES.with(|m| m.borrow().clone());
+        for layouts in records.values_mut() {
+            let mut respelt: Vec<IndexMap<String, Type>> = Vec::new();
+            for fields in layouts.drain(..) {
+                let fields = fields.into_iter().map(|(name, ty)| (name, spell(&ty))).collect();
+                if !respelt.iter().any(|f| Type::same_record_fields(f, &fields)) {
+                    respelt.push(fields);
                 }
-                *layouts = respelt;
             }
-        });
+            *layouts = respelt;
+        }
+        RECORD_ALIASES.with(|m| *m.borrow_mut() = records);
     }
 
     /// Same field names, each field the same record layout.
