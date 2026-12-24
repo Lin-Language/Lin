@@ -2612,11 +2612,7 @@ impl<'ctx> Codegen<'ctx> {
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
         let sp = s.into_pointer_value();
-        let word_p = unsafe { self.builder.gep(i8_ty, sp, &[i64_ty.const_int(8, false)], "slen_word_p") };
-        let word = self.builder.load(i64_ty, word_p, "slen_word").into_int_value();
-        let shifted = self.builder.right_shift(word, i64_ty.const_int(lin_common::hash::ASCII_STATE_SHIFT as u64, false), false, "slen_state_sh");
-        let state = self.builder.and(shifted, i64_ty.const_int(3, false), "slen_state");
-        let is_ascii = self.builder.int_compare(inkwell::IntPredicate::EQ, state, i64_ty.const_int(lin_common::hash::ASCII_STATE_ASCII, false), "slen_ascii");
+        let is_ascii = self.string_is_ascii(sp);
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let fast_b = self.context.append_basic_block(llvm_fn, "slen_fast");
         let slow_b = self.context.append_basic_block(llvm_fn, "slen_slow");

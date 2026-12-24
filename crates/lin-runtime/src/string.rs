@@ -20,7 +20,7 @@ use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLO
 pub struct LinString {
     pub refcount: u32,
     pub len: u32,
-    pub hash: u64,   // `lin_common::hash::hash_word` of data (multiply-fold, ASCII state in bits 55-56); 0 = not yet computed
+    pub hash: u64,   // `lin_common::hash::hash_word` of data (multiply-fold, ASCII state in bits 48-49); 0 = not yet computed
     pub data: [u8; 0],
 }
 
@@ -462,7 +462,7 @@ impl LinString {
     }
 
     /// Return the cached hash word of this string's bytes (`lin_common::hash::hash_word`: multiply-fold
-    /// with the ASCII state in bits 55-56), computing it if absent.
+    /// with the ASCII state in bits 48-49), computing it if absent.
     /// A zero `hash` field means "not yet computed"; this writes the computed value back.
     /// SAFETY: as `hash_cell`; must not be called on a string stored in read-only memory (rodata)
     /// whose word is unpopulated. Callers that deal with potentially-rodata strings
