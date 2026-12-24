@@ -5776,6 +5776,29 @@ fn test_an_applied_lambda_types_its_parameters_for_arithmetic() {
     assert_eq!(out, vec!["2"]);
 }
 
+/// `count` record types, each naming the next two, with a value of the first.
+fn types_naming_the_next_two(count: usize) -> String {
+    let mut source = String::from("import { print } from \"std/io\"\n");
+    for i in 0..count {
+        source += &format!(
+            "type T{i} = {{ \"v\": Int32, \"a\": T{} | Null, \"b\": T{}[] }}\n",
+            (i + 1) % count,
+            (i + 2) % count
+        );
+    }
+    source + "val x: T0 = { \"v\": 7, \"a\": null, \"b\": [] }\nprint(\"${x[\"v\"]}\")\n"
+}
+
+/// #1252: types that unfold past the size limit are refused; ones below it work.
+#[test]
+fn test_mutually_recursive_types_past_the_size_limit_are_an_error() {
+    assert_eq!(run(&types_naming_the_next_two(6)), vec!["7"]);
+    let (ok, errors) = check_source(&types_naming_the_next_two(10));
+    assert!(!ok && errors.contains("this type is too large to check"), "{errors}");
+    assert_eq!(errors.matches("Error:").count(), 1, "{errors}");
+    assert!(errors.contains("make fewer of these types name each other"), "{errors}");
+}
+
 /// Each source fails to check, saying `hint`.
 fn assert_hinted(cases: &[(&str, &str)]) {
     for (source, hint) in cases {

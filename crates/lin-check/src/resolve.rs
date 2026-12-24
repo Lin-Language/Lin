@@ -1,6 +1,7 @@
 use indexmap::IndexMap;
 use lin_common::Span;
 use lin_parse::ast::TypeExpr;
+use std::sync::atomic::Ordering::Relaxed;
 use crate::env::TypeEnv;
 use crate::types::Type;
 
@@ -20,7 +21,35 @@ pub fn resolve_type_spanned(
     type_expr: &TypeExpr,
     env: &TypeEnv,
 ) -> Result<Type, (Span, String, Option<String>)> {
+    start_expansion(env);
     resolve_type_inner(type_expr, env, &mut std::collections::HashSet::new())
+}
+
+/// Most type nodes one expansion may unfold (COMPILER.md § Type size limit).
+pub(crate) const TYPE_SIZE_LIMIT: usize = 1_000_000;
+
+pub(crate) const TYPE_TOO_LARGE: &str = "this type is too large to check: written out in full it has too many parts, \
+which happens when several types refer to each other";
+
+pub(crate) const TYPE_TOO_LARGE_HELP: &str = "make fewer of these types name each other, or declare a field that refers to \
+one of them as `AnyVal`";
+
+/// A new count for a new expansion. A type that has already passed the limit keeps every later one failing, so
+/// the module stops without unfolding it again.
+fn start_expansion(env: &TypeEnv) {
+    if !env.budget.oversized.load(Relaxed) {
+        env.budget.unfolded.store(0, Relaxed);
+    }
+}
+
+/// [`expand_named_body`] with a count of its own.
+pub(crate) fn expand_declaration(
+    ty: &Type,
+    env: &TypeEnv,
+    visiting: &mut std::collections::HashSet<String>,
+) -> Result<Type, String> {
+    start_expansion(env);
+    expand_named_body(ty, env, visiting)
 }
 
 fn resolve_type_inner(
@@ -691,6 +720,10 @@ pub(crate) fn expand_named_body(
     env: &TypeEnv,
     visiting: &mut std::collections::HashSet<String>,
 ) -> Result<Type, String> {
+    if env.budget.unfolded.fetch_add(1, Relaxed) >= TYPE_SIZE_LIMIT {
+        env.budget.oversized.store(true, Relaxed);
+        return Err(TYPE_TOO_LARGE.to_string());
+    }
     match ty {
         Type::Named(n) => resolve_named_cycle(n, env, visiting),
         Type::Array(inner) => Ok(Type::Array(Box::new(expand_named_body(inner, env, visiting)?))),

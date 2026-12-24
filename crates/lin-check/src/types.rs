@@ -1218,6 +1218,8 @@ impl Type {
     }
 
     fn sum_type_discriminant_uncached(ty: &Type) -> Option<String> {
+        #[cfg(test)]
+        UNCACHED_DISCRIMINANT_RUNS.with(|c| c.set(c.get() + 1));
         let variants = match ty {
             Type::Union(vs) => vs,
             _ => return None,
@@ -1470,8 +1472,6 @@ impl Type {
         Type::sum_type_discriminant(ty).is_some()
     }
 
-    /// Stage-3 NullableRecord gate: `Some(fields)` iff `ty` is `T | Null` where `T` is a sealed
-    /// record. Excludes sum types (those use the SumNode path). FAIL SAFE: `None` → boxed.
     /// A union whose one non-`Null` member is a sealed object: the only shape
     /// [`Type::nullable_sealed_record`] accepts.
     fn is_record_or_null(&self) -> bool {
@@ -1480,6 +1480,8 @@ impl Type {
         matches!((others.next(), others.next()), (Some(Type::Object { sealed: true, .. }), None))
     }
 
+    /// Stage-3 NullableRecord gate: `Some(fields)` iff `ty` is `T | Null` where `T` is a sealed
+    /// record. Excludes sum types (those use the SumNode path). FAIL SAFE: `None` → boxed.
     pub fn nullable_sealed_record(ty: &Type) -> Option<&IndexMap<String, Type>> {
         if !ty.is_record_or_null() {
             return None;
@@ -2318,4 +2320,54 @@ mod display_tests {
 
 fn bump_alias_generation() {
     ALIAS_GENERATION.with(|g| g.set(g.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    static UNCACHED_DISCRIMINANT_RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+mod predicate_cost_tests {
+    use super::{Type, UNCACHED_DISCRIMINANT_RUNS};
+    use crate::Checker;
+
+    /// Every record and sum refers to the others, so proving any one of them walks all of them.
+    const SOURCE: &str = r#"
+type Num = { "kind": "num", "v": Int32 }
+type Add = { "kind": "add", "l": Expr, "r": Expr, "in": Block | Null }
+type Call = { "kind": "call", "args": Expr[], "body": Block | Null }
+type Expr = Num | Add | Call
+type Set = { "op": "set", "value": Expr, "scope": Block | Null }
+type Loop = { "op": "loop", "body": Block }
+type Stmt = Set | Loop
+type Block = { "stmts": Stmt[], "outer": Block | Null }
+export val program = (b: Block, s: Stmt, e: Expr): Block => b
+"#;
+
+    #[test]
+    fn mutually_recursive_types_are_not_proved_over_and_over() {
+        let mut lexer = lin_lex::Lexer::new(SOURCE, 0);
+        let module = lin_parse::Parser::new(lexer.tokenize()).parse_module();
+        UNCACHED_DISCRIMINANT_RUNS.with(|c| c.set(0));
+        let typed = Checker::new().check_module(&module).expect("the module type-checks");
+        let aliases: Vec<Type> = typed.sum_aliases.iter().map(|(_, t)| t.clone()).collect();
+        for _ in 0..3 {
+            for ty in &aliases {
+                Type::sum_type_eligible(ty);
+                if let Type::Union(variants) = ty {
+                    for v in variants {
+                        Type::sealed_fields(v);
+                        Type::nullable_sealed_record(&Type::Union(vec![v.clone(), Type::Null]));
+                    }
+                }
+            }
+        }
+        assert!(!aliases.is_empty());
+        let runs = UNCACHED_DISCRIMINANT_RUNS.with(|c| c.get());
+        assert!(runs <= BOUND, "the sum gate ran {runs} times");
+    }
+
+    /// 28 runs when answers are recorded from inside a proof, 112 when they are not.
+    const BOUND: u64 = 40;
 }
