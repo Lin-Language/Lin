@@ -102,6 +102,8 @@ pub(crate) const RUNTIME_FRESH_RESULT: &[&str] = &[
     "lin_map_raw_key_at",
     "lin_map_raw_value_at",
     "lin_array_at",
+    // the box `lin_array_at` builds, holding the list's reference
+    "lin_list_take",
     // `make_exec_result` / `lin_box_int64` / `lin_box_int32` of a new value, or `make_error_tagged`
     "lin_process_exec",
     "lin_process_shell",

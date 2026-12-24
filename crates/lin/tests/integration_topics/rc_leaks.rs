@@ -12863,3 +12863,57 @@ range(0, {N}).for(i =>
         "sort_by_columns",
     )
 }
+
+/// #1316: `std/test` catches a fault in a test body; under a sanitiser the unwound frames release what they hold, and
+/// a `withLock` lock is free for the next test.
+#[test]
+fn test_a_fault_caught_by_std_test_releases_the_unwound_frames() {
+    let source = r##"import { expect, toBe, test, suite, run } from "std/test"
+import { shared, withLock } from "std/async"
+
+val inner = (held: String[]): String =>
+  val xs: String[] = []
+  val y = xs[0]
+  return "${held[0]}${y}"
+
+val body = () =>
+  val held = ["held ${1}"]
+  return [expect(inner(held)).toBe("")]
+
+val counter = shared(0)
+
+val holds = () => [expect(counter.withLock(n => inner(["locked ${n}"]))).toBe("")]
+
+val takes = () => [expect(counter.withLock(n => n + 1)).toBe(1)]
+
+run(suite("leak", [
+  test("a fault inside a test", body),
+  test("a fault inside withLock", holds),
+  test("needs the lock", takes)
+]))
+"##;
+    // The failed test makes the program exit non-zero, so run it here rather than through `run_asan_case`.
+    let ws = workspace_root();
+    if leak_runtime::fresh_asan_runtime().is_none() {
+        eprintln!("skipped: ASan runtime not built (scripts/build-asan-runtime.sh)");
+        return;
+    }
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_{id}"));
+    fs::write(&src, source).unwrap();
+    let compile = lin_cmd()
+        .env("LIN_SANITIZE", "address")
+        .env_remove("LIN_RUNTIME_LIB")
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    let _ = fs::remove_file(&src);
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let out = Command::new(&bin).env("ASAN_OPTIONS", "detect_leaks=1").output().unwrap();
+    let _ = fs::remove_file(&bin);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("ok  needs the lock"), "{err}");
+    assert!(!err.contains("Sanitizer"), "{err}");
+}

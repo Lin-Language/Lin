@@ -6750,3 +6750,101 @@ print(g(v))
 "#;
     assert_eq!(run(src), vec!["3", "3"]);
 }
+
+const BINARY_OPERATORS: [&str; 20] = [
+    "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "<<", ">>", "&", "^", "|", "&&", "||", "??", "=",
+];
+
+/// Source with `{op}` ending a line, in every place an expression can stand, with the operand
+/// indented below it, and at the same column.
+fn trailing_operator_sources(op: &str) -> Vec<String> {
+    [
+        "val f = (a: Int32) =>\n  val b = a\n  return b {op}\n    a\n",
+        "val f = (a: Int32) =>\n  val x = a {op}\n    a\n  return x\n",
+        "val a = 1\nval x = a {op}\na\n",
+        "val a = 1\nprint(1)\nvar x = 0\nx = a {op}\n  a\n",
+        "val f = (a: Int32) =>\n  if a {op}\n    a then\n    return 1\n  return 2\n",
+        "val f = (a: Int32) => match a\n  is Int32 => a {op}\n    a\n  else => 0\n",
+        "val f = (a: Int32) =>\n  return a {op}\n",
+    ]
+    .iter()
+    .map(|s| s.replace("{op}", op))
+    .collect()
+}
+
+#[test]
+fn test_trailing_binary_operator_is_a_parse_error() {
+    for op in BINARY_OPERATORS.iter().filter(|op| **op != "=") {
+        for src in trailing_operator_sources(op) {
+            let d = parse_diagnostics(&src);
+            let expected = format!("`{op}` ends the line, so it has no right-hand side");
+            assert_eq!(d.first(), Some(&expected), "{src:?}: {d:?}");
+        }
+    }
+}
+
+#[test]
+fn test_trailing_binary_operator_error_points_at_the_operator() {
+    let out = run_expect_err("val a = 1\nval b = a +\n  a\n");
+    assert!(out.contains(":2:11"), "{out}");
+    assert!(out.contains("on the same line"), "{out}");
+    let out = run_expect_err("val a = true\nval b = a &&\n  a\n");
+    assert!(out.contains("begin the next line with `&&`"), "{out}");
+}
+
+#[test]
+fn test_line_breaks_after_an_operator_are_free_inside_delimiters() {
+    for op in BINARY_OPERATORS.iter().filter(|op| **op != "=") {
+        for src in [
+            "val x = (a {op}\n  b)\n",
+            "val x = f(a {op}\nb)\n",
+            "val x = [a {op}\n    b]\n",
+            "val x = { \"k\": a {op}\n  b }\n",
+            "val x = a[a {op}\n  b]\n",
+        ] {
+            let src = src.replace("{op}", op);
+            let d = parse_diagnostics(&src);
+            assert!(d.is_empty(), "{src:?}: {d:?}");
+        }
+    }
+    assert!(parse_diagnostics("val x = a\n  && b\n  || c\n").is_empty());
+}
+
+#[test]
+fn test_missing_operand_is_an_error_not_null() {
+    for src in [
+        "val x =\n",
+        "val f = () =>\n  val x =\nprint(1)\n",
+        "var x = 1\nx =\n",
+        "val x = -\n  1\n",
+        "val x = -\n1\n",
+        "val f = () =>\n  return -\n",
+        "val x = !\n",
+        "val x = ~\n",
+        "val x = a[\n",
+        "val x = a[0] =\n",
+        "val x = a is\n",
+        "val x = f(\n",
+    ] {
+        assert!(!parse_diagnostics(src).is_empty(), "{src:?} parsed without an error");
+    }
+}
+
+#[test]
+fn test_fmt_leaves_a_trailing_operator_file_untouched() {
+    let src = "val f = (a: Int32) =>\n  val b = a\n  return   b ==\n    a\n";
+    let path = write_test_fixture(src);
+    let out = lin_cmd().args(["fmt", path.to_str().unwrap()]).output().unwrap();
+    let after = fs::read_to_string(&path).unwrap();
+    let _ = fs::remove_file(&path);
+    assert!(!out.status.success());
+    assert_eq!(after, src);
+}
+
+#[test]
+fn test_binary_operator_with_nothing_after_it_does_not_mention_lines() {
+    for src in ["val b = 1 +", "print(\"${1 +}\")\n"] {
+        let d = parse_diagnostics(src);
+        assert_eq!(d.first().map(String::as_str), Some("something is missing after `+`"), "{src:?}: {d:?}");
+    }
+}

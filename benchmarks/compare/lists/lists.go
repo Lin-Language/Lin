@@ -1,4 +1,5 @@
-// lists.go — everyday list and iteration operations over numbers, strings and records.
+// lists.go — everyday list and iteration operations over numbers, strings and records,
+// and in-place edits of lists.
 // Prints "RESULT=<int>". See lists.lin for the definition.
 package main
 
@@ -19,6 +20,10 @@ const (
 	particleN    = 50000
 	productN     = 20000
 	shortRecordN = 1000
+	editReps     = 100
+	editsPerList = 4
+	sortedN      = 1000
+	queueN       = 3000
 )
 
 var syllables = []string{"ka", "lo", "mi", "ne", "ru", "sa", "ti", "vo"}
@@ -519,6 +524,102 @@ func labels(rows []Product, salt int32) int32 {
 	return int32(len(text))*100 + int32(text[int(salt)%len(text)])
 }
 
+// Stacks, edits by index and queues
+
+func brackets(xs []int32, salt int32) int32 {
+	var open []int32
+	var matched, unmatched int32
+	for _, x := range xs {
+		token := (x + salt) % 6
+		if token < 3 {
+			open = append(open, token)
+			continue
+		}
+		ok := false
+		if n := len(open); n > 0 {
+			ok = open[n-1] == token-3
+			open = open[:n-1]
+		}
+		if ok {
+			matched++
+		} else {
+			unmatched++
+		}
+	}
+	return matched*10000 + int32(len(open))*100 + unmatched
+}
+
+func undo(xs []int32, salt int32) int32 {
+	var history []int32
+	var total int32
+	for _, x := range xs {
+		if (x+salt)%4 == 0 {
+			if n := len(history); n > 0 {
+				total -= history[n-1]
+				history = history[:n-1]
+			}
+		} else {
+			history = append(history, x)
+			total += x
+		}
+	}
+	var top int32
+	if n := len(history); n > 0 {
+		top = history[n-1]
+		history = history[:n-1]
+	}
+	return (total + top*7 + int32(len(history))) % 1000003
+}
+
+// editList removes and reinserts editsPerList items by index, then drops one.
+func editList[T any](work []T, salt int, bump func(T, int) T) []T {
+	for k := range editsPerList {
+		i := (salt + k*5) % len(work)
+		item := work[i]
+		work = slices.Delete(work, i, i+1)
+		work = slices.Insert(work, (salt*3+k*7)%len(work), bump(item, k))
+	}
+	i := salt % len(work)
+	return slices.Delete(work, i, i+1)
+}
+
+func editNumbers(xs []int32, salt int32) int32 {
+	work := editList(slices.Clone(xs), int(salt), func(item int32, k int) int32 { return item + int32(k) })
+	return work[0] + work[int(salt)%len(work)]*3 + work[len(work)/2]*7
+}
+
+func editWords(ws []string, salt int32) int32 {
+	work := editList(slices.Clone(ws), int(salt), func(item string, _ int) string { return item })
+	return int32(work[0][1]) + int32(work[int(salt)%len(work)][3])*128 + int32(work[len(work)/2][5])*16384
+}
+
+func editParticles(rows []Particle, salt int32) int32 {
+	work := editList(slices.Clone(rows), int(salt), func(item Particle, _ int) Particle { return item })
+	at := int(salt) % len(work)
+	return (work[0].id + work[at].x*3 + work[len(work)/2].id*7) % 1000003
+}
+
+func sortedInsert(xs []int32, salt int32) int32 {
+	var sorted []int32
+	for i := range sortedN {
+		item := (xs[i]*7 + salt + int32(i)) % 10000
+		at, _ := slices.BinarySearch(sorted, item)
+		sorted = slices.Insert(sorted, at, item)
+	}
+	return sorted[0] + sorted[sortedN/2]*3 + sorted[int(salt)%sortedN]*7 + sorted[sortedN-1]*11
+}
+
+func drain(xs []int32, salt int32) int32 {
+	queue := slices.Clone(xs[salt : salt+queueN])
+	var acc int32
+	for i := range int32(queueN) {
+		item := queue[0]
+		queue = slices.Delete(queue, 0, 1)
+		acc = (acc + item*(i%7+1)) % 1000003
+	}
+	return acc
+}
+
 func main() {
 	shorts := make([][]int32, shortCount)
 	for g := range shorts {
@@ -563,6 +664,10 @@ func main() {
 	slices.SortStableFunc(productsByPrice, func(a, b Product) int {
 		return cmp.Compare(a.price*100000+a.id, b.price*100000+b.id)
 	})
+	shortWords := make([][]string, shortCount)
+	for g := range shortWords {
+		shortWords[g] = slices.Clone(words[g : g+8+g%9])
+	}
 
 	var check int64
 	folds := []func([]int32, int32) int32{
@@ -629,6 +734,26 @@ func main() {
 		check = mix(check, searchProducts(productsByPrice, salt))
 		check = mix(check, byCategory(products, salt))
 		check = mix(check, labels(productsByPrice, salt))
+	}
+
+	for range editReps {
+		salt := draw(1000)
+
+		for _, xs := range shorts {
+			check = mix(check, brackets(xs, salt))
+		}
+		check = mix(check, undo(numbers, salt))
+		for _, xs := range shorts {
+			check = mix(check, editNumbers(xs, salt))
+		}
+		for _, ws := range shortWords {
+			check = mix(check, editWords(ws, salt))
+		}
+		for _, rows := range shortParticles {
+			check = mix(check, editParticles(rows, salt))
+		}
+		check = mix(check, sortedInsert(numbers, salt))
+		check = mix(check, drain(numbers, salt))
 	}
 
 	fmt.Printf("RESULT=%d\n", check)

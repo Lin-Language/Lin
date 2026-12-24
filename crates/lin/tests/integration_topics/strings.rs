@@ -534,7 +534,7 @@ fn test_interpolation_errors_are_reported() {
     for (interp, msg) in [
         (r#""A ${"a\u0001b"} B""#, "invalid unicode escape"),
         (r#""A ${"x\qy"} B""#, "unknown escape sequence `\\q`"),
-        (r#""A ${1 +} B""#, "unexpected token"),
+        (r#""A ${1 +} B""#, "something is missing after `+`"),
         (r#""A ${} B""#, "unexpected token"),
         (r#""A ${1 2} B""#, "holds exactly one expression"),
     ] {
