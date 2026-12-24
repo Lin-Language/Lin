@@ -12837,3 +12837,31 @@ fn test_passing_a_tuple_to_a_list_parameter_does_not_leak() {
         "tuple_passed_to_a_list_parameter",
     );
 }
+
+#[test]
+fn test_a_comparator_that_faults_leaks_nothing_of_a_sort() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { for, range, map } from "std/iter"
+import { sort } from "std/array"
+
+val xs = [5, 2, 8, 1, 9, 3, 7, 4]
+range(0, {N}).for(i =>
+  val p = async(() =>
+    val sorted = xs.sort((a, b) =>
+      if a + b == 16 then return xs[100 + i]
+      return a - b)
+    return sorted[0]
+  )
+  val r = await(p)
+  return if !(r is Error) then print("no fault")
+)
+print("done ${xs[0]}")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "sort_fault",
+    );
+}

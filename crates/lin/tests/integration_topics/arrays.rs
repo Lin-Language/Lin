@@ -12145,3 +12145,56 @@ fn test_resizing_one_list_keeps_the_elision_of_others() {
     let beside = proven("  val stack: Int32[] = []\n  push(stack, 1)\n  val ig = stack.pop()\n");
     assert!(beside >= alone, "{alone} alone, {beside} beside a popped list");
 }
+
+const SORT_COPIES: &str = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map } from "std/iter"
+import { length, sort } from "std/array"
+import { toFloat64 } from "std/number"
+
+val show = (n: Int32) =>
+  val ints = range(0, n).map(i => (i * 7) % 5 - 2)
+  val wide: Int64[] = ints.map((i): Int64 =>
+    val w: Int64 = i
+    return w * 5000000000)
+  val floats = ints.map(i => toFloat64(i) / 2.0)
+  val bytes: UInt8[] = [200, 3, 90]
+  val words = ints.map(i => "w${i}")
+  val up = ints.sort((a, b) => a - b)
+  val down = ints.sort((a, b) => b - a)
+  val by = ints.sort((a, b) => if a % 2 != b % 2 then a % 2 - b % 2 else a - b)
+  print("${toString(up)} ${toString(down)} ${toString(by)} ${toString(ints)}")
+  print(toString(wide.sort((a, b) => if a < b then -1 else if a > b then 1 else 0)))
+  print(toString(wide))
+  print(toString(floats.sort((a, b) => if a < b then -1 else if a > b then 1 else 0)))
+  print(toString(floats))
+  print("${toString(bytes.sort((a, b) => if a < b then -1 else 1))} ${toString(bytes)}")
+  print("${words.sort((a, b) => if a == b then 0 else if a < b then -1 else 1).join(",")} ${words.join(",")}")
+
+show(0)
+show(1)
+show(6)
+val literal: Int32[] = [3, 1, 2]
+print("${toString(literal.sort((a, b) => a - b))} ${toString([9, 8].sort((a, b) => a - b))} ${toString(literal)}")
+"#;
+
+/// A scalar `sort` takes its two working lists from the input in bulk and leaves the input alone.
+#[test]
+fn test_sort_of_a_scalar_list_leaves_the_input() {
+    let out = run(SORT_COPIES);
+    assert_eq!(out[0], "[] [] [] []");
+    assert_eq!(out[7], "[-2] [-2] [-2] [-2]");
+    assert_eq!(out[14], "[-2, -2, -1, 0, 1, 2] [2, 1, 0, -1, -2, -2] [-1, -2, -2, 0, 2, 1] [-2, 0, 2, -1, 1, -2]");
+    assert_eq!(out[15], "[-10000000000, -10000000000, -5000000000, 0, 5000000000, 10000000000]");
+    assert_eq!(out[16], "[-10000000000, 0, 10000000000, -5000000000, 5000000000, -10000000000]");
+    assert_eq!(out[17], "[-1.0, -1.0, -0.5, 0.0, 0.5, 1.0]");
+    assert_eq!(out[18], "[-1.0, 0.0, 1.0, -0.5, 0.5, -1.0]");
+    assert_eq!(out[19], "[3, 90, 200] [200, 3, 90]");
+    assert_eq!(out[21], "[1, 2, 3] [8, 9] [3, 1, 2]");
+    if let Some(asan) = run_asan_case_full(SORT_COPIES, None, true, true, true) {
+        assert_eq!(asan, out);
+    }
+    let ir = build_ir(SORT_COPIES);
+    let body = ir_function(&ir, "show");
+    assert!(body.contains("@lin_array_slice_as("), "the input was copied element by element:\n{body}");
+}
