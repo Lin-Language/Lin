@@ -140,6 +140,18 @@ A `Type` is a tree: every type a declaration names is written out inside it, exc
 
 The count depends only on the declarations, so the command line, the language server and every importer agree. The limit is a safety net against using up the machine, not a bound on checking time: eight types that each name all the others are accepted (about 2.5 GB and five seconds to check), nine are refused. The largest expansion among the repository's programs is under 500 nodes.
 
+### When a recursive union is a packed sum
+
+A union of records with string-literal discriminants is laid out as a packed `SumNode` (PERFORMANCE.md) or boxed. The choice is visible to a program: a record read out of a boxed union is the record the union holds, so a write through it reaches the union, while one read out of a `SumNode` is a copy (the checker warns at a write to it). So a recursive union must not move from boxed to packed.
+
+`checker/sum_order.rs` decides it once, at the declaration, from the names each declaration mentions. A union through which no declaration recurses is left to the ordinary gate. A recursive one is packed only if all of these hold, and is boxed otherwise, however it is spelled (a synonym `type S = T` or `type N = T | Null` follows `T`):
+
+- its members are records, not other unions;
+- every record on a cycle is declared before the union;
+- no cycle among the records avoids a union (a record that names itself directly does not count).
+
+So `type Num`, `type Add = { .. "l": Expr .. }`, `type Expr = Num | Add` is packed, and the same three with `Expr` declared first is boxed. A withheld union is recorded by its layout in the module's `sum_aliases`, so importers and cached modules make the same choice.
+
 ### "Did you mean" diagnostics
 
 For undefined variables, the checker computes the Wagner-Fischer edit distance between the missing name and all names in scope, and emits a `help` annotation if any is within distance 2. The same mechanism fires for missing object fields on known-shape types.
