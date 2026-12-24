@@ -776,6 +776,7 @@ impl<'ctx> Codegen<'ctx> {
         let arr_ptr = arr.into_pointer_value();
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let plain_bb = self.context.append_basic_block(llvm_fn, "bset_plain");
+        let shaped_bb = self.context.append_basic_block(llvm_fn, "bset_shaped");
         let slot_bb = self.context.append_basic_block(llvm_fn, "bset_slot");
         let store_bb = self.context.append_basic_block(llvm_fn, "bset_store");
         let slow_bb = self.context.append_basic_block(llvm_fn, "bset_slow");
@@ -803,7 +804,14 @@ impl<'ctx> Codegen<'ctx> {
         let shape_p = field(self, SHAPE);
         let shape = self.builder.load(ptr_ty, shape_p, "bset_shape").into_pointer_value();
         let shapeless = self.builder.build_is_null(shape, "bset_shapeless").unwrap();
-        self.builder.conditional_branch(shapeless, slot_bb, slow_bb);
+        self.builder.conditional_branch(shapeless, slot_bb, shaped_bb);
+
+        // A list once viewed as `AnyVal` has a shape; a flag is stored as it is where that accepts one.
+        self.builder.position_at_end(shaped_bb);
+        let accepts = self.builder.load(i32_ty, shape, "bset_accepts").into_int_value();
+        let bit = self.builder.and(accepts, i32_ty.const_int(u64::from(lin_common::shape::BOOL), false), "bset_bit");
+        let takes = self.builder.int_compare(IntPredicate::NE, bit, i32_ty.const_zero(), "bset_takes");
+        self.builder.conditional_branch(takes, slot_bb, slow_bb);
 
         self.builder.position_at_end(slot_bb);
         let data_p = field(self, DATA);

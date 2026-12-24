@@ -1203,6 +1203,7 @@ fn monomorphize_inner(
             checked.extend(literal.clone());
             subst_checked_types(&mut func, &checked);
         }
+        crate::dynamic_generics::make_reads_dynamic(&mut func, &subs);
         subst_expr(&mut func, &subs);
         prune_dead_type_arms(&mut func);
         share_narrowed_records(&mut func, &|f, i| {

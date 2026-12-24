@@ -206,7 +206,8 @@ pub struct LinMap {
     /// +52  [`MAP_READ_ONLY`] and [`MAP_UNION_COPIES`], both set by `lin_view_as`. Runtime-only.
     pub read_only: u32,
     /// +56  The [`Shape`](lin_common::shape::Shape) of the values of a map viewed as `AnyVal`, or
-    /// null (see `shape`). Runtime-only.
+    /// null. A record held as a map has here, marked by the low bit, the shape of the type it was
+    /// first boxed as (see `shape`). Runtime-only.
     pub shape: std::sync::atomic::AtomicPtr<lin_common::shape::Shape>,
 }
 

@@ -2240,6 +2240,9 @@ impl Checker {
             // and maps from the runtime's `AnyVal` results (`"headers": r["headers"]`), which the
             // record-field and `AnyVal -> { K: V }` rules would otherwise reject.
             Type::TypeVar(n) if *n == u32::MAX && !self.lenient_json => Type::TypeVar(u32::MAX),
+            // A read of a `T` is dynamic, as on `AnyVal` (spec §5.6): the body can say nothing
+            // of what it yields.
+            Type::TypeVar(n) if crate::compat::is_rigid_type_param(*n) => Type::TypeVar(u32::MAX),
             Type::TypeVar(_) => self.env.fresh_type_var(),
             Type::Union(variants) => {
                 // Peel Null out, compute result type for the non-null variants, then add Null back.
@@ -2743,6 +2746,9 @@ impl Checker {
             // and maps from the runtime's `AnyVal` results (`"headers": r["headers"]`), which the
             // record-field and `AnyVal -> { K: V }` rules would otherwise reject.
             Type::TypeVar(n) if *n == u32::MAX && !self.lenient_json => Type::TypeVar(u32::MAX),
+            // A read of a `T` is dynamic, as on `AnyVal` (spec §5.6): the body can say nothing
+            // of what it yields.
+            Type::TypeVar(n) if crate::compat::is_rigid_type_param(*n) => Type::TypeVar(u32::MAX),
             Type::TypeVar(_) => self.env.fresh_type_var(),
             Type::Union(variants) => {
                 // A Named alias resolving to a union (e.g. `type Ast = Num | BinOp`). Mirror the

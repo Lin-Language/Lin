@@ -5948,3 +5948,111 @@ fn test_hint_which_operand_can_be_a_string() {
     assert_not_hinted(&["val f = (a: Int32 | Boolean) => a + 1\n", "val x = 1 + true\n"], "can be a");
     assert_not_hinted(&["val f = (a: Int32 | String) => a * 2\n"], "can be a `String`");
 }
+
+/// Indexing, destructuring and spreading a `T` are dynamic (spec §5.6): a type argument with no
+/// static form of the read used to end in an internal compiler error or a crash.
+#[test]
+fn test_reading_a_generic_value_that_has_no_such_read() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+val key = <T>(x: T): String => toString(x["a"])
+val fields = <T>(x: T): String =>
+  val { a, ...rest } = x
+  return "${toString(a)} ${toString(rest)}"
+val element = <T>(x: T): String => toString(x[0])
+val nested = <T>(x: T): String => toString(x[0][0])
+val spread = <T>(x: T): String => toString({ ...x, "z": 1 })
+val captured = <T>(x: T): String =>
+  val read = () => x["a"]
+  return toString(read())
+val tested = <T>(x: T): String => if x is Int32[] then toString(x[0]) else "other"
+val outer = <W>(w: W): String => key(w)
+val m: { String: Int32 } = { "a": 2 }
+val u: Int32 | { "a": Int32 } = 7
+print("${key(5)} ${key(1.5)} ${key(true)} ${key(null)} ${key(u)} ${outer(5)} ${captured(5)}")
+print("${key({ "a": 1 })} ${key(m)} ${outer({ "a": 3 })} ${captured({ "a": 4 })}")
+print(fields(5))
+print(fields({ "a": 1, "b": 2 }))
+print("${element(m)} ${element([8])} ${nested([1, 2])} ${nested([[9]])}")
+print("${spread([1, 2])} ${spread([{ "a": 1 }])} ${spread({ "a": 1 })}")
+print("${tested(m)} ${tested([6])}")
+"#);
+    assert_eq!(
+        out,
+        vec![
+            "null null null null null null null",
+            "1 2 3 4",
+            "null {}",
+            "1 {\"b\": 2}",
+            "null 8 null 9",
+            "{\"z\": 1} {\"z\": 1} {\"a\": 1, \"z\": 1}",
+            "other 6",
+        ]
+    );
+}
+
+/// The same for a type argument fixed in an importing module, and for the function passed by name.
+#[test]
+fn test_reading_an_imported_generic_value_that_has_no_such_read() {
+    let dir = scratch("generic_dynamic_import");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.lin"), "import { toString } from \"std/string\"\nexport val key = <T>(x: T): String => toString(x[\"a\"])\n").unwrap();
+    fs::write(
+        dir.join("main.lin"),
+        "import { print } from \"std/io\"\nimport { map } from \"std/iter\"\nimport { key } from \"./lib\"\nprint(key(5))\nprint([1, 2].map(key)[1])\n",
+    )
+    .unwrap();
+    let out = lin_cmd().args(["build", "main.lin", "-o", "bin"]).current_dir(&dir).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(dir.join("bin")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "null\nnull\n");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const NOISY: &str = r#"import { print } from "std/io"
+val noisy = <T>(x: T, label: String): T =>
+  print("called ${label}")
+  return x
+"#;
+
+#[test]
+fn test_an_impossible_type_test_in_an_if_still_evaluates_its_operand() {
+    let out = run(&format!(
+        r#"{NOISY}val kindOf = <T>(x: T): String =>
+  if noisy(x, "string") is String then
+    return "string"
+  if noisy(x, "object") is {{ "a": Int32 }} then
+    return "object"
+  return "other"
+print(kindOf(1))
+"#
+    ));
+    assert_eq!(out, ["called string", "called object", "other"]);
+}
+
+#[test]
+fn test_an_impossible_type_test_left_of_and_still_evaluates_its_operand() {
+    let out = run(&format!(
+        r#"{NOISY}val both = <T>(x: T): Boolean => noisy(x, "left") is String && noisy(x, "right") is String
+val after = <T>(x: T): String =>
+  if noisy(x, "first") is Int32 && noisy(x, "second") is String then
+    return "yes"
+  return "no"
+print(both(1))
+print(after(2))
+"#
+    ));
+    assert_eq!(out, ["called left", "false", "called first", "called second", "no"]);
+}
+
+#[test]
+fn test_an_impossible_type_test_bound_to_a_val_still_evaluates_its_operand() {
+    let out = run(&format!(
+        r#"{NOISY}val asValue = <T>(x: T): Boolean =>
+  val t = noisy(x, "value") is Boolean
+  return !t
+print(asValue(1))
+"#
+    ));
+    assert_eq!(out, ["called value", "true"]);
+}
