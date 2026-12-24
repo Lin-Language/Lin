@@ -1,0 +1,40 @@
+# Lin and Rust, 2026-12-24, master aa4154cd4, RUNS=5, two passes each, lower of the two
+# LANGS=lin, then LANGS=rs, on the same machine with nothing else running (1-minute load 2 to 6)
+# Both languages computed the same RESULT for every workload (checked in a separate LANGS="lin rs" run)
+# min wall-clock ms: workload, lin, rust
+dijkstra         124      947
+interp           940      831
+parallel         541      542
+recursion         68     1288
+pipeline          42     3667
+records         1630     1618
+nbody            861      919
+knucleotide      753     1225
+binarytrees     1104     1414
+revcomp          666      674
+closures         788      740
+optres           776      749
+bytecode         905      914
+analytics        548      888
+csvparse         940     1192
+hashjoin        1104     1166
+lists            506      563
+
+# median wall-clock ms (lower of the two passes): workload, lin, rust
+dijkstra         129      958
+interp           968      836
+parallel         555      565
+recursion         68     1390
+pipeline          43     3824
+records         1817     1674
+nbody            869      920
+knucleotide      803     1293
+binarytrees     1117     1453
+revcomp          669      681
+closures         790      744
+optres           778      752
+bytecode         945      917
+analytics        553      903
+csvparse         945     1210
+hashjoin        1127     1209
+lists            510      569
