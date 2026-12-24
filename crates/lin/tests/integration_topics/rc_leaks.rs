@@ -12863,6 +12863,32 @@ fn test_passing_a_tuple_to_a_list_parameter_does_not_leak() {
     );
 }
 
+#[test]
+fn test_a_sort_by_columns_leaks_nothing_even_when_its_key_faults() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { for, range, map, take } from "std/iter"
+import { sortBy } from "std/array"
+import { toString } from "std/string"
+
+val xs = range(0, 12).map(i => "v${i % 5}")
+val none: Int32[] = []
+range(0, {N}).for(i =>
+  val whole = xs.sortBy(s => ["k${s}", s])
+  val front = xs.sortBy(s => ["k${s}", s]).take(2)
+  val p = async(() => xs.sortBy(s => ["k${s}", if s == "v4" then none[i] else 0]))
+  val r = await(p)
+  print("${whole[0]} ${front[1]}")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "sort_by_columns",
+    )
+}
+
 /// #1316: `std/test` catches a fault in a test body; under a sanitiser the unwound frames release what they hold, and
 /// a `withLock` lock is free for the next test.
 #[test]
