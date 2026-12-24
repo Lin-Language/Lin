@@ -1,5 +1,11 @@
 use crate::string::{LinString, lin_string_from_bytes};
-use crate::tagged::{TaggedVal, TAG_MAP, TAG_STR, TAG_ARRAY, TAG_NULL, TAG_RECORD, alloc_tagged};
+use crate::array::LinArray;
+use crate::tagged::{
+    alloc_tagged, TaggedVal, TAG_ARRAY, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32, TAG_INT64, TAG_MAP, TAG_NULL,
+    TAG_RECORD, TAG_STR, TAG_SUMNODE, TAG_UINT64,
+};
+use minijinja::Value;
+use std::collections::BTreeMap;
 use crate::fs::{make_error_tagged, resolve_lin_str};
 
 /// Bridge a Lin data value to a `serde_json::Value` for use as a minijinja render
@@ -8,28 +14,87 @@ use crate::fs::{make_error_tagged, resolve_lin_str};
 /// so detect the tag and synthesise a stack `TaggedVal(TAG_MAP)` for a raw map
 /// pointer. `tagged_to_json` only reads tag+payload — it neither frees nor takes
 /// ownership, so the synthesised stack value is safe.
-unsafe fn data_to_context(data: *const u8) -> serde_json::Value {
+unsafe fn data_to_context(data: *const u8) -> Value {
     if data.is_null() {
-        return serde_json::Value::Object(serde_json::Map::new());
+        return Value::from_object(BTreeMap::<Value, Value>::new());
     }
     let tag = *data;
     if tag == TAG_MAP || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_NULL || tag == TAG_RECORD {
-        // Already a TaggedVal* (TAG_MAP = open objects; TAG_RECORD = Stage 6a sealed path).
-        crate::json::tagged_to_json(data)
+        context_value(data as *const TaggedVal)
     } else {
-        // Bare LinMap* (Phase 2: open objects are LinMap*): wrap it so tagged_to_json sees TAG_MAP.
-        // Prior to Phase 2 this path was bare LinObject*, but after Phase 2 bare object pointers
-        // are always LinMap*, so TAG_MAP is the correct tag here.
         let tv = TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: data as u64 };
-        crate::json::tagged_to_json(&tv as *const TaggedVal as *const u8)
+        context_value(&tv)
     }
 }
 
-/// Box a successfully-rendered string into a `TAG_STR` tagged value.
-///
-/// `lin_string_from_bytes` returns an OWNED (+1) string; that reference transfers
-/// into the tagged box (the lowering contract releases it once when the value is
-/// dropped). No borrowed-return path is introduced.
+/// The value a template sees for a Lin value: the same as its `toJson` form, built directly.
+unsafe fn context_value(tv: *const TaggedVal) -> Value {
+    if tv.is_null() {
+        return Value::from(());
+    }
+    if matches!((*tv).tag, TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE) {
+        return crate::deep::walk_into((*tv).payload as usize, crate::deep::JSON, || compound_value(tv));
+    }
+    compound_value(tv)
+}
+
+unsafe fn compound_value(tv: *const TaggedVal) -> Value {
+    let payload = (*tv).payload;
+    let integer = |v: i64| if v < 0 { Value::from(v) } else { Value::from(v as u64) };
+    let number = |v: f64| if v.is_finite() { Value::from(v) } else { Value::from(()) };
+    match (*tv).tag {
+        TAG_BOOL => Value::from(payload != 0),
+        TAG_INT32 => integer(i64::from(payload as i32)),
+        TAG_INT64 => integer(payload as i64),
+        TAG_UINT64 => Value::from(payload),
+        TAG_FLOAT64 => number(f64::from_bits(payload)),
+        TAG_FLOAT32 => number(crate::string::f32_display_f64(f32::from_bits(payload as u32))),
+        TAG_STR => Value::from((*(payload as *const LinString)).as_str()),
+        TAG_ARRAY => {
+            let arr = payload as *const LinArray;
+            let mut items = Vec::with_capacity((*arr).len as usize);
+            for i in 0..(*arr).len as i64 {
+                let elem = crate::array::lin_array_get_tagged(arr, i);
+                items.push(context_value(elem as *const TaggedVal));
+                if !elem.is_null() {
+                    crate::tagged::lin_tagged_release(elem as *mut u8);
+                }
+            }
+            Value::from(items)
+        }
+        TAG_MAP => Value::from_object(
+            crate::json_serialize::map_entries(payload as *const crate::map::LinMap)
+                .into_iter()
+                .map(|(key, val)| (Value::from(&*key), context_value(&val)))
+                .collect::<BTreeMap<_, _>>(),
+        ),
+        TAG_RECORD => {
+            let record = payload as *const u8;
+            if record.is_null() {
+                return Value::from(());
+            }
+            let named_desc = *((record.add(16)) as *const *const u8);
+            let mut fields = BTreeMap::new();
+            crate::sealed::record_walk_fields(named_desc, |name, offset, kind, nested| {
+                let key = Value::from(std::str::from_utf8_unchecked(name));
+                let boxed = crate::sealed::box_field_value(record, offset, kind, nested);
+                fields.insert(key, context_value(boxed as *const TaggedVal));
+                if !boxed.is_null() {
+                    crate::tagged::lin_tagged_release(boxed);
+                }
+            });
+            Value::from_object(fields)
+        }
+        TAG_SUMNODE => {
+            let map = crate::map::dynamic_to_map(tv);
+            let value = context_value(&TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: map as u64 });
+            crate::map::lin_map_release(map);
+            value
+        }
+        _ => Value::from(()),
+    }
+}
+
 unsafe fn ok_string(out: &str) -> *mut u8 {
     let ls = lin_string_from_bytes(out.as_ptr(), out.len() as u32);
     alloc_tagged(TAG_STR, ls as u64)
@@ -159,5 +224,25 @@ pub unsafe extern "C-unwind" fn lin_template_render_path(
     match tmpl.render(&ctx) {
         Ok(out) => ok_string(&out),
         Err(e) => make_error_tagged(&format!("template render error: {}", e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_context_is_what_the_json_form_would_give() {
+        let text = r#"{"z":1,"a":-2,"big":18446744073709551615,"f":1.5,"w":2.0,"s":"é","t":true,"n":null,
+            "list":[1,[],{},{"k":"v","a":[2.5]}],"nested":{"b":{"c":[{"d":1},{"d":2}]}}}"#;
+        unsafe {
+            let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+            let tagged = crate::json::json_to_tagged(&parsed);
+            let direct = data_to_context(tagged);
+            let through_json = Value::from_serialize(crate::json::tagged_to_json(tagged));
+            assert_eq!(direct, through_json);
+            assert_eq!(format!("{direct:?}"), format!("{through_json:?}"));
+            crate::tagged::lin_tagged_release(tagged);
+        }
     }
 }
