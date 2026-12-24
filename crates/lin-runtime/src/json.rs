@@ -1,64 +1,52 @@
 /// JSON parsing and serialization for Lin runtime.
 use crate::string::LinString;
 use crate::array::{LinArray, lin_array_alloc};
-use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLOAT64, TAG_STR, TAG_ARRAY, TAG_MAP, alloc_tagged};
+use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLOAT64, TAG_STR, TAG_ARRAY, TAG_MAP, TAG_RECORD, alloc_tagged};
 use crate::fs::{make_string, make_error_tagged, resolve_lin_str};
 use crate::sealed::{
     SEALED_HEADER,
-    NKIND_INT32, NKIND_INT64, NKIND_FLOAT64, NKIND_BOOL, NKIND_STRING, NKIND_ARRAY, NKIND_SEALED,
-    KIND_STRING, KIND_ARRAY, KIND_SEALED,
+    NKIND_INT32, NKIND_INT64, NKIND_FLOAT64, NKIND_BOOL, NKIND_STRING, NKIND_ARRAY, NKIND_SEALED, NKIND_MAP,
+    KIND_STRING, KIND_ARRAY, KIND_SEALED, KIND_MAP,
 };
 use std::sync::{Mutex, OnceLock};
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher};
 
 // --------------------------------------------------------------------------
 // Descriptor interning cache
 //
-// Each distinct combination of (ordered field names, nkind values, and for
-// NKIND_SEALED fields the nested named_desc pointer) maps to ONE immortal pair
-// of (heap_desc, named_desc) blobs. Both are leaked once (process-lifetime);
-// the Mutex guards the HashMap itself. The pointers are stored as usize so the
-// raw-pointer value is Send + Sync through the Mutex.
+// Each distinct sequence of (field name, nkind, nested named_desc pointer) maps to ONE immortal pair
+// of (heap_desc, named_desc) blobs. A record's descriptor is also its field order, so parsed data
+// that lists one set of keys in many orders would leak a pair for each: a key set gets descriptors
+// for its first `ORDERS_PER_KEY_SET` orders only, and further orders none.
 // --------------------------------------------------------------------------
 
-/// Cache key: for each field, (name, nkind, nested_named_desc_ptr_as_usize).
-/// For non-SEALED fields, nested_ptr = 0.
-type DescCacheKey = Vec<(String, u32, usize)>;
-/// Cache value: (heap_desc_ptr as usize, named_desc_ptr as usize).
-/// heap_desc_ptr may be 0 (null) when there are no heap fields.
-type DescCacheVal = (usize, usize);
+const ORDERS_PER_KEY_SET: usize = 64;
 
-static NAMED_DESC_CACHE: OnceLock<Mutex<HashMap<DescCacheKey, DescCacheVal>>> = OnceLock::new();
-
-fn desc_cache() -> &'static Mutex<HashMap<DescCacheKey, DescCacheVal>> {
-    NAMED_DESC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+#[derive(Default)]
+struct DescCache {
+    /// By the hash of the field sequence; each pair is compared against its named blob.
+    shapes: HashMap<u64, Vec<(usize, usize)>>,
+    /// By the hash of the key set, the hashes of the orders that have descriptors.
+    orders: HashMap<u64, Vec<u64>>,
 }
 
-// --------------------------------------------------------------------------
-// Helper: nkind from JSON value
-// --------------------------------------------------------------------------
+static NAMED_DESC_CACHE: OnceLock<Mutex<DescCache>> = OnceLock::new();
 
-fn json_nkind(val: &serde_json::Value) -> u32 {
-    match val {
-        serde_json::Value::Bool(_) => NKIND_BOOL,
-        serde_json::Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                if i >= i32::MIN as i64 && i <= i32::MAX as i64 {
-                    NKIND_INT32
-                } else {
-                    NKIND_INT64
-                }
-            } else {
-                NKIND_FLOAT64
-            }
-        }
-        serde_json::Value::String(_) => NKIND_STRING,
-        serde_json::Value::Array(_) => NKIND_ARRAY,
-        serde_json::Value::Object(_) => NKIND_SEALED,
-        // Null → 8-byte ptr slot, null pointer stored.
-        // lin_record_get_field returns null for a null NKIND_STRING slot.
-        serde_json::Value::Null => NKIND_STRING,
+fn desc_cache() -> &'static Mutex<DescCache> {
+    NAMED_DESC_CACHE.get_or_init(Default::default)
+}
+
+unsafe fn describes(named_desc: *const u8, fields: &[(&str, u32, *const u8)]) -> bool {
+    if (named_desc as *const u32).read_unaligned() as usize != fields.len() {
+        return false;
     }
+    let mut at = 8;
+    fields.iter().all(|&(name, nkind, nested)| {
+        let (_, row_nkind, row_nested, row_name, next) = crate::sealed::read_named_field(named_desc, at);
+        at = next;
+        row_name == name && row_nkind == nkind && row_nested == nested
+    })
 }
 
 // --------------------------------------------------------------------------
@@ -90,17 +78,28 @@ fn compute_layout(fields: &[(&str, u32)]) -> (Vec<usize>, usize) {
 
 unsafe fn get_or_build_descriptors(
     field_schema: &[(&str, u32, *const u8)],
-) -> (*const u8, *const u8) {
-    // Build the cache key.
-    let key: DescCacheKey = field_schema.iter()
-        .map(|(name, nkind, nested)| (name.to_string(), *nkind, *nested as usize))
-        .collect();
+) -> Option<(*const u8, *const u8)> {
+    let mut shape = crate::string::FastBuildHasher::default().build_hasher();
+    for &(name, nkind, nested) in field_schema {
+        (name, nkind, nested as usize).hash(&mut shape);
+    }
+    let shape = shape.finish();
 
-    {
-        let cache = desc_cache().lock().unwrap();
-        if let Some(&(hp, np)) = cache.get(&key) {
-            return (hp as *const u8, np as *const u8);
+    // The lock is held while building, so that one shape has one descriptor.
+    let mut cache = desc_cache().lock().unwrap();
+    let known = cache.shapes.get(&shape).into_iter().flatten();
+    if let Some(&(hp, np)) = known.into_iter().find(|pair| describes(pair.1 as *const u8, field_schema)) {
+        return Some((hp as *const u8, np as *const u8));
+    }
+    let hash = |name: &str| crate::string::FastBuildHasher::default().hash_one(name);
+    let key_set = field_schema.iter().fold(field_schema.len() as u64, |set, f| set.wrapping_add(hash(f.0)));
+    let order = field_schema.iter().fold(0u64, |order, f| (order ^ hash(f.0)).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    let orders = cache.orders.entry(key_set).or_default();
+    if !orders.contains(&order) {
+        if orders.len() == ORDERS_PER_KEY_SET {
+            return None;
         }
+        orders.push(order);
     }
 
     // Not cached — build the blobs.
@@ -132,6 +131,7 @@ unsafe fn get_or_build_descriptors(
             NKIND_STRING => KIND_STRING,
             NKIND_ARRAY  => KIND_ARRAY,
             NKIND_SEALED => KIND_SEALED,
+            NKIND_MAP => KIND_MAP,
             // scalars and BOOL need no heap descriptor entry
             _ => continue,
         };
@@ -149,160 +149,70 @@ unsafe fn get_or_build_descriptors(
         Box::leak(heap_blob.into_boxed_slice()).as_ptr()
     };
 
-    // Insert into cache — and adopt whatever is already there.
-    //
-    // The miss check above released the lock before building, so two threads can both miss
-    // for the same shape and both leak a blob pair. `or_insert` keeps the FIRST, so every
-    // racer must return the entry's value rather than the pair it just built — otherwise the
-    // loser hands out a private descriptor and two structs of identical shape end up with
-    // different `named_desc` pointers, which is exactly the invariant interning exists to
-    // provide. The loser's blobs stay leaked; they are immortal by design and merely wasted.
-    let (heap_ptr, named_ptr) = {
-        let mut cache = desc_cache().lock().unwrap();
-        let &mut (hp, np) = cache
-            .entry(key)
-            .or_insert((heap_ptr as usize, named_ptr as usize));
-        (hp as *const u8, np as *const u8)
-    };
-
-    (heap_ptr, named_ptr)
+    cache.shapes.entry(shape).or_default().push((heap_ptr as usize, named_ptr as usize));
+    Some((heap_ptr, named_ptr))
 }
 
 // --------------------------------------------------------------------------
-// Build a fresh sealed struct for a JSON object map.
-// Returns an owned (*mut u8) sealed struct pointer with rc = 1.
-// Returns null_mut() for errors (defensive; shouldn't happen for valid inputs).
+// Build a fresh sealed struct for a parsed object.
 // --------------------------------------------------------------------------
 
-unsafe fn json_object_to_sealed(map: &serde_json::Map<String, serde_json::Value>) -> *mut u8 {
-    // First pass: determine nkind for each field and recursively build nested objects.
-    // We need to do this BEFORE building descriptors, because for NKIND_SEALED fields
-    // we need the nested struct's named_desc pointer to include in the cache key.
-
-    struct FieldInfo {
-        name: String,
-        nkind: u32,
-        // For NKIND_SEALED: the inner struct pointer (rc=1, owned by us temporarily).
-        // For other kinds: null.
-        nested_sealed_ptr: *mut u8,
-        // For NKIND_SEALED: the inner struct's named_desc (read from the inner header).
-        // For other kinds: null.
-        nested_named_desc: *const u8,
-    }
-
-    let mut fields: Vec<FieldInfo> = Vec::with_capacity(map.len());
-
-    for (k, v) in map.iter() {
-        let nkind = json_nkind(v);
-        let (nested_sealed_ptr, nested_named_desc) = if nkind == NKIND_SEALED {
-            if let serde_json::Value::Object(inner_map) = v {
-                let inner_ptr = json_object_to_sealed(inner_map);
-                if inner_ptr.is_null() {
-                    (std::ptr::null_mut(), std::ptr::null())
-                } else {
-                    // Read the inner struct's named_desc from header offset 16.
-                    let nd = *((inner_ptr.add(16)) as *const *const u8);
-                    (inner_ptr, nd)
-                }
+/// The tag and owned (rc = 1) payload of a parsed object with the fields `entries`, in their order:
+/// a sealed record, or a map when the key set has no descriptor left for this order. The names are
+/// distinct, and each value's reference passes to the object.
+pub(crate) unsafe fn object_from_entries<K: AsRef<str>>(entries: &[(K, TaggedVal)]) -> (u8, u64) {
+    let field_schema: Vec<(&str, u32, *const u8)> = entries
+        .iter()
+        .map(|(name, value)| {
+            let nkind = match value.tag {
+                TAG_BOOL => NKIND_BOOL,
+                TAG_INT32 => NKIND_INT32,
+                TAG_INT64 => NKIND_INT64,
+                TAG_FLOAT64 => NKIND_FLOAT64,
+                TAG_ARRAY => NKIND_ARRAY,
+                TAG_RECORD => NKIND_SEALED,
+                TAG_MAP => NKIND_MAP,
+                // A `null` is a null pointer in an 8-byte slot, which reads back as `null`.
+                _ => NKIND_STRING,
+            };
+            let nested = if nkind == NKIND_SEALED {
+                *((value.payload as *const u8).add(16) as *const *const u8)
             } else {
-                (std::ptr::null_mut(), std::ptr::null())
-            }
-        } else {
-            (std::ptr::null_mut(), std::ptr::null())
-        };
-
-        fields.push(FieldInfo {
-            name: k.clone(),
-            nkind,
-            nested_sealed_ptr,
-            nested_named_desc,
-        });
-    }
-
-    // Build the field_schema for descriptor lookup.
-    let field_schema: Vec<(&str, u32, *const u8)> = fields.iter()
-        .map(|f| (f.name.as_str(), f.nkind, f.nested_named_desc))
+                std::ptr::null()
+            };
+            (name.as_ref(), nkind, nested)
+        })
         .collect();
 
-    // Get or build the descriptor pair.
-    let (heap_desc, named_desc) = get_or_build_descriptors(&field_schema);
-
-    // Compute the layout to know per-field offsets and total struct size.
-    let slots: Vec<(&str, u32)> = fields.iter().map(|f| (f.name.as_str(), f.nkind)).collect();
+    let Some((heap_desc, named_desc)) = get_or_build_descriptors(&field_schema) else {
+        return (TAG_MAP, map_from_entries(entries) as u64);
+    };
+    let slots: Vec<(&str, u32)> = field_schema.iter().map(|&(name, nkind, _)| (name, nkind)).collect();
     let (offsets, total_size) = compute_layout(&slots);
-
-    // Allocate the sealed struct (zero-initialised, rc=1).
     let sptr = crate::sealed::lin_sealed_alloc(total_size, heap_desc, named_desc);
 
-    // Populate each field.
-    for (i, ((_k, v), field)) in map.iter().zip(fields.iter()).enumerate() {
-        let offset = offsets[i];
+    for (((_, value), &(_, nkind, _)), offset) in entries.iter().zip(&field_schema).zip(offsets) {
         let slot = sptr.add(offset);
-
-        match field.nkind {
-            NKIND_BOOL => {
-                let b: u8 = if let serde_json::Value::Bool(b) = v { *b as u8 } else { 0 };
-                *slot = b;
-            }
-            NKIND_INT32 => {
-                let iv = if let serde_json::Value::Number(n) = v {
-                    n.as_i64().unwrap_or(0) as i32
-                } else {
-                    0
-                };
-                *(slot as *mut i32) = iv;
-            }
-            NKIND_INT64 => {
-                let iv = if let serde_json::Value::Number(n) = v {
-                    n.as_i64().unwrap_or(0)
-                } else {
-                    0
-                };
-                *(slot as *mut i64) = iv;
-            }
-            NKIND_FLOAT64 => {
-                let fv = if let serde_json::Value::Number(n) = v {
-                    n.as_f64().unwrap_or(0.0)
-                } else {
-                    0.0
-                };
-                *(slot as *mut f64) = fv;
-            }
-            NKIND_STRING => {
-                // String field or Null field (Null maps to NKIND_STRING with null ptr).
-                let ls: *mut LinString = if let serde_json::Value::String(s) = v {
-                    make_string(s) as *mut LinString
-                } else {
-                    // Null or unexpected: null pointer in the slot.
-                    std::ptr::null_mut()
-                };
-                // The struct slot takes ownership of the +1 from make_string.
-                // (A null pointer is valid: lin_record_get_field returns null for null NKIND_STRING.)
-                *(slot as *mut *mut LinString) = ls;
-            }
-            NKIND_ARRAY => {
-                // Build a LinArray containing the JSON array elements.
-                let la: *mut LinArray = if let serde_json::Value::Array(arr) = v {
-                    json_array_to_lin_array(arr)
-                } else {
-                    std::ptr::null_mut()
-                };
-                // The struct slot takes ownership of the array's +1 reference.
-                *(slot as *mut *mut LinArray) = la;
-            }
-            NKIND_SEALED => {
-                // Transfer ownership of the pre-built nested sealed struct into the slot.
-                // The nested struct was built with rc=1; that +1 is now owned by this slot.
-                // On drop, lin_sealed_release_self will be called via the heap descriptor.
-                *(slot as *mut *mut u8) = field.nested_sealed_ptr;
-            }
-            _ => {
-                // Unexpected nkind — slot is already zeroed from lin_sealed_alloc.
-            }
+        match nkind {
+            NKIND_BOOL => *slot = value.payload as u8,
+            NKIND_INT32 => *(slot as *mut i32) = value.payload as i32,
+            NKIND_INT64 => *(slot as *mut i64) = value.payload as i64,
+            NKIND_FLOAT64 => *(slot as *mut f64) = f64::from_bits(value.payload),
+            _ => *(slot as *mut u64) = if value.tag == TAG_NULL { 0 } else { value.payload },
         }
     }
+    (TAG_RECORD, sptr as u64)
+}
 
-    sptr
+unsafe fn map_from_entries<K: AsRef<str>>(entries: &[(K, TaggedVal)]) -> *mut crate::map::LinMap {
+    let map = crate::map::lin_map_alloc(entries.len() as u32, crate::map::KEY_KIND_STRING);
+    for (name, value) in entries {
+        let key = make_string(name.as_ref()) as *mut LinString;
+        crate::map::lin_map_set(map, key, value);
+        crate::string::lin_string_release(key);
+        crate::tagged::release_tagged_payload_pub(value);
+    }
+    map
 }
 
 /// Convert a serde_json Value to a TaggedVal*.
@@ -349,17 +259,22 @@ pub unsafe fn json_to_tagged(val: &serde_json::Value) -> *mut u8 {
             alloc_tagged(TAG_ARRAY, la as u64)
         }
         serde_json::Value::Object(map) => {
-            // Stage 6a leg-3: JSON objects produce TAG_RECORD (sealed struct by-pointer),
-            // not TAG_OBJECT (LinObject).
-            //
-            // RC contract: json_object_to_sealed returns an OWNED pointer (rc=1). We transfer
-            // that +1 directly into the TaggedVal box via alloc_tagged — we do NOT call
-            // lin_box_record here because lin_box_record adds an extra retain (it is designed
-            // for the BORROWED-pointer case: the caller keeps its own +1 and the box gets an
-            // additional +1). Using lin_box_record on an already-owned pointer would leave
-            // rc=2 with only one owner, causing a leak on release.
-            let sptr = json_object_to_sealed(map);
-            alloc_tagged(crate::tagged::TAG_RECORD, sptr as u64)
+            let entries: Vec<(&str, TaggedVal)> = map
+                .iter()
+                .map(|(name, value)| {
+                    let boxed = json_to_tagged(value);
+                    let owned = if boxed.is_null() {
+                        std::mem::zeroed()
+                    } else {
+                        std::ptr::read(boxed as *const TaggedVal)
+                    };
+                    crate::tagged::lin_tagged_free_box(boxed);
+                    (name.as_str(), owned)
+                })
+                .collect();
+            // The box takes over the object's one reference.
+            let (tag, payload) = object_from_entries(&entries);
+            alloc_tagged(tag, payload)
         }
     }
 }
@@ -452,10 +367,7 @@ pub unsafe extern "C-unwind" fn lin_parse_json(s: *const u8) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8"),
     };
-    match serde_json::from_str::<serde_json::Value>(&src) {
-        Ok(val) => json_to_tagged(&val),
-        Err(e) => make_error_tagged(&e.to_string()),
-    }
+    parse_json_document(&src)
 }
 
 /// Write a TaggedVal* as JSON to a file. path may be LinString* or TaggedVal*(Str).
@@ -501,8 +413,8 @@ pub unsafe extern "C-unwind" fn lin_fs_read_json(path: *const u8) -> *mut u8 {
 
 /// A file's text as `readJson` gives it: the parsed value, or an `Error`.
 pub(crate) unsafe fn parse_json_document(content: &str) -> *mut u8 {
-    match serde_json::from_str::<serde_json::Value>(content) {
-        Ok(val) => json_to_tagged(&val),
+    match crate::json_typed::parse_dynamic(content) {
+        Ok(value) => value,
         Err(e) => make_error_tagged(&e.to_string()),
     }
 }

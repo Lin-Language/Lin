@@ -3920,6 +3920,8 @@ Each numeric family has a distinct runtime representation. There is no single ru
 
 JSON objects are stored as insertion-ordered key/value maps. Iteration order matches insertion order. Equality is order-independent (§9).
 
+Parsed JSON keeps the order of the text: a repeated key keeps its first position and takes its last value.
+
 Object spread in literals (§3.3) inserts each source entry in source-iteration order. If a key was already present, the value is replaced but its original position is preserved.
 
 ### 28.6 Iterators

@@ -3678,7 +3678,8 @@ val bytes = readFileBytes("image.png")
 val readJson: (path: String) -> AnyVal | Error
 ```
 
-Reads and parses the file at `path` as JSON.
+Reads and parses the file at `path` as JSON. An object's keys keep the order they have in the file; a
+repeated key keeps its first place and takes its last value.
 
 To load it as a type, decode the result with [`fromJson`](#fromJson), which also passes a read
 `Error` on unchanged:
@@ -3770,7 +3771,8 @@ Writes a `UInt8[]` byte buffer to the file at `path`. Returns `Null` on success,
 val writeJson: (path: String, value: AnyVal, opts: AnyVal) -> Null | Error
 ```
 
-Serialises `value` to JSON and writes it to `path`. By default the output is pretty-printed. Pass `{ "compact": true }` to write compact single-line JSON.
+Serialises `value` to JSON and writes it to `path`. A map's keys are written in the map's order, those
+of a declared record type in byte order. By default the output is pretty-printed. Pass `{ "compact": true }` to write compact single-line JSON.
 
 ```txt
 writeJson("output.json", data, {})

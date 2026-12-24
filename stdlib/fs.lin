@@ -79,6 +79,8 @@ export val readLines = (path: String): String[] | Error =>
   lin_fs_read_lines(path)
 
 // Read a file and parse its contents as JSON.
+// An object's keys keep their order in the file; a repeated key keeps its first place and takes its
+// last value.
 // To load it as a type, use `T.fromJson(readJson(path))` and match on `is Error`: `fromJson` passes a
 // read `Error` on unchanged.
 // `is` does not convert `1` to a float: decode with `T.fromJson(value)` when a float is expected.
@@ -89,6 +91,7 @@ export val readJson = (path: String): AnyVal | Error =>
   lin_fs_read_json(path)
 
 // Serialise `value` to JSON and write it to `path`, truncating any existing file.
+// A map's keys are written in the map's order, those of a declared record type in byte order.
 // @param path  the file to write.
 // @param value  the AnyVal value to serialise.
 // @param opts  accepts `{ compact }`; when true, output is minified rather than pretty-printed.
