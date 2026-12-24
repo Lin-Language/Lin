@@ -4419,3 +4419,80 @@ if parsed is Error then print("err") else
         }
     }
 }
+
+/// A typed map lists its keys in insertion order: a key written again keeps its place, however the
+/// table has grown, and the maps the stdlib builds or another thread receives keep the order too.
+#[test]
+fn test_typed_maps_keep_insertion_order() {
+    let out = run(r##"import { print } from "std/io"
+import { join } from "std/string"
+import { keys, values, entries, merge, pick, omit, mapValues } from "std/object"
+import { for, range } from "std/iter"
+import { groupBy, push } from "std/array"
+import { async, await } from "std/async"
+
+val s: { String: Int32 } = {}
+s["zeta"] = 1
+s["alpha"] = 2
+s["mid"] = 3
+s["zeta"] = 10
+print("${keys(s).join(",")} ${values(s)} ${entries(s)} ${s}")
+
+val i: { Int32: Int32 } = {}
+i[50] = 1
+i[-3] = 2
+i[7] = 3
+i[50] = 4
+print("${keys(i)} ${values(i)} ${i}")
+
+val big: { Int32: Int32 } = {}
+val named: { String: Int32 } = {}
+range(0, 5000).for(n =>
+  big[(n * 7919) % 5003] = n
+  named["k${(n * 7919) % 5003}"] = n
+)
+range(0, 100).for(n => big[(n * 7919) % 5003] = -1)
+val ks = keys(big)
+val ns = keys(named)
+var misplaced = 0
+range(0, 5000).for(n =>
+  if ks[n] != (n * 7919) % 5003 || ns[n] != "k${(n * 7919) % 5003}" then misplaced = misplaced + 1
+)
+print("misplaced ${misplaced}")
+
+val a: { String: Int32 } = { "q": 1, "b": 2, "x": 3 }
+val b: { String: Int32 } = { "new": 4, "b": 20, "a": 5 }
+print("${merge(a, b)}")
+print("${pick(a, ["x", "q"])}")
+print("${omit(merge(a, b), ["b"])}")
+print("${mapValues(a, n => n * 2)}")
+print("${keys(["pear", "apple", "plum", "fig", "apricot"].groupBy(w => "${w}"))}")
+
+val threads = (): Null =>
+  val m: { String: Int32 } = {}
+  val n: { Int32: String } = {}
+  m["y"] = 1
+  m["a"] = 2
+  n[9] = "i"
+  n[-2] = "ii"
+  print("${await(async(() => "${m} ${n}"))}")
+  print("${await(async(() => m))} ${await(async(() => n))}")
+
+threads()
+"##);
+    assert_eq!(
+        out,
+        vec![
+            r#"zeta,alpha,mid [10, 2, 3] [["zeta", 10], ["alpha", 2], ["mid", 3]] {"zeta": 10, "alpha": 2, "mid": 3}"#,
+            r#"[50, -3, 7] [4, 2, 3] {"50": 4, "-3": 2, "7": 3}"#,
+            "misplaced 0",
+            r#"{"q": 1, "b": 20, "x": 3, "new": 4, "a": 5}"#,
+            r#"{"x": 3, "q": 1}"#,
+            r#"{"q": 1, "x": 3, "new": 4, "a": 5}"#,
+            r#"{"q": 2, "b": 4, "x": 6}"#,
+            r#"["pear", "apple", "plum", "fig", "apricot"]"#,
+            r#"{"y": 1, "a": 2} {"9": "i", "-2": "ii"}"#,
+            r#"{"y": 1, "a": 2} {"9": "i", "-2": "ii"}"#,
+        ]
+    );
+}

@@ -10,8 +10,8 @@ import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, map
 index-signature map `{ K: V }` of any key type, returning keys/values in their native types.
 `merge`/`pick`/`omit`/`mapValues` are generic over
 `{ String: T }` and return a typed map; pass them a value annotated `{ String: T }` (there is no
-implicit `AnyVal -> { String: T }` coercion). Over a typed map, key order is hash order, not insertion
-order. `get` is the idiomatic defaulted read (`m[k] ?? default`) — a bare `m[k]` already yields
+implicit `AnyVal -> { String: T }` coercion). Key order is insertion order; writing a key
+again keeps its place. `get` is the idiomatic defaulted read (`m[k] ?? default`) — a bare `m[k]` already yields
 `T | Null`, so the helper folds in a fallback whose type `D` is independent of the value type `T`.
 
 This module also carries the Result/Option ergonomics folded in from the former std/result
@@ -28,7 +28,7 @@ val keys = <K, V>(obj: { K: V }): K[]
 ```
 
 `keys`/`values`/`entries` are tag-aware at runtime, so one function serves both a record
-(`{}`/`{ String: T }`, insertion order) and an index-signature map (hash order). `keys` is generic
+and an index-signature map, both in insertion order. `keys` is generic
 over the key type `K`: its param `{ K: V }` accepts a record literal, a typed map of ANY key
 type (`{ String: T }`, `{ UInt8: T }`, `{ DateNumber: T }`, …), or a `AnyVal` value — while
 REJECTING a non-object argument (`keys(1)`, `keys("s")`, `keys([…])` are compile errors).
@@ -40,7 +40,7 @@ a `UInt8[]` of integers (usable to re-index the map and in arithmetic), a `{ Dat
 
 Return the keys of an object or map.
 - **`obj`** — a record, an index-signature map, or a `AnyVal` object.
-- **Returns** a `K[]` of the keys in their native key type (insertion order for a record, hash order for a map).
+- **Returns** a `K[]` of the keys in their native key type in insertion order.
 
 **Example:**
 
@@ -169,8 +169,7 @@ type — one overload per valid key type (`String`, `Int8`…`Int64`, `UInt8`…
 values are anything else (`{ String: Int32[] }`, `{ String: Float64 }`, …) is a compile error
 (`no matching overload`). Both halves keep their native types, so an integer-keyed map
 round-trips: `m.invert().invert()` rebuilds `m` when its values are distinct. When several keys
-share a value, the key visited LAST in the map's (hash) key order wins — so with duplicate
-values, which key survives is not something to rely on.
+share a value, the key inserted last wins.
 Pass a typed map (`{ K: String }` etc.), not a plain record or an `AnyVal` value.
 - **`obj`** — a typed map whose values are `String` or an integer type.
 - **Returns** a `{ V: K }` map from each value to its key (`{ String: K }` for string values).
