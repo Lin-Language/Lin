@@ -8,6 +8,7 @@ use crate::resolve::resolve_type_spanned;
 use crate::typed_ir::*;
 use crate::types::Type;
 
+mod sum_order;
 mod call;
 mod flow;
 mod expr;
@@ -1120,6 +1121,7 @@ impl Checker {
         // alias (`B | Null`) is only eligible once `B` is known to be a record.
         // Registry entries are keyed by the declaration's module-qualified id (stage 3).
         self.register_boxed_records(module);
+        self.withhold_boxed_unions(module);
         for stmt in &module.statements {
             if let Stmt::TypeDecl { name, params, .. } = stmt {
                 if !params.is_empty() {
@@ -1207,6 +1209,21 @@ impl Checker {
                     self.own_sum_aliases.push((key, expanded.clone()));
                     changed = true;
                 }
+            }
+        }
+    }
+
+    /// Keeps out of the packed sums the unions [`sum_order`] says are to stay boxed.
+    fn withhold_boxed_unions(&mut self, module: &Module) {
+        for name in sum_order::boxed_unions(module) {
+            let Some(decl) = self.env.lookup_type(name) else { continue };
+            let id = Type::decl_id(name, &self.module_tag);
+            let mut visiting = std::collections::HashSet::new();
+            visiting.insert(name.to_string());
+            visiting.insert(id.clone());
+            let Ok(expanded) = crate::resolve::expand_declaration(&decl.unfolds_from().clone(), &self.env, &mut visiting) else { continue };
+            if Type::withhold_sum(&expanded) {
+                self.own_sum_aliases.push((format!("{}{}", crate::types::WITHHELD_SUM_PREFIX, id), expanded));
             }
         }
     }
