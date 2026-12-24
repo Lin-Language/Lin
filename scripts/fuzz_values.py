@@ -891,7 +891,7 @@ def bool_any_case(rng):
         decls, name, lin(start), "\n".join("  " + l for l in lines))
     stray = fault and name == "[Boolean[], Int32]"
     return {"code": IMPORTS + code, "expect": [(["go"] + out, fault)], "faults_ok": True,
-            "known": lambda keep: ["tuple-slot-anyval"] if stray else []}
+            "known": lambda keep: ["#1257"] if stray else []}
 
 
 AFTER_PROOF = {
@@ -2351,10 +2351,12 @@ def proof_case(rng):
     types.refs = {}
     shape = rng.choice(["tagged", "tagged", "untagged", "recursive", "selfrec"])
     members = []
+    listed = False
     if shape == "selfrec":
         me = ("ref", "S")
         link = rng.choice([("list", me), proof_union([me, ("null",)]), ("map", me),
                            proof_union([("list", me), ("int",)]), proof_union([me, ("str",), ("null",)])])
+        listed = link[0] == "list" or link[0] == "union" and any(x[0] == "list" for x in link[1])
         types.fields["S"] = (("t", ("lit", "s")), ("f", types.scalar()), ("k", link))
         types.refs["S"] = ("rec", "S")
         members = [("rec", "S"), rng.choice([types.record([("t", ("lit", "q"))]), ("null",),
@@ -2649,7 +2651,12 @@ def proof_case(rng):
         text = PROOF_IMPORTS + "\n".join(decls) + "\n" + start + "\n" + run + "\n"
         return text, outcomes, unsound
 
-    return {"probe": order, "build": build, "form": form, "taken": lambda key: probes[key]["arm"] == taken_arm()}
+    def known(keep):
+        taken = taken_arm()
+        strays = [k for k in keep if probes[k]["arm"] == taken and "write" in probes[k] and not probes[k]["write"][1]]
+        return ["#1258"] if listed and strays else []
+
+    return {"known": known, "probe": order, "build": build, "form": form, "taken": lambda key: probes[key]["arm"] == taken_arm()}
 
 
 # ---------------------------------------------------------------- windows
@@ -3291,7 +3298,8 @@ def field_case(rng):
 
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
-    "tuple-slot-anyval": "a tuple slot takes a value of another type through AnyVal",
+    "#1257": "a tuple slot takes a value of another type through AnyVal",
+    "#1258": "a write through a wider is-narrowed name is unchecked when the type is recursive through a list",
     "batch21-stray-field": "a field of a proven AnyVal changed to a type outside its declared one reads as null or wrongly",
     "#1218": "a discriminated union widened to a larger union or to AnyVal is copied",
 }
