@@ -316,12 +316,8 @@ impl<'ctx> Codegen<'ctx> {
             return None;
         }
         let name = ms.iter().find_map(|m| if let Type::Named(n) = m { Some(n) } else { None })?;
-        // The registry keeps literal field types; records are laid out from the erased ones.
-        let erased = |fields: &indexmap::IndexMap<String, Type>| -> indexmap::IndexMap<String, Type> {
-            fields.iter().map(|(k, t)| (k.clone(), lin_ir::lit_erase::erase_type(t))).collect()
-        };
-        let fields = erased(&Type::nullable_record_fields(fty)?);
-        (!Type::same_layout(&fields, &erased(enclosing))).then(|| (name.clone(), fields))
+        let fields = Type::nullable_record_fields(fty)?;
+        (!Type::same_layout(&fields, enclosing)).then(|| (name.clone(), fields))
     }
 
     /// Append the field-name tail of a NamedField row: an inline immortal `LinString`
