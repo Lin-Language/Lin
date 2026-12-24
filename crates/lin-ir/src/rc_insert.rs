@@ -1822,12 +1822,13 @@ pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
                 one(*dst, Def::Unknown("conversion"))
             }
         }
-        Call { dst, callee, ret_ty, .. } => {
+        Call { dst, callee, args, ret_ty } => {
             if !managed_ty(ret_ty) {
                 return vec![];
             }
             match callee {
                 CallTarget::Named(n) if crate::lower::is_borrowed_val_wrapper(n) => one(*dst, Def::Stable),
+                CallTarget::Named(n) if crate::lower::is_map_str_borrow(n) => one(*dst, Def::View(args[0])),
                 _ => one(*dst, Def::Owned),
             }
         }
@@ -2474,7 +2475,10 @@ const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
 /// nothing a borrowed view into a container could point at, and no code to run.
 pub(crate) fn leaf_runtime_call(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
     match instr {
-        Instruction::Call { callee: CallTarget::Named(n), args, .. } => LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args),
+        Instruction::Call { callee: CallTarget::Named(n), args, .. } => {
+            // Reading an entry of a map changes nothing.
+            crate::lower::is_map_entry_read(n) || (LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args))
+        }
         _ => false,
     }
 }

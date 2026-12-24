@@ -1932,7 +1932,8 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 // `{key}_{name}__valref` returns a BORROWED reference to an entry-module global (#298).
                 let borrowed_ret = matches!(callee, CallTarget::Named(n) if crate::lower::is_borrowed_val_wrapper(n));
                 if !borrowed_ret && is_tracked_ty(ret_ty) && is_tracked_temp(func, *dst) {
-                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                    let view = matches!(callee, CallTarget::Named(n) if crate::lower::is_map_str_borrow(n));
+                    define(cx, &mut st, *dst, if view { Acct::View(0) } else { Acct::Held(1) }, block, sink);
                 }
             }
             Instruction::CallIntrinsic { dst, intrinsic, args, ret_ty } => {

@@ -5672,10 +5672,14 @@ pub(crate) fn lower_map_entry(
 
 /// The `i`th key or value of `map`, as `ty`, with a reference for the caller.
 pub(crate) fn read_map_entry(is_key: bool, map: Temp, ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
-    let (symbol, ret_ty) = entry_read(is_key, ty).unwrap_or_else(|| {
+    let (mut symbol, ret_ty) = entry_read(is_key, ty).unwrap_or_else(|| {
         let symbol = if is_key { "lin_map_raw_key_at" } else { "lin_map_raw_value_at" };
         (symbol, Type::TypeVar(u32::MAX))
     });
+    // No callback of a loop that reads here writes a map, so a string can stay the map's.
+    if ret_ty == Type::Str {
+        symbol = if is_key { MAP_KEY_STR_BORROW } else { MAP_VALUE_STR_BORROW };
+    }
     let raw = builder.alloc_temp(ret_ty.clone());
     builder.emit(Instruction::Call {
         dst: raw,
@@ -5684,6 +5688,21 @@ pub(crate) fn read_map_entry(is_key: bool, map: Temp, ty: &Type, i: Temp, builde
         ret_ty: ret_ty.clone(),
     });
     coerce_arg_to_param_repr(raw, &ret_ty, ty, builder)
+}
+
+/// The string reads of an entry that take no reference: the result is valid while the map is.
+pub(crate) const MAP_KEY_STR_BORROW: &str = "lin_map_key_str_borrow";
+pub(crate) const MAP_VALUE_STR_BORROW: &str = "lin_map_value_str_borrow";
+
+/// Whether `symbol` returns a string that stays the map's.
+pub(crate) fn is_map_str_borrow(symbol: &str) -> bool {
+    symbol == MAP_KEY_STR_BORROW || symbol == MAP_VALUE_STR_BORROW
+}
+
+/// Whether `symbol` reads an entry of a map by position as an unboxed value.
+pub(crate) fn is_map_entry_read(symbol: &str) -> bool {
+    is_map_str_borrow(symbol)
+        || matches!(symbol, "lin_map_key_i64_at" | "lin_map_value_i64_at" | "lin_map_value_f64_at")
 }
 
 /// The runtime read of an entry's key or value as `ty`, and what it returns, for the types that need

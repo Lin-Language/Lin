@@ -2253,6 +2253,18 @@ pub unsafe extern "C" fn lin_map_key_str_at(map: *const LinMap, i: i64) -> *mut 
     key
 }
 
+/// [`lin_map_key_str_at`] with no reference for the caller.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_key_str_borrow(map: *const LinMap, i: i64) -> *mut LinString {
+    *(*map).order.add(i as usize) as *mut LinString
+}
+
+/// [`lin_map_value_str_at`] with no reference for the caller.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_map_value_str_borrow(map: *const LinMap, i: i64) -> *mut LinString {
+    value_at(map, i).payload as *mut LinString
+}
+
 /// The value under the `i`th key, borrowed from the map by value: no retain, and no trip through the
 /// thread-local ring that `lin_map_get` returns a homogeneous value in. `i` is below the length.
 #[inline(always)]

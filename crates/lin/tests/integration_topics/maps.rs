@@ -3787,3 +3787,127 @@ print(seen > 0)
     );
     assert_no_per_call_leak(prog, "entries_parts");
 }
+
+const ENTRIES_BORROWED_STRINGS: &str = r#"import { print } from "std/io"
+import { for, map, filter, reduce, some, find, range } from "std/iter"
+import { length, push } from "std/array"
+import { toString, join } from "std/string"
+import { entries, keys, values } from "std/object"
+
+type Box = { "k": String, "v": String }
+
+var held: { String: String } = {}
+val fill = (n: Int32) =>
+  val m: { String: String } = {}
+  range(0, 3).for(i => m["key${n}-${i}"] = "val${n}-${i}")
+  return m
+
+val run = (n: Int32) =>
+  var last = ""
+  var kept: String[] = []
+  var boxes: Box[] = []
+  val m = fill(n)
+  entries(m).for(([k, v]) =>
+    last = v
+    kept.push(k)
+    boxes.push({ "k": k, "v": v }))
+  print("${last} ${kept.join(",")} ${toString(boxes)}")
+  print(entries(m).map(([k, v]) => v).join(","))
+  print(keys(m).map(k => k).join(","))
+  print(values(m).filter(v => v != "").join(","))
+  print(toString(keys(m).find(k => k != "")))
+  print(toString(entries(m).reduce("", (a, [k, v]) => k)))
+  // The variable walked is assigned in the callback, dropping the map it held.
+  held = fill(n + 1)
+  var seen: String[] = []
+  entries(held).for(([k, v]) =>
+    held = fill(n + 2)
+    seen.push("${k}=${v}"))
+  print(seen.join(" "))
+  held = fill(n + 3)
+  keys(held).for(k =>
+    held = fill(n + 4)
+    print(k))
+  held = fill(n + 5)
+  held.entries(([k, v]) =>
+    held = fill(n + 6)
+    print("${k}=${v}"))
+
+range(0, 2).for(r => run(r))
+"#;
+
+/// The strings a map walk reads stay the map's: one that is stored, or whose map is dropped by assigning
+/// the walked variable, takes a reference of its own.
+#[test]
+fn test_strings_read_by_a_map_walk_outlive_the_map() {
+    let want: Vec<&str> = vec![
+        r##"val0-2 key0-0,key0-1,key0-2 [{"k": "key0-0", "v": "val0-0"}, {"k": "key0-1", "v": "val0-1"}, {"k": "key0-2", "v": "val0-2"}]"##,
+        r##"val0-0,val0-1,val0-2"##,
+        r##"key0-0,key0-1,key0-2"##,
+        r##"val0-0,val0-1,val0-2"##,
+        r##"key0-0"##,
+        r##"key0-2"##,
+        r##"key1-0=val1-0 key1-1=val1-1 key1-2=val1-2"##,
+        r##"key3-0"##,
+        r##"key3-1"##,
+        r##"key3-2"##,
+        r##"key5-0=val5-0"##,
+        r##"key5-1=val5-1"##,
+        r##"key5-2=val5-2"##,
+        r##"val1-2 key1-0,key1-1,key1-2 [{"k": "key1-0", "v": "val1-0"}, {"k": "key1-1", "v": "val1-1"}, {"k": "key1-2", "v": "val1-2"}]"##,
+        r##"val1-0,val1-1,val1-2"##,
+        r##"key1-0,key1-1,key1-2"##,
+        r##"val1-0,val1-1,val1-2"##,
+        r##"key1-0"##,
+        r##"key1-2"##,
+        r##"key2-0=val2-0 key2-1=val2-1 key2-2=val2-2"##,
+        r##"key4-0"##,
+        r##"key4-1"##,
+        r##"key4-2"##,
+        r##"key6-0=val6-0"##,
+        r##"key6-1=val6-1"##,
+        r##"key6-2=val6-2"##,
+    ];
+    assert_eq!(run(ENTRIES_BORROWED_STRINGS), want);
+    if let Some(out) = run_asan_case_full(ENTRIES_BORROWED_STRINGS, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+    let source = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+import { entries } from "std/object"
+
+val lengths = (m: { String: String }) =>
+  var total = 0
+  entries(m).for(([k, v]) => total = total + length(k) + length(v))
+  return total
+
+print(lengths({ "a": "bc" }))
+"#;
+    let body = ir_function(&build_ir(source), "lengths");
+    assert!(body.contains("@lin_map_key_str_borrow(") && body.contains("@lin_map_value_str_borrow("), "{body}");
+    assert!(!body.contains("retain") && !body.contains("@lin_string_release("), "a reference was taken:\n{body}");
+}
+
+#[test]
+fn test_strings_read_by_a_map_walk_do_not_leak() {
+    let prog = |n: u32| format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+import {{ push, length }} from "std/array"
+import {{ entries, keys }} from "std/object"
+var seen = 0
+var last = ""
+range(0, {n}).for(i =>
+  val m: {{ String: String }} = {{ "a${{i}}": "x${{i}}" }}
+  var kept: String[] = []
+  entries(m).for(([k, v]) =>
+    last = v
+    kept.push(k))
+  keys(m).for(k => kept.push(k))
+  seen = seen + kept.length())
+print(seen > 0)
+"#
+    );
+    assert_no_per_call_leak(prog, "walk_borrowed_strings");
+}
