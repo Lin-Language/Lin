@@ -2435,6 +2435,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::Index { object, key, result_type, .. } => {
+            if let Some(found) = super::zip::lower_key_at(object, key, result_type, builder, ctx) {
+                return found;
+            }
             // A recursive sum's child read off a node narrowed to one variant is typed by the alias reference
             // (`Named`); the value is the sum's node, so give the read the sum's own type.
             let resolved_sum_result = match result_type {

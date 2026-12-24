@@ -2290,6 +2290,23 @@ pub unsafe extern "C" fn lin_map_key_str_at(map: *const LinMap, i: i64) -> *mut 
     key
 }
 
+/// `keys(map)[i]` of a String-keyed map, with a reference for the caller; faults as the list's own
+/// read does. An integer-keyed map read through `AnyVal` has its key formatted.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_map_key_at(map: *const LinMap, i: i64) -> *mut LinString {
+    let len = if map.is_null() { 0 } else { (*map).len as i64 };
+    if i < 0 || i >= len {
+        crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", i, len));
+    }
+    let key = *(*map).order.add(i as usize);
+    if map_is_int_keyed(map) {
+        let text = fmt_int_map_key(map, key);
+        return crate::string::lin_string_from_bytes(text.as_ptr(), text.len() as u32);
+    }
+    lin_string_inc_ref(key as *mut LinString);
+    key as *mut LinString
+}
+
 /// [`lin_map_key_str_at`] with no reference for the caller.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_key_str_borrow(map: *const LinMap, i: i64) -> *mut LinString {
