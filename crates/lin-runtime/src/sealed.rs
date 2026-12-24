@@ -1714,7 +1714,7 @@ pub(crate) unsafe fn fields_eq_with_desc(da: *const u8, a: *const u8, b: *const 
                 if pa.is_null() || pb.is_null() {
                     Some(pa.is_null() && pb.is_null())
                 } else {
-                    crate::deep::walk_into(pa as usize, pb as usize, || records_eq_same_layout(pa, pb))
+                    nested_records_eq(pa, pb)
                 }
             }
             _ => None,
@@ -1727,6 +1727,18 @@ pub(crate) unsafe fn fields_eq_with_desc(da: *const u8, a: *const u8, b: *const 
 #[inline]
 fn hash_mix(h: u64, x: u64) -> u64 {
     (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+}
+
+// Out of line, to keep what the guard needs out of the comparison and hash of flat records.
+#[inline(never)]
+unsafe fn nested_records_eq(a: *const u8, b: *const u8) -> Option<bool> {
+    crate::deep::walk_into_if(crate::deep::record_nests(a), a as usize, b as usize, || records_eq_same_layout(a, b))
+}
+
+#[inline(never)]
+unsafe fn nested_record_hash(record: *const u8) -> Option<u64> {
+    let nests = crate::deep::record_nests(record);
+    crate::deep::walk_into_if(nests, record as usize, crate::deep::HASH, || record_hash_same_layout(record))
 }
 
 /// Structural hash of a headed record, consistent with [`records_eq_same_layout`]: records that
@@ -1746,6 +1758,7 @@ pub(crate) unsafe fn record_hash_same_layout(rec: *const u8) -> Option<u64> {
 
 /// [`record_hash_same_layout`] for a struct whose descriptor is already known (`rec` is the
 /// struct-relative base pointer).
+#[inline(never)]
 pub(crate) unsafe fn fields_hash_with_desc(desc: *const u8, rec: *const u8) -> Option<u64> {
     let mut h: Option<u64> = Some(0x2545_F491_4F6C_DD1D);
     record_walk_fields(desc, |_, offset, nkind, _| {
@@ -1778,8 +1791,7 @@ pub(crate) unsafe fn fields_hash_with_desc(desc: *const u8, rec: *const u8) -> O
                 if p.is_null() {
                     Some(hash_mix(acc, 0x27d4_eb2f))
                 } else {
-                    crate::deep::walk_into(p as usize, crate::deep::HASH, || record_hash_same_layout(p))
-                        .map(|n| hash_mix(acc, n))
+                    nested_record_hash(p).map(|n| hash_mix(acc, n))
                 }
             }
             _ => None,

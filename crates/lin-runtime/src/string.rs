@@ -2113,8 +2113,14 @@ pub unsafe extern "C-unwind" fn lin_string_join(arr: *const crate::array::LinArr
 /// Walk a named descriptor (STANDALONE struct, struct-relative offsets) and push each field as
 /// `"name": value` (display format) into `out`. No intermediate LinMap is built.
 /// `sealed` must be the struct base pointer (WITH header); descriptor offsets are struct-relative.
+#[inline(always)]
 unsafe fn push_display_sealed_struct(out: &mut String, sealed: *const u8, named_desc: *const u8) {
-    crate::deep::walk_into(sealed as usize, crate::deep::PRINT, || {
+    push_display_record(out, sealed, named_desc, crate::deep::record_nests(sealed))
+}
+
+#[inline(always)]
+unsafe fn push_display_record(out: &mut String, sealed: *const u8, named_desc: *const u8, nests: bool) {
+    crate::deep::walk_into_if(nests, sealed as usize, crate::deep::PRINT, || {
         if named_desc.is_null() { out.push_str("{}"); return; }
         out.push('{');
         let mut first = true;
@@ -2143,16 +2149,22 @@ unsafe fn push_display_sealed_struct(out: &mut String, sealed: *const u8, named_
 /// add SEALED_HEADER to the slot address (i.e. treat payload as if it were `sealed + SEALED_HEADER`,
 /// so `sealed = payload - SEALED_HEADER`). Descriptor offsets include the header, so the slot is
 /// `(payload - SEALED_HEADER) + offset = payload + (offset - SEALED_HEADER)`.
-unsafe fn push_display_sealed_payload(out: &mut String, payload: *const u8, named_desc: *const u8) {
+unsafe fn push_display_sealed_payload(out: &mut String, payload: *const u8, named_desc: *const u8, nests: bool) {
     use crate::sealed::SEALED_HEADER;
     // Treat as a struct starting SEALED_HEADER bytes before the payload.
     let pseudo_sealed = payload.sub(SEALED_HEADER);
-    push_display_sealed_struct(out, pseudo_sealed, named_desc);
+    push_display_record(out, pseudo_sealed, named_desc, nests);
 }
 
 /// Same as push_display_sealed_struct but emits strict JSON (keys+strings escaped, no trailing space).
+#[inline(always)]
 unsafe fn push_json_sealed_struct(out: &mut String, sealed: *const u8, named_desc: *const u8) {
-    crate::deep::walk_into(sealed as usize, crate::deep::JSON, || {
+    push_json_record(out, sealed, named_desc, crate::deep::record_nests(sealed))
+}
+
+#[inline(always)]
+unsafe fn push_json_record(out: &mut String, sealed: *const u8, named_desc: *const u8, nests: bool) {
+    crate::deep::walk_into_if(nests, sealed as usize, crate::deep::JSON, || {
         if named_desc.is_null() { out.push_str("{}"); return; }
         out.push('{');
         let mut first = true;
@@ -2202,10 +2214,10 @@ unsafe fn push_json_field(out: &mut String, sealed: *const u8, offset: u32, nkin
 }
 
 /// Same as push_display_sealed_payload but emits strict JSON.
-unsafe fn push_json_sealed_payload(out: &mut String, payload: *const u8, named_desc: *const u8) {
+unsafe fn push_json_sealed_payload(out: &mut String, payload: *const u8, named_desc: *const u8, nests: bool) {
     use crate::sealed::SEALED_HEADER;
     let pseudo_sealed = payload.sub(SEALED_HEADER);
-    push_json_sealed_struct(out, pseudo_sealed, named_desc);
+    push_json_record(out, pseudo_sealed, named_desc, nests);
 }
 
 /// Recursively convert a TaggedVal to its (lossy, display) JSON string representation.
@@ -2313,7 +2325,7 @@ unsafe fn array_to_json_string(arr: *const crate::array::LinArray) -> String {
 }
 
 unsafe fn push_display_array(out: &mut String, arr: *const crate::array::LinArray) {
-    crate::deep::walk_into(arr as usize, crate::deep::PRINT, || {
+    crate::deep::walk_into_if(crate::deep::array_nests(arr), arr as usize, crate::deep::PRINT, || {
         use crate::tagged::*;
         use crate::array::{SEALED_ARRAY_TAG, SEALED_PTR_ARRAY_TAG};
         use std::fmt::Write as _;
@@ -2344,7 +2356,7 @@ unsafe fn push_display_array(out: &mut String, arr: *const crate::array::LinArra
                 SEALED_ARRAY_TAG => {
                     // 0xFE inline packed element: walk descriptor directly, no intermediate LinMap.
                     let payload = ((*arr).data as *const u8).add(i * (*arr).elem_stride as usize);
-                    push_display_sealed_payload(out, payload, (*arr).elem_named_desc);
+                    push_display_sealed_payload(out, payload, (*arr).elem_named_desc, !crate::array::elements_are_flat_records(arr));
                 }
                 SEALED_PTR_ARRAY_TAG => {
                     // 0xFD pointer-backed element: walk struct descriptor directly.
@@ -2363,7 +2375,7 @@ unsafe fn push_display_array(out: &mut String, arr: *const crate::array::LinArra
 
 /// Serialize a LinMap (string-keyed open object) to JSON.
 unsafe fn push_display_map(out: &mut String, map: *const crate::map::LinMap) {
-    crate::deep::walk_into(map as usize, crate::deep::PRINT, || {
+    crate::deep::walk_into_if(crate::deep::map_nests(map), map as usize, crate::deep::PRINT, || {
         if map.is_null() { out.push_str("{}"); return; }
         // Iterate the map's INSERTION-ORDER array so a record (which is now map-backed) serialises in
         // field-declaration order, matching the legacy LinObject behaviour. (Was: collect slots + sort
@@ -2456,7 +2468,8 @@ unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
             format!("s:{}", (*s).as_str())
         }
         TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE => {
-            crate::deep::walk_into(payload as usize, crate::deep::HASH, || container_key_string(tag, payload))
+            let nests = crate::deep::nests(tag, payload as usize);
+            crate::deep::walk_into_if(nests, payload as usize, crate::deep::HASH, || container_key_string(tag, payload))
         }
         crate::tagged::TAG_FUNCTION => format!("fn:{:#x}", payload),
         _ => format!("?:{}", payload),
@@ -2781,7 +2794,7 @@ fn push_json_float(out: &mut String, f: f64) {
 }
 
 unsafe fn push_json_array(out: &mut String, arr: *const crate::array::LinArray) {
-    crate::deep::walk_into(arr as usize, crate::deep::JSON, || {
+    crate::deep::walk_into_if(crate::deep::array_nests(arr), arr as usize, crate::deep::JSON, || {
         use crate::tagged::*;
         use crate::array::{SEALED_ARRAY_TAG, SEALED_PTR_ARRAY_TAG};
         if arr.is_null() {
@@ -2815,7 +2828,7 @@ unsafe fn push_json_array(out: &mut String, arr: *const crate::array::LinArray) 
                 SEALED_ARRAY_TAG => {
                     // 0xFE inline packed element: walk descriptor directly, no intermediate LinMap.
                     let payload = ((*arr).data as *const u8).add(i * (*arr).elem_stride as usize);
-                    push_json_sealed_payload(out, payload, (*arr).elem_named_desc);
+                    push_json_sealed_payload(out, payload, (*arr).elem_named_desc, !crate::array::elements_are_flat_records(arr));
                 }
                 SEALED_PTR_ARRAY_TAG => {
                     // 0xFD pointer-backed element: walk struct descriptor directly.
@@ -2837,7 +2850,7 @@ unsafe fn push_json_array(out: &mut String, arr: *const crate::array::LinArray) 
 /// field-declaration order; keys+string values are escaped).
 /// Phase 2: `lin_sumnode_materialize` now returns a `*LinMap`, so the json-serializer needs this.
 unsafe fn push_json_map(out: &mut String, map: *const crate::map::LinMap) {
-    crate::deep::walk_into(map as usize, crate::deep::JSON, || {
+    crate::deep::walk_into_if(crate::deep::map_nests(map), map as usize, crate::deep::JSON, || {
         if map.is_null() {
             out.push_str("{}");
             return;

@@ -292,6 +292,58 @@ pub(crate) unsafe fn walk_into<R>(value: usize, with: usize, level: impl FnOnce(
     })
 }
 
+/// [`walk_into`] for a container that `nests`. One that holds no container, going by how it is laid
+/// out, leads the walk no deeper and cannot be in a cycle.
+#[inline(always)]
+pub(crate) unsafe fn walk_into_if<R>(nests: bool, value: usize, with: usize, level: impl FnOnce() -> R) -> R {
+    if nests {
+        walk_into_nesting(value, with, level)
+    } else {
+        level()
+    }
+}
+
+/// Out of line, to keep what the guard needs out of the walk of a container that holds none.
+#[inline(never)]
+unsafe fn walk_into_nesting<R>(value: usize, with: usize, level: impl FnOnce() -> R) -> R {
+    walk_into(value, with, level)
+}
+
+/// Whether the record at `record`, which has a header, can hold a container.
+#[inline(always)]
+pub(crate) unsafe fn record_nests(record: *const u8) -> bool {
+    if record.is_null() {
+        return false;
+    }
+    // The layout of the heap fields: a count, then an offset and a kind for each.
+    let heap = *(record.add(8) as *const *const u32);
+    !heap.is_null() && (0..*heap as usize).any(|field| *heap.add(2 + 2 * field) != crate::sealed::KIND_STRING)
+}
+
+#[inline(always)]
+pub(crate) unsafe fn array_nests(arr: *const crate::array::LinArray) -> bool {
+    use crate::array::{SEALED_ARRAY_TAG, SEALED_PTR_ARRAY_TAG};
+    !arr.is_null()
+        && matches!((*arr).elem_tag, 0xFF | SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG)
+        && !crate::array::elements_are_flat_records(arr)
+}
+
+#[inline(always)]
+pub(crate) unsafe fn map_nests(map: *const crate::map::LinMap) -> bool {
+    !map.is_null() && !crate::map::values_are_leaves(map)
+}
+
+/// Whether the container of tag `tag` at `value` can hold a container.
+#[inline(always)]
+pub(crate) unsafe fn nests(tag: u8, value: usize) -> bool {
+    match tag {
+        crate::tagged::TAG_ARRAY => array_nests(value as *const _),
+        crate::tagged::TAG_MAP => map_nests(value as *const _),
+        crate::tagged::TAG_RECORD => record_nests(value as *const u8),
+        _ => true,
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn endless(with: usize) -> ! {
