@@ -4865,26 +4865,18 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let n = emit_iterable_len(arr, &arr_ty, builder); // Int64
 
     if let Some(flat) = FlatElemKind::from_type(&elem_ty) {
-        let read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
+        // Two copies of the input in the list's own layout, taken whole: the one to sort, and the merge's scratch.
+        let tag = builder.const_temp(Const::Int(flat_array_tag(flat) as i64, Type::UInt8));
+        let start = builder.const_temp(Const::Int(0, Type::Int64));
         let [out, work] = std::array::from_fn(|_| {
             let buf = builder.alloc_temp(result_type.clone());
-            builder.emit(Instruction::CallIntrinsic {
-                dst: buf, intrinsic: Intrinsic::FlatArrayAlloc(flat), args: vec![], ret_ty: result_type.clone(),
+            builder.emit(Instruction::Call {
+                dst: buf,
+                callee: CallTarget::Named("lin_array_slice_as".to_string()),
+                args: vec![arr, start, n, tag],
+                ret_ty: result_type.clone(),
             });
             buf
-        });
-        emit_counted(n, builder, |i, b| {
-            let elem_raw = b.alloc_temp(read_elem_ty.clone());
-            b.emit(Instruction::Index {
-                dst: elem_raw, object: arr, key: i,
-                obj_ty: arr_ty.clone(), key_ty: Type::Int64, result_ty: read_elem_ty.clone(),
-                nonneg: false, proven_inbounds: false,
-            });
-            let elem = coerce_arg_to_param_repr(elem_raw, &read_elem_ty, &elem_ty, b);
-            for buf in [out, work] {
-                let done = b.alloc_temp(Type::Null);
-                b.emit(Instruction::CallIntrinsic { dst: done, intrinsic: Intrinsic::FlatArrayPush(flat), args: vec![buf, elem], ret_ty: Type::Null });
-            }
         });
         let merge = difference_key(&lam_params, &lam_body).filter(|_| elem_ty == Type::Int32).and_then(|key| {
             matches!(key.of, TypedExpr::LocalGet { .. })
@@ -4963,6 +4955,23 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.switch_to(sorted);
     }
     copy_records(snapshot, result_type, n, &elem_ty, result_type, builder, Some(order.0))
+}
+
+/// The runtime's element tag for a flat list of `kind`.
+fn flat_array_tag(kind: FlatElemKind) -> u8 {
+    use lin_common::tags::*;
+    match kind {
+        FlatElemKind::U8 => TAG_UINT8,
+        FlatElemKind::I8 => TAG_INT8,
+        FlatElemKind::U16 => TAG_UINT16,
+        FlatElemKind::I16 => TAG_INT16,
+        FlatElemKind::I32 => TAG_INT32,
+        FlatElemKind::U32 => TAG_UINT32,
+        FlatElemKind::I64 => TAG_INT64,
+        FlatElemKind::U64 => TAG_UINT64,
+        FlatElemKind::F32 => TAG_FLOAT32,
+        FlatElemKind::F64 => TAG_FLOAT64,
+    }
 }
 
 /// The key of a comparator that is `key(a) - key(b)`, or `key(b) - key(a)` when `descending`, where
