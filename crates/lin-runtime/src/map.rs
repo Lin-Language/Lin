@@ -2052,6 +2052,13 @@ unsafe fn release_map(map: *mut LinMap) {
     crate::deep::release(crate::deep::Release::Map(map));
 }
 
+/// Whether every value of `map` is a scalar or a string.
+#[inline(always)]
+pub(crate) unsafe fn values_are_leaves(map: *const LinMap) -> bool {
+    let kind = (*map).value_kind;
+    (*map).key_kind != KEY_KIND_DENSE && (kind == crate::tagged::TAG_STR as u32 || kind < 32 && is_scalar_tag(kind as u8))
+}
+
 #[inline(always)]
 pub(crate) unsafe fn drop_map(map: *mut LinMap) {
     let cap = (*map).cap;

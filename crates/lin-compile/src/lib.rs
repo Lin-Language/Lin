@@ -1,6 +1,8 @@
 //! Binary production pipeline for Lin.
 //! Orchestrates: source -> lex -> parse -> type check -> LLVM codegen -> link -> binary.
 
+mod cache_dir;
+
 use lin_check::stdlib::source as stdlib_source;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -468,10 +470,6 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
     let empty_replaced: std::collections::HashSet<String> = std::collections::HashSet::new();
     let json_source_fuse = !replaced_by_path.get("std/fs").is_some_and(|names| names.contains("readJson"));
     cg.json_source_fuse = json_source_fuse;
-    // `bounds_elide` proves indexes against the length a list was built with, which holds only in a
-    // program that removes no elements.
-    let bounds_elide = !std::iter::once(&typed_module).chain(imported_modules.values()).any(removes_list_elements);
-    cg.bounds_elide = bounds_elide;
 
     // Register imported modules with codegen in dependency order so cross-module slot
     // resolution works correctly (dependencies must be registered before dependents). Each
@@ -637,7 +635,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
             let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
             cg.finish_import_from_ir(path, ir, imp_module, src, replaced);
         }
-        let rc = lin_ir::pipeline::run(&mut ir_module, &cg.import_ret_alias, &cg.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse, bounds_elide, ..lin_ir::pipeline::PassSet::ENTRY });
+        let rc = lin_ir::pipeline::run(&mut ir_module, &cg.import_ret_alias, &cg.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse, ..lin_ir::pipeline::PassSet::ENTRY });
         let mut untaken = std::mem::take(&mut cg.rc_untaken);
         untaken.extend(rc.untaken);
         if !untaken.is_empty() {
@@ -926,11 +924,18 @@ fn scc_taken_generic_bases(
     taken.into_iter().collect()
 }
 
+/// The directory this compiler build keeps its cache entries in.
+fn entry_dir(base_dir: &Path) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let id = format!("{:x}", Sha256::digest(cache_stamp()));
+    cache_dir::entry_dir(base_dir, &id[..16])
+}
+
 /// Try to load a cached `TypedModule` for cache `key` from `.lin-cache/`.
 /// Returns `None` if no cache entry exists, it is unreadable, or its version stamp is incompatible.
 fn load_cache(key: &str, base_dir: &Path) -> Option<TypedModule> {
-    let cache_path = base_dir.join(".lin-cache").join(format!("{}.typed", key));
-    let bytes = std::fs::read(&cache_path).ok()?;
+    let cache_path = entry_dir(base_dir).join(format!("{}.typed", key));
+    let bytes = cache_dir::read(&cache_path)?;
     let payload = verify_stamp(&bytes)?;
     bincode::deserialize(payload).ok()
 }
@@ -954,8 +959,8 @@ fn unique_tmp_path(cache_dir: &Path, key: &str, ext: &str) -> PathBuf {
 /// Save a `TypedModule` to `.lin-cache/` keyed by `key`.
 /// Uses write-to-temp-then-rename for atomic, concurrent-safe cache writes.
 fn save_cache(key: &str, module: &TypedModule, base_dir: &Path) {
-    let cache_dir = base_dir.join(".lin-cache");
-    if std::fs::create_dir_all(&cache_dir).is_err() {
+    let cache_dir = entry_dir(base_dir);
+    if !cache_dir::prepare(&cache_dir) {
         return;
     }
     let final_path = cache_dir.join(format!("{}.typed", key));
@@ -966,13 +971,14 @@ fn save_cache(key: &str, module: &TypedModule, base_dir: &Path) {
             let _ = std::fs::rename(&tmp_path, &final_path);
         }
     }
+    cache_dir::trim_after_write(&cache_dir, key);
 }
 
 /// Save the `ModuleSignature` for a module alongside its TypedModule cache.
 /// Uses write-to-temp-then-rename for atomic, concurrent-safe cache writes.
 fn save_signature(key: &str, sig: &ModuleSignature, base_dir: &Path) {
-    let cache_dir = base_dir.join(".lin-cache");
-    if std::fs::create_dir_all(&cache_dir).is_err() {
+    let cache_dir = entry_dir(base_dir);
+    if !cache_dir::prepare(&cache_dir) {
         return;
     }
     let final_path = cache_dir.join(format!("{}.sig", key));
@@ -988,8 +994,8 @@ fn save_signature(key: &str, sig: &ModuleSignature, base_dir: &Path) {
 /// Load a cached `ModuleSignature` for cache `key`. Returns `None` if not found, unreadable, or
 /// its version stamp is incompatible.
 fn load_signature(key: &str, base_dir: &Path) -> Option<ModuleSignature> {
-    let sig_path = base_dir.join(".lin-cache").join(format!("{}.sig", key));
-    let bytes = std::fs::read(&sig_path).ok()?;
+    let sig_path = entry_dir(base_dir).join(format!("{}.sig", key));
+    let bytes = cache_dir::read(&sig_path)?;
     let payload = verify_stamp(&bytes)?;
     ModuleSignature::from_bytes(payload)
 }
@@ -1641,12 +1647,14 @@ fn resolve_singleton(
         lin_check::types::Type::restore_sum_aliases(&cached.sum_aliases);
         lin_check::compat::restore_record_bounds(&cached.record_bounds);
         lin_check::compat::restore_widened_params(&cached.any_widened);
-        let sig = load_signature(&key, &m.base_dir)
-            .unwrap_or_else(|| ModuleSignature::from_module(&cached));
+        let sig = load_signature(&key, &m.base_dir).unwrap_or_else(|| {
+            let sig = ModuleSignature::from_module(&cached);
+            save_signature(&key, &sig, &m.base_dir);
+            sig
+        });
         // Likewise the opaque-type display registry: a cached module never re-resolves its `type Name = opaque`
         // declarations, so register the ids its signature mentions (#466).
         sig.register_opaque_ids();
-        save_signature(&key, &sig, &m.base_dir);
         dep_hashes.insert(identity.to_string(), sig.content_hash());
         register_resolved(m, cached, cache, order, import_sources);
         return Ok(());
@@ -2969,14 +2977,6 @@ some trailing note";
         assert!(lines.iter().any(|l| l.contains("error: linker command failed")));
         assert!(!lines.iter().any(|l| l.contains("warning")));
     }
-}
-
-/// Whether `module` imports a function that shortens a list.
-fn removes_list_elements(module: &TypedModule) -> bool {
-    module.statements.iter().any(|stmt| {
-        matches!(stmt, lin_check::typed_ir::TypedStmt::Import { path, bindings, .. }
-            if path == "std/array" && bindings.iter().any(|b| matches!(b.name.as_str(), "pop" | "removeAt")))
-    })
 }
 
 /// True when the module calls a thread-spawning concurrency intrinsic.

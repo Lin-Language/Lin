@@ -15,7 +15,7 @@
 //!
 //! A fresh array literal is never aliased and is always accepted.
 
-use crate::anon_safety::{unfolded, may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, is_narrowing, judge_nested_copies, NestedLoss, view_is_exact, Callee, CopyUse, Reject, RejectReason, Verdict};
+use crate::anon_safety::{unfolded, may_hold_wider, container_pair, conversion_copies, judge, judge_copy, judge_layout, module_copy_writes, record_is_exact, set_decls, is_narrowing, judge_nested_copies, NestedLoss, view_is_exact, stored_as_sum, Callee, CopyUse, Reject, RejectReason, Verdict};
 use lin_check::typed_ir::{TypedExpr, TypedModule, TypedParam, TypedStmt, TypedStringPart};
 use lin_check::types::Type;
 use lin_common::Diagnostic;
@@ -742,7 +742,7 @@ impl<'a> Pass<'a> {
     /// An argument that the call converts to a copy of the caller's record, handed to a function that
     /// writes through the parameter: the write would land on the copy.
     fn check_copy_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
-        let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::Map { .. } | Type::TypeVar(_) | Type::Function { .. });
+        let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::TypeVar(_) | Type::Function { .. });
         if !aggregate(&arg.ty()) {
             return;
         }
@@ -837,7 +837,7 @@ impl<'a> Pass<'a> {
             let may = may_hold_wider(&w, &h) || (matches!(inner, TypedExpr::Function { .. }) && !(plain_record(&w) && plain_record(h)));
             let may_pass = if may { "may pass" } else { "passes" };
             let (how, help) = if binding {
-                let holds = if Type::sum_type_eligible(&unfolded(h)) {
+                let holds = if stored_as_sum(&unfolded(h)) {
                     "a sum, which stores its own copy of a variant's fields"
                 } else {
                     "which holds exactly its own fields"
@@ -849,7 +849,11 @@ impl<'a> Pass<'a> {
             } else {
                 (
                     format!("{name} is called here with a {w}, but it takes a `{h}`, which holds exactly its own fields, so each call {may_pass} it a copy"),
-                    format!("declare the parameter with an inline record type (`{p}: {inline}`), which shares the caller's record", p = wr.param, inline = inline_type(h)),
+                    if matches!(h, Type::FixedArray(_)) {
+                        format!("declare the parameter with the caller's type (`{p}: {w}`), which shares the caller's tuple", p = wr.param)
+                    } else {
+                        format!("declare the parameter with an inline record type (`{p}: {inline}`), which shares the caller's record", p = wr.param, inline = inline_type(h))
+                    },
                 )
             };
             out.push(
@@ -944,7 +948,7 @@ impl<'a> Pass<'a> {
             _ => "value".to_string(),
         };
         let may = may_hold_wider(&origin, &declared);
-        let sum = Type::sum_type_eligible(&unfolded(&declared));
+        let sum = stored_as_sum(&unfolded(&declared));
         let holds = if sum {
             "a sum, which stores its own copy of a variant's fields"
         } else if crate::anon_safety::is_choice(&declared) {
@@ -959,12 +963,14 @@ impl<'a> Pass<'a> {
         };
         let d = lost_write(span, may, message);
         let d = if same_file { d.with_note(w.span, format!("the write through `{}`", pname)) } else { d };
-        let help = if !sum && matches!(declared, Type::Object { .. }) && Type::sum_type_eligible(&unfolded(&origin)) {
+        let help = if !sum && matches!(declared, Type::Object { .. }) && stored_as_sum(&unfolded(&origin)) {
             format!("a variant of a sum is stored in the sum's own node, which no record parameter can share: to change {who}, write to it where `is` has narrowed it (`{copy_of}[key] = value`), or pass the whole sum and test it inside the function; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that")
         } else if !sum && crate::anon_safety::is_choice(&declared) {
             format!("put a copy of your own into the union (`{{ ...{copy_of} }}`), or give the union a member that types {who}'s fields as they are, which shares it")
         } else if sum {
             format!("a sum value is its own node, not the `{origin}` record it was built from, so no parameter of the sum type can share {who}: take the variant where the function writes (`{pname}: {origin}`), or build the sum first (`val sum: {declared} = {copy_of}`), pass that and read the result from `sum`")
+        } else if matches!(declared, Type::FixedArray(_)) {
+            format!("To change {who}, declare the parameter with its type (`{pname}: {origin}`), which shares it; to change a copy, make it first (`val copy: {declared} = {copy_of}`) and pass that")
         } else {
             let (differs, inline, left_out) = record_difference(&origin, &declared);
             let differs = if differs.is_empty() { String::new() } else { format!("`{declared}` differs from `{origin}` in {}. ", differs.join(", ")) };
@@ -1637,7 +1643,7 @@ fn subst_tvars(t: &Type, binds: &HashMap<u32, Type>) -> Type {
 /// A record type that is no union and no sum, so converting between two of them always copies.
 fn plain_record(ty: &Type) -> bool {
     let ty = unfolded(&crate::anon_safety::non_null(ty));
-    matches!(ty, Type::Object { .. }) && !Type::sum_type_eligible(&ty)
+    matches!(ty, Type::Object { .. }) && !stored_as_sum(&ty)
 }
 
 fn lost_write(span: lin_common::Span, may: bool, message: String) -> Diagnostic {

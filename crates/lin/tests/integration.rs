@@ -134,6 +134,16 @@ fn strip_archive_copy(stem: &str) -> Option<PathBuf> {
     Some(stripped)
 }
 
+/// The entry directory of the one compiler build that has written to `dir`'s module cache.
+fn cache_entry_dir(dir: &std::path::Path) -> PathBuf {
+    let mut builds = fs::read_dir(dir.join(".lin-cache")).unwrap().map(|e| e.unwrap().path()).filter(|p| {
+        p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("m-"))
+    });
+    let entries = builds.next().expect("no cache entry directory");
+    assert!(builds.next().is_none());
+    entries
+}
+
 /// A `lin` Command pre-armed with the `LIN_ALLOW_INTRINSICS` escape hatch (ADR-032) so the
 /// compiler's own intrinsic-exercising fixtures (which write user-level `.lin` sources that call
 /// `lin_*` directly) keep type-checking. Tests that must exercise the gate REJECTING an intrinsic
