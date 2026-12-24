@@ -3707,3 +3707,63 @@ print("Float64 Float32 | Null: ${f23()}")
         ]
     );
 }
+
+#[test]
+fn number_casts_keep_their_edge_results() {
+    let signed: [i64; 13] = [0, 1, -1, 127, 128, -129, 255, 256, 65536, i32::MAX as i64 + 1, i32::MIN as i64 - 1, i64::MAX, i64::MIN];
+    let unsigned: [u64; 9] = [0, 1, 128, 255, 256, 65535, u32::MAX as u64 + 1, i64::MAX as u64 + 1, u64::MAX];
+    let floats = ["0", "-0.0", "3.9", "-3.9", "2147483647.9", "2147483648", "-2147483649", "1e30", "-1e30", "inf", "-inf", "NaN"];
+    let ints: [i32; 5] = [0, 1, -1, i32::MAX, i32::MIN];
+    let list = |items: Vec<String>| items.iter().map(|s| format!("\"{s}\"")).collect::<Vec<_>>().join(", ");
+    let source = format!(
+        r#"
+import {{ print }} from "std/io"
+import {{ for }} from "std/iter"
+import {{ parseInt32, parseInt64, parseUInt64, parseFloat64, toInt8, toUInt8, toInt16, toUInt16, toInt32, toUInt32, toInt64, toUInt64, toFloat32, toFloat64 }} from "std/number"
+[{}].for(s =>
+  val v = parseInt64(s)
+  print("${{toInt8(v)}} ${{toUInt8(v)}} ${{toInt16(v)}} ${{toUInt16(v)}} ${{toInt32(v)}} ${{toUInt32(v)}} ${{toUInt64(v)}}")
+)
+[{}].for(s =>
+  val v = parseUInt64(s)
+  print("${{toInt8(v)}} ${{toUInt8(v)}} ${{toInt16(v)}} ${{toUInt16(v)}} ${{toUInt32(v)}} ${{toInt64(v)}} ${{toUInt64(v)}}")
+)
+[{}].for(s => print("${{toInt32(parseFloat64(s))}}"))
+[{}].for(s => print("${{toFloat64(parseInt32(s))}}"))
+[0.1, 16777217.0, 1e39, -1e39, 1e-46].for(v =>
+  val narrow: Float32 = toFloat32(v)
+  val wide: Float64 = narrow
+  print("${{wide}}")
+)
+val nan: Float32 = toFloat32(parseFloat64("NaN"))
+print("${{nan == nan}}")
+val casts = [toFloat64]
+casts.for(f => print("${{f(3)}}"))
+"#,
+        list(signed.iter().map(ToString::to_string).collect()),
+        list(unsigned.iter().map(ToString::to_string).collect()),
+        list(floats.iter().map(ToString::to_string).collect()),
+        list(ints.iter().map(ToString::to_string).collect()),
+    );
+    let out = run(&source);
+    let mut expected: Vec<String> = Vec::new();
+    for v in signed {
+        expected.push(format!("{} {} {} {} {} {} {}", v as i8, v as u8, v as i16, v as u16, v as i32, v as u32, v as u64));
+    }
+    for v in unsigned {
+        expected.push(format!("{} {} {} {} {} {} {}", v as i8, v as u8, v as i16, v as u16, v as u32, v as i64, v));
+    }
+    for s in floats {
+        expected.push((s.parse::<f64>().unwrap() as i32).to_string());
+    }
+    let (casts, widened) = out.split_at(expected.len());
+    assert_eq!(casts, expected);
+    assert_eq!(
+        widened,
+        [
+            "0.0", "1.0", "-1.0", "2147483647.0", "-2147483648.0",
+            "0.10000000149011612", "16777216.0", "inf", "-inf", "0.0",
+            "false", "3.0",
+        ]
+    );
+}

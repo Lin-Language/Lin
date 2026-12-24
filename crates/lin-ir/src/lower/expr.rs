@@ -1881,7 +1881,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             lower_match(scrutinee, arms, result_type, builder, ctx)
         }
 
-        TypedExpr::Block { stmts, expr, .. } => {
+        TypedExpr::Block { stmts, expr, ty, span } => {
+            if let Some(branched) = branch_before_field_read(stmts, expr, ty, *span) {
+                return lower_expr(&branched, builder, ctx);
+            }
             let outer_slots = builder.slots.clone();
             let cells_before = builder.created_cells.len();
             let block_start = builder.current_block;
@@ -3570,6 +3573,66 @@ fn stmt_binders(stmt: &TypedStmt) -> Vec<usize> {
         }
         _ => Vec::new(),
     }
+}
+
+/// `{ val t = r["f"]; if t != null then t else d }` (which `??` desugars to), where `r` is a record
+/// that may be absent and `f` is never Null, asks only whether `r` is there. Rewritten to
+/// `{ val t = r; if t != null then t["f"] else d }`, it reads the field at its own type instead of
+/// joining it with `Null` in a box first.
+fn branch_before_field_read(stmts: &[TypedStmt], expr: &TypedExpr, ty: &Type, span: lin_common::Span) -> Option<TypedExpr> {
+    let [TypedStmt::Val { slot, value: TypedExpr::Index { object, key, .. }, .. }] = stmts else { return None };
+    let TypedExpr::If { cond, then_br, else_br, result_type, .. } = expr else { return None };
+    let TypedExpr::BinaryOp { left, op: BinOp::NotEq, right, .. } = cond.as_ref() else { return None };
+    let tests_slot = matches!(left.as_ref(), TypedExpr::LocalGet { slot: s, .. } if s == slot)
+        && matches!(right.as_ref(), TypedExpr::NullLit(_));
+    let yields_slot = matches!(then_br.as_ref(), TypedExpr::LocalGet { slot: s, .. } if s == slot);
+    if !tests_slot || !yields_slot || !is_raw_nullable_ptr_expr(object) {
+        return None;
+    }
+    let TypedExpr::StringLit(name, _, _) = key.as_ref() else { return None };
+    let object_ty = object.ty();
+    let fields = crate::repr::nullable_sealed_record(&object_ty)?;
+    let field_ty = fields.get(name.as_str())?.clone();
+    // Only a type that says outright it has no Null: a union, an alias or a type variable might.
+    let never_null = field_ty.is_numeric()
+        || matches!(
+            field_ty,
+            Type::Bool | Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::Object { .. }
+        );
+    if !never_null {
+        return None;
+    }
+    let mut mentioned = std::collections::HashSet::new();
+    expr_mentions(else_br, &mut mentioned);
+    if mentioned.contains(slot) {
+        return None;
+    }
+    let Type::Union(members) = &object_ty else { return None };
+    let record_ty = members.iter().find(|m| !matches!(m, Type::Null))?.clone();
+    let get = |ty: Type| Box::new(TypedExpr::LocalGet { slot: *slot, ty, span });
+    Some(TypedExpr::Block {
+        stmts: vec![TypedStmt::Val { slot: *slot, value: (**object).clone(), ty: object_ty.clone(), name: None, annotated: false, span }],
+        expr: Box::new(TypedExpr::If {
+            cond: Box::new(TypedExpr::BinaryOp {
+                left: get(object_ty.clone()),
+                op: BinOp::NotEq,
+                right: Box::new(TypedExpr::NullLit(span)),
+                result_type: Type::Bool,
+                span,
+            }),
+            then_br: Box::new(TypedExpr::Index {
+                object: get(record_ty),
+                key: key.clone(),
+                result_type: field_ty,
+                span,
+            }),
+            else_br: else_br.clone(),
+            result_type: result_type.clone(),
+            span,
+        }),
+        ty: ty.clone(),
+        span,
+    })
 }
 
 /// Every slot of the enclosing block that `expr` reads, assigns or captures.

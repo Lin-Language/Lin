@@ -1,3 +1,4 @@
+use inkwell::values::BasicValue;
 use super::super::builder_ext::BuilderExt;
 use inkwell::types::BasicType;
 use inkwell::values::BasicValueEnum;
@@ -350,8 +351,13 @@ impl<'ctx> Codegen<'ctx> {
         let data_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(24, false)], "slot_data_pp") };
         let data = self.builder.load(ptr_ty, data_pp, "slot_data");
         self.tbaa_tag_hdr(data);
+        // A list with a slot to read has a buffer, so the slot is never the null that stands for a
+        // `Null` box; knowing it, LLVM can move the read of the slot out of a loop.
+        if let Some(load) = data.as_instruction_value() {
+            let _ = load.set_metadata(self.context.metadata_node(&[]), self.context.get_kind_id("nonnull"));
+        }
         let off = self.builder.int_mul(idx, i64_ty.const_int(16, false), "slot_off");
-        unsafe { self.builder.gep(i8_ty, data.into_pointer_value(), &[off], "slot") }.into()
+        unsafe { self.builder.in_bounds_gep(i8_ty, data.into_pointer_value(), &[off], "slot") }.into()
     }
 
     /// Load a scalar element from a flat unboxed array.

@@ -23,6 +23,7 @@ use runtime::RuntimeFns;
 use builder_ext::BuilderExt;
 
 mod builder_ext;
+mod conversion;
 mod runtime;
 mod types;
 mod flat_box;
@@ -3019,6 +3020,16 @@ impl<'ctx> Codegen<'ctx> {
                                     let phi = self.builder.phi(i32_ty, "scc_phi");
                                     phi.add_incoming(&[(&byte_i32, fast_b), (&slow_v, slow_exit)]);
                                     phi.as_basic_value()
+                                }
+                                CallTarget::Named(name)
+                                    if arg_vals.len() == 1
+                                        && conversion::Conversion::of(name).is_some_and(|c| {
+                                            BasicValueEnum::try_from(arg_vals[0]).is_ok_and(|v| c.accepts(v))
+                                        }) =>
+                                {
+                                    let cast = conversion::Conversion::of(name).expect("guarded");
+                                    let value = BasicValueEnum::try_from(arg_vals[0]).expect("guarded");
+                                    self.emit_number_conversion(cast, value)
                                 }
                                 CallTarget::Named(name)
                                     if arg_vals.len() == 1

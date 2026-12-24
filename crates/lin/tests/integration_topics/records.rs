@@ -13188,3 +13188,117 @@ type T = P | Q
     let value = (0..30).fold("null".to_string(), |v, _| format!(r#"{{ "w": 2, "k": {v} }}"#));
     assert!(!check_answers(&format!("{alike}val x: T = {value}\n")));
 }
+
+#[test]
+fn a_default_for_a_field_of_a_possibly_absent_record_keeps_order_and_values() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+import { keys } from "std/object"
+type Addr = { "street": String, "no": Int32 }
+type P = { "name": String, "age": Int32, "ok": Boolean, "tags": String[], "addr": Addr, "nick": String | Null, "home": Addr | Null }
+val make = (i: Int32): P => { "name": "n${i}", "age": i, "ok": i % 2 == 0, "tags": ["t${i}"], "addr": { "street": "s${i}", "no": i }, "nick": null, "home": null }
+var defaults = 0
+val fallback = (s: String): String =>
+  defaults = defaults + 1
+  return "${s}${defaults}"
+val show = (p: P | Null, i: Int32): Null =>
+  val tags = p["tags"] ?? ["none${i}"]
+  val addr = p["addr"] ?? { "street": "nowhere${i}", "no": -1 }
+  print("${p["name"] ?? fallback("d")} ${p["age"] ?? -1} ${p["ok"] ?? false} ${tags.length()} ${tags[0]} ${addr["street"]} ${p["addr"]["street"] ?? "?"} ${p["addr"]["no"] ?? -2} ${p["nick"] ?? "nonick"} ${p["home"]["street"] ?? "nohome"}")
+  return null
+val byId: { String: P } = {}
+range(0, 5).for(i => byId["k${i}"] = make(i))
+range(0, 7).for(i => show(byId["k${i}"], i))
+range(0, 7).for(i =>
+  val p = byId["k${i}"]
+  val held = p["name"] ?? "gone"
+  val tags = p["tags"] ?? []
+  if p != null then p["name"] = "new${i}"
+  byId["k${i}"] = make(100 + i)
+  tags.push("more")
+  print("${held} ${tags} ${p["name"] ?? "gone"} ${byId["k${i}"]["name"] ?? "gone"} ${byId["k${i}"]["tags"] ?? []}")
+)
+val drop = (): String =>
+  byId["k1"] = make(999)
+  return "dropped"
+print("${byId["k1"]["name"] ?? drop()} ${byId["zz"]["name"] ?? drop()} ${byId["k1"]["name"] ?? drop()}")
+var out = 0
+range(0, 20000).for(i =>
+  val name = byId["k${i % 9}"]["name"] ?? "?"
+  val street = byId["k${i % 9}"]["addr"]["street"] ?? "??"
+  if name != "?" then out = out + 1
+  if street == "??" then out = out + 1000
+)
+print("${out}")
+"#,
+    );
+    assert_eq!(
+        out,
+        [
+            r#"n0 0 true 1 t0 s0 s0 0 nonick nohome"#,
+            r#"n1 1 false 1 t1 s1 s1 1 nonick nohome"#,
+            r#"n2 2 true 1 t2 s2 s2 2 nonick nohome"#,
+            r#"n3 3 false 1 t3 s3 s3 3 nonick nohome"#,
+            r#"n4 4 true 1 t4 s4 s4 4 nonick nohome"#,
+            r#"d1 -1 false 1 none5 nowhere5 ? -2 nonick nohome"#,
+            r#"d2 -1 false 1 none6 nowhere6 ? -2 nonick nohome"#,
+            r#"n0 ["t0", "more"] new0 n100 ["t100"]"#,
+            r#"n1 ["t1", "more"] new1 n101 ["t101"]"#,
+            r#"n2 ["t2", "more"] new2 n102 ["t102"]"#,
+            r#"n3 ["t3", "more"] new3 n103 ["t103"]"#,
+            r#"n4 ["t4", "more"] new4 n104 ["t104"]"#,
+            r#"gone ["more"] gone n105 ["t105"]"#,
+            r#"gone ["more"] gone n106 ["t106"]"#,
+            r#"n101 dropped n999"#,
+            r#"4459556"#,
+        ]
+    );
+}
+
+#[test]
+fn a_default_still_applies_to_a_field_that_can_hold_null() {
+    // Nullable through an alias, a type parameter or `AnyVal`, and keys a map does not hold.
+    let out = run(
+        r#"
+import { print } from "std/io"
+import { push } from "std/array"
+import { range, for } from "std/iter"
+type M = String | Null
+type R = { "any": AnyVal, "m": M, "u": Int32 | String | Null, "f": Float64, "w": UInt64, "o": { "a": Int32 }, "list": Int32[], "map": { String: Int32 }, "lit": "yes" }
+type Box<T> = { "v": T }
+val full: R = { "any": null, "m": null, "u": null, "f": 1.5, "w": 18446744073709551615, "o": { "a": 1 }, "list": [1], "map": { "a": 1 }, "lit": "yes" }
+val get = <T>(b: Box<T> | Null, d: T): T => b["v"] ?? d
+val show = (r: R | Null): Null =>
+  val o = r["o"] ?? { "a": -1 }
+  val list = r["list"] ?? []
+  val map = r["map"] ?? {}
+  o["a"] = o["a"] + 10
+  list.push(2)
+  map["b"] = 2
+  print("${r["any"] ?? "d1"} ${r["m"] ?? "d2"} ${r["u"] ?? "d3"} ${r["f"] ?? 0} ${r["w"] ?? 0} ${o} ${list} ${map} ${r["lit"] ?? "no"} ${r["o"]["a"] ?? -5} ${r["list"] ?? [9]}")
+  return null
+show(full)
+show(null)
+val bs: { String: Box<String | Null> } = { "a": { "v": null }, "b": { "v": "x" } }
+print("${get(bs["a"], "dd")} ${get(bs["b"], "dd")} ${get(bs["c"], "dd")}")
+val maps: { String: { String: Int32 } } = { "a": { "x": 1 } }
+range(0, 2).for(i =>
+  val inner = if i == 0 then maps["a"] else maps["zz"]
+  print("${inner["x"] ?? -1} ${inner["missing"] ?? -2} ${maps["a"]["missing"] ?? -3} ${maps["zz"]["x"] ?? -4} ${full["map"]["missing"] ?? -5}")
+)
+"#,
+    );
+    assert_eq!(
+        out,
+        [
+            r#"d1 d2 d3 1.5 18446744073709551615 {"a": 11} [1, 2] {"a": 1, "b": 2} yes 11 [1, 2]"#,
+            r#"d1 d2 d3 0.0 0 {"a": 9} [2] {"b": 2} no -5 [9]"#,
+            r#"dd x dd"#,
+            r#"1 -2 -3 -4 -5"#,
+            r#"-1 -2 -3 -4 -5"#,
+        ]
+    );
+}
