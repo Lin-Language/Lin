@@ -3476,6 +3476,512 @@ import { push, length } from "std/array"
 """
 
 
+# ---------------------------------------------------------------- closures
+
+CLOSURE_LIB = ("export val thrice = (f: (Int32) => Null): Null => range(0, 3).for(i => f(i))\n"
+               "export val each = (xs: Int32[], f: (Int32) => Null): Null => xs.for(x => f(x))\n")
+
+CLOSURE_IMPORTS = """import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { thrice, each } from "lib"
+type R = { "n": Int32, "s": String, "l": Int32[] }
+"""
+
+
+class Writer:
+    """Statements over captured state, as Lin text and as a function of the state they see."""
+
+    def __init__(self, rng):
+        self.rng = rng
+        self.number = 0
+
+    def fresh(self, stem):
+        self.number += 1
+        return "%s%d" % (stem, self.number)
+
+    def record(self, names):
+        rng = self.rng
+        options = [("r", lambda e: e["r"]), ("q", lambda e: e["q"]), ("rs[0]", lambda e: e["rs"][0])]
+        if "t" in names:
+            options += [("t", lambda e: e["t"])] * 4
+        return rng.choice(options)
+
+    def cells(self, names):
+        rng = self.rng
+        text, get = self.record(names)
+        options = [("xs", lambda e: e["xs"]), ("ys", lambda e: e["ys"]),
+                   ('%s["l"]' % text, lambda e: get(e)["l"])]
+        if "a" in names:
+            options += [("a", lambda e: e["a"])] * 3
+        return rng.choice(options)
+
+    def number_of(self, names):
+        rng = self.rng
+        k = rng.randint(1, 9)
+        rec, get = self.record(names)
+        cells, at = self.cells(names)
+        options = [(str(k), lambda e: k), ("c", lambda e: e["c"]), ('%s["n"]' % rec, lambda e: get(e)["n"]),
+                   ("%s[0]" % cells, lambda e: at(e)[0]), ("length(%s)" % cells, lambda e: len(at(e)))]
+        options += [(n, lambda e, n=n: e[n]) for n in ("k", "i") if n in names] * 3
+        return rng.choice(options)
+
+    def statement(self, names, calls, depth):
+        """(lines, run). `calls` are the callables a statement may call."""
+        rng = self.rng
+        rec, get = self.record(names)
+        cells, at = self.cells(names)
+        num, value = self.number_of(names)
+        kind = rng.choice(["push", "set", "set", "last", "n", "s", "l", "alias", "ys", "q", "c", "rspush", "rsset",
+                           "map", "print", "call", "call", "call", "loop", "if"])
+        if kind == "push":
+            return ["%s.push(%s)" % (cells, num)], lambda e: at(e).append(value(e))
+        if kind == "set":
+            return ["%s[0] = %s" % (cells, num)], lambda e: at(e).__setitem__(0, value(e))
+        if kind == "last":
+            return ["%s[length(%s) - 1] = %s[0] + 1" % (cells, cells, cells)], \
+                lambda e: at(e).__setitem__(-1, at(e)[0] + 1)
+        if kind == "n":
+            def run(e):
+                get(e)["n"] = (get(e)["n"] + value(e)) % 100000
+            return ['%s["n"] = (%s["n"] + %s) %% 100000' % (rec, rec, num)], run
+        if kind == "s":
+            def run(e):
+                if len(get(e)["s"]) < 40:
+                    get(e)["s"] += "x"
+            return ['if length(%s["s"]) < 40 then %s["s"] = "${%s["s"]}x"' % (rec, rec, rec)], run
+        if kind == "l":
+            return ['%s["l"] = [%s]' % (rec, num)], lambda e: get(e).__setitem__("l", [value(e)])
+        if kind == "alias":
+            return ['%s["l"] = %s' % (rec, cells)], lambda e: get(e).__setitem__("l", at(e))
+        if kind == "ys":
+            if rng.random() < 0.5:
+                return ["ys = [%s]" % num], lambda e: e.__setitem__("ys", [value(e)])
+            return ["ys = %s" % cells], lambda e: e.__setitem__("ys", at(e))
+        if kind == "q":
+            if rng.random() < 0.7:
+                return ["q = %s" % rec], lambda e: e.__setitem__("q", get(e))
+            return ['q = { "n": %s, "s": "q", "l": [%s] }' % (num, num)], \
+                lambda e: e.__setitem__("q", {"n": value(e), "s": "q", "l": [value(e)]})
+        if kind == "c":
+            def run(e):
+                e["c"] = (e["c"] + value(e)) % 100000
+            return ["c = (c + %s) %% 100000" % num], run
+        if kind == "rspush":
+            return ["rs.push(%s)" % rec], lambda e: e["rs"].append(get(e))
+        if kind == "rsset":
+            return ["rs[0] = %s" % rec], lambda e: e["rs"].__setitem__(0, get(e))
+        if kind == "map":
+            key = "k%d" % rng.randint(0, 3)
+            return ['m["%s"] = %s' % (key, num)], lambda e: e["m"].__setitem__(key, value(e))
+        if kind == "print":
+            text, show_it = rng.choice([(rec, get), (cells, at), ("c", lambda e: e["c"]), ("m", lambda e: e["m"])])
+            return ["print(toString(%s))" % text], lambda e: e["out"].append(show(show_it(e)))
+        if kind == "call" and calls:
+            text, call = rng.choice(calls)(names)
+            return [text], call
+        if kind == "loop" and depth < 1 and "i" not in names:
+            inner, run_inner = self.statement(names | {"i"}, calls, depth + 1)
+            times = rng.randint(2, 3)
+
+            def run(e):
+                for i in range(times):
+                    run_inner(dict_view(e, i=i))
+            return ["range(0, %d).for(i =>" % times] + ["  " + l for l in inner] + ["  return null", ")"], run
+        if depth < 2:
+            inner, run_inner = self.statement(names, calls, depth + 1)
+
+            def run(e):
+                if e["c"] % 2 == 0:
+                    run_inner(e)
+            return ["if c % 2 == 0 then"] + ["  " + l for l in inner], run
+        return ["c = c + 1"], lambda e: e.__setitem__("c", e["c"] + 1)
+
+    def body(self, names, calls):
+        statements = [self.statement(names, calls, 0) for _ in range(self.rng.randint(1, 4))]
+
+        def run(e):
+            for _, one in statements:
+                one(e)
+        return ["  " + l for lines, _ in statements for l in lines] + ["  return null"], run
+
+
+class dict_view:
+    """Locals over shared state: names bound here are read here, everything else is the state."""
+
+    def __init__(self, state, **local):
+        self.state, self.local = state, local
+
+    def __getitem__(self, name):
+        return self.local[name] if name in self.local else self.state[name]
+
+    def __setitem__(self, name, value):
+        if name in self.local:
+            self.local[name] = value
+        else:
+            self.state[name] = value
+
+
+def closure_case(rng):
+    """Closures that write captured lists, records and vars: called directly, stored, partly applied, passed on."""
+    start = {"xs": [1, 2], "ys": [3], "r": {"n": 1, "s": "a", "l": [4]}, "c": 0}
+    header = ['val xs: Int32[] = [1, 2]', 'var ys: Int32[] = [3]', 'val r: R = { "n": 1, "s": "a", "l": [4] }',
+              'var q: R = { "n": 2, "s": "b", "l": [5] }', 'val rs: R[] = [{ "n": 3, "s": "c", "l": [6] }]',
+              'val m: { String: Int32 } = { "k0": 7 }', "var c: Int32 = 0"]
+    writer = Writer(rng)
+    # Each callable is a function of the caller's names giving (text of one call, what it does).
+    calls, definitions, created = [], [], []
+
+    def callable_of(name, run, arguments=""):
+        def use(names):
+            text, value = writer.number_of(names)
+            if rng.random() < 0.8:
+                return "%s(%s%s)" % (name, arguments, text), lambda e: run(e, value(e))
+            form = rng.choice(["thrice", "range", "list"])
+            if arguments:
+                return "%s(%s%s)" % (name, arguments, text), lambda e: run(e, value(e))
+            if form == "thrice":
+                return "thrice(%s)" % name, lambda e: [run(e, i) for i in range(3)] and None
+            if form == "range":
+                return "range(0, 2).for(%s)" % name, lambda e: [run(e, i) for i in range(2)] and None
+            return "each([2, 5], %s)" % name, lambda e: [run(e, i) for i in (2, 5)] and None
+        return use
+
+    for _ in range(rng.randint(2, 6)):
+        kind = rng.choice(["plain", "plain", "params", "factory", "factory", "partial", "stored", "loop", "record"])
+        earlier = list(calls)
+        if kind == "plain":
+            name = writer.fresh("f")
+            lines, body = writer.body({"k"}, earlier)
+            definitions.append(["val %s = (k: Int32): Null =>" % name] + lines)
+            calls.append(callable_of(name, lambda e, k, body=body: body(dict_view(e_base(e), k=k))))
+        elif kind == "params":
+            name = writer.fresh("f")
+            lines, body = writer.body({"t", "a", "k"}, earlier)
+            definitions.append(["val %s = (t: R, a: Int32[], k: Int32): Null =>" % name] + lines)
+            (rec, get), (cells, at) = writer.record(set()), writer.cells(set())
+            calls.append(callable_of(name, lambda e, k, body=body, get=get, at=at:
+                                     body(dict_view(e_base(e), t=get(e), a=at(e), k=k)), "%s, %s, " % (rec, cells)))
+        elif kind == "partial":
+            name, bound = writer.fresh("f"), writer.fresh("p")
+            lines, body = writer.body({"t", "a", "k"}, earlier)
+            (rec, get), (cells, at) = writer.record(set()), writer.cells(set())
+            definitions.append(["val %s = (t: R, a: Int32[], k: Int32): Null =>" % name] + lines +
+                               ["val %s = %s(%s, %s,)" % (bound, name, rec, cells)])
+
+            def make(e, get=get, at=at, body=body, bound=bound):
+                t, a = get(e), at(e)
+                e["held"][bound] = lambda e2, k: body(dict_view(e2, t=t, a=a, k=k))
+            created.append(make)
+            calls.append(callable_of(bound, lambda e, k, bound=bound: e_base(e)["held"][bound](e_base(e), k)))
+        elif kind == "factory":
+            maker, name = writer.fresh("mk"), writer.fresh("g")
+            lines, body = writer.body({"t", "a", "k"}, earlier)
+            (rec, get), (cells, at) = writer.record(set()), writer.cells(set())
+            definitions.append(
+                ["val %s = (t: R, a: Int32[]): ((Int32) => Null) =>" % maker, "  var own: Int32 = 0",
+                 "  return (k: Int32): Null =>", "    own = (own + k) % 100",
+                 '    t["n"] = (t["n"] + own) % 100000'] + ["  " + l for l in lines] +
+                ["val %s = %s(%s, %s)" % (name, maker, rec, cells)])
+
+            def make(e, get=get, at=at, body=body, name=name):
+                t, a, own = get(e), at(e), [0]
+
+                def run(e2, k):
+                    own[0] = (own[0] + k) % 100
+                    t["n"] = (t["n"] + own[0]) % 100000
+                    body(dict_view(e2, t=t, a=a, k=k))
+                e["held"][name] = run
+            created.append(make)
+            calls.append(callable_of(name, lambda e, k, name=name: e_base(e)["held"][name](e_base(e), k)))
+        elif kind == "stored" and len(earlier) >= 1:
+            table = writer.fresh("fs")
+            members = []
+            picked = [rng.choice(earlier)(set()) for _ in range(rng.randint(1, 3))]
+            lines = ["val %s: ((Int32) => Null)[] = []" % table]
+            for text, run in picked:
+                lines += ["%s.push((k: Int32): Null =>" % table, "  " + text, "  return null", ")"]
+                members.append(run)
+            definitions.append(lines)
+            at = rng.randrange(len(members))
+            if rng.random() < 0.5:
+                calls.append(lambda names, table=table, members=members, at=at:
+                             ("%s[%d](1)" % (table, at), lambda e: members[at](e_base(e))))
+            else:
+                calls.append(lambda names, table=table, members=members:
+                             ("%s.for(h => h(1))" % table,
+                              lambda e: [one(e_base(e)) for one in members] and None))
+        elif kind == "loop":
+            table, times = writer.fresh("fs"), rng.randint(2, 3)
+            lines, body = writer.body({"t", "a", "k", "i"}, earlier)
+            (rec, get), (cells, at) = writer.record(set()), writer.cells(set())
+            per = rng.random() < 0.5
+            make_t = '{ "n": i, "s": "i", "l": [i] }' if per else rec
+            definitions.append(
+                ["val %s: ((Int32) => Null)[] = []" % table, "range(0, %d).for(i =>" % times,
+                 "  val t: R = %s" % make_t, "  val a: Int32[] = %s" % cells,
+                 "  %s.push((k: Int32): Null =>" % table] + ["  " + l for l in lines] +
+                ["  )", "  return null", ")"])
+
+            def make(e, get=get, at=at, body=body, table=table, times=times, per=per):
+                made = []
+                for i in range(times):
+                    t = {"n": i, "s": "i", "l": [i]} if per else get(e)
+                    made.append(lambda e2, k, t=t, a=at(e), i=i: body(dict_view(e2, t=t, a=a, k=k, i=i)))
+                e["held"][table] = made
+            created.append(make)
+            which = rng.randrange(times)
+            calls.append(lambda names, table=table, which=which:
+                         ("%s[%d](2)" % (table, which), lambda e: e_base(e)["held"][table][which](e_base(e), 2)))
+        elif kind == "record" and earlier:
+            holder = writer.fresh("o")
+            text, run = rng.choice(earlier)(set())
+            definitions.append(['val %s = { "go": (k: Int32): Null =>' % holder, "  " + text, "  return null", "}"])
+            calls.append(lambda names, holder=holder, run=run:
+                         ('%s["go"](1)' % holder, lambda e: run(e_base(e))))
+
+    ops = []
+    for _ in range(rng.randint(2, 7)):
+        lines, run = writer.statement(set(), calls * 3 or calls, 0)
+        ops.append(FieldOp(lines, run))
+    scoped = rng.random() < 0.6
+
+    def build(keep):
+        env = copy.deepcopy(start)
+        env.update({"q": {"n": 2, "s": "b", "l": [5]}, "rs": [{"n": 3, "s": "c", "l": [6]}], "m": {"k0": 7},
+                    "held": {}, "out": []})
+        for make in created:
+            make(env)
+        lines = header + [l for d in definitions for l in d]
+        for i in keep:
+            lines += ops[i].lines
+            ops[i].run(env)
+        for name in ("xs", "ys", "r", "q", "rs", "m", "c"):
+            lines.append("print(toString(%s))" % name)
+            env["out"].append(show(env[name]))
+        if scoped:
+            body = "\n".join("  " + l for line in lines for l in line.split("\n"))
+            lines = ["val main = (): Null =>\n%s\n  return null" % body, "main()"]
+        text = CLOSURE_IMPORTS + "\n".join(lines) + "\n"
+        return text, [(env["out"], False)]
+
+    return {"ops": ops, "build": build, "files": {"lib.lin": 'import { range, for } from "std/iter"\n' + CLOSURE_LIB}}
+
+
+def e_base(e):
+    """The shared state under a statement's locals."""
+    while isinstance(e, dict_view):
+        e = e.state
+    return e
+
+
+# ---------------------------------------------------------------- walk
+
+
+def walk_shape(rng):
+    """A recursive sum: its variants, each with a tag, Int32 fields and child fields."""
+    names = ["Leaf", "Node", "One"][:rng.choice([2, 2, 3])]
+    nullable_child = rng.random() < 0.6
+    link = "Tree | Null" if nullable_child else "Tree"
+    kids = {"Leaf": [], "Node": ["left", "right"], "One": ["next"]}
+    return names, nullable_child, link, kids
+
+
+def walk_value(rng, names, nullable_child, kids, depth):
+    if depth > 0 and nullable_child and rng.random() < 0.2:
+        return None
+    name = "Leaf" if depth >= 3 or rng.random() < 0.25 else rng.choice(names)
+    value = {"type": name.lower(), "n": rng.randint(1, 9)}
+    for child in kids[name]:
+        value[child] = walk_value(rng, names, nullable_child, kids, depth + 1)
+    return value
+
+
+def walk_case(rng):
+    """Recursive functions over a sum, `T`, `T | Null` or `T | Int32`, dispatching with `is` and `match`."""
+    names, nullable_child, link, kids = walk_shape(rng)
+    decls = []
+    for name in names:
+        fields = ['"type": "%s"' % name.lower(), '"n": Int32'] + ['"%s": %s' % (c, link) for c in kids[name]]
+        if rng.random() < 0.5:
+            fields.append(fields.pop(0))
+        decls.append("type %s = { %s }" % (name, ", ".join(fields)))
+    decls.append("type Tree = %s" % " | ".join(names))
+
+    functions, prints, out = [], [], []
+    values = [walk_value(rng, names, nullable_child, kids, 0) for _ in range(rng.randint(1, 3))]
+
+    for number in range(rng.randint(2, 5)):
+        op = rng.choice(["count", "sum", "depth", "map", "insert", "leftmost"])
+        name = "%s%d" % (op, number)
+        extra = rng.choice(["", "", "Null", "Int32"])
+        if nullable_child:
+            extra = "Null"
+        if op in ("map", "insert"):
+            extra = "Null" if nullable_child else ""
+        param = "Tree" + (" | " + extra if extra else "")
+        base = rng.randint(100, 900)
+        k = rng.randint(1, 9)
+        order = list(names)
+        rng.shuffle(order)
+        returns = {"map": param, "insert": "Tree"}.get(op, "Int32")
+
+        def recur(child, name=name, extra=extra, op=op, k=k):
+            text = 't["%s"]' % child
+            if op == "insert":
+                return "%s(%s, v)" % (name, text)
+            return "%s(%s)" % (name, text)
+
+        def variant(v, narrowed="t", op=op, name=name, k=k, recur=recur):
+            cs = kids[v]
+            if op == "count":
+                return " + ".join(["1"] + [recur(c) for c in cs])
+            if op == "sum":
+                return " + ".join(['t["n"]'] + [recur(c) for c in cs])
+            if op == "depth":
+                if not cs:
+                    return "1"
+                return "1 + " + (recur(cs[0]) if len(cs) == 1 else "bigger(%s, %s)" % (recur(cs[0]), recur(cs[1])))
+            if op == "leftmost":
+                return 't["n"]' if not cs else recur(cs[0])
+            if op == "map":
+                fields = ['"type": "%s"' % v.lower(), '"n": t["n"] + %d' % k]
+                fields += ['"%s": %s' % (c, recur(c)) for c in cs]
+                return "{ %s }" % ", ".join(fields)
+            if not cs:
+                return '{ "type": "node", "n": v, "left": t, "right": { "type": "leaf", "n": v } }'
+            fields = ['"type": "%s"' % v.lower(), '"n": t["n"] + v %% %d' % (k + 1)]
+            fields += ['"%s": %s' % (c, recur(c) if i == len(cs) - 1 else 't["%s"]' % c) for i, c in enumerate(cs)]
+            return "{ %s }" % ", ".join(fields)
+
+        # What the function gives for the members that are no variant.
+        def other(member, op=op, base=base):
+            if op == "map":
+                return "t"
+            if op == "insert":
+                return '{ "type": "leaf", "n": v }'
+            return str(base) if member == "Null" else "t + %d" % base
+
+        members = order + ([extra] if extra else [])
+        rng.shuffle(members)
+        style = rng.choice(["returns", "returns", "ifelse", "match"])
+        head = "val %s = (t: %s%s): %s =>" % (name, param, ", v: Int32" if op == "insert" else "", returns)
+        body = []
+        arms = [(m, other(m) if m in ("Null", "Int32") else variant(m)) for m in members]
+        last = arms[-1]
+        if style == "returns":
+            for member, result in arms[:-1]:
+                body += ["  if t is %s then" % member, "    return %s" % result]
+            # The last member is what is left.
+            if last[0] in ("Null", "Int32") or rng.random() < 0.5:
+                if last[0] == "Int32":
+                    body += ["  if t is Int32 then", "    return %s" % last[1], "  return %d" % base]
+                else:
+                    body.append("  return %s" % last[1])
+            else:
+                fallback = other(extra or "Null") if op in ("map", "insert") else str(base)
+                if op == "map" and not extra or op == "insert":
+                    body += ["  if t is %s then" % last[0], "    return %s" % last[1],
+                             "  return %s" % ("t" if op == "map" else '{ "type": "leaf", "n": v }')]
+                else:
+                    body += ["  if t is %s then" % last[0], "    return %s" % last[1],
+                             "  return %s" % ("t" if op == "map" else str(base))]
+        elif style == "ifelse":
+            keyword = "return if"
+            for member, result in arms[:-1]:
+                body.append("  %s t is %s then %s" % (keyword, member, result))
+                keyword = "else if"
+            if last[0] == "Int32":
+                body += ["  %s t is Int32 then %s" % (keyword, last[1]), "  else %d" % base]
+            else:
+                body.append("  else %s" % last[1])
+        else:
+            body.append("  return match t")
+            for member, result in arms[:-1]:
+                body.append("    is %s => %s" % (member, result))
+            if rng.random() < 0.5 and last[0] != "Int32":
+                body.append("    else => %s" % last[1])
+            else:
+                body.append("    is %s => %s" % (last[0], last[1]))
+                body.append("    else => %s" % ("t" if op in ("map",) else '{ "type": "leaf", "n": v }'
+                                                  if op == "insert" else str(base)))
+        functions.append("\n".join([head] + body))
+
+        def evaluate(t, v, op=op, base=base, k=k, names=names, evaluate_self=None):
+            def go(t):
+                if t is None:
+                    return t if op == "map" else {"type": "leaf", "n": v} if op == "insert" else base
+                if integer(t):
+                    return t + base
+                vn = t["type"].capitalize()
+                cs = kids[vn]
+                if op == "count":
+                    return 1 + sum(go(t[c]) for c in cs)
+                if op == "sum":
+                    return t["n"] + sum(go(t[c]) for c in cs)
+                if op == "depth":
+                    return 1 + (max(go(t[c]) for c in cs) if cs else 0)
+                if op == "leftmost":
+                    return t["n"] if not cs else go(t[cs[0]])
+                if op == "map":
+                    new = {"type": t["type"], "n": t["n"] + k}
+                    new.update({c: go(t[c]) for c in cs})
+                    return new
+                if not cs:
+                    return {"type": "node", "n": v, "left": t, "right": {"type": "leaf", "n": v}}
+                new = {"type": t["type"], "n": t["n"] + v % (k + 1)}
+                new.update({c: go(t[c]) if i == len(cs) - 1 else t[c] for i, c in enumerate(cs)})
+                return new
+            return go(t)
+
+        inputs = list(range(len(values)))
+        for index in inputs:
+            if op == "insert":
+                if "Node" not in names:
+                    continue
+                key = rng.randint(1, 9)
+                prints.append("print(toString(count_nodes(%s(v%d, %d))))" % (name, index, key))
+                prints.append("print(toString(total(%s(v%d, %d))))" % (name, index, key))
+                got = evaluate(values[index], key)
+                out.append(str(sum(1 for _ in nodes(got))))
+                out.append(str(sum(x["n"] for x in nodes(got))))
+            elif op == "map":
+                prints.append("print(toString(total(%s(v%d))))" % (name, index))
+                out.append(str(sum(x["n"] for x in nodes(evaluate(values[index], 0)))))
+                prints.append("print(toString(total(v%d)))" % index)
+                out.append(str(sum(x["n"] for x in nodes(values[index]))))
+            else:
+                prints.append("print(toString(%s(v%d)))" % (name, index))
+                out.append(str(evaluate(values[index], 0)))
+        if extra == "Int32" and op not in ("map", "insert"):
+            prints.append("print(toString(%s(%d)))" % (name, k))
+            out.append(str(k + base))
+        if extra == "Null" and op not in ("map", "insert"):
+            prints.append("print(toString(%s(null)))" % name)
+            out.append(str(base))
+
+    # Readers used to observe trees; written with `match`, whatever the functions under test use.
+    def reader(name, leaf):
+        lines = ["val %s = (t: %s): Int32 =>" % (name, link), "  return match t"]
+        for v in names:
+            lines.append("    is %s => %s" % (v, " + ".join([leaf] + ['%s(t["%s"])' % (name, c) for c in kids[v]])))
+        lines.append("    else => 0")
+        return "\n".join(lines)
+
+    # An insert gives a Node, so a shape with no Node has none.
+    helpers = [reader("total", 't["n"]'), reader("count_nodes", "1"),
+               "val bigger = (a: Int32, b: Int32): Int32 => if a > b then a else b"]
+    bindings = ["val v%d: %s = %s" % (i, "Tree", lin(v)) for i, v in enumerate(values)]
+    code = WALK_IMPORTS + "\n".join(decls + helpers + functions + bindings + prints) + "\n"
+    return {"code": code, "expect": [(out, False)]}
+
+
+WALK_IMPORTS = """import { print } from "std/io"
+import { toString } from "std/string"
+"""
+
+
 # Open issues a program can reach. Programs that reach one are not run; they are counted by issue.
 KNOWN_OPEN = {
     "#1257": "a tuple slot takes a value of another type through AnyVal",
@@ -3838,7 +4344,7 @@ def writes_case(rng):
 
 # ---------------------------------------------------------------- running
 
-FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case, "hold": hold_case}
+FAMILIES = {"share": share_case, "union": union_case, "anyval": any_case, "shape": shape_case, "effects": effects_case, "writes": writes_case, "proof": proof_case, "windows": window_case, "fields": field_case, "hold": hold_case, "closures": closure_case, "walk": walk_case}
 
 
 def render(case, keep):
