@@ -1,7 +1,7 @@
 //! Calls whose result is never read call a copy of the function that does not build it, on the lowered
 //! IR before any ownership pass.
 //!
-//! The copy returns `Null` and drops the instructions that only fed the returned value: reads and
+//! The copy returns nothing and drops the instructions that only fed the returned value: reads and
 //! boxing that cannot fault and change nothing. A function is copied only when that saves an
 //! allocation.
 
@@ -135,9 +135,6 @@ fn without_result(func: &LinFunction) -> Option<LinFunction> {
     let mut copy = func.clone();
     copy.name = copy.name.map(|n| format!("{n}$unused"));
     copy.ret_ty = Type::Null;
-    let null = Temp(copy.temp_count);
-    copy.temp_count += 1;
-    copy.temp_types.insert(null, Type::Null);
     for block in &mut copy.blocks {
         let spanned = block.instr_spans.len() == block.instructions.len();
         let keep: Vec<bool> = block.instructions.iter().map(|i| !gone(i)).collect();
@@ -148,11 +145,7 @@ fn without_result(func: &LinFunction) -> Option<LinFunction> {
             block.instr_spans.retain(|_| *kept.next().unwrap_or(&true));
         }
         if matches!(block.terminator, Terminator::Return(_)) {
-            if spanned {
-                block.instr_spans.push(None);
-            }
-            block.instructions.push(Instruction::Const { dst: null, val: Const::Null });
-            block.terminator = Terminator::Return(Some(null));
+            block.terminator = Terminator::Return(None);
         }
     }
     Some(copy)
