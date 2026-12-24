@@ -1731,8 +1731,32 @@ impl Checker {
         for (i, (name, id, body)) in decls.iter().enumerate() {
             let names_one = imported.iter().any(|other| refers_to(body, other));
             if names_one || grouped[i] || (0..decls.len()).any(|j| reaches[i][j] && grouped[j]) {
-                self.env.set_one_level_body(name, id, body);
+                let body = self.with_members_written_out(body, &decls, &mut vec![id.as_str()]);
+                self.env.set_one_level_body(name, id, &body);
             }
+        }
+    }
+
+    /// `body` with each declaration it stands for, alone or as a union member, written out in place of
+    /// its name, as resolving `body` after that declaration does. Names further in stay.
+    fn with_members_written_out<'a>(
+        &'a self,
+        body: &'a Type,
+        decls: &'a [(&String, String, Type)],
+        writing: &mut Vec<&'a str>,
+    ) -> Type {
+        match body {
+            Type::Union(members) => Type::flatten_union(
+                members.iter().map(|m| self.with_members_written_out(m, decls, writing)).collect(),
+            ),
+            Type::Named(n) if !writing.contains(&n.as_str()) => {
+                let Some((_, _, member)) = decls.iter().find(|(_, id, _)| id == n) else { return body.clone() };
+                writing.push(n);
+                let written = self.with_members_written_out(member, decls, writing);
+                writing.pop();
+                written
+            }
+            _ => body.clone(),
         }
     }
 

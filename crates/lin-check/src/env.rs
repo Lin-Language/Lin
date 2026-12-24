@@ -93,7 +93,13 @@ pub struct TypeDecl {
 impl TypeDecl {
     /// What an unfolding of this declaration starts from.
     pub fn unfolds_from(&self) -> &Type {
-        self.one_level.as_ref().unwrap_or(&self.body)
+        // A declaration still standing as its own placeholder has not been resolved yet, and its
+        // name stays `Named` wherever it is met until it is.
+        let unresolved = matches!(&self.body, Type::Named(n) if Some(n) == self.id.as_ref());
+        match &self.one_level {
+            Some(one_level) if !unresolved => one_level,
+            _ => &self.body,
+        }
     }
 }
 
