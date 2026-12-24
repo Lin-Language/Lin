@@ -1826,24 +1826,29 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
         }
     }
     // A record's static type does not fix the layout of the object behind it: a literal keeps its own narrower
-    // layout in a wider slot, and a recursive record is spelled by name or by body. A write through one reaches
-    // every record layout that could describe the same object.
-    let written: Vec<(IndexMap<String, Type>, Taint)> = (0..st.layouts.len())
-        .filter_map(|l| {
-            let r = st.find(l);
-            let t = class_taint.get(&r)?;
-            State::fields_of(&st.layouts[l].ty).map(|f| (f, t.clone()))
+    // layout in a wider slot, a recursive record is spelled by name or by body, and a sum's node is read and
+    // written under its variant's record type. A write through one reaches every record layout and sum that
+    // could describe the same object.
+    let shapes: Vec<Vec<IndexMap<String, Type>>> = st
+        .layouts
+        .iter()
+        .map(|l| match &l.ty {
+            Type::Union(ms) if l.kind == Kind::Sum => ms.iter().filter_map(State::fields_of).collect(),
+            ty => State::fields_of(ty).into_iter().collect(),
         })
         .collect();
-    for l in 0..st.layouts.len() {
-        let r = st.find(l);
-        if class_taint.contains_key(&r) {
-            continue;
-        }
-        let Some(fields) = State::fields_of(&st.layouts[l].ty) else { continue };
-        if let Some((_, t)) = written.iter().find(|(w, _)| may_be_one_object(w, &fields)) {
+    let mut work: Vec<usize> = (0..st.layouts.len()).filter(|l| class_taint.contains_key(&st.find(*l))).collect();
+    while let Some(w) = work.pop() {
+        let root = st.find(w);
+        let t = class_taint[&root].clone();
+        for l in 0..st.layouts.len() {
+            let r = st.find(l);
+            if class_taint.contains_key(&r) || !shapes[w].iter().any(|w| shapes[l].iter().any(|f| may_be_one_object(w, f))) {
+                continue;
+            }
             let via = "may be the object written under another type".to_string();
             class_taint.insert(r, Taint { via, ..t.clone() });
+            work.extend((0..st.layouts.len()).filter(|x| st.find(*x) == r));
         }
     }
     let dyn_held: HashSet<usize> = st.boxes[DYN].contents.clone();
