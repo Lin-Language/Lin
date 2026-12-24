@@ -12313,6 +12313,15 @@ val main = (): Null =>
 main()
 "#;
 
+const SORT_BORROWS_OUT: [&str; 6] = [
+    "0:n0,3:n3,2:n4,5:n1,1:n5,4:n2",
+    "0:n0,5:n1,4:n2,3:n3,2:n4,1:n5",
+    "1:n5!!,4:n2!,2:n4!!!,5:n1,0:n0!!!!,3:n3",
+    "2:n4!!!,0:n0!!!!",
+    "9:new,1:n5!!,2:n4!!!,3:n3,4:n2!,5:n1",
+    "0:n0,3:n3,2:n4,5:n1,1:n5,4:n2 0",
+];
+
 /// A record `sort` reads its snapshot's records without counting them: the comparator may write to them,
 /// replace them in the list and keep them.
 #[test]
