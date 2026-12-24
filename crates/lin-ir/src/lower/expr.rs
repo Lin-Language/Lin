@@ -644,6 +644,39 @@ pub(super) fn vivifiable_level_map_ty(parent_ty: &Type) -> Option<Type> {
     }
 }
 
+/// Whether `object` is a variable holding `M | Null` for the map type `obj_ty` of the write.
+fn is_nullable_map_var(object: &TypedExpr, obj_ty: &Type) -> bool {
+    let TypedExpr::LocalGet { ty: Type::Union(vs), .. } = object else { return false };
+    matches!(obj_ty, Type::Map { .. })
+        && vs.len() == 2
+        && vs.iter().any(|v| matches!(v, Type::Null))
+        && vs.contains(obj_ty)
+}
+
+/// The box a union variable holds, without a reference of its own, and its type. The caller reads it
+/// after everything else it evaluates.
+fn lower_var_box_borrowed(object: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> (Temp, Type) {
+    let TypedExpr::LocalGet { slot, ty, .. } = object else { unreachable!("checked by is_nullable_map_var") };
+    if ctx.global_var_slots.contains(slot) {
+        let gty = ctx.global_val_slots.get(slot).cloned().unwrap_or_else(|| ty.clone());
+        if is_union_ty(&gty) {
+            ensure_entry_init(*slot, builder, ctx);
+            let dst = builder.alloc_temp(gty.clone());
+            builder.emit(Instruction::GlobalValGet { dst, slot: *slot, ty: gty.clone(), immutable: false });
+            return (dst, gty);
+        }
+    } else if let Some(cell_ty) = builder.cell_slots.get(slot).cloned() {
+        if let (true, Some(&cell)) = (is_union_ty(&cell_ty), builder.slots.get(slot)) {
+            let dst = builder.alloc_temp(cell_ty.clone());
+            builder.emit(Instruction::CellGet { dst, cell, ty: cell_ty.clone() });
+            return (dst, cell_ty);
+        }
+    }
+    let held = lower_expr(object, builder, ctx);
+    let held_ty = builder.temp_types.get(&held).cloned().unwrap_or_else(|| ty.clone());
+    (held, held_ty)
+}
+
 /// `m[k][i] = v` where `m[k]` is a nullable READ of a stored array or map (`{ String: T[] }` map read, or
 /// any `T[] | Null` value) and the checker typed the write target as the non-null `T[]` (#149).
 /// The object temp is a boxed `T[] | Null`; the write must go into the STORED array, not a copy, and
@@ -3284,8 +3317,27 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // codegen routes the leaf set off this type, so adopt the vivify-returned one when it fires.
             let mut obj_ty = obj_ty.clone();
             let mut absent_container: Option<Temp> = None;
+            // `m[k] = v` through a variable holding `{ K: V } | Null`: the box it holds, borrowed, and
+            // the map taken from it only where the store runs.
+            let borrows_nullable_map = !boxed_elem_write && is_nullable_map_var(object, &obj_ty);
             let (obj_temp, key_temp, val_temp) =
-                if boxed_elem_write {
+                if borrows_nullable_map {
+                    let key_temp = lower_expr(key, builder, ctx);
+                    let val_temp = lower_expr(value, builder, ctx);
+                    let (held, held_ty) = lower_var_box_borrowed(object, builder, ctx);
+                    let null = builder.const_temp(Const::Null);
+                    let is_null = builder.alloc_temp(Type::Bool);
+                    builder.emit(Instruction::Binary {
+                        dst: is_null,
+                        op: BinOp::Eq,
+                        lhs: held,
+                        rhs: null,
+                        operand_ty: held_ty.clone(),
+                        ty: Type::Bool,
+                    });
+                    absent_container = Some(is_null);
+                    (held, key_temp, val_temp)
+                } else if boxed_elem_write {
                     // `rows[i]["f"] = v` (or a nested `rows[i]["pt"]["x"] = v`) over a BOXED `Object[]` of
                     // records (one that is not array-packable): the element is a shared dynamic record, so
                     // the write goes to THAT element (reference semantics, like a packed array's aliased
@@ -3442,6 +3494,15 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 builder.switch_to(set_bb);
                 merge_bb
             });
+            // Read again here: a box used in the block that read it needs no reference of its own.
+            let obj_temp = if borrows_nullable_map {
+                let (held, held_ty) = lower_var_box_borrowed(object, builder, ctx);
+                let map = builder.alloc_temp(obj_ty.clone());
+                builder.emit(Instruction::Coerce { dst: map, src: held, from_ty: held_ty, to_ty: obj_ty.clone() });
+                map
+            } else {
+                obj_temp
+            };
             builder.emit(Instruction::IndexSet {
                 object: obj_temp,
                 key: key_temp,
