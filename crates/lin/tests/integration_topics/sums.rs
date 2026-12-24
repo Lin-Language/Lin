@@ -13784,3 +13784,56 @@ once()
         run_asan_case(src, true, true);
     }
 }
+
+/// A generic call takes a sum variable an `is` test narrowed as the variant, in either declaration
+/// order of the sum and the variant (#1326).
+#[test]
+fn test_a_generic_call_takes_the_tested_variant_of_a_sum() {
+    let sum = "type T = L | R\n";
+    let variant = "type R = { \"type\": \"r\", \"u\": Int32, \"next\": T | Null }\n";
+    for decls in [[sum, variant], [variant, sum]] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ push, set }} from "std/array"
+type L = {{ "type": "l", "n": Int32 }}
+{}{}val one = <E>(x: E): E[] => [x]
+val two = <E>(x: E, xs: E[]): E[] => [...xs, x]
+val write = (g: T): Null =>
+  if g is R then
+    val e: R[] = []
+    e.push(g)
+    val f: R[] = one(g)
+    val s: R[] = [g]
+    s.set(0, g)
+    print(e)
+    print(f)
+    print(s)
+    print(two(g, e))
+    val w: T[] = one(g)
+    w.push(g)
+    print(w)
+  return null
+val h: T = {{ "type": "r", "u": 1, "next": null }}
+write(h)
+val g = h
+match g
+  is R =>
+    val e: R[] = []
+    e.push(g)
+    print(e)
+  else => print("other")
+if g is L then
+  print("l")
+else
+  val e: R[] = one(g)
+  print(e)
+"#,
+            decls[0], decls[1]
+        );
+        let r = r#"{"type": "r", "u": 1, "next": null}"#;
+        let (one, two) = (format!("[{r}]"), format!("[{r}, {r}]"));
+        let printed = vec![one.clone(), one.clone(), one.clone(), two.clone(), two, one.clone(), one];
+        assert_eq!(run(&src), printed);
+        run_asan_case(&src, true, true);
+    }
+}
