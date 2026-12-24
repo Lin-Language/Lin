@@ -5337,7 +5337,18 @@ impl Checker {
                         self.literal_trial_depth += 1;
                         let typed = self
                             .shared_literal_fields(fields, &structural_candidates)
-                            .map(|shared| self.check_object_fields(fields, &shared, false, span))
+                            .map(|shared| {
+                                // A literal only one record can be is checked as that record.
+                                let mut agreeing = structural_candidates.iter().filter(|(record, _)| {
+                                    shared.iter().all(|(key, ty)| record.get(key).is_none_or(|want| want == ty))
+                                });
+                                match (agreeing.next(), agreeing.next()) {
+                                    (Some((record, sealed)), None) => {
+                                        self.check_object_fields(fields, record, *sealed, span)
+                                    }
+                                    _ => self.check_object_fields(fields, &shared, false, span),
+                                }
+                            })
                             .transpose();
                         self.literal_trial_depth -= 1;
                         if self.literal_trial_depth == 0 {

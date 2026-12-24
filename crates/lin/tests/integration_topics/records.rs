@@ -15971,3 +15971,21 @@ print(v)
 "#);
     assert_eq!(out, vec!["A", r#"{"u": null, "w": null}"#]);
 }
+
+#[test]
+fn test_a_literal_only_one_record_can_be_is_shared_wherever_it_is_held() {
+    for (decl, read) in [
+        (r#"val h: [U, Int32] = [{ "n": 9 }, 1]"#, "h[0]"),
+        (r#"val h: U[] = [{ "n": 9 }]"#, "h[0]"),
+        (r#"val h: { "u": U } = { "u": { "n": 9 } }"#, r#"h["u"]"#),
+        (r#"val h: { String: U } = { "u": { "n": 9 } }"#, r#"h["u"]"#),
+        (r#"val h: [[U, Int32], Int32] = [[{ "n": 9 }, 1], 2]"#, "h[0][0]"),
+    ] {
+        for order in ["B | A", "A | B"] {
+            let out = run(&format!(
+                "import {{ print }} from \"std/io\"\ntype A = {{ \"n\": 1 | 2 }}\ntype B = {{ \"n\": Int32 }}\ntype U = {order}\n{decl}\nval v = {read}\nif v != null then\n  match v\n    is B =>\n      val l: B[] = [v]\n      l[0][\"n\"] = 7\n    else => null\n  print(v[\"n\"])\nval again = {read}\nif again != null then print(again[\"n\"])\n"
+            ));
+            assert_eq!(out, vec!["7", "7"], "{decl} {order}");
+        }
+    }
+}
