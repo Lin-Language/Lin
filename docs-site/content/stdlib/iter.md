@@ -95,7 +95,7 @@ val range = (start: Int64, end: Int64)
 Build the ascending integer sequence `[start, start+1, …, end-1]` (half-open; empty if `start >= end`).
 - **`start`** — the first value (inclusive).
 - **`end`** — the upper bound (exclusive).
-- **Returns** an `Int32[]` of the range.
+- **Returns** an `Iterator<Int32>` of the range.
 
 **Example:**
 

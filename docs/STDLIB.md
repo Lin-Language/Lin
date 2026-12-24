@@ -107,7 +107,7 @@ below show the array/iterator (eager) form; the per-function reference notes the
 | [`iter`](#iter) | `(() -> S, (S) -> Boolean, (S) -> S, (S) -> T) -> Iterator` | Build a custom iterator |
 | [`iterOf`](#iterOf) | `(AnyVal[]) -> Iterator` | Iterator over an array (element type erased into the iterator) |
 | [`map`](#map-iter) | `<T, U>(T[], (T) -> U) -> U[]` | Transform each element |
-| [`range`](#range) | `(Int32, Int32) -> Int32[]` / `(Int32, Int32, Int32) -> Iterator` | Integer range `[start, end)`; 2-arg steps by 1 (fast array), 3-arg takes an explicit (possibly negative) step |
+| [`range`](#range) | `(Int32, Int32) -> Iterator<Int32>` / `(Int32, Int32, Int32) -> Int32[]` | Integer range `[start, end)`; 2-arg steps by 1, 3-arg takes an explicit (possibly negative) step |
 | [`reduce`](#reduce-iter) | `<T, U>(T[], U, (U, T) -> U) -> U` | Fold left with an accumulator |
 | [`some`](#some-iter) | `<T>(T[], (T) -> Boolean) -> Boolean` | True if any element matches |
 | [`take`](#take-iter) | `<T>(T[], Int32) -> T[]` | First n elements |
@@ -1392,16 +1392,17 @@ ids.tryMap(id => load(id))     // Stop[] | Error
 ### range
 
 ```txt
-val range: (start: Int32, end: Int32) -> Int32[]
-val range: (start: Int32, end: Int32, step: Int32) -> Iterator
+val range: (start: Int32, end: Int32) -> Iterator<Int32>
+val range: (start: Int32, end: Int32, step: Int32) -> Int32[]
 ```
 
 Resolved by arity into two overloads:
 
 - **2-arg** `range(start, end)` returns the half-open ascending sequence `start, start+1, …, end-1`,
-  stepping by `1`. If `start >= end` it is empty. This form materialises a flat `Int32[]` directly
-  (the fast `lin_range` builtin), so prefer it for the common counting case.
-- **3-arg** `range(start, end, step)` returns an iterator from `start` toward `end` (exclusive),
+  stepping by `1`. If `start >= end` it is empty. Its type is `Iterator<Int32>`, so it is not itself
+  accepted where an `Int32[]` is declared: `range(a, b).map(i => i)` gives one. Prefer this form for
+  the common counting case.
+- **3-arg** `range(start, end, step)` returns an `Int32[]` from `start` toward `end` (exclusive),
   advancing by `step`. A positive `step` counts up while `i < end`; a negative `step` counts down
   while `i > end`. A `step` of `0` is a runtime fault (`range: step must not be 0`), as in Python,
   rather than a silently empty result; this holds for the eager forms and for `range(...).for(...)`.

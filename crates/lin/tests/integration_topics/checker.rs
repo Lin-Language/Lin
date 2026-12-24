@@ -6857,3 +6857,13 @@ fn test_binary_operator_with_nothing_after_it_does_not_mention_lines() {
         assert_eq!(d.first().map(String::as_str), Some("something is missing after `+`"), "{src:?}: {d:?}");
     }
 }
+
+/// An iterator given where an array is declared is told apart from a wrong element type.
+#[test]
+fn test_iterator_for_an_array_is_not_reported_as_an_element_mismatch() {
+    let (ok, msg) = check_source(
+        "import { range } from \"std/iter\"\nval from = (start: Int32): Int32[] => range(start, start + 2)\n",
+    );
+    assert!(!ok);
+    assert!(msg.contains("is not an array") && !msg.contains("expected `Int32`, found `Int32`"), "{msg}");
+}

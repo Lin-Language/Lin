@@ -2506,10 +2506,10 @@ iterOf: <T>(T[]) => Iterator<T>
 
 ### 18.4 Range Iteration
 
-`range` is an ordinary library function in `std/iter`. It builds the half-open integer sequence as an `Int32[]` (empty when `start >= end`); a three-argument overload takes a step, counting down for a negative step.
+`range` is an ordinary library function in `std/iter`. It gives the half-open integer sequence as an `Iterator<Int32>` (empty when `start >= end`); a three-argument overload takes a step, counting down for a negative step, and returns an `Int32[]`.
 
 ```txt
-range: (Int64, Int64) => Int32[]
+range: (Int64, Int64) => Iterator<Int32>
 range: (Int64, Int64, Int64) => Int32[]     // start, end (exclusive), step
 ```
 
