@@ -675,6 +675,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Cached string hash.** The FNV-1a hash lives in the `LinString` header (shared between runtime and literal emitter); codegen loads it and hash-gates `memcmp` | runtime, codegen, `lin-common` | `94b3ca7b`, `9ddcf6b6` | RAPTOR −25% |
 | **A substring search without a searcher.** In a text of 33 to 512 bytes, `contains`, `indexOf` and the like look for a needle of 2 to 8 bytes by scanning for two of its bytes (SSE2/NEON) and comparing each hit; `memmem` built and hashed for every call. Longer texts and needles keep `memmem` | runtime `string.rs` `find_pair` | #1139 | 100,000 `contains` plus `indexOf` of a 40-byte text 68 to 41 ms. A short alternating text with a needle that nearly matches everywhere is 22% slower; texts over 512 bytes are unchanged |
 | **One test for a loop of string reads.** A `for`, `reduce`, `some`, `every` or `find` over a `range` whose callback reads `s.charCode(i)` or `s.at(i)`, with `s` unable to change and `i` the range element, is lowered twice: where the range is inside an all-ASCII string the reads load the byte and nothing else, so the loop can vectorise | `lin-ir/src/lower/string_reads.rs` | #1139 | `find` over 2M characters 26 to 8 instructions a character; instructions for 59,000 characters: `charCode` 898k to 187k (Rust 144k), `at(i) == "a"` 920k to 211k (Rust 558k); `micro_string_index` 14.5M to 2.4M |
+| **A request body parsed straight into its type.** `T.fromJson(parseBody(req))` reads `req["body"]` and parses into `T`, as `fromJson(readJson(path))` does; the rule matches any function that only reads a string out of its argument and parses it | `lin-ir/src/json_source_fuse.rs` | #1139 | 1,000 records: 16.9M to 4.5M instructions (Rust `serde_json` 2.5M). Not covered: `fetchJson` |
 | **Cached ASCII state** in the hash word makes `charCode`/`at`/`length`/`slice` O(1) on ASCII strings (amortised, tracked for several strings) | runtime `string.rs` | #620, `b61d8c79`, `92c0f79e` | |
 | **Position cache for non-ASCII strings.** A string over 64 bytes keeps, per thread, its codepoint count and the last index looked up, so `length` is O(1) after the first call and `charCode`/`at`/`substring` cost the distance moved: an indexing loop is linear (590 ns to 15 ns a character at 11,000 characters). | runtime `string.rs` | | |
 | **Open-coded length of an ASCII string**, and the state cached for short strings on first use | codegen, runtime | | |
@@ -1001,6 +1002,26 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Handing an argument's reference to a function that keeps it on every path (the callee stops retaining, the caller's last use stops releasing) | Not built: at most about 2% of instructions | Of 240 benchmarks, stdlib tests and examples, 136 have such a call whose argument is in its last use (1,063 call sites, 657 of them in the test helpers `expect` and `failCompare`). At about 10 to 15 instructions a pair: `interp` 2% (a push per token), RAPTOR load 0.2% (a push per row); `lists`, `records`, `binarytrees`, `hashjoin`, `analytics` and `closures` have at most one such call per run. Calls through function values and into the runtime were not counted. |
 | A fast path in `lin_list_remove_at` for popping a scalar list | `pop` sections of `compare/lists` 6 to 17% fewer instructions, the sections that remove by index or from the front 1 to 9% more; no net gain | The general path is already short, and the extra test is paid by every other removal. |
 | `#[inline]` on the runtime's `close_gap`, `removable`, `element_size_align` and `retain_tagged_payload` | No change in instruction counts | The optimiser already makes these choices for the release runtime. |
+
+### Everyday operations against Rust (2026-12-24)
+
+Instructions a round, Lin over Rust, on small programs doing the same work (`Rc` where Lin shares, `String` where Lin copies), master `45729fdb4`. Counts, not times.
+
+| Operation | Lin / Rust | Where the extra goes |
+|---|---:|---|
+| `charCode` loop; `at(i)` compare | 6.23; 1.65, since 1.30; 0.38 | Fixed (§2.6) |
+| `contains` after `toUpper` | 2.13 | Searcher built per call, fixed (§2.6) |
+| `fromJson(parseBody(req))` | 6.66, since 1.79 | Fixed (§2.6) |
+| `s = "${s}x"` | 4.78 | Append call, release and capacity check |
+| `entries(m)` walk | 6.30 | A runtime call each for key and value |
+| `toJson` of records | 2.10 | String escaping, then the field walk |
+| `{ ...acc, n: acc["n"] + 1 }` in `reduce` | 11.99 | A record a step. Not attempted |
+| `sortBy` on a two-part key | 7.25 | Generic comparator on boxed lists. Not attempted: 2 uses in 531 files |
+| `??` on an optional field | 6.16 | Retain and release of the joined string. Not built (§3) |
+| `parseInt32`, `parseFloat64` | 2.03, 1.90 | 65 to 200 instructions a parse. Not attempted |
+| `update` a field of each record | 2.31 | 11 instructions against 5. Not attempted |
+
+At or below 1.5: `split`, `join`, `trim`, `replace`, `startsWith`, interpolation, number formatting, date formatting, map counting, grouping, nesting and both key kinds, records as map values, `sortBy` on one key, sort with a comparator, `find`, record spread in `map`, `filter`/`map`/`sum`, `match`, union construction, closures, CSV both ways, reading lines, `fromJson(readJson(path))`.
 
 ---
 
