@@ -353,6 +353,74 @@ impl<'ctx> Codegen<'ctx> {
         Some(out.try_as_basic_value().unwrap_basic().into_pointer_value())
     }
 
+    /// The `CopyNode` constants the runtime copies a map-held record by, returning the first.
+    pub(crate) fn map_copy_nodes(&mut self, graph: &lin_ir::map_copy::CopyGraph) -> inkwell::values::PointerValue<'ctx> {
+        use lin_ir::map_copy::CopyField;
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let node_ty = self.context.struct_type(&[i64_ty.into(), ptr_ty.into()], false);
+        let field_ty = self.context.struct_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false);
+        let nodes: Vec<_> = graph.0.iter().map(|_| self.module.add_global(node_ty, None, "__copy_node")).collect();
+        for (node, fields) in nodes.iter().zip(&graph.0) {
+            let entries: Vec<_> = fields
+                .iter()
+                .map(|(name, action)| {
+                    let (child, convert) = match action {
+                        CopyField::Deep => (ptr_ty.const_null(), ptr_ty.const_null()),
+                        CopyField::Record(at) => (nodes[*at].as_pointer_value(), ptr_ty.const_null()),
+                        CopyField::Packed { from, to } => (ptr_ty.const_null(), self.map_copy_converter(from, to)),
+                    CopyField::Sum { to } => (ptr_ty.const_null(), self.map_copy_sum_converter(to)),
+                    };
+                    field_ty.const_named_struct(&[self.compile_string_lit(name), child.into(), convert.into()])
+                })
+                .collect();
+            let array = field_ty.const_array(&entries);
+            let table = self.module.add_global(array.get_type(), None, "__copy_fields");
+            table.set_initializer(&array);
+            table.set_constant(true);
+            node.set_initializer(&node_ty.const_named_struct(&[
+                i64_ty.const_int(entries.len() as u64, false).into(),
+                table.as_pointer_value().into(),
+            ]));
+            node.set_constant(true);
+        }
+        nodes[0].as_pointer_value()
+    }
+
+    /// A function returning an owned packed record of type `to` built from one of type `from`.
+    fn map_copy_converter(&mut self, from: &Type, to: &Type) -> inkwell::values::PointerValue<'ctx> {
+        let saved = self.builder.get_insert_block();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let fn_ty = ptr_ty.fn_type(&[ptr_ty.into()], false);
+        let f = self.module.add_function("__copy_convert", fn_ty, Some(inkwell::module::Linkage::Internal));
+        let entry = self.context.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let converted = self.compile_ir_coerce(f.get_nth_param(0).unwrap(), from, to);
+        self.builder.r#return(Some(&converted));
+        if let Some(saved) = saved {
+            self.builder.position_at_end(saved);
+        }
+        f.as_global_value().as_pointer_value()
+    }
+
+    /// A function returning an owned copy of a sum node laid out as `to`, a sum or a sum with `Null`.
+    /// The argument is a node, never null.
+    fn map_copy_sum_converter(&mut self, to: &Type) -> inkwell::values::PointerValue<'ctx> {
+        let saved = self.builder.get_insert_block();
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let fn_ty = ptr_ty.fn_type(&[ptr_ty.into()], false);
+        let f = self.module.add_function("__copy_sum", fn_ty, Some(inkwell::module::Linkage::Internal));
+        let entry = self.context.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let sum = Self::nullable_sum_type(to).unwrap_or_else(|| to.clone());
+        let copy = self.sumnode_copy(f.get_nth_param(0).unwrap(), &sum);
+        self.builder.r#return(Some(&copy));
+        if let Some(saved) = saved {
+            self.builder.position_at_end(saved);
+        }
+        f.as_global_value().as_pointer_value()
+    }
+
     /// Stamp the shape of `ty` on the boxed value `boxed`, a `ty` crossing between typed code and a
     /// dynamic value.
     pub(crate) fn emit_shape_stamp(&mut self, boxed: BasicValueEnum<'ctx>, ty: &Type) {

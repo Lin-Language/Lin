@@ -616,7 +616,9 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     }
     // A tuple or a flat scalar array of a different element type flowing into a flat numeric array
     // param: materialize a fresh packed buffer (the call's arg scope releases it).
-    if flat_scalar_array_repr_differs(arg_ty, param_ty) {
+    let shares_tuple = matches!((arg_ty, param_ty), (Type::FixedArray(_), Type::Array(e))
+        if !e.is_flat_scalar() && !super::conv::contains_sealed(e) && !matches!(**e, Type::Array(_)));
+    if !shares_tuple && flat_scalar_array_repr_differs(arg_ty, param_ty) {
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
         return dst;
@@ -675,8 +677,14 @@ pub(crate) fn try_lower_sealed_literal(
     let lowered_fields: Vec<(String, Temp)> = fields
         .iter()
         .map(|(k, v)| {
+            let entered = target_fields.get(k).and_then(|ft| super::expr::literal_entering_slot(v, ft));
+            let v = entered.as_ref().unwrap_or(v);
             let t = lower_expr(v, builder, ctx);
             let vty = v.ty();
+            let t = match target_fields.get(k) {
+                Some(ft) => copy_map_record(t, &vty, ft, builder),
+                None => t,
+            };
             // #224: a BOXED (union / AnyVal) value flowing into a raw nullable-record slot (`m: M | Null`
             // filled by `if c then {..} else null`, whose type is the anonymous union) must be
             // PROJECTED to the raw `*sealed M` / null first — storing the box pointer in the slot made
@@ -767,7 +775,8 @@ fn spread_as_fields(
         match *entry {
             ObjEntry::Field(i) => {
                 let (key, field) = &fields[i];
-                let local = bind(field.clone(), &mut stmts);
+                let entered = target_fields.get(key).and_then(|ft| super::expr::literal_entering_slot(field, ft));
+                let local = bind(entered.unwrap_or_else(|| field.clone()), &mut stmts);
                 if provider[key] == at {
                     built.push((key.clone(), local));
                 }
@@ -1241,6 +1250,19 @@ pub(crate) fn nullable_sum_slot_ty(sum_ty: &Type) -> Type {
     }
 }
 
+/// `t`, or a copy of it where it is a record held as a map going into other field types.
+pub(crate) fn copy_map_record(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
+    let Some(graph) = crate::map_copy::map_record_copy(value_ty, slot_ty) else { return t };
+    let dst = builder.alloc_temp(value_ty.clone());
+    builder.emit(Instruction::CallIntrinsic {
+        dst,
+        intrinsic: Intrinsic::MapRecordCopy { graph: Box::new(graph) },
+        args: vec![t],
+        ret_ty: value_ty.clone(),
+    });
+    dst
+}
+
 /// True when `from` and `to` are BOTH UNSEALED OBJECTS with DIFFERENT field sets
 /// (D3b anon-slot widen): both are physically `LinObject*` but different shapes — the
 /// source is WIDER (or merely different) and the slot must project-copy to sever sharing.
@@ -1348,10 +1370,19 @@ pub(crate) fn narrowed_record_member(from: &Type, to: &Type) -> Option<Type> {
 /// differ (box concrete → union, or unbox union → concrete). Returns the (possibly new)
 /// temp; a no-op when representations match.
 pub(crate) fn coerce_to_slot_type(t: Temp, value_ty: &Type, slot_ty: &Type, builder: &mut FuncBuilder) -> Temp {
+    let t = copy_map_record(t, value_ty, slot_ty, builder);
     // A `Null`-typed value PRODUCED by an instruction (a call returning `Null`, a narrowed read) flowing into a
     // `S | Null` / `R | Null` slot: the slot's physical form is a raw nullable pointer, so widen it explicitly (the
     // conversion yields the null pointer) rather than letting the merge join a boxed-`Null` producer with the nullable
     // class (#470). A `Const Null` already inherits the slot's class and needs no coerce.
+    // A tuple stored in a union with one list member is stored as that list.
+    if let (Type::FixedArray(_), Type::Union(members)) = (value_ty, slot_ty) {
+        let mut lists = members.iter().filter(|m| matches!(m, Type::Array(_) | Type::FixedArray(_)));
+        if let (Some(list @ Type::Array(_)), None) = (lists.next(), lists.next()) {
+            let t = coerce_to_slot_type(t, value_ty, list, builder);
+            return coerce_to_slot_type(t, list, slot_ty, builder);
+        }
+    }
     let null_into_nullable_ptr = matches!(value_ty, Type::Null)
         && (is_nullable_sum(slot_ty) || is_nullable_sealed_record(slot_ty))
         && !builder.is_const_def(t);
