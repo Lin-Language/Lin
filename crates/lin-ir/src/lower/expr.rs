@@ -2212,12 +2212,17 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     }
                     let t = lower_expr(e, builder, ctx);
                     let ety = e.ty();
-                    let t = match (position, ty) {
-                        (Some(slot), _) => super::coerce::copy_map_record(t, &ety, slot, builder),
-                        (None, Type::Array(element)) if crate::map_copy::sum_relayout(&ety, element) => {
-                            super::coerce::copy_map_record(t, &ety, element, builder)
+                    let slot = match ty {
+                        Type::Array(element) if crate::map_copy::sum_relayout(&ety, element) => Some(element.as_ref()),
+                        _ => position,
+                    };
+                    // A value is converted once: what follows sees the type the copy has.
+                    let (t, ety) = match slot {
+                        Some(slot) => {
+                            let copy = super::coerce::copy_map_record(t, &ety, slot, builder);
+                            if copy == t { (t, ety) } else { (copy, slot.clone()) }
                         }
-                        _ => t,
+                        None => (t, ety),
                     };
                     // A SEALED-record element coerced into a BOXED `LinObject` element (the heap-field
                     // `Trip[]` branch: `elem_ty` is the unsealed Object form) is MATERIALIZED by

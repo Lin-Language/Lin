@@ -1053,3 +1053,46 @@ s["next"] = s
         assert_eq!(run(&program), vec!["ring 1"], "{program}");
     }
 }
+
+#[test]
+fn a_literal_stored_where_a_sum_or_something_else_goes_is_stored_whole() {
+    let node = r#"{ "type": "node", "f": { "type": "node", "f": null, "n": 4 }, "n": 7 }"#;
+    let shown = r#"{"type": "node", "f": {"type": "node", "f": null, "n": 4}, "n": 7}"#;
+    let slots = [
+        ("val h: { \"t\": Tree | OTHER } = { \"t\": leaf }\nh[\"t\"] = NODE", format!("{{\"t\": {shown}}}")),
+        ("val h: (Tree | OTHER | Null)[] = [leaf]\nh[0] = NODE", format!("[{shown}]")),
+        ("val h: { String: Tree | OTHER } = { \"k\": leaf }\nh[\"k\"] = NODE", format!("{{\"k\": {shown}}}")),
+        ("val h: (Tree | OTHER)[] = []\npush(h, NODE)", format!("[{shown}]")),
+        ("val h: { \"t\": Tree | OTHER }[] = []\nh.push({ \"t\": NODE })", format!("[{{\"t\": {shown}}}]")),
+    ];
+    for declared in [r#"{ "o": Int32 }"#, "Int32", "String"] {
+        for (slot, expected) in &slots {
+            let program = format!(
+                "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\ntype Leaf = {{ \"type\": \"leaf\", \"n\": Int32 }}\ntype Node = {{ \"type\": \"node\", \"f\": Tree | Null, \"n\": Int32 }}\ntype Tree = Leaf | Node\nval leaf: Leaf = {{ \"type\": \"leaf\", \"n\": 0 }}\n{}\nprint(h)\n",
+                slot.replace("OTHER", declared).replace("NODE", node)
+            );
+            assert_eq!(run(&program), vec![expected.clone()], "{program}");
+        }
+    }
+}
+
+/// The element type a generic call takes from the literal is narrower than the list's.
+#[test]
+fn pushing_a_narrower_literal_pushes_into_the_list_itself() {
+    let program = r#"import { print } from "std/io"
+import { push } from "std/array"
+type Node = { "type": "node", "f0": Tree | Null, "f1": { String: Tree }, "f2": 1 | 2, "n": Int32 }
+type Leaf = { "type": "leaf", "n": Int32 }
+type Tree = Leaf | Node
+type Other = { "o": Int32 }
+val leaf: Leaf = { "type": "leaf", "n": 2 }
+val v2: Node = { "type": "node", "f0": leaf, "f1": { "k0": leaf }, "f2": 2, "n": 8 }
+val l: { "t": Tree | Other | Null }[] = []
+l.push({ "t": { "type": "node", "f0": v2, "f1": { "k0": leaf }, "f2": 1, "n": 7 } })
+print(l)
+"#;
+    let leaf = r#"{"type": "leaf", "n": 2}"#;
+    let v2 = format!(r#"{{"type": "node", "f0": {leaf}, "f1": {{"k0": {leaf}}}, "f2": 2, "n": 8}}"#);
+    let expected = format!(r#"[{{"t": {{"type": "node", "f0": {v2}, "f1": {{"k0": {leaf}}}, "f2": 1, "n": 7}}}}]"#);
+    assert_eq!(run(program), vec![expected], "{program}");
+}

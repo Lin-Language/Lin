@@ -705,9 +705,12 @@ pub(crate) fn try_lower_sealed_literal(
             let v = entered.as_ref().unwrap_or(v);
             let t = lower_expr(v, builder, ctx);
             let vty = v.ty();
-            let t = match target_fields.get(k) {
-                Some(ft) => copy_map_record(t, &vty, ft, builder),
-                None => t,
+            let (t, vty) = match target_fields.get(k) {
+                Some(ft) => {
+                    let copy = copy_map_record(t, &vty, ft, builder);
+                    if copy == t { (t, vty) } else { (copy, ft.clone()) }
+                }
+                None => (t, vty),
             };
             // #224: a BOXED (union / AnyVal) value flowing into a raw nullable-record slot (`m: M | Null`
             // filled by `if c then {..} else null`, whose type is the anonymous union) must be
