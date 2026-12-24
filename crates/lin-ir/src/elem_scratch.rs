@@ -196,6 +196,43 @@ fn boxes_on_stack(ty: &Type) -> bool {
         || matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::Map { .. } | Type::Object { sealed: false, .. })
 }
 
+/// The reads of `reads` ([`elem_scratch_temps`]) that need no reference of their own: from the read to
+/// every release of it nothing may write or free what a borrowed view points into
+/// ([`crate::rc_insert::clobbers`]), and nothing but strings is released, so the container lives on.
+pub fn borrowed_elem_temps(func: &LinFunction, reads: &HashSet<Temp>) -> HashSet<Temp> {
+    let at: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let mut defs: HashMap<Temp, (usize, usize)> = HashMap::new();
+    for (b, block) in func.blocks.iter().enumerate() {
+        for (i, instr) in block.instructions.iter().enumerate() {
+            for d in instr_use_def(instr).1 {
+                if reads.contains(&d) {
+                    defs.insert(d, (b, i));
+                }
+            }
+        }
+    }
+    // A shell freed on its own means the value's reference went to someone else.
+    let moved: HashSet<Temp> = func
+        .blocks
+        .iter()
+        .flat_map(|b| &b.instructions)
+        .filter_map(|i| match i {
+            Instruction::FreeBoxShell { val } => Some(*val),
+            _ => None,
+        })
+        .collect();
+    let kept = |temp: Temp, instr: &Instruction| match instr {
+        Instruction::Release { val, ty } => *val == temp || matches!(ty, Type::Str | Type::StrLit(_)),
+        Instruction::Retain { val, .. } => *val != temp,
+        Instruction::FreeBoxShell { .. } => true,
+        _ => !crate::rc_insert::clobbers(&func.temp_types, instr),
+    };
+    defs.into_iter()
+        .filter(|&(temp, def)| !moved.contains(&temp) && until_released(func, &at, temp, def, |instr| kept(temp, instr)))
+        .map(|(temp, _)| temp)
+        .collect()
+}
+
 /// The reader that returns in registers what the runtime call `name` returns in a box.
 pub fn in_registers(name: &str) -> Option<&'static str> {
     match name {
@@ -233,6 +270,17 @@ fn only_reads(instr: &Instruction, t: Temp) -> bool {
 /// Every path from the read reaches `Release`/`FreeBoxShell` of `temp` before it leaves the function or
 /// runs the read again. A faulting path (`Unreachable`) is covered by the unwind cleanup.
 fn released_on_every_path(func: &LinFunction, at: &HashMap<BlockId, usize>, temp: Temp, def: (usize, usize)) -> bool {
+    until_released(func, at, temp, def, |_| true)
+}
+
+/// [`released_on_every_path`], with every instruction on the way to the release passing `allowed`.
+fn until_released(
+    func: &LinFunction,
+    at: &HashMap<BlockId, usize>,
+    temp: Temp,
+    def: (usize, usize),
+    allowed: impl Fn(&Instruction) -> bool,
+) -> bool {
     let mut seen: HashSet<usize> = HashSet::new();
     let mut work = vec![(def.0, def.1 + 1)];
     while let Some((b, from)) = work.pop() {
@@ -245,6 +293,9 @@ fn released_on_every_path(func: &LinFunction, at: &HashMap<BlockId, usize>, temp
             if matches!(instr, Instruction::Release { val, .. } | Instruction::FreeBoxShell { val } if *val == temp) {
                 released = true;
                 break;
+            }
+            if !allowed(instr) {
+                return false;
             }
         }
         if released {

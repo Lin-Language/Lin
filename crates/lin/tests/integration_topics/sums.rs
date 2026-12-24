@@ -4696,9 +4696,9 @@ print("${q1(1).toString()}${q2(1).toString()}${q3(1).toString()}${q4(1).toString
 
 #[test]
 fn test_tagged_scrutinee_keeps_tagged_dispatch() {
-    // The other side of the gate: a genuinely BOXED scrutinee (a `String | Int32` union, and an
-    // object matched on shape) must keep using tag dispatch — the scalar fast path must not
-    // swallow it. Both the emitted IR shape and the observable narrowing are pinned.
+    // The other side of the gate: a genuinely BOXED scrutinee (a `String | Int32` union) must keep
+    // using tag dispatch, while an object pattern over a typed record reads the field slot. Both the
+    // emitted IR shape and the observable narrowing are pinned.
     let src = r#"
 import { print } from "std/io"
 type Shape = { "kind": String, "n": Int32 }
@@ -4724,8 +4724,8 @@ print("${shape({ "kind": "a", "n": 1 })}${shape({ "kind": "b", "n": 1 })}${shape
     );
     let shape = ir_function(&ir, "shape");
     assert!(
-        shape.contains("@lin_value_field_is_str") && !shape.contains("@lin_box_str") && !shape.contains("@lin_tagged_eq"),
-        "an object-shape match tests the field inline without boxing the literal:\n{shape}"
+        !shape.contains("@lin_value_field_is_str") && !shape.contains("@lin_box_") && !shape.contains("@lin_tagged_eq"),
+        "a typed record's literal field is compared where it is:\n{shape}"
     );
     let out = run(src);
     assert_eq!(out, vec!["str-hi int-7 str int", "AB?"]);
@@ -12821,12 +12821,47 @@ val sum_arms = (v: S | Null): Int32 =>
     else => 2
 val record_whole = (v: R | Null): Boolean => v is R
 val record_null = (v: R | Null): Boolean => !(v is Null)
-print("${sum_null(null)} ${sum_whole(null)} ${sum_arms(null)} ${record_whole(null)} ${record_null(null)}")
+val variant = (v: S | Null): Boolean => v is B
+print("${sum_null(null)} ${sum_whole(null)} ${sum_arms(null)} ${record_whole(null)} ${record_null(null)} ${variant(null)}")
 "#,
     );
-    for name in ["sum_null", "sum_whole", "sum_arms", "record_whole", "record_null"] {
+    for name in ["sum_null", "sum_whole", "sum_arms", "record_whole", "record_null", "variant"] {
         let body = ir_function(&ir, name);
         assert!(!body.contains("lin_box") && !body.contains("lin_summat"), "{name} boxes its operand:\n{body}");
+    }
+}
+
+/// `is` one variant of a sum that may be null reads the tag off the node.
+#[test]
+fn test_variant_test_on_a_nullable_sum() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+type A = { "type": "a", "x": Int32 }
+type B = { "type": "b", "s": String }
+type S = A | B
+val make = (i: Int32): S | Null =>
+  if i % 3 == 0 then null
+  else if i % 3 == 1 then { "type": "a", "x": i }
+  else { "type": "b", "s": "s${i}" }
+val read = (v: S | Null): String =>
+  if v is A && v["x"] > 0 then
+    return "x${v["x"]}"
+  if !(v is B) then
+    return "-"
+  return "b"
+range(0, 6).for(i =>
+  val v = make(i)
+  print("${v is A} ${v is B} ${v is Null} ${read(v)}"))
+"##;
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, [
+            "false false true -",
+            "true false false x1",
+            "false true false b",
+            "false false true -",
+            "true false false x4",
+            "false true false b",
+        ]);
     }
 }
 
@@ -13551,14 +13586,128 @@ fn test_a_sum_converted_to_another_sum_may_not_be_written() {
 type N = { "t": "n", "of": S }
 type B = { "t": "b", "n": Int32 }
 type S = A | N | B
+type C = { "t": "c", "n": Int32 }
+type T = A | B | C
 type Sub = A | B
 val bump = (s: Sub): Null =>
   if s is A then s["n"] = 100
   return null
-val a: S = { "t": "a", "n": 1 }
+val a: T = { "t": "a", "n": 1 }
 val x: AnyVal = a
 if x is Sub then bump(x)
 "##,
     );
     assert!(out.contains("copied"), "{out}");
+}
+
+#[test]
+fn test_a_sum_literal_in_a_record_field_shares_the_values_it_holds() {
+    let out = run(r#"import { print } from "std/io"
+type Leaf = { "type": "leaf", "n": Int32, "s": String }
+type Node = { "type": "node", "left": Tree | Null, "right": Tree | Null, "n": Int32 }
+type Tree = Leaf | Node
+val bump = (t: Tree | Null): Null =>
+  if t != null then
+    if t is Leaf then t["n"] = t["n"] + 100
+  return null
+val leaf: Tree = { "type": "leaf", "n": 3, "s": "text" }
+val wrap: { "t": Tree } = { "t": { "type": "node", "left": leaf, "right": null, "n": 1 } }
+val tree: Tree = { "type": "node", "left": leaf, "right": { "type": "node", "left": null, "right": leaf, "n": 10 }, "n": 100 }
+if tree is Node then
+  val inner = tree["right"]
+  if inner != null then
+    if inner is Node then bump(inner["right"])
+print(leaf)
+print(wrap)
+"#);
+    assert_eq!(
+        out,
+        [
+            "{\"type\": \"leaf\", \"n\": 103, \"s\": \"text\"}",
+            "{\"t\": {\"type\": \"node\", \"left\": {\"type\": \"leaf\", \"n\": 103, \"s\": \"text\"}, \"right\": null, \"n\": 1}}",
+        ]
+    );
+}
+
+#[test]
+fn test_a_sum_read_from_a_record_field_narrows_and_reads_its_children() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type E = { "k": "n", "v": Int32 } | { "k": "add", "l": E, "r": E }
+type H = { "g": E }
+val eval = (e: E): Int32 => if e["k"] == "n" then e["v"] else eval(e["l"]) + eval(e["r"])
+val h: H = { "g": { "k": "add", "l": { "k": "n", "v": 2 }, "r": { "k": "n", "v": 4 } } }
+val a = h["g"]
+if a["k"] == "add" then
+  val c: H[] = [{ "g": a["l"] }]
+  c[0] = { "g": a["r"] }
+  val d: E | Null = a["l"]
+  if d != null then print(eval(d))
+  print(eval(c[0]["g"]))
+"#,
+    );
+    assert_eq!(out, vec!["2", "4"]);
+}
+
+// #1274: a sum node is laid out as the widest sum that has its variants, so binding a sub-union to
+// the whole union shares it, whichever variants the sub-union takes.
+#[test]
+fn test_a_sub_union_bound_to_the_whole_union_is_the_same_node() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+import { map, for, range } from "std/iter"
+type A = { "t": "a", "v": Int32, "w": Int32 }
+type B = { "t": "b", "v": Int32, "name": String }
+type C = { "t": "c", "v": String, "w": Int64, "xs": Int32[] }
+type D = { "t": "d", "flag": Boolean }
+type S = A | B | C | D
+type Sub = A | B
+type Other = B | D
+val get = (x: Sub): Int32 => x["v"]
+val tag = (x: Sub): String => x["t"]
+val run = (): Null =>
+  val subs: Sub[] = [{ "t": "a", "v": 1, "w": 2 }, { "t": "b", "v": 3, "name": "n${1}" }]
+  val all: S[] = []
+  subs.for(x => push(all, x))
+  all.for(x => if x is B then x["name"] = "z${2}")
+  push(all, { "t": "c", "v": "s", "w": 9, "xs": [1] })
+  push(all, { "t": "d", "flag": true })
+  print(subs)
+  print(all)
+  print(subs.map(get))
+  print(subs.map(tag))
+  print(subs.map(x => x["w"]))
+  print(subs[0] == all[0])
+  val first = subs[0]
+  match first
+    is A => print("A ${first["w"]}")
+    is B => print("B ${first["name"]}")
+  val o: Other = { "t": "d", "flag": false }
+  val os: S = o
+  if os is D then os["flag"] = true
+  print(o)
+  return null
+type Sparse = A | C
+val k: Sparse = { "t": "c", "v": "s", "w": 1, "xs": [] }
+val big: S = k
+if k is C then k["v"] = "changed"
+print(big)
+run()
+run()
+"#;
+    let run = [
+        r#"[{"t": "a", "v": 1, "w": 2}, {"t": "b", "v": 3, "name": "z2"}]"#,
+        r#"[{"t": "a", "v": 1, "w": 2}, {"t": "b", "v": 3, "name": "z2"}, {"t": "c", "v": "s", "w": 9, "xs": [1]}, {"t": "d", "flag": true}]"#,
+        "[1, 3]",
+        r#"["a", "b"]"#,
+        "[2, null]",
+        "true",
+        "A 2",
+        r#"{"t": "d", "flag": true}"#,
+    ];
+    let mut want = vec![r#"{"t": "c", "v": "changed", "w": 1, "xs": []}"#];
+    want.extend(run);
+    want.extend(run);
+    assert_union_case(src, &want);
 }

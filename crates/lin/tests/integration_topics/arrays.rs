@@ -11097,3 +11097,312 @@ print(toString(row.filter(x => x).length()))
         assert_eq!(out, want);
     }
 }
+
+/// An element read takes no reference of its own when nothing can write the list before the value is
+/// last read; replacing the element, the list, the field or the variable holding it in between keeps it.
+#[test]
+fn test_element_read_outlives_a_replaced_list() {
+    let src = r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { toString } from "std/string"
+import { at, push, length } from "std/array"
+import { entries, values } from "std/object"
+
+type R = { "n": String }
+val call = (f: () => Null): Null => f()
+type Box = { "items": (String | R)[] }
+
+val fresh = (p: String): (String | R)[] => range(0, 4).map(i => "${p}-item-${i}")
+var held = fresh("var")
+val size = (v: String | R | Null): Int32 => if v is String then length(v) else 0
+
+val element = (i: Int32): String =>
+  val xs = fresh("element")
+  val v = xs.at(i)
+  xs[i] = "replaced"
+  return "${toString(v)} ${toString(xs.at(i))}"
+
+val field = (i: Int32): String =>
+  val box: Box = { "items": fresh("field") }
+  val v = box["items"].at(i)
+  box["items"] = fresh("other")
+  return "${toString(v)} ${toString(box["items"].at(i))}"
+
+val variable = (i: Int32): String =>
+  val v = held.at(i)
+  held = fresh("second")
+  return "${toString(v)} ${toString(held.at(i))}"
+
+val callback = (i: Int32): String =>
+  var xs = fresh("callback")
+  val v = xs.at(i)
+  call(() =>
+    xs = fresh("after")
+    return null)
+  return "${toString(v)} ${toString(xs.at(i))}"
+
+val global = (i: Int32): String =>
+  val v = held.at(i)
+  call(() =>
+    held = fresh("third")
+    return null)
+  return "${toString(v)} ${toString(held.at(i))}"
+
+val temporary = (i: Int32): Int32 => size(fresh("temporary").at(i))
+
+val looped = (): Int32 =>
+  val xs = fresh("loop")
+  var total = 0
+  range(0, 8).for(i =>
+    val v = xs.at(i % 4)
+    total = total + (if v is String then length(v) else 0)
+    xs[(i + 1) % 4] = "x${i}")
+  return total
+
+val records = (): String =>
+  val xs: (String | R)[] = [{ "n": "one" }, { "n": "two" }]
+  val v = xs.at(0)
+  val kept = xs.at(1)
+  xs[0] = "gone"
+  push(xs, "more")
+  return "${toString(v)} ${toString(kept)} ${toString(xs)}"
+
+print(element(1))
+print(field(2))
+print(variable(3))
+print(callback(0))
+print(global(1))
+print(toString(temporary(2)))
+print(toString(looped()))
+print(records())
+
+val indexed = (i: Int32): String =>
+  val xs = fresh("index")
+  val v = xs[i]
+  val kept = if v is String then v else "none"
+  xs[i] = "r"
+  val w = xs[i]
+  return "${kept} ${toString(w)}"
+
+val inline = (i: Int32): String =>
+  val xs: R[] = range(0, 4).map(n => { "n": "rec${n}" })
+  var total = ""
+  range(0, 6).for(n =>
+    val v = xs.at(n)
+    total = "${total} ${if v is Null then "none" else v["n"]}")
+  val last = xs.at(i)
+  xs[i] = { "n": "new" }
+  return "${total} ${toString(last)} ${toString(xs.at(i))}"
+
+val maps = (): String =>
+  val m: { String: String | R } = {}
+  range(0, 4).for(i => m["k${i}"] = "value${i}")
+  var out = ""
+  m.entries().for(([k, v]) => out = "${out} ${k}=${toString(v)}")
+  m.values().for(v =>
+    m["k0"] = "changed"
+    out = "${out} ${toString(v)}")
+  return out
+
+print(indexed(1))
+print(inline(2))
+print(maps())
+"##;
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, [
+            r#"element-item-1 replaced"#,
+            r#"field-item-2 other-item-2"#,
+            r#"var-item-3 second-item-3"#,
+            r#"callback-item-0 after-item-0"#,
+            r#"second-item-1 third-item-1"#,
+            r#"16"#,
+            r#"25"#,
+            r#"{"n": "one"} {"n": "two"} ["gone", {"n": "two"}, "more"]"#,
+            r#"index-item-1 r"#,
+            r#" rec0 rec1 rec2 rec3 none none {"n": "rec2"} {"n": "new"}"#,
+            r#" k0=value0 k1=value1 k2=value2 k3=value3 value0 value1 value2 value3"#,
+        ]);
+    }
+}
+
+#[test]
+fn test_element_read_held_across_no_write_takes_no_reference() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { at, length } from "std/array"
+val f = (xs: String[], i: Int32): Int32 =>
+  val v = xs.at(i)
+  return if v is Null then 0 else length(v)
+val g = (xs: (String | Int32)[], i: Int32): Boolean =>
+  val v = xs[i]
+  return v is Int32
+print("${f(["ab"], 0)} ${g(["ab", 1], 1)}")
+"#,
+    );
+    for (name, reader) in [("f", "@lin_array_at_borrow"), ("g", "@lin_array_borrow_value")] {
+        let body = ir_function(&ir, name);
+        assert!(body.contains(reader), "{name} takes a reference:\n{body}");
+    }
+}
+
+// A row's pointer read from its slot may be held across writes to flat elements, and no further.
+#[test]
+fn a_row_read_from_a_list_of_lists_is_reread_when_a_write_can_change_it() {
+    let source = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, at, slice, length } from "std/array"
+import { parse } from "std/yaml"
+val grid = (n: Int32): Float64[][] => range(0, n).map(i => range(0, n).map(j => 1.0 * (i * 10 + j)))
+
+val replaced = (n: Int32): Float64 =>
+  val m = grid(n)
+  val out = [0.0]
+  range(0, n).for(i =>
+    range(0, n).for(j =>
+      out[0] = out[0] + m[i][j]
+      if j == 1 then m[i] = range(0, n).map(k => 100.0 * (i + 1) + k)
+      out[0] = out[0] + m[i][j] * 0.5
+    )
+  )
+  return out[0]
+
+val twoNames = (n: Int32): Float64[][] =>
+  val row = range(0, n).map(j => 1.0 * j)
+  val m: Float64[][] = [row, row, range(0, n).map(j => 0.0)]
+  range(0, n).for(j =>
+    m[0][j] = m[0][j] + m[1][j] + 1.0
+    m[2][j] = m[1][j] * 2.0
+  )
+  return m
+
+val grownOuter = (n: Int32): Float64 =>
+  val m = grid(n)
+  val out = [0.0]
+  range(0, n).for(j =>
+    m.push(range(0, n).map(k => 1.0 * (j + k)))
+    m[1][j] = m[1][j] + m[n + j][j]
+    out[0] = out[0] + m[1][j]
+  )
+  return out[0]
+
+val grownRow = (n: Int32): Float64 =>
+  val m = grid(n)
+  val out = [0.0]
+  range(0, 40).for(j =>
+    m[1].push(1.0 * j)
+    m[1][0] = m[1][0] + m[1][n + j]
+    out[0] = out[0] + m[1][0] + m[1][j]
+  )
+  return out[0]
+
+val flags = (n: Int32): Boolean[][] =>
+  val m: Boolean[][] = range(0, n).map(i => range(0, n).map(j => false))
+  range(0, n).for(i => range(0, n).for(j =>
+    m[i][j] = (i + j) % 3 == 0
+    if j > 0 then m[i][j - 1] = m[i][j] == m[0][j]
+  ))
+  return m
+
+val words = (n: Int32): String =>
+  val m: String[][] = range(0, n).map(i => range(0, n).map(j => "${i}${j}"))
+  val seen: Float64[] = range(0, n).map(i => 0.0)
+  var out = ""
+  range(0, n).for(j =>
+    seen[j] = seen[j] + 1.0
+    out = "${out}${m[1][j]},"
+    m[1] = range(0, n).map(k => "r${j}${k}")
+  )
+  return "${out}${seen}"
+
+val emptied = (): String =>
+  val none: Float64[][] = []
+  val sliced: Float64[][] = [[1.0]].slice(1, 1)
+  val out = [0.0]
+  val seen: String[] = []
+  range(0, 3).for(k =>
+    seen.push("${none.at(0)} ${sliced.at(0)}")
+    none.for(row => out[0] = out[0] + row[0])
+    range(0, sliced.length()).for(j => out[0] = out[0] + sliced[0][j])
+    range(0, none.length()).for(j => out[0] = out[0] + none[k][j])
+  )
+  return "${seen} ${out}"
+
+val scaleRows = <T>(rows: T[][], next: (T, T) => T): T[][] =>
+  range(0, rows.length()).for(i =>
+    range(0, rows[i].length()).for(j => rows[i][j] = next(rows[i][j], rows[0][j]))
+  )
+  return rows
+
+val viaAny = (): String =>
+  val whole: AnyVal = [[1.5, 2.5], [3.5, 4.5]]
+  val parsed: AnyVal = parse("[[1.5, 2.5], [3.5, 4.5]]")
+  val ints: AnyVal = [[1.0, 2.0], [3, 4]]
+  var out = ""
+  [whole, parsed, ints].for(a =>
+    if a is Float64[][] then
+      out = "${out}${scaleRows(a, (x, first) => x * 2.0 + first)} ${a};"
+    else
+      out = "${out}no;"
+  )
+  return out
+
+val pushedThroughAny = (): String =>
+  val m: Float64[][] = [[1.0, 2.0], [3.0, 4.0]]
+  val view: AnyVal = m[1]
+  val out: String[] = []
+  range(0, 3).for(k =>
+    m[1][0] = m[1][0] + m[0][0]
+    if view is AnyVal[] then view.push(k + 10)
+    m[1][1] = m[1][1] + m[1][2 + k]
+    out.push("${m[1]} ${view}")
+  )
+  return "${out}"
+
+print("${replaced(6)}")
+print("${twoNames(5)}")
+print("${grownOuter(5)}")
+print("${grownRow(4)}")
+print("${flags(5)}")
+print(words(4))
+print(emptied())
+print("${scaleRows(grid(3), (x, first) => x * 2.0 + first)}")
+print("${scaleRows([[1, 2], [3, 4]], (x, first) => x * 3 + first)}")
+print(viaAny())
+print(pushedThroughAny())
+"#;
+    let want = vec![
+        "14160.0",
+        "[[1.0, 3.0, 5.0, 7.0, 9.0], [1.0, 3.0, 5.0, 7.0, 9.0], [2.0, 6.0, 10.0, 14.0, 18.0]]",
+        "80.0",
+        "11736.0",
+        "[[true, true, true, true, false], [false, true, false, true, false], [true, false, false, false, true], [false, false, true, true, false], [false, true, false, true, false]]",
+        "10,r01,r12,r23,[1.0, 1.0, 1.0, 1.0]",
+        r#"["null null", "null null", "null null"] [0.0]"#,
+        "[[0.0, 3.0, 6.0], [20.0, 25.0, 30.0], [40.0, 45.0, 50.0]]",
+        "[[4, 8], [13, 20]]",
+        "[[4.5, 7.5], [11.5, 16.5]] [[4.5, 7.5], [11.5, 16.5]];[[4.5, 7.5], [11.5, 16.5]] [[4.5, 7.5], [11.5, 16.5]];no;",
+        r#"["[4.0, 14.0, 10.0] [4.0, 14.0, 10.0]", "[5.0, 25.0, 10.0, 11.0] [5.0, 25.0, 10.0, 11.0]", "[6.0, 37.0, 10.0, 11.0, 12.0] [6.0, 37.0, 10.0, 11.0, 12.0]"]"#,
+    ];
+    assert_eq!(run(source), want);
+    assert!(build_ir(source).contains("linarray_slot"), "a row read carries the slot tag");
+    if let Some(out) = run_asan_case(source, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+/// #1282: a nested literal is checked against a recursive list type through the type's name.
+#[test]
+fn test_a_nested_literal_fills_a_recursive_list_type() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+type L = (L | Int32)[]
+type J = J[] | Int32 | { String: J }
+val root: L = [1, [2, [3, []]], []]
+val x = root[1]
+if x != null then
+  if x is L then push(x, [9])
+val json: J = [[1], { "a": [[2]] }]
+print("${root} ${json}")
+"#);
+    assert_eq!(out, vec![r#"[1, [2, [3, []], [9]], []] [[1], {"a": [[2]]}]"#]);
+}

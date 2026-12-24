@@ -286,9 +286,11 @@ impl Checker {
                             typed_fields.push((key, slot, field_ty));
                         }
                         // Bind the rest slot if present
+                        let mut extra = Vec::new();
                         let rest_slot = if let Some(rest_name) = obj_rest {
                             self.check_shadowing(rest_name, *span);
-                            let slot = self.env.define(rest_name.clone(), Type::TypeVar(u32::MAX), false);
+                            let (slot, bind) = self.define_object_rest(rest_name, &ty, &typed_fields, *span);
+                            extra.extend(bind);
                             Some(slot)
                         } else {
                             None
@@ -301,7 +303,6 @@ impl Checker {
                             rest: rest_slot,
                             span: *span,
                         };
-                        let mut extra = Vec::new();
                         for (s, pat, nty) in nested {
                             self.bind_destructure_param(&pat, s, &nty, *span, &mut extra)?;
                         }
@@ -417,6 +418,16 @@ impl Checker {
                     self.list_vals.insert(slot, value.clone());
                 }
 
+                let declared = match value {
+                    _ if type_ann.is_some() => Some(&ty),
+                    Expr::Function { return_type: Some(_), .. } => match &ty {
+                        Type::Function { ret, .. } => Some(ret.as_ref()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                self.note_declared_anyval(slot, declared, Some(&typed_value));
+
                 Ok(TypedStmt::Val {
                     slot,
                     name: stmt_name,
@@ -480,6 +491,8 @@ impl Checker {
                 if self.function_scope_depths.is_empty() {
                     self.mutable_global_slots.insert(slot, name.clone());
                 }
+
+                self.note_declared_anyval(slot, type_ann.as_ref().map(|_| &ty), Some(&typed_value));
 
                 Ok(TypedStmt::Var {
                     slot,

@@ -6739,3 +6739,190 @@ range(0, 3).for(i =>
         assert_eq!(out, ["s0! s0!", "0", "s1! s1!", "0", "fault"]);
     }
 }
+
+// A local function is built only once the bindings it captures exist, wherever another local
+// function that needs it later is written.
+#[test]
+fn test_local_functions_are_built_after_the_values_they_capture() {
+    let src = r##"import { print } from "std/io"
+
+val main = (): Null =>
+  val inc = (k: Int32): Null => print("inc ${k}")
+  val mk = (): ((Int32) => Null) =>
+    return (k: Int32): Null => inc(k)
+  val g = mk()
+  val f = (): Null => g(9)
+  f()
+  val tag = "t${1}"
+  val outer = (): Null => inner()
+  val mid = "m${2}"
+  val inner = (): Null => print("${tag} ${mid}")
+  val twice = "${mid}${mid}"
+  val last = (): Null =>
+    outer()
+    print(twice)
+  last()
+  return null
+main()
+"##;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, ["inc 9", "t1 m2", "m2m2"]);
+    }
+}
+
+// A local function may use its own name as a value in its body, where no closure nests it.
+#[test]
+fn test_a_local_function_passes_itself_as_a_value() {
+    let src = r##"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { push, length } from "std/array"
+
+type Tree = { "kids": Tree[], "n": Int32 }
+type Step = (Int32) => Null
+
+val visit = <T>(x: T, f: (T) => Null): Null =>
+  f(x)
+  return null
+
+val call = (k: Int32, f: Step): Null => f(k)
+
+val go = (t: Tree, label: String): Null =>
+  var s: Int32 = 0
+  val v = (x: Tree): Null =>
+    s = s + x["n"]
+    x["kids"].for(k => visit(k, v))
+    return null
+  visit(t, v)
+  print("${label} ${s}")
+  val down = (k: Int32): Null =>
+    s = s * 10 + k
+    if k > 0 then call(k - 1, down)
+    return null
+  down(3)
+  print(s)
+  val deep = (k: Int32): Null =>
+    print("${label}:${k}")
+    if k > 0 then range(0, 1).for(i => range(0, 1).for(j => call(k - 1, deep)))
+    return null
+  deep(2)
+  val d = (k: Int32, step: Int32 = 1): Null =>
+    print("${label} ${k} ${step}")
+    val fs = [d]
+    if k > 0 then fs[0](k - step, step)
+    return null
+  d(2)
+  return null
+
+val free = (): Null =>
+  val down = (k: Int32): Int32 =>
+    if k == 0 then return 0
+    val fs: ((Int32) => Int32)[] = [down]
+    return fs[0](k - 1) + 1
+  print(down(3))
+  return null
+
+val returned = (start: Int32): Step =>
+  var total: Int32 = start
+  val me = (k: Int32): Null =>
+    total = total + k
+    print(total)
+    if k > 0 then call(k - 1, me)
+    return null
+  return me
+
+go({ "kids": [{ "kids": [], "n": 2 }], "n": 3 }, "g")
+free()
+val held = returned(5)
+held(1)
+held(0)
+"##;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, ["g 5", "53210", "g:2", "g:1", "g:0", "g 2 1", "g 1 1", "g 0 1", "3", "6", "6", "6"]);
+    }
+}
+
+// A tail call of a local function by its own name is a jump: it builds no closure.
+#[test]
+fn test_a_local_tail_recursion_builds_no_closure_of_itself() {
+    let ir = build_ir(r#"
+import { print } from "std/io"
+val go = (step: Int32): Null =>
+  val count = (i: Int32, total: Int32): Int32 =>
+    return if i == 0 then total else count(i - 1, total + step)
+  print(count(1000, 0))
+  return null
+go(3)
+"#);
+    let count = ir_function(&ir, "count");
+    assert!(!count.contains("lin_closure_alloc") && !count.contains("lin_alloc"), "the loop allocates:\n{count}");
+}
+
+// A closure nested in a local function captures that function like any other binding.
+#[test]
+fn test_a_closure_nested_in_a_local_function_captures_it() {
+    let src = r##"import { print } from "std/io"
+import { async, await } from "std/async"
+
+type Step = (Int32) => Null
+
+val call = (k: Int32, f: Step): Null => f(k)
+
+val mutual = (base: Int32): Null =>
+  var n: Int32 = base
+  val ping = (k: Int32): Null =>
+    n = n + k
+    if k > 0 then
+      val next = (): Null =>
+        call(k - 1, pong)
+        call(0, ping)
+        return null
+      val fs = [next]
+      fs[0]()
+    return null
+  val pong = (k: Int32): Null =>
+    n = n + k * 100
+    if k > 0 then
+      val next = (): Null =>
+        call(k - 1, ping)
+        call(0, pong)
+        return null
+      val fs = [next]
+      fs[0]()
+    return null
+  ping(3)
+  print(n)
+  return null
+
+val deferred = (tag: String): Null =>
+  val make = (k: Int32): (() => Null) =>
+    val again = (j: Int32): Null =>
+      print("${tag}${k}${j}")
+      if j > 0 then
+        val later = (): Null => call(j - 1, again)
+        later()
+      return null
+    return () => again(k)
+  val a = make(1)
+  val b = make(2)
+  b()
+  a()
+  return null
+
+val threaded = (base: Int32): Null =>
+  val sum = (k: Int32): Int32 =>
+    if k == 0 then return base
+    val p = async(() => sum(k - 1))
+    val r = p.await()
+    if r is Int32 then return r + k
+    return 0
+  print(sum(2))
+  return null
+
+mutual(1)
+deferred("d")
+threaded(10)
+"##;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, ["205", "d22", "d21", "d20", "d11", "d10", "13"]);
+    }
+}

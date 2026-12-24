@@ -1681,10 +1681,28 @@ pub extern "C" fn lin_null_to_string() -> *mut LinString {
 
 // --- String manipulation functions ---
 
+/// `str::trim`, deciding ASCII text by its bytes: only an end that reaches a byte outside ASCII needs
+/// its characters decoded.
+#[inline]
+fn trim_text(text: &str) -> &str {
+    let bytes = text.as_bytes();
+    let space = |b: u8| b == b' ' || (b'\t'..=b'\r').contains(&b);
+    let (mut from, mut to) = (0, bytes.len());
+    while from < to && space(bytes[from]) {
+        from += 1;
+    }
+    while to > from && space(bytes[to - 1]) {
+        to -= 1;
+    }
+    if from < to && !(bytes[from].is_ascii() && bytes[to - 1].is_ascii()) {
+        return text.trim();
+    }
+    &text[from..to]
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_trim(s: *const LinString) -> *mut LinString {
-    let st = (*s).as_str();
-    let trimmed = st.trim();
+    let trimmed = trim_text((*s).as_str());
     lin_string_from_bytes(trimmed.as_ptr(), trimmed.len() as u32)
 }
 
@@ -3502,6 +3520,22 @@ mod search_tests {
                 assert_eq!(find_bytes(haystack, needle), haystack.find(needle), "{haystack:?} {needle:?}");
                 assert_eq!(rfind_bytes(haystack, needle), haystack.rfind(needle), "{haystack:?} {needle:?}");
                 assert_eq!(replaced(haystack, needle, "xy"), haystack.replace(needle, "xy"), "{haystack:?} {needle:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod trim_tests {
+    #[test]
+    fn trim_text_agrees_with_str_trim() {
+        let pieces = ["", " ", "\t", "\r\n", "\u{b}", "\u{c}", "\u{85}", "\u{a0}", "\u{3000}", "a", "é", "a b", "\u{1c}", "\0"];
+        for a in pieces {
+            for b in pieces {
+                for c in pieces {
+                    let text = format!("{a}{b}{c}");
+                    assert_eq!(super::trim_text(&text), text.trim(), "{text:?}");
+                }
             }
         }
     }

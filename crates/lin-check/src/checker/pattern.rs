@@ -687,6 +687,66 @@ impl Checker {
         None
     }
 
+    /// What is left of `object` without the `named` fields, and whether that holds a function; a
+    /// union leaves the union of what its members leave. `None`: not a record or map throughout.
+    fn rest_of(&self, object: &Type, named: &[(String, usize, Type)]) -> Option<(Type, bool)> {
+        let holds_function = |t: &Type| !self.types_compatible(t, &Type::TypeVar(u32::MAX));
+        let declared = crate::compat::record_bound_of(object);
+        let object = declared.as_ref().unwrap_or(object);
+        let body = self.resolve_named_body(object);
+        match body.as_ref().unwrap_or(object) {
+            Type::Object { fields, .. } => {
+                let left: IndexMap<String, Type> = fields
+                    .iter()
+                    .filter(|(k, _)| !named.iter().any(|(n, ..)| n == *k))
+                    .map(|(k, t)| (k.clone(), t.clone()))
+                    .collect();
+                let holds = left.values().any(holds_function);
+                Some((Type::Object { fields: left, sealed: false, name: None }, holds))
+            }
+            map @ Type::Map { value, .. } => Some((map.clone(), holds_function(value))),
+            Type::Union(members) => {
+                let rests = members
+                    .iter()
+                    .map(|m| self.rest_of(m, named))
+                    .collect::<Option<Vec<_>>>()?;
+                let holds = rests.iter().any(|(_, holds)| *holds);
+                Some((Type::flatten_union(rests.into_iter().map(|(t, _)| t).collect()), holds))
+            }
+            _ => None,
+        }
+    }
+
+    /// The slot an object destructure fills with the fields it does not name, and the statement that
+    /// then binds `name`. The rest of a record or map is an `AnyVal`, except where what is left holds
+    /// functions, which no `AnyVal` can: there it keeps the type of those fields.
+    pub(crate) fn define_object_rest(
+        &mut self,
+        name: &str,
+        object: &Type,
+        named: &[(String, usize, Type)],
+        span: Span,
+    ) -> (usize, Option<TypedStmt>) {
+        let any = Type::TypeVar(u32::MAX);
+        let precise = self
+            .rest_of(object, named)
+            .filter(|(_, holds_function)| *holds_function)
+            .map(|(rest, _)| rest);
+        let Some(ty) = precise else {
+            return (self.env.define(name.to_string(), any, false), None);
+        };
+        let raw = self.env.define("__destr_rest".to_string(), any.clone(), false);
+        let slot = self.env.define_at(name.to_string(), ty.clone(), false, Some(span));
+        let value = TypedExpr::Coerce {
+            expr: Box::new(TypedExpr::LocalGet { slot: raw, ty: any.clone(), span }),
+            from: any,
+            to: ty.clone(),
+            span,
+        };
+        let bind = TypedStmt::Val { slot, name: Some(name.to_string()), value, ty, annotated: false, span };
+        (raw, Some(bind))
+    }
+
     pub(crate) fn bind_pattern(
         &mut self,
         pattern: &Pattern,

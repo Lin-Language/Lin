@@ -1005,9 +1005,41 @@ fn seed_instr(instr: &Instruction, func: &LinFunction, seeds: &mut [Repr]) {
 // Stage-2 ORACLE — repr == old-predicate at every DECIDE / ASSUME site.
 // ---------------------------------------------------------------------------
 
+/// Whether two types are one type, however a recursive alias in them is spelled: `Named`, or expanded
+/// to any depth. A pair met again is taken to agree.
+fn same_type(a: &Type, b: &Type, seen: &mut Vec<(Type, Type)>) -> bool {
+    if a == b || seen.iter().any(|(x, y)| x == a && y == b) {
+        return true;
+    }
+    seen.push((a.clone(), b.clone()));
+    match (a, b) {
+        (Type::Named(n), _) => Type::alias_body(n).is_some_and(|x| same_type(&x, b, seen)),
+        (_, Type::Named(n)) => Type::alias_body(n).is_some_and(|y| same_type(a, &y, seen)),
+        (Type::Object { fields: x, .. }, Type::Object { fields: y, .. }) => same_fields_in(x, y, seen),
+        (Type::Array(x), Type::Array(y)) => same_type(x, y, seen),
+        (Type::Union(x), Type::Union(y)) => {
+            x.len() == y.len() && x.iter().zip(y).all(|(x, y)| same_type(x, y, seen))
+        }
+        _ => false,
+    }
+}
+
+fn same_fields_in(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>, seen: &mut Vec<(Type, Type)>) -> bool {
+    a.len() == b.len() && a.iter().all(|(n, x)| b.get(n).is_some_and(|y| same_type(x, y, seen)))
+}
+
+fn same_fields(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
+    same_fields_in(a, b, &mut Vec::new())
+}
+
 /// Is `repr` a Packed struct with exactly `fields`?
 fn is_packed_struct(repr: &Repr, fields: &IndexMap<String, Type>) -> bool {
-    matches!(repr, Repr::Packed(Layout::PackedStruct { fields: f }) if f == fields)
+    matches!(repr, Repr::Packed(Layout::PackedStruct { fields: f }) if same_fields(f, fields))
+}
+
+/// Is `repr` a nullable record pointer with exactly `fields`?
+fn is_nullable_record(repr: &Repr, fields: &IndexMap<String, Type>) -> bool {
+    repr.nullable_record_fields().is_some_and(|f| same_fields(f, fields))
 }
 
 /// Is `repr` a boxed dynamic value (`Boxed(_)`)? A FieldGet READ on a boxed value whose static
@@ -1021,12 +1053,12 @@ fn is_boxed(repr: &Repr) -> bool {
 
 /// Is `repr` a Packed sealed array whose element layout is `elem_fields`?
 fn is_packed_sealed_array(repr: &Repr, elem_fields: &IndexMap<String, Type>) -> bool {
-    matches!(repr, Repr::Packed(Layout::PackedSealedArray { elem_layout, .. }) if elem_layout == elem_fields)
+    matches!(repr, Repr::Packed(Layout::PackedSealedArray { elem_layout, .. }) if same_fields(elem_layout, elem_fields))
 }
 
 /// Is `repr` a SumNode for sum type `sum_ty`?
 fn is_sumnode(repr: &Repr, sum_ty: &Type) -> bool {
-    matches!(repr, Repr::Packed(Layout::SumNode { sum_ty: s }) if s == sum_ty)
+    matches!(repr, Repr::Packed(Layout::SumNode { sum_ty: s }) if Type::same_sum_tags(s, sum_ty))
 }
 
 /// The Stage-2 oracle: at every site where the OLD predicates decide a representation, assert the
@@ -1127,7 +1159,7 @@ pub fn oracle_check(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                             // record (a `Record|Null` binding assigned a union field-index result);
                             // compile_ir_field_get's boxed path projects it to a packed struct first.
                             if r.sumnode_sum_ty().is_none()
-                                && r.nullable_record_fields() != Some(f)
+                                && !is_nullable_record(r, f)
                                 && !is_packed_struct(r, f)
                                 && !is_boxed(r)
                             {
@@ -1206,7 +1238,7 @@ pub fn oracle_check(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                     match sealed_fields(obj_ty) {
                         Some(f) => {
                             // A receiver narrowed from `R | Null` stays the raw nullable record.
-                            if !is_packed_struct(r, f) && r.nullable_record_fields() != Some(f) {
+                            if !is_packed_struct(r, f) && !is_nullable_record(r, f) {
                                 report(&mut bad, "Index(object packed struct)", *object, "Packed(struct)", r);
                             }
                         }
@@ -1337,7 +1369,7 @@ pub fn verify(func: &LinFunction, repr: &[Repr]) -> Vec<String> {
                         // by compile_ir_field_get before the field read (the union-field-index → boxed
                         // `Record|Null` binding case) — a valid, handled combination on the READ side.
                         if repr[object.0 as usize].sumnode_sum_ty().is_none()
-                            && repr[object.0 as usize].nullable_record_fields() != Some(f)
+                            && !is_nullable_record(&repr[object.0 as usize], f)
                             && !is_packed_struct(&repr[object.0 as usize], f)
                             && !is_boxed(&repr[object.0 as usize])
                         {
