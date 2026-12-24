@@ -1063,7 +1063,7 @@ fn check_module_with_imports(
     checker.source_dir = source_dir.map(|d| d.to_string_lossy().into_owned());
     checker.set_module_tag_avoiding(tag.to_string(), taken_bases.iter().copied());
     checker.import_module_tags = import_module_tags;
-    checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
+    checker.seed_foreign_decls(imported_modules.values());
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.import_value_exports = import_value_exports;
@@ -1160,7 +1160,7 @@ fn check_module_with_seeded_imports(
     checker.source_dir = source_dir.map(|d| d.to_string_lossy().into_owned());
     checker.mocked_exports = MOCKED.with(|m| m.borrow().iter().cloned().collect());
     checker.import_module_tags = import_module_tags;
-    checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
+    checker.seed_foreign_decls(imported_modules.values());
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.import_value_exports = import_value_exports;
@@ -1792,7 +1792,7 @@ fn check_scc(
         for m in &members {
             let mut checker = Checker::new();
             checker.set_module_tag_avoiding(m.tag.clone(), scc_taken_generic_bases(&m.tag, &scc_bases, &peer_tags));
-            checker.seed_foreign_decls(cache.values().flat_map(|t| t.decls.iter()));
+            checker.seed_foreign_decls(cache.values());
             checker.import_module_tags = acyclic_tags.clone();
             checker.import_module_tags.extend(peer_tags.clone());
             // Acyclic imported type aliases first; provisional SCC-peer aliases override them.

@@ -5789,14 +5789,52 @@ fn types_naming_the_next_two(count: usize) -> String {
     source + "val x: T0 = { \"v\": 7, \"a\": null, \"b\": [] }\nprint(\"${x[\"v\"]}\")\n"
 }
 
+/// `count` record types, each naming every other one.
+fn types_naming_each_other(count: usize) -> String {
+    let mut source = String::new();
+    for i in 0..count {
+        let fields: Vec<String> =
+            (0..count).filter(|&j| j != i).map(|j| format!("\"f{j}\": T{j} | Null")).collect();
+        source += &format!("type T{i} = {{ \"v\": Int32, {} }}\n", fields.join(", "));
+    }
+    source + "val x: T0 = { \"v\": 7 }\n"
+}
+
 /// #1252: types that unfold past the size limit are refused; ones below it work.
 #[test]
 fn test_mutually_recursive_types_past_the_size_limit_are_an_error() {
-    assert_eq!(run(&types_naming_the_next_two(6)), vec!["7"]);
-    let (ok, errors) = check_source(&types_naming_the_next_two(10));
+    assert_eq!(run(&types_naming_the_next_two(10)), vec!["7"]);
+    let (ok, errors) = check_source(&types_naming_each_other(10));
     assert!(!ok && errors.contains("this type is too large to check"), "{errors}");
     assert_eq!(errors.matches("Error:").count(), 1, "{errors}");
     assert!(errors.contains("make fewer of these types name each other"), "{errors}");
+}
+
+/// #1252: an importer unfolds another module's mutually recursive types as that module does.
+#[test]
+fn test_mutually_recursive_types_of_an_imported_module_are_not_unfolded_again() {
+    let dir = scratch("imported_mutual_types");
+    fs::create_dir_all(&dir).unwrap();
+    let mut types = String::new();
+    for i in 0..10 {
+        types += &format!(
+            "export type T{i} = {{ \"v\": Int32, \"a\": T{} | Null, \"b\": T{}[] }}\n",
+            (i + 1) % 10,
+            (i + 2) % 10
+        );
+    }
+    fs::write(dir.join("types.lin"), types).unwrap();
+    fs::write(
+        dir.join("main.lin"),
+        "import { print } from \"std/io\"\nimport { T0, T5 } from \"types\"\ntype Pair = { \"l\": T0, \"r\": T5 | Null }\nval p: Pair = { \"l\": { \"v\": 7, \"a\": null, \"b\": [] }, \"r\": null }\nprint(\"${p[\"l\"][\"v\"]}\")\n",
+    )
+    .unwrap();
+    let bin = dir.join("main");
+    let built = lin_cmd().args(["build"]).arg(dir.join("main.lin")).arg("-o").arg(&bin).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "7\n");
+    fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Each source fails to check, saying `hint`.
@@ -6372,6 +6410,34 @@ fn test_calling_a_name_whose_definition_failed_adds_no_error() {
     assert!(errors.contains("Too few arguments") && !errors.contains("Cannot call"), "{errors}");
 }
 
+#[test]
+fn test_generic_type_is_usable_before_its_declaration() {
+    for (src, printed) in [
+        (r#"import { print } from "std/io"
+type Holder = { "p": Pair<Int32> }
+type Pair<T> = { "a": T, "b": T }
+val h: Holder = { "p": { "a": 1, "b": 2 } }
+print(h)
+"#, r#"{"p": {"a": 1, "b": 2}}"#),
+        (r#"import { print } from "std/io"
+type H = { "p": Outer<Int32> }
+type Outer<T> = { "o": Inner<T>, "n": Name }
+type Inner<T> = { "i": T }
+type Name = String
+val h: H = { "p": { "o": { "i": 1 }, "n": "x" } }
+print(h)
+"#, r#"{"p": {"o": {"i": 1}, "n": "x"}}"#),
+        (r#"import { print } from "std/io"
+type N = { "y": G<Int32> | Null, "k": Int32 }
+type G<T> = { "x": N | Null, "t": T }
+val n: N = { "y": { "x": null, "t": 1 }, "k": 2 }
+print(n)
+"#, r#"{"y": {"x": null, "t": 1}, "k": 2}"#),
+    ] {
+        assert_eq!(run(src), vec![printed]);
+    }
+}
+
 /// An `is V` arm covers the member `V` of a union, although a recursive type is spelled at another
 /// depth in the arm than in the scrutinee (#1275).
 #[test]
@@ -6467,6 +6533,35 @@ fn test_two_recursive_types_of_one_shape_compare_in_bounded_time() {
             "type D = {{ \"n\": Int32, \"in\": {d} }}\ntype W = {{ \"n\": Int32, \"in\": {w} }}\nval f = (d: D): W => d\n"
         ));
         assert!(ok, "{field}: {out}");
+    }
+}
+
+#[test]
+fn test_generic_type_referring_to_itself_is_refused_by_name() {
+    for (src, name) in [
+        (r#"import { print } from "std/io"
+type Node<T> = { "v": T, "next": Node<T> | Null }
+val f = (n: Node<Int32>): Null => print(n)
+print(1)
+"#, "Node"),
+        (r#"import { print } from "std/io"
+type H = { "p": A<Int32> | Null }
+type A<T> = { "b": B<T> | Null }
+type B<T> = { "a": A<T> | Null }
+print(1)
+"#, "A"),
+        (r#"import { print } from "std/io"
+type Node<T> = { "v": T, "next": Node<T[]> | Null }
+print(1)
+"#, "Node"),
+        (r#"import { print } from "std/io"
+type Node<T> = T | { "kids": Node<T>[] }
+print(1)
+"#, "Node"),
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(!ok && output.contains(&format!("a generic type can't refer to itself, and '{name}' does")), "{output}");
+        assert!(!output.contains("type argument"), "{output}");
     }
 }
 

@@ -4844,7 +4844,7 @@ a["i"]["z"] = 99
 print(a["i"]["z"])
 "#);
     assert!(
-        err.contains("cannot assign through a possibly-null value of type `{ \"z\": Int32 } | Null`; narrow it first"),
+        err.contains("cannot assign through a possibly-null value of type `Z | Null`; narrow it first"),
         "expected narrow-first diagnostic, got: {}",
         err
     );
@@ -9035,7 +9035,7 @@ val f = (a: { "in": { "balance": Int32 } }): Null =>
 f(h)
 print("${length(h["in"]["owner"])}")
 "#,
-        &["'f' writes a[\"in\"] as { \"balance\": Int32 }", "\"owner\": String"],
+        &["'f' writes a[\"in\"] as { \"balance\": Int32 }", "whose field is Acc"],
     );
 }
 
@@ -14063,6 +14063,275 @@ go()
         ]
     );
     run_asan_case(src, true, true);
+}
+
+const INLINE_RECURSIVE_PLACES: &str = r#"import { print } from "std/io"
+import { push } from "std/array"
+
+type D = { "n": Int32, "d": D | Null }
+type H = { "n": Int32, "f": { "d": D | Null } }
+type W = { "h": H }
+type F = { "d": D | Null }
+type N = { "n": Int32, "f": F }
+
+val mk = (): H => { "n": 2, "f": { "d": null } }
+val first = (xs: H[]): H => xs[0]
+
+val go = (): Null =>
+  val a = mk()
+  val x: H[] = [a]
+  a["n"] = 30
+  val b = mk()
+  val y: H[] = []
+  y.push(b)
+  b["n"] = 31
+  val c = mk()
+  val z: H[] = [mk()]
+  z[0] = c
+  c["n"] = 32
+  val d = mk()
+  val w: W = { "h": d }
+  d["n"] = 33
+  val e = mk()
+  val m: N = e
+  e["n"] = 34
+  val g = mk()
+  val got = first([g])
+  g["n"] = 35
+  print("${x[0]["n"]} ${y[0]["n"]} ${z[0]["n"]} ${w["h"]["n"]} ${m["n"]} ${got["n"]}")
+  return null
+go()
+"#;
+
+#[test]
+fn test_record_with_inline_recursive_field_is_shared_wherever_it_goes() {
+    assert_eq!(run(INLINE_RECURSIVE_PLACES), vec!["30 31 32 33 34 35"]);
+    run_asan_case(INLINE_RECURSIVE_PLACES, true, true);
+}
+
+const INLINE_MUTUAL: &str = r#"import { print } from "std/io"
+
+type A = { "n": Int32, "b": B | Null }
+type B = { "n": Int32, "a": A | Null }
+type HA = { "n": Int32, "f": { "a": A | Null, "b": B | Null } }
+type Later = { "n": Int32, "f": { "c": C | Null, "e": E | Null } }
+type E = { "n": Int32, "c": C | Null }
+type C = { "n": Int32, "e": E | Null }
+type Box<T> = { "v": T, "w": T }
+type HB = { "n": Int32, "f": { "b": Box<C> | Null } }
+type Leaf = { "leaf": Int32 }
+type Tree = Leaf | { "kids": Tree[] }
+type HT = { "n": Int32, "f": { "t": Tree | Null } }
+
+val go = (): Null =>
+  val a: HA = { "n": 1, "f": { "a": { "n": 2, "b": { "n": 3, "a": null } }, "b": null } }
+  val xa: HA[] = [a]
+  a["n"] = 10
+  val inner = xa[0]["f"]["a"]
+  if inner != null then
+    val bs: A[] = [inner]
+    inner["n"] = 20
+    print("${bs[0]["n"]}")
+  val l: Later = { "n": 1, "f": { "c": null, "e": null } }
+  val xl: Later[] = [l]
+  l["n"] = 11
+  val h: HB = { "n": 1, "f": { "b": { "v": { "n": 4, "e": null }, "w": { "n": 4, "e": null } } } }
+  val xh: HB[] = [h]
+  h["n"] = 12
+  val t: HT = { "n": 1, "f": { "t": { "kids": [{ "leaf": 5 }] } } }
+  val xt: HT[] = [t]
+  t["n"] = 13
+  print("${xa[0]["n"]} ${xl[0]["n"]} ${xh[0]["n"]} ${xt[0]["n"]}")
+  return null
+go()
+"#;
+
+const INLINE_MUTUAL_REVERSED: &str = r#"import { print } from "std/io"
+
+type Box<T> = { "v": T, "w": T }
+type HT = { "n": Int32, "f": { "t": Tree | Null } }
+type Tree = Leaf | { "kids": Tree[] }
+type Leaf = { "leaf": Int32 }
+type HB = { "n": Int32, "f": { "b": Box<C> | Null } }
+type C = { "n": Int32, "e": E | Null }
+type E = { "n": Int32, "c": C | Null }
+type Later = { "n": Int32, "f": { "c": C | Null, "e": E | Null } }
+type HA = { "n": Int32, "f": { "a": A | Null, "b": B | Null } }
+type B = { "n": Int32, "a": A | Null }
+type A = { "n": Int32, "b": B | Null }
+
+val go = (): Null =>
+  val a: HA = { "n": 1, "f": { "a": { "n": 2, "b": { "n": 3, "a": null } }, "b": null } }
+  val xa: HA[] = [a]
+  a["n"] = 10
+  val inner = xa[0]["f"]["a"]
+  if inner != null then
+    val bs: A[] = [inner]
+    inner["n"] = 20
+    print("${bs[0]["n"]}")
+  val l: Later = { "n": 1, "f": { "c": null, "e": null } }
+  val xl: Later[] = [l]
+  l["n"] = 11
+  val h: HB = { "n": 1, "f": { "b": { "v": { "n": 4, "e": null }, "w": { "n": 4, "e": null } } } }
+  val xh: HB[] = [h]
+  h["n"] = 12
+  val t: HT = { "n": 1, "f": { "t": { "kids": [{ "leaf": 5 }] } } }
+  val xt: HT[] = [t]
+  t["n"] = 13
+  print("${xa[0]["n"]} ${xl[0]["n"]} ${xh[0]["n"]} ${xt[0]["n"]}")
+  return null
+go()
+"#;
+
+#[test]
+fn test_mutually_recursive_records_are_shared_in_either_declaration_order() {
+    for src in [INLINE_MUTUAL, INLINE_MUTUAL_REVERSED] {
+        assert_eq!(run(src), vec!["20", "10 11 12 13"]);
+        run_asan_case(src, true, true);
+    }
+}
+
+const INLINE_IMPORTED_LIB: &str = r#"export type D = { "n": Int32, "d": D | Null }
+export type H = { "n": Int32, "f": { "d": D | Null } }
+export val mk = (): H => { "n": 2, "f": { "d": { "n": 1, "d": null } } }
+export val keep = (xs: H[], h: H): Null =>
+  xs[0] = h
+  return null
+"#;
+
+const INLINE_IMPORTED: &str = r#"import { print } from "std/io"
+import { push } from "std/array"
+import { mk, keep, H } from "./{LIB}"
+
+type W = { "h": H }
+val go = (): Null =>
+  val a = mk()
+  val x: H[] = [a]
+  a["n"] = 30
+  val b = mk()
+  val y: H[] = [mk()]
+  keep(y, b)
+  b["n"] = 31
+  val c = mk()
+  val w: W = { "h": c }
+  c["n"] = 32
+  print("${x[0]["n"]} ${y[0]["n"]} ${w["h"]["n"]}")
+  return null
+go()
+"#;
+
+#[test]
+fn test_imported_record_with_inline_recursive_field_is_shared_also_from_the_module_cache() {
+    if let Some(out) = run_asan_case_lib(INLINE_IMPORTED, Some(INLINE_IMPORTED_LIB), false, true) {
+        assert_eq!(out, vec!["30 31 32"]);
+    }
+    run_asan_case_lib(INLINE_IMPORTED, Some(INLINE_IMPORTED_LIB), true, true);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_cached_{}", TEST_COUNTER.fetch_add(1, Ordering::SeqCst)));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("lib.lin"), INLINE_IMPORTED_LIB).unwrap();
+    fs::write(dir.join("main.lin"), INLINE_IMPORTED.replace("{LIB}", "lib")).unwrap();
+    let bin = dir.join("main");
+    for _ in 0..2 {
+        let built = lin_cmd()
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let ran = Command::new(&bin).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "30 31 32");
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const SAME_AND_DIFFERENT_RECORD_TYPES: &str = r#"import { print } from "std/io"
+
+type User = { "n": Int32 }
+type Other = { "n": Int32 }
+type Small = { "n": Int32 }
+type Wide = { "n": Int32, "extra": Int32 }
+val byName = (u: User): Int32 => u["n"]
+val go = (): Null =>
+  val w: { "n": Int32 } = { "n": 1 }
+  val o: Other = { "n": 2 }
+  val us: User[] = [w, o]
+  w["n"] = 3
+  o["n"] = 4
+  print("${us[0]["n"]} ${us[1]["n"]} ${byName(o)}")
+  val wide: Wide = { "n": 5, "extra": 6 }
+  val cut: Small = wide
+  wide["n"] = 7
+  print("${cut["n"]} ${cut}")
+  return null
+go()
+"#;
+
+#[test]
+fn test_written_out_record_type_is_the_named_one_and_a_narrower_type_still_copies() {
+    assert_eq!(run(SAME_AND_DIFFERENT_RECORD_TYPES), vec!["3 4 4", r#"5 {"n": 5}"#]);
+}
+
+const FROM_JSON_INLINE_RECURSIVE: &str = r#"import { print } from "std/io"
+type A = { "n": Int32, "s": String, "b": B | Null }
+type B = { "t": String, "a": A | Null }
+type O = { "id": Int32, "in": { "x": A | Null, "y": { "z": B | Null } } }
+val o = O.fromJson({ "id": 1, "in": { "x": { "n": 1, "s": "text one", "b": { "t": "tee", "a": { "n": 2, "s": "text two", "b": null } } }, "y": { "z": { "t": "zed", "a": null } } } })
+if o is Error then print(o) else
+  print(o)
+  val x = o["in"]["x"]
+  if x != null then
+    x["n"] = 10
+    val b = x["b"]
+    if b != null then
+      b["t"] = "changed tee"
+      val a = b["a"]
+      if a != null then a["s"] = "changed two"
+  print(o)
+  val any: AnyVal = o
+  if any is O then print(any["in"]["y"])
+print(O.fromJson({ "id": 1, "in": { "x": { "n": "bad", "s": "q", "b": null }, "y": { "z": null } } }) is Error)
+print(O.fromJson({ "id": 1, "in": { "x": null, "y": { "z": { "t": "t", "a": { "n": 1, "s": 5, "b": null } } } } }) is Error)
+type P = { "n": Int32, "s": String, "b": Q | Null }
+type Q = { "t": String, "a": P | Null, "extra": Int32 }
+val p: P = { "n": 1, "s": "pp", "b": { "t": "qq", "a": null, "extra": 7 } }
+val h: { "x": A | Null } = { "x": { "n": 3, "s": "aa", "b": { "t": "bb", "a": null } } }
+print(p)
+print(h)
+"#;
+
+#[test]
+fn test_from_json_keeps_nested_recursive_data_under_inline_records() {
+    assert_eq!(
+        run(FROM_JSON_INLINE_RECURSIVE),
+        vec![
+            r#"{"id": 1, "in": {"x": {"n": 1, "s": "text one", "b": {"t": "tee", "a": {"n": 2, "s": "text two", "b": null}}}, "y": {"z": {"t": "zed", "a": null}}}}"#,
+            r#"{"id": 1, "in": {"x": {"n": 10, "s": "text one", "b": {"t": "changed tee", "a": {"n": 2, "s": "changed two", "b": null}}}, "y": {"z": {"t": "zed", "a": null}}}}"#,
+            r#"{"z": {"t": "zed", "a": null}}"#,
+            "true",
+            "true",
+            r#"{"n": 1, "s": "pp", "b": {"t": "qq", "a": null, "extra": 7}}"#,
+            r#"{"x": {"n": 3, "s": "aa", "b": {"t": "bb", "a": null}}}"#,
+        ]
+    );
+    run_asan_case(FROM_JSON_INLINE_RECURSIVE, true, true);
+}
+
+#[test]
+fn test_five_record_types_that_all_name_each_other_are_accepted() {
+    let names: Vec<String> = (0..5).map(|i| format!("T{i}")).collect();
+    let mut src = String::new();
+    for (i, name) in names.iter().enumerate() {
+        let fields: Vec<String> = names
+            .iter()
+            .enumerate()
+            .filter(|&(j, _)| j != i)
+            .map(|(j, other)| format!("\"f{j}\": {other} | Null"))
+            .collect();
+        src.push_str(&format!("type {name} = {{ \"n\": Int32, {} }}\n", fields.join(", ")));
+    }
+    let (ok, output) = check_source(&src);
+    assert!(ok, "{output}");
 }
 
 // #1254, #1257, #1261: a value stored through `AnyVal` has the declared type of the slot it goes into.
