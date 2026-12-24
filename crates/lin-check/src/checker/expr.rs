@@ -2063,6 +2063,9 @@ impl Checker {
         if let Some(r) = self.discard_tail_leaf(expr) {
             return r;
         }
+        if let Some(r) = self.infer_literal_tail(expr) {
+            return r;
+        }
         if self.in_tail_position && !Self::inherits_tail_position(expr) {
             self.in_tail_position = false;
             let r = self.infer_expr_dispatch(expr);
@@ -2830,7 +2833,7 @@ impl Checker {
     }
 
     /// Whether a value of `ty` has a record field of a literal type, at any depth up to 4.
-    fn holds_literal_field(&self, ty: &Type, depth: u32) -> bool {
+    pub(crate) fn holds_literal_field(&self, ty: &Type, depth: u32) -> bool {
         depth < 4
             && self.flat_union_members(ty).iter().any(|member| match self.resolve_named_body(member) {
                 Some(Type::Object { fields, .. }) => fields.values().any(|field| {

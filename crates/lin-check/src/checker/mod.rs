@@ -25,6 +25,7 @@ mod hints;
 pub(crate) use hints::is_typo;
 pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval_bind};
 mod intrinsics;
+mod literal_tails;
 mod pair_shape;
 mod ops;
 mod alias_written;
