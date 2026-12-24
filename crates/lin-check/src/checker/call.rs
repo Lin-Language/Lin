@@ -177,6 +177,8 @@ fn arg_satisfies_numeric_bound(arg_ty: &Type) -> bool {
     }
 }
 
+use super::expr::type_mentions_generic_tv;
+
 impl Checker {
     /// The record type shared by the values of a map literal whose values are all names of existing
     /// records of one type, so the literal can be typed as a map of that type.
@@ -1238,6 +1240,7 @@ impl Checker {
                 let mut narrower: std::collections::HashMap<u32, Type> = std::collections::HashMap::new();
                 let mut literals: Vec<(u32, usize)> = Vec::new();
                 let mut partially_typed: Vec<Option<TypedExpr>> = vec![None; args.len()];
+                let mut tested_args: Vec<(usize, Type)> = Vec::new();
                 let arg_shapes = match &shape_hint {
                     Some(shape) => {
                         let shaped = Self::shaped_type_params(ret, shape);
@@ -1585,7 +1588,19 @@ impl Checker {
                                 }
                             }
                         }
-                        if !defer_literal_sub && !defer_empty_array_sub && !defer_empty_object_map_sub && !defer_empty_generic_sub {
+                        // A sum variable an `is` test left a variant of, where something besides it can
+                        // ask for that variant: bound after the other arguments, which say which is taken.
+                        let tested = match (arg, orig_param_ty) {
+                            (Expr::Ident(name, _), Type::TypeVar(id))
+                                if (seeds.contains_key(id) || asks_by_argument(params, i, *id)) && !binds_by_literal(args, params, i) =>
+                            {
+                                self.tested_variant(name)
+                            }
+                            _ => None,
+                        };
+                        if let Some(variant) = tested {
+                            tested_args.push((i, variant));
+                        } else if !defer_literal_sub && !defer_empty_array_sub && !defer_empty_object_map_sub && !defer_empty_generic_sub {
                             // First arg establishes the canonical TypeVar binding; later args must not
                             // clobber it with an assignable (narrower) candidate (`push(out, item)`
                             // where `item` widens into `out`'s element type — see no_clobber doc).
@@ -1628,6 +1643,21 @@ impl Checker {
                                 }
                             }
                         }
+                    }
+                }
+                for (i, variant) in tested_args {
+                    let Some(whole) = partially_typed[i].as_ref().map(TypedExpr::ty) else { continue };
+                    let wanted = apply_type_subs(&params[i], &subs);
+                    let bound = !type_mentions_generic_tv(&wanted);
+                    if bound && self.arg_compatible(&whole, &wanted) {
+                        continue;
+                    }
+                    if bound && self.arg_compatible(&variant, &wanted) {
+                        let typed = self.check_proven(&args[i], variant.clone(), &variant)?;
+                        self.collect_and_save_subs_no_clobber(&params[i], &typed.ty(), &mut subs);
+                        partially_typed[i] = Some(typed);
+                    } else {
+                        self.collect_and_save_subs_no_clobber(&params[i], &whole, &mut subs);
                     }
                 }
                 // Re-check each deferred EMPTY array literal against the now-resolved `T[]` param so
@@ -3673,4 +3703,29 @@ pub(crate) fn collect_named_defs(
         }
         _ => {}
     }
+}
+
+/// Whether a parameter other than the `i`th holds `id` inside a container or record, where an argument
+/// fixes it: a bare `T` widens to take a wider argument, and a function parameter takes what it is given.
+fn asks_by_argument(params: &[Type], i: usize, id: u32) -> bool {
+    params.iter().enumerate().any(|(j, param)| {
+        if j == i || matches!(param, Type::TypeVar(_) | Type::Function { .. }) {
+            return false;
+        }
+        let mut ids = Vec::new();
+        super::collect_type_var_ids(param, &mut ids);
+        ids.contains(&id)
+    })
+}
+
+/// Whether an argument other than the `i`th is a literal that helps bind a type parameter.
+fn binds_by_literal(args: &[Expr], params: &[Type], i: usize) -> bool {
+    args.iter().zip(params).enumerate().any(|(j, (arg, param))| {
+        let literal = match arg {
+            Expr::Object(..) => true,
+            Expr::Array(elems, _, _) => !elems.is_empty(),
+            _ => false,
+        };
+        j != i && literal && type_mentions_generic_tv(param)
+    })
 }

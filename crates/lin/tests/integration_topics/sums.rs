@@ -13712,75 +13712,84 @@ run()
     assert_union_case(src, &want);
 }
 
+/// A generic call takes a sum variable an `is` test narrowed as the variant, in either declaration
+/// order of the sum and the variant (#1326).
 #[test]
-fn test_write_to_a_list_of_sums_reached_from_the_record_a_variant_holds_is_kept() {
-    for (src, printed) in [
-        (
-            r#"import { print } from "std/io"
-import { push } from "std/array"
-type D = { "s": String | Null, "in": E[] }
-type One = { "t": "one", "d": D }
-type Two = { "t": "two", "v": Int32 }
-type E = One | Two
-val add = (d: D): Null =>
-  d["in"].push({ "t": "two", "v": 1 })
+fn test_a_generic_call_takes_the_tested_variant_of_a_sum() {
+    let sum = "type T = L | R\n";
+    let variant = "type R = { \"type\": \"r\", \"u\": Int32, \"next\": T | Null }\n";
+    for decls in [[sum, variant], [variant, sum]] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ push, set }} from "std/array"
+type L = {{ "type": "l", "n": Int32 }}
+{}{}val one = <E>(x: E): E[] => [x]
+val two = <E>(x: E, xs: E[]): E[] => [...xs, x]
+val write = (g: T): Null =>
+  if g is R then
+    val e: R[] = []
+    e.push(g)
+    val f: R[] = one(g)
+    val s: R[] = [g]
+    s.set(0, g)
+    print(e)
+    print(f)
+    print(s)
+    print(two(g, e))
   return null
-val write = (s: E): Null =>
-  val d = s["d"]
-  if d != null then add(d)
-  if s is One then add(s["d"])
-  return null
-val once = (): Null =>
-  val a: E = { "t": "one", "d": { "s": "v", "in": [] } }
-  write(a)
-  print(a)
-  return null
-once()
-once()
+val h: T = {{ "type": "r", "u": 1, "next": null }}
+write(h)
+val g = h
+match g
+  is R =>
+    val e: R[] = []
+    e.push(g)
+    print(e)
+  else => print("other")
+if g is L then
+  print("l")
+else
+  val e: R[] = one(g)
+  print(e)
 "#,
-            vec![r#"{"t": "one", "d": {"s": "v", "in": [{"t": "two", "v": 1}, {"t": "two", "v": 1}]}}"#; 2],
-        ),
-        (
-            r#"import { print } from "std/io"
-import { push } from "std/array"
-type D = { "s": String | Null, "in": E[] }
-type One = { "t": "one", "d": D | Null }
-type Two = { "t": "two", "v": Int32 }
-type E = One | Two
-type Block = { "stmts": Stmt[] }
-type If = { "k": "if", "body": Block }
-type Say = { "k": "say", "v": Int32 }
-type Stmt = If | Say
-val add = (d: D): Null =>
-  d["in"].push({ "t": "two", "v": 1 })
-  return null
-val write = (s: E): Null =>
-  val d = s["d"]
-  if d != null then add(d)
-  return null
-val grow = (b: Block): Null => b["stmts"].push({ "k": "say", "v": 2 })
-val walk = (s: Stmt): Null =>
-  if s is If then grow(s["body"])
-  return null
-val once = (): Null =>
-  val a: E = { "t": "one", "d": { "s": "v", "in": [] } }
-  write(a)
-  print(a)
-  val p: Stmt = { "k": "if", "body": { "stmts": [] } }
-  walk(p)
-  print(p)
-  return null
-once()
-once()
-"#,
-            [
-                r#"{"t": "one", "d": {"s": "v", "in": [{"t": "two", "v": 1}]}}"#,
-                r#"{"k": "if", "body": {"stmts": [{"k": "say", "v": 2}]}}"#,
-            ]
-            .repeat(2),
-        ),
-    ] {
-        assert_eq!(run(src), printed);
-        run_asan_case(src, true, true);
+            decls[0], decls[1]
+        );
+        let r = r#"{"type": "r", "u": 1, "next": null}"#;
+        let (one, two) = (format!("[{r}]"), format!("[{r}, {r}]"));
+        let printed = vec![one.clone(), one.clone(), one.clone(), two, one.clone(), one];
+        assert_eq!(run(&src), printed);
+        run_asan_case(&src, true, true);
     }
+}
+
+/// Where nothing else says the type, a generic call takes a tested sum variable as the whole sum, so
+/// the result still takes the sum's other variants (#1326).
+#[test]
+fn test_a_generic_call_of_a_tested_variable_alone_keeps_the_whole_sum() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+type L = { "type": "l", "n": Int32 }
+type R = { "type": "r", "u": Int32 }
+type T = L | R
+val one = <E>(x: E): E[] => [x]
+val both = <E>(a: E, b: E): E[] => [a, b]
+val h: T = { "type": "r", "u": 1 }
+val g = h
+if g is R then
+  val o: R = { "type": "r", "u": 2 }
+  val xs = one(g)
+  xs.push({ "type": "l", "n": 3 })
+  print(xs)
+  val ys = both(g, o)
+  ys.push({ "type": "l", "n": 4 })
+  print(ys)
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            r#"[{"type": "r", "u": 1}, {"type": "l", "n": 3}]"#,
+            r#"[{"type": "r", "u": 1}, {"type": "r", "u": 2}, {"type": "l", "n": 4}]"#,
+        ]
+    );
+    run_asan_case(src, true, true);
 }

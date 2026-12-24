@@ -486,6 +486,8 @@ pub(crate) struct EffectIndex {
     functions: HashMap<Var, Effects>,
     /// Slots of containers the lowering makes and fills itself.
     hidden: HashSet<usize>,
+    /// The function parameters nothing reached through is kept or written.
+    read_only: HashSet<super::read_only::Param>,
 }
 
 /// The effects of one body in module `module`, without those of the functions it calls, and those calls.
@@ -503,6 +505,22 @@ fn walk_body(
     let mut walk = Walk { modules, paths, module, locals, effects: Effects::default(), calls: Vec::new() };
     walk.visit(body);
     (walk.effects, walk.calls)
+}
+
+/// The user functions a call of `slot` in `module` runs; none where that is not known.
+fn callees(modules: &[Module], paths: &HashMap<String, usize>, module: usize, slot: usize) -> Vec<Var> {
+    let m = &modules[module];
+    if let Some((path, name)) = m.imports.get(&slot) {
+        let found = paths.get(path).and_then(|&i| modules[i].exports.get(name).map(|slots| (i, slots)));
+        return match found {
+            Some((i, slots)) if slots.iter().all(|s| matches!(modules[i].values.get(s), Some(Some(_)))) => slots.iter().map(|s| (i, *s)).collect(),
+            _ => Vec::new(),
+        };
+    }
+    match m.values.get(&slot) {
+        Some(Some(_)) if !m.intrinsics.contains_key(&slot) && !m.spec_origins.get(&slot).is_some_and(|p| p.starts_with("std/")) => vec![(module, slot)],
+        _ => Vec::new(),
+    }
 }
 
 impl EffectIndex {
@@ -545,7 +563,20 @@ impl EffectIndex {
                 }
             }
         }
-        EffectIndex { modules, paths, functions, hidden: HashSet::new() }
+        let defined: Vec<(Var, &TypedExpr)> = bodies.iter().enumerate().flat_map(|(i, b)| b.iter().map(move |(slot, body)| ((i, *slot), *body))).collect();
+        let read_only = super::read_only::read_only_params(&defined, &|module, slot| callees(&modules, &paths, module, slot));
+        EffectIndex { modules, paths, functions, hidden: HashSet::new(), read_only }
+    }
+
+    /// Whether every function `func` can name, in the module being lowered, only reads its argument
+    /// `index`.
+    pub(crate) fn only_reads(&self, func: &TypedExpr, index: usize) -> bool {
+        let TypedExpr::LocalGet { slot, .. } = func else { return false };
+        if self.modules.is_empty() {
+            return false;
+        }
+        let targets = callees(&self.modules, &self.paths, 0, *slot);
+        !targets.is_empty() && targets.iter().all(|(m, s)| self.read_only.contains(&(*m, *s, index)))
     }
 
     /// Leave reads and writes of the container in `slot`, which nothing else can reach, out of the
