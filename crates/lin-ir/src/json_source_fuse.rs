@@ -249,6 +249,7 @@ fn find_held(func: &LinFunction, parse: (usize, usize), tree: Temp) -> Option<He
                 if let Instruction::HasPattern { pattern, .. } = instr {
                     names.extend(pattern.required_fields.iter().cloned());
                     names.extend(pattern.str_fields.iter().map(|(name, _)| name.clone()));
+                    names.extend(pattern.string_fields.iter().cloned());
                 }
             } else if matches!(instr, Instruction::Phi { .. }) {
                 return None;

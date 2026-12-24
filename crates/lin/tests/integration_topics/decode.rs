@@ -764,7 +764,7 @@ type Named = { "type": String, "message": Int32 }
 
 val early = (p: String): String =>
   val data = readJson(p)
-  if data is Error then return "bad ${toJson(data)}"
+  if data is Error then return "bad ${data["message"]} ${toJson(data)}"
   return toString(C.fromJson(data))
 
 val body = (s: String): String =>
@@ -775,7 +775,7 @@ val body = (s: String): String =>
 val matched = (s: String): String =>
   val data = parseBody({ "body": s })
   return match data
-    is Error => "bad ${toJson(data)}"
+    is Error => "bad ${data["message"]} ${toJson(data)}"
     else => toString(C.fromJson(data))
 
 val scalars = (s: String): String =>
