@@ -6278,3 +6278,464 @@ fn test_calls_through_a_function_value_take_the_typed_entry_for_boxed_and_pointe
         assert!(ir_function(&ir, caller).contains("%ir_typed("), "{caller} has no typed call");
     }
 }
+
+/// A closure inside a closure shares the `var` with the function that made it: the cell is passed on as
+/// a cell, whatever it holds and however long each closure lives.
+#[test]
+fn test_a_var_captured_through_nested_closures_is_shared() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map } from "std/iter"
+
+type R = { "n": Int32 }
+type Circle = { "type": "circle", "r": Int32 }
+type Square = { "type": "square", "side": Int32 }
+type Shape = Circle | Square
+
+val size = (s: Shape): Int32 => if s is Circle then s["r"] else s["side"]
+
+val numbers = (p: Int32): Null =>
+  var v: Int32 = p
+  val w: Int32 = p + 1
+  val direct = (): Null =>
+    v = v + 1
+    print("number ${v} ${w}")
+  val outer = (): (() => Null) =>
+    return (): Null =>
+      v = v + 10
+      print("number nested ${v} ${w}")
+  val nested = outer()
+  direct()
+  nested()
+  v = v + 100
+  nested()
+  print("number after ${v}")
+
+val booleans = (p: Boolean): Null =>
+  var v: Boolean = p
+  val w: Boolean = !p
+  val outer = (): (() => Null) =>
+    return (): Null =>
+      v = !v
+      print("boolean nested ${v} ${w}")
+  val nested = outer()
+  nested()
+  print("boolean after ${v}")
+  v = p
+  nested()
+
+val strings = (p: String): Null =>
+  var v: String = "${p}-var"
+  val w: String = "${p}-val"
+  val outer = (): (() => Null) =>
+    return (): Null =>
+      print("string nested ${v} ${w}")
+      v = "${v}!"
+  val nested = outer()
+  nested()
+  print("string after ${v}")
+  v = "${p}-again"
+  nested()
+  print("string after ${v}")
+
+val records = (p: Int32): Null =>
+  var v: R = { "n": p }
+  val w: R = { "n": p + 1 }
+  val outer = (): (() => Null) =>
+    return (): Null =>
+      print("record nested ${v["n"]} ${w["n"]}")
+      v = { "n": v["n"] + 10 }
+  val nested = outer()
+  nested()
+  print("record after ${v["n"]}")
+  v = w
+  nested()
+  print("record after ${toString(v)} ${toString(w)}")
+
+val maps = (p: Int32): Null =>
+  var v: { String: R } = { "a": { "n": p } }
+  val w: { String: R } = { "a": { "n": p + 1 } }
+  val outer = (): (() => Null) =>
+    return (): Null =>
+      print("map nested ${toString(v)} ${toString(w)}")
+      v = { "a": { "n": p + 10 } }
+  val nested = outer()
+  nested()
+  print("map after ${toString(v)}")
+  v = w
+  nested()
+  print("map after ${toString(v)}")
+
+val sums = (p: Int32): Null =>
+  var v: Shape = { "type": "circle", "r": p }
+  val w: Shape = { "type": "square", "side": p + 1 }
+  val outer = (): (() => Null) =>
+    return (): Null =>
+      print("sum nested ${size(v)} ${size(w)}")
+      v = { "type": "square", "side": size(v) + 10 }
+  val nested = outer()
+  nested()
+  print("sum after ${size(v)}")
+  v = w
+  nested()
+  print("sum after ${toString(v)}")
+
+val unions = (p: String): Null =>
+  var v: String | Int32 = "${p}-var"
+  val w: String | Int32 = 7
+  val outer = (): (() => Null) =>
+    return (): Null =>
+      print("union nested ${toString(v)} ${toString(w)}")
+      v = if v is String then 3 else "${p}-back"
+  val nested = outer()
+  nested()
+  print("union after ${toString(v)}")
+  v = w
+  nested()
+  print("union after ${toString(v)}")
+
+val lists = (p: Int32): Null =>
+  var v: Int32[] = [p]
+  val w: String[] = ["w${p}"]
+  val outer = (): (() => Null) =>
+    return (): Null =>
+      print("list nested ${toString(v)} ${toString(w)}")
+      v = [p, p]
+  val nested = outer()
+  nested()
+  print("list after ${toString(v)}")
+  v = [p + 1]
+  nested()
+  print("list after ${toString(v)}")
+
+val functions = (p: Int32): Null =>
+  var v: (Int32) => Int32 = (x: Int32): Int32 => x + p
+  val w: (Int32) => Int32 = (x: Int32): Int32 => x * p
+  val outer = (): (() => Null) =>
+    return (): Null =>
+      print("function nested ${v(1)} ${w(2)}")
+      v = (x: Int32): Int32 => x - p
+  val nested = outer()
+  nested()
+  print("function after ${v(1)}")
+  v = w
+  nested()
+  print("function after ${v(1)}")
+
+val deeper = (p: String): Null =>
+  var v: String = p
+  val one = (): (() => (() => Null)) =>
+    return (): (() => Null) =>
+      return (): Null =>
+        v = "${v}+"
+        print("deeper ${v}")
+  val g = one()()
+  g()
+  g()
+  print("deeper after ${v}")
+
+val escaping = (p: String): (() => String) =>
+  var v: String = p
+  val mk = (): (() => String) =>
+    return (): String =>
+      v = "${v}."
+      return v
+  return mk()
+
+type Holder = { "f": () => Null }
+var saved: (() => Null)[] = []
+
+val later = (f: () => Null): Null =>
+  f()
+  f()
+
+val make = (p: String): (() => Null)[] =>
+  var s: String = "${p}-s"
+  var r: R = { "n": 1 }
+  var xs: String[] = [p]
+  var m: Shape = { "type": "circle", "r": 2 }
+  var u: String | Int32 = "${p}-u"
+  val outer = (): (() => (() => Null)[]) =>
+    return (): (() => Null)[] =>
+      val write = (): Null =>
+        s = "${s}!"
+        r = { "n": r["n"] + 1 }
+        xs = [xs[0], s]
+        m = { "type": "square", "side": size(m) + 1 }
+        u = if u is String then 4 else "${p}-back"
+      val read = (): Null => print("${s} ${r["n"]} ${toString(xs)} ${size(m)} ${toString(u)}")
+      return [write, read]
+  return outer()()
+
+val pair = (p: String): Null =>
+  var s: String = p
+  val mk = (): (() => (() => Null)) =>
+    return (): (() => Null) =>
+      return (): Null =>
+        s = "${s}~"
+        print("pair ${s}")
+  val first = mk()()
+  first()
+  val second = mk()()
+  second()
+
+val stored = (p: String): Null =>
+  val fs = make(p)
+  val h: Holder = { "f": fs[0] }
+  val byName: { String: () => Null } = { "read": fs[1] }
+  saved = [fs[0], fs[1]]
+  h["f"]()
+  val read = byName["read"]
+  if read != null then read()
+  later(fs[0])
+  fs[1]()
+
+val looped = (p: String): Null =>
+  var total: String = p
+  val mk = (): (() => Null)[] =>
+    return range(0, 3).map(i =>
+      return (): Null =>
+        total = "${total}${i}")
+  mk().for(f => f())
+  print("looped ${total}")
+
+val three = (p: String): (() => (() => (() => String))) =>
+  var s: String = p
+  return (): (() => (() => String)) =>
+    return (): (() => String) =>
+      return (): String =>
+        s = "${s}^"
+        return s
+
+val inLoop = (p: Int32): Null =>
+  var fs: (() => Null)[] = []
+  range(0, 3).for(i =>
+    var s: String = "loop${p}-${i}"
+    val mk = (): (() => Null) =>
+      return (): Null =>
+        s = "${s}'"
+        print(s)
+    fs = [mk(), mk()])
+  fs.for(f => f())
+
+range(0, 3).for(i =>
+  numbers(i)
+  booleans(i == 0)
+  strings("s${i}")
+  records(i)
+  maps(i)
+  sums(i)
+  unions("u${i}")
+  lists(i)
+  functions(i + 2)
+  deeper("d${i}")
+  val g = escaping("e${i}")
+  print("${g()} ${g()}")
+  pair("p${i}")
+  stored("h${i}")
+  looped("l${i}")
+  val t = three("t${i}")()()
+  print("${t()} ${t()}")
+  inLoop(i))
+saved.for(f => f())
+"##;
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, [
+            r#"number 1 1"#,
+            r#"number nested 11 1"#,
+            r#"number nested 121 1"#,
+            r#"number after 121"#,
+            r#"boolean nested false false"#,
+            r#"boolean after false"#,
+            r#"boolean nested false false"#,
+            r#"string nested s0-var s0-val"#,
+            r#"string after s0-var!"#,
+            r#"string nested s0-again s0-val"#,
+            r#"string after s0-again!"#,
+            r#"record nested 0 1"#,
+            r#"record after 10"#,
+            r#"record nested 1 1"#,
+            r#"record after {"n": 11} {"n": 1}"#,
+            r#"map nested {"a": {"n": 0}} {"a": {"n": 1}}"#,
+            r#"map after {"a": {"n": 10}}"#,
+            r#"map nested {"a": {"n": 1}} {"a": {"n": 1}}"#,
+            r#"map after {"a": {"n": 10}}"#,
+            r#"sum nested 0 1"#,
+            r#"sum after 10"#,
+            r#"sum nested 1 1"#,
+            r#"sum after {"type": "square", "side": 11}"#,
+            r#"union nested u0-var 7"#,
+            r#"union after 3"#,
+            r#"union nested 7 7"#,
+            r#"union after u0-back"#,
+            r#"list nested [0] ["w0"]"#,
+            r#"list after [0, 0]"#,
+            r#"list nested [1] ["w0"]"#,
+            r#"list after [0, 0]"#,
+            r#"function nested 3 4"#,
+            r#"function after -1"#,
+            r#"function nested 2 4"#,
+            r#"function after -1"#,
+            r#"deeper d0+"#,
+            r#"deeper d0++"#,
+            r#"deeper after d0++"#,
+            r#"e0. e0.."#,
+            r#"pair p0~"#,
+            r#"pair p0~~"#,
+            r#"h0-s! 2 ["h0", "h0-s!"] 3 4"#,
+            r#"h0-s!!! 4 ["h0", "h0-s!!!"] 5 4"#,
+            r#"looped l0012"#,
+            r#"t0^ t0^^"#,
+            r#"loop0-2'"#,
+            r#"loop0-2''"#,
+            r#"number 2 2"#,
+            r#"number nested 12 2"#,
+            r#"number nested 122 2"#,
+            r#"number after 122"#,
+            r#"boolean nested true true"#,
+            r#"boolean after true"#,
+            r#"boolean nested true true"#,
+            r#"string nested s1-var s1-val"#,
+            r#"string after s1-var!"#,
+            r#"string nested s1-again s1-val"#,
+            r#"string after s1-again!"#,
+            r#"record nested 1 2"#,
+            r#"record after 11"#,
+            r#"record nested 2 2"#,
+            r#"record after {"n": 12} {"n": 2}"#,
+            r#"map nested {"a": {"n": 1}} {"a": {"n": 2}}"#,
+            r#"map after {"a": {"n": 11}}"#,
+            r#"map nested {"a": {"n": 2}} {"a": {"n": 2}}"#,
+            r#"map after {"a": {"n": 11}}"#,
+            r#"sum nested 1 2"#,
+            r#"sum after 11"#,
+            r#"sum nested 2 2"#,
+            r#"sum after {"type": "square", "side": 12}"#,
+            r#"union nested u1-var 7"#,
+            r#"union after 3"#,
+            r#"union nested 7 7"#,
+            r#"union after u1-back"#,
+            r#"list nested [1] ["w1"]"#,
+            r#"list after [1, 1]"#,
+            r#"list nested [2] ["w1"]"#,
+            r#"list after [1, 1]"#,
+            r#"function nested 4 6"#,
+            r#"function after -2"#,
+            r#"function nested 3 6"#,
+            r#"function after -2"#,
+            r#"deeper d1+"#,
+            r#"deeper d1++"#,
+            r#"deeper after d1++"#,
+            r#"e1. e1.."#,
+            r#"pair p1~"#,
+            r#"pair p1~~"#,
+            r#"h1-s! 2 ["h1", "h1-s!"] 3 4"#,
+            r#"h1-s!!! 4 ["h1", "h1-s!!!"] 5 4"#,
+            r#"looped l1012"#,
+            r#"t1^ t1^^"#,
+            r#"loop1-2'"#,
+            r#"loop1-2''"#,
+            r#"number 3 3"#,
+            r#"number nested 13 3"#,
+            r#"number nested 123 3"#,
+            r#"number after 123"#,
+            r#"boolean nested true true"#,
+            r#"boolean after true"#,
+            r#"boolean nested true true"#,
+            r#"string nested s2-var s2-val"#,
+            r#"string after s2-var!"#,
+            r#"string nested s2-again s2-val"#,
+            r#"string after s2-again!"#,
+            r#"record nested 2 3"#,
+            r#"record after 12"#,
+            r#"record nested 3 3"#,
+            r#"record after {"n": 13} {"n": 3}"#,
+            r#"map nested {"a": {"n": 2}} {"a": {"n": 3}}"#,
+            r#"map after {"a": {"n": 12}}"#,
+            r#"map nested {"a": {"n": 3}} {"a": {"n": 3}}"#,
+            r#"map after {"a": {"n": 12}}"#,
+            r#"sum nested 2 3"#,
+            r#"sum after 12"#,
+            r#"sum nested 3 3"#,
+            r#"sum after {"type": "square", "side": 13}"#,
+            r#"union nested u2-var 7"#,
+            r#"union after 3"#,
+            r#"union nested 7 7"#,
+            r#"union after u2-back"#,
+            r#"list nested [2] ["w2"]"#,
+            r#"list after [2, 2]"#,
+            r#"list nested [3] ["w2"]"#,
+            r#"list after [2, 2]"#,
+            r#"function nested 5 8"#,
+            r#"function after -3"#,
+            r#"function nested 4 8"#,
+            r#"function after -3"#,
+            r#"deeper d2+"#,
+            r#"deeper d2++"#,
+            r#"deeper after d2++"#,
+            r#"e2. e2.."#,
+            r#"pair p2~"#,
+            r#"pair p2~~"#,
+            r#"h2-s! 2 ["h2", "h2-s!"] 3 4"#,
+            r#"h2-s!!! 4 ["h2", "h2-s!!!"] 5 4"#,
+            r#"looped l2012"#,
+            r#"t2^ t2^^"#,
+            r#"loop2-2'"#,
+            r#"loop2-2''"#,
+            r#"h2-s!!!! 5 ["h2", "h2-s!!!!"] 6 h2-back"#,
+        ]);
+    }
+}
+
+#[test]
+fn test_a_nested_closure_over_vars_and_a_record_value_runs() {
+    let src = r##"import { print } from "std/io"
+type R = { "n": Int32 }
+val main = (): Null =>
+  var q: R = { "n": 2 }
+  val rs: R[] = [{ "n": 3 }]
+  var c: Int32 = 0
+  val o = { "go": (k: Int32): Null => print("go") }
+  val mk = (t: R): ((Int32) => Null) =>
+    return (k: Int32): Null =>
+      c = c + k
+      rs[0] = q
+      return null
+  val g = mk(q)
+  print("done")
+  return null
+main()
+"##;
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, ["done"]);
+    }
+}
+
+#[test]
+fn test_a_fault_releases_the_cells_of_nested_closures() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+import { range, for } from "std/iter"
+
+val work = (i: Int32): Int32 =>
+  var s: String = "s${i}"
+  var xs: String[] = [s]
+  val mk = (): (() => (() => Null)) =>
+    return (): (() => Null) =>
+      return (): Null =>
+        s = "${s}!"
+        xs = [s, s]
+        print("${s} ${xs[i]}")
+  val g = mk()()
+  g()
+  return 0
+
+range(0, 3).for(i =>
+  val r = async(() => work(i)).await()
+  print(if r is Error then "fault" else toString(r)))
+"##;
+    if let Some(out) = run_asan_case_full_env(src, None, true, true, true, &[("LIN_UNWIND_PADS", "1")]) {
+        assert_eq!(out, ["s0! s0!", "0", "s1! s1!", "0", "fault"]);
+    }
+}

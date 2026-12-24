@@ -207,7 +207,8 @@ fn held_elsewhere(e: &TypedExpr) -> bool {
 /// A union with two or more members besides `Null` names no one record type, so annotating it does not
 /// ask for a copy.
 pub fn is_choice(t: &Type) -> bool {
-    matches!(unfolded(&non_null(t)), Type::Union(_)) && !Type::sum_type_eligible(&unfolded(t))
+    let t = unfolded(&non_null(t));
+    matches!(t, Type::Union(_)) && !Type::sum_type_eligible(&t)
 }
 
 /// Whether a value of type `from` handed to a slot of type `to` is the same value there (`false`) or

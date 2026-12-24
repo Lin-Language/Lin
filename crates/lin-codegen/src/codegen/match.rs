@@ -244,8 +244,7 @@ impl<'ctx> Codegen<'ctx> {
         let null_pred = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
         self.builder.position_at_end(nn_bb);
-        let map = self.sumnode_materialize_to_map(p.into(), sum_ty, llvm_fn);
-        let boxed = self.box_map_of(map);
+        let boxed = self.box_sumnode_retained(p.into());
         let nn_pred = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_bb);
         self.builder.position_at_end(merge_bb);
@@ -557,6 +556,27 @@ impl<'ctx> Codegen<'ctx> {
         }
         if !val.is_pointer_value() {
             return val;
+        }
+        // → a sealed variant record or `null` (the other variants narrowed away).
+        if let Some(tf) = Self::nullable_sealed_record_type(to_ty).cloned() {
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let null_bb = self.context.append_basic_block(llvm_fn, "sum_nr_null");
+            let nn_bb = self.context.append_basic_block(llvm_fn, "sum_nr_nn");
+            let merge_bb = self.context.append_basic_block(llvm_fn, "sum_nr_merge");
+            let i64_ty = self.context.i64_type();
+            let address = self.builder.ptr_to_int(val.into_pointer_value(), i64_ty, "sum_nr_p2i");
+            let is_null = self.builder.int_compare(IntPredicate::EQ, address, i64_ty.const_zero(), "sum_nr_isnull");
+            self.builder.conditional_branch(is_null, null_bb, nn_bb);
+            self.builder.position_at_end(null_bb);
+            self.builder.unconditional_branch(merge_bb);
+            self.builder.position_at_end(nn_bb);
+            let rec = self.sumnode_project_to_sealed(val, &sum_ty, &tf);
+            let rec_bb = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(merge_bb);
+            self.builder.position_at_end(merge_bb);
+            let phi = self.builder.phi(ptr_ty, "sum_nr");
+            phi.add_incoming(&[(&ptr_ty.const_null(), null_bb), (&rec, rec_bb)]);
+            return phi.as_basic_value();
         }
         // → an unsealed object / map (narrowed non-null): a fresh materialized map.
         if !Self::is_union_type(to_ty) && !matches!(to_ty, Type::TypeVar(_))
@@ -1009,10 +1029,10 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(retain_fn, &[boxed.into()], "");
             return boxed;
         }
-        let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
         if Self::is_union_type(to_ty) || matches!(to_ty, Type::TypeVar(_)) {
-            return self.box_map_of(obj);
+            return self.box_sumnode_retained(val);
         }
+        let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
         return obj;
     }
 

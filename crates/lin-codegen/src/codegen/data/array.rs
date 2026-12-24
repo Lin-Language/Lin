@@ -1,3 +1,4 @@
+use inkwell::values::BasicValue;
 use super::super::builder_ext::BuilderExt;
 use inkwell::types::BasicType;
 use inkwell::values::BasicValueEnum;
@@ -58,6 +59,14 @@ impl<'ctx> Codegen<'ctx> {
     /// address does not escape and LLVM can keep it in registers.
     pub(crate) fn drop_stack_elem(&mut self, slot: inkwell::values::PointerValue<'ctx>) {
         let i64_ty = self.context.i64_type();
+        // A join of boxed values holds a null pointer for `Null`.
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let held_bb = self.context.append_basic_block(llvm_fn, "elem_held");
+        let done_bb = self.context.append_basic_block(llvm_fn, "elem_done");
+        let word = self.builder.ptr_to_int(slot, i64_ty, "elem_p2i");
+        let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, word, i64_ty.const_zero(), "elem_null");
+        self.builder.conditional_branch(is_null, done_bb, held_bb);
+        self.builder.position_at_end(held_bb);
         let tag = self.builder.load(i64_ty, slot, "elem_tag_w");
         let payload_p = unsafe { self.builder.gep(i64_ty, slot, &[i64_ty.const_int(1, false)], "elem_payload_p") };
         let payload = self.builder.load(i64_ty, payload_p, "elem_payload_w");
@@ -66,9 +75,7 @@ impl<'ctx> Codegen<'ctx> {
         let tag_byte = self.builder.int_truncate(tag.into_int_value(), self.context.i8_type(), "elem_tag_b");
         let scalar_max = self.context.i8_type().const_int(TAG_FLOAT64 as u64, false);
         let heap = self.builder.int_compare(inkwell::IntPredicate::UGT, tag_byte, scalar_max, "elem_heap");
-        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let drop_bb = self.context.append_basic_block(llvm_fn, "elem_drop");
-        let done_bb = self.context.append_basic_block(llvm_fn, "elem_done");
         self.builder.conditional_branch(heap, drop_bb, done_bb);
         self.builder.position_at_end(drop_bb);
         self.builder.call(drop_fn, &[tag.into(), payload.into()], "");
@@ -350,8 +357,13 @@ impl<'ctx> Codegen<'ctx> {
         let data_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(24, false)], "slot_data_pp") };
         let data = self.builder.load(ptr_ty, data_pp, "slot_data");
         self.tbaa_tag_hdr(data);
+        // A list with a slot to read has a buffer, so the slot is never the null that stands for a
+        // `Null` box; knowing it, LLVM can move the read of the slot out of a loop.
+        if let Some(load) = data.as_instruction_value() {
+            let _ = load.set_metadata(self.context.metadata_node(&[]), self.context.get_kind_id("nonnull"));
+        }
         let off = self.builder.int_mul(idx, i64_ty.const_int(16, false), "slot_off");
-        unsafe { self.builder.gep(i8_ty, data.into_pointer_value(), &[off], "slot") }.into()
+        unsafe { self.builder.in_bounds_gep(i8_ty, data.into_pointer_value(), &[off], "slot") }.into()
     }
 
     /// Load a scalar element from a flat unboxed array.
@@ -565,6 +577,7 @@ impl<'ctx> Codegen<'ctx> {
             // would deref the box header as the inner handle.
             Type::TypeVar(_) | Type::Union(_) | Type::Promise(_) | Type::Shared(_) | Type::Stream(_) | Type::Opaque(..) =>
                 self.push_tagged_val(arr, val, val_ty),
+            Type::Named(_) => self.push_tagged_val(arr, val, val_ty),
             _ => {
                 let tag_val = Self::type_tag(val_ty);
                 let tag = i8_ty.const_int(tag_val as u64, false);

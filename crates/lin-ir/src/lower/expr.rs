@@ -275,6 +275,32 @@ pub(crate) fn try_lower_sum_disc_read(
     Some(result_dst)
 }
 
+/// Whether some value a `field` slot holds, other than `null`, could be a `result`.
+fn shares_a_shape(result: &Type, field: &Type) -> bool {
+    fn holds(result: &Type, value: &Type) -> bool {
+        match (result, value) {
+            (Type::Union(members), _) => members.iter().any(|m| holds(m, value)),
+            (Type::Map { value: held, .. }, Type::Object { fields, .. }) => {
+                fields.values().all(|f| holds(held, f))
+            }
+            (_, Type::Union(members)) => members.iter().any(|m| holds(result, m)),
+            (Type::Object { fields: want, .. }, Type::Object { fields, .. }) => {
+                want.len() == fields.len()
+                    && want.iter().all(|(k, w)| fields.get(k).is_some_and(|f| holds(w, f)))
+            }
+            (Type::Array(want), Type::Array(element)) => holds(want, element),
+            _ => value.may_overlap(result) || (value.is_numeric() && result.is_numeric()),
+        }
+    }
+    match field {
+        Type::Union(members) => {
+            let mut values = members.iter().filter(|m| !matches!(m, Type::Null)).peekable();
+            values.peek().is_none() || values.any(|m| holds(result, m))
+        }
+        _ => holds(result, field),
+    }
+}
+
 /// PERFORMANCE.md § Nullable record fields in sums (issue #87 stage 3): read `object["name"]` straight off a `*SumNode` receiver that the
 /// borrowed narrowed-slot fast path does not serve — an un-narrowed sum or `S | Null` value (a
 /// param, a call result, a map read), a sub-union-narrowed local, or a narrowed top-level `val`
@@ -454,7 +480,13 @@ pub(crate) fn try_lower_sum_field_read(
             obj_ty: fobj_ty,
             result_ty: fty.clone(),
         });
-        let out = if borrowed {
+        let out = if !shares_a_shape(result_type, &fty) {
+            // Narrowing leaves the receiver typed as the sum, so this arm may be one it ruled out,
+            // with no conversion between the two types: go through the dynamic form.
+            let any = Type::TypeVar(u32::MAX);
+            let boxed = coerce_to_slot_type(v, &fty, &any, builder);
+            coerce_to_slot_type(boxed, &any, result_type, builder)
+        } else if borrowed {
             coerce_to_slot_type(v, &fty, result_type, builder)
         } else if packed_ptr(&fty) && !type_repr_differs(&fty, result_type) {
             // The same pointer in the result: take the arm's own reference.
@@ -1881,7 +1913,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             lower_match(scrutinee, arms, result_type, builder, ctx)
         }
 
-        TypedExpr::Block { stmts, expr, .. } => {
+        TypedExpr::Block { stmts, expr, ty, span } => {
+            if let Some(branched) = branch_before_field_read(stmts, expr, ty, *span) {
+                return lower_expr(&branched, builder, ctx);
+            }
             let outer_slots = builder.slots.clone();
             let cells_before = builder.created_cells.len();
             let block_start = builder.current_block;
@@ -3342,6 +3377,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 Type::Object { .. } if Type::sealed_fields(&obj_ty).is_none() => {
                     crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty)
                 }
+                // A container known only at run time holds boxes, whatever it turns out to be.
+                Type::TypeVar(_) | Type::Union(_) if !crate::repr::sum_type_eligible(&obj_ty) && !is_nullable_sum(&obj_ty) => {
+                    crate::repr::sum_type_eligible(&val_ty) || is_nullable_sum(&val_ty)
+                }
                 _ => false,
             };
             let orig_val = (val_temp, val_ty.clone());
@@ -3572,6 +3611,66 @@ fn stmt_binders(stmt: &TypedStmt) -> Vec<usize> {
     }
 }
 
+/// `{ val t = r["f"]; if t != null then t else d }` (which `??` desugars to), where `r` is a record
+/// that may be absent and `f` is never Null, asks only whether `r` is there. Rewritten to
+/// `{ val t = r; if t != null then t["f"] else d }`, it reads the field at its own type instead of
+/// joining it with `Null` in a box first.
+fn branch_before_field_read(stmts: &[TypedStmt], expr: &TypedExpr, ty: &Type, span: lin_common::Span) -> Option<TypedExpr> {
+    let [TypedStmt::Val { slot, value: TypedExpr::Index { object, key, .. }, .. }] = stmts else { return None };
+    let TypedExpr::If { cond, then_br, else_br, result_type, .. } = expr else { return None };
+    let TypedExpr::BinaryOp { left, op: BinOp::NotEq, right, .. } = cond.as_ref() else { return None };
+    let tests_slot = matches!(left.as_ref(), TypedExpr::LocalGet { slot: s, .. } if s == slot)
+        && matches!(right.as_ref(), TypedExpr::NullLit(_));
+    let yields_slot = matches!(then_br.as_ref(), TypedExpr::LocalGet { slot: s, .. } if s == slot);
+    if !tests_slot || !yields_slot || !is_raw_nullable_ptr_expr(object) {
+        return None;
+    }
+    let TypedExpr::StringLit(name, _, _) = key.as_ref() else { return None };
+    let object_ty = object.ty();
+    let fields = crate::repr::nullable_sealed_record(&object_ty)?;
+    let field_ty = fields.get(name.as_str())?.clone();
+    // Only a type that says outright it has no Null: a union, an alias or a type variable might.
+    let never_null = field_ty.is_numeric()
+        || matches!(
+            field_ty,
+            Type::Bool | Type::Str | Type::StrLit(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::Object { .. }
+        );
+    if !never_null {
+        return None;
+    }
+    let mut mentioned = std::collections::HashSet::new();
+    expr_mentions(else_br, &mut mentioned);
+    if mentioned.contains(slot) {
+        return None;
+    }
+    let Type::Union(members) = &object_ty else { return None };
+    let record_ty = members.iter().find(|m| !matches!(m, Type::Null))?.clone();
+    let get = |ty: Type| Box::new(TypedExpr::LocalGet { slot: *slot, ty, span });
+    Some(TypedExpr::Block {
+        stmts: vec![TypedStmt::Val { slot: *slot, value: (**object).clone(), ty: object_ty.clone(), name: None, annotated: false, span }],
+        expr: Box::new(TypedExpr::If {
+            cond: Box::new(TypedExpr::BinaryOp {
+                left: get(object_ty.clone()),
+                op: BinOp::NotEq,
+                right: Box::new(TypedExpr::NullLit(span)),
+                result_type: Type::Bool,
+                span,
+            }),
+            then_br: Box::new(TypedExpr::Index {
+                object: get(record_ty),
+                key: key.clone(),
+                result_type: field_ty,
+                span,
+            }),
+            else_br: else_br.clone(),
+            result_type: result_type.clone(),
+            span,
+        }),
+        ty: ty.clone(),
+        span,
+    })
+}
+
 /// Every slot of the enclosing block that `expr` reads, assigns or captures.
 fn expr_mentions(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
     match expr {
@@ -3730,6 +3829,15 @@ fn lower_block_with_groups(
 fn differently_typed_record_field(object: &TypedExpr, field: &str, result_type: &Type) -> Option<Type> {
     let obj_ty = object.ty();
     let stored = Type::sealed_fields(&obj_ty)?.get(field)?.clone();
+    // A raw sum node read as a boxed value is boxed: a new box, which the conversion owns.
+    if crate::repr::sum_type_eligible(&stored)
+        && !stored.is_sealed_tagged_field()
+        && matches!(result_type, Type::TypeVar(_) | Type::Union(_))
+        && !crate::repr::sum_type_eligible(result_type)
+        && !is_nullable_sum(result_type)
+    {
+        return Some(stored);
+    }
     let (from, to) = match (&stored, result_type) {
         (Type::Array(from), Type::Array(to)) => (from.as_ref(), to.as_ref()),
         (from, to) => (from, to),
@@ -3815,9 +3923,22 @@ fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
 /// object, or a record of another layout, is read as a map.
 fn slot_takes_record(slot: Option<&Type>, vty: &Type) -> bool {
     !slot.is_some_and(|s| match (crate::repr::sealed_fields(s), crate::repr::sealed_fields(vty)) {
-        (Some(a), Some(b)) => !Type::same_layout(a, b),
+        (Some(a), Some(b)) => a.len() != b.len() || !a.iter().all(|(k, t)| b.get(k).is_some_and(|u| stored(t).layout_eq(&stored(u)))),
         _ => matches!(s, Type::Object { .. }),
     })
+}
+
+/// `ty` as it is stored: a literal type, at any depth of a record, is held as its base type.
+fn stored(ty: &Type) -> Type {
+    match ty {
+        Type::StrLit(_) => Type::Str,
+        Type::Object { fields, sealed, name } => Type::Object {
+            fields: fields.iter().map(|(k, t)| (k.clone(), stored(t))).collect(),
+            sealed: *sealed,
+            name: name.clone(),
+        },
+        _ => ty.int_lit_storage().unwrap_or_else(|| ty.clone()),
+    }
 }
 
 /// The value a boxed object or map slot stores for `t`. A sealed record is boxed by pointer (`TAG_RECORD`) when

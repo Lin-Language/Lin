@@ -143,7 +143,7 @@ unsafe fn variant_named_desc(node: *const u8) -> *const u8 {
 
 /// The discriminant key and the current variant's discriminant value (both immortal strings), from
 /// the variant table.
-unsafe fn discriminant_of(node: *const u8) -> Option<(*mut crate::string::LinString, *mut crate::string::LinString)> {
+pub(crate) unsafe fn discriminant_of(node: *const u8) -> Option<(*mut crate::string::LinString, *mut crate::string::LinString)> {
     let desc = desc_of(node);
     if desc.is_null() {
         return None;
@@ -215,6 +215,11 @@ unsafe fn projector_of(node: *const u8) -> Option<unsafe extern "C-unwind" fn(*m
     }
 }
 
+/// Whether `node` is of the sum type `projector` builds.
+pub(crate) unsafe fn is_projected_by(node: *const u8, projector: *const u8) -> bool {
+    projector_of(node).is_some_and(|f| f as usize == projector as usize)
+}
+
 /// Write a field that has no in-place slot writer (the discriminant, a sum-typed child, a field the
 /// variant table does not describe) by rebuilding the node: materialise it to a map, set the key,
 /// project the map back to a node, and move the result over `node`. A write that leaves the value
@@ -250,6 +255,10 @@ unsafe fn set_field_by_rebuild(node: *mut u8, key: *const crate::string::LinStri
     });
     std::ptr::copy_nonoverlapping(rebuilt.add(8), node.add(8), size.max(SUMNODE_HEADER) - 8);
     dealloc(rebuilt, node_layout(size));
+}
+
+unsafe fn string_bytes<'a>(s: *const crate::string::LinString) -> &'a [u8] {
+    std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize)
 }
 
 #[cold]
@@ -291,6 +300,21 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
                     crate::sealed::immut_violation(&format!("sum node (variant `{disc}`, field `{}`)", String::from_utf8_lossy(key_bytes)));
                 }
             }
+        }
+    }
+    // A node's variant never changes: a name narrowed to it goes on reading it. A sum with no
+    // payload in any variant has nothing to read, so there the discriminant is an ordinary field.
+    let has_payload = *((node as *const u32).add(1)) as usize > SUMNODE_HEADER;
+    if let Some((dk, dv)) = discriminant_of(node) {
+        if has_payload && string_bytes(dk) == key_bytes {
+            let same = !val.is_null() && *val == crate::tagged::TAG_STR && {
+                let held = (*(val as *const crate::tagged::TaggedVal)).payload as *const crate::string::LinString;
+                string_bytes(held) == string_bytes(dv)
+            };
+            if !same {
+                sumnode_write_fault(key_bytes);
+            }
+            return;
         }
     }
     let nd = variant_named_desc(node);

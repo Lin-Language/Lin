@@ -47,6 +47,24 @@ fn supports(ty: &Type, read: Read<'_>) -> bool {
     }
 }
 
+/// Whether a value of type `ty` can be written at `key` as it stands.
+fn takes(ty: &Type, key: &TypedExpr, value: &Type) -> bool {
+    let fits = |slot: &Type| {
+        *slot == DYNAMIC || (*value != DYNAMIC && lin_check::compat::is_compatible(value, slot))
+    };
+    match ty {
+        Type::Array(element) => !is_string(&key.ty()) && fits(element),
+        Type::FixedArray(elements) => !is_string(&key.ty()) && elements.iter().all(fits),
+        Type::Map { key: held, value: slot, .. } => is_string(held) == is_string(&key.ty()) && fits(slot),
+        Type::Object { fields, .. } => match key {
+            TypedExpr::StringLit(name, ..) => fields.get(name).is_some_and(fits),
+            _ => false,
+        },
+        Type::TypeVar(_) | Type::Named(_) => true,
+        _ => false,
+    }
+}
+
 fn is_string(ty: &Type) -> bool {
     match ty {
         Type::Str | Type::StrLit(_) => true,
@@ -164,9 +182,28 @@ pub(crate) fn make_reads_dynamic(expr: &mut TypedExpr, subs: &HashMap<u32, Type>
             let key = subst_type(&key.ty(), subs);
             box_unsupported(object, Read::Key(&key), subs);
         }
-        TypedExpr::IndexSet { object, key, obj_ty, .. } => {
-            let key = subst_type(&key.ty(), subs);
-            if box_unsupported(object, Read::Key(&key), subs) {
+        TypedExpr::IndexSet { object, key, value, obj_ty, .. } => {
+            let value = subst_type(&value.ty(), subs);
+            let boxed = match (&object.ty(), key.as_ref()) {
+                // A write into a `T` is checked as one into an `AnyVal`, and reaches the value
+                // itself where `T` is a union.
+                (Type::TypeVar(id), key) if *id != u32::MAX => {
+                    let from = object.ty();
+                    if takes(&subst_type(&from, subs), key, &value) {
+                        false
+                    } else {
+                        let span = object.span();
+                        let inner = std::mem::replace(object.as_mut(), TypedExpr::NullLit(span));
+                        **object = TypedExpr::Coerce { expr: Box::new(inner), from, to: DYNAMIC, span };
+                        true
+                    }
+                }
+                _ => {
+                    let key = subst_type(&key.ty(), subs);
+                    box_unsupported(object, Read::Key(&key), subs)
+                }
+            };
+            if boxed {
                 *obj_ty = DYNAMIC;
             }
         }

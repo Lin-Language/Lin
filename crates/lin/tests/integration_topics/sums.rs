@@ -11651,10 +11651,10 @@ fn test_sum_array_push_keeps_one_node_shared_by_every_holder() {
     assert_eq!(
         expected,
         vec![
-            r#"a1 a1 "#,
-            r#"a1"#,
-            r#"a1 a1 bx2 "#,
-            r#"bx2"#,
+            r#"a42 a42 "#,
+            r#"a42"#,
+            r#"a42 a42 byy2 "#,
+            r#"byy2"#,
         ]
     );
     assert_eq!(run_rc_exact(&src), expected);
@@ -13140,3 +13140,425 @@ fn test_an_annotation_of_the_narrowed_type_does_not_ask_for_a_copy() {
     assert_eq!(run(&shared).join("\n"), "{\"t\": \"q\", \"z\": 4}");
 }
 
+const JOINED_UNION_VALUES: &str = r##"import { print } from "std/io"
+import { range, for, map, reduce, filter, while, find } from "std/iter"
+import { length, push, at } from "std/array"
+import { toString, join } from "std/string"
+import { async, await } from "std/async"
+
+val xs: String[] = range(0, 8).map(i => "s${i}")
+val keep = (s: String | Null): String | Null => s
+val show = (s: String | Null): String => if s == null then "-" else s
+
+val carried = (n: Int32): String =>
+  var cur: String | Null = null
+  var out = ""
+  range(0, n).for(i =>
+    val prev = cur
+    cur = if i % 3 == 0 then null else "c${i}"
+    out = "${out}${show(prev)}>${show(cur)};")
+  return "${out}${show(cur)}"
+
+val carriedBefore = (n: Int32): String =>
+  var cur: String | Null = null
+  var out = ""
+  range(0, n).for(i =>
+    val next: String | Null = if i % 2 == 0 then "n${i}" else null
+    out = "${out}${show(cur)},"
+    cur = next)
+  return out
+
+val last = (n: Int32): String | Null =>
+  var best: String | Null = null
+  range(0, n).for(i =>
+    best = if i % 2 == 0 then xs[i % 8] else best)
+  return best
+
+val kept = (n: Int32): String =>
+  val into: (String | Null)[] = []
+  val objs: { "s": String | Null }[] = []
+  range(0, n).for(i =>
+    val v: String | Null = if i % 2 == 0 then "k${i}" else null
+    into.push(v)
+    val w: String | Null = if i % 2 == 0 then "o${i}" else null
+    objs.push({ "s": w })
+  )
+  return "${into.map(show).join("|")} ${objs.map(o => show(o["s"])).join("|")}"
+
+val closures = (n: Int32): String =>
+  val fs: (() => String)[] = []
+  range(0, n).for(i =>
+    val v: String | Null = if i % 2 == 0 then "f${i}" else null
+    fs.push(() => show(v)))
+  return fs.map(f => f()).join("|")
+
+val scalars = (i: Int32): String =>
+  val a: Int32 | String = if i % 2 == 0 then 0 - i else "x${i}"
+  val b: Boolean | Null = if i % 3 == 0 then null else i % 3 == 1
+  val c: Float64 | String = if i % 2 == 0 then 1.5 else "y"
+  val d: Int64 | Null = if i % 2 == 0 then 9000000000 else null
+  val e: Int32[] | Null = if i % 2 == 0 then [i, i] else null
+  val f: { String: Int32 } | Null = if i % 2 == 0 then { "k": i } else null
+  return "${a} ${b} ${c} ${d} ${e} ${f}"
+
+val asyncs = (i: Int32): String =>
+  val v: String | Null = if i % 2 == 0 then "a${i}" else null
+  val p = async(() => "${show(v)}!")
+  val got = await(p)
+  return "${got}${show(v)}"
+
+val chainq = (i: Int32): String =>
+  val v: String | Null = if i % 2 == 0 then xs.at(i) else "odd"
+  val w: String | Null = if i % 3 == 0 then v else null
+  val z = w ?? v ?? "none"
+  return "${z} ${show(keep(v))} ${show(w)}"
+
+var held: String | Null = null
+val hold = (s: String | Null): Null =>
+  held = s
+  return null
+val stored = (n: Int32): String =>
+  var out = ""
+  range(0, n).for(i =>
+    val v: String | Null = if i % 2 == 0 then "h${i}" else held
+    hold(v)
+    val w: String | Null = if i % 3 == 0 then "w${i}" else null
+    out = "${out}${show(held)}/${show(w)};")
+  return out
+print(stored(7))
+print(carried(7))
+print(carriedBefore(6))
+print(show(last(7)))
+print(show(last(0)))
+print(kept(5))
+print(closures(5))
+range(0, 4).for(i => print(scalars(i)))
+range(0, 4).for(i => print(asyncs(i)))
+range(0, 12).for(i => print(chainq(i)))
+print(show(xs.find(s => s == "s5")))
+print(show(xs.find(s => s == "zz")))
+var t = 0
+range(0, 100000).for(i =>
+  t = (t + length(carried(5)) + length(carriedBefore(5)) + length(show(last(5)))) % 1000)
+print("${t}")
+"##;
+
+/// Values boxed into a join are held on the stack only while nothing can read an earlier one from the
+/// same slot: loop-carried, stored, captured, returned and async uses answer as heap boxes did.
+#[test]
+fn test_joined_union_values() {
+    if let Some(out) = run_asan_case_full(JOINED_UNION_VALUES, None, true, true, true) {
+        assert_eq!(out, [
+            "h0/w0;h0/-;h2/-;h2/w3;h4/-;h4/-;h6/w6;",
+            "->-;->c1;c1>c2;c2>-;->c4;c4>c5;c5>-;-",
+            "-,n0,-,n2,-,n4,",
+            "s6",
+            "-",
+            "k0|-|k2|-|k4 o0|-|o2|-|o4",
+            "f0|-|f2|-|f4",
+            "0 null 1.5 9000000000 [0, 0] {\"k\": 0}",
+            "x1 true y null null null",
+            "-2 false 1.5 9000000000 [2, 2] {\"k\": 2}",
+            "x3 null y null null null",
+            "a0!a0",
+            "-!-",
+            "a2!a2",
+            "-!-",
+            "s0 s0 s0",
+            "odd odd -",
+            "s2 s2 -",
+            "odd odd odd",
+            "s4 s4 -",
+            "odd odd -",
+            "s6 s6 s6",
+            "odd odd -",
+            "none - -",
+            "odd odd odd",
+            "none - -",
+            "odd odd -",
+            "s5",
+            "-",
+            "0",
+        ]);
+    }
+}
+
+#[test]
+fn test_joined_union_value_read_in_place_does_not_allocate() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { length } from "std/array"
+val f = (s: String, c: Boolean): Int32 =>
+  val v: String | Null = if c then s else null
+  return if v == null then 0 else length(v)
+print("${f("ab", true)}")
+"#,
+    );
+    let body = ir_function(&ir, "f");
+    assert!(!body.contains("lin_box_str"), "the joined value is boxed on the heap:\n{body}");
+}
+
+#[test]
+fn test_a_narrowed_read_of_a_field_the_other_variant_holds_as_another_type() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type P = { "t": "p", "g": String }
+type Q = { "t": "q", "g": Int32 }
+val f = (u: P | Q): Null =>
+  if !(u is Q) then
+    return null
+  print("q")
+  val g: Int32 = u["g"]
+  print(toString(g))
+  return null
+val h = (u: P | Q): Null =>
+  if !(u is P) then
+    return null
+  print("p")
+  print(u["g"])
+  return null
+f({ "t": "q", "g": 7 })
+f({ "t": "p", "g": "s" })
+h({ "t": "q", "g": 7 })
+h({ "t": "p", "g": "s" })
+"#);
+    assert_eq!(out, ["q", "7", "p", "s"]);
+}
+
+#[test]
+fn test_a_narrowed_read_whose_type_no_other_variant_field_converts_to() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type S = { "t": "s", "f": Int32, "k": S[] }
+type F = { "h": Boolean }
+type Q = { "t": "q", "f": F }
+val chained = (u: S | Q): Null =>
+  if u is Q then
+    val h: Boolean = u["f"]["h"]
+    print(toString(h))
+  return null
+type P = { "t": "p", "g": F | Null }
+type M = { "t": "m", "g": { String: Int32 } }
+val mapped = (u: P | M): Null =>
+  if u is M then
+    val g: { String: Int32 } = u["g"]
+    print(toString(g))
+  return null
+chained({ "t": "q", "f": { "h": true } })
+chained({ "t": "s", "f": 1, "k": [] })
+mapped({ "t": "m", "g": { "z": 1 } })
+mapped({ "t": "p", "g": { "h": false } })
+mapped({ "t": "p", "g": null })
+"#);
+    assert_eq!(out, ["true", "{\"z\": 1}"]);
+}
+
+#[test]
+fn test_a_nested_read_after_narrowing_past_a_variant_with_another_record_in_the_field() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type N1 = { "t": "p", "g": { "h": Int32 } | Null }
+type N3 = { "t": "q", "g": { "f": Int32 } }
+val f = (u: N1 | N3): Null =>
+  if u is N3 then
+    print(toString(u["g"]["f"]))
+  return null
+f({ "t": "q", "g": { "f": 7 } })
+f({ "t": "p", "g": null })
+f({ "t": "p", "g": { "h": 1 } })
+"#);
+    assert_eq!(out, ["7"]);
+}
+
+#[test]
+fn test_recursive_reads_of_a_sum_narrowed_by_early_returns() {
+    let out = run(r#"import { print } from "std/io"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "left": Tree | Null, "right": Tree | Null }
+type Tree = Leaf | Node
+val count = (t: Tree | Null): Int32 =>
+  if t is Node then
+    return 100 + count(t["left"]) + count(t["right"])
+  if t is Leaf then
+    return t["n"]
+  return 1
+val tree = (d: Int32): Tree | Null =>
+  if d == 0 then null
+  else if d % 2 == 0 then { "type": "leaf", "n": d }
+  else { "type": "node", "left": tree(d - 1), "right": tree(d - 2 + d % 2) }
+print("${count(tree(3))}")
+"#);
+    assert_eq!(out, ["104"]);
+}
+
+#[test]
+fn test_a_nullable_sum_narrowed_to_one_variant_or_null() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "left": Tree | Null, "right": Tree | Null }
+type Tree = Leaf | Node
+val value = (l: Leaf | Null): Int32 => if l is Leaf then l["n"] else 1
+val passed = (t: Tree | Null): Int32 =>
+  if t is Node then
+    return 100
+  return value(t)
+val bound = (t: Tree | Null): Null =>
+  if t is Node then
+    return null
+  val w: Leaf | Null = t
+  print(toString(w))
+  return null
+val leaf: Tree | Null = { "type": "leaf", "n": 4 }
+val nothing: Tree | Null = null
+print(toString(passed(leaf)))
+print(toString(passed(nothing)))
+bound(leaf)
+bound(nothing)
+"#);
+    assert_eq!(out, ["4", "1", "{\"type\": \"leaf\", \"n\": 4}", "null"]);
+}
+
+#[test]
+fn test_nested_type_tests_on_a_nullable_recursive_sum() {
+    let out = run(r#"import { print } from "std/io"
+type Q = { "t": "q" }
+type N = { "t": "p", "k": UN | Null, "n": Int32 }
+type UN = N | Q
+val see = (x: UN | Null): String =>
+  if x != null && x is N then
+    val k = x["k"]
+    if k != null && k is N then
+      return "${x["n"]}/${k["n"]}"
+    return "${x["n"]}"
+  return "-"
+val a: N = { "t": "p", "k": null, "n": 5 }
+val b: N = { "t": "p", "k": a, "n": 7 }
+print(see(b))
+print(see(a))
+print(see(null))
+"#);
+    assert_eq!(out, ["7/5", "5", "-"]);
+}
+
+#[test]
+fn test_variant_tests_in_either_order_after_early_returns() {
+    let program = |first: &str, extra: &str, rest: &str| {
+        let leaf = "  if t is Leaf then\n    return t[\"n\"]\n";
+        let node = "  if t is Node then\n    return 100 + f(t[\"left\"])\n";
+        let (a, b) = if first == "Leaf" { (leaf, node) } else { (node, leaf) };
+        format!(
+            r#"import {{ print }} from "std/io"
+type Leaf = {{ "type": "leaf", "n": Int32 }}
+type Node = {{ "type": "node", "left": Tree | {extra} }}
+type Tree = Leaf | Node
+val f = (t: Tree | {extra}): Int32 =>
+{a}{b}  return 1
+print("${{f({{ "type": "node", "left": {{ "type": "leaf", "n": 3 }} }})}}")
+print("${{f({rest})}}")
+"#
+        )
+    };
+    for first in ["Leaf", "Node"] {
+        assert_eq!(run(&program(first, "Null", "null")), ["103", "1"], "{first} first");
+        assert_eq!(run(&program(first, "Int32", "9")), ["103", "1"], "{first} first, Int32");
+    }
+}
+
+const SHARED_NODE: &str = r##"import { print } from "std/io"
+type Lit = { "k": "lit", "v": Int32 }
+type Neg = { "k": "neg", "of": E }
+type E = Lit | Neg
+val bump = (x: E | Int32): Null =>
+  if x is Lit then x["v"] = x["v"] + 1
+  return null
+val poke = (x: AnyVal, k: String, v: AnyVal): Null =>
+  x[k] = v
+  return null
+val e: E = { "k": "lit", "v": 1 }
+"##;
+
+#[test]
+fn test_a_sum_held_in_a_wider_union_is_the_same_node() {
+    let src = format!(
+        r##"{SHARED_NODE}bump(e)
+print(e)
+poke(e, "v", 100)
+print(e)
+val views: AnyVal[] = [e]
+val wide: (E | Null)[] = [e]
+if e is Lit then e["v"] = 7
+print(views)
+print(wide)
+print(e == {{ "k": "lit", "v": 7 }})
+val outer: E = {{ "k": "neg", "of": e }}
+val any: AnyVal = outer
+any["of"]["v"] = 8
+print(outer)
+"##
+    );
+    let want = vec![
+        r#"{"k": "lit", "v": 2}"#,
+        r#"{"k": "lit", "v": 100}"#,
+        r#"[{"k": "lit", "v": 7}]"#,
+        r#"[{"k": "lit", "v": 7}]"#,
+        "true",
+        r#"{"k": "neg", "of": {"k": "lit", "v": 8}}"#,
+    ];
+    assert_eq!(run(&src), want);
+    assert_eq!(run_rc_exact(&src), want);
+}
+
+#[test]
+fn test_a_write_through_a_wider_view_cannot_leave_the_variant() {
+    for (key, value) in [
+        ("v", r#""text""#),
+        ("v", "null"),
+        ("v", "3000000000"),
+        ("v", "2.5"),
+        ("k", r#""neg""#),
+        ("k", r#""zz""#),
+        ("zz", "1"),
+    ] {
+        let out = run_failing_binary(&format!("{SHARED_NODE}poke(e, \"{key}\", {value})\nprint(e)\n"));
+        assert!(out.contains("rror"), "{key} = {value}: {out}");
+    }
+}
+
+#[test]
+fn test_the_tag_of_a_payloadless_sum_may_only_change_to_another_of_its_tags() {
+    const SETUP: &str = r##"import { print } from "std/io"
+type P = { "k": "p" }
+type Q = { "k": "q" }
+type PQ = P | Q
+val a: PQ = { "k": "p" }
+val x: AnyVal = a
+"##;
+    let out = run(&format!("{SETUP}x[\"k\"] = \"q\"\nprint(a)\n"));
+    assert_eq!(out, [r#"{"k": "q"}"#]);
+    for value in [r#""zz""#, "5", "null"] {
+        for write in [format!("x[\"k\"] = {value}"), format!("if x is P then x[\"k\"] = {value}")] {
+            let out = run_failing_binary(&format!("{SETUP}{write}\nprint(a)\n"));
+            assert!(out.contains("Type error"), "{write}: {out}");
+        }
+    }
+}
+
+#[test]
+fn test_a_sum_converted_to_another_sum_may_not_be_written() {
+    let out = run_failing_binary(
+        r##"type A = { "t": "a", "n": Int32 }
+type N = { "t": "n", "of": S }
+type B = { "t": "b", "n": Int32 }
+type S = A | N | B
+type Sub = A | B
+val bump = (s: Sub): Null =>
+  if s is A then s["n"] = 100
+  return null
+val a: S = { "t": "a", "n": 1 }
+val x: AnyVal = a
+if x is Sub then bump(x)
+"##,
+    );
+    assert!(out.contains("copied"), "{out}");
+}

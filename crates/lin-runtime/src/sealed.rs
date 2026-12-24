@@ -895,12 +895,18 @@ pub(crate) unsafe fn pack_named_field(dst: *mut u8, nkind: u32, nested: *const u
             use crate::tagged::{TAG_SUMNODE, TAG_RECORD};
             let node: *mut u8 = if tv.is_null() || tag == TAG_NULL {
                 std::ptr::null_mut()
-            } else if tag == TAG_SUMNODE {
+            } else if tag == TAG_SUMNODE
+                && (nested.is_null() || crate::sumnode::is_projected_by(payload as *const u8, nested))
+            {
                 crate::memory::lin_rc_retain(payload as *mut u32);
                 payload as *mut u8
-            } else if (tag == TAG_MAP || tag == TAG_RECORD) && !nested.is_null() {
+            } else if matches!(tag, TAG_MAP | TAG_RECORD | TAG_SUMNODE) && !nested.is_null() {
                 let proj: unsafe extern "C-unwind" fn(*mut crate::map::LinMap) -> *mut u8 = std::mem::transmute(nested);
-                let map = crate::map::lin_union_force_to_map(tv as *const u8);
+                let map = if tag == TAG_SUMNODE {
+                    crate::sumnode::lin_sumnode_materialize(payload as *mut u8) as *mut crate::map::LinMap
+                } else {
+                    crate::map::lin_union_force_to_map(tv as *const u8)
+                };
                 let n = proj(map);
                 crate::map::lin_map_release(map);
                 n
@@ -2037,13 +2043,6 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
         crate::fault::runtime_fault(&m);
     };
     let slot = sealed.add(offset as usize);
-    if nkind == lin_common::tags::NKIND_SUMNODE {
-        // A sum-typed field is projected by a per-type generated function the runtime cannot reach.
-        let mut m = String::from("Runtime error: the sum-typed record field `");
-        m.push_str(&String::from_utf8_lossy(key_bytes));
-        m.push_str("` cannot be written through a runtime key or an `AnyVal` value; assign it through the record's own type");
-        crate::fault::runtime_fault(&m);
-    }
     let null = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
     let given = if val.is_null() { &null } else { &*(val as *const crate::tagged::TaggedVal) };
     let converted = match crate::shape::conform_field(nkind, nested, given) {
@@ -2053,6 +2052,12 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
         }
     };
     let val = converted.as_ref().map_or(val, |c| &c.0 as *const crate::tagged::TaggedVal as *const u8);
+    if nkind == lin_common::tags::NKIND_SUMNODE && given.tag == crate::tagged::TAG_NULL {
+        let mut m = String::from("Runtime error: cannot write null to the sum-typed record field `");
+        m.push_str(&String::from_utf8_lossy(key_bytes));
+        m.push('`');
+        crate::fault::runtime_fault(&m);
+    }
     if nkind == NKIND_TAGGED {
         lin_tagged_slot_set(slot, val);
         return;
@@ -2070,8 +2075,17 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
             let p = *(slot as *const *mut u8);
             if !p.is_null() { lin_sealed_release_self(p) }
         }
-        // scalars hold nothing; a tagged slot was handled above; a sum field cannot be written by key
-        Some(NKind::Int32 | NKind::Int64 | NKind::UInt64 | NKind::Float64 | NKind::Float32 | NKind::Bool | NKind::UInt32 | NKind::UInt16 | NKind::UInt8 | NKind::Int16 | NKind::Int8 | NKind::SumNode | NKind::Tagged) | None => {}
+        Some(NKind::SumNode) => {
+            let p = *(slot as *const *mut u8);
+            if !p.is_null() { crate::sumnode::lin_sumnode_release_self(p) }
+            // A node built by the pack is new to the record.
+            #[cfg(feature = "shared-rc")]
+            if crate::frozen::is_shared_rc(crate::string::rc_peek(sealed as *const u32)) {
+                crate::frozen::immortalize_stored(crate::tagged::TAG_SUMNODE, scratch);
+            }
+        }
+        // scalars hold nothing; a tagged slot was handled above
+        Some(NKind::Int32 | NKind::Int64 | NKind::UInt64 | NKind::Float64 | NKind::Float32 | NKind::Bool | NKind::UInt32 | NKind::UInt16 | NKind::UInt8 | NKind::Int16 | NKind::Int8 | NKind::Tagged) | None => {}
     }
     std::ptr::copy_nonoverlapping(new_row, slot, size as usize);
 }

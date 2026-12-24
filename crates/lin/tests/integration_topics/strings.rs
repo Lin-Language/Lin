@@ -1790,3 +1790,55 @@ print(toString(opt.indexOf(nul)))
         ]
     );
 }
+
+#[test]
+fn at_reads_the_same_character_at_every_index_of_every_string() {
+    let repeated = "ab".repeat(40);
+    let mixed = format!("{repeated}é");
+    let built: String = (0..6).map(|i| format!("a{i}")).collect();
+    let strings = ["", "a", "abc xyz", "héllo wörld", "a€b😀c", &built, &repeated, &mixed];
+    let source = format!(
+        r#"
+import {{ print }} from "std/io"
+import {{ range, map, for }} from "std/iter"
+import {{ join, at, lengthBytes, repeat }} from "std/string"
+import {{ push }} from "std/array"
+val show = (s: String): Null =>
+  val n = s.lengthBytes()
+  val parts: String[] = []
+  val counts: {{ String: Int32 }} = {{}}
+  range(0, 2).for(pass => range(-n - 2, n + 2).for(i =>
+    val c = s.at(i)
+    parts.push("<${{c}}>")
+    counts[c] = (counts[c] ?? 0) + (if c == "a" then 100 else 1)
+  ))
+  print("${{parts.join("")}} ${{counts[""] ?? 0}} ${{counts["a"] ?? 0}}")
+  return null
+show("")
+show("a")
+show("abc xyz")
+show("héllo wörld")
+show("a€b😀c")
+show(range(0, 6).map(i => "a${{i}}").join(""))
+show("ab".repeat(40))
+show("${{"ab".repeat(40)}}é")
+"#
+    );
+    let expected: Vec<String> = strings
+        .iter()
+        .map(|s| {
+            let chars: Vec<char> = s.chars().collect();
+            let (len, n) = (chars.len() as i64, s.len() as i64);
+            let at = |i: i64| {
+                let i = if i < 0 { i + len } else { i };
+                usize::try_from(i).ok().and_then(|i| chars.get(i)).map(|c| c.to_string()).unwrap_or_default()
+            };
+            let read: Vec<String> = (0..2).flat_map(|_| -n - 2..n + 2).map(at).collect();
+            let parts: String = read.iter().map(|c| format!("<{c}>")).collect();
+            let empty = read.iter().filter(|c| c.is_empty()).count();
+            let a = 100 * read.iter().filter(|c| *c == "a").count();
+            format!("{parts} {empty} {a}")
+        })
+        .collect();
+    assert_eq!(run(&source), expected);
+}

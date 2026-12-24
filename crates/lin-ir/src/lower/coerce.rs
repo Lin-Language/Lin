@@ -1334,6 +1334,16 @@ pub(crate) fn box_sum_for_slot(t: Temp, builder: &mut FuncBuilder) -> Temp {
     dst
 }
 
+/// The record a raw nullable record of type `from` holds, when `to` is a record laid out otherwise.
+pub(crate) fn narrowed_record_member(from: &Type, to: &Type) -> Option<Type> {
+    let fields = Type::nullable_record_fields(from)?;
+    let other = match to {
+        Type::Named(name) => Type::named_record_fields(name)?,
+        _ => Type::sealed_fields(to)?.clone(),
+    };
+    (!Type::same_layout(&fields, &other)).then(|| Type::sealed_object(fields))
+}
+
 /// Coerce a value temp to a slot's declared type when their runtime representations
 /// differ (box concrete → union, or unbox union → concrete). Returns the (possibly new)
 /// temp; a no-op when representations match.

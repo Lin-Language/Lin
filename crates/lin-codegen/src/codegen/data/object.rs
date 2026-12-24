@@ -507,7 +507,7 @@ impl<'ctx> Codegen<'ctx> {
         global.set_constant(true);
         // Build the materializer fn-ptr (it positions the builder elsewhere; the descriptor is a const
         // global so insertion point does not matter, but the materializer must exist).
-        let matfn = self.get_or_build_sumnode_materializer(sum_ty, false);
+        let matfn = self.get_or_build_sumnode_materializer(sum_ty, true);
         let matfn_ptr = matfn.as_global_value().as_pointer_value();
         // Per-variant payload field tables (a sealed NamedDesc whose offsets are the node's own
         // payload offsets), read by the runtime to get / set a payload field by name. A variant whose
@@ -758,7 +758,9 @@ impl<'ctx> Codegen<'ctx> {
         // restride, `to_map`, nullable-record project) already returns a fresh +1.
         let coerce_borrowed = repr_change
             && matches!(lin_ir::conv_convert(val_ty, fld_ty), Some(p) if p.result == lin_ir::Ownership::Borrowed);
-        let owned = (how.owned || repr_change) && !coerce_borrowed;
+        // A change of type that left the pointer alone made nothing new to own.
+        let converted = repr_change && stored != val;
+        let owned = (how.owned || converted) && !coerce_borrowed;
         if !owned && stored.is_pointer_value() {
             self.emit_rc_retain_inline(stored.into_pointer_value());
         }
@@ -1820,6 +1822,16 @@ impl<'ctx> Codegen<'ctx> {
                         return (v, fty.clone(), true);
                     }
                 }
+                // A nullable record is held as a raw pointer, which a union slot cannot take as it is.
+                if Self::is_union_type(fty)
+                    && Self::field_slot(fty).is_tagged()
+                    && !Self::field_slot(&src_fty).is_tagged()
+                    && Self::nullable_sealed_record_type(&src_fty).is_some()
+                {
+                    let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
+                    let boxed = self.box_value_repr(raw, &src_fty, true);
+                    return (boxed, fty.clone(), true);
+                }
                 let v = self.sealed_field_get(*obj, k, src_fields, fty);
                 self.note_tagged_target_shell(src_fields, k, fty, v, shells);
                 (v, fty.clone(), false)
@@ -2655,7 +2667,7 @@ impl<'ctx> Codegen<'ctx> {
     /// The borrowed `*SumNode` in the recursive child slot `field` of a node holding the variant
     /// with `variant_payload`. Variants lay their fields out independently, so the offset is that
     /// variant's own.
-    fn sumnode_child_load(
+    pub(crate) fn sumnode_child_load(
         &mut self,
         node: BasicValueEnum<'ctx>,
         field: &str,
@@ -3556,13 +3568,12 @@ impl<'ctx> Codegen<'ctx> {
         let refs: Vec<(&dyn inkwell::values::BasicValue<'ctx>, inkwell::basic_block::BasicBlock<'ctx>)> =
             incoming.iter().map(|(v, b)| (v as &dyn inkwell::values::BasicValue<'ctx>, *b)).collect();
         phi.add_incoming(&refs);
-        if !self.copied_records.is_empty() {
-            let inherit = self.get_or_declare_fn(
-                "lin_sumnode_inherit_mark",
-                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
-            );
-            self.builder.call(inherit, &[container.into(), phi.as_basic_value().into()], "");
-        }
+        // The map may be a view of another sum's node, or of a record read as a union.
+        let inherit = self.get_or_declare_fn(
+            "lin_sumnode_inherit_mark",
+            self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false),
+        );
+        self.builder.call(inherit, &[container.into(), phi.as_basic_value().into()], "");
         self.builder.r#return(Some(&phi.as_basic_value()));
         if let Some(b) = saved_block {
             self.builder.position_at_end(b);

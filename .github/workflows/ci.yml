@@ -347,19 +347,21 @@ jobs:
           cache-prefix: nodebug
           build: cargo build -p lin -p lin-runtime -p lin-runtime-shared
 
-      - name: Exact ownership verifier over the corpus
+      - name: Exact ownership and immutability verifiers over the corpus
         # LIN_VERIFY_RC=exact (crates/lin-ir/src/rc_exact.rs, PERFORMANCE.md § Exact ownership verifier) counts the references each
         # function holds per temp and path and fails on a leak, an over-release, a consume of a
         # reference it does not hold, a use after release, or a count that differs across a merge.
         # Findings that are triaged but not fixed are listed in rc_exact::KNOWN_FINDINGS.
+        # LIN_VERIFY_IMMUT=1 aborts on a write to a record the immutability inference called immutable.
         env:
           LIN_VERIFY_RC: exact
+          LIN_VERIFY_IMMUT: 1
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
 
       - name: Run RAPTOR benchmark unit tests (exact ownership verifier)
         # #338: the exact verifier over the RAPTOR port. Unit tests only; the full workload
         # (bench.sh) stays out of CI.
-        run: LIN_VERIFY_RC=exact cargo run -p lin --quiet -- test benchmarks/compare/raptor/lin-manually-typed/ --timeout 60
+        run: LIN_VERIFY_RC=exact LIN_VERIFY_IMMUT=1 cargo run -p lin --quiet -- test benchmarks/compare/raptor/lin-manually-typed/ --timeout 60
 
   rc-untaken:
     name: Gate - no ownership class left unmodelled by rc_insert (Linux)

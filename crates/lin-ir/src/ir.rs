@@ -367,6 +367,12 @@ pub enum CaptureRelease {
 }
 
 impl CaptureRelease {
+    /// Whether the env takes over a reference to the captured word. A shared `var` cell is not one:
+    /// codegen retains the cell itself, and the word is no value of the cell's content type.
+    pub fn takes_value(self) -> bool {
+        !matches!(self, CaptureRelease::None | CaptureRelease::Cell(_))
+    }
+
     /// The on-disk byte code stored in the capture descriptor for `lin_closure_release`.
     pub fn code(self) -> u8 {
         match self {

@@ -63,6 +63,8 @@ pub enum ExactKind {
     /// instruction that may change its container (a store through it, or a call that may write the heap): the store
     /// frees the value the view points at.
     ViewClobbered,
+    /// A `var` cell pointer is retained, released, cloned or produced as if it were a value.
+    CellAsValue,
 }
 
 impl ExactKind {
@@ -74,6 +76,7 @@ impl ExactKind {
             ExactKind::UseAfterRelease => "exact-use-after-release",
             ExactKind::PathDependent => "exact-path-dependent",
             ExactKind::ViewClobbered => "exact-view-clobbered",
+            ExactKind::CellAsValue => "exact-cell-as-value",
         }
     }
 }
@@ -155,10 +158,52 @@ pub fn verify_module_with_coverage(module: &LinModule) -> (Vec<ExactViolation>, 
     let mut out = Vec::new();
     let mut cov = Coverage::default();
     let writes = crate::rc_elide::Writes::build(module);
+    let stores = Stores::build(module, &writes);
     for func in &module.functions {
-        verify_fn(func, &writes, &mut out, &mut cov);
+        verify_fn(func, &writes, &stores, &mut out, &mut cov);
+        verify_cells(func, &mut out);
     }
     (out, cov)
+}
+
+/// A `var` cell is a handle to shared storage, not a value of its content type: nothing may take or drop
+/// a reference to it through the value operations (codegen counts cells itself), and only `MakeCell`,
+/// `EnvCapture` and joins of those produce one. The temps have the content's `AnyVal` type, so the
+/// counting model does not see what is done to them.
+fn verify_cells(func: &LinFunction, out: &mut Vec<ExactViolation>) {
+    let instructions = || func.blocks.iter().flat_map(|b| b.instructions.iter().map(move |i| (b.id, i)));
+    let mut cells: HashSet<Temp> = HashSet::new();
+    for (_, i) in instructions() {
+        match i {
+            Instruction::MakeCell { dst, .. } => {
+                cells.insert(*dst);
+            }
+            Instruction::CellGet { cell, .. } | Instruction::CellSet { cell, .. } | Instruction::FreeCell { cell, .. } => {
+                cells.insert(*cell);
+            }
+            Instruction::MakeClosure { captures, capture_kinds, .. } => {
+                cells.extend(captures.iter().zip(capture_kinds).filter(|(_, k)| matches!(k, CaptureRelease::Cell(_))).map(|(t, _)| *t));
+            }
+            _ => {}
+        }
+    }
+    for (block, i) in instructions() {
+        let misused = match i {
+            Instruction::Retain { val, .. } | Instruction::Release { val, .. } => Some(*val),
+            Instruction::CloneBox { src, .. } if cells.contains(src) => Some(*src),
+            Instruction::MakeCell { .. } | Instruction::EnvCapture { .. } | Instruction::Copy { .. } | Instruction::Phi { .. } => None,
+            _ => crate::liveness::instr_use_def(i).1.first().copied(),
+        };
+        if let Some(temp) = misused.filter(|t| cells.contains(t)) {
+            out.push(ExactViolation {
+                func: fname(func),
+                block: block.0,
+                temp,
+                kind: ExactKind::CellAsValue,
+                detail: format!("t{} is a `var` cell used as a value: {i:?}", temp.0),
+            });
+        }
+    }
 }
 
 /// What a frame still owns when an instruction unwinds: release `temp` (a member of the alias class that is live
@@ -191,12 +236,13 @@ pub fn unwind_cleanup_sets(module: &LinModule) -> HashMap<(FuncId, BlockId, usiz
 
 fn unwind_cleanup_sets_capped(module: &LinModule, cap: Option<usize>) -> HashMap<(FuncId, BlockId, usize), Vec<UnwindRelease>> {
     let writes = crate::rc_elide::Writes::build(module);
+    let stores = Stores::build(module, &writes);
     let mut all = HashMap::new();
     for func in &module.functions {
         let mut sets = HashMap::new();
         let mut out = Vec::new();
         let mut cov = Coverage::default();
-        verify_fn_with(func, &writes, &mut out, &mut cov, Some(&mut sets), cap);
+        verify_fn_with(func, &writes, &stores, &mut out, &mut cov, Some(&mut sets), cap);
         let sums = crate::sum_unwind::unwind_sets(func, &writes);
         for ((b, i), mut v) in sets {
             v.retain(|r| !sums.owned.contains(&r.temp));
@@ -615,6 +661,7 @@ struct Cx<'a> {
     func: &'a LinFunction,
     /// The module's call effects (which calls provably leave the heap alone).
     writes: &'a crate::rc_elide::Writes,
+    stores: &'a Stores,
     /// Each borrowed read out of a container: (the read, its container).
     views: Vec<(Temp, Temp)>,
     /// Each read of a mutable module slot that holds a managed value: (the read, the slot). The slot owns the value, so
@@ -727,13 +774,14 @@ pub(crate) fn successors(term: &Terminator) -> Vec<BlockId> {
     }
 }
 
-fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, out: &mut Vec<ExactViolation>, cov: &mut Coverage) {
-    verify_fn_with(func, writes, out, cov, None, None);
+fn verify_fn(func: &LinFunction, writes: &crate::rc_elide::Writes, stores: &Stores, out: &mut Vec<ExactViolation>, cov: &mut Coverage) {
+    verify_fn_with(func, writes, stores, out, cov, None, None);
 }
 
 fn verify_fn_with(
     func: &LinFunction,
     writes: &crate::rc_elide::Writes,
+    stores: &Stores,
     out: &mut Vec<ExactViolation>,
     cov: &mut Coverage,
     mut unwind_out: Option<&mut HashMap<(BlockId, usize), Vec<UnwindRelease>>>,
@@ -776,6 +824,7 @@ fn verify_fn_with(
         merged_clones,
         func,
         writes,
+        stores,
         views,
         slot_views,
         view_mates,
@@ -1360,7 +1409,7 @@ pub(crate) fn open_object_key_ty(ty: &Type) -> bool {
 /// boxed map, and codegen's `unbox_tagged_val_to_type` PROJECTS it into a fresh +1 sealed struct (a generic wrapper `{ "v": T }`
 /// instantiated with a record, #354). It is not a borrowed interior pointer, whatever the object/map convention says.
 pub(crate) fn open_object_sealed_read(obj_ty: &Type, key_ty: &Type, result_ty: &Type) -> bool {
-    matches!(obj_ty, Type::Object { sealed: false, .. })
+    matches!(obj_ty, Type::Object { .. }) && !crate::lower::is_sealed_scalar_repr(obj_ty)
         && open_object_key_ty(key_ty)
         && (crate::lower::is_sealed_scalar_repr(result_ty) || crate::lower::is_nullable_sealed_record(result_ty))
 }
@@ -1493,6 +1542,124 @@ fn view_links(func: &LinFunction, cls: &mut Classes) -> (Vec<(Temp, Temp)>, Hash
     (views, local)
 }
 
+/// The verifier's own account of which functions do nothing to the heap but store into containers they are
+/// handed. It is worked out apart from `rc_elide`'s, which the insertion pass reads, so a mistake in that one is
+/// still reported here.
+struct Stores {
+    by_name: HashMap<String, FuncId>,
+    /// per such function, the parameters it stores into
+    params: HashMap<FuncId, BTreeSet<usize>>,
+}
+
+/// The container a store instruction writes into.
+fn store_target(instr: &Instruction) -> Option<Temp> {
+    match instr {
+        Instruction::IndexSet { object, .. } | Instruction::FieldSet { object, .. } => Some(*object),
+        Instruction::CallIntrinsic { intrinsic, args, .. } => matches!(
+            intrinsic,
+            Intrinsic::Push
+                | Intrinsic::ArrayPush
+                | Intrinsic::FlatArrayPush(_)
+                | Intrinsic::FlatArrayWrite(_)
+                | Intrinsic::FlatArraySetLen
+                | Intrinsic::ArraySetDyn
+                | Intrinsic::ObjectSet
+                | Intrinsic::ObjectSetDyn
+        )
+        .then(|| args.first().copied())
+        .flatten(),
+        _ => None,
+    }
+}
+
+impl Stores {
+    fn build(module: &LinModule, writes: &crate::rc_elide::Writes) -> Stores {
+        let mut name_count: HashMap<&str, usize> = HashMap::new();
+        for name in module.functions.iter().filter_map(|f| f.name.as_deref()) {
+            *name_count.entry(name).or_default() += 1;
+        }
+        let by_name = module
+            .functions
+            .iter()
+            .filter_map(|f| f.name.clone().filter(|n| name_count[n.as_str()] == 1).map(|n| (n, f.id)))
+            .collect();
+        let mut stores = Stores { by_name, params: HashMap::new() };
+        loop {
+            let found: Vec<(FuncId, BTreeSet<usize>)> = module
+                .functions
+                .iter()
+                .filter(|f| !stores.params.contains_key(&f.id))
+                .filter_map(|f| stores.of_function(f, writes).map(|p| (f.id, p)))
+                .collect();
+            if found.is_empty() {
+                return stores;
+            }
+            stores.params.extend(found);
+        }
+    }
+
+    /// The parameters `f` stores into, or `None` when it may do anything else to the heap.
+    fn of_function(&self, f: &LinFunction, writes: &crate::rc_elide::Writes) -> Option<BTreeSet<usize>> {
+        if f.blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
+            return None;
+        }
+        let mut cls = build_classes(f);
+        let params: HashMap<Temp, usize> = f.params.iter().enumerate().map(|(i, (t, _))| (cls.find(*t), i)).collect();
+        let mut stored = BTreeSet::new();
+        for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            match i {
+                Instruction::GlobalValSet { .. } | Instruction::CellSet { .. } => return None,
+                Instruction::Call { args, .. } => {
+                    if !writes.call_leaves_heap(&f.temp_types, i) {
+                        for p in self.params.get(&self.callee(i)?)? {
+                            stored.insert(*params.get(&cls.find(*args.get(*p)?))?);
+                        }
+                    }
+                }
+                _ => match store_target(i) {
+                    Some(t) => {
+                        stored.insert(*params.get(&cls.find(t))?);
+                    }
+                    None => {
+                        if matches!(i, Instruction::CallIntrinsic { .. }) && crate::rc_insert::clobbers(&f.temp_types, i) {
+                            return None;
+                        }
+                    }
+                },
+            }
+        }
+        Some(stored)
+    }
+
+    fn callee(&self, instr: &Instruction) -> Option<FuncId> {
+        match instr {
+            Instruction::Call { callee: CallTarget::Direct(id), .. } => Some(*id),
+            Instruction::Call { callee: CallTarget::Named(n), .. } => self.by_name.get(n).copied(),
+            _ => None,
+        }
+    }
+
+    /// The containers `instr` stores into, when storing is all it does to the heap.
+    fn containers(&self, instr: &Instruction) -> Vec<Temp> {
+        if let Some(t) = store_target(instr) {
+            return vec![t];
+        }
+        let Instruction::Call { args, .. } = instr else { return Vec::new() };
+        let stored = self.callee(instr).and_then(|g| self.params.get(&g));
+        stored.map_or_else(Vec::new, |ps| ps.iter().filter_map(|p| args.get(*p).copied()).collect())
+    }
+}
+
+/// Does `instr` do nothing but store into the view `v`? Such a store replaces no slot of the container `v` was
+/// read from: were that the very object `v` is, whatever holds the container would still hold it. A store into
+/// anything else might be into that container under another name. A boxed union view points into the container's
+/// slot, so it is not one.
+fn stores_into_view_only(cx: &Cx, v: Temp, instr: &Instruction) -> bool {
+    let boxed = cx.func.temp_types.get(&v).is_none_or(|t| matches!(lin_check::classify::classify(t), lin_check::classify::TypeClass::Boxed(_)));
+    let stored = cx.stores.containers(instr);
+    !boxed && !stored.is_empty() && stored.iter().all(|t| cx.rep(*t) == cx.rep(v))
+}
+
 /// May `instr` change the container `c` (store over a slot a view into it points at, or run code that does)? Read
 /// against codegen / the runtime, independently of the insertion pass: a store through a value that may be `c` (its
 /// class, or, for a container that is not local, the same or a loose static type), a cell / module-slot store or a call
@@ -1559,7 +1726,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
         // the classes the insertion pass took: the lowerer's hand placement of the rest is not held to this rule, and
         // goes once every class is taken.)
         for &(v, c) in &cx.views {
-            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) && container_may_change(cx, c, instr) {
+            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) && container_may_change(cx, c, instr) && !stores_into_view_only(cx, v, instr) {
                 sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change t{}", v.0, c.0, c.0));
             }
         }
@@ -2078,8 +2245,59 @@ pub(crate) mod tests {
         let mut out = Vec::new();
         let mut cov = Coverage::default();
         let m = LinModule { functions: vec![f.clone()], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
-        verify_fn(f, &crate::rc_elide::Writes::build(&m), &mut out, &mut cov);
+        let writes = crate::rc_elide::Writes::build(&m);
+        verify_fn(f, &writes, &Stores::build(&m, &writes), &mut out, &mut cov);
         out
+    }
+
+    /// `t1 = g[0]; t3 = g[0]` (two reads of one row, neither holding a reference), then `body`, then a push into
+    /// `t1`, so it is still needed. Function 1 pushes into its first argument, function 2 into both.
+    fn stores_beside_views(body: Instruction) -> Vec<ExactKind> {
+        let row = arr_ty();
+        let grid = Type::Array(Box::new(row.clone()));
+        let read = |dst: u32| Instruction::Index {
+            dst: Temp(dst), object: Temp(0), key: Temp(2), obj_ty: grid.clone(), key_ty: Type::Int32,
+            result_ty: row.clone(), nonneg: true, proven_inbounds: true,
+        };
+        let push = |dst: u32, list: u32| Instruction::CallIntrinsic {
+            dst: Temp(dst), intrinsic: Intrinsic::Push, args: vec![Temp(list), Temp(4)], ret_ty: Type::Null,
+        };
+        let mut caller = func(
+            vec![blk(0, vec![read(1), read(3), body, push(8, 1), push(9, 3)], Terminator::Return(None))],
+            vec![(Temp(0), grid.clone()), (Temp(2), Type::Int32), (Temp(4), Type::Str)],
+            vec![(Temp(1), row.clone()), (Temp(3), row.clone()), (Temp(5), Type::Null), (Temp(8), Type::Null), (Temp(9), Type::Null)],
+            Type::Null,
+        );
+        caller.rc_taken = [Temp(1), Temp(3)].into_iter().collect();
+        let callee = |id: u32, pushes: &[u32]| {
+            let instrs = pushes.iter().map(|p| push(3 + p, *p)).collect();
+            let mut f = func(
+                vec![blk(0, instrs, Terminator::Return(None))],
+                vec![(Temp(0), row.clone()), (Temp(1), grid.clone()), (Temp(4), Type::Str)],
+                vec![(Temp(3), Type::Null)],
+                Type::Null,
+            );
+            f.id = FuncId(id);
+            f.name = Some(format!("f{id}"));
+            f
+        };
+        let m = LinModule { functions: vec![caller.clone(), callee(1, &[0]), callee(2, &[0, 1])], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default() };
+        let writes = crate::rc_elide::Writes::build(&m);
+        let (mut out, mut cov) = (Vec::new(), Coverage::default());
+        verify_fn(&caller, &writes, &Stores::build(&m, &writes), &mut out, &mut cov);
+        kinds(&out)
+    }
+
+    #[test]
+    fn a_view_needs_no_reference_only_when_it_is_all_that_is_stored_into() {
+        let call = |f: u32, a: u32, b: u32| Instruction::Call { dst: Temp(5), callee: CallTarget::Direct(FuncId(f)), args: vec![Temp(a), Temp(b), Temp(4)], ret_ty: Type::Null };
+        // `t3` is reported by each of these and by the push into `t1`; they differ in whether `t1` is reported too
+        let clobbered = |body: Instruction| stores_beside_views(body).iter().filter(|k| **k == ExactKind::ViewClobbered).count();
+        let into_t1 = clobbered(call(1, 1, 0));
+        let into_both = clobbered(call(2, 1, 0));
+        let into_t1_and_t3 = clobbered(call(2, 1, 3));
+        assert!(into_t1 < into_both, "a store into the container the view came from was not reported: {into_t1} {into_both}");
+        assert!(into_t1 < into_t1_and_t3, "a store into a second container was not reported: {into_t1} {into_t1_and_t3}");
     }
 
     fn make(dst: u32) -> Instruction {

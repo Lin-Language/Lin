@@ -13188,3 +13188,308 @@ type T = P | Q
     let value = (0..30).fold("null".to_string(), |v, _| format!(r#"{{ "w": 2, "k": {v} }}"#));
     assert!(!check_answers(&format!("{alike}val x: T = {value}\n")));
 }
+
+#[test]
+fn a_default_for_a_field_of_a_possibly_absent_record_keeps_order_and_values() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+import { keys } from "std/object"
+type Addr = { "street": String, "no": Int32 }
+type P = { "name": String, "age": Int32, "ok": Boolean, "tags": String[], "addr": Addr, "nick": String | Null, "home": Addr | Null }
+val make = (i: Int32): P => { "name": "n${i}", "age": i, "ok": i % 2 == 0, "tags": ["t${i}"], "addr": { "street": "s${i}", "no": i }, "nick": null, "home": null }
+var defaults = 0
+val fallback = (s: String): String =>
+  defaults = defaults + 1
+  return "${s}${defaults}"
+val show = (p: P | Null, i: Int32): Null =>
+  val tags = p["tags"] ?? ["none${i}"]
+  val addr = p["addr"] ?? { "street": "nowhere${i}", "no": -1 }
+  print("${p["name"] ?? fallback("d")} ${p["age"] ?? -1} ${p["ok"] ?? false} ${tags.length()} ${tags[0]} ${addr["street"]} ${p["addr"]["street"] ?? "?"} ${p["addr"]["no"] ?? -2} ${p["nick"] ?? "nonick"} ${p["home"]["street"] ?? "nohome"}")
+  return null
+val byId: { String: P } = {}
+range(0, 5).for(i => byId["k${i}"] = make(i))
+range(0, 7).for(i => show(byId["k${i}"], i))
+range(0, 7).for(i =>
+  val p = byId["k${i}"]
+  val held = p["name"] ?? "gone"
+  val tags = p["tags"] ?? []
+  if p != null then p["name"] = "new${i}"
+  byId["k${i}"] = make(100 + i)
+  tags.push("more")
+  print("${held} ${tags} ${p["name"] ?? "gone"} ${byId["k${i}"]["name"] ?? "gone"} ${byId["k${i}"]["tags"] ?? []}")
+)
+val drop = (): String =>
+  byId["k1"] = make(999)
+  return "dropped"
+print("${byId["k1"]["name"] ?? drop()} ${byId["zz"]["name"] ?? drop()} ${byId["k1"]["name"] ?? drop()}")
+var out = 0
+range(0, 20000).for(i =>
+  val name = byId["k${i % 9}"]["name"] ?? "?"
+  val street = byId["k${i % 9}"]["addr"]["street"] ?? "??"
+  if name != "?" then out = out + 1
+  if street == "??" then out = out + 1000
+)
+print("${out}")
+"#,
+    );
+    assert_eq!(
+        out,
+        [
+            r#"n0 0 true 1 t0 s0 s0 0 nonick nohome"#,
+            r#"n1 1 false 1 t1 s1 s1 1 nonick nohome"#,
+            r#"n2 2 true 1 t2 s2 s2 2 nonick nohome"#,
+            r#"n3 3 false 1 t3 s3 s3 3 nonick nohome"#,
+            r#"n4 4 true 1 t4 s4 s4 4 nonick nohome"#,
+            r#"d1 -1 false 1 none5 nowhere5 ? -2 nonick nohome"#,
+            r#"d2 -1 false 1 none6 nowhere6 ? -2 nonick nohome"#,
+            r#"n0 ["t0", "more"] new0 n100 ["t100"]"#,
+            r#"n1 ["t1", "more"] new1 n101 ["t101"]"#,
+            r#"n2 ["t2", "more"] new2 n102 ["t102"]"#,
+            r#"n3 ["t3", "more"] new3 n103 ["t103"]"#,
+            r#"n4 ["t4", "more"] new4 n104 ["t104"]"#,
+            r#"gone ["more"] gone n105 ["t105"]"#,
+            r#"gone ["more"] gone n106 ["t106"]"#,
+            r#"n101 dropped n999"#,
+            r#"4459556"#,
+        ]
+    );
+}
+
+#[test]
+fn a_default_still_applies_to_a_field_that_can_hold_null() {
+    // Nullable through an alias, a type parameter or `AnyVal`, and keys a map does not hold.
+    let out = run(
+        r#"
+import { print } from "std/io"
+import { push } from "std/array"
+import { range, for } from "std/iter"
+type M = String | Null
+type R = { "any": AnyVal, "m": M, "u": Int32 | String | Null, "f": Float64, "w": UInt64, "o": { "a": Int32 }, "list": Int32[], "map": { String: Int32 }, "lit": "yes" }
+type Box<T> = { "v": T }
+val full: R = { "any": null, "m": null, "u": null, "f": 1.5, "w": 18446744073709551615, "o": { "a": 1 }, "list": [1], "map": { "a": 1 }, "lit": "yes" }
+val get = <T>(b: Box<T> | Null, d: T): T => b["v"] ?? d
+val show = (r: R | Null): Null =>
+  val o = r["o"] ?? { "a": -1 }
+  val list = r["list"] ?? []
+  val map = r["map"] ?? {}
+  o["a"] = o["a"] + 10
+  list.push(2)
+  map["b"] = 2
+  print("${r["any"] ?? "d1"} ${r["m"] ?? "d2"} ${r["u"] ?? "d3"} ${r["f"] ?? 0} ${r["w"] ?? 0} ${o} ${list} ${map} ${r["lit"] ?? "no"} ${r["o"]["a"] ?? -5} ${r["list"] ?? [9]}")
+  return null
+show(full)
+show(null)
+val bs: { String: Box<String | Null> } = { "a": { "v": null }, "b": { "v": "x" } }
+print("${get(bs["a"], "dd")} ${get(bs["b"], "dd")} ${get(bs["c"], "dd")}")
+val maps: { String: { String: Int32 } } = { "a": { "x": 1 } }
+range(0, 2).for(i =>
+  val inner = if i == 0 then maps["a"] else maps["zz"]
+  print("${inner["x"] ?? -1} ${inner["missing"] ?? -2} ${maps["a"]["missing"] ?? -3} ${maps["zz"]["x"] ?? -4} ${full["map"]["missing"] ?? -5}")
+)
+"#,
+    );
+    assert_eq!(
+        out,
+        [
+            r#"d1 d2 d3 1.5 18446744073709551615 {"a": 11} [1, 2] {"a": 1, "b": 2} yes 11 [1, 2]"#,
+            r#"d1 d2 d3 0.0 0 {"a": 9} [2] {"b": 2} no -5 [9]"#,
+            r#"dd x dd"#,
+            r#"1 -2 -3 -4 -5"#,
+            r#"-1 -2 -3 -4 -5"#,
+        ]
+    );
+}
+
+#[test]
+fn test_a_nullable_record_field_converted_into_a_wider_union_is_boxed() {
+    let src = r##"
+import { print } from "std/io"
+type R = { "f": Int32 }
+type A = { "g": R | Null }
+type B = { "g": R | Null | Boolean }
+type C = { "g": R | Null | String, "z": Int32 }
+type D = { "z": Int32, "g": R | Null }
+type Nested = { "o": A | Null }
+type Wider = { "o": B | Null }
+val f = (a: A, d: D, n: Nested): Null =>
+  val b: B = a
+  val c: C = d
+  val w: Wider = n
+  print("${b} ${c["g"]} ${c["z"]} ${w}")
+  return null
+val a: A = { "g": { "f": 31 } }
+val d: D = { "z": 1, "g": { "f": 2 } }
+f(a, d, { "o": a })
+f({ "g": null }, { "z": 3, "g": null }, { "o": null })
+print(a)
+"##;
+    let expected = r##"{"g": {"f": 31}} {"f": 2} 1 {"o": {"g": {"f": 31}}}
+{"g": null} null 3 {"o": null}
+{"g": {"f": 31}}"##;
+    assert_eq!(run(src).join("\n"), expected);
+}
+
+// A list of a recursive record holds it the same however the type is reached: by name inside the record's own
+// declaration, or written out outside it (#1266).
+#[test]
+fn test_a_list_of_a_recursive_record_holds_variables_put_straight_into_a_field() {
+    let src = r#"import { print } from "std/io"
+type D = { "kids": D[] | Null, "n": Int32 }
+type E = { "m": { String: E } | Null, "l": E[], "n": Int32 }
+type F = { "kids": F[] | String, "n": Int32 }
+val leaf: D = { "kids": null, "n": 1 }
+val root: D = { "kids": [leaf], "n": 0 }
+print(root)
+val mk = (d: D): D => { "kids": [d, d], "n": d["n"] + 1 }
+val built = mk(mk(leaf))
+print(built)
+val k = built["kids"]
+if k != null then print(k[0]["n"])
+root["kids"] = [mk(leaf)]
+print(root)
+val e: E = { "m": null, "l": [], "n": 1 }
+val r: E = { "m": { "a": e }, "l": [e], "n": 0 }
+print(r)
+val f: F = { "kids": "none", "n": 1 }
+val g: F = { "kids": [f], "n": 0 }
+print(g)
+"#;
+    assert_union_case(src, &[
+        r#"{"kids": [{"kids": null, "n": 1}], "n": 0}"#,
+        r#"{"kids": [{"kids": [{"kids": null, "n": 1}, {"kids": null, "n": 1}], "n": 2}, {"kids": [{"kids": null, "n": 1}, {"kids": null, "n": 1}], "n": 2}], "n": 3}"#,
+        "2",
+        r#"{"kids": [{"kids": [{"kids": null, "n": 1}, {"kids": null, "n": 1}], "n": 2}], "n": 0}"#,
+        r#"{"m": {"a": {"m": null, "l": [], "n": 1}}, "l": [{"m": null, "l": [], "n": 1}], "n": 0}"#,
+        r#"{"kids": [{"kids": "none", "n": 1}], "n": 0}"#,
+    ]);
+}
+
+#[test]
+fn test_a_returned_map_of_a_recursive_record_put_into_a_field_keeps_its_reference() {
+    let src = r#"import { print } from "std/io"
+type D = { "c": { String: D }, "n": Int32 }
+val e: D = { "c": {}, "n": 1 }
+val cont = (x: D): { String: D } => { "a": x }
+val wrap = (cs: { String: D }): D => { "c": cs, "n": 0 }
+val root: D = { "c": cont(e), "n": 0 }
+print(root)
+print(wrap(cont(e)))
+"#;
+    let row = r#"{"c": {"a": {"c": {}, "n": 1}}, "n": 0}"#;
+    assert_union_case(src, &[row, row]);
+}
+
+#[test]
+fn test_a_literal_in_a_recursive_slot_is_not_made_a_read_only_static_record() {
+    let out = run(
+        r#"import { print } from "std/io"
+type D = { "in": E[] | Int32 }
+type One = { "t": "one", "d": D }
+type Two = { "t": "two", "v": Int32 }
+type E = One | Two
+val write = (s: E): Null => s["d"]["in"] = 5
+val once = (): Null =>
+  val a: E = { "t": "one", "d": { "in": 1 } }
+  write(a)
+  print(a)
+once()
+once()
+"#,
+    );
+    assert_eq!(out, [r#"{"t": "one", "d": {"in": 5}}"#, r#"{"t": "one", "d": {"in": 5}}"#]);
+}
+
+// #1278: a literal in a slot of a recursive record type takes the declared layout, so a read through
+// that type is the same record and not a converted copy.
+#[test]
+fn test_a_literal_in_a_recursive_record_slot_is_shared_in_every_position() {
+    let src = r#"import { print } from "std/io"
+type D = { "n": Int32, "in": D[] | Int32 }
+type H = { "f": D, "l": D[], "m": { String: D }, "t": [D, Int32], "s": D, "x": Int32 }
+val set = (d: D): Null => d["in"] = 5
+val run = (): Null =>
+  val h: H = { ...{ "x": 1 }, "f": { "n": 1, "in": 1 }, "l": [{ "n": 2, "in": 1 }], "m": { "${"k"}": { "n": 3, "in": 1 } }, "t": [{ "n": 4, "in": 1 }, 0], "s": { "n": 5, "in": 1 } }
+  set(h["f"])
+  val l = h["l"][0]
+  if l != null then set(l)
+  val m = h["m"]["k"]
+  if m != null then set(m)
+  set(h["t"][0])
+  val s = h["s"]
+  set(s)
+  print(h["f"])
+  print(h["l"])
+  print(h["m"])
+  print(h["t"])
+  print(h["s"])
+  return null
+val box: { "w": D } = { "w": { "n": 0, "in": 1 } }
+set(box["w"])
+print(box)
+run()
+"#;
+    let want = [
+        r#"{"w": {"n": 0, "in": 5}}"#,
+        r#"{"n": 1, "in": 5}"#,
+        r#"[{"n": 2, "in": 5}]"#,
+        r#"{"k": {"n": 3, "in": 5}}"#,
+        r#"[{"n": 4, "in": 5}, 0]"#,
+        r#"{"n": 5, "in": 5}"#,
+    ];
+    assert_eq!(run_asan_case(src, false, false).expect("build"), want, "plain build");
+    // No leak detector: a boxed recursive record held in a local list or tuple is not released.
+    if let Some(ins) = run_asan_case(src, true, false) {
+        assert_eq!(ins, want, "ASan");
+    }
+}
+
+fn nested_sum_literal_prog(n: u32) -> String {
+    format!(r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type D = {{ "o": {{ "z": 1 | 2 }}, "n": 1 | 2, "in": E[] | Int32 }}
+type One = {{ "t": "one", "d": D }}
+type Two = {{ "t": "two", "v": Int32 }}
+type E = One | Two
+val wd = (d: D): Null =>
+  d["o"]["z"] = 2
+  d["n"] = 2
+  d["in"] = 5
+  return null
+val write = (s: E): Null =>
+  val d = s["d"]
+  if d != null then wd(d)
+  return null
+val once = (i: Int32): Null =>
+  val a: E = {{ "t": "one", "d": {{ "o": {{ "z": 1 }}, "n": 1, "in": 1 }} }}
+  write(a)
+  if i == 0 then print(a)
+  return null
+range(0, {n}).for(once)
+"#)
+}
+
+#[test]
+fn test_a_literal_nested_in_a_recursive_sum_is_written_through_its_declared_type() {
+    assert_union_case(&nested_sum_literal_prog(3), &[r#"{"t": "one", "d": {"o": {"z": 2}, "n": 2, "in": 5}}"#]);
+    assert_no_per_call_leak(nested_sum_literal_prog, "nested_sum_literal");
+}
+
+#[test]
+fn test_narrower_values_in_a_recursive_record_literal_are_widened_to_the_declared_fields() {
+    let src = r#"import { print } from "std/io"
+type D = { "a": Int64, "b": Float64, "c": Int32 | Null, "in": D[] | Int32 }
+val a: Int8 = 3
+val b: Int32 = 4
+val c: Int32 = 2000000000
+val box: { "w": D } = { "w": { "a": a, "b": b, "c": c, "in": 1 } }
+val d = box["w"]
+print(d["a"] + 9000000000)
+print(d["b"] * 1.5)
+d["c"] = null
+print(box)
+"#;
+    assert_union_case(src, &["9000000003", "6.0", r#"{"w": {"a": 3, "b": 4.0, "c": null, "in": 1}}"#]);
+}

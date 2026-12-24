@@ -5776,6 +5776,29 @@ fn test_an_applied_lambda_types_its_parameters_for_arithmetic() {
     assert_eq!(out, vec!["2"]);
 }
 
+/// `count` record types, each naming the next two, with a value of the first.
+fn types_naming_the_next_two(count: usize) -> String {
+    let mut source = String::from("import { print } from \"std/io\"\n");
+    for i in 0..count {
+        source += &format!(
+            "type T{i} = {{ \"v\": Int32, \"a\": T{} | Null, \"b\": T{}[] }}\n",
+            (i + 1) % count,
+            (i + 2) % count
+        );
+    }
+    source + "val x: T0 = { \"v\": 7, \"a\": null, \"b\": [] }\nprint(\"${x[\"v\"]}\")\n"
+}
+
+/// #1252: types that unfold past the size limit are refused; ones below it work.
+#[test]
+fn test_mutually_recursive_types_past_the_size_limit_are_an_error() {
+    assert_eq!(run(&types_naming_the_next_two(6)), vec!["7"]);
+    let (ok, errors) = check_source(&types_naming_the_next_two(10));
+    assert!(!ok && errors.contains("this type is too large to check"), "{errors}");
+    assert_eq!(errors.matches("Error:").count(), 1, "{errors}");
+    assert!(errors.contains("make fewer of these types name each other"), "{errors}");
+}
+
 /// Each source fails to check, saying `hint`.
 fn assert_hinted(cases: &[(&str, &str)]) {
     for (source, hint) in cases {
@@ -6055,4 +6078,176 @@ print(asValue(1))
 "#
     ));
     assert_eq!(out, ["called value", "true"]);
+}
+
+/// A write into a `T` is checked against what `T` was instantiated with, and reaches the value
+/// where that is a union.
+#[test]
+fn test_a_write_into_a_generic_value_is_checked_like_one_into_an_anyval() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type R = { "a": Int32 }
+val first = <T>(x: T): Null =>
+  var y = x
+  y[0] = 2
+  return null
+val field = <T>(x: T): Null =>
+  var y = x
+  y["a"] = 2
+  return null
+val ints: Int32[] = [1]
+first(ints)
+val wide: Int64[] = [1]
+first(wide)
+val opt: R | Null = { "a": 4 }
+field(opt)
+val list: Int32[] | Null = [7]
+first(list)
+print("${toString(ints)} ${toString(wide)} ${toString(opt)} ${toString(list)}")
+"#);
+    assert_eq!(out, ["[2] [2] {\"a\": 2} [2]"]);
+}
+
+#[test]
+fn test_a_wrong_typed_write_into_a_generic_value_faults() {
+    for (value, write) in [
+        ("val v: String[] = [\"a\"]", "y[0] = 2"),
+        ("val v: { \"a\": String } = { \"a\": \"s\" }", "y[\"a\"] = 2"),
+        ("val v: { String: String } = { \"z\": \"v\" }", "y[\"a\"] = 2"),
+    ] {
+        let stderr = run_expect_err(&format!(
+            "val poke = <T>(x: T): Null =>\n  var y = x\n  {write}\n  return null\n{value}\npoke(v)\n"
+        ));
+        assert!(stderr.contains("Runtime error"), "{write}: {stderr}");
+    }
+}
+
+#[test]
+fn test_a_write_into_a_generic_tagged_union_reaches_the_value() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "t": "a", "n": Int32 }
+type B = { "t": "b", "n": Int32 }
+type S = A | B
+type H = { "f": S }
+"#;
+    let out = run(&format!(
+        r#"{prelude}val set = <T>(x: T): Null =>
+  var y = x
+  y["n"] = 5
+  return null
+val nested = <T>(x: T): Null =>
+  var y = x
+  y["f"]["n"] = 6
+  return null
+val s: S = {{ "t": "a", "n": 1 }}
+set(s)
+val opt: S | Null = {{ "t": "b", "n": 2 }}
+set(opt)
+val h: H = {{ "f": {{ "t": "a", "n": 3 }} }}
+nested(h)
+print("${{toString(s)}} ${{toString(opt)}} ${{toString(h)}}")
+"#
+    ));
+    assert_eq!(out, ["{\"t\": \"a\", \"n\": 5} {\"t\": \"b\", \"n\": 5} {\"f\": {\"t\": \"a\", \"n\": 6}}"]);
+    for (value, write) in [
+        ("val v: S = { \"t\": \"a\", \"n\": 1 }", "y[\"n\"] = \"x\""),
+        ("val v: S | Null = { \"t\": \"a\", \"n\": 1 }", "y[\"n\"] = \"x\""),
+        ("val v: H = { \"f\": { \"t\": \"a\", \"n\": 1 } }", "y[\"f\"][\"n\"] = \"x\""),
+    ] {
+        let stderr = run_expect_err(&format!(
+            "{prelude}val poke = <T>(x: T): Null =>\n  var y = x\n  {write}\n  return null\n{value}\npoke(v)\n"
+        ));
+        assert!(stderr.contains("Runtime error"), "{value}: {stderr}");
+    }
+}
+
+#[test]
+fn test_a_sum_field_takes_a_value_of_its_sum_written_dynamically() {
+    let prelude = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "s": String }
+type C = { "k": "c", "n": Int32 }
+type S = A | B
+type Wider = B | C
+type R = { "f": S }
+"#;
+    let out = run(&format!(
+        r#"{prelude}val put = <T>(x: T): Null =>
+  var y = x
+  y["f"] = {{ "k": "b", "s": "lit" }}
+  return null
+val viaAny = (x: AnyVal, v: AnyVal): Null =>
+  x["f"] = v
+  return null
+val byKey = (x: AnyVal, k: String, v: S): Null =>
+  x[k] = v
+  return null
+val r: R = {{ "f": {{ "k": "a", "n": 1 }} }}
+put(r)
+print(toString(r))
+viaAny(r, {{ "k": "a", "n": 2 }})
+print(toString(r))
+val s: S = {{ "k": "b", "s": "node" }}
+viaAny(r, s)
+print(toString(r))
+val t: S = {{ "k": "a", "n": 3 }}
+byKey(r, "f", t)
+print(toString(r))
+val w: Wider = {{ "k": "b", "s": "wider" }}
+viaAny(r, w)
+print(toString(r))
+"#
+    ));
+    assert_eq!(
+        out,
+        [
+            "{\"f\": {\"k\": \"b\", \"s\": \"lit\"}}",
+            "{\"f\": {\"k\": \"a\", \"n\": 2}}",
+            "{\"f\": {\"k\": \"b\", \"s\": \"node\"}}",
+            "{\"f\": {\"k\": \"a\", \"n\": 3}}",
+            "{\"f\": {\"k\": \"b\", \"s\": \"wider\"}}",
+        ]
+    );
+    for value in ["null", "1", "{ \"k\": \"c\", \"n\": 1 }", "{ \"k\": \"a\", \"n\": \"x\" }"] {
+        let stderr = run_expect_err(&format!(
+            "{prelude}val viaAny = (x: AnyVal, v: AnyVal): Null =>\n  x[\"f\"] = v\n  return null\nval r: R = {{ \"f\": {{ \"k\": \"a\", \"n\": 1 }} }}\nviaAny(r, {value})\nprint(toString(r))\n"
+        ));
+        assert!(stderr.contains("Runtime error") || stderr.contains("Type error"), "{value}: {stderr}");
+    }
+}
+
+#[test]
+fn test_a_typed_sum_written_into_a_dynamic_container_is_boxed() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "k": "a", "n": Int32 }
+type B = { "k": "b", "s": String }
+type S = A | B
+type R = { "l": S[], "n": S[][], "m": { String: S }, "t": [S, Int32] }
+val viaAny = (x: AnyVal, w: S): Null =>
+  x["l"][0] = w
+  x["n"][0][0] = w
+  x["m"]["x"] = w
+  x["t"][0] = w
+  return null
+val viaT = <T>(x: T, w: S | Null): Null =>
+  var y = x
+  y["l"][0] = w
+  y["n"][0][0] = w
+  y["m"]["x"] = w
+  y["t"][0] = w
+  return null
+val mk = (): R => { "l": [{ "k": "a", "n": 1 }], "n": [[{ "k": "a", "n": 2 }]], "m": { "x": { "k": "a", "n": 3 } }, "t": [{ "k": "a", "n": 4 }, 5] }
+val w: S = { "k": "b", "s": "w" }
+val a = mk()
+viaAny(a, w)
+print(toString(a))
+val b = mk()
+viaT(b, w)
+print(toString(b))
+"#);
+    let written = "{\"l\": [{\"k\": \"b\", \"s\": \"w\"}], \"n\": [[{\"k\": \"b\", \"s\": \"w\"}]], \"m\": {\"x\": {\"k\": \"b\", \"s\": \"w\"}}, \"t\": [{\"k\": \"b\", \"s\": \"w\"}, 5]}";
+    assert_eq!(out, [written, written]);
 }

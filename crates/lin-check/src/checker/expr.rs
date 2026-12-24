@@ -768,8 +768,9 @@ impl Checker {
     fn proven_field_as(&self, expr: &Expr, target: &Type) -> Option<Type> {
         let (name, path) = field_path(expr)?;
         let info = self.env.lookup(name)?;
-        if !info.ty.is_any_val()
-            || (self.types_compatible(&info.ty, target) && !crate::compat::holds_unconverted_list(target, Some(&self.env)))
+        if !(info.ty.is_any_val() || is_type_param(&info.ty))
+            || (self.types_compatible(&Type::TypeVar(u32::MAX), target)
+                && !crate::compat::holds_unconverted_list(target, Some(&self.env)))
         {
             return None;
         }
@@ -781,6 +782,21 @@ impl Checker {
                     .is_some_and(|ty| !crate::compat::mentions_anyval_or_typevar(&ty, Some(&self.env)) && self.types_compatible(&ty, target))
             })
             .cloned()
+    }
+
+    /// Whether `expr` reads out of a value of a type parameter, which makes it an `AnyVal`, where
+    /// `target` refuses one. Such a read is converted with the run-time check instead.
+    pub(crate) fn is_converted_read(&self, expr: &Expr, target: &Type) -> bool {
+        let mut root = expr;
+        while let Expr::Index { object, .. } = root {
+            root = object;
+        }
+        let Expr::Ident(name, _) = root else { return false };
+        matches!(expr, Expr::Index { .. })
+            && self.env.lookup(name).is_some_and(|info| is_type_param(&info.ty))
+            && !target.contains_type_var()
+            && !self.types_compatible(&Type::TypeVar(u32::MAX), target)
+            && !crate::compat::holds_unconverted_list(target, Some(&self.env))
     }
 
     fn declared_field(&self, ty: &Type, field: &str) -> Option<Type> {
@@ -1131,6 +1147,13 @@ impl Checker {
         }
         if let Some(proven) = self.proven_as(expr, expected) {
             return self.check_proven(expr, proven, expected);
+        }
+        if self.is_converted_read(expr, expected) {
+            let typed = self.infer_expr(expr)?;
+            let from = typed.ty();
+            if from.is_any_val() {
+                return Ok(TypedExpr::Coerce { span: typed.span(), expr: Box::new(typed), from, to: expected.clone() });
+            }
         }
         if let Expr::Return(value, span) = expr {
             return self.check_return(value.as_deref(), *span, Some(expected));
@@ -2481,7 +2504,7 @@ impl Checker {
             return None;
         }
         let mut visiting = std::collections::HashSet::new();
-        crate::resolve::expand_named_body(&Type::Named(n.to_string()), &self.env, &mut visiting).ok()
+        crate::resolve::expand_declaration(&Type::Named(n.to_string()), &self.env, &mut visiting).ok()
     }
 
     /// A recursive union's reference to itself in a list, tuple or map, spelled out: left as an alias,
@@ -3988,7 +4011,7 @@ impl Checker {
     /// allowance). We can't call `check_expr` directly because it errors on an `AnyVal` value vs a
     /// structured object target.
     fn check_expr_branch_inner(&mut self, body: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
-        if self.proven_as(body, expected).is_some() {
+        if self.proven_as(body, expected).is_some() || self.is_converted_read(body, expected) {
             return self.check_expr(body, expected);
         }
         match body {
@@ -5351,7 +5374,19 @@ impl Checker {
         };
         let expected_sealable = expected_fields.values().all(|t| t.is_sealed_field());
         let unsealable_named_child = !expected_sealable && obj_type.values().any(|t| named_child(t));
-        let ty = if all_fields_sealed && (sealed || has_sum_field) && !unsealable_named_child {
+        // A declared record with no packed form (a recursive field) is held as a boxed record. Its literal is
+        // typed as declared, never by its values: a packed layout of its own would be converted, so copied,
+        // at every read as the declared type.
+        let declared_is_boxed = sealed && !expected_sealable && !expected_fields.values().any(|t| self.mentions_shape_var(t));
+        let ty = if declared_is_boxed {
+            Type::sealed_object(expected_fields.iter()
+                .filter(|(k, _)| obj_type.contains_key(k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .chain(obj_type.iter()
+                    .filter(|(k, _)| !expected_fields.contains_key(k.as_str()))
+                    .map(|(k, v)| (k.clone(), v.clone())))
+                .collect())
+        } else if all_fields_sealed && (sealed || has_sum_field) && !unsealable_named_child {
             // Use the EXPECTED field order for the sealed struct descriptor, not the literal's
             // field order. The sealed struct's byte layout is determined by the type's field order,
             // and the consumer (field reads, function return coerces) uses the declared type's
@@ -6002,6 +6037,11 @@ pub(crate) fn field_path(expr: &Expr) -> Option<(&str, Vec<&str>)> {
     };
     path.push(key.as_str());
     Some((name, path))
+}
+
+/// A type parameter of the generic body being checked.
+pub(crate) fn is_type_param(ty: &Type) -> bool {
+    matches!(ty, Type::TypeVar(n) if crate::compat::is_rigid_type_param(*n))
 }
 
 pub(crate) fn is_any_val(ty: &Type) -> bool {

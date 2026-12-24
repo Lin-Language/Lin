@@ -174,8 +174,12 @@ unsafe fn validate(
     let kind = desc.u8_at(node);
     let (tag, payload) = tag_payload(value);
 
-    // A keep-packed sum node is validated through its map view.
+    // A keep-packed sum node is validated through its map view. A record of another variant is
+    // refused from the node's discriminant, without building the view.
     if tag == TAG_SUMNODE && kind != KIND_JSON {
+        if other_variant(payload as *const u8, desc, node) {
+            return Err(format!("expected another variant at {}", path));
+        }
         let m = crate::map::dynamic_to_map(value as *const TaggedVal);
         let boxed = alloc_tagged(TAG_MAP, m as u64);
         let r = validate(boxed as *const u8, desc, node, path, cx);
@@ -574,6 +578,19 @@ unsafe fn layout_proves(desc: &Desc, node: usize, named: *const u8, depth: u32) 
         });
         proved
     })
+}
+
+/// Whether the record node at `node` requires a different discriminant from the one `sum_node` has.
+unsafe fn other_variant(sum_node: *const u8, desc: &Desc, node: usize) -> bool {
+    let node = unwrap_node(desc, node);
+    let Some((key, held)) = crate::sumnode::discriminant_of(sum_node) else { return false };
+    desc.u8_at(node) == KIND_OBJECT
+        && desc.object_fields(node).any(|(name, off)| {
+            let off = unwrap_node(desc, off);
+            name == (*key).as_str()
+                && desc.u8_at(off) == KIND_STRLIT
+                && desc.str_at(off + 3, desc.u16_at(off + 1) as usize) != (*held).as_str()
+        })
 }
 
 /// Whether the object `value` holds every string-literal field of the record node at `node`; `None`
