@@ -24,7 +24,7 @@ pub fn use_lld(cmd: &mut Command) {
     }
 }
 
-fn lld_for_this_host() -> Option<PathBuf> {
+pub fn lld_for_this_host() -> Option<PathBuf> {
     if !cfg!(target_os = "linux") {
         return None;
     }

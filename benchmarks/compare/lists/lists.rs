@@ -1,4 +1,5 @@
-// lists.rs — everyday list and iteration operations over numbers, strings and records.
+// lists.rs — everyday list and iteration operations over numbers, strings and records,
+// and in-place edits of lists.
 // Prints "RESULT=<int>". See lists.lin for the definition.
 use std::collections::{HashMap, HashSet};
 
@@ -10,6 +11,10 @@ const ROUNDS: i32 = 88;
 const PARTICLES: i32 = 50000;
 const PRODUCTS: i32 = 20000;
 const SHORT_RECORDS: usize = 1000;
+const EDIT_REPS: i32 = 100;
+const EDITS: usize = 4;
+const SORTED: usize = 1000;
+const QUEUE: usize = 3000;
 const SYLLABLES: [&str; 8] = ["ka", "lo", "mi", "ne", "ru", "sa", "ti", "vo"];
 
 #[derive(Clone, Copy)]
@@ -432,6 +437,90 @@ fn labels(rows: &[Product], salt: i32) -> i32 {
     text.len() as i32 * 100 + char_code(&text, salt as usize % text.len())
 }
 
+// Stacks, edits by index and queues
+
+fn brackets(xs: &[i32], salt: i32) -> i32 {
+    let mut open = Vec::new();
+    let mut matched = 0;
+    let mut unmatched = 0;
+    for &x in xs {
+        let token = (x + salt) % 6;
+        if token < 3 {
+            open.push(token);
+        } else if open.pop() == Some(token - 3) {
+            matched += 1;
+        } else {
+            unmatched += 1;
+        }
+    }
+    matched * 10000 + open.len() as i32 * 100 + unmatched
+}
+
+fn undo(xs: &[i32], salt: i32) -> i32 {
+    let mut history = Vec::new();
+    let mut total = 0;
+    for &x in xs {
+        if (x + salt) % 4 == 0 {
+            if let Some(last) = history.pop() {
+                total -= last;
+            }
+        } else {
+            history.push(x);
+            total += x;
+        }
+    }
+    let top = history.pop().unwrap_or(0);
+    (total + top * 7 + history.len() as i32) % 1000003
+}
+
+// Removes and reinserts EDITS items by index, then drops one.
+fn edit_list<T>(work: &mut Vec<T>, salt: usize, bump: impl Fn(T, usize) -> T) {
+    for k in 0..EDITS {
+        let item = work.remove((salt + k * 5) % work.len());
+        work.insert((salt * 3 + k * 7) % work.len(), bump(item, k));
+    }
+    work.remove(salt % work.len());
+}
+
+fn edit_numbers(xs: &[i32], salt: i32) -> i32 {
+    let mut work = xs.to_vec();
+    edit_list(&mut work, salt as usize, |item, k| item + k as i32);
+    work[0] + work[salt as usize % work.len()] * 3 + work[work.len() / 2] * 7
+}
+
+fn edit_words(ws: &[&str], salt: i32) -> i32 {
+    let mut work = ws.to_vec();
+    edit_list(&mut work, salt as usize, |item, _| item);
+    char_code(work[0], 1)
+        + char_code(work[salt as usize % work.len()], 3) * 128
+        + char_code(work[work.len() / 2], 5) * 16384
+}
+
+fn edit_particles(rows: &[Particle], salt: i32) -> i32 {
+    let mut work = rows.to_vec();
+    edit_list(&mut work, salt as usize, |item, _| item);
+    let at = salt as usize % work.len();
+    (work[0].id + work[at].x * 3 + work[work.len() / 2].id * 7) % 1000003
+}
+
+fn sorted_insert(xs: &[i32], salt: i32) -> i32 {
+    let mut sorted: Vec<i32> = Vec::new();
+    for i in 0..SORTED {
+        let item = (xs[i] * 7 + salt + i as i32) % 10000;
+        let at = sorted.partition_point(|&x| x < item);
+        sorted.insert(at, item);
+    }
+    sorted[0] + sorted[SORTED / 2] * 3 + sorted[salt as usize % SORTED] * 7 + sorted[SORTED - 1] * 11
+}
+
+fn drain(xs: &[i32], salt: i32) -> i32 {
+    let mut queue = xs[salt as usize..salt as usize + QUEUE].to_vec();
+    (0..QUEUE as i32).fold(0, |acc, i| {
+        let item = queue.remove(0);
+        (acc + item * (i % 7 + 1)) % 1000003
+    })
+}
+
 fn main() {
     let mut rng = Rng(4321);
 
@@ -469,6 +558,9 @@ fn main() {
         .collect();
     let mut products_by_price = products.clone();
     products_by_price.sort_by_key(|p| p.price * 100000 + p.id);
+    let short_words: Vec<Vec<&str>> = (0..SHORTS as usize)
+        .map(|g| words[g..g + 8 + g % 9].iter().map(String::as_str).collect())
+        .collect();
 
     let mut check: i64 = 0;
     let folds: [fn(&[i32], i32) -> i32; 7] = [
@@ -533,6 +625,18 @@ fn main() {
         check = mix(check, search_products(&products_by_price, salt));
         check = mix(check, by_category(&products, salt));
         check = mix(check, labels(&products_by_price, salt));
+    }
+
+    for _ in 0..EDIT_REPS {
+        let salt = rng.draw(1000);
+
+        check = shorts.iter().fold(check, |h, xs| mix(h, brackets(xs, salt)));
+        check = mix(check, undo(&numbers, salt));
+        check = shorts.iter().fold(check, |h, xs| mix(h, edit_numbers(xs, salt)));
+        check = short_words.iter().fold(check, |h, ws| mix(h, edit_words(ws, salt)));
+        check = short_particles.iter().fold(check, |h, rows| mix(h, edit_particles(rows, salt)));
+        check = mix(check, sorted_insert(&numbers, salt));
+        check = mix(check, drain(&numbers, salt));
     }
 
     println!("RESULT={}", check);

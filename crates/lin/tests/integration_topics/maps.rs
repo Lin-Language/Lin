@@ -3672,3 +3672,50 @@ run(7)
         assert_eq!(out, want);
     }
 }
+
+// A write through a variable holding `{ K: V } | Null` borrows the box the variable holds: a `Null`
+// variable makes it a no-op, and the map written is the one held once the key and value are computed.
+#[test]
+fn test_writing_through_a_nullable_map_variable() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+type M = { String: String }
+val outer: { String: M } = { "a": { "n": "0" }, "b": {} }
+
+var top: M | Null = outer["a"]
+val run = (i: Int32): Null =>
+  var none: M | Null = outer["missing"]
+  none["k ${i}"] = "dropped ${i}"
+  var local: M | Null = outer["a"]
+  local["l ${i}"] = "v ${i}"
+  var swapped: M | Null = outer["a"]
+  val other: M = { "was": "swapped in ${i}" }
+  val swap = (): String =>
+    swapped = other
+    return "after ${i}"
+  swapped["s"] = swap()
+  print("${toString(none)} ${toString(other)}")
+  var cleared: M | Null = outer["b"]
+  val clear = (): String =>
+    cleared = null
+    return "gone ${i}"
+  cleared["c"] = clear()
+  top["t ${i}"] = "g ${i}"
+  return null
+
+range(0, 3).for(i => run(i))
+print(toString(outer))
+"##;
+    let want = vec![
+        r#"null {"was": "swapped in 0", "s": "after 0"}"#,
+        r#"null {"was": "swapped in 1", "s": "after 1"}"#,
+        r#"null {"was": "swapped in 2", "s": "after 2"}"#,
+        r#"{"a": {"n": "0", "l 0": "v 0", "t 0": "g 0", "l 1": "v 1", "t 1": "g 1", "l 2": "v 2", "t 2": "g 2"}, "b": {}}"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}

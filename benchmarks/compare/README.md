@@ -17,7 +17,7 @@ non-fused record-array combinators, string splitting/indexing/building, and
 integer- plus string-keyed map read-modify-write. A JSON round-trip workload is not
 included because Rust has no JSON in its standard library and the suite uses no
 third-party packages. `lists` is the everyday list and iteration vocabulary over
-numbers, strings and records.
+numbers, strings and records, including the in-place edits of a list.
 
 This is **indicative, not authoritative**. It measures whole-process wall-clock
 on one machine — it is *not* a definitive cross-language ranking. See
@@ -74,7 +74,7 @@ all languages and are the single source of truth:
 | `analytics`| Record-array data processing with the non-fused combinators: `partition`, `sortBy`, `slice`, `groupBy`, `minBy` | ROWS=60000, ROUNDS=600, TOP=500 | `17617927848` |
 | `csvparse` | String processing: build a CSV with interpolation + `join`, `split` lines and fields, parse ints, `charCode` scan, build output strings | ROWS=20000, ROUNDS=300 | `79133736` |
 | `hashjoin` | Hash-map heavy: join an event stream against a customer table with an integer-keyed map and string-keyed read-modify-write totals | CUSTOMERS=60000, EVENTS=32000000 | `40288022443` |
-| `lists` | Everyday list and iteration operations over numbers, strings and records, on many short lists and on long ones | REPS=570, SHORTS=1000, NUMBERS=5000, WORDS=2000, ROUNDS=88, PARTICLES=50000, PRODUCTS=20000, SHORT_RECORDS=1000 | `788622534` |
+| `lists` | Everyday list and iteration operations over numbers, strings and records, on many short lists and on long ones; stacks, insertion and removal by index, sorted insertion, front removal | REPS=570, SHORTS=1000, NUMBERS=5000, WORDS=2000, ROUNDS=88, PARTICLES=50000, PRODUCTS=20000, SHORT_RECORDS=1000, EDIT_REPS=100, EDITS=4, SORTED=1000, QUEUE=3000 | `171279619` |
 
 Workload sizes are chosen so the Lin build runs roughly 1-2 s (on the reference
 development machine) and the fastest compiled language (Lin, Rust or Go) runs for at
@@ -217,12 +217,18 @@ Per-workload checksum definitions:
   REPS=570 repetitions cover numbers and strings: map/filter/reduce chains, some/every/find
   stopping at varying positions and scanning to the end, indexed callbacks (also after a
   filter), sum/min/max, take/drop/slice, concat, reverse, zip, sliding, chunk, unique,
-  sortBy, indexOf/contains, flatMap and join. ROUNDS=88 rounds, about a third of Lin's time,
+  sortBy, indexOf/contains, flatMap and join. ROUNDS=88 rounds, a little under a third of Lin's time,
   cover records: build with map, scans of one and several fields in creation and sorted
   order, min/max by field, filter, some/every/find, sortBy, map to new records and to
   numbers, flatMap, group by a string field, and one pass that updates `score` in place.
   No scan of the sorted list reads `score`, so a sorted list that shares its records and one
-  that holds copies give the same result. → `788622534`.
+  that holds copies give the same result. EDIT_REPS=100 repetitions, about a seventh of
+  Lin's time, edit lists in place: each of the short lists is used as a bracket-matching stack
+  (push, pop) and the 5000 numbers as an undo history; copies of the short number lists, of
+  1000 short word lists and of the short record lists have EDITS=4 items removed by index and
+  inserted elsewhere, then one more removed; SORTED=1000 numbers are inserted one at a time at
+  their place in a sorted list, found by binary search; and QUEUE=3000 numbers are taken off
+  the front of a list one by one. → `171279619`.
 
 ## How to run
 
@@ -340,7 +346,10 @@ cell `MISMATCH` and adds a line to the correctness footer
     class for `Particle` because a Java record cannot be updated in place. C# and Java times
     include LINQ and stream set-up on many short lists, which is how such code is normally
     written there, so `lists` measures that style and not the fastest loop each language
-    can do.
+    can do. The in-place edits use each language's growable list (`Vec`, a Go slice with
+    `slices.Insert`/`slices.Delete`, a JS array, a Python `list`, `ArrayList`, `List<T>`,
+    `seq`), and items are taken off the front with that list's ordinary removal, not a deque
+    or a re-slice. That removal shifts every remaining item in some of them and not in others.
 
 ## Missing-toolchain behaviour
 
