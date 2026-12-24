@@ -38,7 +38,7 @@ pub(crate) fn note_widened_params(source: &TypedExpr, from: &Type, to: &Type, bu
     }
 }
 
-pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, only_reads: bool, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     if let (TypedExpr::Function { name, params, body, ret_type, captures, thread_bound, .. },
             Some(Type::Function { params: cb_params, ret: cb_ret, .. })) = (a, param_ty)
     {
@@ -100,6 +100,12 @@ pub(crate) fn lower_call_arg(a: &TypedExpr, param_ty: Option<&Type>, builder: &m
     let widened = widen_narrowed_sum_arg(a, param_ty, builder);
     let a = widened.as_ref().unwrap_or(a);
     let t = lower_expr(a, builder, ctx);
+    // A callee that keeps or writes what it is given gets a value of its own where the slot's
+    // fields are typed differently.
+    let t = match param_ty {
+        Some(p) if crate::map_copy::map_record_copy(&a.ty(), p).is_some() && !only_reads => super::coerce::copy_map_record(t, &a.ty(), p, builder),
+        _ => t,
+    };
     let coerced = lower_coerce_arg(t, &a.ty(), param_ty, builder);
     coerced
 }
@@ -171,6 +177,7 @@ pub(crate) fn lower_call_arg_tracked(
     param_ty: Option<&Type>,
     i: usize,
     cb_idx: Option<usize>,
+    only_reads: bool,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
@@ -196,11 +203,11 @@ pub(crate) fn lower_call_arg_tracked(
     // Combinator callback position: enable the safe captured-cell context while lowering.
     if cb_idx == Some(i) {
         ctx.safe_callback_depth += 1;
-        let t = lower_call_arg(a, param_ty, builder, ctx);
+        let t = lower_call_arg(a, param_ty, only_reads, builder, ctx);
         ctx.safe_callback_depth -= 1;
         return t;
     }
-    lower_call_arg(a, param_ty, builder, ctx)
+    lower_call_arg(a, param_ty, only_reads, builder, ctx)
 }
 
 /// A non-tail self-call of a local function `val` (see [`SelfCall`]): a direct call of the function
@@ -210,7 +217,7 @@ pub(crate) fn lower_call_arg_tracked(
 fn lower_self_call(sc: &SelfCall, args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let mut lowered: Vec<Temp> = if sc.is_closure { vec![Temp(0)] } else { Vec::new() };
     for (i, a) in args.iter().enumerate() {
-        lowered.push(lower_call_arg_tracked(a, sc.params.get(i), i, None, builder, ctx));
+        lowered.push(lower_call_arg_tracked(a, sc.params.get(i), i, None, false, builder, ctx));
     }
     let same = sc.ret == *result_type || matches!(sc.ret, Type::Null | Type::Never) || conv::aliases_source(&sc.ret, result_type);
     let call_ty = if same { result_type.clone() } else { sc.ret.clone() };
@@ -415,7 +422,8 @@ pub(crate) fn lower_call(
                 .iter()
                 .enumerate()
                 .map(|(i, a)| {
-                    let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
+                    let only_reads = ctx.effects.only_reads(func, i);
+                    let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, only_reads, builder, ctx);
                     arg
                 })
                 .collect();
@@ -498,7 +506,8 @@ pub(crate) fn lower_call(
                 .iter()
                 .enumerate()
                 .map(|(i, a)| {
-                    let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
+                    let only_reads = ctx.effects.only_reads(func, i);
+                    let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, only_reads, builder, ctx);
                     // A parameter the callee itself types by a recursive record's name (a generic
                     // specialization) takes a box; a written-out record enters one that shares it.
                     if let Some(named) = ctx.global_fn_params.get(slot).and_then(|d| d.get(i)) {
@@ -642,7 +651,8 @@ fn lower_value_call(
         .map(|(i, a)| {
             // Indirect call through a closure value: the callee is not a known synchronous
             // combinator, so cb_idx is None (no safe captured-cell context — conservative).
-            let arg = lower_call_arg_tracked(a, param_tys.get(i), i, None, builder, ctx);
+            let only_reads = ctx.effects.only_reads(func, i);
+            let arg = lower_call_arg_tracked(a, param_tys.get(i), i, None, only_reads, builder, ctx);
             // A record someone else holds, converted for the call: a write to the copy is lost.
             if let Some(param_ty) = param_tys.get(i).and_then(crate::anon_safety::param_copy_target) {
                 let param_ty = &param_ty;

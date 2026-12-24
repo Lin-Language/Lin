@@ -2146,7 +2146,7 @@ type Tree<T> = Leaf<T> | Node<T>
 val t: Tree<Int32> = { "k": "leaf", "v": 3 }
 print(t)
 "#);
-    assert!(err.contains("can't refer to itself"), "got: {err}");
+    assert!(err.contains("requires 1 type argument(s)"), "got: {err}");
 }
 
 #[test]

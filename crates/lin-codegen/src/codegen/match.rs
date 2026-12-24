@@ -484,6 +484,12 @@ impl<'ctx> Codegen<'ctx> {
         {
             return self.context.ptr_type(AddressSpace::default()).const_null().into();
         }
+        if let Some(graph) = lin_ir::map_copy::map_record_copy(from_ty, to_ty) {
+            return self.compile_map_copy(val, from_ty, to_ty, &graph);
+        }
+        if let Some(copy) = lin_ir::map_copy::function_copy(from_ty, to_ty) {
+            return self.compile_function_copy(val.into_pointer_value(), &copy);
+        }
         // The conversion table (`lin_ir::conv::repr_conversions`) lists, in order, the repr-dependent
         // conversions whose static guard holds for this (source repr, from, to); an executor may still
         // decline on the LLVM value's shape, and the type-driven cascade is the final fallback.
@@ -493,6 +499,36 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         self.compile_ir_coerce(val, from_ty, to_ty)
+    }
+
+    /// An owned copy of the record `val`, held as a map, in the form a `to_ty` slot takes.
+    fn compile_map_copy(
+        &mut self,
+        val: BasicValueEnum<'ctx>,
+        from_ty: &Type,
+        to_ty: &Type,
+        graph: &lin_ir::map_copy::CopyGraph,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let node = self.map_copy_nodes(graph);
+        if matches!((from_ty, to_ty), (Type::Array(_), Type::Array(_)) | (Type::FixedArray(_), Type::FixedArray(_))) {
+            let copy = self.get_or_declare_fn("lin_record_copy_list", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            return self.builder.call(copy, &[val.into(), node.into()], "record_copy_list").try_as_basic_value().unwrap_basic();
+        }
+        let boxed = Self::is_union_type(from_ty);
+        let name = if boxed { "lin_record_copy_boxed" } else { "lin_record_copy_map" };
+        let copy = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let copied = self.builder.call(copy, &[val.into(), node.into()], "record_copy").try_as_basic_value().unwrap_basic();
+        match (boxed, Self::is_union_type(to_ty)) {
+            (false, true) => self.box_value(copied, from_ty),
+            (true, false) => {
+                let map = self.builder.call(self.rt.unbox_ptr, &[copied.into()], "record_copy_map").try_as_basic_value().unwrap_basic();
+                let free = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                self.builder.call(free, &[copied.into()], "");
+                map
+            }
+            _ => copied,
+        }
     }
 
     fn exec_repr_conv(
@@ -584,19 +620,11 @@ impl<'ctx> Codegen<'ctx> {
         {
             return self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
         }
+        // → a different sum layout (nullable, or non-null by narrowing).
+        if Self::nullable_sum_type(to_ty).is_some() || Self::is_sum_type(to_ty) {
+            return self.sumnode_copy_or_null(val, to_ty);
+        }
         let boxed = self.box_nullable_sumnode(val.into_pointer_value(), &sum_ty, llvm_fn);
-        // → a different nullable sum layout: re-project from the transient box.
-        if let Some(to_sum) = Self::nullable_sum_type(to_ty) {
-            let proj = self.project_nullable_sumnode(boxed, &Type::TypeVar(u32::MAX), &to_sum, llvm_fn);
-            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
-            return proj;
-        }
-        // → a different sum layout (non-null by narrowing).
-        if Self::is_sum_type(to_ty) {
-            let node = self.sumnode_project_from_boxed(boxed, &Type::TypeVar(u32::MAX), to_ty, llvm_fn);
-            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
-            return node;
-        }
         // → AnyVal / union / generic: the fresh +1 box (or null).
         return boxed;
     }
@@ -618,13 +646,8 @@ impl<'ctx> Codegen<'ctx> {
         }
         // A `*SumNode` with a DIFFERENT tag layout (a sub-union): materialize, then project
         // into the destination layout (a fresh +1 node).
-        if let Some(src_sum) = src_repr.sumnode_sum_ty() {
-            let src_sum = src_sum.clone();
-            let obj = self.sumnode_materialize_to_object(val, &src_sum, llvm_fn);
-            let boxed = self.box_map_of(obj);
-            let node = self.sumnode_project_from_boxed(boxed, &Type::TypeVar(u32::MAX), &to_sum, llvm_fn);
-            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
-            return node;
+        if src_repr.sumnode_sum_ty().is_some() {
+            return self.sumnode_copy_or_null(val, &Type::flatten_union(vec![to_sum, Type::Null]));
         }
         // A sealed-variant source goes through the sum projection, non-null.
         if Self::sealed_scalar_fields(from_ty).is_some() {
@@ -677,9 +700,7 @@ impl<'ctx> Codegen<'ctx> {
                     _ => false,
                 }
             }
-            (Type::Union(xs), Type::Union(ys)) => {
-                xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(p, q)| self.deep_layout_eq(p, q, assumed))
-            }
+            (Type::Union(_), Type::Union(_)) => Type::union_members_match(x, y, |p, q| self.deep_layout_eq(p, q, assumed)),
             (Type::Object { fields: fa, .. }, Type::Object { fields: fb, .. })
                 if Type::sealed_fields(x).is_some() && Type::sealed_fields(y).is_some() =>
             {
@@ -713,6 +734,11 @@ impl<'ctx> Codegen<'ctx> {
         Some(self.builder.call(f, &[val.into()], "nr_rp").try_as_basic_value().unwrap_basic())
     }
 
+    pub(crate) fn record_reproject_recurses(&self, from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> bool {
+        (Self::fields_mention_named(from) || Self::fields_mention_named(to))
+            && to.iter().any(|(k, tf)| from.get(k).is_some_and(|sf| self.nullable_record_layouts_differ(sf, tf)))
+    }
+
     /// The helper `ptr(ptr)` that re-projects one raw nullable record of layout `from` into a fresh
     /// struct of layout `to` (null -> null), emitted once per layout pair. It is DEEP (#501): a
     /// nested nullable-record field whose layouts differ too (the `next` of a reordered recursive
@@ -724,7 +750,7 @@ impl<'ctx> Codegen<'ctx> {
     /// does a recursive one none of whose own record fields needs re-projecting. Otherwise (a field
     /// type mentions a `Named` record and some nested nullable-record field's layout differs) it goes
     /// through `nrrp_worker_fn`, which is cycle-safe and drains an explicit worklist rather than recursing.
-    fn nullable_record_reproject_fn(&mut self, from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> inkwell::values::FunctionValue<'ctx> {
+    pub(crate) fn nullable_record_reproject_fn(&mut self, from: &indexmap::IndexMap<String, Type>, to: &indexmap::IndexMap<String, Type>) -> inkwell::values::FunctionValue<'ctx> {
         let fname = format!("__lin_nrrp_{}", Self::nrrp_key(from, to));
         if let Some(f) = self.module.get_function(&fname) {
             return f;
@@ -733,8 +759,7 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         // Only a record with a nested nullable-record field that itself needs re-projecting can be
         // walked (or be cyclic through the walk); any other pair copies one level directly.
-        let recursive = (Self::fields_mention_named(from) || Self::fields_mention_named(to))
-            && to.iter().any(|(k, tf)| from.get(k).is_some_and(|sf| self.nullable_record_layouts_differ(sf, tf)));
+        let recursive = self.record_reproject_recurses(from, to);
         // Declared before the body is emitted so a nested field of the same pair can call it.
         let f = self.module.add_function(&fname, ptr_ty.fn_type(&[ptr_ty.into()], false), None);
         let worker = if recursive { Some(self.nrrp_worker_fn(from, to)) } else { None };
@@ -1012,11 +1037,7 @@ impl<'ctx> Codegen<'ctx> {
         // Add`, whose resolved variants hold `Ex`-typed child slots): the destination is a
         // `*SumNode` of its own layout, so materialize, then project into it (a fresh +1 node).
         if Self::is_sum_type(to_ty) && !Type::same_sum_tags(&sum_ty, to_ty) {
-            let obj = self.sumnode_materialize_to_object(val, &sum_ty, llvm_fn);
-            let boxed = self.box_map_of(obj);
-            let node = self.sumnode_project_from_boxed(boxed, &Type::TypeVar(u32::MAX), to_ty, llvm_fn);
-            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
-            return node;
+            return self.sumnode_copy_or_null(val, to_ty);
         }
         // sum → AnyVal / union / generic / unsealed object: materialize to a boxed LinMap, then
         // box as TAG_MAP if the target is a union/AnyVal wildcard.
@@ -1275,6 +1296,12 @@ impl<'ctx> Codegen<'ctx> {
         // sealed Object is not `is_union_type` but DOES need a representation conversion.
         let from_sealed = Self::sealed_scalar_fields(from_ty).is_some();
         let to_sealed = Self::sealed_scalar_fields(to_ty).is_some();
+        // One record type, spelled differently: the same record, not a copy of it.
+        if let (Some(from), Some(to)) = (Self::sealed_scalar_fields(from_ty), Self::sealed_scalar_fields(to_ty)) {
+            if val.is_pointer_value() && Type::same_layout(from, to) && lin_ir::anon_safety::declared_alike(from_ty, to_ty) && self.deep_same_layout(from, to) {
+                return val;
+            }
+        }
         if to_sealed {
             // PROJECTION: a wider/AnyVal/unsealed/other-sealed source → a fresh sealed struct.
             // Non-mutating; the source keeps its own ownership (released by its own scope).

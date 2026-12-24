@@ -84,23 +84,6 @@ pub struct TypeDecl {
     /// not module-scoped (generic-parameter placeholders, tag-less checkers such as unit tests and
     /// the LSP), whose identity is just their bare name.
     pub id: Option<String>,
-    /// The body with every reference to a declaration of its module left `Named`. Set for a declaration that
-    /// reaches a group of mutually recursive ones: unfolding starts from this, never from `body`, so nothing
-    /// already unfolded is unfolded again (COMPILER.md § Type size limit).
-    pub one_level: Option<Type>,
-}
-
-impl TypeDecl {
-    /// What an unfolding of this declaration starts from.
-    pub fn unfolds_from(&self) -> &Type {
-        // A declaration still standing as its own placeholder has not been resolved yet, and its
-        // name stays `Named` wherever it is met until it is.
-        let unresolved = matches!(&self.body, Type::Named(n) if Some(n) == self.id.as_ref());
-        match &self.one_level {
-            Some(one_level) if !unresolved => one_level,
-            _ => &self.body,
-        }
-    }
 }
 
 impl Default for TypeEnv {
@@ -445,15 +428,14 @@ impl TypeEnv {
     }
 
     pub fn define_type(&mut self, name: String, params: Vec<String>, body: Type) {
-        self.type_decls.insert(name, TypeDecl { params, body, id: None, one_level: None });
+        self.type_decls.insert(name, TypeDecl { params, body, id: None });
     }
 
     /// Define a module-scoped declaration: visible under its local name AND under its unique id
     /// (the payload of `Named` references to it). `local_name` may be an import alias
     /// (`import { Node as LNode }`); the id is the declaring module's.
     pub fn define_type_with_id(&mut self, local_name: String, id: String, params: Vec<String>, body: Type) {
-        let one_level = self.type_decls.get(&id).and_then(|d| d.one_level.clone());
-        let decl = TypeDecl { params, body, id: Some(id.clone()), one_level };
+        let decl = TypeDecl { params, body, id: Some(id.clone()) };
         if local_name != id {
             self.type_decls.insert(local_name, decl.clone());
         }
@@ -468,21 +450,8 @@ impl TypeEnv {
         if !self.type_decls.contains_key(id) {
             self.type_decls.insert(
                 id.to_string(),
-                TypeDecl { params: params.to_vec(), body: body.clone(), id: Some(id.to_string()), one_level: None },
+                TypeDecl { params: params.to_vec(), body: body.clone(), id: Some(id.to_string()) },
             );
-        }
-    }
-
-    /// Every name and id of a declaration that has a one-level body.
-    pub fn names_with_one_level_body(&self) -> std::collections::HashSet<String> {
-        self.type_decls.iter().filter(|(_, d)| d.one_level.is_some()).map(|(name, _)| name.clone()).collect()
-    }
-
-    pub fn set_one_level_body(&mut self, local_name: &str, id: &str, body: &Type) {
-        for name in [local_name, id] {
-            if let Some(decl) = self.type_decls.get_mut(name) {
-                decl.one_level = Some(body.clone());
-            }
         }
     }
 

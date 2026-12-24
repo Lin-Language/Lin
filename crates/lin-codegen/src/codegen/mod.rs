@@ -4190,6 +4190,9 @@ impl<'ctx> Codegen<'ctx> {
                                 arr_v
                             };
                             self.unpin_operands(func, pins, &mut temp_map);
+                            if matches!(func.temp_types.get(dst), Some(Type::FixedArray(_))) {
+                                self.fix_list_length(arr, elements.len());
+                            }
                             temp_map.insert(*dst, arr);
                         }
                         Instruction::MakeClosure { dst, func: fid, captures, capture_kinds, ret_ty: closure_ty, thread_bound } => {

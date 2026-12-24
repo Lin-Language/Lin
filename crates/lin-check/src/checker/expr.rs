@@ -571,12 +571,12 @@ impl Checker {
         }
     }
 
-    /// Converts the tuples a function body yields to its declared list, at each branch: the join of the
+    /// Converts the tuples a value yields to its declared list, at each branch: the join of the
     /// branches would hide that they are tuples. True if there was one.
-    pub(super) fn tuple_tails_as_list(&self, body: &mut TypedExpr, declared: &Type) -> bool {
+    pub(super) fn tuple_tails_as_list(&mut self, value: &mut TypedExpr, declared: &Type) -> bool {
         let slot = self.resolve_named_body(declared).unwrap_or_else(|| declared.clone());
         let is_list = matches!(slot, Type::Array(_));
-        match body {
+        match value {
             TypedExpr::If { then_br, else_br, result_type, .. } => {
                 let changed = self.tuple_tails_as_list(then_br, declared) | self.tuple_tails_as_list(else_br, declared);
                 if changed && is_list && self.types_compatible(&then_br.ty(), &slot) && self.types_compatible(&else_br.ty(), &slot) {
@@ -605,11 +605,61 @@ impl Checker {
                 let from = leaf.ty();
                 let Some(list) = crate::compat::list_slot_for(&from, &slot).cloned() else { return false };
                 let span = leaf.span();
-                let value = std::mem::replace(leaf, TypedExpr::NullLit(span));
-                *leaf = TypedExpr::Coerce { expr: Box::new(value), from, to: list, span };
+                if self.types_compatible(&from, &list) {
+                    let value = std::mem::replace(leaf, TypedExpr::NullLit(span));
+                    *leaf = TypedExpr::Coerce { expr: Box::new(value), from, to: list, span };
+                } else if let Some(copy) = self.copy_tuple_into_list(leaf, &slot) {
+                    *leaf = copy;
+                } else {
+                    return false;
+                }
                 true
             }
         }
+    }
+
+    /// Whether each of a tuple's elements may be stored as an `element`. Compared as tuples, which
+    /// refuses an `AnyVal` where a type is required (ADR-009).
+    fn elements_assignable(&self, elements: &[Type], element: &Type) -> bool {
+        let one = |t: &Type| Type::FixedArray(vec![t.clone()]);
+        elements.iter().all(|e| self.types_compatible(&one(e), &one(element)))
+    }
+
+    /// A tuple stored under a wider list type, as the list literal of its elements (spec 5.3):
+    /// each is stored as an assignment of it would be.
+    fn copy_tuple_into_list(&mut self, value: &TypedExpr, expected: &Type) -> Option<TypedExpr> {
+        let from = value.ty();
+        let Type::FixedArray(elements) = self.resolve_named_body(&from).unwrap_or_else(|| from.clone()) else { return None };
+        let list = match self.resolve_named_body(expected).unwrap_or_else(|| expected.clone()) {
+            list @ Type::Array(_) => list,
+            Type::Union(members) => members
+                .iter()
+                .map(|m| self.resolve_named_body(m).unwrap_or_else(|| m.clone()))
+                .find(|m| matches!(m, Type::Array(element) if self.elements_assignable(&elements, element)))?,
+            _ => return None,
+        };
+        let Type::Array(element) = &list else { return None };
+        if !self.elements_assignable(&elements, element) {
+            return None;
+        }
+        let span = value.span();
+        let slot = self.env.define_at(format!("tuple copy {}", self.env.next_slot()), from.clone(), false, None);
+        let items = elements
+            .into_iter()
+            .enumerate()
+            .map(|(i, result_type)| TypedExpr::Index {
+                object: Box::new(TypedExpr::LocalGet { slot, ty: from.clone(), span }),
+                key: Box::new(TypedExpr::IntLit(i as i64, Type::Int32, span)),
+                result_type,
+                span,
+            })
+            .collect();
+        Some(TypedExpr::Block {
+            stmts: vec![TypedStmt::Val { slot, name: None, value: value.clone(), ty: from, annotated: false, span }],
+            expr: Box::new(TypedExpr::MakeArray { elements: items, spreads: Vec::new(), ty: list.clone(), span }),
+            ty: list,
+            span,
+        })
     }
 
     /// `value` (an `AnyVal`) converted to `target` after checking all of it.
@@ -1788,6 +1838,13 @@ impl Checker {
 
         // A record literal is exact: a field it omits is absent (ADR-021).
         if !self.expr_types_compatible(expr, &actual_ty, expected) {
+            let mut copied = inferred.clone();
+            if self.tuple_tails_as_list(&mut copied, expected)
+                && !self.function_value_crosses_anyval(expr, &actual_ty, expected)
+                && self.types_compatible(&copied.ty(), expected)
+            {
+                return Ok(copied);
+            }
             let mut msg = format!("Expected type {}, got {}", expected, actual_ty);
             if let Some(breakdown) = self.explain_mismatch_from(&actual_ty, expected, Self::is_exact_record_literal(expr)) {
                 msg.push_str(&breakdown);

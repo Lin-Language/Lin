@@ -290,7 +290,7 @@ pub fn may_hold_wider(origin: &Type, declared: &Type) -> bool {
         return true;
     }
     let Type::Union(ms) = origin else { return false };
-    if Type::sum_type_eligible(&unfolded(&non_null(origin))) {
+    if Type::sum_type_eligible(&unfolded(origin)) {
         return false;
     }
     let declared = unfolded(declared);
@@ -830,7 +830,8 @@ impl Walker<'_> {
                 };
                 match slots {
                     Some((pd, ld, full)) => {
-                        if pd == ld {
+                        let typed = !matches!(pd, Type::TypeVar(_)) && !matches!(ld, Type::TypeVar(_));
+                        if pd == ld || typed && same_shape(&ld, &pd) {
                             self.may_write = true;
                         } else if self.reject.is_none() {
                             self.reject = Some(Reject {

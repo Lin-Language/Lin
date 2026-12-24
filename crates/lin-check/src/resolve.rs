@@ -1,5 +1,4 @@
 use indexmap::IndexMap;
-use std::borrow::Cow;
 use lin_common::Span;
 use lin_parse::ast::TypeExpr;
 use std::sync::atomic::Ordering::Relaxed;
@@ -26,16 +25,6 @@ pub fn resolve_type_spanned(
     resolve_type_inner(type_expr, env, &mut std::collections::HashSet::new())
 }
 
-/// [`resolve_type_spanned`] inside the declarations named by `visiting`, which stay `Named`.
-pub(crate) fn resolve_type_spanned_within(
-    type_expr: &TypeExpr,
-    env: &TypeEnv,
-    visiting: &mut std::collections::HashSet<String>,
-) -> Result<Type, (Span, String, Option<String>)> {
-    start_expansion(env);
-    resolve_type_inner(type_expr, env, visiting)
-}
-
 /// Most type nodes one expansion may unfold (COMPILER.md § Type size limit).
 pub(crate) const TYPE_SIZE_LIMIT: usize = 1_000_000;
 
@@ -60,18 +49,7 @@ pub(crate) fn expand_declaration(
     visiting: &mut std::collections::HashSet<String>,
 ) -> Result<Type, String> {
     start_expansion(env);
-    expand_named_body(&body_of_visited(ty, visiting), env, visiting)
-}
-
-/// The body of a declaration being unfolded, without the declaration's own name: with it the body
-/// would read as a reference back to itself.
-fn body_of_visited<'a>(ty: &'a Type, visiting: &std::collections::HashSet<String>) -> Cow<'a, Type> {
-    match ty {
-        Type::Object { fields, sealed, name: Some(n) } if visiting.contains(n) => {
-            Cow::Owned(Type::Object { fields: fields.clone(), sealed: *sealed, name: None })
-        }
-        _ => Cow::Borrowed(ty),
-    }
+    expand_named_body(ty, env, visiting)
 }
 
 fn resolve_type_inner(
@@ -700,7 +678,7 @@ fn resolve_named_cycle(
                 if decl.params.is_empty() {
                     visiting.insert(name.to_string());
                     visiting.insert(key.clone());
-                    let expanded = expand_named_body(&body_of_visited(decl.unfolds_from(), visiting), env, visiting)?;
+                    let expanded = expand_named_body(&decl.body.clone(), env, visiting)?;
                     visiting.remove(name);
                     visiting.remove(&key);
                     // PERFORMANCE.md § Nullable sums / #163: remember which discriminants the alias really has, so
@@ -752,46 +730,19 @@ pub(crate) fn expand_named_body(
         Type::FixedArray(ts) => Ok(Type::FixedArray(
             ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>()?
         )),
-        Type::Union(ts) => {
-            let members: Vec<Type> = ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>()?;
-            // A name that stands for a union gives its members to the union holding it, as
-            // writing it out in the source would.
-            let nested = members.iter().any(|m| matches!(m, Type::Union(_)));
-            let mut union = if nested { Type::flatten_union(members) } else { Type::Union(members) };
-            if Type::candidate_sum_tags(&union).is_some() {
-                write_out_variant_records(&mut union, env, visiting)?;
-            }
-            Ok(union)
-        }
-        Type::Object { fields, name, .. } => {
-            // A record already unfolded from its declaration keeps that name and stops there, so
-            // each recursive type has one spelling however it was reached.
-            if let Some(n) = name {
-                if visiting.contains(n) {
-                    return Ok(Type::Named(n.clone()));
-                }
-            }
+        Type::Union(ts) => Ok(Type::Union(
+            ts.iter().map(|t| expand_named_body(t, env, visiting)).collect::<Result<_, _>>()?
+        )),
+        Type::Object { fields, .. } => {
             // STAGE 0.5 SEAL POINT. `expand_named_body` is reached ONLY while unfolding the body
             // of a named record type declaration (`type T = { … }`) for a non-recursive `: T`
             // annotation. Mark the unfolded object SEALED so named-record identity survives
             // resolution (today it was discarded by collapsing to a bare field map).
             let mut out = IndexMap::new();
-            let entered = name.as_ref().filter(|n| visiting.insert((*n).clone()));
             for (k, v) in fields {
-                let mut field = expand_named_body(v, env, visiting)?;
-                // A field that always holds its record is stored by that record's layout, so it is
-                // written out; only a field that can hold nothing, or a list or map, stops at the name.
-                write_out_record(&mut field, env, visiting)?;
-                out.insert(k.clone(), field);
+                out.insert(k.clone(), expand_named_body(v, env, visiting)?);
             }
-            if let Some(n) = entered {
-                visiting.remove(n);
-            }
-            let object = Type::sealed_object(out);
-            Ok(match name {
-                Some(n) => object.with_type_name(n),
-                None => object,
-            })
+            Ok(Type::sealed_object(out))
         }
         Type::Function { params, ret, required, lset, opaque } => Ok(Type::Function {
             params: params.iter().map(|p| expand_named_body(p, env, visiting)).collect::<Result<_, _>>()?,
@@ -810,52 +761,6 @@ pub(crate) fn expand_named_body(
         Type::Map { key, value, name } => Ok(Type::Map { key: Box::new(expand_named_body(key, env, visiting)?), value: Box::new(expand_named_body(value, env, visiting)?), name: name.clone() }),
         other => Ok(other.clone()),
     }
-}
-
-/// A sum is stored by the fields of its variants, so a record one of them holds is written out
-/// also where the sum is reached from inside that record's own declaration: the sum then has one
-/// spelling, and one layout, wherever it is met.
-fn write_out_variant_records(
-    union: &mut Type,
-    env: &TypeEnv,
-    visiting: &mut std::collections::HashSet<String>,
-) -> Result<(), String> {
-    let Type::Union(variants) = union else { return Ok(()) };
-    for variant in variants {
-        let Type::Object { fields, .. } = variant else { continue };
-        for field in fields.values_mut() {
-            match field {
-                Type::Union(members) => {
-                    for member in members {
-                        write_out_record(member, env, visiting)?;
-                    }
-                }
-                _ => write_out_record(field, env, visiting)?,
-            }
-        }
-    }
-    Ok(())
-}
-
-fn write_out_record(
-    ty: &mut Type,
-    env: &TypeEnv,
-    visiting: &mut std::collections::HashSet<String>,
-) -> Result<(), String> {
-    let Type::Named(name) = ty else { return Ok(()) };
-    let written = format!("written out {name}");
-    if !visiting.contains(name.as_str()) || visiting.contains(&written) {
-        return Ok(());
-    }
-    let Some(decl) = env.lookup_type(name).filter(|d| d.params.is_empty()) else { return Ok(()) };
-    if !matches!(decl.unfolds_from(), Type::Object { .. }) {
-        return Ok(());
-    }
-    visiting.insert(written.clone());
-    let record = expand_named_body(&body_of_visited(decl.unfolds_from(), visiting), env, visiting)?;
-    visiting.remove(&written);
-    *ty = record.with_type_name(name);
-    Ok(())
 }
 
 fn resolve_generic(

@@ -20,7 +20,6 @@ mod is_proof;
 mod json_float;
 mod unannotated;
 mod poisoned;
-mod type_order;
 mod destructure;
 mod hints;
 pub(crate) use hints::is_typo;
@@ -60,19 +59,6 @@ pub(crate) struct CheckerSnapshot {
     function_typed_context: bool,
     ret_frames: Vec<returns::RetFrame>,
     discard_tail: bool,
-}
-
-/// Whether unfolding `ty` would reach the declaration with identity `id`.
-fn refers_to(ty: &Type, id: &str) -> bool {
-    match ty {
-        Type::Function { params, ret, .. } => params.iter().any(|p| refers_to(p, id)) || refers_to(ret, id),
-        Type::Array(t) | Type::Iterator(t) | Type::Stream(t) | Type::Shared(t) | Type::Promise(t) => refers_to(t, id),
-        Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(|t| refers_to(t, id)),
-        Type::Object { fields, .. } => fields.values().any(|t| refers_to(t, id)),
-        Type::Map { key, value, .. } => refers_to(key, id) || refers_to(value, id),
-        Type::Named(n) => n == id,
-        _ => false,
-    }
 }
 
 #[derive(Clone)]
@@ -345,8 +331,6 @@ pub struct Checker {
     poisoned_slots: std::collections::HashSet<usize>,
     poisoned_uses: Vec<Span>,
     failed_types: std::collections::HashSet<String>,
-    /// Generic type declarations of this module that reach themselves through generic ones.
-    cyclic_generics: std::collections::HashSet<String>,
     /// Set on every pass over the module but the first.
     rechecking: bool,
     /// The types an earlier pass over the module found for parameters, by name span.
@@ -655,7 +639,6 @@ impl Checker {
             poisoned_slots: std::collections::HashSet::new(),
             poisoned_uses: Vec::new(),
             failed_types: std::collections::HashSet::new(),
-            cyclic_generics: std::collections::HashSet::new(),
             inferred_of_function: std::collections::HashMap::new(),
             declared_inferred_params: std::collections::HashSet::new(),
             handle_calls: Vec::new(),
@@ -785,7 +768,6 @@ impl Checker {
         // Pre-scan: forward-declare all top-level type aliases as Named placeholders
         // so that recursive types (type Tree = { ..., children: Tree[] }) can be resolved.
         self.forward_declare_types(module);
-        self.record_one_level_bodies(module);
 
         self.import_sigs.clear();
         for stmt in &module.statements {
@@ -812,8 +794,10 @@ impl Checker {
         // forward_declare_functions hoists val bindings: a type used before its textual
         // declaration should not be an error. TypeDecl statements produce no runtime code,
         // so reordering them is always safe.
-        let type_decls = self.type_decls_in_order(module);
-        let other_stmts = module.statements.iter().filter(|s| !matches!(s, Stmt::TypeDecl { .. }));
+        let (type_decls, other_stmts): (Vec<_>, Vec<_>) = module
+            .statements
+            .iter()
+            .partition(|s| matches!(s, Stmt::TypeDecl { .. }));
         // Module-level transient state to restore after each statement. A statement whose check
         // fails (e.g. a function body that `?`-returned mid-check) can leak the scopes/frames it
         // pushed before erroring; left in place, that leak poisons later statements — in particular
@@ -938,7 +922,7 @@ impl Checker {
                             let mut visiting = std::collections::HashSet::new();
                             visiting.insert(name.clone());
                             visiting.insert(self.env.canonical_type_key(name));
-                            crate::resolve::expand_declaration(&decl.unfolds_from().clone(), &self.env, &mut visiting).ok()
+                            crate::resolve::expand_declaration(&decl.body.clone(), &self.env, &mut visiting).ok()
                         })
                     } else {
                         // Generic: fall back to the TypeExpr re-resolution path (generic params must
@@ -967,7 +951,6 @@ impl Checker {
                 agg_reach: std::mem::take(&mut self.agg_reach),
                 generic_tv_base: self.generic_tv_base,
                 decls: self.collect_own_decls(module),
-                one_level_decls: self.collect_own_one_level_decls(module),
                 lenient_json: self.lenient_json,
                 record_bounds: std::mem::take(&mut self.own_record_bounds),
                 any_widened: crate::compat::widened_params().difference(&imported_widened).copied().collect(),
@@ -1083,15 +1066,10 @@ impl Checker {
         }
     }
 
-    /// Declarations made by other modules, made reachable by id.
-    pub fn seed_foreign_decls<'a>(&mut self, modules: impl IntoIterator<Item = &'a TypedModule>) {
-        for module in modules {
-            for (id, params, body) in &module.decls {
-                self.env.define_foreign_decl(id, params, body);
-            }
-            for (id, body) in &module.one_level_decls {
-                self.env.set_one_level_body(id, id, body);
-            }
+    /// Declarations made by other modules (`TypedModule.decls`), made reachable by id.
+    pub fn seed_foreign_decls<'a>(&mut self, decls: impl IntoIterator<Item = &'a (String, Vec<String>, Type)>) {
+        for (id, params, body) in decls {
+            self.env.define_foreign_decl(id, params, body);
         }
     }
 
@@ -1133,7 +1111,7 @@ impl Checker {
                     let mut visiting = std::collections::HashSet::new();
                     visiting.insert(name.clone());
                     visiting.insert(id.clone());
-                    if let Ok(expanded) = crate::resolve::expand_declaration(&decl.unfolds_from().clone(), &self.env, &mut visiting) {
+                    if let Ok(expanded) = crate::resolve::expand_declaration(&decl.body.clone(), &self.env, &mut visiting) {
                         if Type::register_record_alias(&id, &expanded)
                             && !self.own_sum_aliases.iter().any(|(n, _)| *n == id)
                         {
@@ -1153,7 +1131,7 @@ impl Checker {
                     let mut visiting = std::collections::HashSet::new();
                     visiting.insert(name.clone());
                     visiting.insert(id.clone());
-                    if let Ok(expanded) = crate::resolve::expand_declaration(&decl.unfolds_from().clone(), &self.env, &mut visiting) {
+                    if let Ok(expanded) = crate::resolve::expand_declaration(&decl.body.clone(), &self.env, &mut visiting) {
                         if Type::mentions_named(&expanded, &id) {
                             Type::register_alias_body(&id, &expanded);
                             let key = format!("{}{}", crate::types::ALIAS_BODY_PREFIX, id);
@@ -1197,7 +1175,7 @@ impl Checker {
                 let mut visiting = std::collections::HashSet::new();
                 visiting.insert(name.clone());
                 visiting.insert(id.clone());
-                let expanded = crate::resolve::expand_declaration(&decl.unfolds_from().clone(), &self.env, &mut visiting).ok()?;
+                let expanded = crate::resolve::expand_declaration(&decl.body.clone(), &self.env, &mut visiting).ok()?;
                 matches!(expanded, Type::Object { .. }).then_some((id, expanded))
             })
             .collect();
@@ -1249,11 +1227,10 @@ impl Checker {
         self.register_intrinsics();
         self.register_imported_types(module);
         self.forward_declare_types(module);
-        self.record_one_level_bodies(module);
         // Resolve every top-level type decl into the env (in hoisted order, like `check_module`), so
         // sibling references within the module resolve. Resolution errors are swallowed — this is a
         // best-effort harvest; a genuinely-undefined alias simply won't appear in the result.
-        for stmt in self.type_decls_in_order(module) {
+        for stmt in &module.statements {
             if let Stmt::TypeDecl { name, params, body, .. } = stmt {
                 if let Ok(resolved) = self.resolve_type_decl_body(name, params, body) {
                     let id = Type::decl_id(name, &self.module_tag);
@@ -1273,7 +1250,7 @@ impl Checker {
                         let mut visiting = std::collections::HashSet::new();
                         visiting.insert(name.clone());
                             visiting.insert(self.env.canonical_type_key(name));
-                        crate::resolve::expand_declaration(&decl.unfolds_from().clone(), &self.env, &mut visiting).ok()
+                        crate::resolve::expand_declaration(&decl.body.clone(), &self.env, &mut visiting).ok()
                     })
                 } else {
                     self.resolve_type_decl_body(name, params, body).ok()
@@ -1708,18 +1685,7 @@ impl Checker {
             let d = Diagnostic::error(s, e);
             if let Some(h) = help { d.with_help(h) } else { d }
         };
-        if !params.is_empty() && self.cyclic_generics.contains(name) {
-            return Err(Diagnostic::error(
-                body.span(),
-                format!("a generic type can't refer to itself, and '{name}' does"),
-            )
-            .with_help("declare a type that isn't generic for the element type you need".to_string()));
-        }
         if params.is_empty() {
-            if self.env.lookup_type(name).is_some_and(|d| d.one_level.is_some()) {
-                let mut visiting = std::collections::HashSet::from([name.to_string(), self.env.canonical_type_key(name)]);
-                return crate::resolve::resolve_type_spanned_within(body, &self.env, &mut visiting).map_err(map_resolve_err);
-            }
             resolve_type_spanned(body, &self.env).map_err(map_resolve_err)
         } else {
             let mut scratch = self.env.clone();
@@ -1727,87 +1693,6 @@ impl Checker {
                 scratch.define_type(param.clone(), Vec::new(), Type::Named(param.clone()));
             }
             resolve_type_spanned(body, &scratch).map_err(map_resolve_err)
-        }
-    }
-
-    fn collect_own_one_level_decls(&self, module: &Module) -> Vec<(String, Type)> {
-        module
-            .statements
-            .iter()
-            .filter_map(|stmt| {
-                let Stmt::TypeDecl { name, .. } = stmt else { return None };
-                let decl = self.env.lookup_type(name)?;
-                Some((decl.id.clone()?, decl.one_level.clone()?))
-            })
-            .collect()
-    }
-
-    /// Records the one-level body of every declaration that reaches a group of two or more mutually
-    /// recursive ones. Runs while every declaration is still its `Named` placeholder, so resolving a body
-    /// unfolds none of them.
-    fn record_one_level_bodies(&mut self, module: &Module) {
-        // Imported declarations that have a one-level body are unfolded from it, so they stay `Named` too.
-        let imported = self.env.names_with_one_level_body();
-        let decls: Vec<(&String, String, Type)> = module
-            .statements
-            .iter()
-            .filter_map(|stmt| {
-                let Stmt::TypeDecl { name, params, body, .. } = stmt else { return None };
-                if !params.is_empty() {
-                    return None;
-                }
-                let resolved =
-                    crate::resolve::resolve_type_spanned_within(body, &self.env, &mut imported.clone()).ok()?;
-                Some((name, Type::decl_id(name, &self.module_tag), resolved))
-            })
-            .collect();
-        let names: Vec<Vec<usize>> = decls
-            .iter()
-            .map(|(_, _, body)| (0..decls.len()).filter(|&j| refers_to(body, &decls[j].1)).collect())
-            .collect();
-        let reaches: Vec<Vec<bool>> = (0..decls.len())
-            .map(|from| {
-                let mut seen = vec![false; decls.len()];
-                let mut work = names[from].clone();
-                while let Some(i) = work.pop() {
-                    if !std::mem::replace(&mut seen[i], true) {
-                        work.extend(&names[i]);
-                    }
-                }
-                seen
-            })
-            .collect();
-        let grouped: Vec<bool> =
-            (0..decls.len()).map(|i| (0..decls.len()).any(|j| i != j && reaches[i][j] && reaches[j][i])).collect();
-        for (i, (name, id, body)) in decls.iter().enumerate() {
-            let names_one = imported.iter().any(|other| refers_to(body, other));
-            if names_one || grouped[i] || (0..decls.len()).any(|j| reaches[i][j] && grouped[j]) {
-                let body = self.with_members_written_out(body, &decls, &mut vec![id.as_str()]);
-                self.env.set_one_level_body(name, id, &body);
-            }
-        }
-    }
-
-    /// `body` with each declaration it stands for, alone or as a union member, written out in place of
-    /// its name, as resolving `body` after that declaration does. Names further in stay.
-    fn with_members_written_out<'a>(
-        &'a self,
-        body: &'a Type,
-        decls: &'a [(&String, String, Type)],
-        writing: &mut Vec<&'a str>,
-    ) -> Type {
-        match body {
-            Type::Union(members) => Type::flatten_union(
-                members.iter().map(|m| self.with_members_written_out(m, decls, writing)).collect(),
-            ),
-            Type::Named(n) if !writing.contains(&n.as_str()) => {
-                let Some((_, _, member)) = decls.iter().find(|(_, id, _)| id == n) else { return body.clone() };
-                writing.push(n);
-                let written = self.with_members_written_out(member, decls, writing);
-                writing.pop();
-                written
-            }
-            _ => body.clone(),
         }
     }
 
