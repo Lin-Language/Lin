@@ -6497,3 +6497,40 @@ fn test_a_member_missing_an_arm_is_refused_however_deep_it_differs() {
         assert!(stderr.contains("non-exhaustive"), "{decls}: {stderr}");
     }
 }
+
+const TWO_RECURSIVE_UNIONS: &str = r#"import { print } from "std/io"
+type P = { "a": Int32, "next": E | Null }
+type E = P | { "b": String }
+type P2 = { "a": Int32, "next": E2 | Null }
+type E2 = P2 | { "c": Int32 }
+"#;
+
+/// #1304: an `is` test of one recursive union against a member of another ends, with an ordinary
+/// error for what the test does not prove.
+#[test]
+fn test_is_against_a_member_of_another_recursive_union_ends() {
+    let (ok, errors) = check_source(&format!(
+        "{TWO_RECURSIVE_UNIONS}val f = (x: E): Int32 =>\n  if x is P2 then return x[\"a\"]\n  return 0\nprint(f({{ \"b\": \"t\" }}))\n"
+    ));
+    assert!(!ok && errors.contains("Expected type Int32, got Int32 | Null"), "{errors}");
+    let (ok, errors) = check_source(&format!(
+        "{TWO_RECURSIVE_UNIONS}val f = (x: E): Int32 =>\n  return match x\n    is P2 => 1\n    is P => 2\nprint(f({{ \"b\": \"t\" }}))\n"
+    ));
+    assert!(!ok && errors.contains("non-exhaustive match"), "{errors}");
+}
+
+/// Two types that differ only where one of them meets its own name again are not one type: `x`
+/// stays the union it was declared as.
+#[test]
+fn test_types_differing_inside_a_recursive_field_are_not_taken_for_one() {
+    let (ok, errors) = check_source(
+        r#"type R = { "k": String, "kids": R[] }
+type O = { "k": String, "kids": { "k": String, "kids": { "k": "leaf", "kids": Null[] }[] }[] }
+val leaf = (o: O): String => o["k"]
+val f = (x: R | { "c": Int32 }): String =>
+  if x is O then return leaf(x)
+  return ""
+"#,
+    );
+    assert!(!ok && errors.contains("Argument 1 has type R | {"), "{errors}");
+}
