@@ -77,9 +77,13 @@ impl Checker {
             return None;
         }
         members.retain(|m| m.is_any_val() || !m.contains_type_var());
-        let has_literal = members
-            .iter()
-            .any(|m| matches!(m, Type::StrLit(_) | Type::IntLit(_)) || self.holds_literal_field(m, 0));
+        let is_literal = |m: &Type| matches!(m, Type::StrLit(_) | Type::IntLit(_));
+        let has_literal = members.iter().any(|m| {
+            is_literal(m)
+                || self.holds_literal_field(m, 0)
+                || matches!(self.resolve_named_body(m), Some(Type::Map { value, .. })
+                    if self.flat_union_members(&value).iter().any(is_literal) || self.holds_literal_field(&value, 1))
+        });
         if !has_literal {
             return None;
         }
@@ -110,7 +114,10 @@ impl Checker {
                 },
                 Expr::Object(written, ..) => match ty {
                     Type::Object { fields, .. } => self.object_written_as(written, &fields),
-                    Type::Map { .. } => Written::Widened,
+                    Type::Map { value, .. } => all_written(written.iter().map(|field| match field {
+                        ObjectField::Pair(_, written) => self.written_as(written, &value),
+                        _ => Written::Widened,
+                    })),
                     _ => Written::No,
                 },
                 Expr::Array(items, ..) => match ty {
@@ -139,7 +146,7 @@ impl Checker {
         let each = all_written(written.iter().map(|field| match field {
             ObjectField::Pair(Expr::StringLit(key, _), value) => {
                 keys.insert(key.as_str());
-                fields.get(key).map_or(Written::No, |ty| self.written_as(value, ty))
+                fields.get(key).map_or(Written::Widened, |ty| self.written_as(value, ty))
             }
             _ => {
                 spread = true;
@@ -170,22 +177,27 @@ impl Checker {
     }
 
     fn infer_against_members(&mut self, expr: &Expr, hint: &LiteralTails) -> Result<TypedExpr, Diagnostic> {
-        let mut wanted = None;
+        let mut wanted = Vec::new();
         for member in hint.members.iter() {
             match self.written_as(expr, member) {
                 Written::Widened => return self.infer_expr(expr),
-                Written::Literal => wanted = wanted.or(Some(member)),
+                Written::Literal => wanted.push(member.clone()),
                 Written::No => {}
             }
         }
-        let Some(member) = wanted else { return self.infer_expr(expr) };
+        // Several members may fit: checking against their union chooses as an annotation does.
+        let member = match wanted.len() {
+            0 => return self.infer_expr(expr),
+            1 => wanted.remove(0),
+            _ => Type::Union(wanted),
+        };
         let at = expr.span();
         let key = (at.file_id, at.start, at.end, member.to_string());
         self.literal_trial_depth += 1;
         let mut checked = None;
         if !self.literal_trials.contains_key(&key) {
             let before = self.checker_state_snapshot();
-            match self.check_expr(expr, member) {
+            match self.check_expr(expr, &member) {
                 Ok(typed) => checked = Some(typed),
                 Err(error) => {
                     self.restore_checker_state(before);

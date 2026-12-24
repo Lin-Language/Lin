@@ -6976,3 +6976,71 @@ print("ok")
         assert!(started.elapsed().as_secs() < 30, "kids {kids} took {:?}", started.elapsed());
     }
 }
+
+#[test]
+fn test_a_result_literal_with_extra_fields_is_the_member_it_is_written_for() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { tryMap } from "std/iter"
+val a: Int32[] | Error = [1, 9].tryMap(x => if x > 5 then { "type": "error", "message": "big", "line": x } else x)
+print(toString(a))
+
+type Skip = { "kind": "skip" }
+val pick = <U>(f: (Int32) => U | Skip): U | Skip =>
+  return f(7)
+
+val b: Int32 | Skip = pick(n => if n > 0 then { "kind": "skip", "n": n } else n)
+val c: Int32 | Skip = pick(n =>
+  return match n
+    is 7 => { "kind": "skip", "n": n }
+    else => n
+)
+val d: Int32 | Skip = pick(n =>
+  if n > 0 then
+    return { "kind": "skip", "n": n }
+
+  return n
+)
+val annotated = (n: Int32): Int32 | Skip => if n > 0 then { "kind": "skip", "n": n } else n
+print(toString([b, c, d, annotated(7)]))
+"#);
+    let skip = r#"{"kind": "skip", "n": 7}"#;
+    assert_eq!(
+        out,
+        vec![r#"{"type": "error", "message": "big", "line": 9}"#.to_string(), format!("[{skip}, {skip}, {skip}, {skip}]")]
+    );
+}
+
+#[test]
+fn test_a_result_literal_is_typed_for_a_map_member_and_among_members_that_both_fit() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Flags = { String: "on" | "off" }
+val flags = <U>(f: () => U | Flags): U | Flags =>
+  return f()
+
+val a: Int32 | Flags = flags(() => if 1 == 1 then { "x": "on", "y": "off" } else 3)
+print(toString(a))
+
+type Short = { "kind": "a" }
+type Long = { "kind": "a", "n": Int32 }
+val both = <U>(f: () => U | Short | Long): U | Short | Long =>
+  return f()
+
+val b: Int32 | Short | Long = both(() => if 1 == 1 then { "kind": "a", "n": 1 } else 3)
+val annotated: Short | Long = { "kind": "a", "n": 1 }
+print(toString([b, annotated]))
+"#);
+    let long = r#"{"kind": "a", "n": 1}"#;
+    assert_eq!(out, vec![r#"{"x": "on", "y": "off"}"#.to_string(), format!("[{long}, {long}]")]);
+}
+
+#[test]
+fn test_a_record_with_extra_fields_written_for_a_member_is_not_an_element() {
+    let err = run_expect_err(r#"import { tryMap } from "std/iter"
+type Wide = { "type": String, "message": String, "line": Int32 }
+val r = [1].tryMap(x => if x > 5 then { "type": "error", "message": "m", "line": x } else x)
+val a: (Wide | Int32)[] | Error = r
+"#);
+    assert!(err.contains("got Int32[] |"), "{err}");
+}
