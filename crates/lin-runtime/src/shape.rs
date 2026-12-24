@@ -1068,7 +1068,11 @@ unsafe fn stamp_elements(element_shape: &Shape, shape: *const Shape, arr: *mut L
     if holds_shaped(element_shape) && (*arr).elem_tag == 0xFF {
         for i in 0..(*arr).len as usize {
             let slot = &*(*arr).data.add(i);
-            stamp_value(shape, &*(slot as *const _ as *const TaggedVal));
+            let value = &*(slot as *const _ as *const TaggedVal);
+            // Only a list or map takes a shape: most elements are records and scalars.
+            if matches!(value.tag, TAG_ARRAY | TAG_MAP) {
+                stamp_value(shape, value);
+            }
         }
     }
 }

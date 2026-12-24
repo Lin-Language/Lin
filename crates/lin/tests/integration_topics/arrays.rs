@@ -12667,3 +12667,61 @@ fn test_search_loops_leave_at_the_first_answer() {
         assert!(leaves, "`{name}` carries its answer round the loop:\n{ir}");
     }
 }
+
+/// A list literal with spread lists is allocated with room for every part, so appending one never
+/// has to grow it, whatever its elements are stored as.
+#[test]
+fn test_a_spread_literal_is_allocated_with_room_for_every_part() {
+    let src = r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+import { length } from "std/array"
+type P = { "n": Int32 }
+val ints = (xs: Int32[], ys: Int32[]): Int32[] => [...xs, 7, ...ys]
+val words = (xs: String[]): String[] => [...xs, "z"]
+val records = (xs: P[]): P[] => [{ "n": 0 }, ...xs]
+val mixed = (xs: (P | String)[]): (P | String)[] => [...xs, "z", ...xs]
+val xs = range(0, 6).map(i => i)
+print(ints(xs, xs))
+print(ints([], []))
+print(words(xs.map(i => "w${i}")))
+print(records(xs.map(i => { "n": i + 1 })))
+val m: (P | String)[] = [{ "n": 1 }, "a", "b"]
+print(mixed(m).length())
+"#;
+    let ir = build_ir(src);
+    for name in ["ints", "words", "records", "mixed"] {
+        let body: String = ir
+            .split("\ndefine ")
+            .find(|f| f.lines().next().is_some_and(|l| l.contains(&format!("@{name}("))))
+            .unwrap_or_else(|| panic!("no function {name}"))
+            .into();
+        assert!(body.contains("spread_room"), "{name} allocates without counting its spreads:\n{body}");
+    }
+    assert_eq!(
+        run(src),
+        [
+            "[0, 1, 2, 3, 4, 5, 7, 0, 1, 2, 3, 4, 5]",
+            "[7]",
+            r#"["w0", "w1", "w2", "w3", "w4", "w5", "z"]"#,
+            r#"[{"n": 0}, {"n": 1}, {"n": 2}, {"n": 3}, {"n": 4}, {"n": 5}, {"n": 6}]"#,
+            "7"
+        ]
+    );
+}
+
+/// The lists a spread source holds still take their element type, so a write through `AnyVal` is
+/// checked, though the records and scalars beside them are passed over.
+#[test]
+fn test_a_list_inside_a_spread_union_list_keeps_its_element_type() {
+    let fault = run_expecting_fault(r#"import { print } from "std/io"
+import { push } from "std/array"
+val join = (xs: (String[] | Int32)[]): (String[] | Int32)[] => [...xs, 9]
+val any = (v: AnyVal): AnyVal => v
+val inner: String[] = ["s"]
+val held: (String[] | Int32)[] = [1, inner, 2]
+val all = join(held)
+print(all)
+push(any(inner), 3)
+"#);
+    assert!(fault.contains("element type"), "{fault}");
+}
