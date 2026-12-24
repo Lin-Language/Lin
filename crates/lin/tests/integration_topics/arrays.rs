@@ -8627,19 +8627,26 @@ fn test_a_dynamic_value_stored_by_a_call_is_checked_element_by_element() {
         let cell = |value: &str| {
             format!("{CHECKED_STORE_HEADER}val y: AnyVal = {value}\nval g: {ty} = {good}\nval s = shared(g)\nstore(s, y)\nprint(get(s))\n")
         };
-        let sources = |value: &str| {
-            let mut all: Vec<String> = STORES_BY_CALL.iter().map(|s| list(value, s)).collect();
-            all.push(map(value));
-            all.push(cell(value));
-            all
-        };
-        for src in sources(bad) {
+        let mut bad_sources: Vec<String> = STORES_BY_CALL.iter().map(|s| list(bad, s)).collect();
+        bad_sources.push(map(bad));
+        bad_sources.push(cell(bad));
+        for src in bad_sources {
             let err = run_expect_err(&src);
             assert!(err.contains("Runtime error: an AnyVal value used as") || err.contains("cannot convert"), "{src}{err}");
         }
-        for src in sources(good) {
-            run(&src);
+
+        // Every accepted store in one program, each on its own values.
+        let mut src = CHECKED_STORE_HEADER.to_string();
+        for (k, store) in STORES_BY_CALL.iter().enumerate() {
+            let store = store
+                .replace("(a, ", &format!("(a{k}, "))
+                .replace("a.push", &format!("a{k}.push"))
+                .replace("y)", &format!("y{k})"));
+            src.push_str(&format!("val y{k}: AnyVal = {good}\nval a{k}: ({ty})[] = [{good}]\n{store}\nprint(a{k})\n"));
         }
+        src.push_str(&format!("val ym: AnyVal = {good}\nval m: {{ String: {ty} }} = {{}}\nput(m, \"k\", ym)\nprint(m)\n"));
+        src.push_str(&format!("val yc: AnyVal = {good}\nval g: {ty} = {good}\nval s = shared(g)\nstore(s, yc)\nprint(get(s))\n"));
+        assert_eq!(run(&src).len(), STORES_BY_CALL.len() + 2, "{src}");
     }
 }
 
