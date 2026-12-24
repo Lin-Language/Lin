@@ -13809,9 +13809,6 @@ val write = (g: T): Null =>
     print(f)
     print(s)
     print(two(g, e))
-    val w: T[] = one(g)
-    w.push(g)
-    print(w)
   return null
 val h: T = {{ "type": "r", "u": 1, "next": null }}
 write(h)
@@ -13832,8 +13829,40 @@ else
         );
         let r = r#"{"type": "r", "u": 1, "next": null}"#;
         let (one, two) = (format!("[{r}]"), format!("[{r}, {r}]"));
-        let printed = vec![one.clone(), one.clone(), one.clone(), two.clone(), two, one.clone(), one];
+        let printed = vec![one.clone(), one.clone(), one.clone(), two, one.clone(), one];
         assert_eq!(run(&src), printed);
         run_asan_case(&src, true, true);
     }
+}
+
+/// Where nothing else says the type, a generic call takes a tested sum variable as the whole sum, so
+/// the result still takes the sum's other variants (#1326).
+#[test]
+fn test_a_generic_call_of_a_tested_variable_alone_keeps_the_whole_sum() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+type L = { "type": "l", "n": Int32 }
+type R = { "type": "r", "u": Int32 }
+type T = L | R
+val one = <E>(x: E): E[] => [x]
+val both = <E>(a: E, b: E): E[] => [a, b]
+val h: T = { "type": "r", "u": 1 }
+val g = h
+if g is R then
+  val o: R = { "type": "r", "u": 2 }
+  val xs = one(g)
+  xs.push({ "type": "l", "n": 3 })
+  print(xs)
+  val ys = both(g, o)
+  ys.push({ "type": "l", "n": 4 })
+  print(ys)
+"#;
+    assert_eq!(
+        run(src),
+        vec![
+            r#"[{"type": "r", "u": 1}, {"type": "l", "n": 3}]"#,
+            r#"[{"type": "r", "u": 1}, {"type": "r", "u": 2}, {"type": "l", "n": 4}]"#,
+        ]
+    );
+    run_asan_case(src, true, true);
 }

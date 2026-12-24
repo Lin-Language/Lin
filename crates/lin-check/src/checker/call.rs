@@ -1588,10 +1588,12 @@ impl Checker {
                                 }
                             }
                         }
-                        // A sum variable an `is` test left a variant of: bound after the other arguments,
-                        // which say whether the call takes the whole sum or that variant.
-                        let tested = match arg {
-                            Expr::Ident(name, _) if type_mentions_generic_tv(param_ty) && !binds_by_literal(args, params, i) => {
+                        // A sum variable an `is` test left a variant of, where something besides it can
+                        // ask for that variant: bound after the other arguments, which say which is taken.
+                        let tested = match (arg, orig_param_ty) {
+                            (Expr::Ident(name, _), Type::TypeVar(id))
+                                if (seeds.contains_key(id) || asks_by_argument(params, i, *id)) && !binds_by_literal(args, params, i) =>
+                            {
                                 self.tested_variant(name)
                             }
                             _ => None,
@@ -1650,7 +1652,7 @@ impl Checker {
                     if bound && self.arg_compatible(&whole, &wanted) {
                         continue;
                     }
-                    if !bound || self.arg_compatible(&variant, &wanted) {
+                    if bound && self.arg_compatible(&variant, &wanted) {
                         let typed = self.check_proven(&args[i], variant.clone(), &variant)?;
                         self.collect_and_save_subs_no_clobber(&params[i], &typed.ty(), &mut subs);
                         partially_typed[i] = Some(typed);
@@ -3701,6 +3703,19 @@ pub(crate) fn collect_named_defs(
         }
         _ => {}
     }
+}
+
+/// Whether a parameter other than the `i`th holds `id` inside a container or record, where an argument
+/// fixes it: a bare `T` widens to take a wider argument, and a function parameter takes what it is given.
+fn asks_by_argument(params: &[Type], i: usize, id: u32) -> bool {
+    params.iter().enumerate().any(|(j, param)| {
+        if j == i || matches!(param, Type::TypeVar(_) | Type::Function { .. }) {
+            return false;
+        }
+        let mut ids = Vec::new();
+        super::collect_type_var_ids(param, &mut ids);
+        ids.contains(&id)
+    })
 }
 
 /// Whether an argument other than the `i`th is a literal that helps bind a type parameter.
