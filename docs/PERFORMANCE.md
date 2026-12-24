@@ -757,6 +757,8 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Threads.** Scalar worker replies and cached-box messages cross threads without a copy | runtime | #449 | |
 | **`std/datetime`** day-of-year from a month table | runtime | `9c93a602` | |
 | **Stream buffers taken by cursor.** `lines`, `chunks` and the archive readers advance a start index and drop the consumed bytes only before the next chunk is appended; draining the front per item moved the rest of a 64 KiB chunk for every line | runtime `stream.rs` `ByteQueue` | | streaming a 1M-line file: 360 to 71 ns a line |
+| **Stream file sinks buffered where no one can tell.** `writeLines`/`writeStream` write a line and its newline in one call; a chain with no Lin callback, reading only regular files and lists, into a regular file, is written in 64 KiB blocks of whole lines, flushed at the end, before an error and at exit | runtime `stream.rs` `drive_sink` | | copying 1M lines: 573 to 53 ms, 2,000,001 to 563 writes (Rust with `BufWriter` 54 ms, 4,493) |
+| **File content written without a copy.** `writeFile`/`appendFile` borrow the string and skip the UTF-8 check for one known to be ASCII | runtime `fs.rs` `borrow_content` | | 40 MB written 20 times: 405M to 98M instructions |
 | **Dates without temporaries.** `std/time` `toIso`/`format`/`parse`/`fromIso` write digits straight into the result and split by iterator | runtime `time.rs` | | toIso 172 to 57 ns, format 188 to 72, fromIso 91 to 48, parse 100 to 53 |
 | **Canonical `parseIso`.** `YYYY-MM-DDTHH:MM:SS[.mmm][Z]` is read by byte position; other text takes the splitting parser | stdlib `datetime.lin` | | 255 to 150 ns; the rest is the record in `DateTime \| Error` being built as a map |
 | **Tooling.** `lin test` compiles test files in parallel; the language server keeps checked imports and analyses cached across edits; the checker skips speculative re-checks of context-independent map spreads | `lin`, `lin-lsp`, `lin-check` | `2731d407`, `7c4a3923`, `1cf43bbc`, #54 | |
@@ -1019,6 +1021,35 @@ the same 170 instructions per two iterations in both (callgrind totals within 1%
 
 `revcomp` runs at one of two speeds: 517 or 668 ms on `459ad6f0` on 2026-12-23, and 666 on both `459ad6f0` and this
 master on 2026-12-24, so the difference from the table below is not a change in the compiler. The cause is not known.
+
+### Input and output, Lin and Rust, 2026-12-24
+
+On master `a47e15af9`, idiomatic Rust beside each (`println!`, `BufReader`, `BufWriter`, `std::fs`, `flate2`). Times are
+the best of 9 runs on a busy machine, so small differences are noise. Instructions are per item (line, read or entry).
+Only copying lines with `writeLines` was beyond 1.5x in time; the figure after buffering the sink is in §2.10.
+
+| Case | Time, ms (Lin / Rust) | Instructions per item (Lin / Rust) | System calls (Lin / Rust) |
+|---|---:|---:|---|
+| copy 1M lines, `lines().writeLines(path)` | 581 / 57 (now 53) | 797 / 767 (now 627) | 2,000,001 / 4,493 writes (now 563) |
+| print 1M short lines to a file | 317 / 275 | 778 / 306 | a write per line in both |
+| print 1M to a pipe | 164 / 146 | 778 / 306 | a write per line in both |
+| print numbers | 324 / 297 | 912 / 730 | |
+| print interpolated strings | 355 / 312 | 1247 / 898 | |
+| read a 40 MB file whole, 20 times | 90 / 191 | same | |
+| read and `split` into lines | 23 / 52 | 256 / 574 | |
+| `readLines` | 31 / 52 | 417 / 723 | |
+| `lines()` from stdin | 49 / 52 | 727 / 782 | |
+| stream lines from a file | 34 / 27 | 699 / 556 | |
+| stream lines from stdin | 35 / 31 | 699 / 615 | |
+| `writeLines` of a 1M list | 39 / 59 | 618 / 1117 | |
+| `writeFile` 40 MB, 20 times | 240 / 198 | 20M / 0.8M per write (now less, §2.10) | |
+| `appendFile`, 100,000 times | 175 / 172 | 1055 / 926 | an open, write and close each in both |
+| list 1,000 entries, 100 times | 34 / 21 | 747 / 1694 | same |
+| read 1,000 small files, 10 times | 28 / 28 | 2144 / 2008 | same |
+| gzip / gunzip and count lines | 519 / 518, 67 / 54 | 5283 / 5420, 1253 / 942 | |
+
+`print` runs about 470 more instructions a line than `println!`, hidden behind the system call. Peak memory reading
+lines into a list is about twice Rust's (134-152 MB against 69 MB).
 
 ### Merging two sorted lists of records, 2026-12-24
 
