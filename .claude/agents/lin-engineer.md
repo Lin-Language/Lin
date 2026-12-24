@@ -260,6 +260,76 @@ val count = (words: String[]): { String: Int32 } =>
   return counts
 ```
 
+### Common iteration patterns
+
+Say what the loop produces, and reach for `for` with a `var` or a `push` only when nothing below fits:
+
+| Situation | Write |
+|---|---|
+| Transform, keep some, or give several per item | `map`, `filter`, `flatMap` |
+| One value out of many | `reduce`; `sum`, `minBy`, `maxBy`, `countBy` where they fit |
+| Is there one? Are they all? Is `x` in the list? | `some`, `every`, `xs.some(y => y == x)` |
+| First item that matches | `find` → `T \| Null` |
+| First result that isn't null (convert and search at once) | `findMap` → `U \| Null` |
+| Leading items | `take(n)`, `takeWhile(f)` |
+| The index as well | second parameter: `xs.for((x, i) => …)`, `xs.map((x, i) => …)` |
+| Neighbours; two lists side by side | `pairwise()`; `a.zip(b)` |
+| Look items up by key | `xs.map((x): [String, Item] => [x["id"], x]).fromEntries()`, `groupBy` |
+| Walk a map | `m.keys()`, `m.values()`, `m.entries()` |
+| An item that may be out of range, or the last one | `xs.at(i)` → `T \| Null`, `xs.at(-1)` |
+
+**Stopping early.** `return` in a callback ends that one step, not the loop and not the surrounding function. To stop at the first error, return it from `findMap`; `null` means carry on:
+
+```lin
+val loadAll = (ids: Int32[]): Stop[] | Error =>
+  val loaded: Stop[] = []
+  val failure = ids.findMap(id =>
+    val stop = load(id)             // Stop | Error
+    if stop is Error then
+      return stop                   // stops the loop
+
+    loaded.push(stop)
+    return null
+  )
+
+  return failure ?? loaded
+```
+
+With nothing to collect it is one line: `ids.findMap(id => check(id))`, where `check` returns `Null | Error`. Don't keep a `var failure` beside a `for`: the loop would run on after the error.
+
+**Get or create, and folding a path.** A map keeps the order its keys were added in, so don't keep a list next to it to remember the order. A named function can be the step of a `reduce`:
+
+```lin
+type Node = { "name": String, "children": { String: Node } }
+
+val childOf = (node: Node, name: String): Node =>
+  val existing = node["children"][name]
+  if existing != null then
+    return existing
+
+  val child: Node = { "name": name, "children": {} }
+  node["children"][name] = child
+  return child
+
+paths.for(path => path.reduce(root, childOf))   // paths: String[][] into one tree
+```
+
+**No collection to walk.** Following links or polling is the condition-only `while`, with `return false` as the way out:
+
+```lin
+var current: Int32 | Null = start
+while(() =>
+  if current == null then
+    return false
+
+  chain.push(current)
+  current = parents[current]            // parents: { Int32: Int32 }
+  return true
+)
+```
+
+Flat, index-based loops with `var` are right in a measured hot path, such as a scan over packed arrays. Elsewhere choose the form that reads best: a chain whose steps are inline lambdas usually compiles to a single loop.
+
 ## Strings
 
 - Build strings with **interpolation only** — there is no string `+`. Any expression goes inside `${…}`:
