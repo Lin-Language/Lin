@@ -15031,6 +15031,22 @@ fn test_a_long_chain_is_dropped_written_tested_and_converted() {
     }
 }
 
+/// Millions of records, lists and maps one inside another are released on a thread with a small stack.
+#[test]
+fn test_millions_of_nested_values_are_dropped_on_a_worker() {
+    let nest = [
+        "var c: AnyVal = []\n  range(1, 3000000).for(i =>\n    c = [c]\n  )",
+        "var c: AnyVal = {}\n  range(1, 3000000).for(i =>\n    c = { \"next\": c }\n  )",
+        "val c = build(3000000)",
+    ];
+    for build in nest {
+        let body = format!(
+            "import {{ async, await }} from \"std/async\"\nval work = (): Int32 =>\n  {build}\n  return 1\nval r = await(async(work))\nprint(r)"
+        );
+        assert_eq!(run(&format!("{DEEP_CHAIN}{body}\n")), ["1"], "{build}");
+    }
+}
+
 /// #1318: testing a value that holds itself ends.
 #[test]
 fn test_is_on_a_union_value_that_holds_itself_ends() {

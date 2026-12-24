@@ -5,13 +5,7 @@ use crate::tagged::TaggedVal;
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::HashSet;
 
-/// How many containers are released one inside another before the rest wait on the work list.
-const MAX_NESTED_RELEASES: u32 = 128;
-
-/// Set in [`RELEASING`] while the work list holds something.
-const OWES: u32 = 1 << 31;
-
-/// A release put off until the releases under way have returned.
+/// A release put off until the drain under way reaches it.
 pub(crate) enum Release {
     /// A map whose count reached zero.
     Map(*mut crate::map::LinMap),
@@ -24,12 +18,24 @@ pub(crate) enum Release {
 }
 
 thread_local! {
-    /// The number of releases under way one inside another, with [`OWES`].
-    static RELEASING: Cell<u32> = const { Cell::new(0) };
+    /// Set while a release near the end of the stack is working through `PENDING`.
+    static DRAINING: Cell<bool> = const { Cell::new(false) };
     static PENDING: RefCell<Vec<Release>> = const { RefCell::new(Vec::new()) };
 }
 
 impl Release {
+    /// Whether releasing this can release no container in turn, so that it cannot be a link of a
+    /// chain: a record or sum node with no heap field, a list of records with none, or a map of
+    /// scalars and strings. Read off what the value is laid out as, which no later write changes.
+    #[inline(always)]
+    unsafe fn holds_no_container(&self) -> bool {
+        match *self {
+            Release::Map(map) => crate::map::values_are_leaves(map),
+            Release::Array(arr) => crate::array::elements_are_flat_records(arr),
+            Release::Record(ptr) | Release::SumNode(ptr) => !ptr.is_null() && (*(ptr.add(8) as *const *const u8)).is_null(),
+        }
+    }
+
     #[inline(always)]
     unsafe fn run(self) {
         match self {
@@ -41,41 +47,50 @@ impl Release {
     }
 }
 
-/// Run `item` now, or leave it on the work list when too many releases are already under way.
+/// Run `item` now, or leave it on the work list when the stack is running out.
 #[inline(always)]
 pub(crate) unsafe fn release(item: Release) {
-    // The pointer is taken out so that the release is not built as a closure of `with`.
-    let releasing = &*RELEASING.with(|releasing| releasing as *const Cell<u32>);
-    let under_way = releasing.get();
-    if under_way & !OWES >= MAX_NESTED_RELEASES {
-        put_off(releasing, item);
+    if !item.holds_no_container() && stack_low() {
+        release_low(item);
+    } else {
+        item.run();
+    }
+}
+
+/// [`release`] for a level at which [`stack_low`] held. The first to find the stack really running
+/// out runs what every release below it leaves on the list, so none of them goes deeper.
+#[cold]
+#[inline(never)]
+unsafe fn release_low(item: Release) {
+    if DRAINING.get() {
+        PENDING.with(|pending| pending.borrow_mut().push(item));
         return;
     }
-    releasing.set(under_way + 1);
-    item.run();
-    let left = releasing.get() - 1;
-    if left == OWES {
-        drain(releasing);
-    } else {
-        releasing.set(left);
+    if room() {
+        item.run();
+        return;
     }
-}
-
-#[cold]
-#[inline(never)]
-fn put_off(releasing: &Cell<u32>, item: Release) {
-    PENDING.with(|pending| pending.borrow_mut().push(item));
-    releasing.set(releasing.get() | OWES);
-}
-
-#[cold]
-#[inline(never)]
-unsafe fn drain(releasing: &Cell<u32>) {
-    releasing.set(1);
+    let _draining = Draining::start();
+    item.run();
     while let Some(item) = PENDING.with(|pending| pending.borrow_mut().pop()) {
         item.run();
     }
-    releasing.set(0);
+}
+
+/// Clears [`DRAINING`] when dropped, also by a fault unwinding through the drain.
+struct Draining;
+
+impl Draining {
+    fn start() -> Draining {
+        DRAINING.set(true);
+        Draining
+    }
+}
+
+impl Drop for Draining {
+    fn drop(&mut self) {
+        DRAINING.set(false);
+    }
 }
 
 /// The fault of a conversion that would copy a value that contains itself.
