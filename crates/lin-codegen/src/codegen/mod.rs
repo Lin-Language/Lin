@@ -756,6 +756,13 @@ impl<'ctx> Codegen<'ctx> {
             let copied = lin_ir::closure_spec::run(&mut ir_module, callbacks, &format!("{module_key}_"));
             self.copied_functions.insert(format!("{module_key}_"), copied);
         }
+        ir_module
+    }
+
+    /// The passes over an import's lowered IR that need nothing from the modules lowered after it. They
+    /// run once the functions nothing reaches have been removed.
+    pub fn prepare_import_ir(&mut self, path: &str, mut ir_module: lir::LinModule) -> lir::LinModule {
+        let module_key = lin_ir::mangle_module_key(path);
         lin_ir::union_roundtrip::run(&mut ir_module);
         lin_ir::dead_union_result::run(&mut ir_module);
         lin_ir::ownership_verify::infer_conventions(&mut ir_module);

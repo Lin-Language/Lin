@@ -9,6 +9,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use lin_check::typed_ir::*;
 use lin_check::types::Type;
 
+use crate::container_safety::for_each_child;
+
 const LIST: u8 = 1;
 const RECORD: u8 = 2;
 const MAP: u8 = 4;
@@ -124,8 +126,9 @@ fn kinds(ty: &Type, deep: bool, depth: u8) -> u8 {
 struct Module {
     intrinsics: HashMap<usize, String>,
     spec_origins: HashMap<usize, String>,
-    /// Slot of every `val` bound to a function literal, and of every top-level `val`.
-    bodies: HashMap<usize, TypedExpr>,
+    /// Per slot of a `val` bound to a function literal, or a top-level `val`: the literal's name when the
+    /// value is a function, `None` for any other value.
+    values: HashMap<usize, Option<Option<String>>>,
     names: HashMap<usize, String>,
     exports: HashMap<String, Vec<usize>>,
     imports: HashMap<usize, (String, String)>,
@@ -134,11 +137,13 @@ struct Module {
 }
 
 impl Module {
-    fn new(module: &TypedModule) -> Module {
+    /// The module's index, and the bodies its `values` were read from.
+    fn new(module: &TypedModule) -> (Module, HashMap<usize, &TypedExpr>) {
+        let mut bodies = HashMap::new();
         let mut m = Module {
             intrinsics: module.intrinsics.clone(),
             spec_origins: module.spec_origins.clone(),
-            bodies: HashMap::new(),
+            values: HashMap::new(),
             names: HashMap::new(),
             exports: HashMap::new(),
             imports: HashMap::new(),
@@ -152,7 +157,7 @@ impl Module {
                         m.exports.entry(name.clone()).or_default().push(*slot);
                         m.names.insert(*slot, name.clone());
                     }
-                    m.bodies.insert(*slot, value.clone());
+                    bodies.insert(*slot, value);
                 }
                 TypedStmt::Var { slot, name: Some(name), .. } => {
                     m.exports.entry(name.clone()).or_default().push(*slot);
@@ -165,17 +170,30 @@ impl Module {
                 TypedStmt::ForeignImport { bindings, .. } => m.foreign.extend(bindings.iter().map(|b| b.slot)),
                 _ => {}
             }
-            let mut stmt = stmt.clone();
-            for_each_child_stmt_mut(&mut stmt, &mut |e| m.collect(e));
+            match stmt {
+                TypedStmt::Val { value, .. }
+                | TypedStmt::Var { value, .. }
+                | TypedStmt::Destructure { value, .. }
+                | TypedStmt::ArrayDestructure { value, .. }
+                | TypedStmt::Expr(value) => m.collect(value, &mut bodies),
+                _ => {}
+            }
             if let TypedStmt::Var { slot, .. } = stmt {
-                m.vars.insert(slot);
+                m.vars.insert(*slot);
             }
         }
-        m
+        for (slot, body) in &bodies {
+            let function = match body {
+                TypedExpr::Function { name, .. } => Some(name.clone()),
+                _ => None,
+            };
+            m.values.insert(*slot, function);
+        }
+        (m, bodies)
     }
 
     /// Record the `var`s and local functions declared anywhere inside `e`.
-    fn collect(&mut self, e: &mut TypedExpr) {
+    fn collect<'a>(&mut self, e: &'a TypedExpr, bodies: &mut HashMap<usize, &'a TypedExpr>) {
         if let TypedExpr::Block { stmts, .. } = e {
             for stmt in stmts.iter() {
                 match stmt {
@@ -183,13 +201,13 @@ impl Module {
                         self.vars.insert(*slot);
                     }
                     TypedStmt::Val { slot, value: value @ TypedExpr::Function { .. }, .. } => {
-                        self.bodies.insert(*slot, value.clone());
+                        bodies.insert(*slot, value);
                     }
                     _ => {}
                 }
             }
         }
-        for_each_child_mut(e, &mut |child| self.collect(child));
+        for_each_child(e, &mut |child| self.collect(child, bodies));
     }
 }
 
@@ -202,7 +220,7 @@ struct Locals {
 }
 
 impl Locals {
-    fn of(e: &mut TypedExpr) -> Locals {
+    fn of(e: &TypedExpr) -> Locals {
         let mut locals = Locals::default();
         locals.visit(e);
         for slot in &locals.assigned {
@@ -211,7 +229,7 @@ impl Locals {
         locals
     }
 
-    fn visit(&mut self, e: &mut TypedExpr) {
+    fn visit(&mut self, e: &TypedExpr) {
         match e {
             TypedExpr::Function { params, .. } => self.declared.extend(params.iter().map(|p| p.slot)),
             TypedExpr::LocalSet { slot, .. } => {
@@ -237,7 +255,7 @@ impl Locals {
             }
             _ => {}
         }
-        for_each_child_mut(e, &mut |child| self.visit(child));
+        for_each_child(e, &mut |child| self.visit(child));
     }
 }
 
@@ -273,7 +291,7 @@ impl Walk<'_> {
         }
     }
 
-    fn visit(&mut self, e: &mut TypedExpr) {
+    fn visit(&mut self, e: &TypedExpr) {
         match e {
             TypedExpr::LocalGet { slot, .. } => {
                 let m = &self.modules[self.module];
@@ -323,21 +341,21 @@ impl Walk<'_> {
             }
             TypedExpr::Call { func, args, .. } => {
                 self.call(func, args);
-                for arg in args.iter_mut() {
+                for arg in args.iter() {
                     self.visit(arg);
                 }
                 return;
             }
             _ => {}
         }
-        for_each_child_mut(e, &mut |child| self.visit(child));
+        for_each_child(e, &mut |child| self.visit(child));
     }
 
     fn everything(&mut self) {
         self.effects.union(&Effects::everything());
     }
 
-    fn call(&mut self, func: &mut TypedExpr, args: &[TypedExpr]) {
+    fn call(&mut self, func: &TypedExpr, args: &[TypedExpr]) {
         let m = &self.modules[self.module];
         let slot = match func {
             TypedExpr::LocalGet { slot, .. } => *slot,
@@ -356,15 +374,15 @@ impl Walk<'_> {
                 return self.library(path, name, args);
             }
             match self.paths.get(path).map(|&i| (i, self.modules[i].exports.get(name))) {
-                Some((i, Some(slots))) if slots.iter().all(|s| matches!(self.modules[i].bodies.get(s), Some(TypedExpr::Function { .. }))) => {
+                Some((i, Some(slots))) if slots.iter().all(|s| matches!(self.modules[i].values.get(s), Some(Some(_)))) => {
                     self.calls.extend(slots.iter().map(|s| (i, *s)));
                 }
                 _ => self.everything(),
             }
             return;
         }
-        match m.bodies.get(&slot) {
-            Some(TypedExpr::Function { name, .. }) => {
+        match m.values.get(&slot) {
+            Some(Some(name)) => {
                 let spec = name.as_deref().or(m.names.get(&slot).map(String::as_str)).unwrap_or("");
                 match m.spec_origins.get(&slot) {
                     Some(path) if path.starts_with("std/") && !spec.contains("__cblam") => {
@@ -385,8 +403,8 @@ impl Walk<'_> {
             TypedExpr::LocalGet { slot, .. } => {
                 let m = &self.modules[self.module];
                 match (m.intrinsics.get(slot), m.imports.get(slot)) {
-                    (None, None) => self.call(&mut arg.clone(), &[]),
-                    (None, Some((path, _))) if !path.starts_with("std/") => self.call(&mut arg.clone(), &[]),
+                    (None, None) => self.call(arg, &[]),
+                    (None, Some((path, _))) if !path.starts_with("std/") => self.call(arg, &[]),
                     // A library function used as a value: its arguments are not known here.
                     (_, Some((path, name))) if path == "std/io" && matches!(name.as_str(), "print" | "printErr") => {
                         self.effects.io = true;
@@ -478,29 +496,32 @@ fn walk_body(
     body: &TypedExpr,
     hidden: &HashSet<usize>,
 ) -> (Effects, Vec<Var>) {
-    let mut body = body.clone();
-    let mut locals = Locals::of(&mut body);
+    let mut locals = Locals::of(body);
     locals.fresh.extend(hidden);
     locals.declared.extend(params.iter().map(|p| p.slot));
     let mut walk = Walk { modules, paths, module, locals, effects: Effects::default(), calls: Vec::new() };
-    walk.visit(&mut body);
+    walk.visit(body);
     (walk.effects, walk.calls)
 }
 
 impl EffectIndex {
     pub(crate) fn new(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> EffectIndex {
-        let mut modules = vec![Module::new(module)];
+        let (entry, entry_bodies) = Module::new(module);
+        let mut modules = vec![entry];
+        let mut bodies = vec![entry_bodies];
         let mut paths = HashMap::new();
         for (path, imported) in imports {
             if !path.starts_with("std/") {
                 paths.insert(path.clone(), modules.len());
-                modules.push(Module::new(imported));
+                let (module, its_bodies) = Module::new(imported);
+                modules.push(module);
+                bodies.push(its_bodies);
             }
         }
         // A function's effects are those of its body; a `val`'s, those of computing it.
         let mut nodes: HashMap<Var, (Effects, Vec<Var>)> = HashMap::new();
-        for (i, m) in modules.iter().enumerate() {
-            for (slot, body) in &m.bodies {
+        for (i, bodies) in bodies.iter().enumerate() {
+            for (slot, body) in bodies {
                 nodes.insert((i, *slot), walk_body(&modules, &paths, i, &[], body, &HashSet::new()));
             }
         }
