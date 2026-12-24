@@ -6725,3 +6725,22 @@ fn test_a_read_tested_earlier_says_to_bind_it_first() {
     ));
     assert!(!untested.contains(advice), "{untested}");
 }
+
+/// A type test is structural, so two `||` tests that share a member do not rule the others out: a value
+/// of another record type passes both (#1265).
+#[test]
+fn test_overlapping_record_tests_keep_every_member_they_could_pass_for() {
+    let src = r#"import { print } from "std/io"
+type A = { "a": Int32 }
+type B = { "a": Int32, "b": Int32 }
+type C = { "c": String }
+val f = (x: A | B | C): String =>
+  if (x is A || x is C) && (x is B || x is C) then return "c=${x["c"]}"
+  return "other"
+print(f({ "a": 1, "b": 2 }))
+print(f({ "c": "text" }))
+print(f({ "a": 1 }))
+"#;
+    assert_eq!(run(src), vec!["c=null", "c=text", "other"]);
+    run_asan_case(src, true, true);
+}

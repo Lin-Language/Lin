@@ -244,7 +244,8 @@ enum Side { Then, Else }
 /// Merge `incoming` facts into `acc` on a single side (`Then` or `Else`), intersecting
 /// same-place types.  For `&&`, we merge the `Then` side (both operands were true); for `||`,
 /// the `Else` side (both were false). Conservative: disjoint types → drop the narrowing.
-fn merge_side_into(acc: &mut Vec<NarrowTest>, incoming: Vec<NarrowTest>, side: Side) {
+/// `keep` says whether a narrowing of a place to the members two tests share is sound.
+fn merge_side_into(acc: &mut Vec<NarrowTest>, incoming: Vec<NarrowTest>, side: Side, keep: &dyn Fn(&NarrowPlace, &Type) -> bool) {
     'outer: for new_fact in incoming {
         for existing in acc.iter_mut() {
             if existing.place == new_fact.place {
@@ -268,7 +269,7 @@ fn merge_side_into(acc: &mut Vec<NarrowTest>, incoming: Vec<NarrowTest>, side: S
                         } else if a == b {
                             Some(a.clone())
                         } else {
-                            members_in_both(a, b)
+                            members_in_both(a, b).filter(|shared| keep(&existing.place, shared))
                         };
                         *acc_slot = tighter;
                     }
@@ -3234,10 +3235,11 @@ impl Checker {
                 let mut facts_a = self.compound_condition_narrowings(left);
                 let facts_b = self.compound_condition_narrowings(right);
                 let else_a = facts_a.clone();
-                merge_side_into(&mut facts_a, facts_b.clone(), Side::Then);
+                let keep = |place: &NarrowPlace, narrowed: &Type| self.excludes_the_rest(place, narrowed);
+                merge_side_into(&mut facts_a, facts_b.clone(), Side::Then, &keep);
                 // The else side is ¬A ∨ ¬B: a place is known there only when both say what it is.
                 for f in &mut facts_a {
-                    f.else_ty = either(&f.place, &else_a, &facts_b, Side::Else);
+                    f.else_ty = either(&f.place, &else_a, &facts_b, Side::Else).filter(|t| keep(&f.place, t));
                     f.proves.retain(|(_, then)| *then);
                     if matches!(f.same_record, Some((_, false))) {
                         f.same_record = None;
@@ -3250,9 +3252,10 @@ impl Checker {
                 let mut facts_a = self.compound_condition_narrowings(left);
                 let facts_b = self.compound_condition_narrowings(right);
                 let then_a = facts_a.clone();
-                merge_side_into(&mut facts_a, facts_b.clone(), Side::Else);
+                let keep = |place: &NarrowPlace, narrowed: &Type| self.excludes_the_rest(place, narrowed);
+                merge_side_into(&mut facts_a, facts_b.clone(), Side::Else, &keep);
                 for f in &mut facts_a {
-                    f.then_ty = either(&f.place, &then_a, &facts_b, Side::Then);
+                    f.then_ty = either(&f.place, &then_a, &facts_b, Side::Then).filter(|t| keep(&f.place, t));
                     f.proves.retain(|(_, then)| !*then);
                     if matches!(f.same_record, Some((_, true))) {
                         f.same_record = None;
@@ -3300,6 +3303,48 @@ impl Checker {
         match place_path_of_expr(expr)? {
             PlacePath::Root(n) => Some(NarrowPlace::Ident(n)),
             path @ PlacePath::Index(..) => Some(NarrowPlace::Index(path)),
+        }
+    }
+
+    /// Whether no value of a member of `place`'s type outside `narrowed` is also a value of a member of
+    /// `narrowed`. Tests are structural, so a value of one record type may pass the test for another;
+    /// narrowing away its own type would read it with the wrong layout.
+    fn excludes_the_rest(&self, place: &NarrowPlace, narrowed: &Type) -> bool {
+        let Some(ty) = self.narrow_place_type(place) else { return false };
+        let kept = self.flat_union_members(narrowed);
+        self.flat_union_members(&ty)
+            .iter()
+            .filter(|m| !kept.contains(m))
+            .all(|m| kept.iter().all(|k| self.disjoint(m, k, 0)))
+    }
+
+    /// Whether no value is both an `a` and a `b`. `false` where that cannot be told.
+    fn disjoint(&self, a: &Type, b: &Type, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let (a, b) = (self.flat_union_members(a), self.flat_union_members(b));
+        if a.len() > 1 || b.len() > 1 {
+            return a.iter().all(|x| b.iter().all(|y| self.disjoint(x, y, depth + 1)));
+        }
+        let (Some(a), Some(b)) = (a.first(), b.first()) else { return false };
+        let kind = |t: &Type| match t {
+            Type::Null => Some(0),
+            Type::Bool => Some(1),
+            Type::Str | Type::StrLit(_) => Some(2),
+            Type::IntLit(_) => Some(3),
+            t if t.is_numeric() => Some(3),
+            Type::Array(_) | Type::FixedArray(_) => Some(4),
+            Type::Object { .. } | Type::Map { .. } => Some(5),
+            _ => None,
+        };
+        match (a, b) {
+            (Type::StrLit(x), Type::StrLit(y)) => x != y,
+            (Type::IntLit(x), Type::IntLit(y)) => x != y,
+            (Type::Object { fields: x, .. }, Type::Object { fields: y, .. }) => {
+                x.iter().any(|(key, t)| y.get(key).is_some_and(|u| self.disjoint(t, u, depth + 1)))
+            }
+            _ => matches!((kind(a), kind(b)), (Some(x), Some(y)) if x != y),
         }
     }
 
