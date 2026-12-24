@@ -1826,19 +1826,19 @@ unsafe fn drive_sink(sink: &mut WriteSink) -> *mut u8 {
         Err(e) => return crate::fs::make_error_tagged(&e.to_string()),
     };
     let line_mode = sink.line_mode;
+    let mut line = Vec::new();
     loop {
         match pull_tagged(sink.up.boxptr) {
             TaggedOutcome::Eof => return std::ptr::null_mut(), // Null = success
             TaggedOutcome::Err(m) => return crate::fs::make_error_tagged(&m),
             TaggedOutcome::Item(item) => {
-                let bytes = item_to_line_bytes(item);
+                line.clear();
+                append_item_bytes(item, &mut line);
                 crate::tagged::lin_tagged_release(item);
-                let write = if line_mode {
-                    file.write_all(&bytes).and_then(|_| file.write_all(b"\n"))
-                } else {
-                    file.write_all(&bytes)
-                };
-                if let Err(e) = write {
+                if line_mode {
+                    line.push(b'\n');
+                }
+                if let Err(e) = file.write_all(&line) {
                     return crate::fs::make_error_tagged(&e.to_string());
                 }
             }
@@ -1850,12 +1850,17 @@ unsafe fn drive_sink(sink: &mut WriteSink) -> *mut u8 {
 /// bytes; a UInt8[] writes its raw bytes; anything else writes its `toString` rendering.
 /// (The line-mode `\n` separator is appended by `drive_sink`, NOT here.)
 unsafe fn item_to_line_bytes(item: *mut u8) -> Vec<u8> {
+    let mut out = Vec::new();
+    append_item_bytes(item, &mut out);
+    out
+}
+
+unsafe fn append_item_bytes(item: *mut u8, out: &mut Vec<u8>) {
     use crate::tagged::{lin_get_tag, lin_unbox_ptr, TAG_STR, TAG_ARRAY, TAG_UINT8, TAG_INT8};
     match lin_get_tag(item) {
         TAG_STR => {
             let s = lin_unbox_ptr(item) as *const crate::string::LinString;
-            let slice = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
-            slice.to_vec()
+            out.extend_from_slice(std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize));
         }
         TAG_ARRAY => {
             let arr = lin_unbox_ptr(item) as *const crate::array::LinArray;
@@ -1863,12 +1868,12 @@ unsafe fn item_to_line_bytes(item: *mut u8) -> Vec<u8> {
             if elem_tag == TAG_UINT8 || elem_tag == TAG_INT8 {
                 let n = crate::array::lin_array_length(arr) as usize;
                 let data = (*arr).data as *const u8;
-                std::slice::from_raw_parts(data, n).to_vec()
+                out.extend_from_slice(std::slice::from_raw_parts(data, n));
             } else {
-                render_to_string(item)
+                out.extend_from_slice(&render_to_string(item));
             }
         }
-        _ => render_to_string(item),
+        _ => out.extend_from_slice(&render_to_string(item)),
     }
 }
 
