@@ -61,6 +61,7 @@ use lin_check::types::Type;
 
 use crate::ir::*;
 use crate::liveness::Liveness;
+use crate::rc_insert::Facts;
 use crate::ownership_verify::intrinsic_conventions;
 
 
@@ -1413,13 +1414,12 @@ fn set_view_calls(func: &LinFunction, writes: &Writes) {
     let mut out: HashMap<Temp, HashSet<Temp>> = HashMap::new();
     if !views.is_empty() {
         let calls: Vec<&Instruction> = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter(|i| matches!(i, Instruction::Call { .. } | Instruction::CallIntrinsic { .. } | Instruction::IndexSet { .. } | Instruction::FieldSet { .. })).collect();
-        let mut local_of: HashMap<Temp, bool> = HashMap::new();
+        let facts = Facts::new(func);
         for (v, c) in views {
-            let local = *local_of.entry(c).or_insert_with(|| crate::rc_insert::local_container(func, c));
-            if crate::rc_insert::immutable_pinned(func, writes, c) {
+            if crate::rc_insert::immutable_pinned(&facts, writes, c) {
                 continue;
             }
-            let hit: HashSet<Temp> = calls.iter().filter(|i| crate::rc_insert::may_change_container(func, writes, c, local, i)).filter_map(|i| clobber_key(i)).collect();
+            let hit: HashSet<Temp> = calls.iter().filter(|i| crate::rc_insert::may_change_container(&facts, writes, c, i)).filter_map(|i| clobber_key(i)).collect();
             if !hit.is_empty() {
                 out.insert(v, hit);
             }
@@ -1630,6 +1630,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: 
     let block_index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
 
     let mut elisions: Vec<CloneBoxElision> = Vec::new();
+    let facts = Facts::new(func);
 
     // For each block, scan for CloneBox instructions.
     for clone_block_idx in 0..func.blocks.len() {
@@ -1716,7 +1717,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: 
                         }
                         substitutions.push((clone_block_idx, i));
                     }
-                    if dst_read_from(func, tight, &need_out, clone_block_idx, i, end, dst) && clonebox_src_invalidates(func, &roots, src, instr) {
+                    if dst_read_from(func, tight, &need_out, clone_block_idx, i, end, dst) && clonebox_src_invalidates(&facts, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1738,7 +1739,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: 
                         }
                         substitutions.push((bi, i));
                     }
-                    if dst_read_from(func, tight, &need_out, bi, i, end, dst) && clonebox_src_invalidates(func, &roots, src, instr) {
+                    if dst_read_from(func, tight, &need_out, bi, i, end, dst) && clonebox_src_invalidates(&facts, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -1759,7 +1760,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: 
                         }
                         substitutions.push((release_block_idx, i));
                     }
-                    if dst_read_from(func, tight, &need_out, release_block_idx, i, release_instr_idx, dst) && clonebox_src_invalidates(func, &roots, src, instr) {
+                    if dst_read_from(func, tight, &need_out, release_block_idx, i, release_instr_idx, dst) && clonebox_src_invalidates(&facts, &roots, src, instr) {
                         all_clean = false;
                         break;
                     }
@@ -2056,7 +2057,8 @@ fn src_instr_invalidates(src: Temp, instr: &Instruction) -> bool {
 /// the insertion pass the container is kept alive until the last use of the clone (`rc_insert` extends it
 /// through the clone), so only a WRITE into a container (which drops or moves what the read points at)
 /// invalidates; the hand-placed form needs nothing more than [`src_instr_invalidates`].
-fn clonebox_src_invalidates(func: &LinFunction, roots: &HashMap<Temp, Temp>, src: Temp, instr: &Instruction) -> bool {
+fn clonebox_src_invalidates(facts: &Facts, roots: &HashMap<Temp, Temp>, src: Temp, instr: &Instruction) -> bool {
+    let func = facts.func;
     // The source is the borrowed value of a MUTABLE module slot or a captured `var` cell: an instruction that
     // may assign it (directly, or by running code that does) replaces it and frees the old value the read
     // points at, with no use of the clone or of the slot in this function to show for it.
@@ -2070,7 +2072,7 @@ fn clonebox_src_invalidates(func: &LinFunction, roots: &HashMap<Temp, Temp>, src
         // (a read of a module slot or a cell is kept alive by the slot itself: only an assignment of that variable,
         // `slot_read_clobbered` above, frees it)
         let container = func.read_parent.get(&src).copied().or_else(|| {
-            func.blocks.iter().flat_map(|b| b.instructions.iter()).find_map(|i| match i {
+            facts.defs(src).iter().find_map(|i| match i {
                 Instruction::Index { dst, object, .. } | Instruction::FieldGet { dst, object, .. } if *dst == src => Some(*object),
                 Instruction::SealedArrayFieldGet { dst, array, .. } | Instruction::BoxedArrayFieldGet { dst, array, .. } if *dst == src => Some(*array),
                 _ => None,
@@ -2078,7 +2080,7 @@ fn clonebox_src_invalidates(func: &LinFunction, roots: &HashMap<Temp, Temp>, src
         });
         let hit = container.is_some_and(|container| {
             VIEW_WRITES.with(|c| match c.borrow().as_ref() {
-                Some(w) => !crate::rc_insert::immutable_pinned(func, w, container) && crate::rc_insert::may_change_container(func, w, container, crate::rc_insert::local_container(func, container), instr),
+                Some(w) => !crate::rc_insert::immutable_pinned(facts, w, container) && crate::rc_insert::may_change_container(facts, w, container, instr),
                 None => crate::rc_insert::clobbers(&func.temp_types, instr),
             })
         });
@@ -2088,7 +2090,7 @@ fn clonebox_src_invalidates(func: &LinFunction, roots: &HashMap<Temp, Temp>, src
     }
     if strict_views() {
         // a clone of a mutable module slot's value: only a store to that same slot replaces the value
-        let slot = func.blocks.iter().flat_map(|b| b.instructions.iter()).find_map(|i| match i {
+        let slot = facts.defs(src).iter().find_map(|i| match i {
             Instruction::GlobalValGet { dst, slot, .. } if *dst == src => Some(*slot),
             _ => None,
         });
@@ -2464,6 +2466,41 @@ mod tests {
             heap_facts: None, immutable: None, imported: false, initialises: Default::default(),
             reading_params: Default::default(),
         }
+    }
+
+    /// One long function that reads, writes and renames containers `steps` times.
+    fn long_function(steps: usize) -> LinFunction {
+        let mut instrs = Vec::new();
+        let mut types = std::collections::HashMap::new();
+        for k in 0..steps {
+            let [object, renamed, read, key] = [0, 1, 2, 3].map(|n| Temp((4 * k + n) as u32));
+            for t in [object, renamed, read, key] {
+                types.insert(t, Type::Str);
+            }
+            instrs.extend([
+                Instruction::Coerce { dst: renamed, src: object, from_ty: Type::Str, to_ty: Type::Str },
+                Instruction::FieldGet { dst: read, object: renamed, field: "f".into(), obj_ty: Type::Str, result_ty: Type::Str },
+                Instruction::Retain { val: read, ty: Type::Str },
+                Instruction::IndexSet { object: renamed, key, value: read, obj_ty: Type::Str, key_ty: Type::Str, val_ty: Type::Str, nonneg: false, proven_inbounds: false },
+                Instruction::Release { val: read, ty: Type::Str },
+            ]);
+        }
+        let mut func = make_fn(FuncId(0), instrs);
+        func.temp_types = types;
+        func.temp_count = 4 * steps as u32;
+        func
+    }
+
+    /// Questions about a container are answered from facts gathered once for the function, so the work
+    /// grows with its length and not with its square.
+    #[test]
+    fn a_long_function_is_walked_once_for_its_alias_facts() {
+        let steps = 200;
+        let mut module = make_module(long_function(steps));
+        crate::rc_insert::ALIAS_COERCE_QUESTIONS.with(|c| c.set(0));
+        elide_rc(&mut module, &HashMap::new());
+        let asked = crate::rc_insert::ALIAS_COERCE_QUESTIONS.with(|c| c.get());
+        assert!(asked > 0 && asked <= 4 * steps, "{asked} for {steps} coercions");
     }
 
     // -------------------------------------------------------------------------
