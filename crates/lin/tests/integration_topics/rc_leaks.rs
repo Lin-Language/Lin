@@ -7441,7 +7441,7 @@ import { toString } from "std/string"
 import { push } from "std/array"
 import { for, range } from "std/iter"
 
-type A = { "v": Int32, "f": Float64, "ok": Boolean, "name": String, "m": { String: Int32 }, "fx": [Int32, String], "o": { "k": AnyVal }, "b": Bb | Null }
+type A = { "v": Int32, "f": Float64, "ok": Boolean, "name": String, "m": { String: Int32 }, "fx": [Int32, String], "o": { "k": AnyVal }, "b": Bb | String | Null }
 type Bb = { "w": Int32, "a": A | Null }
 
 val mk = (i: Int32): A =>

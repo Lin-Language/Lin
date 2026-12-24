@@ -1,4 +1,5 @@
 use indexmap::IndexMap;
+use std::borrow::Cow;
 use lin_common::Span;
 use lin_parse::ast::TypeExpr;
 use std::sync::atomic::Ordering::Relaxed;
@@ -59,7 +60,18 @@ pub(crate) fn expand_declaration(
     visiting: &mut std::collections::HashSet<String>,
 ) -> Result<Type, String> {
     start_expansion(env);
-    expand_named_body(ty, env, visiting)
+    expand_named_body(&body_of_visited(ty, visiting), env, visiting)
+}
+
+/// The body of a declaration being unfolded, without the declaration's own name: with it the body
+/// would read as a reference back to itself.
+fn body_of_visited<'a>(ty: &'a Type, visiting: &std::collections::HashSet<String>) -> Cow<'a, Type> {
+    match ty {
+        Type::Object { fields, sealed, name: Some(n) } if visiting.contains(n) => {
+            Cow::Owned(Type::Object { fields: fields.clone(), sealed: *sealed, name: None })
+        }
+        _ => Cow::Borrowed(ty),
+    }
 }
 
 fn resolve_type_inner(
@@ -688,7 +700,7 @@ fn resolve_named_cycle(
                 if decl.params.is_empty() {
                     visiting.insert(name.to_string());
                     visiting.insert(key.clone());
-                    let expanded = expand_named_body(&decl.unfolds_from().clone(), env, visiting)?;
+                    let expanded = expand_named_body(&body_of_visited(decl.unfolds_from(), visiting), env, visiting)?;
                     visiting.remove(name);
                     visiting.remove(&key);
                     // PERFORMANCE.md § Nullable sums / #163: remember which discriminants the alias really has, so
@@ -747,16 +759,31 @@ pub(crate) fn expand_named_body(
             let nested = members.iter().any(|m| matches!(m, Type::Union(_)));
             Ok(if nested { Type::flatten_union(members) } else { Type::Union(members) })
         }
-        Type::Object { fields, .. } => {
+        Type::Object { fields, name, .. } => {
+            // A record already unfolded from its declaration keeps that name and stops there, so
+            // each recursive type has one spelling however it was reached.
+            if let Some(n) = name {
+                if visiting.contains(n) {
+                    return Ok(Type::Named(n.clone()));
+                }
+            }
             // STAGE 0.5 SEAL POINT. `expand_named_body` is reached ONLY while unfolding the body
             // of a named record type declaration (`type T = { … }`) for a non-recursive `: T`
             // annotation. Mark the unfolded object SEALED so named-record identity survives
             // resolution (today it was discarded by collapsing to a bare field map).
             let mut out = IndexMap::new();
+            let entered = name.as_ref().filter(|n| visiting.insert((*n).clone()));
             for (k, v) in fields {
                 out.insert(k.clone(), expand_named_body(v, env, visiting)?);
             }
-            Ok(Type::sealed_object(out))
+            if let Some(n) = entered {
+                visiting.remove(n);
+            }
+            let object = Type::sealed_object(out);
+            Ok(match name {
+                Some(n) => object.with_type_name(n),
+                None => object,
+            })
         }
         Type::Function { params, ret, required, lset, opaque } => Ok(Type::Function {
             params: params.iter().map(|p| expand_named_body(p, env, visiting)).collect::<Result<_, _>>()?,
