@@ -13768,3 +13768,80 @@ go()
     assert_eq!(run(src), vec![want]);
     run_asan_case(src, true, true);
 }
+
+/// #1266: writes through every path into a recursive record, written out or held by name, reach the one record.
+#[test]
+fn test_writes_through_every_path_into_a_recursive_record_reach_it() {
+    let output = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+import { keys } from "std/object"
+type D = { "n": Int32, "in": D[] | Int32, "m": { String: D } | Null }
+type Lst = { "v": Int32, "next": Lst | Null }
+type Dir = { String: Dir | Int32 }
+val mk = (n: Int32): D => { "n": n, "in": n, "m": null }
+val d = mk(1)
+val ds: D[] = [d, mk(2)]
+ds[0]["in"] = [mk(3)]
+ds[1]["n"] = 20
+ds.for(x => x["n"] = x["n"] + 1)
+print(d)
+print(ds)
+val inner = d["in"]
+if inner is D[] then
+  inner.push(mk(4))
+  inner[0]["n"] = 33
+  inner.for(x => x["in"] = 0)
+print(d)
+d["m"] = { "a": mk(5) }
+val m = d["m"]
+if m != null then
+  m["b"] = mk(6)
+  val a = m["a"]
+  if a != null then a["n"] = 55
+  print(m.keys())
+print(d)
+val l: Lst = { "v": 1, "next": { "v": 2, "next": null } }
+val nx = l["next"]
+if nx != null then
+  nx["v"] = 22
+  nx["next"] = { "v": 3, "next": null }
+match l["next"]
+  is Null => print("none")
+  else => print("some")
+print(l)
+val dir: Dir = { "etc": { "hosts": 1 }, "x": 2 }
+val etc = dir["etc"]
+if etc != null && etc is Dir then
+  etc["passwd"] = 7
+  etc["sub"] = { "deep": 1 }
+print(dir)
+val copy: D = { ...d, "n": 99 }
+copy["in"] = 5
+print(d["n"])
+print(copy)
+val key = "n"
+print(ds[0][key])
+val sumAll = (x: D): Int32 =>
+  val i = x["in"]
+  return x["n"] + (if i is D[] then i.reduce(0, (s, y) => s + sumAll(y)) else i)
+print(sumAll(d))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"n": 2, "in": [{"n": 3, "in": 3, "m": null}], "m": null}"#,
+            r#"[{"n": 2, "in": [{"n": 3, "in": 3, "m": null}], "m": null}, {"n": 21, "in": 2, "m": null}]"#,
+            r#"{"n": 2, "in": [{"n": 33, "in": 0, "m": null}, {"n": 4, "in": 0, "m": null}], "m": null}"#,
+            r#"["a", "b"]"#,
+            r#"{"n": 2, "in": [{"n": 33, "in": 0, "m": null}, {"n": 4, "in": 0, "m": null}], "m": {"a": {"n": 55, "in": 5, "m": null}, "b": {"n": 6, "in": 6, "m": null}}}"#,
+            "some",
+            r#"{"v": 1, "next": {"v": 22, "next": {"v": 3, "next": null}}}"#,
+            r#"{"etc": {"hosts": 1, "passwd": 7, "sub": {"deep": 1}}, "x": 2}"#,
+            "2",
+            r#"{"n": 99, "in": 5, "m": {"a": {"n": 55, "in": 5, "m": null}, "b": {"n": 6, "in": 6, "m": null}}}"#,
+            "2",
+            "39",
+        ]
+    );
+}
