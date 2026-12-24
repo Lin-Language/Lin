@@ -1941,6 +1941,7 @@ pub(crate) fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
 /// and build a new value; `lin_stream_cycle` and `lin_stream_repeat` take their own reference with `lin_tagged_clone`.
 const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_iterable_length",
+    "lin_map_or_null",
     "lin_array_concat_dyn",
     "lin_array_append_dyn",
     "lin_array_prepend_dyn",
@@ -2470,7 +2471,10 @@ const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
 /// nothing a borrowed view into a container could point at, and no code to run.
 pub(crate) fn leaf_runtime_call(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
     match instr {
-        Instruction::Call { callee: CallTarget::Named(n), args, .. } => LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args),
+        Instruction::Call { callee: CallTarget::Named(n), args, .. } => {
+            // Takes a reference to the map in its box, or builds one: nothing that exists changes.
+            n == "lin_map_or_null" || (LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args))
+        }
         _ => false,
     }
 }

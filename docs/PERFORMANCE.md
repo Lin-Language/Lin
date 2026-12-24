@@ -999,6 +999,27 @@ Rust's time divided by Lin's, geometric mean: 1.11 over the 13 workloads the tab
 `revcomp` runs at one of two speeds: 517 or 668 ms on `459ad6f0` on 2026-12-23, and 666 on both `459ad6f0` and this
 master on 2026-12-24, so the difference from the table below is not a change in the compiler. The cause is not known.
 
+### Merging two sorted lists of records, 2026-12-24
+
+A program that merges two 20,000-element `Event[]` lists by `at` with `out.push(a[i])`, 100 times. Callgrind
+instructions: Lin 469M, Rust with `Vec<Event>` (8-byte copies) 147M, Rust with `Vec<Rc<Event>>` 182M. A Lin record is a
+reference, so the `Rc` program is the one that does the same work: 2.6 times, not 3.2.
+
+| Part of Lin's 469M | Instructions | Per element |
+|---|---:|---:|
+| `merge` | 268M | 67 |
+| the `reduce` over the result | 97M | 24 |
+| `memcpy` | 51M | |
+| releasing the elements | 48M | 12 |
+
+- Releasing the elements is inherent: the result holds a reference to each, and dropping a `Vec<Rc<_>>` does the same.
+- `memcpy` is the result growing by doubling, which `Vec` does too, and callgrind counts `rep movsb` per byte.
+- In `merge`, one retain and release pair per element is redundant (about 10 of the 67): reading `a[i]` takes a
+  reference, the inlined `push` takes another, and the first is dropped. Passing an owned argument into a function that
+  keeps it would remove the pair.
+- The rest is each `a[i]` testing the length, the prefetch distance, the list's layout (packed or pointers) and `null`.
+  Testing the layout outside the loop would be a larger change.
+
 ### All seven languages, 2026-12-23
 
 Cross-language suite, `benchmarks/compare/compare.sh`, 2026-12-23, `RUNS=5`, on master `459ad6f0` (after 2.0.3,

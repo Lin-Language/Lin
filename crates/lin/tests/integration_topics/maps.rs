@@ -3719,3 +3719,75 @@ print(toString(outer))
         assert_eq!(out, want);
     }
 }
+
+// A read through `{ K: V } | Null` borrows the value from the map in the variable's box, so the value
+// must outlive the variable being assigned, the map being written and the outer entry being replaced.
+#[test]
+fn test_a_value_read_through_a_nullable_map_outlives_its_map() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+type M = { String: String }
+type I = { Int32: String }
+val outer: { String: M } = {}
+
+var top: M | Null = null
+val run = (i: Int32): Null =>
+  outer["a"] = { "k": "v ${i}" }
+  var m: M | Null = outer["a"]
+  val held = m["k"]
+  m = { "k": "next ${i}" }
+  val second = m["k"] ?? "none"
+  m["k"] = "written ${i}"
+  val third = m["k"]
+  m = null
+  print("${toString(held)} ${second} ${toString(third)} ${toString(m["k"])}")
+  val nested = outer["a"]["k"]
+  outer["a"] = { "k": "replaced ${i}" }
+  print("${toString(nested)} ${toString(outer["b"]["k"])}")
+  var shared: M | Null = { "k": "shared ${i}" }
+  val swap = (): String =>
+    shared = null
+    return "k"
+  print(toString(shared[swap()]))
+  shared = { "k": "again ${i}" }
+  val before = shared["k"]
+  swap()
+  print("${toString(before)} ${toString(shared)}")
+  top = { "k": "top ${i}" }
+  val fromTop = top["k"]
+  top = null
+  print(toString(fromTop))
+  var ints: I | Null = { 1: "one ${i}" }
+  val one = ints[1]
+  ints = null
+  print("${toString(one)} ${toString(ints[1])}")
+  val any: AnyVal = { "k": "any ${i}" }
+  if any is M then
+    var narrowed: M | Null = any
+    val v = narrowed["k"]
+    narrowed = null
+    print(toString(v))
+  return null
+
+range(0, 2).for(i => run(i))
+"##;
+    let want: Vec<String> = (0..2)
+        .flat_map(|i| {
+            vec![
+                format!("v {i} next {i} written {i} null"),
+                format!("v {i} null"),
+                "null".to_string(),
+                format!("again {i} null"),
+                format!("top {i}"),
+                format!("one {i} null"),
+                format!("any {i}"),
+            ]
+        })
+        .collect();
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
