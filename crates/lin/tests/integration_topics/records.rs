@@ -14064,3 +14064,82 @@ go()
     );
     run_asan_case(src, true, true);
 }
+
+/// Everyday use of linked records with literal fields: writes reach the record, and a copy made by
+/// widening keeps them to itself (#1287, #1288).
+#[test]
+fn test_linked_records_with_literal_fields_in_everyday_use() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { push } from "std/array"
+import { for, map } from "std/iter"
+type D = { "s": String, "k": "a" | "b", "in": D | Null }
+type W = { "s": String, "k": String, "in": W | Null }
+type L = { "id": 1 | 2, "n": Int32, "next": L | Null }
+type LW = { "id": Int32, "n": Int32, "next": LW | Null }
+type T = { "k": "x" | "y", "kids": T[], "f": Float64 }
+val mk = (): D => { "s": "outer long text", "k": "a", "in": { "s": "inner long text", "k": "b", "in": null } }
+val d = mk()
+d["s"] = "changed text here"
+d["k"] = "b"
+val i = d["in"]
+if i != null then
+  i["s"] = "inner changed text"
+  i["k"] = "a"
+print(d)
+val w: W = d
+w["k"] = "free"
+val wi = w["in"]
+if wi != null then wi["k"] = "deep free"
+print(d)
+print(w)
+val l: L = { "id": 1, "n": 5, "next": { "id": 2, "n": 6, "next": null } }
+l["n"] = 50
+l["id"] = 2
+val lw: LW = l
+lw["id"] = 99
+val ln = lw["next"]
+if ln != null then ln["id"] = 98
+print(l)
+print(lw)
+val ds = [mk(), mk()]
+ds.for(x => x["s"] = "loop changed text")
+ds.push(mk())
+ds[2]["k"] = "b"
+print(ds)
+val t: T = { "k": "x", "kids": [{ "k": "y", "kids": [], "f": 1.5 }], "f": 2.5 }
+t["f"] = 3.5
+t["kids"][0]["k"] = "x"
+t["kids"][0]["f"] = 4.5
+print(t)
+val m: { String: D } = { "one": mk() }
+val md = m["one"]
+if md != null then md["s"] = "through the map text"
+print(m)
+val any: AnyVal = d
+if any is D then print("${any["k"]} ${any["s"]}")
+val back = D.fromJson(any)
+if back is Error then print(back) else print(back["k"])
+val g = <X>(x: X): X => x
+val gd = g(d)
+gd["k"] = "a"
+print(d["k"])
+"#,
+    );
+    assert_eq!(
+        out,
+        [
+            r#"{"s": "changed text here", "k": "b", "in": {"s": "inner changed text", "k": "a", "in": null}}"#,
+            r#"{"s": "changed text here", "k": "b", "in": {"s": "inner changed text", "k": "a", "in": null}}"#,
+            r#"{"s": "changed text here", "k": "free", "in": {"s": "inner changed text", "k": "deep free", "in": null}}"#,
+            r#"{"id": 2, "n": 50, "next": {"id": 2, "n": 6, "next": null}}"#,
+            r#"{"id": 99, "n": 50, "next": {"id": 98, "n": 6, "next": null}}"#,
+            r#"[{"s": "loop changed text", "k": "a", "in": {"s": "inner long text", "k": "b", "in": null}}, {"s": "loop changed text", "k": "a", "in": {"s": "inner long text", "k": "b", "in": null}}, {"s": "outer long text", "k": "b", "in": {"s": "inner long text", "k": "b", "in": null}}]"#,
+            r#"{"k": "x", "kids": [{"k": "x", "kids": [], "f": 4.5}], "f": 3.5}"#,
+            r#"{"one": {"s": "through the map text", "k": "a", "in": {"s": "inner long text", "k": "b", "in": null}}}"#,
+            r#"b changed text here"#,
+            r#"b"#,
+            r#"a"#,
+        ]
+    );
+}
