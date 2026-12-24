@@ -59,6 +59,14 @@ impl<'ctx> Codegen<'ctx> {
     /// address does not escape and LLVM can keep it in registers.
     pub(crate) fn drop_stack_elem(&mut self, slot: inkwell::values::PointerValue<'ctx>) {
         let i64_ty = self.context.i64_type();
+        // A join of boxed values holds a null pointer for `Null`.
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let held_bb = self.context.append_basic_block(llvm_fn, "elem_held");
+        let done_bb = self.context.append_basic_block(llvm_fn, "elem_done");
+        let word = self.builder.ptr_to_int(slot, i64_ty, "elem_p2i");
+        let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, word, i64_ty.const_zero(), "elem_null");
+        self.builder.conditional_branch(is_null, done_bb, held_bb);
+        self.builder.position_at_end(held_bb);
         let tag = self.builder.load(i64_ty, slot, "elem_tag_w");
         let payload_p = unsafe { self.builder.gep(i64_ty, slot, &[i64_ty.const_int(1, false)], "elem_payload_p") };
         let payload = self.builder.load(i64_ty, payload_p, "elem_payload_w");
@@ -67,9 +75,7 @@ impl<'ctx> Codegen<'ctx> {
         let tag_byte = self.builder.int_truncate(tag.into_int_value(), self.context.i8_type(), "elem_tag_b");
         let scalar_max = self.context.i8_type().const_int(TAG_FLOAT64 as u64, false);
         let heap = self.builder.int_compare(inkwell::IntPredicate::UGT, tag_byte, scalar_max, "elem_heap");
-        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let drop_bb = self.context.append_basic_block(llvm_fn, "elem_drop");
-        let done_bb = self.context.append_basic_block(llvm_fn, "elem_done");
         self.builder.conditional_branch(heap, drop_bb, done_bb);
         self.builder.position_at_end(drop_bb);
         self.builder.call(drop_fn, &[tag.into(), payload.into()], "");

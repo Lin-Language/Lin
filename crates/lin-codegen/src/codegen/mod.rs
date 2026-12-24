@@ -1991,7 +1991,9 @@ impl<'ctx> Codegen<'ctx> {
             self.set_fallback_debug_location(func.id);
             let tested = anyval_tested_in_block(func);
             self.scratch_candidates = lin_ir::elem_scratch::elem_scratch_temps(func);
-            self.scratch_temps.clear();
+            // A join's values are stack-held or not as a whole, known before any of them is emitted.
+            self.scratch_temps = lin_ir::elem_scratch::join_scratch_temps(func);
+            self.scratch_candidates.extend(self.scratch_temps.iter().copied());
             let statically_typed = boxed_temps_of_static_type(func);
             let mut unwind_pads: Vec<UnwindPad<'ctx>> = Vec::new();
             self.unwind_owner = Some(llvm_fn);
@@ -4966,6 +4968,11 @@ impl<'ctx> Codegen<'ctx> {
                                 // Between two by-value temps the pass only leaves an identity coerce.
                                 if func.is_copy_temp(*dst) && func.is_copy_temp(*src) {
                                     temp_map.insert(*dst, sv);
+                                    continue;
+                                }
+                                // Only a value entering a union is boxed; one already in a union keeps its box.
+                                if self.scratch_temps.contains(dst) && !matches!(from_ty, Type::Null | Type::Union(_)) && !from_ty.is_any_val() {
+                                    temp_map.insert(*dst, self.build_tagged_val_alloca(&sv, from_ty).into());
                                     continue;
                                 }
                                 let mut sv = sv;
