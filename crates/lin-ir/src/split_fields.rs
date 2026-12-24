@@ -166,6 +166,14 @@ fn field_symbol(parse: &str) -> Option<&'static str> {
         "std_number_parseUInt64" => "lin_parse_uint64_field",
         "std_number_parseFloat32" => "lin_parse_float32_field",
         "std_number_parseFloat64" => "lin_parse_float64_field",
+        "std_number_tryParseInt32" => "lin_pair_try_parse_int32_field",
+        "std_number_tryParseInt64" => "lin_pair_try_parse_int64_field",
+        "std_number_tryParseUInt8" => "lin_pair_try_parse_uint8_field",
+        "std_number_tryParseUInt16" => "lin_pair_try_parse_uint16_field",
+        "std_number_tryParseUInt32" => "lin_pair_try_parse_uint32_field",
+        "std_number_tryParseUInt64" => "lin_pair_try_parse_uint64_field",
+        "std_number_tryParseFloat32" => "lin_pair_try_parse_float32_field",
+        "std_number_tryParseFloat64" => "lin_pair_try_parse_float64_field",
         _ => return None,
     })
 }

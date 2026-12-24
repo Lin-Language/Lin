@@ -294,6 +294,27 @@ parse_field_fns! {
     lin_parse_float64_field, parse_f64, f64;
 }
 
+/// The `tryParse` form of `parse_field_fns`.
+macro_rules! try_parse_field_fns {
+    ($($field:ident, $core:ident;)*) => {$(
+        #[no_mangle]
+        pub unsafe extern "C" fn $field(s: *const LinString, delimiter: *const LinString, index: i64) -> Nullable {
+            $core(crate::string::split_field(s, delimiter, index))
+        }
+    )*};
+}
+
+try_parse_field_fns! {
+    lin_pair_try_parse_int32_field, try_i32;
+    lin_pair_try_parse_int64_field, try_i64;
+    lin_pair_try_parse_uint8_field, try_u8;
+    lin_pair_try_parse_uint16_field, try_u16;
+    lin_pair_try_parse_uint32_field, try_u32;
+    lin_pair_try_parse_uint64_field, try_u64;
+    lin_pair_try_parse_float32_field, try_f32;
+    lin_pair_try_parse_float64_field, try_f64;
+}
+
 parse_fns! {
     lin_parse_uint8, lin_parse_uint8_range, parse_u8, u8;
     lin_parse_uint16, lin_parse_uint16_range, parse_u16, u16;

@@ -1865,6 +1865,26 @@ show("${{"ab".repeat(40)}}é")
 // A split that is only measured and read at constant indexes builds no list (`lin_ir::split_fields`):
 // each read cuts its field, and gives what the list would have.
 #[test]
+fn test_a_field_of_a_split_is_tried_as_a_number_where_it_is() {
+    let src = r##"import { print } from "std/io"
+import { split, toString } from "std/string"
+import { tryParseInt32, tryParseInt64, tryParseUInt8, tryParseUInt16, tryParseUInt32, tryParseUInt64, tryParseFloat32, tryParseFloat64 } from "std/number"
+import { for } from "std/iter"
+
+val show = (line: String): Null =>
+  val f = line.split(",")
+  print("${toString(tryParseInt32(f[0]))} ${toString(tryParseInt64(f[0]))} ${toString(tryParseUInt8(f[0]))} ${toString(tryParseUInt16(f[0]))}")
+  print("${toString(tryParseUInt32(f[0]))} ${toString(tryParseUInt64(f[0]))} ${toString(tryParseFloat32(f[1]))} ${toString(tryParseFloat64(f[1]))}")
+  return null
+
+["7,2.5", " 42 , 1e2 ", "x,y", ",", "-1,-0.5", "300,inf", "99999999999,nan"].for(l => show(l))
+"##;
+    let want = "7 7 7 7\n7 7 2.5 2.5\n42 42 42 42\n42 42 100.0 100.0\nnull null null null\nnull null null null\nnull null null null\nnull null null null\n-1 -1 null null\nnull null -0.5 -0.5\n300 300 null 300\n300 300 inf inf\nnull 99999999999 null null\nnull 99999999999 NaN NaN\n";
+    assert_eq!(run(src), want.lines().collect::<Vec<_>>());
+    assert_eq!(run_rc_exact(src), want.lines().collect::<Vec<_>>());
+}
+
+#[test]
 fn test_a_split_read_only_by_field_gives_what_the_list_gives() {
     let src = r##"import { print } from "std/io"
 import { split, toString, trim, toUpper } from "std/string"
