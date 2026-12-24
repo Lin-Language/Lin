@@ -298,8 +298,8 @@ unsafe fn repack_ptr_array_to_inline(arr: *mut LinArray) {
     // If the array is empty, no work beyond tag swap and freeing the empty spine.
     if len == 0 {
         crate::array::free_data(arr);
+        (*arr).front = 0;
         (*arr).elem_tag = SEALED_ARRAY_TAG;
-        (*arr).elem_drop = std::ptr::null();
         (*arr).elem_stride = 0;
         (*arr).cap = 0;
         (*arr).data = std::ptr::null_mut::<LinArrayElem>();
@@ -315,8 +315,8 @@ unsafe fn repack_ptr_array_to_inline(arr: *mut LinArray) {
     if first_sptr.is_null() {
         // Pathological: first element is null. Treat as empty.
         crate::array::free_data(arr);
+        (*arr).front = 0;
         (*arr).elem_tag = SEALED_ARRAY_TAG;
-        (*arr).elem_drop = std::ptr::null();
         (*arr).elem_stride = 0;
         (*arr).len = 0;
         (*arr).cap = 0;
@@ -364,12 +364,12 @@ unsafe fn repack_ptr_array_to_inline(arr: *mut LinArray) {
     }
 
     crate::array::free_data(arr);
+    (*arr).front = 0;
 
     // Swap the array header to 0xFE inline layout.
     (*arr).elem_tag = SEALED_ARRAY_TAG;
-    (*arr).elem_drop = std::ptr::null();
     (*arr).data = inline_buf as *mut LinArrayElem;
-    (*arr).elem_stride = stride as u64;
+    (*arr).elem_stride = stride as u32;
     (*arr).cap = len as u64; // exact fit; frozen arrays never grow
     (*arr).elem_desc = heap_desc; // keep the heap-only descriptor for completeness
     (*arr).elem_named_desc = named_desc;

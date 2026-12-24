@@ -152,7 +152,7 @@ pub(crate) unsafe fn repack(arr: *mut LinArray, tag: u8) {
         _ => fill(data as *mut f64, slots, float),
     }
     crate::array::free_data(arr);
-    (*arr).elem_stride = 0;
+    (*arr).front = 0;
     (*arr).data = data as *mut LinArrayElem;
     (*arr).cap = cap as u64;
     (*arr).elem_tag = tag;
