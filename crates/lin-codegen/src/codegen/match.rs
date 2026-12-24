@@ -372,7 +372,19 @@ impl<'ctx> Codegen<'ctx> {
             None
         };
         let layouts = self.known_layouts(pattern);
-        let by_layout = (!layouts.is_empty()).then(|| self.emit_layout_test(val.into_pointer_value(), &layouts));
+        let by_layout = (!layouts.is_empty()).then(|| {
+            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+            let done = self.context.append_basic_block(llvm_fn, "layout_done");
+            let descs: Vec<_> = layouts.iter().map(|(desc, _)| *desc).collect();
+            let (other, _, hits) = self.emit_layout_switch(val.into_pointer_value(), &descs);
+            let answers: Vec<_> = layouts.iter().zip(hits).map(|((_, has), hit)| {
+                self.builder.position_at_end(hit);
+                self.builder.unconditional_branch(done);
+                (bool_ty.const_int(*has as u64, false), hit)
+            }).collect();
+            self.builder.position_at_end(other);
+            (done, answers)
+        });
         let mut all_present = bool_ty.const_int(1, false);
         for (key, lit) in &pattern.str_fields {
             let key_str = self.compile_string_lit(key).into_pointer_value();
@@ -428,19 +440,18 @@ impl<'ctx> Codegen<'ctx> {
         known
     }
 
-    /// Branches to the returned block with the answer for a record laid out as one of `layouts`, and
-    /// leaves the builder where any other value is to be looked into.
-    #[allow(clippy::type_complexity)]
-    fn emit_layout_test(
+    /// Branches on the layout of `val`: to the block paired with each of `layouts`, holding the
+    /// record's pointer, for a record laid out so, and to the returned block for any other value. The
+    /// caller fills every block; the builder is left nowhere.
+    pub(crate) fn emit_layout_switch(
         &mut self,
         val: PointerValue<'ctx>,
-        layouts: &[(PointerValue<'ctx>, bool)],
-    ) -> (BasicBlock<'ctx>, Vec<(inkwell::values::IntValue<'ctx>, BasicBlock<'ctx>)>) {
+        layouts: &[PointerValue<'ctx>],
+    ) -> (BasicBlock<'ctx>, PointerValue<'ctx>, Vec<BasicBlock<'ctx>>) {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let (i8_ty, i64_ty) = (self.context.i8_type(), self.context.i64_type());
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-        let [record, compare, other, done] = ["layout_rec", "layout_cmp", "layout_other", "layout_done"]
-            .map(|name| self.context.append_basic_block(llvm_fn, name));
+        let [record, compare, other] = ["layout_rec", "layout_cmp", "layout_other"].map(|name| self.context.append_basic_block(llvm_fn, name));
         let tag = self.builder.call(self.rt.get_tag, &[val.into()], "layout_tag").try_as_basic_value().unwrap_basic().into_int_value();
         let is_record = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(TAG_RECORD as u64, false), "layout_is_rec");
         self.builder.conditional_branch(is_record, record, other);
@@ -453,18 +464,17 @@ impl<'ctx> Codegen<'ctx> {
         let desc_at = unsafe { self.builder.gep(i8_ty, payload, &[i64_ty.const_int(16, false)], "layout_desc_at") };
         let desc = self.builder.load(ptr_ty, desc_at, "layout_desc").into_pointer_value();
         let desc = self.builder.ptr_to_int(desc, i64_ty, "layout_desc_i");
-        let mut answers = Vec::new();
-        for (known, answer) in layouts {
+        let mut hits = Vec::new();
+        for known in layouts {
             let known = self.builder.ptr_to_int(*known, i64_ty, "layout_known");
             let hit = self.builder.int_compare(IntPredicate::EQ, desc, known, "layout_hit");
-            let next = self.context.append_basic_block(llvm_fn, "layout_next");
-            answers.push((self.context.bool_type().const_int(*answer as u64, false), self.builder.get_insert_block().unwrap()));
-            self.builder.conditional_branch(hit, done, next);
+            let [found, next] = ["layout_found", "layout_next"].map(|name| self.context.append_basic_block(llvm_fn, name));
+            self.builder.conditional_branch(hit, found, next);
+            hits.push(found);
             self.builder.position_at_end(next);
         }
         self.builder.unconditional_branch(other);
-        self.builder.position_at_end(other);
-        (done, answers)
+        (other, payload, hits)
     }
 
     /// `is <ObjectType>` deep type validation (ADR-029). Emits the SAME schema descriptor the

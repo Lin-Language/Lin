@@ -12949,3 +12949,37 @@ range(0, {N}).for(i =>
         "member_test_by_layout",
     )
 }
+
+#[test]
+fn test_a_union_field_loaded_from_its_slot_leaks_nothing() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { toString, join } from "std/string"
+import { length } from "std/array"
+
+type A = { "name": String, "tags": String[], "in": { "v": String }, "a": Int32 }
+type B = { "name": String, "tags": String[], "in": { "v": String }, "b": String }
+type U = A | B
+
+val show = (u: U): String =>
+  val name = u["name"]
+  val tags = u["tags"]
+  val inner = u["in"]
+  u["name"] = "other"
+  u["tags"] = []
+  u["in"] = { "v": "gone" }
+  return "${name} ${tags.join(",")} ${inner["v"]} ${u["name"]}"
+
+range(0, {N}).for(i =>
+  val a: U = { "name": "a${toString(i)}", "tags": ["t${toString(i)}"], "in": { "v": "v${toString(i)}" }, "a": i }
+  val b: U = { "name": "b", "tags": [], "in": { "v": "w" }, "b": "x${toString(i)}" }
+  print("${show(a)} ${show(b)}")
+)
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "union_field_from_slot",
+    )
+}

@@ -2502,3 +2502,72 @@ fn test_a_record_is_told_by_its_layout() {
     let ir = build_ir(LAYOUT_TESTS);
     assert!(ir.contains("layout_hit"), "no layout is compared:\n{ir}");
 }
+
+const UNION_FIELD_READS: &str = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, map, for } from "std/iter"
+import { push, pop, length } from "std/array"
+
+type In = { "v": String }
+type A = { "name": String, "n": Int32, "tags": String[], "in": In, "by": { String: Int32 }, "a": Int32 }
+type B = { "name": String, "n": Int32, "tags": String[], "in": In, "by": { String: Int32 }, "b": String }
+type U = A | B
+
+val make = (i: Int32): U =>
+  val a: A = { "name": "a${toString(i)}", "n": i, "tags": ["t${toString(i)}"], "in": { "v": "i${toString(i)}" }, "by": { "k": i }, "a": 1 }
+  val b: B = { "name": "b${toString(i)}", "n": i, "tags": ["u${toString(i)}"], "in": { "v": "j${toString(i)}" }, "by": { "k": i }, "b": "x" }
+  if i % 2 == 0 then
+    return a
+  return b
+
+val show = (u: U, us: U[]): String =>
+  val name = u["name"]
+  val tags = u["tags"]
+  val inner = u["in"]
+  val by = u["by"]
+  u["name"] = "${name}!"
+  u["tags"] = ["gone"]
+  u["in"] = { "v": "gone" }
+  u["by"] = { "k": 100 }
+  if length(us) > 0 then
+    us.pop()
+  tags.push("kept")
+  return "${toString(u["n"])} ${name} ${tags.join(",")} ${inner["v"]} ${toString(by["k"])} now ${u["name"]} ${u["tags"].join(",")} ${u["in"]["v"]}"
+
+val read = (u: U): String =>
+  return "${toString(u["n"])} ${u["name"]} ${u["tags"].join(",")} ${u["in"]["v"]} ${toString(u["by"]["k"])}"
+
+val main = (): Null =>
+  val us = range(0, 4).map(i => make(i))
+  print(show(us[3], us))
+  print(show(us[0], us))
+  print(show(make(7), []))
+  val by: { String: Int32 } = { "k": 9 }
+  val wider = { "name": "w", "n": 9, "tags": ["z"], "in": { "v": "y" }, "by": by, "a": 2, "more": true }
+  print(read(wider))
+  val any: AnyVal = { "name": "d", "n": 8, "tags": ["q"], "in": { "v": "r" }, "by": { "k": 8 }, "b": "c" }
+  match any
+    is B => print(read(any))
+    else => print("no")
+
+main()
+"#;
+
+/// A field every member of a union declares alike is loaded from its slot, and what was read outlives
+/// a write to the record and the record's place in its list.
+#[test]
+fn test_a_union_field_is_loaded_from_its_slot() {
+    let expected = [
+        "3 b3 u3,kept j3 3 now b3! gone gone",
+        "0 a0 t0,kept i0 0 now a0! gone gone",
+        "7 b7 u7,kept j7 7 now b7! gone gone",
+        "9 w z y 9",
+        "8 d q r 8",
+    ];
+    assert_eq!(run(UNION_FIELD_READS), expected);
+    if let Some(asan) = run_asan_case_full(UNION_FIELD_READS, None, true, true, true) {
+        assert_eq!(asan, expected);
+    }
+    let ir = build_ir(UNION_FIELD_READS);
+    assert!(ir.contains("%ufield"), "no field is loaded from its slot:\n{ir}");
+}

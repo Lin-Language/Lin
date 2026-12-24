@@ -1804,8 +1804,8 @@ impl<'ctx> Codegen<'ctx> {
             // plain boxed union qualify; any other use keeps the box built once at its `Coerce`.
             // Maps boxed temp -> (literal temp, bytes).
             let mut lit_box_cmp: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
+            let mut str_consts: StdMap<lir::Temp, String> = StdMap::new();
             {
-                let mut str_consts: StdMap<lir::Temp, String> = StdMap::new();
                 let mut cands: StdMap<lir::Temp, (lir::Temp, String)> = StdMap::new();
                 for blk in &func.blocks {
                     for ins in &blk.instructions {
@@ -4408,8 +4408,14 @@ impl<'ctx> Codegen<'ctx> {
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
                                     self.scratch_request = self.scratch_candidates.contains(dst);
                                     self.borrow_read = self.scratch_borrowed.contains(dst);
+                                    let field = str_consts.get(key).filter(|_| obj_v.is_pointer_value() && obj_repr.nullable_sumnode_sum_ty().is_none());
+                                    let by_layout = field.and_then(|k| Some((k, self.union_field_layouts(obj_ty, k, result_ty)?)));
                                     result = Some(if func.borrows_record(*object, key_ty, result_ty) {
                                         self.record_pointer_elem(obj_v, key_v.into_int_value())
+                                    } else if let Some((field, layouts)) = by_layout {
+                                        self.union_field_read(obj_v.into_pointer_value(), field, result_ty, &layouts, |cg| {
+                                            cg.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds)
+                                        })
                                     } else {
                                         self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds)
                                     });
