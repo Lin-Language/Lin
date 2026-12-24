@@ -138,6 +138,29 @@ pub const RETURNED_COPY: &str = "\u{21a9}";
 /// The path of a copy that left the function it was made in through a call: reported, never refused.
 pub const FLOWED_COPY: &str = "\u{21aa}";
 
+/// Whether a write along `path` is only possibly lost: the value may or may not be the one the copy
+/// was handed to.
+pub fn is_flowed(path: &str) -> bool {
+    path.contains(FLOWED_COPY)
+}
+
+/// What a write along `path` of the parameter `param` changes, as a message names it.
+pub fn written(param: &str, path: &str) -> String {
+    if let Some(rest) = path.strip_prefix(FLOWED_COPY) {
+        if rest.is_empty() { format!("a record in `{param}`") } else { format!("`{param}{rest}`") }
+    } else if let Some(rest) = path.strip_prefix(RETURNED_COPY) {
+        format!("`{rest}` of a record that a function returns out of `{param}`")
+    } else {
+        format!("`{param}{path}`")
+    }
+}
+
+impl Reject {
+    fn only_possible(&self) -> bool {
+        matches!(&self.reason, RejectReason::WriteToCopy { path, .. } if is_flowed(path))
+    }
+}
+
 /// The declared and the caller's type of a copy that `k` is or holds.
 fn copy_held(k: &Kind) -> Option<(Type, Type)> {
     match k {
@@ -903,9 +926,7 @@ impl Walker<'_> {
                 };
                 let r = Reject { param: self.param.clone(), reason: RejectReason::WriteToCopy { path, declared: p.clone(), caller: l.clone() }, span };
                 self.copy_writes.push(r.clone());
-                if self.reject.is_none() {
-                    self.reject = Some(r);
-                }
+                self.refuse(r);
             }
             Kind::View(p, l, path) => {
                 self.any_write = true;
@@ -926,12 +947,9 @@ impl Walker<'_> {
                         let typed = !matches!(pd, Type::TypeVar(_)) && !matches!(ld, Type::TypeVar(_));
                         if pd == ld || typed && same_shape(&ld, &pd) {
                             self.may_write = true;
-                        } else if self.reject.is_none() {
-                            self.reject = Some(Reject {
-                                param: self.param.clone(),
-                                reason: RejectReason::Write { path: full, declared: pd, caller: ld },
-                                span,
-                            });
+                        } else {
+                            let reason = RejectReason::Write { path: full, declared: pd, caller: ld };
+                            self.refuse(Reject { param: self.param.clone(), reason, span });
                         }
                     }
                     None => {
@@ -1013,6 +1031,14 @@ impl Walker<'_> {
         }
     }
 
+    /// Keep the first write that cannot be shown safe, one that is certainly lost before one that is
+    /// only possibly lost.
+    fn refuse(&mut self, r: Reject) {
+        if self.reject.as_ref().is_none_or(|old| old.only_possible() && !r.only_possible()) {
+            self.reject = Some(r);
+        }
+    }
+
     /// A looser view of an array or map handed to a function that is not a library function: the
     /// function's own verdict at the argument's real type decides, and one that cannot be looked
     /// into is assumed to write and keep it.
@@ -1024,9 +1050,7 @@ impl Walker<'_> {
             Some(Verdict::Copy) => self.escaped = true,
             Some(Verdict::Reject(r)) => {
                 self.any_write = true;
-                if self.reject.is_none() {
-                    self.reject = Some(Reject { param: self.param.clone(), reason: r.reason, span });
-                }
+                self.refuse(Reject { param: self.param.clone(), reason: r.reason, span });
             }
             None => {
                 let _ = (p, path);
@@ -1220,9 +1244,7 @@ impl Walker<'_> {
                                 if let Some(r) = cs(func, i, &l) {
                                     let r = Reject { param: self.param.clone(), reason: r.reason, span: a.span() };
                                     self.copy_writes.push(r.clone());
-                                    if self.reject.is_none() {
-                                        self.reject = Some(r);
-                                    }
+                                    self.refuse(r);
                                 }
                             }
                             k
@@ -1308,17 +1330,19 @@ impl Walker<'_> {
                                     if self.copy_use.passed_unknown.is_none() {
                                         self.copy_use.passed_unknown = u.passed_unknown;
                                     }
-                                    if u.write.is_some() {
+                                    if let Some(write) = &u.write {
                                         self.any_write = true;
+                                        let path = match &write.reason {
+                                            RejectReason::WriteToCopy { path: inner, .. } if is_flowed(inner) && !is_flowed(path) => format!("{FLOWED_COPY}{path}"),
+                                            _ => path.clone(),
+                                        };
                                         let r = Reject {
                                             param: self.param.clone(),
-                                            reason: RejectReason::WriteToCopy { path: path.clone(), declared: p.clone(), caller: l.clone() },
+                                            reason: RejectReason::WriteToCopy { path, declared: p.clone(), caller: l.clone() },
                                             span: a.span(),
                                         };
                                         self.copy_writes.push(r.clone());
-                                        if self.reject.is_none() {
-                                            self.reject = Some(r);
-                                        }
+                                        self.refuse(r);
                                     }
                                 }
                                 None => {
@@ -1333,13 +1357,8 @@ impl Walker<'_> {
                             let writes = matches!(callee, Callee::Library { .. }) || self.arg_written(func, i);
                             if writes {
                                 self.any_write = true;
-                                if self.reject.is_none() {
-                                    self.reject = Some(Reject {
-                                        param: self.param.clone(),
-                                        reason: RejectReason::WriteToCopy { path: path.clone(), declared: p.clone(), caller: l.clone() },
-                                        span: *span,
-                                    });
-                                }
+                                let reason = RejectReason::WriteToCopy { path: path.clone(), declared: p.clone(), caller: l.clone() };
+                                self.refuse(Reject { param: self.param.clone(), reason, span: *span });
                             }
                         }
                         (Kind::Copied(..), Callee::Unknown) => {}
@@ -1351,13 +1370,8 @@ impl Walker<'_> {
                         (Kind::Exact, _) => self.may_write = true,
                         (Kind::View(p, l, path), Callee::Library { name, .. }) => {
                             self.any_write = true;
-                            if self.reject.is_none() {
-                                self.reject = Some(Reject {
-                                    param: self.param.clone(),
-                                    reason: RejectReason::Passed { callee: name.clone(), path: path.clone(), declared: p.clone(), caller: l.clone() },
-                                    span: *span,
-                                });
-                            }
+                            let reason = RejectReason::Passed { callee: name.clone(), path: path.clone(), declared: p.clone(), caller: l.clone() };
+                            self.refuse(Reject { param: self.param.clone(), reason, span: *span });
                         }
                         (Kind::View(..), Callee::Unknown) => {
                             self.opaque = true;
@@ -1817,7 +1831,7 @@ pub fn judge_nested_copies(
         last_result: Kind::Plain,
     };
     let top = w.eval(body);
-    if let Some(r) = w.reject.filter(|r| matches!(r.reason, RejectReason::WriteToCopy { .. })) {
+    if let Some(r) = w.reject.filter(|r| matches!(r.reason, RejectReason::WriteToCopy { .. }) && !r.only_possible()) {
         return Some(NestedLoss::Written(r));
     }
     (w.copy_use.kept || w.copy_use.passed_unknown.is_some() || holds_copied(&top))
@@ -1869,7 +1883,8 @@ pub fn judge(
     let mut w = Walker { classify, anon_fn, sub, depth: 0, env, param: name, reject: None, escaped: false, opaque: false, may_write: false, any_write: false, any_index_set: false, may_alias: HashSet::new(), copy_sub: None, copy_use: CopyUse::default(), fn_depth: 0, copy_writes: Vec::new(), decl: None, layouts: HashMap::new(), layout_sub: None, shares: None, returned_copy: None, nested: None, bound: HashSet::new(), closures: HashMap::new(), last_result: Kind::Plain };
     let top = w.eval(body);
     w.escape(&top);
-    if let Some(r) = w.reject {
+    // A function cannot be refused a specialisation over a write that is only possibly lost.
+    if let Some(r) = w.reject.filter(|r| !r.only_possible()) {
         return Verdict::Reject(r);
     }
     if w.opaque && w.any_write || w.escaped && (w.may_write || w.any_index_set) {

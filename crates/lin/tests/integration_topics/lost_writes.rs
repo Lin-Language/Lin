@@ -1327,3 +1327,25 @@ fn a_sum_converted_to_one_that_widens_a_variant_field_is_copied() {
     let shared = format!("{head}\nval w: E | String = leaf\nif w is L then w[\"v\"] = 8\nif leaf is L then print(leaf[\"v\"])\n");
     assert_eq!(run(&shared), vec!["8"]);
 }
+
+#[test]
+fn a_write_that_is_only_possibly_lost_is_a_warning() {
+    let head = "import { print } from \"std/io\"\nimport { for } from \"std/iter\"\ntype D = { \"n\": Int32, \"in\": D[] | Int32 }\ntype W = { \"n\": Int32 | String, \"in\": D[] | Int32 }\nval d: D = { \"n\": 1, \"in\": 1 }\nval write = (x: W): Null => x[\"n\"] = \"text\"";
+    let message = "`d` is a D, but 'f' takes a `W`, which holds exactly its own fields, so the call passes a copy of `d`; 'f' may write a record in `w`, and that write may not reach `d`";
+    for body in [
+        // The callback beside `w` is assumed to be handed it.
+        "val call = (a: W, g: (W) => Null): Null => g({ \"n\": 2, \"in\": 1 })\nval f = (w: W): Null => call(w, y => write(y))",
+        "val f = (w: W): Null => [w].for(y => write(y))",
+    ] {
+        let program = format!("{head}\n{body}\nf(d)\nprint(d[\"n\"] + 1)\n");
+        let (ok, text) = check(&program);
+        assert!(ok && text.contains(message), "{program}\n{text}");
+        assert_eq!(run(&program), vec!["2"], "{program}");
+    }
+}
+
+#[test]
+fn a_nested_record_is_not_refused_over_a_write_that_is_only_possibly_lost() {
+    let program = "import { print } from \"std/io\"\ntype D = { \"n\": Int32 }\nval write = (x: D): Null => x[\"n\"] = 9\nval call = (a: D, g: (D) => Null): Null => g({ \"n\": 2 })\nval f = (w: { \"in\": D }): Null => call(w[\"in\"], y => write(y))\nval d = { \"in\": { \"n\": 1, \"z\": 1 } }\nf(d)\nprint(d[\"in\"][\"n\"])\n";
+    assert_eq!(run(program), vec!["1"]);
+}
