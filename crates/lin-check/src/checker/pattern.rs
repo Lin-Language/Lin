@@ -898,7 +898,9 @@ impl Checker {
     /// to the global solved_type_vars map so the zonking pass can apply them later.
     pub(crate) fn collect_and_save_subs(&mut self, pattern: &Type, actual: &Type, local: &mut std::collections::HashMap<u32, Type>) {
         collect_type_subs(pattern, actual, local);
-        for (id, ty) in local.iter() {
+        let mut subs: Vec<_> = local.iter().collect();
+        subs.sort_unstable_by_key(|(id, _)| **id);
+        for (id, ty) in subs {
             // Intrinsic TypeVars (≥ 9000) are generic slots — don't solve them globally.
             // Protected TypeVars come from imported module signatures — never solve them either.
             // The occurs check is re-run against the GLOBAL map: `local` was checked against
