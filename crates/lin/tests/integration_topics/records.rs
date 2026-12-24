@@ -15657,3 +15657,44 @@ if g is R then
     }
 }
 
+
+/// The importer of a union declared first, and a later build from the module cache, keep it boxed.
+#[test]
+fn test_an_imported_union_declared_first_stays_boxed_from_the_module_cache() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_boxed_union_{}", id));
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("m.lin"),
+        r#"export type L = { "type": "l", "n": Int32 }
+export type T = L | R
+export type R = { "type": "r", "u": Int32, "next": T | Null }
+export val make = (): T | Null => { "type": "r", "u": 1, "next": null }
+"#,
+    )
+    .unwrap();
+    let main = r#"import { print } from "std/io"
+import { make, L, T, R } from "./m"
+val set = (r: R): Null =>
+  r["u"] = 2
+  return null
+val h = make()
+val g = h
+if g is R then set(g)
+if h is R then print(h["u"])
+"#;
+    let bin = dir.join("main");
+    for round in 0..2 {
+        fs::write(dir.join("main.lin"), format!("{main}print({round})\n")).unwrap();
+        let build = lin_cmd()
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        let out = Command::new(&bin).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("2\n{round}\n"));
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
