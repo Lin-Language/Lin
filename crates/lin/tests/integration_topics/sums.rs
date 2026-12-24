@@ -11651,10 +11651,10 @@ fn test_sum_array_push_keeps_one_node_shared_by_every_holder() {
     assert_eq!(
         expected,
         vec![
-            r#"a1 a1 "#,
-            r#"a1"#,
-            r#"a1 a1 bx2 "#,
-            r#"bx2"#,
+            r#"a42 a42 "#,
+            r#"a42"#,
+            r#"a42 a42 byy2 "#,
+            r#"byy2"#,
         ]
     );
     assert_eq!(run_rc_exact(&src), expected);
@@ -13306,4 +13306,102 @@ print("${{f({rest})}}")
         assert_eq!(run(&program(first, "Null", "null")), ["103", "1"], "{first} first");
         assert_eq!(run(&program(first, "Int32", "9")), ["103", "1"], "{first} first, Int32");
     }
+}
+
+const SHARED_NODE: &str = r##"import { print } from "std/io"
+type Lit = { "k": "lit", "v": Int32 }
+type Neg = { "k": "neg", "of": E }
+type E = Lit | Neg
+val bump = (x: E | Int32): Null =>
+  if x is Lit then x["v"] = x["v"] + 1
+  return null
+val poke = (x: AnyVal, k: String, v: AnyVal): Null =>
+  x[k] = v
+  return null
+val e: E = { "k": "lit", "v": 1 }
+"##;
+
+#[test]
+fn test_a_sum_held_in_a_wider_union_is_the_same_node() {
+    let src = format!(
+        r##"{SHARED_NODE}bump(e)
+print(e)
+poke(e, "v", 100)
+print(e)
+val views: AnyVal[] = [e]
+val wide: (E | Null)[] = [e]
+if e is Lit then e["v"] = 7
+print(views)
+print(wide)
+print(e == {{ "k": "lit", "v": 7 }})
+val outer: E = {{ "k": "neg", "of": e }}
+val any: AnyVal = outer
+any["of"]["v"] = 8
+print(outer)
+"##
+    );
+    let want = vec![
+        r#"{"k": "lit", "v": 2}"#,
+        r#"{"k": "lit", "v": 100}"#,
+        r#"[{"k": "lit", "v": 7}]"#,
+        r#"[{"k": "lit", "v": 7}]"#,
+        "true",
+        r#"{"k": "neg", "of": {"k": "lit", "v": 8}}"#,
+    ];
+    assert_eq!(run(&src), want);
+    assert_eq!(run_rc_exact(&src), want);
+}
+
+#[test]
+fn test_a_write_through_a_wider_view_cannot_leave_the_variant() {
+    for (key, value) in [
+        ("v", r#""text""#),
+        ("v", "null"),
+        ("v", "3000000000"),
+        ("v", "2.5"),
+        ("k", r#""neg""#),
+        ("k", r#""zz""#),
+        ("zz", "1"),
+    ] {
+        let out = run_failing_binary(&format!("{SHARED_NODE}poke(e, \"{key}\", {value})\nprint(e)\n"));
+        assert!(out.contains("rror"), "{key} = {value}: {out}");
+    }
+}
+
+#[test]
+fn test_the_tag_of_a_payloadless_sum_may_only_change_to_another_of_its_tags() {
+    const SETUP: &str = r##"import { print } from "std/io"
+type P = { "k": "p" }
+type Q = { "k": "q" }
+type PQ = P | Q
+val a: PQ = { "k": "p" }
+val x: AnyVal = a
+"##;
+    let out = run(&format!("{SETUP}x[\"k\"] = \"q\"\nprint(a)\n"));
+    assert_eq!(out, [r#"{"k": "q"}"#]);
+    for value in [r#""zz""#, "5", "null"] {
+        for write in [format!("x[\"k\"] = {value}"), format!("if x is P then x[\"k\"] = {value}")] {
+            let out = run_failing_binary(&format!("{SETUP}{write}\nprint(a)\n"));
+            assert!(out.contains("Type error"), "{write}: {out}");
+        }
+    }
+}
+
+#[test]
+fn test_a_sum_converted_to_another_sum_may_not_be_written() {
+    let out = run_failing_binary(
+        r##"type A = { "t": "a", "n": Int32 }
+type N = { "t": "n", "of": S }
+type B = { "t": "b", "n": Int32 }
+type S = A | N | B
+type Sub = A | B
+val bump = (s: Sub): Null =>
+  if s is A then s["n"] = 100
+  return null
+val a: S = { "t": "a", "n": 1 }
+val x: AnyVal = a
+if x is Sub then bump(x)
+"##,
+    );
+    assert!(out.contains("copied"), "{out}");
 }
