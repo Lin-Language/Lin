@@ -627,6 +627,10 @@ These are *not* tuples — they remain JSON arrays at runtime. The `[T1, T2, ...
 
 A fixed-length array type is assignable to the corresponding unbounded type when all positional types are compatible. The reverse is not true.
 
+A tuple stored under a list type (a `val` or `var` with a list type, a field, an element, a declared return, or a union
+whose one list member it fits) becomes a new list holding the same elements, so growing or writing the list leaves the
+tuple as it was. Records and other containers among the elements are the same ones, not copies.
+
 ### 5.4 Union Types
 
 Union types use `|`.

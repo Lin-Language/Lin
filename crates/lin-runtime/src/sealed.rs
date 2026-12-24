@@ -1428,7 +1428,26 @@ pub unsafe extern "C" fn lin_tagged_payload_release(tag: u64, payload: u64) {
 /// a descriptor built at run time or emitted by another module. Used to decide that a boxed record
 /// IS already a value of the target type, so it is aliased (retained), not projected into a copy.
 pub unsafe fn named_desc_same(a: *const u8, b: *const u8) -> bool {
-    same_slots(a, b, false)
+    if a == b {
+        return true;
+    }
+    // A loop over the records of another module asks about one pair again and again. Named
+    // descriptors are never freed, so a pair that once compared equal stays so.
+    LAST_SAME.with(|last| {
+        if last.get() == (a, b) {
+            return true;
+        }
+        let same = same_slots(a, b, false);
+        if same {
+            last.set((a, b));
+        }
+        same
+    })
+}
+
+thread_local! {
+    static LAST_SAME: std::cell::Cell<(*const u8, *const u8)> =
+        const { std::cell::Cell::new((std::ptr::null(), std::ptr::null())) };
 }
 
 /// [`named_desc_same`]; with `typed`, the caller's static types already relate the two records, so
@@ -1452,7 +1471,6 @@ unsafe fn same_slots_assuming(
     if a.is_null() || b.is_null() {
         return false;
     }
-    assumed.push((a, b));
     let count = |d: *const u8| u32::from_le_bytes([*d, *d.add(1), *d.add(2), *d.add(3)]) as usize;
     let n = count(a);
     if n != count(b) {
@@ -1501,8 +1519,15 @@ unsafe fn same_slots_assuming(
             }
             continue;
         }
-        if !same_slots_assuming(na, nb, typed, assumed) {
-            return false;
+        // The pair is recorded only once there is a descriptor to follow, so comparing two flat
+        // records allocates nothing.
+        if na != nb {
+            if !assumed.contains(&(a, b)) {
+                assumed.push((a, b));
+            }
+            if !same_slots_assuming(na, nb, typed, assumed) {
+                return false;
+            }
         }
     }
     true

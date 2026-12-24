@@ -1523,6 +1523,11 @@ pub(crate) unsafe fn is_test(value: *const u8, desc: &Desc, node: usize) -> bool
     validate(value, desc, node, &mut String::new(), cx).is_ok()
 }
 
+/// Whether `value` passes `is` for the type of the descriptor `desc`, changing nothing.
+pub(crate) unsafe fn holds(value: &crate::tagged::TaggedVal, desc: *const u8) -> bool {
+    is_test(value as *const _ as *const u8, &Desc { base: desc }, 0)
+}
+
 unsafe fn is_matches(value: *const u8, desc: *const u8, plan: &mut Plan) -> bool {
     let d = Desc { base: desc };
     let mut p = String::new();

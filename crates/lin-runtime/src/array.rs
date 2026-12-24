@@ -1078,7 +1078,7 @@ unsafe fn needs_conforming(arr: *const LinArray) -> bool {
 /// original is then released.
 unsafe fn conform_moved(arr: *const LinArray, value: crate::tagged::TaggedVal) -> Option<crate::tagged::TaggedVal> {
     let guard = ReleasePayloadOnUnwind(value);
-    let converted = crate::shape::conform_element(arr, &value);
+    let converted = crate::shape::conform_element(arr, None, &value);
     if converted.is_none() {
         std::mem::forget(guard);
     }
@@ -1336,7 +1336,7 @@ pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const 
     let mut tagged = tagged;
     let converted;
     if needs_conforming(arr) {
-        converted = crate::shape::conform_element(arr, tagged);
+        converted = crate::shape::conform_element(arr, None, tagged);
         if let Some(value) = &converted {
             tagged = &value.0;
         }
@@ -1705,7 +1705,7 @@ unsafe fn check_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::
     let actual = write_index(arr, idx);
     if actual >= len { lin_flat_array_oob(arr, idx) }
     if needs_conforming(arr) {
-        return crate::shape::conform_element(arr, tagged);
+        return crate::shape::conform_element(arr, Some(actual), tagged);
     }
     check_flat_store(arr, tagged);
     None

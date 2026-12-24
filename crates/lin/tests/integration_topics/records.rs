@@ -14333,3 +14333,284 @@ fn test_five_record_types_that_all_name_each_other_are_accepted() {
     let (ok, output) = check_source(&src);
     assert!(ok, "{output}");
 }
+
+// #1254, #1257, #1261: a value stored through `AnyVal` has the declared type of the slot it goes into.
+const SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Q = { "t": "q" }
+type N = { "t": "p", "k": U | Null, "n": Int32, "s": String, "l": Int32[] }
+type U = N | Q
+type M = { "t": "p", "k": U | Null, "in": N }
+type H = { "p": [String, Int32] }
+type B = { "n": Int32 }
+val s: N = { "t": "p", "k": null, "n": 1, "s": "a", "l": [1] }
+val m: M = { "t": "p", "k": null, "in": s }
+val h: H = { "p": ["a", 1] }
+val t: [String, Int32] = ["abc", 2]
+val fs: [Boolean[], Int32] = [[false], 2]
+val ts: [String, Int32][] = [["abc", 2]]
+val bs: B[] = [{ "n": 1 }]
+val any = (a: AnyVal): AnyVal => return a
+"#;
+
+#[test]
+fn test_a_wrong_value_stored_through_any_val_into_a_typed_slot_faults() {
+    let writes = [
+        "any(s)[\"n\"] = \"boom\"",
+        "any(s)[\"n\"] = 7.5",
+        "any(s)[\"s\"] = null",
+        "any(s)[\"l\"] = [\"x\"]",
+        "any(s)[\"l\"] = [2]\nany(s)[\"l\"][0] = \"x\"",
+        "push(any([s]), { \"t\": \"p\", \"k\": null, \"n\": \"x\", \"s\": \"a\", \"l\": [] })",
+        "any(m)[\"in\"] = { \"t\": \"p\", \"k\": null, \"n\": \"x\", \"s\": \"\", \"l\": [] }",
+        "any(t)[0] = 7",
+        "any(fs)[0] = \"s\"",
+        "any(fs)[0] = [true]\nany(fs)[0][0] = 1",
+        "push(any(ts), [1, 2])",
+        "any(h)[\"p\"][0] = 3",
+        "any(bs)[0] = 1",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{SLOTS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+#[test]
+fn test_a_fitting_value_stored_through_any_val_into_a_typed_slot_is_read_back() {
+    let out = run(&format!(
+        r#"{SLOTS}
+any(s)["n"] = 7.0
+any(s)["s"] = "z"
+any(s)["l"] = [2, 3]
+any(s)["extra"] = 1
+print("${{s["n"] + 1}} ${{s["s"]}} ${{toString(s["l"])}}")
+any(t)[0] = "z"
+any(t)[1] = 5.0
+print("${{t[0]}} ${{t[1] + 1}}")
+any(m)["in"] = s
+any(m)["in"]["n"] = 9
+print("${{s["n"]}}")
+"#
+    ));
+    assert_eq!(out, vec!["8 z [2, 3]", "z 6", "9"]);
+}
+
+// A literal is narrower than the slot it is built for and binds no write: a tuple inside another
+// takes its positions' declared types, and a literal held as `AnyVal` stays open.
+#[test]
+fn test_a_literal_type_does_not_bind_a_later_write() {
+    let out = run(r#"
+import { print } from "std/io"
+val m: [[String | Int32, Int32], Int32] = [["ab", 1], 2]
+val o = m[0]
+o[0] = 5
+val l: [String | Int32, Int32][] = [["ab", 1]]
+val w: AnyVal = l
+w[0][0] = 6
+val free: AnyVal = { "k": "a" }
+free["k"] = null
+print("${m} ${l} ${free}")
+"#);
+    assert_eq!(out, [r#"[[5, 1], 2] [[6, 1]] {"k": null}"#]);
+}
+
+const NAMED_SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Tree = { "v": Int32, "l": Tree | Null }
+type U = { "a": Int32 } | { "b": String }
+val any = (v: AnyVal): AnyVal => v
+val counts: { String: Int32 } = { "a": 1 }
+val tree: Tree = { "v": 1, "l": { "v": 2, "l": null } }
+val us: U[] = [{ "a": 1 }]
+"#;
+
+#[test]
+fn test_a_value_no_member_of_a_slot_type_allows_faults_through_any_val() {
+    let writes = [
+        "any(counts)[\"a\"] = null",
+        "any(counts)[\"new\"] = null",
+        "any(tree)[\"v\"] = \"text\"",
+        "any(tree)[\"l\"] = 5",
+        "any(tree)[\"l\"][\"v\"] = \"text\"",
+        "push(any(us), { \"a\": \"one\" })",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{NAMED_SLOTS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+#[test]
+fn test_a_member_of_a_slot_type_is_stored_through_any_val() {
+    let out = run(&format!(
+        r#"{NAMED_SLOTS}
+any(counts)["new"] = 2
+any(tree)["l"] = {{ "v": 3, "l": null }}
+any(tree)["l"]["l"] = {{ "v": 4, "l": null }}
+push(any(us), {{ "b": "two" }})
+print("${{counts}} ${{tree}} ${{us}}")
+any(tree)["l"] = null
+print(tree["l"] == null)
+"#
+    ));
+    assert_eq!(
+        out,
+        vec![
+            r#"{"a": 1, "new": 2} {"v": 1, "l": {"v": 3, "l": {"v": 4, "l": null}}} [{"a": 1}, {"b": "two"}]"#,
+            "true"
+        ]
+    );
+}
+
+/// Everyday use of linked records with literal fields: writes reach the record, and a copy made by
+/// widening keeps them to itself (#1287, #1288).
+#[test]
+fn test_linked_records_with_literal_fields_in_everyday_use() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { push } from "std/array"
+import { for, map } from "std/iter"
+type D = { "s": String, "k": "a" | "b", "in": D | Null }
+type W = { "s": String, "k": String, "in": W | Null }
+type L = { "id": 1 | 2, "n": Int32, "next": L | Null }
+type LW = { "id": Int32, "n": Int32, "next": LW | Null }
+type T = { "k": "x" | "y", "kids": T[], "f": Float64 }
+val mk = (): D => { "s": "outer long text", "k": "a", "in": { "s": "inner long text", "k": "b", "in": null } }
+val d = mk()
+d["s"] = "changed text here"
+d["k"] = "b"
+val i = d["in"]
+if i != null then
+  i["s"] = "inner changed text"
+  i["k"] = "a"
+print(d)
+val w: W = d
+w["k"] = "free"
+val wi = w["in"]
+if wi != null then wi["k"] = "deep free"
+print(d)
+print(w)
+val l: L = { "id": 1, "n": 5, "next": { "id": 2, "n": 6, "next": null } }
+l["n"] = 50
+l["id"] = 2
+val lw: LW = l
+lw["id"] = 99
+val ln = lw["next"]
+if ln != null then ln["id"] = 98
+print(l)
+print(lw)
+val ds = [mk(), mk()]
+ds.for(x => x["s"] = "loop changed text")
+ds.push(mk())
+ds[2]["k"] = "b"
+print(ds)
+val t: T = { "k": "x", "kids": [{ "k": "y", "kids": [], "f": 1.5 }], "f": 2.5 }
+t["f"] = 3.5
+t["kids"][0]["k"] = "x"
+t["kids"][0]["f"] = 4.5
+print(t)
+val m: { String: D } = { "one": mk() }
+val md = m["one"]
+if md != null then md["s"] = "through the map text"
+print(m)
+val any: AnyVal = d
+if any is D then print("${any["k"]} ${any["s"]}")
+val back = D.fromJson(any)
+if back is Error then print(back) else print(back["k"])
+val g = <X>(x: X): X => x
+val gd = g(d)
+gd["k"] = "a"
+print(d["k"])
+"#,
+    );
+    assert_eq!(
+        out,
+        [
+            r#"{"s": "changed text here", "k": "b", "in": {"s": "inner changed text", "k": "a", "in": null}}"#,
+            r#"{"s": "changed text here", "k": "b", "in": {"s": "inner changed text", "k": "a", "in": null}}"#,
+            r#"{"s": "changed text here", "k": "free", "in": {"s": "inner changed text", "k": "deep free", "in": null}}"#,
+            r#"{"id": 2, "n": 50, "next": {"id": 2, "n": 6, "next": null}}"#,
+            r#"{"id": 99, "n": 50, "next": {"id": 98, "n": 6, "next": null}}"#,
+            r#"[{"s": "loop changed text", "k": "a", "in": {"s": "inner long text", "k": "b", "in": null}}, {"s": "loop changed text", "k": "a", "in": {"s": "inner long text", "k": "b", "in": null}}, {"s": "outer long text", "k": "b", "in": {"s": "inner long text", "k": "b", "in": null}}]"#,
+            r#"{"k": "x", "kids": [{"k": "x", "kids": [], "f": 4.5}], "f": 3.5}"#,
+            r#"{"one": {"s": "through the map text", "k": "a", "in": {"s": "inner long text", "k": "b", "in": null}}}"#,
+            r#"b changed text here"#,
+            r#"b"#,
+            r#"a"#,
+        ]
+    );
+}
+
+// The records a chain of field reads passes through are borrowed from the value it starts at.
+
+const CHAIN_SRC: &str = r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+
+type City = { "name": String, "zip": Int32 | Null }
+type Address = { "city": City | Null }
+type User = { "address": Address | Null }
+
+val make = (i: Int32): User =>
+  { "address": if i % 4 == 0 then null else { "city": if i % 3 == 0 then null else { "name": "c${i}", "zip": i } } }
+
+val show = (u: User): String => "${toString(u["address"]["city"]["name"])}/${toString(u["address"]["city"]["zip"])}"
+
+val fixed: User = make(1)
+var global: User = make(2)
+
+val roots = (i: Int32) =>
+  val param = make(i)
+  print(show(param))
+  print(toString(make(i)["address"]["city"]["name"]))
+  var local = make(i)
+  val first = local["address"]["city"]["name"]
+  local = make(i + 1)
+  print("${toString(first)} ${toString(local["address"]["city"]["name"])}")
+  var held = make(i)
+  val swap = () =>
+    held = make(i + 2)
+    return 0
+  val before = held["address"]["city"]["name"]
+  swap()
+  print("${toString(before)} ${toString(held["address"]["city"]["name"])}")
+  print("${toString(fixed["address"]["city"]["name"])} ${toString(global["address"]["city"]["name"])}")
+  val kept = global["address"]["city"]["name"]
+  global = make(i + 3)
+  print("${toString(kept)} ${toString(global["address"]["city"]["name"])}")
+  val users = [make(i), make(i + 1)]
+  users.for(u => print(toString(u["address"]["city"]["name"])))
+  val there = async(() => toString(param["address"]["city"]["name"]))
+  print(there.await())
+  return 0
+
+range(0, 6).for(i => roots(i))
+"##;
+
+#[test]
+fn test_a_chain_of_field_reads_borrows_the_records_it_passes_through() {
+    let plain = run(CHAIN_SRC);
+    assert_eq!(&plain[..2], &["null/null", "null"]);
+    assert_eq!(run_rc_exact(CHAIN_SRC), plain);
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(CHAIN_SRC, None, true, true, true, env) {
+            assert_eq!(out, plain);
+        }
+    }
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+type Address = { "city": { "zip": Int32 } | Null }
+type User = { "address": Address | Null }
+val zip = (u: User): Int32 => u["address"]["city"]["zip"] ?? 1
+print(zip({ "address": null }))
+"#,
+    );
+    let body = ir_function(&ir, "zip");
+    assert!(!body.contains("rcret") && !body.contains("srel_"), "an intermediate record was counted:\n{body}");
+}

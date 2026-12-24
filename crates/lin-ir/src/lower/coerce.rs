@@ -616,7 +616,9 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
     }
     // A tuple or a flat scalar array of a different element type flowing into a flat numeric array
     // param: materialize a fresh packed buffer (the call's arg scope releases it).
-    if flat_scalar_array_repr_differs(arg_ty, param_ty) {
+    let shares_tuple = matches!((arg_ty, param_ty), (Type::FixedArray(_), Type::Array(e))
+        if !e.is_flat_scalar() && !super::conv::contains_sealed(e) && !matches!(**e, Type::Array(_)));
+    if !shares_tuple && flat_scalar_array_repr_differs(arg_ty, param_ty) {
         let dst = builder.alloc_temp(param_ty.clone());
         builder.emit(Instruction::Coerce { dst, src: arg, from_ty: arg_ty.clone(), to_ty: param_ty.clone() });
         return dst;
@@ -675,6 +677,8 @@ pub(crate) fn try_lower_sealed_literal(
     let lowered_fields: Vec<(String, Temp)> = fields
         .iter()
         .map(|(k, v)| {
+            let entered = target_fields.get(k).and_then(|ft| super::expr::literal_entering_slot(v, ft));
+            let v = entered.as_ref().unwrap_or(v);
             let t = lower_expr(v, builder, ctx);
             let vty = v.ty();
             // #224: a BOXED (union / AnyVal) value flowing into a raw nullable-record slot (`m: M | Null`
@@ -767,7 +771,8 @@ fn spread_as_fields(
         match *entry {
             ObjEntry::Field(i) => {
                 let (key, field) = &fields[i];
-                let local = bind(field.clone(), &mut stmts);
+                let entered = target_fields.get(key).and_then(|ft| super::expr::literal_entering_slot(field, ft));
+                let local = bind(entered.unwrap_or_else(|| field.clone()), &mut stmts);
                 if provider[key] == at {
                     built.push((key.clone(), local));
                 }
@@ -1352,6 +1357,14 @@ pub(crate) fn coerce_to_slot_type(t: Temp, value_ty: &Type, slot_ty: &Type, buil
     // `S | Null` / `R | Null` slot: the slot's physical form is a raw nullable pointer, so widen it explicitly (the
     // conversion yields the null pointer) rather than letting the merge join a boxed-`Null` producer with the nullable
     // class (#470). A `Const Null` already inherits the slot's class and needs no coerce.
+    // A tuple stored in a union with one list member is stored as that list.
+    if let (Type::FixedArray(_), Type::Union(members)) = (value_ty, slot_ty) {
+        let mut lists = members.iter().filter(|m| matches!(m, Type::Array(_) | Type::FixedArray(_)));
+        if let (Some(list @ Type::Array(_)), None) = (lists.next(), lists.next()) {
+            let t = coerce_to_slot_type(t, value_ty, list, builder);
+            return coerce_to_slot_type(t, list, slot_ty, builder);
+        }
+    }
     let null_into_nullable_ptr = matches!(value_ty, Type::Null)
         && (is_nullable_sum(slot_ty) || is_nullable_sealed_record(slot_ty))
         && !builder.is_const_def(t);
