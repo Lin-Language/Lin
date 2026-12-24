@@ -1168,6 +1168,7 @@ fn a_write_into_a_record_inside_a_tuple_passed_as_a_narrower_tuple_is_refused() 
     let program = "import { print } from \"std/io\"\ntype R = { \"n\": Int32 }\ntype W = { \"n\": Int32, \"s\": String }\nval w = (p: [R, Int32]): Null =>\n  p[0][\"n\"] = 9\n  return null\nval v: [W, Int32] = [{ \"n\": 1, \"s\": \"s\" }, 2]\nw(v)\nprint(v[0][\"n\"])\n";
     let (ok, errors) = check(program);
     assert!(!ok && errors.contains("that write would not reach `v`"), "{errors}");
+    assert!(errors.contains("declare the parameter with its type (`p: [W, Int32]`)"), "{errors}");
 }
 
 #[test]
