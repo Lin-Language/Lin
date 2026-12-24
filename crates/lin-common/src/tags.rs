@@ -87,6 +87,8 @@ pub const NKIND_MAP: u32 = 9; // *LinMap heap field → 8-byte pointer
 /// Set in a descriptor row's kind word over [`NKIND_SEALED`] where the field's type has no `null`.
 /// It is not part of the layout: readers of the kind strip it.
 pub const NKIND_NOT_NULL: u32 = 0x100;
+/// Set in a named-descriptor row whose field name is written to JSON as it stands.
+pub const NKIND_PLAIN_NAME: u32 = 0x200;
 /// Float32 field stored as 4 bytes in-struct (physical f32), boxed as TAG_FLOAT32 (exact f32 bits).
 /// Distinct from NKIND_FLOAT64 so `nkind_size_align` returns (4,4) and `struct_size_from_named_desc`
 /// reconstructs the correct 4-byte slot size instead of over-sizing to 8 bytes.

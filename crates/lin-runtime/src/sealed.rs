@@ -593,7 +593,8 @@ pub(crate) unsafe fn read_named_field(base: *const u8, cur: usize) -> (u32, u32,
     #[cfg(test)]
     ROWS_READ.with(|n| n.set(n.get() + 1));
     let offset = (base.add(cur) as *const u32).read_unaligned();
-    let nkind = (base.add(cur + 4) as *const u32).read_unaligned() & !lin_common::tags::NKIND_NOT_NULL;
+    let flags = lin_common::tags::NKIND_NOT_NULL | lin_common::tags::NKIND_PLAIN_NAME;
+    let nkind = (base.add(cur + 4) as *const u32).read_unaligned() & !flags;
     let nested = (base.add(cur + 8) as *const usize).read_unaligned() as *const u8;
     let name_len = (base.add(cur + 20) as *const u32).read_unaligned() as usize;
     let name_off = cur + 32;
@@ -618,6 +619,14 @@ pub(crate) unsafe fn row_refuses_null(desc: *const u8, key: &[u8]) -> bool {
         cur = next;
         word & lin_common::tags::NKIND_NOT_NULL != 0 && name.as_bytes() == key
     })
+}
+
+/// Whether the row holding `name` says it needs no JSON escape. `name` MUST be a name slice handed
+/// out by [`read_named_field`] / [`record_walk_fields`].
+#[inline]
+pub(crate) unsafe fn field_name_is_plain(name: &[u8]) -> bool {
+    // The kind word is 28 bytes before the name: kind, nested pointer and the string's header.
+    (name.as_ptr().sub(28) as *const u32).read_unaligned() & lin_common::tags::NKIND_PLAIN_NAME != 0
 }
 
 /// The immortal `LinString` embedded in the descriptor row whose name bytes are `name`. `name` MUST
