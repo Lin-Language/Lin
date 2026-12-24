@@ -14,6 +14,8 @@ fn cached(dir: &Path, args: &[&str], vars: &[(&str, &str)]) -> (String, String) 
         }
     }
     cmd.current_dir(dir).args(args).env("LIN_BUILD_CACHE", "trace").env_remove("LIN_ALLOW_INTRINSICS");
+    // `lld::use_lld` sets a variable of its own, for the linker wrapper it points the C driver at.
+    cmd.env_remove("LIN_TEST_LLD").env_remove("COMPILER_PATH");
     cmd.envs(vars.iter().copied());
     let out = cmd.output().expect("run lin");
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
