@@ -1376,14 +1376,14 @@ val tryMap: <T, U>(src: Stream<T>, f: (T[, i: Int32]) -> U | Error) -> U[] | Err
 returns, after which `f` is not called again. Over a stream it pulls only as far as that `Error`,
 closes the stream, and a read fault is returned as the `Error` too.
 
-Build the error with `error("...")`.
+The `Error` can be written out as a record where it happens. `error("...")` from `std/object` builds the
+same record, as a convenience.
 
 ```txt
 [1, 2, 3].tryMap(x => x * 2)   // [2, 4, 6]
 ids.tryMap(id => load(id))     // Stop[] | Error
 
-// error() from std/object gives an Error in one branch.
-[1, 2, 3].tryMap(x => if x > 2 then error("too big: ${x}") else x)
+[1, 2, 3].tryMap(x => if x > 2 then { "type": "error", "message": "too big: ${x}" } else x)
 // { "type": "error", "message": "too big: 3" }
 ```
 

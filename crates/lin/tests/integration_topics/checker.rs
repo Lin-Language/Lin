@@ -6853,3 +6853,86 @@ fn test_binary_operator_with_nothing_after_it_does_not_mention_lines() {
         assert_eq!(d.first().map(String::as_str), Some("something is missing after `+`"), "{src:?}: {d:?}");
     }
 }
+
+const MISS_PICK: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+type Miss = { "kind": "miss", "at": Int32 }
+val pick = <U>(f: () => U | Miss): U | Miss =>
+  return f()
+"#;
+
+#[test]
+fn test_a_tagged_record_literal_in_a_result_keeps_its_tag_beside_a_type_parameter() {
+    let body = r#"val a: Int32 | Miss = pick(() => if 1 == 1 then { "kind": "miss", "at": 1 } else 3)
+val b = pick(() =>
+  if 1 == 1 then
+    return { "kind": "miss", "at": 2 }
+
+  return 3
+)
+val c = pick(() =>
+  val n = 4
+  return match n
+    is Int32 => { "kind": "miss", "at": n }
+    else => n
+)
+val checked: (Int32 | Miss)[] = [a, b, c]
+print(toString(checked))
+val word = <U>(f: () => U | "none"): U | "none" =>
+  return f()
+val d: Int32 | "none" = word(() => if 1 == 1 then "none" else 5)
+print(d)
+"#;
+    let out = run(&format!("{MISS_PICK}{body}"));
+    assert_eq!(
+        out,
+        vec![r#"[{"kind": "miss", "at": 1}, {"kind": "miss", "at": 2}, {"kind": "miss", "at": 4}]"#, "none"]
+    );
+}
+
+#[test]
+fn test_a_literal_that_fits_no_concrete_member_is_the_type_parameter() {
+    let body = r#"val e = pick(() => if 1 == 1 then { "kind": "other", "at": 1 } else "x")
+val wanted: Boolean = e
+"#;
+    let err = run_expect_err(&format!("{MISS_PICK}{body}"));
+    assert!(err.contains(r#"{ "kind": String, "at": Int32 } | String"#), "{err}");
+}
+
+#[test]
+fn test_an_annotation_of_the_widened_type_on_the_call_is_still_accepted() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { tryMap } from "std/iter"
+type Wide = { "type": String, "message": String }
+val a: (Wide | Int32)[] | Error = [1, 9].tryMap(x => if x > 5 then { "type": "error", "message": "m" } else x)
+val b: Int32[] | Error = [1].tryMap(x => if x > 5 then { "type": "error", "message": "m" } else x)
+val c = [1, 9].tryMap(x => if x > 5 then { "type": "error", "message": "m" } else x)
+val take = (v: (Wide | Int32)[] | Error): Null =>
+  print(toString(v))
+take(a)
+take(b)
+take(c)
+"#);
+    let failed = r#"{"type": "error", "message": "m"}"#;
+    assert_eq!(out, vec![failed, "[1]", failed]);
+}
+
+#[test]
+fn test_code_that_handles_an_error_literal_as_an_element_is_refused() {
+    let head = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { tryMap } from "std/iter"
+type Wide = { "type": String, "message": String }
+val r = [1, 2].tryMap(x => if x > 5 then { "type": "error", "message": "m" } else x)
+"#;
+    for (rest, expected) in [
+        ("val a: (Wide | Int32)[] | Error = r\n", "got Int32[] |"),
+        ("if r is Error then print(\"e\")\nelse\n  val a: (Wide | Int32)[] = r\n  print(toString(a))\n", "got Int32[]"),
+        ("if r is Error then print(\"e\")\nelse\n  print(toString(r[0][\"message\"]))\n", "cannot index into `Int32`"),
+        ("var v = r\nv = [{ \"type\": \"info\", \"message\": \"added\" }]\n", "got { \"type\": String, \"message\": String }[]"),
+    ] {
+        let err = run_expect_err(&format!("{head}{rest}"));
+        assert!(err.contains(expected), "{rest}: {err}");
+    }
+}
