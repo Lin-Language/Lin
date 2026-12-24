@@ -926,11 +926,56 @@ impl Type {
         }
     }
 
-    /// Whether the declaration `name` is of a sealed record with exactly these field names.
+    /// Whether `fields` are the sealed record declaration `name` written out: the same field names,
+    /// each of the declared type however far that is itself written out. A record that keeps the name
+    /// but has other field types is not the declared one.
     fn is_declared_layout(name: &str, fields: &IndexMap<String, Type>) -> bool {
-        RECORD_ALIASES.with(|m| {
-            m.borrow().get(name).is_some_and(|v| v.iter().any(|f| f.len() == fields.len() && fields.keys().all(|k| f.contains_key(k))))
-        })
+        Type::writes_out(name, fields, &mut Vec::new())
+    }
+
+    /// `is_declared_layout`, assuming every pair in `seen` while it is being compared.
+    fn writes_out(name: &str, fields: &IndexMap<String, Type>, seen: &mut Vec<(String, *const IndexMap<String, Type>)>) -> bool {
+        let pair = (name.to_string(), fields as *const _);
+        if seen.contains(&pair) {
+            return true;
+        }
+        let declared = RECORD_ALIASES.with(|m| m.borrow().get(name).cloned()).unwrap_or_default();
+        seen.push(pair);
+        let found = declared.iter().any(|own| {
+            own.len() == fields.len()
+                && own.iter().all(|(k, a)| fields.get(k).is_some_and(|b| Type::spelled_alike(a, b, seen)))
+        });
+        seen.pop();
+        found
+    }
+
+    /// Whether two types are equal once a declared record's name and its written-out form are.
+    fn spelled_alike(a: &Type, b: &Type, seen: &mut Vec<(String, *const IndexMap<String, Type>)>) -> bool {
+        match (a, b) {
+            (Type::Named(n), Type::Named(m)) => n == m,
+            (Type::Named(n), Type::Object { name: Some(m), fields, .. })
+            | (Type::Object { name: Some(m), fields, .. }, Type::Named(n)) => n == m && Type::writes_out(m, fields, seen),
+            (Type::Object { fields: fa, .. }, Type::Object { fields: fb, .. }) => {
+                Type::sealed_fields(a).is_some() == Type::sealed_fields(b).is_some()
+                    && fa.len() == fb.len()
+                    && fa.iter().all(|(k, x)| fb.get(k).is_some_and(|y| Type::spelled_alike(x, y, seen)))
+            }
+            (Type::Array(x), Type::Array(y))
+            | (Type::Iterator(x), Type::Iterator(y))
+            | (Type::Stream(x), Type::Stream(y))
+            | (Type::Shared(x), Type::Shared(y))
+            | (Type::Promise(x), Type::Promise(y)) => Type::spelled_alike(x, y, seen),
+            (Type::Map { key: ka, value: va, .. }, Type::Map { key: kb, value: vb, .. }) => {
+                ka == kb && Type::spelled_alike(va, vb, seen)
+            }
+            (Type::FixedArray(xs), Type::FixedArray(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| Type::spelled_alike(x, y, seen))
+            }
+            (Type::Union(xs), Type::Union(ys)) => {
+                xs.len() == ys.len() && xs.iter().all(|x| ys.iter().any(|y| Type::spelled_alike(x, y, seen)))
+            }
+            _ => a == b,
+        }
     }
 
     /// `self` with every declared record written out inside it replaced by its name, so that the
@@ -2465,6 +2510,33 @@ mod layout_tests {
         let xy = rec(&[("x", Type::Int32), ("y", Type::Str)], true);
         let yx = rec(&[("y", Type::Str), ("x", Type::Int32)], true);
         assert!(Type::same_layout(fields(&xy), fields(&yx)));
+    }
+
+    #[test]
+    fn only_the_declared_field_types_are_the_record_written_out() {
+        let next = |of: Type| Type::Union(vec![of, Type::Null]);
+        let fields_of = |v: Type, n: Type| {
+            let Type::Object { fields, .. } = rec(&[("v", v), ("next", n)], true) else { unreachable!() };
+            fields
+        };
+        let written = |v: Type, n: Type| {
+            Type::sealed_object(fields_of(v, n)).with_type_name("Link@test")
+        };
+        let named = Type::Named("Link@test".to_string());
+        assert!(Type::register_record_alias("Link@test", &written(Type::Int32, next(named.clone()))));
+        let once = written(Type::Int32, next(named.clone()));
+        let twice = written(Type::Int32, next(once.clone()));
+        assert!(named.layout_eq(&once));
+        assert!(named.layout_eq(&twice));
+        assert_eq!(twice.by_name(), named);
+        for other in [
+            written(Type::Str, next(named.clone())),
+            written(Type::Int32, next(written(Type::Str, next(named.clone())))),
+            written(Type::Int32, Type::Null),
+        ] {
+            assert!(!named.layout_eq(&other), "{other:?}");
+            assert_ne!(other.by_name(), named);
+        }
     }
 
     /// ADR-025: an `Iterator` is a raw array pointer, not a boxed value, so it is not a tagged field.
