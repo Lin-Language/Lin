@@ -30,7 +30,8 @@ pub struct CopyGraph(pub Vec<Vec<(String, CopyField)>>);
 pub fn map_record_copy(from: &Type, to: &Type) -> Option<CopyGraph> {
     // A sum-typed value is a node, not a map.
     // What an untyped or unresolved value holds is not known here.
-    if from == to || from.contains_type_var() || Type::sum_type_or_null(from) || Type::sum_type_or_null(&unfolded(from)) {
+    // Where every `to` is a `from`, nothing written through the new name can be wrong for the old.
+    if from == to || from.contains_type_var() || Type::sum_type_or_null(from) || Type::sum_type_or_null(&unfolded(from)) || within(to, from) {
         return None;
     }
     if let (Type::Array(from), Type::Array(to)) = (from, to) {
@@ -47,13 +48,53 @@ pub fn map_record_copy(from: &Type, to: &Type) -> Option<CopyGraph> {
     Some(merged(graph))
 }
 
+/// Whether both are sum nodes and `to` lays its nodes out differently, so a `from` enters it as a
+/// node of its own.
+pub fn sum_relayout(from: &Type, to: &Type) -> bool {
+    let (from, to) = (Type::sum_canon(from), Type::sum_canon(to));
+    Type::sum_type_or_null(&from) && Type::sum_type_or_null(&to) && !Type::same_sum_tags(&from, &to)
+}
+
+/// The element sum of `to`, when a list of `from`'s elements has to be made again to be a `to`.
+pub fn sum_list_relayout<'a>(from: &Type, to: &'a Type) -> Option<&'a Type> {
+    match (from, to) {
+        (Type::Array(from), Type::Array(to)) if sum_relayout(from, to) && !within(to, from) => Some(to),
+        _ => None,
+    }
+}
+
+/// Whether `from` is a union of the records of `to` and of others, as `a ?? b` of two sums is, so
+/// that a node taken out of it into `to` may be of the other layout.
+pub fn merges_sums(from: &Type, to: &Type) -> bool {
+    let records = |t: &Type| match unfolded(t) {
+        Type::Union(members) => {
+            let members = flat_members(&members);
+            let others = members.iter().filter(|m| !matches!(m, Type::Null)).map(unfolded);
+            others.map(|m| matches!(m, Type::Object { .. }).then_some(1)).sum::<Option<usize>>()
+        }
+        _ => None,
+    };
+    Type::sum_type_or_null(to)
+        && !Type::sum_type_or_null(from)
+        && !from.contains_type_var()
+        && records(from).zip(records(to)).is_some_and(|(from, to)| from > to)
+}
+
 /// What a function value taken at another function type copies on the way through a call.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FunctionCopy {
     /// Per argument of the type it is taken at, the copy the function is handed.
-    pub params: Vec<Option<CopyGraph>>,
+    pub params: Vec<Option<ValueCopy>>,
     /// The copy the caller is handed.
-    pub ret: Option<CopyGraph>,
+    pub ret: Option<ValueCopy>,
+}
+
+/// How one value passed through a function is copied.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ValueCopy {
+    Records(CopyGraph),
+    /// A sum node, made again in the layout of this sum.
+    Sum(Type),
 }
 
 /// The copies a `from` function value makes when it is called as a `to`, or `None` where it is the
@@ -68,9 +109,10 @@ pub fn function_copy(from: &Type, to: &Type) -> Option<FunctionCopy> {
     };
     let record = |from: &Type, to: &Type| match from {
         Type::Array(_) | Type::FixedArray(_) => None,
-        _ => map_record_copy(from, to),
+        _ if sum_relayout(from, to) => Some(ValueCopy::Sum(to.clone())),
+        _ => map_record_copy(from, to).map(ValueCopy::Records),
     };
-    let params: Vec<Option<CopyGraph>> = given.iter().enumerate().map(|(i, g)| have.get(i).and_then(|h| record(g, h))).collect();
+    let params: Vec<Option<ValueCopy>> = given.iter().enumerate().map(|(i, g)| have.get(i).and_then(|h| record(g, h))).collect();
     let ret = record(made, wanted);
     (ret.is_some() || params.iter().any(Option::is_some)).then_some(FunctionCopy { params, ret })
 }
@@ -167,6 +209,69 @@ fn both_named(a: &Type, b: &Type) -> bool {
     matches!(a, Type::Named(_)) && matches!(b, Type::Named(_))
 }
 
+/// Whether every value of `part` is a value of `whole`.
+fn within(part: &Type, whole: &Type) -> bool {
+    fn go(part: &Type, whole: &Type, seen: &mut Vec<(Type, Type)>) -> bool {
+        if part == whole || seen.iter().any(|(p, w)| p == part && w == whole) {
+            return true;
+        }
+        seen.push((part.clone(), whole.clone()));
+        let held = match (unfolded(part), unfolded(whole)) {
+            (Type::Union(parts), _) => parts.iter().all(|p| go(p, whole, seen)),
+            (part, Type::Union(members)) => {
+                let mut holds = |m: &Type, seen: &mut Vec<(Type, Type)>| {
+                    // A pair that fails under one member is not to be taken as agreed under the next.
+                    let mark = seen.len();
+                    let held = go(&part, m, seen);
+                    if !held {
+                        seen.truncate(mark);
+                    }
+                    held
+                };
+                // A record may be any member of its own keys and tags, which one value of a union
+                // of records typed differently is: all of those have to take what is written.
+                let members: Vec<Type> = members
+                    .iter()
+                    .flat_map(|m| match unfolded(m) {
+                        Type::Union(inner) => flat_members(&inner).iter().map(unfolded).collect(),
+                        other => vec![other],
+                    })
+                    .collect();
+                let twins: Vec<&Type> = match &part {
+                    Type::Object { fields, .. } => members
+                        .iter()
+                        .filter(|m| matches!(m, Type::Object { fields: f, .. } if f.len() == fields.len() && f.keys().all(|k| fields.contains_key(k)) && literal_fields_agree(f, fields)))
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                if twins.is_empty() {
+                    members.iter().any(|m| holds(m, seen))
+                } else {
+                    twins.iter().all(|m| holds(m, seen))
+                }
+            }
+            // A number literal's type is erased on one side of some conversions.
+            (Type::IntLit(_), whole) if whole.is_numeric() => true,
+            (part, Type::IntLit(_)) if part.is_numeric() => true,
+            (Type::StrLit(_), Type::Str) => true,
+            (Type::Object { fields: p, .. }, Type::Object { fields: w, .. }) => {
+                p.len() == w.len() && p.iter().all(|(k, p)| w.get(k).is_some_and(|w| go(p, w, seen)))
+            }
+            (Type::Array(p), Type::Array(w)) => go(&p, &w, seen),
+            (Type::Map { value: p, .. }, Type::Map { value: w, .. }) => go(&p, &w, seen),
+            // A literal, whose keys are the map's.
+            (Type::Object { fields, .. }, Type::Map { value: w, .. }) => fields.values().all(|p| go(p, &w, seen)),
+            (Type::FixedArray(p), Type::FixedArray(w)) => p.len() == w.len() && p.iter().zip(&w).all(|(p, w)| go(p, w, seen)),
+            (part, whole) => part == whole,
+        };
+        if !held {
+            seen.pop();
+        }
+        held
+    }
+    go(part, whole, &mut Vec::new())
+}
+
 /// Whether a value of type `from` is one of the members of `to`, or `to` itself.
 fn stays(from: &Type, to: &Type, declared: bool) -> bool {
     let declared = declared || both_named(from, to);
@@ -187,7 +292,7 @@ fn stays(from: &Type, to: &Type, declared: bool) -> bool {
 
 fn node(from: &Type, to: &Type, declared: bool, graph: &mut CopyGraph, seen: &mut HashMap<(String, String), usize>) -> Option<usize> {
     let declared = declared || both_named(from, to);
-    if stays(from, to, declared) {
+    if stays(from, to, declared) || within(to, from) {
         return None;
     }
     let key = (from.to_string(), to.to_string());

@@ -2599,8 +2599,8 @@ impl<'ctx> Codegen<'ctx> {
         let ok_bb = self.context.append_basic_block(llvm_fn, "ro_ok");
         self.builder.conditional_branch(set, fault_bb, ok_bb);
         self.builder.position_at_end(fault_bb);
-        let fault = self.get_or_declare_fn("lin_fault_read_only_record", self.context.void_type().fn_type(&[], false));
-        self.builder.call(fault, &[], "");
+        let fault = self.get_or_declare_fn("lin_fault_read_only_record", self.context.void_type().fn_type(&[base.get_type().into()], false));
+        self.builder.call(fault, &[base.into()], "");
         self.builder.unreachable();
         self.builder.position_at_end(ok_bb);
     }
@@ -2673,7 +2673,7 @@ impl<'ctx> Codegen<'ctx> {
     /// - **0xFE inline** (only produced by the runtime `frozen()` repack): element payload at
     ///   `data + actual*stride + (field_off - SEALED_HEADER)`; stride is loaded from `arr+32`.
     ///
-    /// `arr_ty` is `Array(elem)`. LinArray layout: len u64 @ 8, data ptr @ 24, stride u64 @ 32.
+    /// `arr_ty` is `Array(elem)`. LinArray layout: len u64 @ 8, data ptr @ 24, stride u32 @ 32.
     /// Fetch the record `PREFETCH_DISTANCE` elements after `idx` into cache. Only a pointer-backed
     /// (0xFD) list has records to fetch; the element pointer is read only inside the list's length.
     /// A list shorter than `PREFETCH_MIN_LEN` stays in cache, where the hint only costs time.

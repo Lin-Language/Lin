@@ -882,6 +882,19 @@ val w = j["g"]
 val j: { "g": T } = { ...h, "g": leaf }
 val w = j["g"]
 {w}"##),
+    ("spreadmixed", r##"val xs: S[] = [leaf]
+val ws: T[] = [...xs, zero]
+val w = ws[0]
+{w}"##),
+    ("spreadfield", r##"val xs: S[] = [leaf]
+val h: { "l": T[] } = { "l": [...xs] }
+val ws = h["l"]
+val w = ws[0]
+{w}"##),
+    ("objspread", r##"val r: HS = { "g": leaf }
+val h: HT = { ...r }
+val w = h["g"]
+{w}"##),
     ("spreadlist", r##"val xs: S[] = [leaf]
 val ws: T[] = [...xs]
 val w = ws[0]
@@ -937,13 +950,9 @@ val w = t[0]
 /// Ways a local function takes as they stand only at the top level of a module.
 const TOP_LEVEL: &[&str] = &["destrparam"];
 
-/// A recursive sum declared after its records is a node, and these ways give a copy of it that
-/// faults on a write.
-const READ_ONLY_NODE: &[&str] = &[
-    "nullable", "coalesce", "fieldlit", "fieldnamed", "fieldassign", "elemlit", "elemassign", "maplit", "mapassign",
-    "concat", "flatmap", "spreadlist", "spreadover", "spreadrec", "reduceinit", "tuple", "mapiter", "mapiterbare",
-    "destrparam", "ifjoin", "retstmt", "async", "capture", "fnvalarg", "fnvalret", "fnvalpassed", "fnvalmap", "fnvalstores", "genericpair",
-];
+/// The checker refuses these where a recursive sum declared after its records is a node: a write
+/// through a binding annotated with the type `is` narrowed it to.
+const REFUSED_NODE: &[&str] = &["async"];
 
 /// Name, types, source binding, and whether the families are sums, whose write needs an `is`.
 const FAMILIES: &[(&str, &str, &str, bool)] = &[
@@ -970,6 +979,13 @@ val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##
     ("krec", r##"type S = { "k": "a", "v": Int32, "one": S | Null }
 type T = { "k": "a", "v": Int32 | String, "one": T | Null }
 val zero: T = { "k": "a", "v": 0, "one": null }"##, r##"val leaf: S = { "k": "a", "v": 5, "one": null }"##, false),
+    ("fsum-records-first", r##"type A = { "k": "a", "v": Int32 }
+type B = { "k": "b", "n": Int32 }
+type TA = { "k": "a", "v": Int32 | String }
+type TB = { "k": "b", "n": Int32 | Null }
+type S = A | B
+type T = TA | TB
+val zero: T = { "k": "a", "v": 0 }"##, r##"val leaf: S = { "k": "a", "v": 5 }"##, true),
     ("rsum-records-first", r##"type A = { "k": "a", "v": Int32 }
 type B = { "k": "b", "l": S, "r": S }
 type TA = { "k": "a", "v": Int32 | String }
@@ -1008,7 +1024,7 @@ import { async, await } from "std/async"
         let mut together = head.clone();
         let mut expected = Vec::new();
         for &(name, way) in WAYS {
-            if family.ends_with("records-first") && READ_ONLY_NODE.contains(&name) {
+            if family.ends_with("records-first") && REFUSED_NODE.contains(&name) {
                 continue;
             }
             if TOP_LEVEL.contains(&name) {
@@ -1035,5 +1051,67 @@ s["next"] = s
     for bind in ["val w: W = s", "val l: W[] = [s]\nval w = l[0]", "val l: W[] = []\nl.push(s)\nval w = l[0]"] {
         let program = format!("{head}{bind}\nw[\"v\"] = \"ring\"\nval n = w[\"next\"]\nif n != null then print(\"${{n[\"v\"]}} ${{s[\"v\"]}}\")\n");
         assert_eq!(run(&program), vec!["ring 1"], "{program}");
+    }
+}
+
+#[test]
+fn a_literal_stored_where_a_sum_or_something_else_goes_is_stored_whole() {
+    let node = r#"{ "type": "node", "f": { "type": "node", "f": null, "n": 4 }, "n": 7 }"#;
+    let shown = r#"{"type": "node", "f": {"type": "node", "f": null, "n": 4}, "n": 7}"#;
+    let slots = [
+        ("val h: { \"t\": Tree | OTHER } = { \"t\": leaf }\nh[\"t\"] = NODE", format!("{{\"t\": {shown}}}")),
+        ("val h: (Tree | OTHER | Null)[] = [leaf]\nh[0] = NODE", format!("[{shown}]")),
+        ("val h: { String: Tree | OTHER } = { \"k\": leaf }\nh[\"k\"] = NODE", format!("{{\"k\": {shown}}}")),
+        ("val h: (Tree | OTHER)[] = []\npush(h, NODE)", format!("[{shown}]")),
+        ("val h: { \"t\": Tree | OTHER }[] = []\nh.push({ \"t\": NODE })", format!("[{{\"t\": {shown}}}]")),
+    ];
+    for declared in [r#"{ "o": Int32 }"#, "Int32", "String"] {
+        for (slot, expected) in &slots {
+            let program = format!(
+                "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\ntype Leaf = {{ \"type\": \"leaf\", \"n\": Int32 }}\ntype Node = {{ \"type\": \"node\", \"f\": Tree | Null, \"n\": Int32 }}\ntype Tree = Leaf | Node\nval leaf: Leaf = {{ \"type\": \"leaf\", \"n\": 0 }}\n{}\nprint(h)\n",
+                slot.replace("OTHER", declared).replace("NODE", node)
+            );
+            assert_eq!(run(&program), vec![expected.clone()], "{program}");
+        }
+    }
+}
+
+/// The element type a generic call takes from the literal is narrower than the list's.
+#[test]
+fn pushing_a_narrower_literal_pushes_into_the_list_itself() {
+    let program = r#"import { print } from "std/io"
+import { push } from "std/array"
+type Node = { "type": "node", "f0": Tree | Null, "f1": { String: Tree }, "f2": 1 | 2, "n": Int32 }
+type Leaf = { "type": "leaf", "n": Int32 }
+type Tree = Leaf | Node
+type Other = { "o": Int32 }
+val leaf: Leaf = { "type": "leaf", "n": 2 }
+val v2: Node = { "type": "node", "f0": leaf, "f1": { "k0": leaf }, "f2": 2, "n": 8 }
+val l: { "t": Tree | Other | Null }[] = []
+l.push({ "t": { "type": "node", "f0": v2, "f1": { "k0": leaf }, "f2": 1, "n": 7 } })
+print(l)
+"#;
+    let leaf = r#"{"type": "leaf", "n": 2}"#;
+    let v2 = format!(r#"{{"type": "node", "f0": {leaf}, "f1": {{"k0": {leaf}}}, "f2": 2, "n": 8}}"#);
+    let expected = format!(r#"[{{"t": {{"type": "node", "f0": {v2}, "f1": {{"k0": {leaf}}}, "f2": 1, "n": 7}}}}]"#);
+    assert_eq!(run(program), vec![expected], "{program}");
+}
+
+/// A lambda with no annotation converts nothing, so a write to an element of a list built from a
+/// narrowed union held boxed reaches the union's record.
+#[test]
+fn a_lambda_over_a_list_of_a_narrowed_boxed_union_writes_it() {
+    let imports = r##"import { print } from "std/io"
+import { for } from "std/iter"
+type L = { "type": "l", "n": Int32 }
+"##;
+    let write = "[g].for(x =>\n      x[\"u\"] = 2\n      return null\n    )";
+    let matched = format!("match g\n  is R =>\n    {write}\n  else => null");
+    let otherwise = format!("if g is L then\n  print(\"l\")\nelse\n  {}", write.replace("\n    ", "\n  "));
+    for (field, ty, arm) in [("1 | 2", "T", &matched), ("1 | 2", "T | Null", &otherwise)] {
+        let program = format!(
+            "{imports}type R = {{ \"type\": \"r\", \"u\": {field}, \"next\": T | Null }}\ntype T = L | R\nval h: {ty} = {{ \"type\": \"r\", \"u\": 1, \"next\": null }}\nval g = h\n{arm}\nprint(h)\n"
+        );
+        assert_eq!(run(&program), vec![r#"{"type": "r", "u": 2, "next": null}"#.to_string()], "{program}");
     }
 }

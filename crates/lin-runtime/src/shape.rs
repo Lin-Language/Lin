@@ -178,6 +178,13 @@ pub(crate) unsafe fn conform(shape: *const Shape, value: &TaggedVal) -> Conforme
     if shape.is_null() {
         return Ok(None);
     }
+    if !matches!(value.tag, TAG_ARRAY | TAG_MAP | TAG_RECORD) {
+        return conform_level(shape, value);
+    }
+    crate::deep::walk(|| conform_level(shape, value))
+}
+
+unsafe fn conform_level(shape: *const Shape, value: &TaggedVal) -> Conformed {
     let shape = &*shape;
     let kind = match value.tag {
         TAG_NULL => bits::NULL,
@@ -819,6 +826,11 @@ unsafe fn conform_record(desc: *const u8, value: &TaggedVal) -> Conformed {
     if value.payload == 0 {
         return Ok(None);
     }
+    let Some(_open) = crate::deep::open(value.payload as usize, desc as usize) else {
+        // A record of this layout that holds itself is shared as it is; a copy of one cannot be made.
+        let same = value.tag == TAG_RECORD && crate::sealed::named_desc_same(*(source.add(16) as *const *const u8), desc);
+        return if same { Ok(None) } else { Err(Misfit::Value(Some("the value contains itself".to_string()))) };
+    };
     if value.tag == TAG_RECORD && record_fits(source, desc)? {
         return Ok(None);
     }

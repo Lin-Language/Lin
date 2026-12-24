@@ -91,6 +91,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // container (not a fresh +1 — this is exactly why `rc_insert` clones it before it escapes).
         // Both operands are read-only. CONFIDENT.
         ObjectGet => IntrinsicConv::new(vec![Borrow, Borrow], Borrow),
+        // lin_record_mark_call_copy(copy, source): sets a flag on the copy and reads the source.
+        MarkCallCopy { .. } => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // lin_sumnode_box_retained(node): retains the node, returns a fresh box.
         BoxSum => IntrinsicConv::new(vec![Borrow], Own),
         // lin_sealed_return(record): copies a stack record or retains the record.
@@ -180,6 +182,8 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // (Map ops are routed via Index/IndexSet opcodes today, but list for completeness.)
         // lin_array set-by-index: arr inout, value transferred.
         ArraySetDyn => IntrinsicConv::new(vec![Inout, Own, Own], Own),
+        ListRemoveAt | ListMoveLast => IntrinsicConv::new(vec![Inout, Own], Own),
+        ListInsertIndex => IntrinsicConv::new(vec![Borrow, Own], Own),
         // FlatArrayGet(kind)(arr, i) -> scalar: reads, scalar out.
         FlatArrayGet(_) => IntrinsicConv::new(vec![Borrow, Own], Own),
 
