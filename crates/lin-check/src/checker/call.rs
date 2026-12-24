@@ -2846,7 +2846,7 @@ impl Checker {
     fn callee_is_std_list_writer(&self, func: &Expr) -> bool {
         Self::callee_name(func)
             .and_then(|name| self.import_origins.get(name))
-            .is_some_and(|(module, name)| module == "std/array" && matches!(name.as_str(), "push" | "set"))
+            .is_some_and(|(module, name)| module == "std/array" && matches!(name.as_str(), "push" | "set" | "insertAt"))
     }
 
     /// The runtime reads a source of `concat` as a list, or as empty when `null`, without a look at

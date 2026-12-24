@@ -120,7 +120,7 @@ fn combinator_unsound_over_sealed(name: &str) -> bool {
 /// `receiver_mutator_over_boxed_indexed_array`. Projection-only combinators (`map`/`filter`/…) build
 /// a NEW result and never write through arg0, so they are NOT listed.
 fn is_receiver_inplace_mutator(name: &str) -> bool {
-    matches!(name, "push" | "set")
+    matches!(name, "push" | "set" | "pop" | "removeAt" | "insertAt")
 }
 
 /// A non-packed (boxed/AnyVal/union) array representation: the runtime value is a tagged `Object[]`/
@@ -1092,6 +1092,7 @@ fn monomorphize_inner(
 
     let direct_callable_fn_slots = collect_direct_callable_fn_slots(module);
     let no_capture_fn_slots = collect_no_capture_fn_slots(module, imports);
+    let unwritten_params = unwritten_params(module, imports);
 
     let module_lenient = module.lenient_json;
     let mut bind_env = lin_check::env::TypeEnv::new();
@@ -1141,6 +1142,7 @@ fn monomorphize_inner(
         rehome_intrinsic_cache: HashMap::new(),
         direct_callable_fn_slots,
         no_capture_fn_slots,
+        unwritten_params,
         std_imports: std_import_names(&module.statements),
         node_only: false,
     };
@@ -2461,6 +2463,8 @@ struct MonoState<'a> {
     /// (a predicate `(T) => Boolean` accepts the optional index, so the body's `f(item, idx)` call
     /// must drop the extra `idx` when devirted to a 1-param `L`).
     no_capture_fn_slots: HashMap<usize, Type>,
+    /// See [`unwritten_params`].
+    unwritten_params: HashMap<(usize, usize), bool>,
 
     /// Slot -> exported name of every standard-library function this module imports.
     std_imports: HashMap<usize, (String, String)>,
@@ -2641,6 +2645,52 @@ fn collect_direct_callable_fn_slots(module: &TypedModule) -> std::collections::H
 /// substituted with a DIRECT reference to `L` inside a per-callback specialization (Wave C devirt).
 /// A capturing local closure, a first-class function PARAMETER, or a generic fn is deliberately
 /// EXCLUDED — those keep the existing indirect closure-call path.
+/// The parameters of the module's `val` functions and imported functions that never write a converted copy,
+/// by function slot and position: `true` where the function also returns and stores none of it.
+pub(crate) fn unwritten_params(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> HashMap<(usize, usize), bool> {
+    let check = crate::container_safety::NestedCheck::new(module, imports);
+    let mut out = HashMap::new();
+    let mut functions = collect_no_capture_fn_slots(module, imports);
+    for stmt in &module.statements {
+        collect_fn_vals_stmt(stmt, &mut functions);
+    }
+    for (slot, ty) in functions {
+        let Type::Function { params, .. } = &ty else { continue };
+        let func = TypedExpr::LocalGet { slot, ty: ty.clone(), span: lin_common::Span::dummy() };
+        for (i, p) in params.iter().enumerate() {
+            let Some(declared) = crate::anon_safety::param_copy_target(p) else { continue };
+            if let Some(only_reads) = check.unwritten_copy(&func, i, &declared) {
+                out.insert((slot, i), only_reads);
+            }
+        }
+    }
+    out
+}
+
+fn collect_fn_vals_stmt(stmt: &TypedStmt, out: &mut HashMap<usize, Type>) {
+    match stmt {
+        TypedStmt::Val { slot, value, .. } => {
+            if matches!(value, TypedExpr::Function { .. }) {
+                out.insert(*slot, value.ty());
+            }
+            collect_fn_vals(value, out);
+        }
+        TypedStmt::Var { value, .. } | TypedStmt::Expr(value) => collect_fn_vals(value, out),
+        TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => collect_fn_vals(value, out),
+        _ => {}
+    }
+}
+
+fn collect_fn_vals(expr: &TypedExpr, out: &mut HashMap<usize, Type>) {
+    match expr {
+        TypedExpr::Block { stmts, expr, .. } => {
+            stmts.iter().for_each(|s| collect_fn_vals_stmt(s, out));
+            collect_fn_vals(expr, out);
+        }
+        _ => crate::container_safety::for_each_child(expr, &mut |child| collect_fn_vals(child, out)),
+    }
+}
+
 fn collect_no_capture_fn_slots(module: &TypedModule, imports: &HashMap<String, TypedModule>) -> HashMap<usize, Type> {
     let mut out = HashMap::new();
     for stmt in &module.statements {
@@ -3413,7 +3463,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                     for (p, a) in params.iter().zip(args.iter()) {
                         lin_check::weak_anyval_bind(&p.ty, &a.ty(), &mut subs);
                     }
-                    if g.origin.as_deref() == Some("std/array") && g.name == "push" {
+                    if g.origin.as_deref() == Some("std/array") && matches!(g.name.as_str(), "push" | "insertAt") {
                         let ptys: Vec<Type> = params.iter().map(|p| p.ty.clone()).collect();
                         let atys: Vec<Type> = args.iter().map(|a| a.ty()).collect();
                         lin_check::dynamic_container_record_item_bind(&ptys, &atys, &mut subs);
@@ -4232,8 +4282,46 @@ fn find_callback_devirt(
         if !same(lr, &pr) || lp.len() > pp.len() || lp.iter().zip(pp.iter()).any(|(a, b)| !same(a, b)) {
             return None;
         }
+        // A callback that may write the copy made of a wider record must stay a call through the
+        // value, which marks the copy.
+        let mut copied = HashSet::new();
+        copied_callback_params(body, p.slot, lp, subs, &mut copied);
+        if copied.iter().any(|j| state.unwritten_params.get(&(*slot, *j)) != Some(&true)) {
+            return None;
+        }
         Some(CallbackDevirt { param_index: i, l_slot: *slot, l_arity: lp.len() })
     })
+}
+
+fn strip_coerce(mut e: &TypedExpr) -> &TypedExpr {
+    while let TypedExpr::Coerce { expr, .. } = e {
+        e = expr;
+    }
+    e
+}
+
+/// The positions at which `body` gives the callback in `slot`, which takes `takes`, a record it must
+/// copy: by calling it, or by passing it on as a function of wider records.
+fn copied_callback_params(body: &TypedExpr, slot: usize, takes: &[Type], subs: &HashMap<u32, Type>, out: &mut HashSet<usize>) {
+    let copies = |give: &Type, take: &Type| matches!(take, Type::Object { .. }) && crate::anon_safety::conversion_copies(&subst_type(give, subs), take);
+    if let TypedExpr::Call { func, args, .. } = body {
+        let is_cb = |e: &TypedExpr| matches!(strip_coerce(e), TypedExpr::LocalGet { slot: s, .. } if *s == slot);
+        if is_cb(func) {
+            out.extend(args.iter().zip(takes).enumerate().filter(|(_, (a, take))| copies(&strip_coerce(a).ty(), take)).map(|(j, _)| j));
+        }
+        // Passed on beside the records it will be given: a list, a map or a record of them.
+        if args.iter().any(is_cb) {
+            for a in args {
+                let given = match strip_coerce(a).ty() {
+                    Type::Array(e) | Type::Map { value: e, .. } => vec![*e],
+                    Type::FixedArray(es) => es,
+                    other => vec![other],
+                };
+                out.extend(takes.iter().enumerate().filter(|(_, take)| given.iter().any(|g| copies(g, take))).map(|(j, _)| j));
+            }
+        }
+    }
+    for_each_child(body, &mut |c| copied_callback_params(c, slot, takes, subs, out));
 }
 
 /// True when the callback parameter `slot` is plausibly invoked many times: called from inside a

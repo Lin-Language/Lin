@@ -40,7 +40,7 @@ const NON_RETAINING: &[(&str, &[&str])] = &[
 ];
 
 /// Library functions that store a function argument without running it.
-const STORE_ONLY: &[(&str, &[&str])] = &[("std/array", &["push", "set", "append"])];
+const STORE_ONLY: &[(&str, &[&str])] = &[("std/array", &["push", "set", "append", "insertAt"])];
 
 fn listed(table: &[(&str, &[&str])], module: &str, name: &str) -> bool {
     table.iter().any(|(m, names)| *m == module && names.contains(&name))

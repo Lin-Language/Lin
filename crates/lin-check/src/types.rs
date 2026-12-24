@@ -2001,7 +2001,7 @@ impl Type {
                     Type::Object { fields, sealed, name } => Type::Object {
                         fields: fields
                             .iter()
-                            .map(|(k, t)| (k.clone(), if matches!(t, Type::Named(n) if n == root) { full.clone() } else { t.clone() }))
+                            .map(|(k, t)| (k.clone(), Type::expand_root_child(t, full, root)))
                             .collect(),
                         sealed: *sealed,
                         name: name.clone(),
@@ -2010,6 +2010,16 @@ impl Type {
                 })
                 .collect(),
         )
+    }
+
+    fn expand_root_child(child: &Type, full: &Type, root: &str) -> Type {
+        match child {
+            Type::Named(n) if n == root => full.clone(),
+            Type::Union(members) if members.iter().any(|m| matches!(m, Type::Null)) => {
+                Type::Union(members.iter().map(|m| Type::expand_root_child(m, full, root)).collect())
+            }
+            other => other.clone(),
+        }
     }
 
     pub fn sum_alias_matches(name: &str, tags: &[String], sum: &Type) -> bool {

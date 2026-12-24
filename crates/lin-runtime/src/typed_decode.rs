@@ -61,6 +61,11 @@ pub(crate) unsafe fn typed_value(value: *const TaggedVal, layout: *const Layout)
     if value.is_null() || layout.is_null() {
         return lin_tagged_clone(value as *const u8);
     }
+    crate::deep::walk(|| typed_level(value, layout))
+}
+
+#[inline(always)]
+unsafe fn typed_level(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
     // `value` may be a map's scratch slot, which the reads below would overwrite.
     let held = std::ptr::read(value);
     let value = &held as *const TaggedVal;
@@ -146,6 +151,9 @@ pub(crate) unsafe fn member_accepts(value: *const TaggedVal, desc: *const u8) ->
 
 /// An owned struct of the record `layout` describes, from a map or record `value`.
 unsafe fn typed_struct(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
+    let Some(_open) = crate::deep::open((*value).payload as usize, layout as usize) else {
+        crate::fault::runtime_fault(crate::deep::CYCLIC_COPY)
+    };
     struct_of(value, layout, |entry, part| typed_value(entry, part))
 }
 
@@ -156,19 +164,22 @@ unsafe fn struct_of(
 ) -> *mut u8 {
     let l = &*layout;
     let source = crate::map::dynamic_to_map(value);
+    let _source = crate::shape::Owned::new(TAG_MAP, source as u64);
     let out = crate::sealed::lin_sealed_alloc(l.extra as usize, l.b, l.a);
+    let partial = crate::sealed::Partial(out);
     for field in layout_children(layout) {
         let entry = crate::map::lin_map_get(source, field.key);
         if entry.is_null() || (*entry).tag == TAG_NULL {
             continue;
         }
         let new = stored(entry, field.layout);
+        let boxed = crate::deep::Boxed(new);
         if let Some((offset, nkind, nested)) = crate::sealed::record_find_field(l.a, key_bytes(field.key)) {
             crate::sealed::pack_named_field(out.add(offset as usize), nkind, nested, new as *const TaggedVal);
         }
-        lin_tagged_release(new);
+        drop(boxed);
     }
-    crate::map::lin_map_release(source);
+    std::mem::forget(partial);
     out
 }
 

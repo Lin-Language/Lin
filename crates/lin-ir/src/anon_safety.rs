@@ -178,7 +178,7 @@ fn contains_copied(k: &Kind) -> bool {
     }
 }
 
-fn non_null(t: &Type) -> Type {
+pub fn non_null(t: &Type) -> Type {
     match t {
         Type::Union(ms) => {
             let rest: Vec<Type> = ms.iter().filter(|m| !matches!(m, Type::Null)).cloned().collect();
@@ -234,10 +234,47 @@ pub fn is_choice(t: &Type) -> bool {
     matches!(t, Type::Union(_)) && !Type::sum_type_eligible(&t)
 }
 
+/// Whether the record typed `from`, converted to `to`, loses a field at some depth, as opposed to
+/// only having fields typed differently.
+pub(crate) fn drops_fields(from: &Type, to: &Type) -> bool {
+    fn at(from: &Type, to: &Type, depth: usize) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match (unfolded(&non_null(from)), unfolded(&non_null(to))) {
+            (Type::Object { fields: f, .. }, Type::Object { fields: t, .. }) => {
+                f.iter().any(|(k, ft)| t.get(k).is_none_or(|tt| at(ft, tt, depth + 1)))
+            }
+            (Type::Array(f), Type::Array(t)) | (Type::Map { value: f, .. }, Type::Map { value: t, .. }) => at(&f, &t, depth + 1),
+            _ => false,
+        }
+    }
+    at(from, to, 0)
+}
+
 /// Whether a value of type `from` handed to a slot of type `to` is the same value there (`false`) or
 /// a converted copy (`true`). Only records, and arrays and maps of them, are ever copied. Whether the
 /// crossing changes the representation is the lowering's own conversion plan; a record leaving a
 /// boxed union or `AnyVal` is a copy unless the box holds the target's own layout.
+/// What a parameter of type `ty` holds that a wider record given to it is copied into: a record, or a
+/// sum's node.
+pub fn param_copy_target(ty: &Type) -> Option<Type> {
+    if let Some(record) = param_record(ty) {
+        return Some(record.clone());
+    }
+    let held = unfolded(&non_null(ty));
+    Type::sum_type_eligible(&held).then_some(held)
+}
+
+/// The record a parameter of type `ty` holds: `ty` itself, or the record of a `R | Null`.
+pub fn param_record(ty: &Type) -> Option<&Type> {
+    match ty {
+        Type::Object { .. } => Some(ty),
+        Type::Union(ms) if ms.len() == 2 && ms.contains(&Type::Null) => ms.iter().find(|m| matches!(m, Type::Object { .. })),
+        _ => None,
+    }
+}
+
 pub fn conversion_copies(from: &Type, to: &Type) -> bool {
     conversion_copies_at(from, to, 0)
 }
