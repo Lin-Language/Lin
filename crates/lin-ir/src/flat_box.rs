@@ -192,7 +192,7 @@ fn twin_param(func: &mut LinFunction, p: Temp) -> Temp {
             _ => {}
         }
     }
-    func.blocks[0].instructions.insert(0, Instruction::CloneBox { dst: twin, src: p, ty });
+    func.blocks[0].insert_instruction(0, Instruction::CloneBox { dst: twin, src: p, ty }, None);
     twin
 }
 
@@ -271,11 +271,15 @@ pub fn record_enters_pair_directly(func: &LinFunction, src: Temp, from_ty: &Type
 fn adapt_boundaries(func: &mut LinFunction, flat: &mut HashSet<Temp>) {
     for bi in 0..func.blocks.len() {
         let old = std::mem::take(&mut func.blocks[bi].instructions);
+        let mut spans = std::mem::take(&mut func.blocks[bi].instr_spans).into_iter();
         let mut out: Vec<Instruction> = Vec::with_capacity(old.len());
+        let mut out_spans = Vec::with_capacity(old.len());
         for mut instr in old {
+            let span = spans.next().flatten();
             if let Instruction::Coerce { dst, src, from_ty, to_ty } = &instr {
                 if flat.contains(dst) && record_enters_pair_directly(func, *src, from_ty, to_ty) {
                     out.push(instr);
+                    out_spans.push(span);
                     continue;
                 }
             }
@@ -286,12 +290,15 @@ fn adapt_boundaries(func: &mut LinFunction, flat: &mut HashSet<Temp>) {
                     *dst = tmp;
                     out.push(instr);
                     out.push(Instruction::CloneBox { dst: d, src: tmp, ty });
+                    out_spans.extend([span, span]);
                     continue;
                 }
                 _ => {}
             }
             out.push(instr);
+            out_spans.push(span);
         }
         func.blocks[bi].instructions = out;
+        func.blocks[bi].instr_spans = out_spans;
     }
 }

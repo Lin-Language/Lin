@@ -78,7 +78,7 @@ fn run_fn(func: &mut LinFunction) {
             };
             if let Some((t, dst, sym, args, ret_ty)) = fuse {
                 block.instructions[i] = Instruction::Call { dst, callee: CallTarget::Named(sym.to_string()), args, ret_ty };
-                block.instructions.remove(i + 1);
+                block.remove_instruction(i + 1);
                 fused.push(t);
             }
             i += 1;
@@ -88,6 +88,6 @@ fn run_fn(func: &mut LinFunction) {
         return;
     }
     for block in &mut func.blocks {
-        block.instructions.retain(|instr| !matches!(instr, Instruction::Release { val, .. } if fused.contains(val)));
+        block.retain_instructions(|instr| !matches!(instr, Instruction::Release { val, .. } if fused.contains(val)));
     }
 }
