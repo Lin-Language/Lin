@@ -12145,3 +12145,64 @@ fn test_resizing_one_list_keeps_the_elision_of_others() {
     let beside = proven("  val stack: Int32[] = []\n  push(stack, 1)\n  val ig = stack.pop()\n");
     assert!(beside >= alone, "{alone} alone, {beside} beside a popped list");
 }
+
+/// A call whose result is not read skips building it, and `pop`/`removeAt` move the element out: the
+/// list, the side effects and the element count are as if the value had been built and dropped.
+fn unread_removals_prog(n: u32) -> String {
+    format!(
+        r##"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ toString }} from "std/string"
+import {{ length, push, pop, removeAt, at }} from "std/array"
+
+type R = {{ "n": Int32, "s": String }}
+type U = String | Int32 | Int32[]
+
+val shorten = <T>(make: (Int32) => T): String =>
+  val xs: T[] = []
+  range(0, 8).for(i => push(xs, make(i)))
+  xs.pop()
+  xs.removeAt(0)
+  xs.removeAt(-2)
+  xs.removeAt(99)
+  xs.removeAt(-99)
+  val kept = xs.pop()
+  range(0, 9).for(i => xs.pop())
+  return "${{toString(kept)}} ${{toString(xs)}}"
+
+var seen = 0
+
+val peek = (xs: String[]): String | Null =>
+  seen = seen + 1
+  return xs.at(0)
+
+val word = (i: Int32): String => "w${{i}}"
+
+val once = (): String =>
+  val xs = [word(1), word(2)]
+  peek(xs)
+  val first = peek(xs)
+  peek(xs)
+  return "${{toString(first)}} ${{seen}} ${{shorten(word)}} ${{shorten((i: Int32): R => {{ "n": i, "s": "r${{i}}" }})}} ${{shorten((i: Int32): U => if i % 2 == 0 then "u${{i}}" else [i])}} ${{shorten((i: Int32): Int32 | Null => i)}}"
+
+var out = ""
+range(0, {n}).for(i => out = once())
+print(out)
+"##
+    )
+}
+
+#[test]
+fn test_unread_and_moved_out_list_removals() {
+    let out = run_rc_exact(&unread_removals_prog(1));
+    assert_eq!(out, [r#"w1 3 w6 [] {"n": 6, "s": "r6"} [] u6 [] 6 []"#]);
+    assert_no_per_call_leak(unread_removals_prog, "unread_removals");
+    let _ = run_asan_case(&unread_removals_prog(20), true, true);
+}
+
+#[test]
+fn test_an_unread_pop_of_a_read_only_copy_still_faults() {
+    let src = "import { pop } from \"std/array\"\nval t: [String, String] = [\"a\", \"b\"]\nval f = (xs: String[]): Null =>\n  xs.pop()\n  return null\nval x: AnyVal = t\nmatch x\n  is String[] => f(x)\n  else => null\n";
+    let stderr = run_expecting_fault(src);
+    assert!(stderr.contains("cannot write to this copy"), "{stderr}");
+}

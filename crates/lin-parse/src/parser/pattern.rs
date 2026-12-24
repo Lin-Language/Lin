@@ -167,6 +167,12 @@ impl Parser {
             }
             _ => {
                 let span = self.current_span();
+                if matches!(
+                    self.peek_kind(),
+                    TokenKind::Indent | TokenKind::Dedent | TokenKind::Newline | TokenKind::Eof
+                ) {
+                    self.error_missing_expression();
+                }
                 self.advance();
                 Pattern::Wildcard(span)
             }

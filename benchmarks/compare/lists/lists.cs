@@ -1,4 +1,5 @@
-// lists.cs — everyday list and iteration operations over numbers, strings and records.
+// lists.cs — everyday list and iteration operations over numbers, strings and records,
+// and in-place edits of lists.
 // Prints "RESULT=<int>". See lists.lin for the definition.
 using System;
 using System.Collections.Generic;
@@ -14,6 +15,10 @@ public static class Lists
     const int Particles = 50000;
     const int Products = 20000;
     const int ShortRecordLists = 1000;
+    const int EditReps = 100;
+    const int Edits = 4;
+    const int Sorted = 1000;
+    const int Queue = 3000;
     static readonly string[] Syllables = { "ka", "lo", "mi", "ne", "ru", "sa", "ti", "vo" };
 
     record struct Particle(int Id, int X, int Y, int Weight, int Score, bool Alive);
@@ -332,6 +337,108 @@ public static class Lists
         return text.Length * 100 + text[salt % text.Length];
     }
 
+    // Stacks, edits by index and queues
+
+    static T Pop<T>(List<T> list)
+    {
+        var item = list[^1];
+        list.RemoveAt(list.Count - 1);
+        return item;
+    }
+
+    static int Brackets(int[] xs, int salt)
+    {
+        var open = new List<int>();
+        var matched = 0;
+        var unmatched = 0;
+        foreach (var x in xs)
+        {
+            var token = (x + salt) % 6;
+            if (token < 3) open.Add(token);
+            else if (open.Count > 0 && Pop(open) == token - 3) matched++;
+            else unmatched++;
+        }
+        return matched * 10000 + open.Count * 100 + unmatched;
+    }
+
+    static int Undo(int[] xs, int salt)
+    {
+        var history = new List<int>();
+        var total = 0;
+        foreach (var x in xs)
+        {
+            if ((x + salt) % 4 == 0)
+            {
+                if (history.Count > 0) total -= Pop(history);
+            }
+            else
+            {
+                history.Add(x);
+                total += x;
+            }
+        }
+        var top = history.Count > 0 ? Pop(history) : 0;
+        return (total + top * 7 + history.Count) % 1000003;
+    }
+
+    // Removes and reinserts Edits items by index, then drops one.
+    static List<T> EditList<T>(List<T> work, int salt, Func<T, int, T> bump)
+    {
+        for (var k = 0; k < Edits; k++)
+        {
+            var i = (salt + k * 5) % work.Count;
+            var item = work[i];
+            work.RemoveAt(i);
+            work.Insert((salt * 3 + k * 7) % work.Count, bump(item, k));
+        }
+        work.RemoveAt(salt % work.Count);
+        return work;
+    }
+
+    static int EditNumbers(int[] xs, int salt)
+    {
+        var work = EditList(new List<int>(xs), salt, (item, k) => item + k);
+        return work[0] + work[salt % work.Count] * 3 + work[work.Count / 2] * 7;
+    }
+
+    static int EditWords(List<string> ws, int salt)
+    {
+        var work = EditList(new List<string>(ws), salt, (item, _) => item);
+        return work[0][1] + work[salt % work.Count][3] * 128 + work[work.Count / 2][5] * 16384;
+    }
+
+    static int EditParticles(Particle[] rows, int salt)
+    {
+        var work = EditList(new List<Particle>(rows), salt, (item, _) => item);
+        var at = salt % work.Count;
+        return (work[0].Id + work[at].X * 3 + work[work.Count / 2].Id * 7) % 1000003;
+    }
+
+    static int SortedInsert(int[] xs, int salt)
+    {
+        var sorted = new List<int>();
+        for (var i = 0; i < Sorted; i++)
+        {
+            var item = (xs[i] * 7 + salt + i) % 10000;
+            var at = sorted.BinarySearch(item);
+            sorted.Insert(at < 0 ? ~at : at, item);
+        }
+        return sorted[0] + sorted[Sorted / 2] * 3 + sorted[salt % Sorted] * 7 + sorted[Sorted - 1] * 11;
+    }
+
+    static int Drain(int[] xs, int salt)
+    {
+        var queue = new List<int>(xs[salt..(salt + Queue)]);
+        var acc = 0;
+        for (var i = 0; i < Queue; i++)
+        {
+            var item = queue[0];
+            queue.RemoveAt(0);
+            acc = (acc + item * (i % 7 + 1)) % 1000003;
+        }
+        return acc;
+    }
+
     public static void Main()
     {
         var shorts = new int[Shorts][];
@@ -428,6 +535,21 @@ public static class Lists
             check = Mix(check, SearchProducts(productsByPrice, salt));
             check = Mix(check, ByCategory(products, salt));
             check = Mix(check, Labels(productsByPrice, salt));
+        }
+
+        var shortWords = new List<string>[Shorts];
+        for (var g = 0; g < Shorts; g++) shortWords[g] = words.GetRange(g, 8 + g % 9);
+        for (var r = 0; r < EditReps; r++)
+        {
+            var salt = Draw(1000);
+
+            foreach (var xs in shorts) check = Mix(check, Brackets(xs, salt));
+            check = Mix(check, Undo(numbers, salt));
+            foreach (var xs in shorts) check = Mix(check, EditNumbers(xs, salt));
+            foreach (var ws in shortWords) check = Mix(check, EditWords(ws, salt));
+            foreach (var rows in shortParticles) check = Mix(check, EditParticles(rows, salt));
+            check = Mix(check, SortedInsert(numbers, salt));
+            check = Mix(check, Drain(numbers, salt));
         }
 
         Console.WriteLine("RESULT=" + check);

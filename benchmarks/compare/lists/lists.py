@@ -1,5 +1,7 @@
-# lists.py — everyday list and iteration operations over numbers, strings and records.
+# lists.py — everyday list and iteration operations over numbers, strings and records,
+# and in-place edits of lists.
 # Prints "RESULT=<int>". See lists.lin for the definition.
+from bisect import insort
 from collections import defaultdict
 from dataclasses import dataclass
 from itertools import islice
@@ -12,6 +14,10 @@ ROUNDS = 88
 PARTICLES = 50000
 PRODUCTS = 20000
 SHORT_RECORDS = 1000
+EDIT_REPS = 100
+EDITS = 4
+SORTED = 1000
+QUEUE = 3000
 SYLLABLES = ["ka", "lo", "mi", "ne", "ru", "sa", "ti", "vo"]
 
 
@@ -343,6 +349,84 @@ def labels(rows, salt):
     return len(text) * 100 + ord(text[salt % len(text)])
 
 
+# Stacks, edits by index and queues
+
+def brackets(xs, salt):
+    opened = []
+    matched = 0
+    unmatched = 0
+    for x in xs:
+        token = (x + salt) % 6
+        if token < 3:
+            opened.append(token)
+        elif opened and opened.pop() == token - 3:
+            matched += 1
+        else:
+            unmatched += 1
+    return matched * 10000 + len(opened) * 100 + unmatched
+
+
+def undo(xs, salt):
+    history = []
+    total = 0
+    for x in xs:
+        if (x + salt) % 4 == 0:
+            if history:
+                total -= history.pop()
+        else:
+            history.append(x)
+            total += x
+    top = history.pop() if history else 0
+    return (total + top * 7 + len(history)) % 1000003
+
+
+def edit_list(work, salt, bump):
+    """Removes and reinserts EDITS items by index, then drops one."""
+    for k in range(EDITS):
+        item = work.pop((salt + k * 5) % len(work))
+        work.insert((salt * 3 + k * 7) % len(work), bump(item, k))
+    work.pop(salt % len(work))
+    return work
+
+
+def same(item, _):
+    return item
+
+
+def edit_numbers(xs, salt):
+    work = edit_list(xs[:], salt, lambda item, k: item + k)
+    return work[0] + work[salt % len(work)] * 3 + work[len(work) // 2] * 7
+
+
+def edit_words(ws, salt):
+    work = edit_list(ws[:], salt, same)
+    return (ord(work[0][1]) + ord(work[salt % len(work)][3]) * 128
+            + ord(work[len(work) // 2][5]) * 16384)
+
+
+def edit_particles(rows, salt):
+    work = edit_list(rows[:], salt, same)
+    at = salt % len(work)
+    return (work[0].id + work[at].x * 3 + work[len(work) // 2].id * 7) % 1000003
+
+
+def sorted_insert(xs, salt):
+    ordered = []
+    for i in range(SORTED):
+        insort(ordered, (xs[i] * 7 + salt + i) % 10000)
+    return (ordered[0] + ordered[SORTED // 2] * 3 + ordered[salt % SORTED] * 7
+            + ordered[SORTED - 1] * 11)
+
+
+def drain(xs, salt):
+    queue = xs[salt:salt + QUEUE]
+    acc = 0
+    for i in range(QUEUE):
+        item = queue.pop(0)
+        acc = (acc + item * (i % 7 + 1)) % 1000003
+    return acc
+
+
 def main():
     shorts = []
     for _ in range(SHORTS):
@@ -425,6 +509,22 @@ def main():
         check = mix(check, search_products(products_by_price, salt))
         check = mix(check, by_category(products, salt))
         check = mix(check, labels(products_by_price, salt))
+
+    short_words = [words[g:g + 8 + g % 9] for g in range(SHORTS)]
+    for _ in range(EDIT_REPS):
+        salt = draw(1000)
+
+        for xs in shorts:
+            check = mix(check, brackets(xs, salt))
+        check = mix(check, undo(numbers, salt))
+        for xs in shorts:
+            check = mix(check, edit_numbers(xs, salt))
+        for ws in short_words:
+            check = mix(check, edit_words(ws, salt))
+        for rows in short_particles:
+            check = mix(check, edit_particles(rows, salt))
+        check = mix(check, sorted_insert(numbers, salt))
+        check = mix(check, drain(numbers, salt))
 
     print(f"RESULT={check}")
 
