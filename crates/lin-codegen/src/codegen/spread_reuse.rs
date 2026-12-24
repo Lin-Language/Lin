@@ -261,7 +261,7 @@ pub(crate) fn record_plans(func: &lir::LinFunction) -> HashMap<lir::Temp, Record
                     .filter(|i| !matches!(i, Instruction::Release { .. }))
                     .flat_map(|i| instr_use_def(i).0)
                     .chain(terminator_uses(&block.terminator))
-                    .chain(liveness.live_out.get(&block.id).into_iter().flatten().copied())
+                    .chain(liveness.live_out.get(&block.id).into_iter().flat_map(|s| s.iter()))
                     .any(|t| old(&t));
             if read {
                 continue;
