@@ -6056,3 +6056,45 @@ print(asValue(1))
     ));
     assert_eq!(out, ["called value", "true"]);
 }
+
+/// A write into a `T` is checked against what `T` was instantiated with, and reaches the value
+/// where that is a union.
+#[test]
+fn test_a_write_into_a_generic_value_is_checked_like_one_into_an_anyval() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+type R = { "a": Int32 }
+val first = <T>(x: T): Null =>
+  var y = x
+  y[0] = 2
+  return null
+val field = <T>(x: T): Null =>
+  var y = x
+  y["a"] = 2
+  return null
+val ints: Int32[] = [1]
+first(ints)
+val wide: Int64[] = [1]
+first(wide)
+val opt: R | Null = { "a": 4 }
+field(opt)
+val list: Int32[] | Null = [7]
+first(list)
+print("${toString(ints)} ${toString(wide)} ${toString(opt)} ${toString(list)}")
+"#);
+    assert_eq!(out, ["[2] [2] {\"a\": 2} [2]"]);
+}
+
+#[test]
+fn test_a_wrong_typed_write_into_a_generic_value_faults() {
+    for (value, write) in [
+        ("val v: String[] = [\"a\"]", "y[0] = 2"),
+        ("val v: { \"a\": String } = { \"a\": \"s\" }", "y[\"a\"] = 2"),
+        ("val v: { String: String } = { \"z\": \"v\" }", "y[\"a\"] = 2"),
+    ] {
+        let stderr = run_expect_err(&format!(
+            "val poke = <T>(x: T): Null =>\n  var y = x\n  {write}\n  return null\n{value}\npoke(v)\n"
+        ));
+        assert!(stderr.contains("Runtime error"), "{write}: {stderr}");
+    }
+}
