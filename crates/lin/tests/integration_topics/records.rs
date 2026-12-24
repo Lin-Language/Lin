@@ -13555,3 +13555,221 @@ f(h)
 6"##;
     assert_eq!(run(src).join("\n"), format!("{once}\n{once}"));
 }
+
+/// #1263: a value of a recursive type can be typed by the type's name alone (a self-reference narrowed
+/// or read back). Writes reach the original, and the other rules see its shape.
+#[test]
+fn test_a_record_typed_by_its_recursive_name_is_written_and_read() {
+    let out = run(r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { push } from "std/array"
+type W = { "v": Int32, "kids": W[], "up": W | String | Null }
+val mk = (v: Int32): W => { "v": v, "kids": [], "up": null }
+val root: W = { "v": 1, "kids": [], "up": mk(3) }
+push(root["kids"], mk(2))
+val u = root["up"]
+if u is W then u["v"] = 30
+val ks = root["kids"]
+val k = ks[0]
+if k != null then k["v"] = 20
+print("${root["up"]} ${root["kids"][0]["v"]}")
+root["kids"].for(c =>
+  c["v"] = c["v"] + 1
+  c["up"] = "seen"
+  val wider: W = { ...c, "v": 9 }
+  val key = "v"
+  print("${wider["v"]} ${c[key]}")
+  return null
+)
+print(root["kids"])
+"#);
+    assert_eq!(
+        out,
+        vec![
+            r#"{"v": 30, "kids": [], "up": null} 20"#,
+            "9 21",
+            r#"[{"v": 21, "kids": [], "up": "seen"}]"#,
+        ]
+    );
+}
+
+/// The same for a recursive map or list alias, as a write target and as an argument.
+#[test]
+fn test_a_container_typed_by_its_recursive_name_is_a_container() {
+    let out = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { keys, values } from "std/object"
+type M = { String: M | Int32 }
+type L = (L | Int32)[]
+val inner: M = { "b": 1 }
+val maps: M = { "a": inner }
+val m = maps["a"]
+if m is M then
+  m["c"] = 3
+  print("${keys(m)} ${values(m)}")
+val one: L = [1]
+val lists: L = [one]
+val l = lists[0]
+if l != null then
+  if l is L then
+    push(l, 2)
+    l[0] = 7
+    print("${length(l)} ${[...l]}")
+print("${maps} ${lists}")
+"#);
+    assert_eq!(
+        out,
+        vec![r#"["b", "c"] [1, 3]"#, "2 [7, 2]", r#"{"a": {"b": 1, "c": 3}} [[7, 2]]"#]
+    );
+}
+
+#[test]
+fn test_passing_a_narrowed_recursive_record_on_warns_of_no_copy() {
+    let (ok, diagnostics) = check_source(
+        r#"type W = { "v": Int32, "up": W | String | Null }
+val bump = (t: W): Null => t["v"] = t["v"] + 1
+val a: W = { "v": 1, "up": { "v": 2, "up": null } }
+val u = a["up"]
+if u is W then bump(u)
+"#,
+    );
+    assert!(ok && !diagnostics.contains("copy"), "{diagnostics}");
+}
+
+/// #1281: after `root["up"] = ..` the place was narrowed to the type's name alone, so a `var` taken from
+/// it was held boxed while a later assignment stored a bare record.
+#[test]
+fn test_a_var_taken_from_an_assigned_recursive_field_can_be_given_another_record() {
+    let out = run(r#"import { print } from "std/io"
+type W = { "v": Int32, "up": W | Null }
+val mk = (v: Int32): W => { "v": v, "up": null }
+val root: W = mk(1)
+root["up"] = mk(2)
+var y = root["up"]
+if y != null then
+  y = mk(5)
+if y != null then print(y["v"])
+val k = root["up"]
+if k != null then
+  var z = k
+  val change = (): Null => z = mk(7)
+  change()
+  print("${z["v"]} ${k["v"]}")
+print(root)
+"#);
+    assert_eq!(out, vec!["5", "7 2", r#"{"v": 1, "up": {"v": 2, "up": null}}"#]);
+}
+
+/// #1266: a written-out record put where the narrowed list holds its element by the type's name is
+/// shared, not stored as a raw pointer.
+#[test]
+fn test_a_record_pushed_into_a_narrowed_recursive_list_is_the_same_record() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+
+type D = { "c": D[] | Int32, "n": Int32 }
+val mk = (v: Int32): D => { "c": v, "n": v }
+val add = (xs: D[], x: D): Null =>
+  xs.push(x)
+  return null
+val go = (): Null =>
+  val d: D = { "c": [mk(1)], "n": 0 }
+  val inner = d["c"]
+  if inner is D[] then
+    val a = mk(2)
+    val b = mk(3)
+    val c = mk(4)
+    inner.push(a)
+    add(inner, b)
+    val put = (): Null =>
+      inner.push(c)
+      return null
+    put()
+    a["n"] = 20
+    b["n"] = 30
+    c["n"] = 40
+    print(inner)
+  return null
+go()
+"#;
+    let want = r#"[{"c": 1, "n": 1}, {"c": 2, "n": 20}, {"c": 3, "n": 30}, {"c": 4, "n": 40}]"#;
+    assert_eq!(run(src), vec![want]);
+    run_asan_case(src, true, true);
+}
+
+/// #1266: writes through every path into a recursive record, written out or held by name, reach the one record.
+#[test]
+fn test_writes_through_every_path_into_a_recursive_record_reach_it() {
+    let output = run(r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { map, for, filter, reduce } from "std/iter"
+import { keys } from "std/object"
+type D = { "n": Int32, "in": D[] | Int32, "m": { String: D } | Null }
+type Lst = { "v": Int32, "next": Lst | Null }
+type Dir = { String: Dir | Int32 }
+val mk = (n: Int32): D => { "n": n, "in": n, "m": null }
+val d = mk(1)
+val ds: D[] = [d, mk(2)]
+ds[0]["in"] = [mk(3)]
+ds[1]["n"] = 20
+ds.for(x => x["n"] = x["n"] + 1)
+print(d)
+print(ds)
+val inner = d["in"]
+if inner is D[] then
+  inner.push(mk(4))
+  inner[0]["n"] = 33
+  inner.for(x => x["in"] = 0)
+print(d)
+d["m"] = { "a": mk(5) }
+val m = d["m"]
+if m != null then
+  m["b"] = mk(6)
+  val a = m["a"]
+  if a != null then a["n"] = 55
+  print(m.keys())
+print(d)
+val l: Lst = { "v": 1, "next": { "v": 2, "next": null } }
+val nx = l["next"]
+if nx != null then
+  nx["v"] = 22
+  nx["next"] = { "v": 3, "next": null }
+match l["next"]
+  is Null => print("none")
+  else => print("some")
+print(l)
+val dir: Dir = { "etc": { "hosts": 1 }, "x": 2 }
+val etc = dir["etc"]
+if etc != null && etc is Dir then
+  etc["passwd"] = 7
+  etc["sub"] = { "deep": 1 }
+print(dir)
+val copy: D = { ...d, "n": 99 }
+copy["in"] = 5
+print(d["n"])
+print(copy)
+val key = "n"
+print(ds[0][key])
+val sumAll = (x: D): Int32 =>
+  val i = x["in"]
+  return x["n"] + (if i is D[] then i.reduce(0, (s, y) => s + sumAll(y)) else i)
+print(sumAll(d))
+"#);
+    assert_eq!(
+        output,
+        vec![
+            r#"{"n": 2, "in": [{"n": 3, "in": 3, "m": null}], "m": null}"#,
+            r#"[{"n": 2, "in": [{"n": 3, "in": 3, "m": null}], "m": null}, {"n": 21, "in": 2, "m": null}]"#,
+            r#"{"n": 2, "in": [{"n": 33, "in": 0, "m": null}, {"n": 4, "in": 0, "m": null}], "m": null}"#,
+            r#"["a", "b"]"#,
+            r#"{"n": 2, "in": [{"n": 33, "in": 0, "m": null}, {"n": 4, "in": 0, "m": null}], "m": {"a": {"n": 55, "in": 5, "m": null}, "b": {"n": 6, "in": 6, "m": null}}}"#,
+            "some",
+            r#"{"v": 1, "next": {"v": 22, "next": {"v": 3, "next": null}}}"#,
+            r#"{"etc": {"hosts": 1, "passwd": 7, "sub": {"deep": 1}}, "x": 2}"#,
+            "2",
+            r#"{"n": 99, "in": 5, "m": {"a": {"n": 55, "in": 5, "m": null}, "b": {"n": 6, "in": 6, "m": null}}}"#,
+            "2",
+            "39",
+        ]
+    );
+}

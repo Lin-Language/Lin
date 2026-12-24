@@ -464,6 +464,15 @@ pub(crate) fn lower_call(
                 .enumerate()
                 .map(|(i, a)| {
                     let arg = lower_call_arg_tracked(a, param_tys.get(i), i, cb_idx, builder, ctx);
+                    // A parameter the callee itself types by a recursive record's name (a generic
+                    // specialization) takes a box; a written-out record enters one that shares it.
+                    if let Some(named) = ctx.global_fn_params.get(slot).and_then(|d| d.get(i)) {
+                        if crate::lower::conv::boxes_into_name(&a.ty(), named) {
+                            let boxed = builder.alloc_temp(named.clone());
+                            builder.emit(Instruction::Coerce { dst: boxed, src: arg, from_ty: a.ty(), to_ty: named.clone() });
+                            return boxed;
+                        }
+                    }
                     // D3b: cross-module monomorphized spec (e.g. push$Obj_type_String) receiving a
                     // wider unsealed boxed-object arg — project into a fresh narrower copy so the
                     // extra fields are not visible inside the callee or through the stored element.

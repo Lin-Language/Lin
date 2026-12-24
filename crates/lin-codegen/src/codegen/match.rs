@@ -1281,7 +1281,7 @@ impl<'ctx> Codegen<'ctx> {
                 // all have TAG_RECORD arms that dispatch correctly via the named_desc at header offset 16.
                 // This is the ONE flow the BRIEF targets: `val j: AnyVal = p` → O(1) wrap, no copy.
                 // Pre-6a was: sealed_materialize_to_map + box_value → TAG_MAP (O(n) copy).
-                if matches!(to_ty, Type::TypeVar(_)) && val.is_pointer_value() {
+                if matches!(to_ty, Type::TypeVar(_) | Type::Named(_)) && !Self::is_sum_type(to_ty) && val.is_pointer_value() {
                     return self.builder.call(self.rt.box_record, &[val.into()], "boxrec")
                         .try_as_basic_value().unwrap_basic();
                 }

@@ -11389,3 +11389,20 @@ print(pushedThroughAny())
         assert_eq!(out, want);
     }
 }
+
+/// #1282: a nested literal is checked against a recursive list type through the type's name.
+#[test]
+fn test_a_nested_literal_fills_a_recursive_list_type() {
+    let out = run(r#"import { print } from "std/io"
+import { push } from "std/array"
+type L = (L | Int32)[]
+type J = J[] | Int32 | { String: J }
+val root: L = [1, [2, [3, []]], []]
+val x = root[1]
+if x != null then
+  if x is L then push(x, [9])
+val json: J = [[1], { "a": [[2]] }]
+print("${root} ${json}")
+"#);
+    assert_eq!(out, vec![r#"[1, [2, [3, []], [9]], []] [[1], {"a": [[2]]}]"#]);
+}
