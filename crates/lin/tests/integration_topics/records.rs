@@ -13879,3 +13879,45 @@ fn test_literal_fields_of_a_typed_record_leak_nothing() {
         assert_eq!(out, record_literal_test_output());
     }
 }
+
+/// A recursive record's `D | Null` field is resolved through the record registry, which has to
+/// spell literal field types as the lowered program does: another spelling has other field offsets,
+/// so the value was copied, and written at the wrong place (#1287, #1288).
+#[test]
+fn test_a_recursive_record_with_a_literal_field_is_the_same_record_wherever_it_is_read() {
+    for (ty, first, second) in [
+        ("\"a\" | \"b\"", "\"a\"", "\"b\""),
+        ("1 | 2", "1", "2"),
+        ("1 | 2000000000", "2000000000", "1"),
+    ] {
+        let out = run(&format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, map, find }} from "std/iter"
+type D = {{ "s": String, "k": {ty}, "n": Int32, "in": D | Null }}
+val show = (d: D): String => "${{d["s"]}} ${{toString(d["k"])}} ${{d["n"]}}"
+val run = (): Null =>
+  val leaf: D = {{ "s": "x", "k": {first}, "n": 1, "in": null }}
+  val l: D = {{ "s": "r", "k": {first}, "n": 2, "in": leaf }}
+  val m = l["in"]
+  if m != null then
+    m["s"] = "y"
+    m["k"] = {second}
+  print(show(leaf))
+  val xs: D[] = [leaf]
+  for(xs, x => x["n"] = x["n"] + 1)
+  val e = xs[0]
+  e["n"] = e["n"] + 1
+  val mapped = map(xs, x => x)
+  mapped[0]["n"] = mapped[0]["n"] + 1
+  val found = find(xs, x => true)
+  if found != null then found["n"] = found["n"] + 1
+  print(show(leaf))
+  return null
+run()
+"#
+        ));
+        let k = second.trim_matches('"');
+        assert_eq!(out, [format!("y {k} 1"), format!("y {k} 5")], "{ty}");
+    }
+}

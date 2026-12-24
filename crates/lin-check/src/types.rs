@@ -1402,6 +1402,25 @@ impl Type {
         });
     }
 
+    /// Puts the record registry, which recursive record layouts are resolved through, into the spelling
+    /// the typed IR is lowered in. To be called once nothing is left to check: the checker resolves
+    /// declarations with their literal types.
+    pub fn respell_record_registry(spell: impl Fn(&Type) -> Type) {
+        bump_alias_generation();
+        RECORD_ALIASES.with(|m| {
+            for layouts in m.borrow_mut().values_mut() {
+                let mut respelt: Vec<IndexMap<String, Type>> = Vec::new();
+                for fields in layouts.drain(..) {
+                    let fields = fields.into_iter().map(|(name, ty)| (name, spell(&ty))).collect();
+                    if !respelt.iter().any(|f| Type::same_record_fields(f, &fields)) {
+                        respelt.push(fields);
+                    }
+                }
+                *layouts = respelt;
+            }
+        });
+    }
+
     /// Same field names, each field the same type.
     fn same_record_fields(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
         a == b
