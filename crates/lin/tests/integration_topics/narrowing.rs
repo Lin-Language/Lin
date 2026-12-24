@@ -1837,3 +1837,14 @@ print("${s}")
 "#);
     assert_eq!(out, vec![r#"[{"f": 1}, {"f": "b"}]"#]);
 }
+
+#[test]
+fn test_a_write_of_a_wider_value_through_an_is_name_is_refused_for_a_type_recursive_through_a_list() {
+    for children in ["S[] | Int32", "{ String: S } | Int32", "S[]"] {
+        let src = format!(
+            "type S = {{ \"t\": \"s\", \"f\": Null | \"a\", \"k\": {children} }}\ntype W = {{ \"t\": \"s\", \"f\": Null | \"a\" | Boolean, \"k\": {children} }}\nval f = (u: S): Null =>\n  match u\n    is W => u[\"f\"] = true\n    else => null\n  return null\n"
+        );
+        let (ok, out) = check_source(&src);
+        assert!(!ok && out.contains("got Boolean"), "{children}: {out}");
+    }
+}

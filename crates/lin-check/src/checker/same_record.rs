@@ -126,7 +126,9 @@ impl Checker {
 
     fn refine_value(&self, member_field: &Type, target_field: &Type, prefix: &mut Vec<String>, facts: &mut Vec<(Vec<String>, Type)>, depth: usize) -> Refined {
         let (r, t) = (self.resolved(member_field), self.resolved(target_field));
-        if r == t {
+        // A recursive type is spelled by its name in one place and written out in another.
+        let same = |a: &Type, b: &Type| self.same_spelled_out(a, b, &mut Vec::new());
+        if same(&r, &t) {
             return Refined::Holds;
         }
         if depth >= MAX_DEPTH || Type::sum_type_eligible(&r) || Type::sum_type_eligible(&t) {
@@ -141,11 +143,12 @@ impl Checker {
         if let (Type::Object { .. }, Type::Object { .. }) = (&r, &t) {
             return self.refine_fields(&r, &t, prefix, facts, depth + 1);
         }
-        if tm.iter().all(|x| rm.contains(x) || literal_of(x)) {
+        let held = |x: &Type| rm.iter().any(|y| same(y, x));
+        if tm.iter().all(|x| held(x) || literal_of(x)) {
             facts.push((prefix.clone(), target_field.clone()));
             return Refined::Holds;
         }
-        if rm.iter().all(|x| tm.contains(x)) {
+        if rm.iter().all(|x| tm.iter().any(|y| same(x, y))) {
             return Refined::Holds;
         }
         if let ([tm @ Type::Object { .. }], Type::Union(_)) = (tm.as_slice(), &r) {
