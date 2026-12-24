@@ -958,7 +958,7 @@ pub(crate) unsafe fn decode(
     if !value.is_null()
         && matches!(*value, TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE)
         && reached_elsewhere(value)
-        && COPIES.with_borrow(Option::is_some)
+        && SCOPE_STATE.get() != NO_SCOPE
     {
         return decode_shared(value, desc, node, path, in_map);
     }
@@ -1634,13 +1634,15 @@ pub(crate) unsafe fn fits(value: &crate::tagged::TaggedVal, desc: *const u8) -> 
 /// A copy of `value` with its whole floats made the integers the type of `desc` wants, for a value
 /// that [`fits`] only by that conversion. The walk is the decoder's under a map, which reaches every
 /// part.
-/// The error names the part that is not of the type.
+/// The error names the part that is not of the type. [`EndConversion`] closes the store it is part of.
 pub(crate) unsafe fn with_whole_floats_converted(
     value: &crate::tagged::TaggedVal,
     desc: *const u8,
 ) -> Result<Option<*mut u8>, String> {
     let value = value as *const _ as *const u8;
-    let _copies = CopiesScope::start();
+    if SCOPE_STATE.get() == NO_SCOPE {
+        SCOPE_STATE.set(IN_SCOPE);
+    }
     decode(value, &Desc { base: desc }, 0, &mut "$".to_string(), true)
 }
 
@@ -1656,27 +1658,35 @@ struct Converted {
     done: bool,
 }
 
+const NO_SCOPE: u8 = 0;
+/// In a conversion that has not met a shared value yet, so has no table.
+const IN_SCOPE: u8 = 1;
+const SCOPE_WITH_COPIES: u8 = 2;
+
 thread_local! {
+    /// Which of the three states above the thread is in: all a store that shares nothing touches.
+    static SCOPE_STATE: std::cell::Cell<u8> = const { std::cell::Cell::new(NO_SCOPE) };
     static COPIES: std::cell::RefCell<Option<std::collections::HashMap<(u64, usize), Converted>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-pub(crate) struct CopiesScope;
+/// Forget the copies of the store that has just ended. A store that converted nothing pays only for the
+/// test.
+pub(crate) struct EndConversion;
 
-impl CopiesScope {
-    /// The scope of one conversion's copies, or `None` inside one.
-    pub(crate) fn start() -> Option<CopiesScope> {
-        COPIES.with_borrow_mut(|copies| {
-            copies.is_none().then(|| {
-                *copies = Some(Default::default());
-                CopiesScope
-            })
-        })
+impl Drop for EndConversion {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if SCOPE_STATE.get() != NO_SCOPE {
+            forget_copies();
+        }
     }
 }
 
-impl Drop for CopiesScope {
-    fn drop(&mut self) {
+#[cold]
+#[inline(never)]
+fn forget_copies() {
+    if SCOPE_STATE.replace(NO_SCOPE) == SCOPE_WITH_COPIES {
         // Taken out first: releasing the copies must not find the table borrowed.
         drop(COPIES.take());
     }
@@ -1704,8 +1714,9 @@ unsafe fn decode_shared(
 ) -> Result<Option<*mut u8>, String> {
     let (tag, payload) = tag_payload(value);
     let key = (payload as u64, desc.base as usize + node);
+    SCOPE_STATE.set(SCOPE_WITH_COPIES);
     let met = COPIES.with_borrow_mut(|copies| {
-        let copies = copies.as_mut()?;
+        let copies = copies.get_or_insert_with(Default::default);
         let Some(met) = copies.get_mut(&key) else {
             copies.insert(key, Converted { _source: held(value), copy: None, done: false });
             return None;

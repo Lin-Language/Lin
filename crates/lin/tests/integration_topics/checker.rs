@@ -6840,3 +6840,11 @@ fn test_fmt_leaves_a_trailing_operator_file_untouched() {
     assert!(!out.status.success());
     assert_eq!(after, src);
 }
+
+#[test]
+fn test_binary_operator_with_nothing_after_it_does_not_mention_lines() {
+    for src in ["val b = 1 +", "print(\"${1 +}\")\n"] {
+        let d = parse_diagnostics(src);
+        assert_eq!(d.first().map(String::as_str), Some("something is missing after `+`"), "{src:?}: {d:?}");
+    }
+}

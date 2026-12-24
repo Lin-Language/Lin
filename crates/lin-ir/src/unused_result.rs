@@ -79,7 +79,7 @@ fn droppable(instr: &Instruction) -> Option<Temp> {
         | Instruction::Phi { dst, .. }
         | Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::Length, .. } => Some(*dst),
         Instruction::Call { dst, callee: CallTarget::Named(name), .. } if name == "lin_array_at" => Some(*dst),
-        Instruction::Coerce { dst, from_ty, to_ty, .. } if boxes(from_ty, to_ty) => Some(*dst),
+        Instruction::Coerce { dst, from_ty, to_ty, .. } if widens(from_ty, to_ty) => Some(*dst),
         _ => None,
     }
 }
@@ -87,6 +87,13 @@ fn droppable(instr: &Instruction) -> Option<Temp> {
 /// Converting into a union from a type that is not one cannot fail.
 fn boxes(from: &Type, to: &Type) -> bool {
     crate::lower::is_union_ty(to) && !crate::lower::is_union_ty(from)
+}
+
+/// A conversion that cannot fail, into a box or into a union held as a bare pointer (`T | Null`).
+/// The pointer one must go with the value it fed: kept with its result unread, it would be read
+/// after its source's release.
+fn widens(from: &Type, to: &Type) -> bool {
+    boxes(from, to) || (matches!(to, Type::Union(_)) && !crate::lower::is_union_ty(from))
 }
 
 fn allocates(instr: &Instruction) -> bool {

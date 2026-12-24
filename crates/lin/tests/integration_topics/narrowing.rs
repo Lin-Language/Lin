@@ -2135,3 +2135,193 @@ fn test_a_typed_list_or_map_in_an_anyval_field_refuses_another_value() {
         assert!(err.contains(&format!("is not of the {refused}'s element type")), "{declared}: {err}");
     }
 }
+
+#[test]
+fn test_unread_if_storing_a_record_in_a_nullable_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val run = (rs: { Int32: R }, boxed: { Int32: Int32[] }, i: Int32): Null =>
+  match boxed[i]
+    is Null => boxed[i] = []
+    else => null
+  if rs[i] == null then rs[i] = { "n": 0 }
+  print(rs[i])
+
+run({}, {}, 4)
+"#;
+    assert_eq!(run_rc_exact(src).len(), 1);
+}
+
+#[test]
+fn test_unread_match_storing_a_record_in_a_nullable_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val run = (rs: { Int32: R }, boxed: { Int32: Int32[] }, i: Int32): Null =>
+  match boxed[i]
+    is Null => boxed[i] = []
+    else => null
+  match rs[i]
+    is Null => rs[i] = { "n": 0 }
+    else => null
+  print(rs[i])
+
+run({}, {}, 4)
+"#;
+    assert_eq!(run_rc_exact(src).len(), 1);
+}
+
+#[test]
+fn test_unread_if_storing_a_sum_in_a_nullable_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val run = (rs: { Int32: Shape }, boxed: { Int32: Int32[] }, i: Int32): Null =>
+  match boxed[i]
+    is Null => boxed[i] = []
+    else => null
+  if rs[i] == null then rs[i] = { "kind": "sq", "s": 2 }
+  print(rs[i])
+
+run({}, {}, 4)
+"#;
+    assert_eq!(run_rc_exact(src).len(), 1);
+}
+
+#[test]
+fn test_unread_match_storing_a_sum_in_a_nullable_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val run = (rs: { Int32: Shape }, boxed: { Int32: Int32[] }, i: Int32): Null =>
+  match boxed[i]
+    is Null => boxed[i] = []
+    else => null
+  match rs[i]
+    is Null => rs[i] = { "kind": "sq", "s": 2 }
+    else => null
+  print(rs[i])
+
+run({}, {}, 4)
+"#;
+    assert_eq!(run_rc_exact(src).len(), 1);
+}
+
+#[test]
+fn test_unread_if_storing_a_array_in_a_nullable_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val run = (rs: { Int32: Int32[] }, boxed: { Int32: Int32[] }, i: Int32): Null =>
+  match boxed[i]
+    is Null => boxed[i] = []
+    else => null
+  if rs[i] == null then rs[i] = [7]
+  print(rs[i])
+
+run({}, {}, 4)
+"#;
+    assert_eq!(run_rc_exact(src).len(), 1);
+}
+
+#[test]
+fn test_unread_match_storing_a_array_in_a_nullable_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val run = (rs: { Int32: Int32[] }, boxed: { Int32: Int32[] }, i: Int32): Null =>
+  match boxed[i]
+    is Null => boxed[i] = []
+    else => null
+  match rs[i]
+    is Null => rs[i] = [7]
+    else => null
+  print(rs[i])
+
+run({}, {}, 4)
+"#;
+    assert_eq!(run_rc_exact(src).len(), 1);
+}
+
+#[test]
+fn test_unread_if_storing_a_string_in_a_nullable_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val run = (rs: { Int32: String }, boxed: { Int32: Int32[] }, i: Int32): Null =>
+  match boxed[i]
+    is Null => boxed[i] = []
+    else => null
+  if rs[i] == null then rs[i] = "a${i}"
+  print(rs[i])
+
+run({}, {}, 4)
+"#;
+    assert_eq!(run_rc_exact(src).len(), 1);
+}
+
+#[test]
+fn test_unread_match_storing_a_string_in_a_nullable_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val run = (rs: { Int32: String }, boxed: { Int32: Int32[] }, i: Int32): Null =>
+  match boxed[i]
+    is Null => boxed[i] = []
+    else => null
+  match rs[i]
+    is Null => rs[i] = "a${i}"
+    else => null
+  print(rs[i])
+
+run({}, {}, 4)
+"#;
+    assert_eq!(run_rc_exact(src).len(), 1);
+}
+
+#[test]
+fn test_unread_if_storing_a_map_in_a_nullable_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val run = (rs: { Int32: { String: Int32 } }, boxed: { Int32: Int32[] }, i: Int32): Null =>
+  match boxed[i]
+    is Null => boxed[i] = []
+    else => null
+  if rs[i] == null then rs[i] = {}
+  print(rs[i])
+
+run({}, {}, 4)
+"#;
+    assert_eq!(run_rc_exact(src).len(), 1);
+}
+
+#[test]
+fn test_unread_match_storing_a_map_in_a_nullable_slot() {
+    let src = r#"import { print } from "std/io"
+type R = { "n": Int32 }
+type Shape = { "kind": "ci", "r": Int32 } | { "kind": "sq", "s": Int32 }
+
+val run = (rs: { Int32: { String: Int32 } }, boxed: { Int32: Int32[] }, i: Int32): Null =>
+  match boxed[i]
+    is Null => boxed[i] = []
+    else => null
+  match rs[i]
+    is Null => rs[i] = {}
+    else => null
+  print(rs[i])
+
+run({}, {}, 4)
+"#;
+    assert_eq!(run_rc_exact(src).len(), 1);
+}
