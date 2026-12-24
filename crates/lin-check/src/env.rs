@@ -218,6 +218,27 @@ impl TypeEnv {
         }
     }
 
+    /// Each variable declared `AnyVal` that a test has narrowed or proven, with the types it is taken
+    /// to have.
+    pub fn anyval_narrowings(&self) -> Vec<(usize, Vec<Type>)> {
+        let mut out = Vec::new();
+        for scope in &self.scopes {
+            for info in scope.bindings.values() {
+                if !info.declared_ty.as_ref().is_some_and(Type::is_any_val) {
+                    continue;
+                }
+                let mut types = info.proven.clone();
+                if !info.ty.is_any_val() {
+                    types.push(info.ty.clone());
+                }
+                if !types.is_empty() {
+                    out.push((info.slot, types));
+                }
+            }
+        }
+        out
+    }
+
     /// Position in the undo log; pass to `end_branch` after checking a conditionally-run region.
     pub fn flow_mark(&self) -> usize {
         self.widened.len()

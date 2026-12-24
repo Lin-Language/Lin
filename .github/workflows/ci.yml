@@ -162,6 +162,10 @@ jobs:
         timeout-minutes: 60
         env:
           TEST_SHARD_DIR: ${{ runner.temp }}/shard
+          # Every program the tests compile is checked by the exact ownership verifier and aborts on a
+          # write to a record the immutability inference called immutable.
+          LIN_VERIFY_RC: exact
+          LIN_VERIFY_IMMUT: 1
         run: scripts/test-shard.sh ${{ matrix.shard }} ${{ strategy.job-total }} integration
 
       # The artifact service can drop the connection after every test has passed.

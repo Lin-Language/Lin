@@ -1886,6 +1886,9 @@ fn replaced<'a>(haystack: &'a str, needle: &str, with: &str) -> Cow<'a, str> {
     if needle.is_empty() {
         return Cow::Owned(haystack.replace(needle, with));
     }
+    if haystack.len() <= SHORT_REPLACE {
+        return replaced_short(haystack, needle, with);
+    }
     let Some(first) = find_bytes(haystack, needle) else {
         return Cow::Borrowed(haystack);
     };
@@ -1902,6 +1905,35 @@ fn replaced<'a>(haystack: &'a str, needle: &str, with: &str) -> Cow<'a, str> {
         bytes => memchr::memmem::find_iter(rest, bytes).for_each(|at| replace_at(first + at)),
     }
     out.push_str(&haystack[from..]);
+    Cow::Owned(out)
+}
+
+/// The longest haystack [`replaced`] searches in place. It bounds the cost of a plain search, which
+/// is quadratic on repeated near-matches.
+const SHORT_REPLACE: usize = 64;
+
+/// [`replaced`] for a short haystack and a non-empty needle, without setting up a searcher.
+fn replaced_short<'a>(haystack: &'a str, needle: &str, with: &str) -> Cow<'a, str> {
+    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
+    let mut out = String::new();
+    let (mut copied, mut at) = (0, 0);
+    while at + n.len() <= h.len() {
+        if h[at] == n[0] && h[at..at + n.len()] == *n {
+            if copied == 0 {
+                out.reserve(h.len());
+            }
+            out.push_str(&haystack[copied..at]);
+            out.push_str(with);
+            at += n.len();
+            copied = at;
+        } else {
+            at += 1;
+        }
+    }
+    if copied == 0 {
+        return Cow::Borrowed(haystack);
+    }
+    out.push_str(&haystack[copied..]);
     Cow::Owned(out)
 }
 
@@ -3034,6 +3066,38 @@ pub unsafe extern "C" fn lin_strbuf_push_i64(buf: *mut LinStrBuf, n: i64) {
 pub unsafe extern "C" fn lin_strbuf_push_bool(buf: *mut LinStrBuf, b: bool) {
     let s = if b { b"true" as &[u8] } else { b"false" as &[u8] };
     (*buf).bytes.extend_from_slice(s);
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::replaced;
+
+    /// Either side of the length up to which the search is done in place, with near-matches, matches
+    /// at both ends and text outside ASCII.
+    #[test]
+    fn replaced_agrees_with_str_replace() {
+        let pieces = ["a", "aa", "aab", "é", "日本", "x", ""];
+        let needles = ["a", "aab", "aaaa", "é", "本x", "日本", "zz"];
+        let mut haystacks = vec![String::new(), "a".repeat(5000) + "b", "aab".repeat(400)];
+        for len in [1, 2, 7, 20, 63, 64, 65, 66, 200] {
+            for start in 0..pieces.len() {
+                let mut h = String::new();
+                let mut i = start;
+                while h.len() < len {
+                    h.push_str(pieces[i % pieces.len()]);
+                    i += 3;
+                }
+                haystacks.push(h);
+            }
+        }
+        for h in &haystacks {
+            for needle in needles {
+                for with in ["", "b", "ééé"] {
+                    assert_eq!(replaced(h, needle, with), h.replace(needle, with), "{h:?} {needle:?} {with:?}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

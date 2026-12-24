@@ -2334,6 +2334,7 @@ val fa = (m: P, k: Int64): Int64 =>
 val fn = (m: N, k: Int64): Int64 =>
   m["x"] = 99
   return k
+val fr = (m: N, k: Int64): Int64 => m["x"] + k
 val fv = (m: AnyVal, k: Int64): Int64 =>
   m["x"] = 99
   return k
@@ -2343,7 +2344,7 @@ val fu = (m: P | Null, k: Int64): Int64 =>
     k
 
 val mk = (): P => { "x": 1, "y": 2 }
-val sa: ((P, Int64) => Int64)[] = [fa, fn, fv, fu]
+val sa: ((P, Int64) => Int64)[] = [fa, fr, fv, fu]
 val sv: ((AnyVal, Int64) => Int64)[] = [fv]
 
 val e1 = mk()
