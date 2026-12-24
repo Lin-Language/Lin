@@ -778,7 +778,11 @@ pub(crate) fn expand_named_body(
             let mut out = IndexMap::new();
             let entered = name.as_ref().filter(|n| visiting.insert((*n).clone()));
             for (k, v) in fields {
-                out.insert(k.clone(), expand_named_body(v, env, visiting)?);
+                let mut field = expand_named_body(v, env, visiting)?;
+                // A field that always holds its record is stored by that record's layout, so it is
+                // written out; only a field that can hold nothing, or a list or map, stops at the name.
+                write_out_record(&mut field, env, visiting)?;
+                out.insert(k.clone(), field);
             }
             if let Some(n) = entered {
                 visiting.remove(n);

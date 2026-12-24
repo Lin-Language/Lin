@@ -945,6 +945,9 @@ impl Type {
                 }
                 if pa { Type::same_layout(fa, fb) } else { self == other }
             }
+            // A recursive record met again is its name; elsewhere it is written out. One record.
+            (Type::Named(n), Type::Object { name: Some(m), sealed: true, .. })
+            | (Type::Object { name: Some(m), sealed: true, .. }, Type::Named(n)) => n == m,
             (Type::Array(a), Type::Array(b))
             | (Type::Iterator(a), Type::Iterator(b))
             | (Type::Shared(a), Type::Shared(b))
@@ -1426,9 +1429,9 @@ impl Type {
         });
     }
 
-    /// Same field names, each field the same type.
+    /// Same field names, each field the same record layout.
     fn same_record_fields(a: &IndexMap<String, Type>, b: &IndexMap<String, Type>) -> bool {
-        a == b
+        Type::same_layout(a, b)
     }
 
     /// True iff a sealed record alias `name` was registered with exactly the fields `variant`
