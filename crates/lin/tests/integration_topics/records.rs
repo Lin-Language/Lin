@@ -15837,3 +15837,32 @@ fn test_a_key_outside_its_literal_type_faults_where_the_record_has_no_null_to_gi
         assert!(err.contains("the key is not of its type"), "{record} {key}: {err}");
     }
 }
+
+#[test]
+fn test_a_missing_string_key_of_a_record_stays_null() {
+    for (field, value) in [
+        ("AnyVal", "1"),
+        ("AnyVal | String", r#""s""#),
+        ("Int32", "1"),
+        ("Int32 | Null", "1"),
+        ("Boolean", "true"),
+        ("String", r#""s""#),
+        ("Int32[]", "[1]"),
+        (r#"{ "n": Int32 }"#, r#"{ "n": 1 }"#),
+    ] {
+        let out = run(&format!(
+            "import {{ print }} from \"std/io\"\ntype R = {{ \"a\": {field} }}\nval key = (s: String): String => s\nval r: R = {{ \"a\": {value} }}\nval read = (o: R, j: String): AnyVal => o[j]\nval k = key(\"nope\")\nprint(r[k])\nprint(read(r, k))\nif r[k] == null then print(\"none\") else print(\"some\")\nval d: {field} = {value}\nprint((r[k] ?? d) == d)\n"
+        ));
+        assert_eq!(out, vec!["null", "null", "none", "true"], "{field}");
+    }
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "a": Int32 }
+val key = (s: String): String => s
+val m: AnyVal = { "a": 1 }
+if m is R then
+  print(m[key("nope")])
+  print(m[key("nope")] ?? 5)
+"#);
+    assert_eq!(out, vec!["null", "5"]);
+}

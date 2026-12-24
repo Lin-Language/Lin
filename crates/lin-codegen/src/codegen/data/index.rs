@@ -306,12 +306,34 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
-    /// Whether no value of type `ty` is null.
+    /// Whether `ty` certainly holds no null. A type this cannot tell of, `AnyVal` among them, may.
     fn excludes_null(ty: &Type) -> bool {
         match ty {
+            Type::Bool
+            | Type::Int8
+            | Type::Int16
+            | Type::Int32
+            | Type::Int64
+            | Type::UInt8
+            | Type::UInt16
+            | Type::UInt32
+            | Type::UInt64
+            | Type::Float32
+            | Type::Float64
+            | Type::Str
+            | Type::StrLit(_)
+            | Type::IntLit(_)
+            | Type::Array(_)
+            | Type::FixedArray(_)
+            | Type::Object { .. }
+            | Type::Map { .. }
+            | Type::Function { .. }
+            | Type::Iterator(_)
+            | Type::Shared(_)
+            | Type::Stream(_)
+            | Type::Promise(_) => true,
             Type::Union(members) => members.iter().all(Self::excludes_null),
-            Type::Null | Type::Named(_) | Type::TypeVar(_) => false,
-            _ => true,
+            Type::Null | Type::Named(_) | Type::TypeVar(_) | Type::Opaque(..) | Type::Never => false,
         }
     }
 
