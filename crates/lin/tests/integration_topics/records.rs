@@ -17232,3 +17232,80 @@ spelled({ "n": 10, "name": "same ${1}", "v": "u ${3}" })
 "#;
     assert_eq!(run(src), vec!["4 1", "1 r 1 4", "4 3 2 1 v 2", "12 same 1 v 2 10 u 3"]);
 }
+
+#[test]
+fn test_a_reducer_passed_by_name_does_not_allocate_a_record_per_step() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce } from "std/iter"
+
+type S = { "seen": Int32, "owner": String, "status": String }
+
+val apply = (s: S, i: Int32): S =>
+  if i % 2 == 0 then return { ...s, "seen": s["seen"] + 1, "status": "even" }
+  return { ...s, "seen": s["seen"] + 1, "status": "odd" }
+
+val start: S = { "seen": 0, "owner": "o ${1}", "status": "new" }
+val end = range(0, 3000).reduce(start, apply)
+print("${end["seen"]} ${end["status"]} ${end["owner"]} ${start["seen"]} ${start["status"]}")
+"#;
+    assert_eq!(run(src), vec!["3000 odd o 1 0 new"]);
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(src, "named_reducer", &[]) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    let big = src.replace("3000", "30000");
+    let (live_big, total_big) = leak_counts_with_leak_runtime_env(&big, "named_reducer_big", &[]).unwrap();
+    assert_eq!(live, live_big, "records leaked");
+    assert!(total_big < total + 100, "a record per step: {total} -> {total_big}");
+}
+
+/// The start of the fold and states something else holds: saved during the loop, frozen, received
+/// from a thread, and at a fault part-way inside one.
+#[test]
+fn test_a_reducer_passed_by_name_keeps_the_states_something_else_holds() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce, for } from "std/iter"
+import { push } from "std/array"
+import { async, await, frozen } from "std/async"
+
+type S = { "n": Int32, "name": String }
+
+val start: S = { "n": 0, "name": "s ${1}" }
+val cold: S[] = frozen([{ "n": 100, "name": "cold ${1}" }])
+val none: Int32[] = []
+
+val step = (s: S, i: Int32): S => { ...s, "n": s["n"] + 1, "name": "at ${i}" }
+val faulty = (s: S, i: Int32): S => { ...s, "name": "at ${i}", "n": s["n"] + (if i == 2 then none[i] else 1) }
+
+val saved = (): Null =>
+  val seen: S[] = []
+  val keep = (s: S, i: Int32): S =>
+    seen.push(s)
+    return { ...s, "n": s["n"] + 1 }
+  val end = range(0, 3).reduce(start, keep)
+  print("${end["n"]} ${seen[0]["n"]} ${seen[1]["n"]} ${seen[2]["n"]}")
+
+saved()
+val a = range(0, 3).reduce(start, step)
+val b = range(0, 3).reduce(start, step)
+print("${a["n"]} ${b["n"]} ${start["n"]} ${start["name"]}")
+val c = range(0, 3).reduce(cold[0], step)
+print("${c["n"]} ${cold[0]["n"]} ${cold[0]["name"]}")
+val got = await(async(() => range(0, 3).reduce(start, faulty)))
+match got
+  is Error => print("fault ${start["n"]} ${start["name"]}")
+  else => print("no fault")
+val there = await(async(() => range(0, 3).reduce(start, step)))
+val mine: S = if there is S then there else start
+val more = range(0, 3).reduce(mine, step)
+print("${mine["n"]} ${more["n"]}")
+"#;
+    let expected =
+        vec!["3 0 1 2", "3 3 0 s 1", "103 100 cold 1", "fault 0 s 1", "3 6"];
+    assert_eq!(run(src), expected);
+    for asan in [false, true] {
+        if let Some(out) = run_asan_case(src, asan, false) {
+            assert_eq!(out, expected, "asan {asan}");
+        }
+    }
+}
