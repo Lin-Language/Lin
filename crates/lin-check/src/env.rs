@@ -248,9 +248,10 @@ impl TypeEnv {
         out
     }
 
-    /// Scope index of the declaration (not a narrowing shadow) of the variable in `slot`.
+    /// Scope index of the declaration of the variable in `slot`: the outermost scope that binds it, as a
+    /// narrowing shadow sits in that scope or inside it (in it, it takes the declaration's place).
     pub fn decl_depth(&self, slot: usize) -> Option<usize> {
-        self.scopes.iter().position(|sc| sc.bindings.values().any(|i| i.slot == slot && i.declared_ty.is_none()))
+        self.scopes.iter().position(|sc| sc.bindings.values().any(|i| i.slot == slot))
     }
 
     pub fn define_at(&mut self, name: String, ty: Type, mutable: bool, def_span: Option<Span>) -> usize {

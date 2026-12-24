@@ -1903,3 +1903,23 @@ print(untested(typed))
 {"g": {"f": "w"}}"##;
     assert_eq!(run(src).join("\n"), expected);
 }
+
+// The proof an early return leaves is recorded in the scope that declares the name.
+#[test]
+fn test_a_closure_captures_an_anyval_proven_by_an_early_return() {
+    let src = r##"import { print } from "std/io"
+import { merge } from "std/object"
+
+type T = { String: AnyVal }
+val early = (w: AnyVal): Null =>
+  val a: AnyVal = w
+  if !(a is T) then return null
+  val held = () => merge(a, { "v": 5 })
+  print(held())
+  return null
+early({ "a": 1 })
+"##;
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, [r#"{"a": 1, "v": 5}"#]);
+    }
+}
