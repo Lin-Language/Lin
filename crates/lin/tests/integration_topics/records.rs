@@ -14345,3 +14345,83 @@ print(zip({ "address": null }))
     let body = ir_function(&ir, "zip");
     assert!(!body.contains("rcret") && !body.contains("srel_"), "an intermediate record was counted:\n{body}");
 }
+
+/// Types that name themselves through a list, map or tuple, and a value of the first.
+const RECURSIVE_SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type R = { "a": Int32, "kids": R[], "m": { String: R }, "t": [R, Int32][], "u": (R | String)[], "bs": B[] }
+type B = { "n": Int32, "rs": R[] }
+val leaf = (a: Int32): R => { "a": a, "kids": [], "m": {}, "t": [], "u": [], "bs": [] }
+val r = leaf(1)
+r["kids"] = [leaf(2)]
+"#;
+
+/// `WRONG` stands for a value two or three levels below the slot written.
+const RECURSIVE_WRITES: [&str; 10] = [
+    r#"x["kids"] = [{ "a": 9, "kids": [BAD], "m": {}, "t": [], "u": [], "bs": [] }]"#,
+    r#"x["kids"].push({ "a": 9, "kids": [BAD], "m": {}, "t": [], "u": [], "bs": [] })"#,
+    r#"x["kids"][0] = { "a": 9, "kids": [BAD], "m": {}, "t": [], "u": [], "bs": [] }"#,
+    r#"x["kids"][0]["kids"] = [{ "a": 9, "kids": [BAD], "m": {}, "t": [], "u": [], "bs": [] }]"#,
+    r#"x["m"] = { "k": { "a": 9, "kids": [], "m": { "j": BAD }, "t": [], "u": [], "bs": [] } }"#,
+    r#"x["m"]["k"] = { "a": 9, "kids": [BAD], "m": {}, "t": [], "u": [], "bs": [] }"#,
+    r#"x["t"] = [[{ "a": 9, "kids": [], "m": {}, "t": [[BAD, 1]], "u": [], "bs": [] }, 3]]"#,
+    r#"x["u"] = ["s", { "a": 9, "kids": [], "m": {}, "t": [], "u": [BAD], "bs": [] }]"#,
+    r#"x["bs"] = [{ "n": 1, "rs": [{ "a": 2, "kids": [], "m": {}, "t": [], "u": [], "bs": [{ "n": 3, "rs": [BAD] }] }] }]"#,
+    r#"var k: AnyVal = BAD
+  k["kids"] = [k]
+  x["kids"] = [k]"#,
+];
+
+fn recursive_write(write: &str, a: &str) -> String {
+    let value = format!(r#"{{ "a": {a}, "kids": [], "m": {{}}, "t": [], "u": [], "bs": [] }}"#);
+    format!(
+        "{RECURSIVE_SLOTS}val put = (x: AnyVal): Null =>\n  {}\n  return null\nput(r)\nprint(\"stored\")\n",
+        write.replace("BAD", &value)
+    )
+}
+
+/// #1307: a wrong value anywhere inside what is written into a recursive slot faults.
+#[test]
+fn test_a_wrong_value_deep_inside_a_recursive_slot_faults() {
+    for write in RECURSIVE_WRITES {
+        let err = run_expect_err(&recursive_write(write, "\"text\""));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+/// #1307: the same writes of values of the type are stored, also one that holds itself.
+#[test]
+fn test_a_value_of_the_type_is_written_into_a_recursive_slot() {
+    for write in RECURSIVE_WRITES {
+        assert_eq!(run(&recursive_write(write, "4")), ["stored"], "{write}");
+    }
+}
+
+/// #1307: a record laid out like the slot's type but listing something else, and a float where the
+/// type has an integer, are not of the type.
+#[test]
+fn test_a_lookalike_value_is_not_written_into_a_recursive_slot() {
+    let writes = [
+        ("val s: S = { \"a\": 2, \"kids\": [\"no\"] }", "[s]"),
+        ("", "[{ \"a\": 4.0, \"kids\": [] }]"),
+        ("", "[{ \"a\": 4 }]"),
+    ];
+    for (decl, value) in writes {
+        let err = run_expect_err(&format!(
+            r#"import {{ print }} from "std/io"
+type R = {{ "a": Int32, "kids": R[] }}
+type S = {{ "a": Int32, "kids": String[] }}
+{decl}
+val put = (x: AnyVal, v: AnyVal): Null =>
+  x["kids"] = v
+  return null
+val r: R = {{ "a": 1, "kids": [] }}
+put(r, {value})
+print("stored")
+"#
+        ));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{value}: {err}");
+    }
+}

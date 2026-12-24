@@ -6534,3 +6534,24 @@ val f = (x: R | { "c": Int32 }): String =>
     );
     assert!(!ok && errors.contains("Argument 1 has type R | {"), "{errors}");
 }
+
+#[test]
+fn test_two_names_for_one_recursive_record_are_one_type() {
+    let out = run(
+        r#"import { print } from "std/io"
+type L = { "v": Int32, "next": L | Null }
+type K = { "v": Int32, "next": K | Null }
+val f = (x: L | String): Int32 =>
+  if x is K then return x["v"]
+  return 0
+val l: L = { "v": 4, "next": { "v": 5, "next": null } }
+print("${f(l)} ${f("s")}")
+val g = (x: L | String): Null =>
+  if x is L then x["v"] = 9
+  return null
+g(l)
+print(l)
+"#,
+    );
+    assert_eq!(out, ["4 0", r#"{"v": 9, "next": {"v": 5, "next": null}}"#]);
+}
