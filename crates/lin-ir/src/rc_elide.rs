@@ -234,6 +234,9 @@ fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<Fun
                 if region_clobbers_borrowed_read(func, retain_block_id, release_block_id, *retain_val) {
                     continue;
                 }
+                if taken_between(func, retain_block_id, release_block_id, *retain_val, conv_map, named_conv_map) {
+                    continue;
+                }
                 // Liveness gate: a pair is elided either when the Release is the
                 // temp's true last-use (the normal last-drop case), OR when the full
                 // path tail→intermediates→prefix is interference-free (`tail_clean &&
@@ -845,6 +848,64 @@ fn release_reachable_bypassing(func: &LinFunction, retain_block: BlockId, releas
         }
     }
     false
+}
+
+/// A Retain/Release pair may be cancelled only if no block on any path from the Retain to the Release
+/// consumes, releases or overwrites the value. The search for the Release follows the post-dominator
+/// chain, so this looks at what that steps over: loop bodies, branch and match arms, and the values
+/// `Phi` edges, returns and tail calls take with them.
+fn taken_between(
+    func: &LinFunction,
+    retain_block: BlockId,
+    release_block: BlockId,
+    temp: Temp,
+    conv_map: &HashMap<FuncId, Vec<Convention>>,
+    named_conv_map: &HashMap<String, Vec<Convention>>,
+) -> bool {
+    let succs: HashMap<BlockId, Vec<BlockId>> =
+        func.blocks.iter().map(|b| (b.id, terminator_successors(&b.terminator))).collect();
+    let mut between: HashSet<BlockId> = HashSet::new();
+    let mut stack = vec![retain_block];
+    while let Some(b) = stack.pop() {
+        for &next in succs.get(&b).into_iter().flatten() {
+            if next != release_block && next != retain_block && between.insert(next) {
+                stack.push(next);
+            }
+        }
+    }
+    // The value under its other names: one reference, whichever name takes it.
+    let mut names: HashSet<Temp> = HashSet::from([temp]);
+    loop {
+        let known = names.len();
+        for instr in func.blocks.iter().flat_map(|b| &b.instructions) {
+            if let Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } | Instruction::Coerce { dst, src, .. } = instr {
+                if names.contains(src) || names.contains(dst) {
+                    names.extend([*dst, *src]);
+                }
+            }
+        }
+        if names.len() == known {
+            break;
+        }
+    }
+    let edge_from = |from: &BlockId| *from == retain_block || between.contains(from);
+    func.blocks.iter().any(|b| {
+        let inside = between.contains(&b.id);
+        let phi_takes = (inside || b.id == release_block)
+            && b.instructions.iter().any(|i| matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, from)| names.contains(t) && edge_from(from))));
+        let block_takes = inside
+            && (b.instructions.iter().any(|i| {
+                let (uses, defs) = crate::liveness::instr_use_def(i);
+                !matches!(i, Instruction::Phi { .. } | Instruction::Copy { .. } | Instruction::Bind { .. })
+                    && (defs.contains(&temp)
+                        || uses.iter().any(|u| names.contains(u) && instr_is_interference(*u, i, conv_map, named_conv_map)))
+            }) || match &b.terminator {
+                Terminator::Return(Some(t)) => names.contains(t),
+                Terminator::TailCall { args, .. } => args.iter().any(|a| names.contains(a)),
+                _ => false,
+            });
+        phi_takes || block_takes
+    })
 }
 
 fn terminator_successors(term: &Terminator) -> Vec<BlockId> {
@@ -2032,7 +2093,9 @@ fn find_clonebox_release_cross_block(
 
         // Search for the Release at the start of this block.
         if let Some(release_pos) = find_release_at_block_start(dst, block, |_| false) {
-            if region_clobbers_borrowed_read(func, clone_block_id, next_id, dst) {
+            if region_clobbers_borrowed_read(func, clone_block_id, next_id, dst)
+                || taken_between(func, clone_block_id, next_id, dst, conv_map, named_conv_map)
+            {
                 return None;
             }
             return Some((idx, release_pos));
