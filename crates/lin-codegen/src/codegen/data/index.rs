@@ -773,7 +773,7 @@ impl<'ctx> Codegen<'ctx> {
                     bb
                 };
                 let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
-                    self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
+                    self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
                 self.add_fn_attrs(oob_fn, &["noreturn"]);
                 let off = |n: u64| i64_ty.const_int(n, false);
                 if checked {
@@ -827,7 +827,7 @@ impl<'ctx> Codegen<'ctx> {
                 }
                 self.builder.position_at_end(neg_bb);
                 let loc = self.fault_loc_arg();
-                self.builder.call(oob_fn, &[cont_p.into(), at.into(), loc.into()], "");
+                self.builder.call(oob_fn, &[cont_p.into(), at.into(), loc.into(), ptr_ty.const_null().into()], "");
                 self.builder.unreachable();
                 self.builder.position_at_end(slot_bb);
                 let byte_off = self.builder.int_mul(at_u, off(16), "ir_aget_kp_boff");

@@ -3397,9 +3397,10 @@ pub unsafe extern "C-unwind" fn lin_flat_array_oob(arr: *const LinArray, idx: i6
 }
 
 /// `lin_flat_array_oob` with the faulting expression's static `path:line:col` (`loc`, null if unknown).
-/// Called only from the cold out-of-bounds block of an inline bounds check.
+/// Called only from the cold out-of-bounds block of an inline bounds check. `_data` is unused: passing
+/// the data pointer here keeps LLVM from moving its load behind the check, out of reach of LICM.
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_flat_array_oob_at(arr: *const LinArray, idx: i64, loc: *const crate::string::LinString) -> ! {
+pub unsafe extern "C-unwind" fn lin_flat_array_oob_at(arr: *const LinArray, idx: i64, loc: *const crate::string::LinString, _data: *const u8) -> ! {
     let len = (*arr).len as i64;
     crate::fault::runtime_fault_at(loc, &format!("Runtime error: array index {} out of bounds (len {})", idx, len));
 }

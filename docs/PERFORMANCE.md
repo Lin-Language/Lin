@@ -463,7 +463,18 @@ most three sites, is inlined with them. nbody's pair loops written with `range.f
 **Scan loops.** A flat scalar array read is emitted with its data-pointer load *before* the bounds check
 (`flat_array_get`/`flat_array_set`), so the load sits in a block every iteration runs and LICM hoists it whenever
 nothing in the loop can write a header field (a push, any call) and the array is the same loaded value. The header is
-always a live array, so the early load cannot fault; a loop that pushes or reassigns keeps reloading, as before. A
+always a live array, so the early load cannot fault; a loop that pushes or reassigns keeps reloading, as before.
+
+**Vectorised element loops.** The vectoriser needs the data pointer hoisted before it runs, or the addresses have no
+fixed base: it emits scatters and gathers, or nothing. Two things get in the way. InstCombine sinks a load whose uses are
+all behind the bounds check, so the cold `lin_flat_array_oob_at` call takes the data pointer as a second use
+(`llvm.assume` in every access made nbody 3.5% slower, `llvm.fake.use` stops the vectoriser). And a second list's
+loads are behind the first list's check, so at the first flat index of a block the headers of the other lists it indexes
+are read early and held with `llvm.assume` (`read_later_array_headers`). 81,920 `Int32` elements, 20,000 times: fill
+393 -> 29 ms, `d[i] = s[i]` 487 -> 46 ms, `d[i] = d[i] + s[i]` 491 -> 47 ms (AVX2: 351 -> 29, 500 -> 47, 493 -> 55).
+The loops must have `Int32[]`-like operands and nothing that calls; record lists are not covered.
+
+A
 small (at most 40 IR instructions) self-tail-recursive function made only of arithmetic, comparisons, global reads and
 flat scalar array reads (no call, store or allocation, so nothing in it can change an array) gets
 `llvm.loop.unroll.count 4` on its back edge, since LLVM unrolls no runtime-trip loop on this target by default. The
