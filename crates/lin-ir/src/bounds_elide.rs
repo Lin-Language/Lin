@@ -271,10 +271,13 @@ fn collect_alloc_wrapper_fns(module: &LinModule, confined: &Confined) -> HashSet
             }
         }
 
-        // Check that alloc_dst is the return value in at least one Return terminator.
-        let returned = func.blocks.iter().any(|b| {
-            matches!(&b.terminator, Terminator::Return(Some(ret)) if *ret == alloc_dst)
+        // Every way out of the function must hand back that allocation.
+        let mut exits = func.blocks.iter().filter_map(|b| match &b.terminator {
+            Terminator::Return(ret) => Some(*ret == Some(alloc_dst)),
+            Terminator::TailCall { .. } => Some(false),
+            _ => None,
         });
+        let returned = exits.next() == Some(true) && exits.all(|same| same);
         if returned && !loose_temps(func, &HashSet::new(), &confined.params, &arity, false).0.contains(&alloc_dst) {
             wrappers.insert(func.id);
         }
