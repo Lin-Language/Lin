@@ -15173,3 +15173,35 @@ print(h)
 "#);
     assert_eq!(out, vec!["5", r#"{"p": {"n": 5}}"#, r#"{"p": {"x": "z", "n": 5}}"#]);
 }
+
+/// A local function that captures calls itself directly from the adapter that fills a default, with
+/// its env as the first argument: a write to the default record must be seen (#1305).
+#[test]
+fn test_writing_a_record_default_of_a_capturing_local_function() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  val base: Int32 = 8
+  var step: Int32 = 100
+  val body = (a: Int32, p: { "k": Int32 } = { "k": 3 }): Int32 =>
+    p["k"] = p["k"] + base
+    return p["k"]
+  val other = (a: Int32, b: Int32 = base, p: { "k": Int32 } = { "k": 5 }): Int32 =>
+    p["k"] = p["k"] + b
+    return p["k"]
+  val count = (n: Int32, p: { "n": Int32 } = { "n": 0 }): Int32 =>
+    p["n"] = p["n"] + step
+    return if n == 0 then p["n"] else count(n - 1, p) + 0
+  print(body(1))
+  print(body(1))
+  print(other(1))
+  print(count(2))
+  val g = body
+  print(g(1))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["11", "11", "13", "300", "11"]);
+}
