@@ -2545,7 +2545,13 @@ val s = suite("std/array", [
   ),
 
   test("removeAt closes the gap and counts a negative index from the end", () =>
-    val xs: Int32[] = [1, 2, 3, 4, 5]
+    val xs: Int32[] = [
+      1,
+      2,
+      3,
+      4,
+      5
+    ]
     val middle = xs.removeAt(2)
     val front = xs.removeAt(0)
     val back = xs.removeAt(-2)
