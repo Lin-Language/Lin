@@ -352,6 +352,18 @@ impl TypeEnv {
         self.lookup(name).is_some_and(|info| !info.overloads.is_empty())
     }
 
+    /// Whether this module defines `name` as a function more than once; an import of the name adds
+    /// to the set a call chooses from, but defines nothing here.
+    pub fn has_local_overloads(&self, name: &str) -> bool {
+        self.lookup(name).is_some_and(|info| {
+            std::iter::once(info.def_span)
+                .chain(info.overloads.iter().map(|o| o.def_span))
+                .filter(Option::is_some)
+                .count()
+                > 1
+        })
+    }
+
     /// All function overloads bound to `name` in the nearest scope that defines it, as
     /// `(slot, function_type)` pairs (primary first, then alternates in definition order).
     /// Returns an empty vec when `name` is unbound.

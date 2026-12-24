@@ -65,6 +65,9 @@ pub enum ExactKind {
     ViewClobbered,
     /// A `var` cell pointer is retained, released, cloned or produced as if it were a value.
     CellAsValue,
+    /// A box that codegen keeps in the frame gets a second name the stack decision does not track,
+    /// so it may be released or kept as if it were on the heap.
+    StackBoxAliased,
 }
 
 impl ExactKind {
@@ -77,6 +80,7 @@ impl ExactKind {
             ExactKind::PathDependent => "exact-path-dependent",
             ExactKind::ViewClobbered => "exact-view-clobbered",
             ExactKind::CellAsValue => "exact-cell-as-value",
+            ExactKind::StackBoxAliased => "exact-stack-box-aliased",
         }
     }
 }
@@ -162,8 +166,35 @@ pub fn verify_module_with_coverage(module: &LinModule) -> (Vec<ExactViolation>, 
     for func in &module.functions {
         verify_fn(func, &writes, &stores, &mut out, &mut cov);
         verify_cells(func, &mut out);
+        verify_stack_boxes(func, &mut out);
     }
     (out, cov)
+}
+
+/// The counting model treats every box as a heap box, but codegen keeps those of
+/// [`crate::elem_scratch`] in the frame. A conversion that hands one on unchanged must be part of that
+/// decision.
+fn verify_stack_boxes(func: &LinFunction, out: &mut Vec<ExactViolation>) {
+    let mut boxes = crate::elem_scratch::join_scratch_temps(func);
+    boxes.extend(crate::elem_scratch::elem_scratch_temps(func));
+    if boxes.is_empty() {
+        return;
+    }
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            let Instruction::Coerce { dst, src, to_ty, .. } = instr else { continue };
+            let boxed = matches!(to_ty, Type::Union(_) | Type::TypeVar(_) | Type::Named(_));
+            if boxes.contains(src) && !boxes.contains(dst) && boxed {
+                out.push(ExactViolation {
+                    func: fname(func),
+                    block: block.id.0,
+                    temp: *dst,
+                    kind: ExactKind::StackBoxAliased,
+                    detail: format!("t{} is the stack box t{} under another name", dst.0, src.0),
+                });
+            }
+        }
+    }
 }
 
 /// A `var` cell is a handle to shared storage, not a value of its content type: nothing may take or drop
@@ -672,6 +703,7 @@ struct Cx<'a> {
     view_mates: HashMap<Temp, Vec<Temp>>,
     /// Class representatives of containers this function allocated that never leave it.
     local_containers: HashSet<Temp>,
+    facts: crate::rc_insert::Facts<'a>,
     cls: std::cell::RefCell<Classes>,
     live: Liveness,
     /// Liveness with each phi kept as a bare definition of its result (its operands are uses on their own edges):
@@ -829,6 +861,7 @@ fn verify_fn_with(
         slot_views,
         view_mates,
         local_containers,
+        facts: crate::rc_insert::Facts::new(func),
         cls: std::cell::RefCell::new(cls0),
         released_merges,
         // Liveness with the phis removed: a phi operand is a use on its own edge, not in the merge
@@ -1661,7 +1694,7 @@ fn stores_into_view_only(cx: &Cx, v: Temp, instr: &Instruction) -> bool {
 /// intrinsic that only borrows plain data, change nothing.
 fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
     let func = cx.func;
-    if crate::rc_insert::immutable_pinned(func, cx.writes, c) {
+    if crate::rc_insert::immutable_pinned(&cx.facts, cx.writes, c) {
         return false;
     }
     let rc = cx.rep(c);
@@ -1933,7 +1966,8 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 // `{key}_{name}__valref` returns a BORROWED reference to an entry-module global (#298).
                 let borrowed_ret = matches!(callee, CallTarget::Named(n) if crate::lower::is_borrowed_val_wrapper(n));
                 if !borrowed_ret && is_tracked_ty(ret_ty) && is_tracked_temp(func, *dst) {
-                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                    let view = matches!(callee, CallTarget::Named(n) if crate::lower::is_map_str_borrow(n));
+                    define(cx, &mut st, *dst, if view { Acct::View(0) } else { Acct::Held(1) }, block, sink);
                 }
             }
             Instruction::CallIntrinsic { dst, intrinsic, args, ret_ty } => {

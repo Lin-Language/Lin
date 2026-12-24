@@ -220,7 +220,7 @@ impl<'ctx> Codegen<'ctx> {
         unboxed
     }
 
-    /// Convert a BORROWED map-slot `TaggedVal*` (from `lin_map_get_int` / `lin_map_get_tagged_key`,
+    /// Convert a BORROWED map-slot `TaggedVal*` (from `lin_map_get_int_into` / `lin_map_get_tagged_key_into`,
     /// null on a miss) into the static `result_ty` representation. Mirrors the String-key path's
     /// post-lookup handling so int-keyed and string-keyed maps agree for every value representation
     /// (packed sealed array, bare sealed record, nullable sealed record, union, scalar).
@@ -380,7 +380,7 @@ impl<'ctx> Codegen<'ctx> {
             } else {
                 key
             };
-            let got = self.builder.call(self.rt.map_get, &[obj_box.into(), key_raw.into()], "sumnode_idx_get").try_as_basic_value().unwrap_basic();
+            let got = self.emit_map_get(obj_box, key_raw, "sumnode_idx_get").try_as_basic_value().unwrap_basic();
             let cloned = if got.is_pointer_value() {
                 let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
                 self.builder.call(clone_fn, &[got.into()], "sumnode_idx_clone").try_as_basic_value().unwrap_basic()
@@ -489,7 +489,7 @@ impl<'ctx> Codegen<'ctx> {
             let omrg = self.context.append_basic_block(llvm_fn, "ir_idx_omrg");
             self.builder.conditional_branch(is_map, mget_b, chk_rec_b);
             self.builder.position_at_end(mget_b);
-            let mget_borrowed = self.builder.call(self.rt.map_get, &[container.into(), key_raw.into()], "ir_idx_msget").try_as_basic_value().unwrap_basic();
+            let mget_borrowed = self.emit_map_get(container, key_raw, "ir_idx_msget").try_as_basic_value().unwrap_basic();
             // Normalise to OWNED (+1) so all arms agree (null stays null).
             let clone_fn = self.get_or_declare_fn("lin_tagged_clone", ptr_ty.fn_type(&[ptr_ty.into()], false));
             let mget = self.builder.call(clone_fn, &[mget_borrowed.into()], "ir_idx_msclone").try_as_basic_value().unwrap_basic();
@@ -519,7 +519,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         // Union/nullable wrapper around a typed int-keyed map: when `obj_ty` is a union (e.g.
         // `{ UInt8: V } | Null`) AND the union contains a Map variant whose key is an integer type,
-        // AND the access key is a concrete numeric value — dispatch through `lin_map_get_int`.
+        // AND the access key is a concrete numeric value — dispatch through `lin_map_get_int_into`.
         //
         // Without this guard, the `is_array_access` check below fires (because `key_ty.is_numeric()`
         // is true) and calls `lin_array_get_tagged` on the unboxed LinMap* — treating the map as an
@@ -543,7 +543,7 @@ impl<'ctx> Codegen<'ctx> {
                 _ => None,
             };
             if int_map_variant.is_some() && obj_could_be_array {
-                // The receiver may be an ARRAY or a map at runtime: `lin_map_get_int` would read an
+                // The receiver may be an ARRAY or a map at runtime: `lin_map_get_int_into` would read an
                 // array as a map. Dispatch on the runtime tag; returns an OWNED +1 box
                 // (`index_result_convention` reports `Own` for this shape).
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
@@ -552,7 +552,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             if int_map_variant.is_some() {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
-                // lin_map_get_int returns a BORROWED interior `*const TaggedVal`.
+                // lin_map_get_int_into returns a BORROWED interior `*const TaggedVal`.
                 let tagged = self.emit_map_get_int(container, i64_key, "ir_nmget_int").try_as_basic_value().unwrap_basic();
                 if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
                     let fields = fields.clone();
@@ -583,24 +583,25 @@ impl<'ctx> Codegen<'ctx> {
         }
         // Typed index-signature map `{ String: T }` (ADR-026): `m[k]` is an O(1) hashed lookup.
         // The key is a String (raw LinString*, or unbox an AnyVal/union-boxed key); the result is
-        // `T | Null` — `lin_map_get` returns null for a missing key, which `unbox_tagged_val_to_type`
+        // `T | Null` — `lin_map_get_into` returns null for a missing key, which `unbox_tagged_val_to_type`
         // maps to the language Null.
         if let Type::Map { key: map_key_ty, value: map_elem, .. } = obj_ty {
             let _ = map_elem;
             // GENERIC-keyed map `{ K: V }` read in a type-erased (boxed) generic body (ADR-026):
             // the key's static type is a TypeVar, so whether the map is String- or Int-keyed is
-            // only known at runtime. Dispatch on the boxed key's tag (`lin_map_get_tagged_key`)
+            // only known at runtime. Dispatch on the boxed key's tag (`lin_map_get_tagged_key_into`)
             // rather than assuming a String key, which would read an int key box as a LinString.
             let generic_key = matches!(map_key_ty.as_ref(), Type::TypeVar(_))
                 && !key_ty.is_string_ish()
                 && key.is_pointer_value();
             if generic_key {
-                let f = self.get_or_declare_fn("lin_map_get_tagged_key",
-                    ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                let tagged = self.builder.call(f, &[container.into(), key.into()], "ir_mget_gk").try_as_basic_value().unwrap_basic();
+                let f = self.get_or_declare_fn("lin_map_get_tagged_key_into",
+                    ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+                let out = self.map_get_out("ir_mget_gk");
+                let tagged = self.builder.call(f, &[container.into(), key.into(), out.into()], "ir_mget_gk").try_as_basic_value().unwrap_basic();
                 return self.map_slot_to_result(tagged, result_ty);
             }
-            // Int-keyed map: coerce the key to i64 and call lin_map_get_int.
+            // Int-keyed map: coerce the key to i64 and call lin_map_get_int_into.
             if map_key_ty.is_int_map_key() {
                 let i64_key = self.int_map_key_to_i64(key, key_ty);
                 let tagged = self.emit_map_get_int(container, i64_key, "ir_mget_int").try_as_basic_value().unwrap_basic();
@@ -626,13 +627,13 @@ impl<'ctx> Codegen<'ctx> {
             // by `emit_map_set`'s `compile_ir_box_keep_packed`). Unbox it as a packed pointer + retain
             // (`compile_ir_unbox_keep_packed`) — a fresh +1 owner matching what the old materialize path
             // produced (so the projection's scheduled Release balances). Zero copy: the inner buffer
-            // never materializes. `lin_map_get` returns a BORROWED interior TaggedVal*, so the retain on
+            // never materializes. `lin_map_get_into` returns a BORROWED interior TaggedVal*, so the retain on
             // the unboxed payload is what gives the result its own reference. A packed sealed value can
             // ONLY have been stored via that keep-packed store into a real `LinMap`, so the container is
             // guaranteed TAG_MAP here — the direct `map_get` is sound. (These helpers are called
             // directly; the never-emitted `Box/UnboxKeepPacked` IR opcodes were removed.)
             if Self::sealed_array_elem(result_ty).is_some() {
-                let tagged = self.builder.call(self.rt.map_get, &[container.into(), key_str.into()], "ir_mget").try_as_basic_value().unwrap_basic();
+                let tagged = self.emit_map_get(container, key_str, "ir_mget").try_as_basic_value().unwrap_basic();
                 return self.compile_ir_unbox_keep_packed(tagged, /*arr=*/true);
             }
             // Bare sealed-record result (a NARROWED `m[k]` read — index-place narrowing can give the
@@ -643,17 +644,17 @@ impl<'ctx> Codegen<'ctx> {
             // projection's scheduled Release balances identically.
             if let Some(fields) = Self::sealed_fields(result_ty) {
                 let fields = fields.clone();
-                let tagged = self.builder.call(self.rt.map_get, &[container.into(), key_str.into()], "ir_mget").try_as_basic_value().unwrap_basic();
+                let tagged = self.emit_map_get(container, key_str, "ir_mget").try_as_basic_value().unwrap_basic();
                 return self.sealed_project_from(tagged, &Type::TypeVar(u32::MAX), &fields);
             }
             // Stage 3 NullableRecord: `T | Null` result where T is a sealed record. The slot holds
             // a MATERIALIZED TAG_MAP (see `emit_map_set` — bare records materialize before store).
-            // `lin_map_get` returns a borrowed TaggedVal*(TAG_MAP) for a hit, or null for a miss.
+            // `lin_map_get_into` returns a borrowed TaggedVal*(TAG_MAP) for a hit, or null for a miss.
             // Project the hit into a fresh +1 sealed struct; return null ptr for a miss.
             // NullableRecord repr = raw `*T` (non-null) or null — no TaggedVal wrapper.
             if let Some(fields) = Self::nullable_sealed_record_type(result_ty) {
                 let fields = fields.clone();
-                let tagged = self.builder.call(self.rt.map_get, &[container.into(), key_str.into()], "ir_mget_nr").try_as_basic_value().unwrap_basic();
+                let tagged = self.emit_map_get(container, key_str, "ir_mget_nr").try_as_basic_value().unwrap_basic();
                 return self.nullable_record_from_borrowed_tagged(tagged, &fields);
             }
             // GENERAL read. `container` is a RAW pointer (the `{ String: T }` ABI passes the unboxed
@@ -661,7 +662,7 @@ impl<'ctx> Codegen<'ctx> {
             // AnyVal→Map coercion boundary (`compile_ir_coerce`) having already materialized any
             // object-shaped source into a real `LinMap`, so a `Type::Map` value is always a `LinMap`
             // at runtime. Inline the first-probe hit path (cached hash_word + slot check); fall back to the
-            // runtime `lin_map_get` for misses, collisions, and unusual value_kind states.
+            // runtime `lin_map_get_into` for misses, collisions, and unusual value_kind states.
             let tagged = self.inline_map_get_str(container, key_str, "ir_mget");
             // A sum value is stored as its node (`TAG_SUMNODE`); the consumer of the borrowed box for
             // an `S | Null` result dispatches on the tag.
@@ -674,7 +675,7 @@ impl<'ctx> Codegen<'ctx> {
         // Union/`T|Null` container with a typed Map member that has integer keys:
         // `outer["key"][int_key]` where `outer["key"]` evaluates to `{ K: V } | Null`.
         // The `container` has already been unboxed from the TaggedVal* wrapper to a raw
-        // LinMap* by the `is_union_type` check above. Route to `lin_map_get_int` rather
+        // LinMap* by the `is_union_type` check above. Route to `lin_map_get_int_into` rather
         // than the array path below (which would read off a LinArray, not a LinMap).
         // This fires BEFORE the `is_array_access` test that would otherwise capture the
         // numeric key and mis-route it to `emit_array_get`.
@@ -968,7 +969,7 @@ impl<'ctx> Codegen<'ctx> {
         // packed bytes and crashes the runtime. The literal-key case is fused upstream (IR
         // lowering → constant-offset FieldGet / Null const); only a runtime key reaches here.
         // Materialize the sealed record to a fresh `LinMap` (its EXACTLY-declared fields — extras
-        // already stripped) and do the normal dynamic `lin_map_get`, which returns the matching
+        // already stripped) and do the normal dynamic `lin_map_get_into`, which returns the matching
         // value or Null for an absent key (safe-access §6.1). Clone the (borrowed, interior) result
         // into a fresh owned box and release the temporary map before returning, so nothing
         // dangles once the materialized map is freed.
@@ -1143,7 +1144,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.string_release, &[ks.into()], "");
             return got;
         }
-        // Object key access. lin_map_get expects a raw *LinString key; unbox a boxed key.
+        // Object key access. lin_map_get_into expects a raw *LinString key; unbox a boxed key.
         let key_str = if key_ty.is_string_ish() {
             key
         } else if Self::is_union_type(key_ty) && key.is_pointer_value() {
@@ -1154,13 +1155,13 @@ impl<'ctx> Codegen<'ctx> {
         // When the object is statically AnyVal/union, its runtime value may NOT be an object
         // (e.g. `results["type"]` where results is actually an array). Guard the lookup with
         // a tag check — dispatch on TAG_MAP/TAG_RECORD; otherwise return Null. Without this,
-        // lin_map_get would read a LinArray*/scalar as a LinMap* and crash. Mirrors the
+        // lin_map_get_into would read a LinArray*/scalar as a LinMap* and crash. Mirrors the
         // AST compile_index string-key-on-AnyVal path.
         if Self::is_union_type(obj_ty) {
             // A `{ String: T } | Null` index (e.g. the inner read of a NESTED typed map
             // `outer[a][b]`, where `outer[a]` is `{ String: T } | Null` and is NOT spellable as
             // an `is`-pattern to narrow, ADR-026 §5.1.1) runs through this union path. Its runtime
-            // value is a TAG_MAP, so dispatch on the tag: TAG_MAP → `lin_map_get` (O(1) hashed),
+            // value is a TAG_MAP, so dispatch on the tag: TAG_MAP → `lin_map_get_into` (O(1) hashed),
             // TAG_RECORD → `lin_record_get_field` (descriptor-driven field read, Stage 6a),
             // otherwise Null.
             //
@@ -1378,7 +1379,7 @@ impl<'ctx> Codegen<'ctx> {
             // dynamic consumer tag-dispatches on it, so wrapping the still-packed pointer is sound.
             // A bare packed sealed RECORD is NOT a `LinMap`: wrapping it in TAG_RECORD type-
             // confuses every boxed read-back (`m[k]` is `T | Null`, a union — the general read path
-            // hands the payload to `lin_map_get`, which reads sealed bytes as a LinMap header:
+            // hands the payload to `lin_map_get_into`, which reads sealed bytes as a LinMap header:
             // the index-cap underflow crash / silent corruption). Bare records fall through to the
             // GENERAL path below: `box_value` MATERIALIZES the sealed struct to a fresh boxed
             // `LinMap` (`sealed_materialize_to_map`), the slot owns the fresh box, and the
@@ -1595,10 +1596,8 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(slow_b);
         let got = match key {
-            UpsertKey::Bytes(data_ptr, key_len) => self.builder.call(
-                self.rt.map_get_bytes, &[map_ptr.into(), data_ptr.into(), key_len.into()], "gs_plain_get"),
-            UpsertKey::Str(key_ptr) => self.builder.call(
-                self.rt.map_get, &[map_ptr.into(), key_ptr.into()], "gs_plain_get"),
+            UpsertKey::Bytes(data_ptr, key_len) => self.emit_map_get_bytes(map_ptr, data_ptr, key_len, "gs_plain_get"),
+            UpsertKey::Str(key_ptr) => self.emit_map_get(map_ptr, key_ptr, "gs_plain_get"),
             UpsertKey::Int(key_i64) => self.emit_map_get_int(map_ptr, key_i64, "gs_plain_get"),
         }.try_as_basic_value().unwrap_basic().into_pointer_value();
         let got_i = self.builder.ptr_to_int(got, i64_ty, "gs_got_i");
@@ -1876,7 +1875,7 @@ impl<'ctx> Codegen<'ctx> {
             // slot's TaggedVal, no heap box) and a narrower source value is widened to `V`.
             Type::Map { key: map_key_ty, value: elem, .. } => {
                 // GENERIC-keyed map in a type-erased generic body (ADR-026): dispatch on the boxed
-                // key's runtime tag (the set twin of the `lin_map_get_tagged_key` read).
+                // key's runtime tag (the set twin of the `lin_map_get_tagged_key_into` read).
                 if matches!(map_key_ty.as_ref(), Type::TypeVar(_))
                     && !key_ty.is_string_ish()
                     && obj.is_pointer_value()
@@ -2531,7 +2530,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Load `field` from a sealed record at its constant byte offset — THE win: a single typed load,
-    /// no `lin_map_get` call / hash lookup / unbox. `obj` is the struct ptr. For a HEAP field the
+    /// no `lin_map_get_into` call / hash lookup / unbox. `obj` is the struct ptr. For a HEAP field the
     /// loaded value is the BORROWED heap pointer (the struct owns it); the IR `FieldGet`/`Index`
     /// lowering emits the owning `Retain` separately (same contract as a boxed-object field read).
     ///
@@ -2564,7 +2563,7 @@ impl<'ctx> Codegen<'ctx> {
         self.verify_layout("lin_verify_record_layout", base, fields);
         let fld_ty = fields.get(field).cloned().unwrap_or(Type::Null);
         // Stage 7 / D2: a TAGGED slot is a 16-byte inline `TaggedVal`, so its address IS a borrowed
-        // `TaggedVal*` — exactly what a `lin_map_get` of the same field used to return. A boxed
+        // `TaggedVal*` — exactly what a `lin_map_get_into` of the same field used to return. A boxed
         // (union) result is that pointer; any other result is read out of it the way the map path did
         // (`map_slot_to_result`: unbox, or project into the packed form the type implies).
         if Self::field_slot(&fld_ty).is_tagged() {
@@ -2937,7 +2936,7 @@ impl<'ctx> Codegen<'ctx> {
     /// heap `LinMap` (the boxed `Token[]` representation — a record with heap fields, NOT a packed
     /// sealed-scalar array). Reads the BORROWED element box via `lin_array_get` (a `*TaggedVal*`
     /// interior pointer — no fresh box alloc, no element release), unboxes to the raw `LinMap*`,
-    /// does the SINGLE `lin_map_get` for `field`, then unboxes/coerces to `result_ty`. The
+    /// does the SINGLE `lin_map_get_into` for `field`, then unboxes/coerces to `result_ty`. The
     /// returned value is BORROWED interior storage; the lowerer's `BoxedArrayFieldGet` registers `dst`
     /// owned and emits the `Retain` for an RC `result_ty`, matching the materialize-then-read path
     /// this replaces. This skips the generic `arr[i]` sealed PROJECTION (alloc + read every field +
@@ -2995,7 +2994,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(is_map_tag, map_bb, chk_rec_bb);
         // TAG_MAP branch: use map_get (borrowed interior box), unbox to the field type.
         self.builder.position_at_end(map_bb);
-        let map_tagged = self.builder.call(self.rt.map_get, &[inner_obj.into(), key_str.into()], "bafg_mget")
+        let map_tagged = self.emit_map_get(inner_obj, key_str, "bafg_mget")
             .try_as_basic_value().unwrap_basic();
         let map_val = self.bafg_unbox_null_safe(map_tagged, result_ty);
         let map_pred = self.builder.get_insert_block().unwrap();
@@ -3114,7 +3113,7 @@ impl<'ctx> Codegen<'ctx> {
             // A sealed record has EXACTLY its declared fields. A field NOT in the shape is
             // statically absent — `sealed_field_layout` would assert on it (compiler panic). Follow
             // the safe-access rule (§6.1: missing object key → Null), mirroring the boxed
-            // `lin_map_get` missing-key → Null path: produce the Null result for `result_ty`.
+            // `lin_map_get_into` missing-key → Null path: produce the Null result for `result_ty`.
             // (The IR lowerer already routes a statically-absent literal key to a Null const; this is
             // the codegen-side safety net for any other FieldGet that reaches here, e.g. destructure.)
             if !fields.contains_key(field) {
@@ -3134,7 +3133,7 @@ impl<'ctx> Codegen<'ctx> {
         if obj.is_pointer_value() {
             // An AnyVal/union object arrives as a boxed TaggedVal* whose runtime value may be a
             // TAG_MAP or TAG_RECORD (e.g. a sealed record laundered through AnyVal, then read by a
-            // `match has { "type": ... }` discriminant FieldGet). A blind `lin_map_get` on the
+            // `match has { "type": ... }` discriminant FieldGet). A blind `lin_map_get_into` on the
             // unboxed pointer treats a sealed struct as a LinMap and crashes (`find_slot_string`
             // on garbage). Delegate to the Index path, which tag-dispatches map/record exactly like
             // `obj[field]` does. The packed-struct / sumnode / nullable-record reprs were already
@@ -3176,7 +3175,7 @@ impl<'ctx> Codegen<'ctx> {
             let key_str = self.compile_string_lit(field).into_pointer_value();
             // Stage 6b Phase 2: concrete (non-union) open-object container is a LinMap*; use map_get.
             let container = obj;
-            let tagged = self.builder.call(self.rt.map_get, &[container.into(), key_str.into()], "ir_fget_m").try_as_basic_value().unwrap_basic();
+            let tagged = self.emit_map_get(container, key_str, "ir_fget_m").try_as_basic_value().unwrap_basic();
             // No string_release: `compile_string_lit` returns an interned, immortal
             // LinString (refcount == IMMORTAL_RC), so the release is a runtime no-op
             // — but still an emitted call, hit on every typed field read. Drop it.
@@ -3258,23 +3257,56 @@ impl<'ctx> Codegen<'ctx> {
     /// Call `lin_map_get_int_into` with an entry-block stack slot for the rebuilt homogeneous
     /// value. Returns the BORROWED `*const TaggedVal` (null when absent); the slot is reused each time
     /// this site runs.
+    /// The slot a lookup rebuilds the value of a one-kind map into: one per call site.
+    fn map_get_out(&mut self, label: &str) -> inkwell::values::PointerValue<'ctx> {
+        let tv_ty = self.context.struct_type(
+            &[self.context.i8_type().array_type(8).into(), self.context.i64_type().into()], false);
+        self.entry_block_alloca(tv_ty, &format!("{label}_out"))
+    }
+
+    fn emit_map_get_bytes(
+        &mut self,
+        container: impl inkwell::values::BasicValue<'ctx>,
+        data_ptr: impl inkwell::values::BasicValue<'ctx>,
+        key_len: inkwell::values::IntValue<'ctx>,
+        label: &str,
+    ) -> inkwell::values::CallSiteValue<'ctx> {
+        let out = self.map_get_out(label);
+        let args = [
+            container.as_basic_value_enum().into(),
+            data_ptr.as_basic_value_enum().into(),
+            key_len.into(),
+            out.into(),
+        ];
+        self.builder.call(self.rt.map_get_bytes_into, &args, label)
+    }
+
+    pub(crate) fn emit_map_get(
+        &mut self,
+        container: impl inkwell::values::BasicValue<'ctx>,
+        key: impl inkwell::values::BasicValue<'ctx>,
+        label: &str,
+    ) -> inkwell::values::CallSiteValue<'ctx> {
+        let out = self.map_get_out(label);
+        let args = [container.as_basic_value_enum().into(), key.as_basic_value_enum().into(), out.into()];
+        self.builder.call(self.rt.map_get_into, &args, label)
+    }
+
     fn emit_map_get_int(
         &mut self,
         container: BasicValueEnum<'ctx>,
         i64_key: impl inkwell::values::BasicValue<'ctx>,
         label: &str,
     ) -> inkwell::values::CallSiteValue<'ctx> {
-        let tv_ty = self.context.struct_type(
-            &[self.context.i8_type().array_type(8).into(), self.context.i64_type().into()], false);
-        let out = self.entry_block_alloca(tv_ty, &format!("{label}_out"));
+        let out = self.map_get_out(label);
         self.builder.call(self.rt.map_get_int_into, &[container.into(), i64_key.as_basic_value_enum().into(), out.into()], label)
     }
 
-    /// Inline the FAST (hit) path of `lin_map_get` for string-keyed maps.
+    /// Inline the FAST (hit) path of `lin_map_get_into` for string-keyed maps.
     ///
     /// Emits: the cached `lin_common::hash::hash_word` of `key_str` → probe the FIRST slot → on exact hit return the
     /// borrowed interior `*const TaggedVal`; on miss (hash==0) return null; on any other
-    /// case (collision, unknown value_kind) fall back to the real `lin_map_get` call.
+    /// case (collision, unknown value_kind) fall back to the real `lin_map_get_into` call.
     ///
     /// Exactly mirrors the runtime semantics:
     ///   - Empty slot marker: `slot_hash == 0`
@@ -3284,7 +3316,7 @@ impl<'ctx> Codegen<'ctx> {
     ///     for homogeneous an entry-block-alloca `TaggedVal` built from `(value_kind_u8, payload)`.
     ///
     /// Only string-keyed maps (`key_kind == 0`) are inlined. Int-keyed maps are already direct
-    /// calls to `lin_map_get_int` and are not the hot bucket. The fallback call preserves
+    /// calls to `lin_map_get_int_into` and are not the hot bucket. The fallback call preserves
     /// correctness for all other cases (collision, probe wrap-around, uninitialized map, etc.)
     /// so this is purely an optimistic fast path with no semantic risk.
     ///
@@ -3338,7 +3370,7 @@ impl<'ctx> Codegen<'ctx> {
         // key_kind @ offset 12: only STRING-keyed maps (`KEY_KIND_STRING == 0`) are probed inline. An
         // int-keyed map (SwissTable or the flat DENSE layout, whose `ctrl` is a presence BITMAP of
         // `cap/8` bytes, not `cap` control bytes) probed with a string key's hash reads `ctrl` out of
-        // bounds (#256) — defer to the runtime `lin_map_get`, which handles every key kind.
+        // bounds (#256) — defer to the runtime `lin_map_get_into`, which handles every key kind.
         let kk_p = unsafe { self.builder.gep(i8_ty, map_ptr_v, &[i64_ty.const_int(12, false)], &format!("{label}_kk_p")) };
         let kk_v = self.builder.load(i32_ty, kk_p, &format!("{label}_kk")).into_int_value();
         let not_str_keyed = self.builder.int_compare(IntPredicate::NE, kk_v, i32_ty.const_zero(), &format!("{label}_notstr"));
@@ -3382,7 +3414,7 @@ impl<'ctx> Codegen<'ctx> {
         // LinString (STR-KEY layout): refcount@0, len@4, hash@8, data@16.
         // Load the precomputed `hash_word` directly from key.hash (offset 8).
         // If the hash field is zero (uncached heap string not yet probed), fall back to the
-        // runtime lin_map_get call which will compute+cache the hash via hash_string_key.
+        // runtime lin_map_get_into call which will compute+cache the hash via hash_string_key.
         // All compile-time string literals (rodata globals emitted by compile_string_lit) have
         // their hash baked in at codegen time, so this fast path fires for all literal keys.
         let key_hash_p = unsafe { self.builder.gep(i8_ty, key_ptr_v, &[i64_ty.const_int(8, false)], &format!("{label}_khash_p")) };
@@ -3547,7 +3579,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.unconditional_branch(fallback_b);
         }
         self.builder.position_at_end(fallback_b);
-        let rt_result = self.builder.call(self.rt.map_get, &[map_ptr.into(), key_ptr.into()], &format!("{label}_fbget"))
+        let rt_result = self.emit_map_get(map_ptr, key_ptr, &format!("{label}_fbget"))
             .try_as_basic_value().unwrap_basic();
         self.builder.unconditional_branch(merge_b);
         let fallback_exit = self.builder.get_insert_block().unwrap();
@@ -3563,7 +3595,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// Substring-key fusion: look up a string-keyed map by RAW BYTES (data_ptr + key_len)
-    /// via `lin_map_get_bytes`, avoiding the heap allocation of a temporary `LinString`.
+    /// via `lin_map_get_bytes_into`, avoiding the heap allocation of a temporary `LinString`.
     /// Called when the key temp was proven to only escape as a map key (substr_map_fuse pass).
     /// Returns the borrowed `TaggedVal*` result (null on miss), same contract as `compile_ir_index`.
     pub(crate) fn emit_map_get_bytes_fused(
@@ -3580,11 +3612,7 @@ impl<'ctx> Codegen<'ctx> {
         } else {
             map_v
         };
-        let tagged = self.builder.call(
-            self.rt.map_get_bytes,
-            &[container.into(), data_ptr.into(), key_len.into()],
-            "kf_get",
-        ).try_as_basic_value().unwrap_basic();
+        let tagged = self.emit_map_get_bytes(container, data_ptr, key_len, "kf_get").try_as_basic_value().unwrap_basic();
         if Self::is_union_type(result_ty) {
             tagged
         } else {

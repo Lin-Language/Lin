@@ -311,9 +311,7 @@ unsafe fn takes_stamp(shape: *const Shape) -> bool {
 unsafe fn stamp_fields(shape: &Shape, map: *mut LinMap) {
     for slot in slots_of(shape) {
         if takes_stamp(slot.shape) {
-            let found = crate::map::lin_map_get(map, slot.key as *const LinString);
-            if !found.is_null() {
-                let value = std::ptr::read(found);
+            if let Some(value) = crate::map::map_value(map, slot.key as *const LinString) {
                 stamp_value(slot.shape, &value);
             }
         }
@@ -343,8 +341,8 @@ unsafe fn conform_map_record(shape: &Shape, map: *mut LinMap) -> Conformed {
         return Ok(None);
     }
     for slot in slots_of(shape) {
-        let found = crate::map::lin_map_get(map, slot.key as *const LinString);
-        let value = if found.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { std::ptr::read(found) };
+        let value = crate::map::map_value(map, slot.key as *const LinString)
+            .unwrap_or(TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 });
         conform(slot.shape, &value).map_err(|e| slot_misfit(slot, &value, e))?;
     }
     Ok(None)
@@ -666,6 +664,8 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
             return Ok(None);
         }
     }
+    // First, so that an element made a record here is not a change that copies the list.
+    settle_records(element_shape, arr);
     let mut changes = Vec::new();
     for i in 0..len {
         let value = element(arr, i);
@@ -698,6 +698,43 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
     stamp_elements(element_shape, shape, copy);
     Ok(Some(owned))
 }
+
+/// In a list of a recursive or an optional record, make each map that only the list holds, with exactly the record's
+/// fields, that record. Typed code reads a record out of a map by copying it, so a write through the
+/// list would otherwise reach only the copy.
+unsafe fn settle_records(element: &Shape, arr: *mut LinArray) {
+    // A record type written out inside its own body has no recursive shape, only the record's.
+    let desc = if element.accepts & bits::RECURSIVE != 0 {
+        element.own
+    } else if element.accepts == bits::NULL | bits::OBJECT && element.map.is_null() && element.schema.is_null() {
+        element.record
+    } else {
+        std::ptr::null()
+    };
+    if desc.is_null() || (*arr).elem_tag != 0xFF || !may_repack(arr) {
+        return;
+    }
+    // A list reached again while its own elements are being made is left to the walk already on it.
+    let _met = crate::deep::met_scope();
+    let list = TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: arr as u64 };
+    if crate::deep::meet(&list, desc as usize, SETTLING).is_none() {
+        return;
+    }
+    for i in 0..(*arr).len as i64 {
+        let slot = (*arr).data.add(i as usize) as *mut TaggedVal;
+        if (*slot).tag != TAG_MAP || !becomes_record_unseen(arr, i, desc) {
+            continue;
+        }
+        // A map that cannot be made the record stays as it is.
+        if let Ok(Some(record)) = conform_record(desc, &*slot) {
+            let map = std::ptr::replace(slot, record.take());
+            release_tagged_payload_pub(&map);
+        }
+    }
+}
+
+/// The [`crate::deep::meet`] mode of [`settle_records`], apart from those of the checks.
+const SETTLING: u8 = 16;
 
 fn is_tuple(shape: &Shape) -> bool {
     shape.accepts & bits::TUPLE != 0 && !shape.slots.is_null()
@@ -794,7 +831,7 @@ unsafe fn becomes_record_unseen(arr: *const LinArray, i: i64, desc: *const u8) -
             let mut present = true;
             crate::sealed::record_walk_fields(desc, |name, _, _, _| {
                 fields += 1;
-                present &= !crate::map::lin_map_get(map, crate::sealed::field_name_key(name)).is_null();
+                present &= crate::map::map_value(map, crate::sealed::field_name_key(name)).is_some();
             });
             present && crate::string::rc_peek(&(*map).refcount) == 1 && (*map).read_only & crate::map::MAP_READ_ONLY == 0 && (*map).len == fields
         }
@@ -937,8 +974,7 @@ unsafe fn conform_record(desc: *const u8, value: &TaggedVal) -> Conformed {
             return;
         }
         let key = crate::sealed::field_name_key(name);
-        let found = crate::map::lin_map_get(map, key);
-        let field = if found.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *found };
+        let field = crate::map::map_value(map, key).unwrap_or(TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 });
         match conform_row(desc, name, nkind, nested, &field) {
             Ok(new) => crate::map::lin_map_set(fields, key, new.as_ref().map_or(&field, |n| &n.0)),
             Err(e) => {

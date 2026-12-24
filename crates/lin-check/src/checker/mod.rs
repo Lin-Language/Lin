@@ -30,6 +30,7 @@ mod ops;
 mod alias_written;
 mod any_widening;
 mod seed_join;
+mod stored_copy;
 mod local_mix;
 mod param_use;
 mod pattern;
@@ -1004,6 +1005,7 @@ impl Checker {
             }
             if !self.lenient_json {
                 self.diagnostics.extend(json_float::warnings(&typed_module.statements));
+                self.diagnostics.extend(self.stored_copy_warnings(&typed_module.statements));
             }
             // Append a definition-site entry to `span_type_map` for every function/lambda
             // parameter, using the FINAL zonked type (so a parameter whose type was inferred from
@@ -1214,6 +1216,12 @@ impl Checker {
                 matches!(expanded, Type::Object { .. }).then_some((id, expanded))
             })
             .collect();
+        for (id, expanded) in &records {
+            if Type::register_record_name(id) {
+                let key = format!("{}{}", crate::types::RECORD_NAME_PREFIX, id);
+                self.own_sum_aliases.push((key, expanded.clone()));
+            }
+        }
         let mut changed = true;
         while changed {
             changed = false;

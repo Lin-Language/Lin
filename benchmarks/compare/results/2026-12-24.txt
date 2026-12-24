@@ -1,40 +1,39 @@
-# Lin and Rust, 2026-12-24, master aa4154cd4, RUNS=5, two passes each, lower of the two
-# LANGS=lin, then LANGS=rs, on the same machine with nothing else running (1-minute load 2 to 6)
-# Both languages computed the same RESULT for every workload (checked in a separate LANGS="lin rs" run)
+# Lin 2.1.0 and Rust, 2026-12-24, master 6d84c0a34, RUNS=5, two passes each, lower of the two
+# LANGS=lin, then LANGS=rs, on the same machine with nothing else running (1-minute load 1 to 6)
 # min wall-clock ms: workload, lin, rust
-dijkstra         124      947
-interp           940      831
-parallel         541      542
-recursion         68     1288
-pipeline          42     3667
-records         1630     1618
-nbody            861      919
-knucleotide      753     1225
-binarytrees     1104     1414
-revcomp          666      674
-closures         788      740
-optres           776      749
-bytecode         905      914
-analytics        548      888
-csvparse         940     1192
-hashjoin        1104     1166
-lists            506      563
+dijkstra         125      758
+interp           868      826
+parallel         546      541
+recursion         68     1203
+pipeline          42     3567
+records         1563     1493
+nbody            708      754
+knucleotide      654     1308
+binarytrees      976     1433
+revcomp          667      676
+closures         787      707
+optres           777      749
+bytecode        1034      883
+analytics        545      873
+csvparse         935     1155
+hashjoin        1100     1168
+lists            570      619
 
 # median wall-clock ms (lower of the two passes): workload, lin, rust
-dijkstra         129      958
-interp           968      836
-parallel         555      565
-recursion         68     1390
-pipeline          43     3824
-records         1817     1674
-nbody            869      920
-knucleotide      803     1293
-binarytrees     1117     1453
-revcomp          669      681
-closures         790      744
-optres           778      752
-bytecode         945      917
-analytics        553      903
-csvparse         945     1210
-hashjoin        1127     1209
-lists            510      569
+dijkstra         129      798
+interp           952      834
+parallel         607      549
+recursion         68     1242
+pipeline          43     3578
+records         1704     1701
+nbody            836      913
+knucleotide      768     1338
+binarytrees     1117     1528
+revcomp          668      679
+closures         789      740
+optres           778      750
+bytecode        1144      912
+analytics        549      892
+csvparse         942     1219
+hashjoin        1125     1202
+lists            572      626

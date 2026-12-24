@@ -84,15 +84,22 @@ unsafe fn key_hash(value: &TaggedVal, nans: &mut u64) -> u64 {
         TAG_ARRAY => {
             let list = payload as *const LinArray;
             let len = if list.is_null() { 0 } else { (*list).len as usize };
-            (0..len).fold(mix(6, len as u64), |hash, i| mix(hash, key_hash(&Element::read_element(list, i).value, nans)))
+            crate::deep::walk_into_if(crate::deep::array_nests(list), list as usize, crate::deep::HASH, || {
+                (0..len).fold(mix(6, len as u64), |hash, i| {
+                    mix(hash, key_hash(&Element::read_element(list, i).value, nans))
+                })
+            })
         }
         TAG_MAP | TAG_RECORD | TAG_SUMNODE => {
-            let object = Object::read_entries(value);
-            // A sum, so that the order of the entries does not show.
-            let entries = object.entries.iter().fold(0u64, |sum, (name, value)| {
-                sum.wrapping_add(mix(string_hash_word(name), key_hash(value, nans)))
-            });
-            mix(7, entries)
+            let nests = crate::deep::nests(value.tag, payload as usize);
+            crate::deep::walk_into_if(nests, payload as usize, crate::deep::HASH, || {
+                let object = Object::read_entries(value);
+                // A sum, so that the order of the entries does not show.
+                let entries = object.entries.iter().fold(0u64, |sum, (name, value)| {
+                    sum.wrapping_add(mix(string_hash_word(name), key_hash(value, nans)))
+                });
+                mix(7, entries)
+            })
         }
         tag => mix(8 + tag as u64, payload),
     }

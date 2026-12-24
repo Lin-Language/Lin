@@ -54,8 +54,9 @@ impl Shapes {
     }
 }
 
-/// The entries of `map` as `toJson` names them, in insertion order.
-pub(crate) unsafe fn map_entries<'a>(map: *const LinMap) -> Vec<(Cow<'a, str>, *const TaggedVal)> {
+/// The entries of `map` as `toJson` names them, in insertion order. Each value is a borrowed copy: a
+/// lookup's pointer may be to storage that later lookups reuse.
+pub(crate) unsafe fn map_entries<'a>(map: *const LinMap) -> Vec<(Cow<'a, str>, TaggedVal)> {
     if map.is_null() || (*map).order.is_null() {
         return Vec::new();
     }
@@ -65,11 +66,11 @@ pub(crate) unsafe fn map_entries<'a>(map: *const LinMap) -> Vec<(Cow<'a, str>, *
             let raw = *(*map).order.add(i);
             if is_int {
                 let key = if (*map).key_unsigned != 0 { raw.to_string() } else { (raw as i64).to_string() };
-                (Cow::Owned(key), crate::map::lin_map_get_int(map, raw as i64) as *const TaggedVal)
+                (Cow::Owned(key), crate::map::map_value_int(map, raw as i64).unwrap_unchecked())
             } else {
                 let key = raw as *const LinString;
                 let name = if key.is_null() { "" } else { (*key).as_str() };
-                (Cow::Borrowed(name), crate::map::lin_map_get(map, key) as *const TaggedVal)
+                (Cow::Borrowed(name), crate::map::map_value(map, key).unwrap_unchecked())
             }
         })
         .collect()
@@ -161,7 +162,7 @@ impl Serialize for Json<'_> {
                     entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
                     let mut object = s.serialize_map(Some(entries.len()))?;
                     for (key, value) in &entries {
-                        object.serialize_entry(key.as_ref(), &self.child(Node::Value(*value)))?;
+                        object.serialize_entry(key.as_ref(), &self.child(Node::Value(value)))?;
                     }
                     object.end()
                 }

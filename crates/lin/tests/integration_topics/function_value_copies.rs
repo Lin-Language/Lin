@@ -248,3 +248,20 @@ val keep = (p: N): N => p
         assert!(err.contains("copy"), "{body}\n{err}");
     }
 }
+
+#[test]
+fn a_function_stored_where_a_function_of_a_wider_type_goes_is_converted() {
+    let head = "import { print } from \"std/io\"\ntype E = { \"v\": Int32, \"one\": E | String | Null }\ntype W = { \"v\": Int32 | String, \"one\": W | String | Null }\nval leaf: E = { \"v\": 5, \"one\": null }\nval none: W = { \"v\": 0, \"one\": null }\nval f = (): E => leaf";
+    let binds = [
+        "val h: { \"f\": () => W } = { \"f\": f }\nval w = h[\"f\"]()",
+        "val h: { \"o\": { \"f\": () => W } } = { \"o\": { \"f\": f } }\nval w = h[\"o\"][\"f\"]()",
+        "val h: { \"f\": () => W } = { \"f\": (): E => leaf }\nval w = h[\"f\"]()",
+        "val h: [() => W, Int32] = [f, 1]\nval w = h[0]()",
+        "val h: { String: () => W } = {}\nh[\"a\"] = f\nval g = h[\"a\"]\nval w = if g == null then none else g()",
+        "val g: (() => W) | Null = f\nval w = if g is Null then none else g()",
+    ];
+    for bind in binds {
+        let program = format!("{head}\n{bind}\nw[\"v\"] = \"text\"\nprint(w[\"v\"])\nprint(leaf[\"v\"] + 1)\n");
+        assert_eq!(run(&program), vec!["text", "6"], "{program}");
+    }
+}

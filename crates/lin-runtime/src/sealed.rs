@@ -683,6 +683,9 @@ pub unsafe fn sealed_elem_payload_to_record_box(
     alloc_tagged(TAG_RECORD, sptr as u64) as *mut crate::tagged::TaggedVal
 }
 
+const NO_FIELD: crate::tagged::TaggedVal =
+    crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
+
 /// WRITE-direction inverse of `materialize_named_payload` (PERFORMANCE.md § Representation is determined by the type mechanism (i), the fail-safe
 /// boxed view): pack a keyed `LinObject`'s fields into the HEADER-LESS packed element `slot` of a
 /// 0xFE sealed-record array, via the array's NAMED descriptor.
@@ -714,7 +717,7 @@ pub unsafe fn sealed_elem_payload_to_record_box(
 ///   NKIND_SEALED row (the gate `Type::is_sealed_array_field_packable` admits nullable-record fields;
 ///   a self-recursive row points back at its own descriptor).
 /// Shared implementation: pack one field per descriptor entry using a caller-supplied lookup
-/// function `get_tv(key) -> *const TaggedVal` (borrowed interior pointer or null).
+/// function `get_tv(key) -> TaggedVal`, borrowed, null-tagged when the source has no such key.
 /// A nested record row filled from a `TAG_RECORD` source: SAME layout aliases it (retain, the slot owns a
 /// +1); a different layout (a reordered or wider record) is projected by name into a fresh struct.
 #[inline(never)]
@@ -735,7 +738,7 @@ unsafe fn pack_nested_record(p: *mut u8, tv: *const crate::tagged::TaggedVal, ne
 unsafe fn pack_named_payload_impl(
     slot: *mut u8,
     named_desc: *const u8,
-    get_tv: impl Fn(&'static str) -> *const crate::tagged::TaggedVal,
+    get_tv: impl Fn(&'static str) -> crate::tagged::TaggedVal,
 ) {
     if named_desc.is_null() {
         crate::fault::runtime_fault(
@@ -747,7 +750,7 @@ unsafe fn pack_named_payload_impl(
     for _ in 0..field_count {
         let (offset, nkind, nested, name, next) = read_named_field(named_desc, cur);
         cur = next;
-        pack_named_field(slot.add(offset as usize - SEALED_HEADER), nkind, nested, get_tv(name));
+        pack_named_field(slot.add(offset as usize - SEALED_HEADER), nkind, nested, &get_tv(name));
     }
 }
 
@@ -947,7 +950,7 @@ pub unsafe fn pack_named_payload_from_map(
     named_desc: *const u8,
 ) {
     pack_named_payload_impl(slot, named_desc, |name| {
-        crate::map::lin_map_get(map, field_name_key(name.as_bytes()))
+        crate::map::map_value(map, field_name_key(name.as_bytes())).unwrap_or(NO_FIELD)
     });
 }
 
@@ -1123,7 +1126,7 @@ pub unsafe fn record_from_fields(
             .get(i)
             .filter(|(k, _)| *k == name)
             .or_else(|| fields.iter().find(|(k, _)| *k == name))
-            .map_or(std::ptr::null(), |(_, tv)| tv as *const crate::tagged::TaggedVal)
+            .map_or(NO_FIELD, |(_, tv)| *tv)
     });
     for (_, tv) in fields {
         crate::tagged::release_tagged_payload_pub(tv);
@@ -1714,7 +1717,7 @@ pub(crate) unsafe fn fields_eq_with_desc(da: *const u8, a: *const u8, b: *const 
                 if pa.is_null() || pb.is_null() {
                     Some(pa.is_null() && pb.is_null())
                 } else {
-                    records_eq_same_layout(pa, pb)
+                    nested_records_eq(pa, pb)
                 }
             }
             _ => None,
@@ -1727,6 +1730,18 @@ pub(crate) unsafe fn fields_eq_with_desc(da: *const u8, a: *const u8, b: *const 
 #[inline]
 fn hash_mix(h: u64, x: u64) -> u64 {
     (h ^ x).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+}
+
+// Out of line, to keep what the guard needs out of the comparison and hash of flat records.
+#[inline(never)]
+unsafe fn nested_records_eq(a: *const u8, b: *const u8) -> Option<bool> {
+    crate::deep::walk_into_if(crate::deep::record_nests(a), a as usize, b as usize, || records_eq_same_layout(a, b))
+}
+
+#[inline(never)]
+unsafe fn nested_record_hash(record: *const u8) -> Option<u64> {
+    let nests = crate::deep::record_nests(record);
+    crate::deep::walk_into_if(nests, record as usize, crate::deep::HASH, || record_hash_same_layout(record))
 }
 
 /// Structural hash of a headed record, consistent with [`records_eq_same_layout`]: records that
@@ -1746,6 +1761,7 @@ pub(crate) unsafe fn record_hash_same_layout(rec: *const u8) -> Option<u64> {
 
 /// [`record_hash_same_layout`] for a struct whose descriptor is already known (`rec` is the
 /// struct-relative base pointer).
+#[inline(never)]
 pub(crate) unsafe fn fields_hash_with_desc(desc: *const u8, rec: *const u8) -> Option<u64> {
     let mut h: Option<u64> = Some(0x2545_F491_4F6C_DD1D);
     record_walk_fields(desc, |_, offset, nkind, _| {
@@ -1778,7 +1794,7 @@ pub(crate) unsafe fn fields_hash_with_desc(desc: *const u8, rec: *const u8) -> O
                 if p.is_null() {
                     Some(hash_mix(acc, 0x27d4_eb2f))
                 } else {
-                    record_hash_same_layout(p).map(|n| hash_mix(acc, n))
+                    nested_record_hash(p).map(|n| hash_mix(acc, n))
                 }
             }
             _ => None,

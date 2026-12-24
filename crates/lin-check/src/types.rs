@@ -533,6 +533,8 @@ impl Type {
             || (matches!(self, Type::Union(_))
                 && Type::nullable_sealed_record(self)
                     .is_some_and(|f| f.values().all(|v| v.is_sealed_array_field_packable())))
+            // The same field naming its record, which is how a recursive type is written out.
+            || Type::nullable_named_str(self).is_some_and(Type::is_sealed_record_name)
     }
 
     /// Returns true for the `AnyVal` dynamic top type (`TypeVar(u32::MAX)`).
@@ -871,7 +873,7 @@ impl Type {
     /// `is_sealed_tagged_field` for a type already known not to satisfy `is_sealed_field_legacy`
     /// (the legacy gate recurses through every nested sum, so it is not asked twice).
     fn is_sealed_tagged_field_unless_legacy(&self) -> bool {
-        if self.mentions_generic_or_named() {
+        if self.slot_form_unknown() {
             return false;
         }
         matches!(
@@ -886,6 +888,56 @@ impl Type {
                 | Type::Null
                 | Type::Object { .. }
         )
+    }
+
+    /// Whether a tagged slot cannot hold a `self` because its form is not known from the type: it
+    /// mentions a generic parameter or a `Named`, other than a record named as what a list or map
+    /// holds. A list or map is one runtime object whatever it holds, so `D[] | Null` fits a slot
+    /// although the record `D` is only a name.
+    fn slot_form_unknown(&self) -> bool {
+        match self {
+            Type::Array(_) | Type::Map { .. } => !self.holds_records_by_name(),
+            Type::Union(members) => members.iter().any(Type::slot_form_unknown),
+            _ => self.mentions_generic_or_named(),
+        }
+    }
+
+    /// Whether what `self` stands for in a list or map is a record, by name or written out, or a
+    /// type with no `Named` at all. Both spellings of a record must answer alike, or one record type
+    /// gets two layouts. A union of several types that recurses is neither: how its records are held
+    /// is decided with the union.
+    fn holds_records_by_name(&self) -> bool {
+        if !self.mentions_generic_or_named() {
+            return true;
+        }
+        match self {
+            Type::Named(name) => Type::is_record_name(name),
+            Type::Object { .. } => !self.mentions_generic(),
+            Type::Array(inner) => inner.holds_records_by_name(),
+            Type::Map { key, value, .. } => !key.mentions_generic_or_named() && value.holds_records_by_name(),
+            Type::Union(members) => {
+                let mut held = members.iter().filter(|m| !matches!(m, Type::Null));
+                matches!((held.next(), held.next()), (Some(one), None) if one.holds_records_by_name())
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether `self` mentions a generic `TypeVar` anywhere in its structure.
+    fn mentions_generic(&self) -> bool {
+        match self {
+            Type::TypeVar(n) => *n != u32::MAX,
+            Type::Array(inner)
+            | Type::Iterator(inner)
+            | Type::Stream(inner)
+            | Type::Shared(inner)
+            | Type::Promise(inner) => inner.mentions_generic(),
+            Type::FixedArray(elems) | Type::Union(elems) | Type::Opaque(_, elems) => elems.iter().any(Type::mentions_generic),
+            Type::Object { fields, .. } => fields.values().any(Type::mentions_generic),
+            Type::Map { key, value, .. } => key.mentions_generic() || value.mentions_generic(),
+            Type::Function { params, ret, .. } => params.iter().any(Type::mentions_generic) || ret.mentions_generic(),
+            _ => false,
+        }
     }
 
     /// True when `AnyVal` appears anywhere in `self`'s structure.
@@ -926,6 +978,77 @@ impl Type {
         }
     }
 
+    /// Whether `fields` are the sealed record declaration `name` written out: the same field names,
+    /// each of the declared type however far that is itself written out. A record that keeps the name
+    /// but has other field types is not the declared one.
+    fn is_declared_layout(name: &str, fields: &IndexMap<String, Type>) -> bool {
+        Type::writes_out(name, fields, &mut Vec::new())
+    }
+
+    /// `is_declared_layout`, assuming every pair in `seen` while it is being compared.
+    fn writes_out(name: &str, fields: &IndexMap<String, Type>, seen: &mut Vec<(String, *const IndexMap<String, Type>)>) -> bool {
+        let pair = (name.to_string(), fields as *const _);
+        if seen.contains(&pair) {
+            return true;
+        }
+        let declared = RECORD_ALIASES.with(|m| m.borrow().get(name).cloned()).unwrap_or_default();
+        seen.push(pair);
+        let found = declared.iter().any(|own| {
+            own.len() == fields.len()
+                && own.iter().all(|(k, a)| fields.get(k).is_some_and(|b| Type::spelled_alike(a, b, seen)))
+        });
+        seen.pop();
+        found
+    }
+
+    /// Whether two types are equal once a declared record's name and its written-out form are.
+    fn spelled_alike(a: &Type, b: &Type, seen: &mut Vec<(String, *const IndexMap<String, Type>)>) -> bool {
+        match (a, b) {
+            (Type::Named(n), Type::Named(m)) => n == m,
+            (Type::Named(n), Type::Object { name: Some(m), fields, .. })
+            | (Type::Object { name: Some(m), fields, .. }, Type::Named(n)) => n == m && Type::writes_out(m, fields, seen),
+            (Type::Object { fields: fa, .. }, Type::Object { fields: fb, .. }) => {
+                Type::sealed_fields(a).is_some() == Type::sealed_fields(b).is_some()
+                    && fa.len() == fb.len()
+                    && fa.iter().all(|(k, x)| fb.get(k).is_some_and(|y| Type::spelled_alike(x, y, seen)))
+            }
+            (Type::Array(x), Type::Array(y))
+            | (Type::Iterator(x), Type::Iterator(y))
+            | (Type::Stream(x), Type::Stream(y))
+            | (Type::Shared(x), Type::Shared(y))
+            | (Type::Promise(x), Type::Promise(y)) => Type::spelled_alike(x, y, seen),
+            (Type::Map { key: ka, value: va, .. }, Type::Map { key: kb, value: vb, .. }) => {
+                ka == kb && Type::spelled_alike(va, vb, seen)
+            }
+            (Type::FixedArray(xs), Type::FixedArray(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| Type::spelled_alike(x, y, seen))
+            }
+            (Type::Union(xs), Type::Union(ys)) => {
+                xs.len() == ys.len() && xs.iter().all(|x| ys.iter().any(|y| Type::spelled_alike(x, y, seen)))
+            }
+            _ => a == b,
+        }
+    }
+
+    /// `self` with every declared record written out inside it replaced by its name, so that the
+    /// spellings of one type (by name, or unfolded any number of levels) are equal.
+    pub fn by_name(&self) -> Type {
+        let go = |t: &Type| Box::new(t.by_name());
+        match self {
+            Type::Object { name: Some(name), fields, .. } if Type::is_declared_layout(name, fields) => Type::Named(name.clone()),
+            Type::Object { fields, sealed, .. } => Type::Object {
+                fields: fields.iter().map(|(k, t)| (k.clone(), t.by_name())).collect(),
+                sealed: *sealed,
+                name: None,
+            },
+            Type::Array(t) => Type::Array(go(t)),
+            Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(Type::by_name).collect()),
+            Type::Union(ts) => Type::Union(ts.iter().map(Type::by_name).collect()),
+            Type::Map { key, value, .. } => Type::Map { key: go(key), value: go(value), name: None },
+            other => other.clone(),
+        }
+    }
+
     /// True when two record field lists have the SAME PHYSICAL LAYOUT: the same names, and per field
     /// the same slot representation (`layout_eq`). Field order is no part of it
     /// (`lin_common::layout`). `Type ==` is not enough: it ignores the `sealed` flag (a sealed nested
@@ -953,12 +1076,12 @@ impl Type {
             let chosen = if others.is_empty() {
                 first
             } else {
-                let key = x.order_free_hash();
+                let key = x.by_name().order_free_hash();
                 std::iter::once(i)
                     .filter(|&j| j == first || others.contains(&j))
                     .chain(std::iter::once(first))
                     .chain(others.iter().copied())
-                    .find(|&j| ys[j].order_free_hash() == key)
+                    .find(|&j| ys[j].by_name().order_free_hash() == key)
                     .unwrap_or(first)
             };
             taken[chosen] = true;
@@ -1015,6 +1138,9 @@ impl Type {
     /// side and not on the other is NOT equal.
     pub fn layout_eq(&self, other: &Type) -> bool {
         match (self, other) {
+            (Type::Named(n), Type::Object { name: Some(m), fields, .. })
+            | (Type::Object { name: Some(m), fields, .. }, Type::Named(n))
+                if n == m && Type::is_declared_layout(m, fields) => true,
             (Type::Object { fields: fa, .. }, Type::Object { fields: fb, .. }) => {
                 let (pa, pb) = (Type::sealed_fields(self).is_some(), Type::sealed_fields(other).is_some());
                 if pa != pb {
@@ -1202,28 +1328,26 @@ impl Type {
         }
     }
 
+    /// Whether `name` is a registered sealed record with one layout.
+    fn is_sealed_record_name(name: &str) -> bool {
+        RECORD_ALIASES.with(|m| m.borrow().get(name).is_some_and(|v| v.len() == 1))
+    }
+
     /// The element half of the sealed-record-array gate: `Some(fields)` iff `elem` is a sealed
     /// record every field of which can be a packed array row. The monomorphizer's boxed-fallback
     /// routing (`mentions_sealed`) asks the same question, so it calls this too.
     ///
-    /// A self-recursive nullable field (`next: T | Null`, the cycle-breaking `Named` form) is
-    /// packable ONLY when it names the element record itself: the array's named descriptor points
-    /// that nested row back at itself. A `Named` naming a record of some OTHER layout has no
-    /// descriptor to point at, so such an array stays boxed.
+    /// A nullable field that names a record (`next: T | Null`, the cycle-breaking `Named` form) packs
+    /// like the same field written out, whichever record it names and however deep in the element it
+    /// is: the array's named descriptor points that row at the named record's descriptor, or back at
+    /// itself.
     ///
-    /// "Names the element record" is decided by STRUCTURE, never by the element's `name`: the
-    /// monomorphizer (and other type rebuilds) drop an Object's `name`, so `Tree[]` at a call site
-    /// and the same type inside `first<T>` specialized at `Tree` must classify alike, or the caller
-    /// passes a packed array the callee reads as a boxed one (#555). The alias must be a registered
-    /// record whose layout is exactly this element's. `same_layout` compares the `Named` row by name
-    /// and never resolves it, so the check cannot cycle.
+    /// That is decided by the registry, never by the element's `name`: the monomorphizer (and other
+    /// type rebuilds) drop an Object's `name`, so `Tree[]` at a call site and the same type inside
+    /// `first<T>` specialized at `Tree` must classify alike (#555).
     pub fn packed_sealed_elem(elem: &Type) -> Option<&IndexMap<String, Type>> {
         let fields = Type::sealed_fields(elem)?;
-        let packable = |f: &Type| {
-            f.is_sealed_array_field_packable()
-                || Type::nullable_named_str(f).is_some_and(|n| Type::record_alias_has_layout(n, fields))
-        };
-        if fields.values().all(packable) {
+        if fields.values().all(Type::is_sealed_array_field_packable) {
             Some(fields)
         } else {
             None
@@ -1397,7 +1521,7 @@ impl Type {
                         }
                         continue;
                     }
-                    if !fty.is_sealed_field_legacy() && !is_recursive_child && !(sum_tagged_fields_enabled() && fty.is_sealed_tagged_field() && !fty.mentions_any_val()) {
+                    if !fty.is_sealed_field_legacy() && !is_recursive_child && !(sum_tagged_fields_enabled() && fty.is_sealed_tagged_field() && !fty.mentions_any_val() && !fty.mentions_generic_or_named()) {
                         return None;
                     }
                 }
@@ -1820,6 +1944,15 @@ impl Type {
             })
     }
 
+    /// Record that the declaration `name` is of a record type, sealable or not.
+    pub fn register_record_name(name: &str) -> bool {
+        RECORD_NAMES.with(|m| m.borrow_mut().insert(name.to_string()))
+    }
+
+    fn is_record_name(name: &str) -> bool {
+        RECORD_NAMES.with(|m| m.borrow().contains(name))
+    }
+
     /// `Named(name) | Null` is a boxed union, not a record pointer: `name` is a sum or union, or a
     /// record that cannot be sealed.
     pub fn is_boxed_alias_name(name: &str) -> bool {
@@ -1851,6 +1984,23 @@ impl Type {
             }
         });
         true
+    }
+
+    /// The declared recursive unions whose every variant is a member of `ty`: the ones `ty` already
+    /// holds written out.
+    pub fn unions_written_out_in(ty: &Type) -> Vec<String> {
+        let Type::Union(members) = ty else { return Vec::new() };
+        UNION_ALIASES.with(|m| {
+            m.borrow()
+                .iter()
+                .filter(|(_, layouts)| {
+                    layouts.iter().any(|u| {
+                        matches!(u, Type::Union(vs) if vs.iter().all(|v| members.contains(v)))
+                    })
+                })
+                .map(|(name, _)| name.clone())
+                .collect()
+        })
     }
 
     /// Record an expansion of the recursive alias `name`, so that `Named(name)` can be unfolded.
@@ -2068,17 +2218,20 @@ impl Type {
     pub fn restore_sum_aliases(entries: &[(String, Type)]) {
         // Records first: a sum's gate may depend on a record alias (PERFORMANCE.md § Nullable record fields in sums).
         for (n, _) in entries {
+            if let Some(record) = n.strip_prefix(RECORD_NAME_PREFIX) {
+                Type::register_record_name(record);
+            }
             if let Some(boxed) = n.strip_prefix(BOXED_RECORD_PREFIX) {
                 Type::register_boxed_record(boxed);
             }
         }
         for (n, ty) in entries {
-            if matches!(ty, Type::Object { .. }) && !n.starts_with(BOXED_RECORD_PREFIX) {
+            if matches!(ty, Type::Object { .. }) && !n.starts_with(BOXED_RECORD_PREFIX) && !n.starts_with(RECORD_NAME_PREFIX) {
                 Type::insert_record_alias(n, ty);
             }
         }
         for (n, ty) in entries {
-            if n.starts_with(BOXED_RECORD_PREFIX) {
+            if n.starts_with(BOXED_RECORD_PREFIX) || n.starts_with(RECORD_NAME_PREFIX) {
                 continue;
             }
             if let Some(alias) = n.strip_prefix(ALIAS_BODY_PREFIX) {
@@ -2132,6 +2285,7 @@ impl Type {
         RECORD_ALIASES.with(|m| m.borrow_mut().clear());
         OPAQUE_IDS.with(|m| m.borrow_mut().clear());
         BOXED_RECORDS.with(|m| m.borrow_mut().clear());
+        RECORD_NAMES.with(|m| m.borrow_mut().clear());
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.
@@ -2247,6 +2401,9 @@ thread_local! {
     /// `Named(n) | Null` as a nullable record slot only when `n` is one of these.
     static RECORD_ALIASES: RefCell<std::collections::HashMap<String, Vec<IndexMap<String, Type>>>> =
         RefCell::new(std::collections::HashMap::new());
+    /// Names of every declared record type (`Type::register_record_name`).
+    static RECORD_NAMES: RefCell<std::collections::HashSet<String>> =
+        RefCell::new(std::collections::HashSet::new());
     /// Names of record types that cannot be sealed (`Type::register_boxed_record`).
     static BOXED_RECORDS: RefCell<std::collections::HashSet<String>> =
         RefCell::new(std::collections::HashSet::new());
@@ -2258,6 +2415,8 @@ pub const UNION_ALIAS_PREFIX: &str = "union:";
 pub(crate) const ALIAS_BODY_PREFIX: &str = "body:";
 /// Marks a `TypedModule.sum_aliases` entry that names a record type that cannot be sealed.
 pub(crate) const BOXED_RECORD_PREFIX: &str = "boxed:";
+/// Marks a `TypedModule.sum_aliases` entry that names a declared record type.
+pub(crate) const RECORD_NAME_PREFIX: &str = "record:";
 
 impl Type {
     /// Whether this type must be parenthesised as the operand of a postfix `[]` when displayed:
@@ -2436,6 +2595,33 @@ mod layout_tests {
         let xy = rec(&[("x", Type::Int32), ("y", Type::Str)], true);
         let yx = rec(&[("y", Type::Str), ("x", Type::Int32)], true);
         assert!(Type::same_layout(fields(&xy), fields(&yx)));
+    }
+
+    #[test]
+    fn only_the_declared_field_types_are_the_record_written_out() {
+        let next = |of: Type| Type::Union(vec![of, Type::Null]);
+        let fields_of = |v: Type, n: Type| {
+            let Type::Object { fields, .. } = rec(&[("v", v), ("next", n)], true) else { unreachable!() };
+            fields
+        };
+        let written = |v: Type, n: Type| {
+            Type::sealed_object(fields_of(v, n)).with_type_name("Link@test")
+        };
+        let named = Type::Named("Link@test".to_string());
+        assert!(Type::register_record_alias("Link@test", &written(Type::Int32, next(named.clone()))));
+        let once = written(Type::Int32, next(named.clone()));
+        let twice = written(Type::Int32, next(once.clone()));
+        assert!(named.layout_eq(&once));
+        assert!(named.layout_eq(&twice));
+        assert_eq!(twice.by_name(), named);
+        for other in [
+            written(Type::Str, next(named.clone())),
+            written(Type::Int32, next(written(Type::Str, next(named.clone())))),
+            written(Type::Int32, Type::Null),
+        ] {
+            assert!(!named.layout_eq(&other), "{other:?}");
+            assert_ne!(other.by_name(), named);
+        }
     }
 
     /// ADR-025: an `Iterator` is a raw array pointer, not a boxed value, so it is not a tagged field.

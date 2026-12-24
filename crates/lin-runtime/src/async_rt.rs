@@ -708,12 +708,11 @@ unsafe fn is_error_value(v: *mut u8) -> bool {
     use crate::tagged::{TaggedVal, TAG_MAP, TAG_STR};
     if v.is_null() { return false; }
     let tv = &*(v as *const TaggedVal);
-    let got_type: Option<*const TaggedVal> = match tv.tag {
+    let got_type: Option<TaggedVal> = match tv.tag {
         TAG_MAP => {
             let map = tv.payload as *const crate::map::LinMap;
             if map.is_null() { return false; }
-            let g = crate::map::lin_map_get_bytes(map, b"type".as_ptr(), 4);
-            if g.is_null() { None } else { Some(g) }
+            crate::map::map_value_bytes(map, b"type".as_ptr(), 4)
         }
         crate::tagged::TAG_RECORD => {
             // Sealed struct: look up "type" field via lin_record_get_field (descriptor-walk, no LinMap).
@@ -748,8 +747,8 @@ unsafe fn is_error_value(v: *mut u8) -> bool {
     match got_type {
         None => false,
         Some(got) => {
-            if (*got).tag != TAG_STR { return false; }
-            let s = (*got).payload as *const crate::string::LinString;
+            if got.tag != TAG_STR { return false; }
+            let s = got.payload as *const crate::string::LinString;
             if s.is_null() { return false; }
             (*s).as_str() == "error"
         }

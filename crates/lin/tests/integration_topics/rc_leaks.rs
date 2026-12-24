@@ -7434,8 +7434,8 @@ print(bs[1]["name"])
 
 #[test]
 fn test_boxed_array_field_read_of_null_or_foreign_element_and_heap_kinds_330() {
-    // #331 review: a Null element or a record of another shape in the slot reads scalar fields as 0 / false
-    // (no unbox of a NULL box); Map / FixedArray / unsealed Object fields read through the fused path.
+    // #331 review: Map / FixedArray / unsealed Object fields read through the fused path. A Null element or a
+    // record of another shape is refused at the write, as by any list of records.
     let output = run_rc_strict(r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { push } from "std/array"
@@ -7454,12 +7454,6 @@ j[2] = mk(20)
 val show = (k: Int32): String =>
   return "${xs[k]["v"]} ${xs[k]["f"]} ${xs[k]["ok"]} ${xs[k]["name"]} ${toString(xs[k]["m"])} ${toString(xs[k]["fx"])} ${toString(xs[k]["o"])}"
 range(0, 3).for(k => print(show(k)))
-// null element, then a typed record of the wrong shape written into the slot: reads give 0 / false / null
-j[0] = null
-print("${xs[0]["v"]} ${xs[0]["f"]} ${xs[0]["ok"]}")
-var bb: Bb = { "w": 3, "a": null }
-j[1] = bb
-print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
 "#);
     assert_eq!(
         output,
@@ -7467,10 +7461,19 @@ print("${xs[1]["v"]} ${xs[1]["f"]} ${xs[1]["ok"]}")
             r#"0 2.5 true a0 {"k": 0} [0, "z"] {"k": 0}"#,
             r#"1 2.5 true a1 {"k": 1} [1, "z"] {"k": 1}"#,
             r#"20 2.5 true a20 {"k": 20} [20, "z"] {"k": 20}"#,
-            r#"0 0.0 false"#,
-            r#"0 0.0 false"#,
         ]
     );
+    for (write, refusal) in [("j[0] = null", "not of the list's element type"), (r#"j[0] = { "w": 3, "a": null }"#, "is not of the field's type")] {
+        let err = run_expecting_fault(&format!(
+            r#"type A = {{ "v": Int32, "b": Bb | Null }}
+type Bb = {{ "w": Int32, "a": A | Null }}
+var xs: A[] = [{{ "v": 1, "b": null }}]
+var j: AnyVal = xs
+{write}
+"#
+        ));
+        assert!(err.contains(refusal), "{write}: {err}");
+    }
 }
 
 /// Review of #335 (1, 2, 5): a self tail call hands a parameter to a DIFFERENT slot (a swap), passes one
@@ -12367,8 +12370,8 @@ print(range(0, {n}).map(i => f(i)).reduce("", (a, s) => s))
     let expected = vec![r#"["x1", "y1", "a", "b"] y1 a ["x1!", "y1!"] ["a=x1", "b=y1"] ["b"] 3 sevens1 [8, 4] true true p1;q1;p;q;p;q;new;q1;p;q;"#];
     assert_eq!(run(&prog(2)), expected);
     let ir = build_ir(&prog(2));
-    assert!(ir.contains("@lin_map_key_str_at("), "a keys() loop builds the list again");
-    assert!(ir.contains("@lin_map_value_str_at("), "a values() loop builds the list again");
+    assert!(ir.contains("@lin_map_key_str_borrow("), "a keys() loop builds the list again");
+    assert!(ir.contains("@lin_map_value_str_borrow("), "a values() loop builds the list again");
     assert_no_per_call_leak(prog, "map_walks");
     if let Some(out) = run_asan_case(&prog(2), true, true) {
         assert_eq!(out, expected);
@@ -12890,4 +12893,165 @@ run(suite("leak", [
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(String::from_utf8_lossy(&out.stdout).contains("ok  needs the lock"), "{err}");
     assert!(!err.contains("Sanitizer"), "{err}");
+}
+
+#[test]
+fn test_a_comparator_that_faults_leaks_nothing_of_a_sort() {
+    assert_no_per_call_leak_with_slack(
+        |n| {
+            r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { for, range, map } from "std/iter"
+import { sort } from "std/array"
+
+val xs = [5, 2, 8, 1, 9, 3, 7, 4]
+range(0, {N}).for(i =>
+  val p = async(() =>
+    val sorted = xs.sort((a, b) =>
+      if a + b == 16 then return xs[100 + i]
+      return a - b)
+    return sorted[0]
+  )
+  val r = await(p)
+  return if !(r is Error) then print("no fault")
+)
+print("done ${xs[0]}")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "sort_fault",
+    );
+}
+
+/// A fold takes a reference of its own to a seed the function goes on using.
+#[test]
+fn test_a_fold_leaves_the_seed_it_starts_from() {
+    let src = r#"import { print } from "std/io"
+import { range, reduce } from "std/iter"
+type R = { "n": Int64, "name": String }
+val go = (): Null =>
+  var v0: R = { "n": 0, "name": "s ${1}" }
+  v0 = { ...v0, "n": v0["n"] + 1 }
+  val v1 = range(0, 1).reduce(v0, (acc: R, t): R => { ...acc, "n": acc["n"] + 1 })
+  print("${v0} ${v1}")
+go()
+"#;
+    let expected = vec![r#"{"n": 1, "name": "s 1"} {"n": 2, "name": "s 1"}"#];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// The same for every shape of accumulator and seed, also under AddressSanitizer with leak detection.
+#[test]
+fn test_fold_seeds_of_every_shape_survive_the_fold() {
+    let src = include_str!("../reduce_seed/reduce-seed.test.lin");
+    let out = run(src);
+    assert!(out.iter().any(|l| l.contains("8 passed")), "{out:?}");
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert!(out.iter().any(|l| l.contains("8 passed")), "{out:?}");
+    }
+}
+
+#[test]
+fn test_destructuring_a_record_field_held_as_a_map_does_not_leak() {
+    for bind in ["val { g } = h", "val { g, ...rest } = h"] {
+        assert_no_per_call_leak(
+            |n| {
+                format!(
+                    r#"import {{ for, range }} from "std/iter"
+type S = {{ "k": "a", "v": Int32, "one": S | String | Null }}
+type H = {{ "g": S }}
+val once = (): Null =>
+  val leaf: S = {{ "k": "a", "v": 5, "one": null }}
+  val h: H = {{ "g": leaf }}
+  {bind}
+  if g["v"] != 5 then once()
+  return null
+range(0, {n}).for(i => once())
+"#
+                )
+            },
+            "destructured_map_record",
+        );
+    }
+}
+
+#[test]
+fn test_destructuring_a_sum_field_does_not_leak() {
+    for (ty, shape) in [("S", "{ \"g\": S }"), ("S | Null", "{ \"g\": S | Null }")] {
+        assert_no_per_call_leak(
+            |n| {
+                format!(
+                    r#"import {{ for, range }} from "std/iter"
+type A = {{ "k": "a", "v": Int32 }}
+type B = {{ "k": "b", "l": S | Null }}
+type S = A | B
+val once = (): Null =>
+  val made: {ty} = {{ "k": "a", "v": 5 }}
+  val h: {shape} = {{ "g": made }}
+  val {{ g }} = h
+  return null
+range(0, {n}).for(i => once())
+"#
+                )
+            },
+            "destructured_sum",
+        );
+    }
+}
+
+const TRY_MAP_SRC: &str = r#"import { print } from "std/io"
+import { tryMap, range, map, for, take, count } from "std/iter"
+import { contains } from "std/array"
+type R = { "n": Int32, "s": String }
+val boom = (s: String): Error => { "type": "error", "message": "bad ${s}" }
+val run = (stop: Int32): Null =>
+  val xs = range(0, 6).map(n => "s${n}")
+  val rs = range(0, 6).map((n): R => { "n": n, "s": "r${n}" })
+  val a = xs.tryMap((x, i) => if i == stop then boom(x) else "${x}!")
+  val b = rs.tryMap(r => if r["n"] == stop then boom(r["s"]) else r)
+  val c = range(0, 6).tryMap(n => if n == stop then boom("${n}") else { "n": n, "s": "i${n}" })
+  val d = count(0).take(6).tryMap(n => if n == stop then boom("${n}") else "c${n}")
+  val e = [rs.contains({ "n": stop, "s": "r${stop}" }), xs.contains("s${stop}")]
+range(0, {N}).for(i =>
+  run(3)
+  run(0)
+  run(9)
+)
+print("done")
+"#;
+
+#[test]
+fn test_try_map_releases_what_it_collected_before_an_error() {
+    let src = |n: u32| TRY_MAP_SRC.replace("{N}", &n.to_string());
+    if let Some(out) = run_asan_case(&src(3), true, true) {
+        assert_eq!(out, vec!["done"]);
+    }
+    assert_no_per_call_leak(src, "try_map");
+}
+
+#[test]
+fn test_fault_in_a_try_map_callback_releases_everything() {
+    assert_no_per_call_leak(
+        |n| {
+            r#"import { print } from "std/io"
+import { tryMap, range, map, for } from "std/iter"
+import { async, await } from "std/async"
+val run = (): Int32 =>
+  val xs = range(0, 5).map(i => "s${i}")
+  val r = xs.tryMap((x, i) => if i == 3 then "${xs[9]}" else "${x}!")
+  print(r)
+  return 0
+range(0, {N}).for(i =>
+  val r = await(async(() => run()))
+  return if !(r is Error) then print("no fault")
+)
+print("done")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "try_map_fault",
+    );
 }

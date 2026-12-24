@@ -195,6 +195,28 @@ impl PairSplit {
     }
 }
 
+/// Remove the names a body gives to a component and never reads, such as the `v` of `([k, v]) => k`.
+fn drop_unused_names(body: &mut TypedExpr, components: [usize; 2]) {
+    let TypedExpr::Block { stmts, expr, .. } = body else { return };
+    let mut at = stmts.len();
+    while at > 0 {
+        at -= 1;
+        let TypedStmt::Val { slot, value: TypedExpr::LocalGet { slot: from, .. }, .. } = &stmts[at] else { continue };
+        if !components.contains(from) {
+            continue;
+        }
+        let name = *slot;
+        let span = expr.span();
+        let mut rest = TypedExpr::Block { stmts: stmts.split_off(at + 1), expr: expr.clone(), ty: Type::Null, span };
+        let used = reads(&mut rest, name);
+        let TypedExpr::Block { stmts: rest, .. } = rest else { unreachable!("built as a block") };
+        stmts.extend(rest);
+        if !used {
+            stmts.remove(at);
+        }
+    }
+}
+
 fn reads(e: &mut TypedExpr, slot: usize) -> bool {
     if matches!(e, TypedExpr::LocalGet { slot: s, .. } if *s == slot) {
         return true;
@@ -286,7 +308,9 @@ fn values_map_arg<'a>(func: &TypedExpr, args: &'a [TypedExpr], ctx: &LowerCtx) -
 }
 
 /// The list `values(m)` of a map with union values, copied in the runtime: its slots are tagged, as
-/// the library function's pushes would leave them, without a box per value on the way.
+/// the library function's pushes would leave them, without a box per value on the way. The list's own
+/// element type has to be a union too: a map of a recursive record names it in its value type, while
+/// the list of it packs the record.
 pub(crate) fn lower_union_map_values(
     func: &TypedExpr,
     args: &[TypedExpr],
@@ -295,7 +319,9 @@ pub(crate) fn lower_union_map_values(
     ctx: &mut LowerCtx,
 ) -> Option<Temp> {
     let map = values_map_arg(func, args, ctx)?;
-    if !matches!(map.ty(), Type::Map { value, .. } if is_union_ty(&value)) {
+    if !matches!(map.ty(), Type::Map { value, .. } if is_union_ty(&value))
+        || !matches!(result_type, Type::Array(elem) if is_union_ty(elem))
+    {
         return None;
     }
     let map = lower_expr(map, builder, ctx);
@@ -394,6 +420,9 @@ pub(crate) fn rewrite_zip_chain(
     let name = callee(func, builder, ctx).or_else(|| other_library_callee(func, ctx))?;
     if name == "zipWith" {
         return rewrite_zip_with(args, result_type, span, builder, ctx);
+    }
+    if args.len() == 2 && is_entries(func, ctx) {
+        return rewrite_entries_each(args, result_type, span, builder, ctx);
     }
     let mut base = peel_receiver(args.first()?, builder, ctx);
     while let Some(found) = link(base, builder, ctx) {
@@ -515,6 +544,32 @@ pub(crate) fn rewrite_zip_chain(
         chain
     };
     Some(zipped.bind(body, result_type))
+}
+
+/// `entries(m, f)` as `f` run over the positions of a typed map's entries. The library function lists
+/// the keys first and looks each value up as it goes, which differs only if `f` writes a map.
+fn rewrite_entries_each(
+    args: &[TypedExpr],
+    result_type: &Type,
+    span: lin_common::Span,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<TypedExpr> {
+    let [map, f] = args else { return None };
+    if !matches!(map.ty(), Type::Map { .. }) {
+        return None;
+    }
+    let Type::Function { params, .. } = f.ty() else { return None };
+    let [Type::FixedArray(components)] = params.as_slice() else { return None };
+    let elems = <[Type; 2]>::try_from(components.clone()).ok()?;
+    if terminal_effects(f, &[], builder, ctx).writes_maps() {
+        return None;
+    }
+    let zipped = Zipped::entries(map, elems, span, ctx);
+    let callback = zipped.take_positions(f, 0, builder, ctx)?;
+    let positions = zipped.positions(builder, ctx);
+    let each = intrinsic_ref("lin_for", span, builder, ctx);
+    Some(zipped.bind(call(each, vec![positions, callback], result_type.clone(), span), result_type))
 }
 
 /// `at(list, index, default)` as the plain read it is: a negative index counts from the end, and one
@@ -791,6 +846,9 @@ impl Zipped {
         if !split.rewrite(&mut body, ctx) {
             return None;
         }
+        if self.entries {
+            drop_unused_names(&mut body, read);
+        }
         let position = self.position(ctx);
         let mut params = params.to_vec();
         params[at] = position.clone();
@@ -812,7 +870,11 @@ impl Zipped {
         ctx: &mut LowerCtx,
     ) -> TypedExpr {
         let span = self.span;
+        let mut body = body;
         let stmts = (0..2)
+            .filter(|&k| !self.entries || reads(&mut body, read[k]))
+            .collect::<Vec<_>>()
+            .into_iter()
             .map(|k| TypedStmt::Val {
                 slot: read[k],
                 name: None,

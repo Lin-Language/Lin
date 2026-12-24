@@ -3,15 +3,18 @@ import { expect, toBe, test, suite, run } from "std/test"
 import { async, await } from "std/async"
 import { toString } from "std/string"
 import { push, length } from "std/array"
+import { error } from "std/object"
 import { writeFile } from "std/fs"
 import { readStream, lines } from "std/stream"
-import { sliding, pairwise, zipWith, intersperse, dedup, count, repeat, cycle, take, map, for, while, findMap, flatten, reduce, range, iterOf } from "std/iter"
+import { sliding, pairwise, zipWith, intersperse, dedup, count, repeat, cycle, take, map, for, while, findMap, tryMap, flatten, reduce, range, iterOf } from "std/iter"
 
 // Empty-literal sources need an annotation to pin the element type (ADR-012): an unannotated `[]`
 // is `Never[]`, which a `T`-element combinator rejects. These module-level empties stand in for the
 // boundary cases below.
 val emptyI: Int32[] = []
 val emptyS: String[] = []
+
+val failAt = (x: Int32): Error => { "type": "error", "message": "failed at ${x}" }
 
 // Drive a (bounded) Stream into an `Int32[]` so its lazy items can be asserted. The terminal
 // `for` over a stream returns `Null | Error`; the closure captures + pushes into `acc`.
@@ -313,6 +316,81 @@ val s = suite("std/iter combinators", [
   test("flatten over a stream yields the arrays' elements", () =>
     val result = repeat([1, 2], 2).flatten().reduce(0, (acc, x) => acc * 10 + x)
     return [expect(result.toString()).toBe("1212")]
+  ),
+
+  // ---- tryMap ----
+  test("tryMap returns every result", () =>
+    val result: Int32[] | Error = [1, 2, 3].tryMap(x => x * 2)
+    return [expect(result).toBe([2, 4, 6])]
+  ),
+
+  test("tryMap takes error() in a branch and in a later return", () =>
+    val inBranch: Int32[] | Error = [1, 2, 3].tryMap(x => if x > 2 then error("too big: ${x}") else x)
+    val returned: Int32[] | Error = [1, 2, 3].tryMap(x =>
+      if x > 1 then
+        return error("at ${x}")
+
+      return x
+    )
+    return [
+      expect(inBranch.toString()).toBe(error("too big: 3").toString()),
+      expect(returned.toString()).toBe(error("at 2").toString())
+    ]
+  ),
+
+  test("tryMap returns the first Error and calls f no more", () =>
+    var calls = 0
+    val result = [1, 2, 3, 4].tryMap(x =>
+      calls = calls + 1
+      return if x >= 2 then failAt(x) else "ok"
+    )
+    return [
+      expect(result.toString()).toBe(failAt(2).toString()),
+      expect(calls).toBe(2)
+    ]
+  ),
+
+  test("tryMap keeps Null results and union results, and passes the index", () =>
+    val nulls = [1, 2].tryMap(x => if x == 1 then null else "b")
+    val mixed = [1, 2].tryMap(x => if x == 1 then "one" else x)
+    val indexed = ["a", "b"].tryMap((x, i) => "${i}${x}")
+    return [
+      expect(nulls.toString()).toBe("[null, \"b\"]"),
+      expect(mixed.toString()).toBe("[\"one\", 2]"),
+      expect(indexed.toString()).toBe("[\"0a\", \"1b\"]")
+    ]
+  ),
+
+  test("tryMap of nothing is an empty list", () =>
+    val result = emptyI.tryMap(x => failAt(x))
+    return [expect(result.toString()).toBe("[]")]
+  ),
+
+  test("tryMap over an iterator", () =>
+    val result: Int32[] | Error = range(0, 4).tryMap(x => x + 1)
+    return [expect(result).toBe([1, 2, 3, 4])]
+  ),
+
+  test("tryMap over a stream stops pulling at the first Error", () =>
+    var calls = 0
+    val result = count(0).tryMap(x =>
+      calls = calls + 1
+      return if x == 2 then failAt(x) else x
+    )
+    return [
+      expect(result.toString()).toBe(failAt(2).toString()),
+      expect(calls).toBe(3)
+    ]
+  ),
+
+  test("tryMap over a bounded stream returns every result", () =>
+    val result = count(0).take(3).tryMap(x => x * 10)
+    return [expect(result.toString()).toBe("[0, 10, 20]")]
+  ),
+
+  test("tryMap returns a stream's read fault", () =>
+    val result = readStream("/tmp/lin_iter_test_does_not_exist.txt").lines().tryMap(x => x)
+    return [expect(result is Error).toBe(true)]
   ),
 
   // ---- findMap (eager) ----

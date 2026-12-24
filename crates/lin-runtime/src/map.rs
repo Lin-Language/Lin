@@ -40,10 +40,9 @@
 //!     the slot is 16 bytes.
 //!   - MIXED (`value_kind == VKIND_MIXED`): values have differing tags. The value region is a full
 //!     16-byte `TaggedVal`, slot = 24 bytes.
-//! `lin_map_get` preserves its borrowed-`*const TaggedVal` ABI: for MIXED it returns the slot's
-//! interior `TaggedVal`; for the homogeneous case it reconstructs a `TaggedVal{ tag: value_kind,
-//! payload }` into a small per-thread scratch ring and returns a pointer to that (valid until the
-//! next several gets on the same thread — every codegen consumer reads tag+payload immediately).
+//! Lookups return a borrowed `*const TaggedVal`: for MIXED the slot's interior `TaggedVal`; for the
+//! homogeneous case a `TaggedVal{ tag: value_kind, payload }` rebuilt into storage the caller passes
+//! (`lin_map_get_into` and its siblings). Runtime code takes the value itself (`map_value`).
 //!
 //! **Occupancy rule**: `ctrl[i] == 0x00` means empty. Occupied entries have `ctrl[i] >= 0x80`.
 //! The key and value fields in an empty slot are uninitialized.
@@ -53,14 +52,13 @@
 //!
 //! ## LIN_MAP_PROFILE (env-gated, zero overhead when unset)
 //! When `LIN_MAP_PROFILE=1`, atomic counters track:
-//!   MAP_GETS        — total lin_map_get calls
+//!   MAP_GETS        — total lin_map_get_into calls
 //!   CTRL_SKIPS      — probe steps skipped by ctrl-byte mismatch (no key load)
 //!   KEY_EQ_CALLS    — probe steps where key_eq was called (h2 matched or empty)
 //!   KEY_EQ_MISS     — key_eq called + returned false (true hash collision on h2)
 //!   H2_FALSE_POS    — ctrl byte matched h2 but key did not match (7-bit false positive)
 
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
-use std::cell::{Cell, UnsafeCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::string::{LinString, lin_string_inc_ref, lin_string_release};
 use crate::tagged::{TaggedVal, TAG_NULL, is_scalar_tag};
@@ -111,14 +109,6 @@ fn value_bytes(vk: u32) -> usize {
 #[inline(always)]
 fn slot_stride(vk: u32) -> usize {
     SLOT_VAL_OFF + value_bytes(vk)
-}
-
-// ── Per-thread scratch ring for the homogeneous `lin_map_get` reconstruction ─────────────────────
-thread_local! {
-    static GET_SCRATCH: UnsafeCell<[TaggedVal; 8]> = const {
-        UnsafeCell::new([TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 }; 8])
-    };
-    static GET_SCRATCH_IDX: Cell<usize> = const { Cell::new(0) };
 }
 
 // ── Profiling counters (env-gated, zero cost when disabled) ─────────────────────────────────
@@ -278,25 +268,16 @@ unsafe fn store_slot_value(s: *mut u8, vk: u32, v: &TaggedVal) {
     }
 }
 
-/// Return a borrowed `*const TaggedVal` for a slot's value (the `lin_map_get` ABI).
-#[inline]
-unsafe fn slot_value_ptr(vk: u32, s: *mut u8) -> *const TaggedVal {
+/// A borrowed `*const TaggedVal` for a slot's value: the slot itself in a mixed map, else `out`,
+/// rebuilt from the map's one value kind.
+#[inline(always)]
+unsafe fn slot_value_ptr(vk: u32, s: *mut u8, out: *mut TaggedVal) -> *const TaggedVal {
     if vk == VKIND_MIXED {
         s.add(SLOT_VAL_OFF) as *const TaggedVal
     } else {
-        let payload = *(s.add(SLOT_VAL_OFF) as *const u64);
-        let tag = vk as u8;
-        GET_SCRATCH.with(|ring| {
-            let idx = GET_SCRATCH_IDX.with(|c| {
-                let n = (c.get() + 1) & 7;
-                c.set(n);
-                n
-            });
-            let p = (*ring.get()).as_mut_ptr().add(idx);
-            (*p).tag = tag;
-            (*p).payload = payload;
-            p as *const TaggedVal
-        })
+        (*out).tag = vk as u8;
+        (*out).payload = *(s.add(SLOT_VAL_OFF) as *const u64);
+        out as *const TaggedVal
     }
 }
 
@@ -464,26 +445,9 @@ unsafe fn dense_init_first(map: *mut LinMap, vk: u32, key: u64) {
     (*map).cap = cap;
 }
 
-/// Get a borrowed `*const TaggedVal` for key in a dense map. Returns null if absent.
-unsafe fn dense_get(map: *const LinMap, key: u64) -> *const TaggedVal {
-    dense_get_with(map, key, || ring_slot())
-}
-
-/// A scratch-ring `TaggedVal` to rebuild a homogeneous value into.
-#[inline]
-unsafe fn ring_slot() -> *mut TaggedVal {
-    GET_SCRATCH.with(|ring| {
-        let idx = GET_SCRATCH_IDX.with(|c| {
-            let n = (c.get() + 1) & 7;
-            c.set(n);
-            n
-        });
-        (*ring.get()).as_mut_ptr().add(idx)
-    })
-}
-
+/// A borrowed value of key `key` in a dense map, null if absent.
 #[inline(always)]
-unsafe fn dense_get_with(map: *const LinMap, key: u64, out: impl FnOnce() -> *mut TaggedVal) -> *const TaggedVal {
+unsafe fn dense_get(map: *const LinMap, key: u64, out: *mut TaggedVal) -> *const TaggedVal {
     let cap = (*map).cap;
     if cap == 0 || (*map).ctrl.is_null() || key >= cap as u64 {
         return std::ptr::null();
@@ -496,10 +460,9 @@ unsafe fn dense_get_with(map: *const LinMap, key: u64, out: impl FnOnce() -> *mu
         ((*map).slots as *const TaggedVal).add(key as usize)
     } else {
         let payload = *((*map).slots.add(key as usize * 8) as *const u64);
-        let p = out();
-        (*p).tag = vk as u8;
-        (*p).payload = payload;
-        p as *const TaggedVal
+        (*out).tag = vk as u8;
+        (*out).payload = payload;
+        out as *const TaggedVal
     }
 }
 
@@ -1183,6 +1146,41 @@ pub(crate) unsafe fn lin_map_alloc_str_values(hint: u32) -> *mut LinMap {
     m
 }
 
+/// The slot of each of `keys` in a String map, for [`string_map_holds`].
+pub(crate) unsafe fn string_map_slots(map: *const LinMap, keys: impl Iterator<Item = *mut LinString>) -> Vec<u32> {
+    keys.map(|key| find_slot_string(map, key, hash_string_key(key)) as u32).collect()
+}
+
+/// True when `map` is a mortal, unconverted map of string values holding exactly `keys`, the same
+/// key objects in the same insertion order, each still in its slot of `slots`.
+pub(crate) unsafe fn string_map_holds(
+    map: *const LinMap,
+    cap: u32,
+    slots: &[u32],
+    keys: impl Iterator<Item = *mut LinString>,
+) -> bool {
+    if (*map).key_kind != KEY_KIND_STRING
+        || (*map).value_kind != crate::tagged::TAG_STR as u32
+        || (*map).len as usize != slots.len()
+        || (*map).cap != cap
+        || (*map).read_only != 0
+        || !crate::shape::map_shape(map).is_null()
+    {
+        return false;
+    }
+    keys.zip(slots).enumerate().all(|(i, (key, &slot))| {
+        let slot = slot as usize;
+        *(*map).order.add(i) == key as u64
+            && *(*map).ctrl.add(slot) != CTRL_EMPTY
+            && slot_key(slot_at((*map).slots, slot, HOMO_STRIDE)) == key as u64
+    })
+}
+
+/// The string value of slot `slot` of a map [`string_map_holds`] accepted, to be replaced in place.
+pub(crate) unsafe fn string_map_value(map: *mut LinMap, slot: u32) -> *mut *mut LinString {
+    slot_at((*map).slots, slot as usize, HOMO_STRIDE).add(SLOT_VAL_OFF) as *mut *mut LinString
+}
+
 /// A store into an immortal map (a module global's container) immortalises the stored value.
 #[cfg(feature = "shared-rc")]
 #[inline]
@@ -1323,8 +1321,7 @@ pub unsafe extern "C" fn lin_map_string_slot(map: *const LinMap, key: *const Lin
 /// value in place; null when the entry is absent or holds something else.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_pointer_slot(map: *const LinMap, key: *const LinString, tag: u32) -> *mut *mut u8 {
-    let value = lin_map_get(map, key);
-    if value.is_null() || (*value).tag as u32 != tag {
+    if map_value(map, key).map_or(true, |value| value.tag as u32 != tag) {
         return std::ptr::null_mut();
     }
     let vk = (*map).value_kind;
@@ -1333,9 +1330,14 @@ pub unsafe extern "C" fn lin_map_pointer_slot(map: *const LinMap, key: *const Li
     slot.add(SLOT_VAL_OFF + if vk == VKIND_MIXED { std::mem::offset_of!(TaggedVal, payload) } else { 0 }) as *mut *mut u8
 }
 
-/// Look up `key` (String map). Returns borrowed pointer or null if absent.
+/// Look up `key` (String map). Returns a borrowed pointer, null if absent. See
+/// [`lin_map_get_int_into`] for `out`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_get(map: *const LinMap, key: *const LinString) -> *const TaggedVal {
+pub unsafe extern "C" fn lin_map_get_into(
+    map: *const LinMap,
+    key: *const LinString,
+    out: *mut TaggedVal,
+) -> *const TaggedVal {
     // A string key never matches an int-keyed map (SwissTable or dense). Dense maps' `ctrl` is a
     // presence bitmap (`cap/8` bytes), so probing it as `cap` control bytes read out of bounds (#256).
     if map.is_null() || (*map).ctrl.is_null() || (*map).len == 0 || (*map).key_kind != KEY_KIND_STRING {
@@ -1344,31 +1346,43 @@ pub unsafe extern "C" fn lin_map_get(map: *const LinMap, key: *const LinString) 
     let khash = hash_string_key(key);
     // Unset, or profiling is on.
     if MAP_PROFILE_STATE.load(Ordering::Relaxed) != MAP_PROFILE_OFF {
-        return map_get_first_or_profiled(map, key, khash);
+        return map_get_first_or_profiled(map, key, khash, out);
     }
-    value_in_slot(map, probe_string(map, key, khash))
+    value_in_slot(map, probe_string(map, key, khash), out)
+}
+
+/// The value under `key` in a String map, borrowed by value.
+#[inline]
+pub(crate) unsafe fn map_value(map: *const LinMap, key: *const LinString) -> Option<TaggedVal> {
+    let mut out = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+    lin_map_get_into(map, key, &mut out).as_ref().copied()
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn map_get_first_or_profiled(map: *const LinMap, key: *const LinString, khash: u64) -> *const TaggedVal {
+unsafe fn map_get_first_or_profiled(
+    map: *const LinMap,
+    key: *const LinString,
+    khash: u64,
+    out: *mut TaggedVal,
+) -> *const TaggedVal {
     let idx = if map_profile_state() == 2 {
         MAP_GETS.fetch_add(1, Ordering::Relaxed);
         find_slot_string_profiled(map, key, khash)
     } else {
         find_slot_string(map, key, khash)
     };
-    value_in_slot(map, idx)
+    value_in_slot(map, idx, out)
 }
 
 /// The borrowed value in slot `idx` of a hash table, null when the slot is empty.
 #[inline(always)]
-unsafe fn value_in_slot(map: *const LinMap, idx: usize) -> *const TaggedVal {
+unsafe fn value_in_slot(map: *const LinMap, idx: usize, out: *mut TaggedVal) -> *const TaggedVal {
     let vk = (*map).value_kind;
     if *(*map).ctrl.add(idx) == CTRL_EMPTY {
         std::ptr::null()
     } else {
-        slot_value_ptr(vk, slot_at((*map).slots, idx, slot_stride(vk)))
+        slot_value_ptr(vk, slot_at((*map).slots, idx, slot_stride(vk)), out)
     }
 }
 
@@ -1474,49 +1488,30 @@ unsafe fn map_store_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) 
     }
 }
 
-/// Look up `key` (Int map, or dense map). Returns borrowed pointer or null if absent.
-#[no_mangle]
-pub unsafe extern "C" fn lin_map_get_int(map: *const LinMap, key: i64) -> *const TaggedVal {
-    get_int_with(map, key, || ring_slot())
-}
-
-/// `lin_map_get_int` for compiled code: a homogeneous value is rebuilt into the 16-byte `out`
-/// (an entry-block stack slot at the call site) instead of the thread-local scratch ring, so the
-/// lookup touches no thread-local storage. The result is valid until the same call site runs again.
+/// Look up `key` (Int map, or dense map). Returns a borrowed pointer, null if absent. A value of a
+/// map with one value kind is rebuilt into the 16-byte `out` (in compiled code an entry-block stack
+/// slot at the call site), so the result is valid until `out` is next written.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_get_int_into(map: *const LinMap, key: i64, out: *mut TaggedVal) -> *const TaggedVal {
-    get_int_with(map, key, || out)
-}
-
-#[inline(always)]
-unsafe fn get_int_with(map: *const LinMap, key: i64, out: impl FnOnce() -> *mut TaggedVal) -> *const TaggedVal {
     if map.is_null() { return std::ptr::null(); }
     // Dense path: O(1) flat-array lookup (no hash, no probe, no branch-on-ctrl-byte).
     if (*map).key_kind == KEY_KIND_DENSE {
         if key < 0 { return std::ptr::null(); }
-        return dense_get_with(map, key as u64, out);
+        return dense_get(map, key as u64, out);
     }
     if (*map).ctrl.is_null() || (*map).len == 0 {
         return std::ptr::null();
     }
     let key_bits = key as u64;
     let khash = int_key_hash(key_bits);
-    let idx = find_slot_int(map, key_bits, khash);
-    let vk = (*map).value_kind;
-    let ctrl_byte = *(*map).ctrl.add(idx);
-    if ctrl_byte == CTRL_EMPTY {
-        std::ptr::null()
-    } else {
-        let slot = slot_at((*map).slots, idx, slot_stride(vk));
-        if vk == VKIND_MIXED {
-            slot.add(SLOT_VAL_OFF) as *const TaggedVal
-        } else {
-            let p = out();
-            (*p).tag = vk as u8;
-            (*p).payload = *(slot.add(SLOT_VAL_OFF) as *const u64);
-            p as *const TaggedVal
-        }
-    }
+    value_in_slot(map, find_slot_int(map, key_bits, khash), out)
+}
+
+/// The value under `key` in an Int or dense map, borrowed by value.
+#[inline]
+pub(crate) unsafe fn map_value_int(map: *const LinMap, key: i64) -> Option<TaggedVal> {
+    let mut out = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+    lin_map_get_int_into(map, key, &mut out).as_ref().copied()
 }
 
 /// Decode a BOXED map key: `Some(Ok(i64))` for an integer tag, `Some(Err(LinString*))` for a string,
@@ -1538,17 +1533,21 @@ unsafe fn tagged_map_key(key: *const TaggedVal) -> Option<Result<i64, *mut LinSt
 /// Int-keyed, so dispatch on the key's runtime tag. Returns a borrowed pointer, or null if absent or
 /// the key kind does not match the map's.
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_get_tagged_key(map: *const LinMap, key: *const TaggedVal) -> *const TaggedVal {
+pub unsafe extern "C" fn lin_map_get_tagged_key_into(
+    map: *const LinMap,
+    key: *const TaggedVal,
+    out: *mut TaggedVal,
+) -> *const TaggedVal {
     if map.is_null() { return std::ptr::null(); }
     let is_int_map = (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE;
     match tagged_map_key(key) {
-        Some(Ok(i)) if is_int_map => lin_map_get_int(map, i),
-        Some(Err(s)) if !is_int_map => lin_map_get(map, s),
+        Some(Ok(i)) if is_int_map => lin_map_get_int_into(map, i, out),
+        Some(Err(s)) if !is_int_map => lin_map_get_into(map, s, out),
         _ => std::ptr::null(),
     }
 }
 
-/// Insert / overwrite with a BOXED generic key (ADR-026; the set twin of `lin_map_get_tagged_key`).
+/// Insert / overwrite with a BOXED generic key (ADR-026; the set twin of `lin_map_get_tagged_key_into`).
 /// A type-erased `var m: { K: V } = {}` is allocated String-keyed; while it is still EMPTY (no
 /// entries and no backing storage yet) it is re-committed to the kind of the first key stored, so an
 /// int-keyed `fromEntries` builds a real Int map (and a String key re-commits an empty Int / Dense
@@ -1597,12 +1596,20 @@ pub unsafe extern "C-unwind" fn lin_map_set_tagged_key(map: *mut LinMap, key: *c
     }
 }
 
+/// The value under the key `key_ptr[..key_len]`, borrowed by value.
+#[inline]
+pub(crate) unsafe fn map_value_bytes(map: *const LinMap, key_ptr: *const u8, key_len: u32) -> Option<TaggedVal> {
+    let mut out = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
+    lin_map_get_bytes_into(map, key_ptr, key_len, &mut out).as_ref().copied()
+}
+
 /// Lookup by raw UTF-8 key bytes — avoids allocating a temporary `LinString`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_map_get_bytes(
+pub unsafe extern "C" fn lin_map_get_bytes_into(
     map: *const LinMap,
     key_ptr: *const u8,
     key_len: u32,
+    out: *mut TaggedVal,
 ) -> *const TaggedVal {
     if map.is_null() || (*map).ctrl.is_null() || (*map).len == 0 || (*map).key_kind != KEY_KIND_STRING {
         return std::ptr::null();
@@ -1629,7 +1636,7 @@ pub unsafe extern "C" fn lin_map_get_bytes(
             if kl == bytes.len() {
                 let kb = std::slice::from_raw_parts((*slot_key_ptr).data.as_ptr(), kl);
                 if bytes_eq(kb, bytes) {
-                    return slot_value_ptr(vk, slot);
+                    return slot_value_ptr(vk, slot, out);
                 }
             }
         }
@@ -1685,7 +1692,7 @@ pub(crate) unsafe fn map_store_bytes(map: *mut LinMap, key_ptr: *const u8, key_l
         if c == CTRL_EMPTY {
             // New key: materialise the LinString and insert.
             let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
-            // Store the cached hash so subsequent lin_map_get fast-paths can reuse it.
+            // Store the cached hash so subsequent lin_map_get_into fast-paths can reuse it.
             LinString::store_hash(key_str, khash);
             #[cfg(feature = "shared-rc")]
             if (*map).refcount >= crate::string::IMMORTAL_RC {
@@ -1934,7 +1941,7 @@ pub unsafe extern "C" fn lin_map_upsert_slot_int(
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_has(map: *const LinMap, key: *const LinString) -> u8 {
-    if lin_map_get(map, key).is_null() { 0 } else { 1 }
+    map_value(map, key).is_some() as u8
 }
 
 #[no_mangle]
@@ -1978,11 +1985,9 @@ pub unsafe extern "C" fn lin_map_values(map: *const LinMap) -> *mut crate::array
         for i in 0..len as usize {
             let key = *(*map).order.add(i);
             let v = if is_int {
-                let p = lin_map_get_int(map, key as i64);
-                if p.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p }
+                map_value_int(map, key as i64).unwrap_or(TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 })
             } else {
-                let p = lin_map_get(map, key as *const LinString);
-                if p.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p }
+                map_value(map, key as *const LinString).unwrap_or(TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 })
             };
             let dst = (*arr).data.add(i) as *mut TaggedVal;
             (*dst).tag = v.tag;
@@ -2014,11 +2019,9 @@ pub unsafe extern "C" fn lin_map_entries(map: *const LinMap) -> *mut crate::arra
                 (*(*pair).data.add(0)).payload = key;
             }
             let v = if is_int {
-                let p = lin_map_get_int(map, key as i64);
-                if p.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p }
+                map_value_int(map, key as i64).unwrap_or(TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 })
             } else {
-                let p = lin_map_get(map, key as *const LinString);
-                if p.is_null() { TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 } } else { *p }
+                map_value(map, key as *const LinString).unwrap_or(TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 })
             };
             let val_dst = (*pair).data.add(1) as *mut TaggedVal;
             (*val_dst).tag = v.tag;
@@ -2253,15 +2256,26 @@ pub unsafe extern "C" fn lin_map_key_str_at(map: *const LinMap, i: i64) -> *mut 
     key
 }
 
-/// The value under the `i`th key, borrowed from the map by value: no retain, and no trip through the
-/// thread-local ring that `lin_map_get` returns a homogeneous value in. `i` is below the length.
+/// [`lin_map_key_str_at`] with no reference for the caller.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_key_str_borrow(map: *const LinMap, i: i64) -> *mut LinString {
+    *(*map).order.add(i as usize) as *mut LinString
+}
+
+/// [`lin_map_value_str_at`] with no reference for the caller.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_map_value_str_borrow(map: *const LinMap, i: i64) -> *mut LinString {
+    value_at(map, i).payload as *mut LinString
+}
+
+/// The value under the `i`th key, borrowed from the map by value: no retain. `i` is below the length.
 #[inline(always)]
 unsafe fn value_at(map: *const LinMap, i: i64) -> TaggedVal {
     let key = *(*map).order.add(i as usize);
     let hash = match (*map).key_kind {
         KEY_KIND_STRING => hash_string_key(key as *const LinString),
         KEY_KIND_INT => int_key_hash(key),
-        _ => return *lin_map_get_int(map, key as i64),
+        _ => return map_value_int(map, key as i64).unwrap_unchecked(),
     };
     // The key is in the table, and a string key is the very object the slot holds.
     let vk = (*map).value_kind;
@@ -2322,56 +2336,55 @@ pub unsafe extern "C" fn lin_to_map_view(p: *const u8) -> *mut LinMap {
 /// Structural, order-independent equality of two maps.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -> u8 {
-    if a == b { return 1; }
-    if a.is_null() || b.is_null() { return 0; }
-    // Dense and SwissTable maps with same key_kind=DENSE are treated equally by content.
-    // Mixed key-kinds (DENSE vs INT) should still compare equal if content matches.
-    if (*a).len != (*b).len { return 0; }
-    if (*a).len > 0 && map_is_int_keyed(a) != map_is_int_keyed(b) { return 0; }
-    // Dense path: iterate via order list, check each key in b.
-    if (*a).key_kind == KEY_KIND_DENSE || (*b).key_kind == KEY_KIND_DENSE {
-        // Walk a's entries, look up in b.
-        let len = (*a).len as usize;
-        if len == 0 { return 1; }
-        if (*a).order.is_null() { return 1; }
-        for i in 0..len {
-            let key = *(*a).order.add(i);
-            let ap = lin_map_get_int(a, key as i64);
-            if ap.is_null() { return 0; }
-            let av = *ap;
-            // Get value from b (supports both key_kind).
-            let bval = lin_map_get_int(b, key as i64);
-            if bval.is_null() { return 0; }
+    crate::deep::walk_into(a as usize, b as usize, || {
+        if a == b { return 1; }
+        if a.is_null() || b.is_null() { return 0; }
+        // Dense and SwissTable maps with same key_kind=DENSE are treated equally by content.
+        // Mixed key-kinds (DENSE vs INT) should still compare equal if content matches.
+        if (*a).len != (*b).len { return 0; }
+        if (*a).len > 0 && map_is_int_keyed(a) != map_is_int_keyed(b) { return 0; }
+        // Dense path: iterate via order list, check each key in b.
+        if (*a).key_kind == KEY_KIND_DENSE || (*b).key_kind == KEY_KIND_DENSE {
+            // Walk a's entries, look up in b.
+            let len = (*a).len as usize;
+            if len == 0 { return 1; }
+            if (*a).order.is_null() { return 1; }
+            for i in 0..len {
+                let key = *(*a).order.add(i);
+                let Some(av) = map_value_int(a, key as i64) else { return 0 };
+                // Get value from b (supports both key_kind).
+                let Some(bv) = map_value_int(b, key as i64) else { return 0 };
+                let av_ptr = &av as *const TaggedVal as *const u8;
+                if crate::tagged::lin_tagged_eq(av_ptr, &bv as *const TaggedVal as *const u8) == 0 {
+                    return 0;
+                }
+            }
+            return 1;
+        }
+        if (*a).ctrl.is_null() { return 1; } // len matched and a is empty → equal
+        let cap = (*a).cap as usize;
+        let is_int = (*a).key_kind == KEY_KIND_INT;
+        let vk = (*a).value_kind;
+        let stride = slot_stride(vk);
+        let ctrl = (*a).ctrl;
+        let base = (*a).slots;
+        for i in 0..cap {
+            if *ctrl.add(i) == CTRL_EMPTY { continue; }
+            let slot = slot_at(base, i, stride);
+            let av = slot_value_owned(slot, vk);
+            let bval = if is_int {
+                map_value_int(b, slot_key(slot) as i64)
+            } else {
+                map_value(b, slot_key(slot) as *const LinString)
+            };
+            let Some(bv) = bval else { return 0 };
             let av_ptr = &av as *const TaggedVal as *const u8;
-            if crate::tagged::lin_tagged_eq(av_ptr, bval as *const u8) == 0 {
+            if crate::tagged::lin_tagged_eq(av_ptr, &bv as *const TaggedVal as *const u8) == 0 {
                 return 0;
             }
         }
-        return 1;
-    }
-    if (*a).ctrl.is_null() { return 1; } // len matched and a is empty → equal
-    let cap = (*a).cap as usize;
-    let is_int = (*a).key_kind == KEY_KIND_INT;
-    let vk = (*a).value_kind;
-    let stride = slot_stride(vk);
-    let ctrl = (*a).ctrl;
-    let base = (*a).slots;
-    for i in 0..cap {
-        if *ctrl.add(i) == CTRL_EMPTY { continue; }
-        let slot = slot_at(base, i, stride);
-        let av = slot_value_owned(slot, vk);
-        let bval = if is_int {
-            lin_map_get_int(b, slot_key(slot) as i64)
-        } else {
-            lin_map_get(b, slot_key(slot) as *const LinString)
-        };
-        if bval.is_null() { return 0; }
-        let av_ptr = &av as *const TaggedVal as *const u8;
-        if crate::tagged::lin_tagged_eq(av_ptr, bval as *const u8) == 0 {
-            return 0;
-        }
-    }
-    1
+        1
+    })
 }
 
 /// Merge `src` into `dst` (object spread). Iterates in insertion order.
@@ -2434,8 +2447,7 @@ unsafe fn check_merge_key_kinds(dst: *const LinMap, src: *const LinMap) {
 unsafe fn copy_map_entry(dst: *mut LinMap, src: *const LinMap, key: u64) {
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     if map_is_int_keyed(src) {
-        let p = lin_map_get_int(src, key as i64);
-        let v = if p.is_null() { null_tv } else { *p };
+        let v = map_value_int(src, key as i64).unwrap_or(null_tv);
         if map_is_int_keyed(dst) {
             lin_map_set_int(dst, key as i64, &v);
         } else {
@@ -2448,8 +2460,7 @@ unsafe fn copy_map_entry(dst: *mut LinMap, src: *const LinMap, key: u64) {
         // Callers run `check_merge_key_kinds` first; this is a defensive backstop.
         check_merge_key_kinds(dst, src);
     } else {
-        let p = lin_map_get(src, key as *const LinString);
-        let v = if p.is_null() { null_tv } else { *p };
+        let v = map_value(src, key as *const LinString).unwrap_or(null_tv);
         lin_map_set(dst, key as *mut LinString, &v);
     }
 }
@@ -2542,9 +2553,37 @@ pub unsafe extern "C" fn lin_union_force_to_map(tv: *const u8) -> *mut LinMap {
     dynamic_to_map(tv as *const TaggedVal)
 }
 
+/// The map a `{ K: V } | Null` box holds, with a reference of its own, or null for `Null`. A record in
+/// the box is materialised as [`dynamic_to_map`] does.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_or_null(tv: *const u8) -> *mut LinMap {
+    let tv = tv as *const TaggedVal;
+    if tv.is_null() || (*tv).tag == crate::tagged::TAG_NULL {
+        return std::ptr::null_mut();
+    }
+    dynamic_to_map(tv)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A lookup into storage of its own, leaked so that the assertions can hold any number.
+    unsafe fn slot() -> *mut TaggedVal {
+        Box::into_raw(Box::new(TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 }))
+    }
+    unsafe fn lin_map_get(map: *const LinMap, key: *const LinString) -> *const TaggedVal {
+        lin_map_get_into(map, key, slot())
+    }
+    unsafe fn lin_map_get_int(map: *const LinMap, key: i64) -> *const TaggedVal {
+        lin_map_get_int_into(map, key, slot())
+    }
+    unsafe fn lin_map_get_bytes(map: *const LinMap, key: *const u8, len: u32) -> *const TaggedVal {
+        lin_map_get_bytes_into(map, key, len, slot())
+    }
+    unsafe fn lin_map_get_tagged_key(map: *const LinMap, key: *const TaggedVal) -> *const TaggedVal {
+        lin_map_get_tagged_key_into(map, key, slot())
+    }
     use crate::string::lin_string_alloc;
     use crate::tagged::{TaggedVal, TAG_INT32, TAG_STR, TAG_INT64};
 

@@ -33,6 +33,7 @@
 //! The pass always runs (there is no opt-out). `LIN_RC_INSERT_STATS=1` prints how many classes were
 //! taken and why the rest were not (and reports instead of failing on an untaken class).
 
+use std::cell::{OnceCell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use lin_check::types::Type;
@@ -686,10 +687,17 @@ fn is_value_ty(ty: &Type) -> bool {
 /// A `Coerce` whose result is the same managed pointer as its source. A boxed nullable record narrowed into its record is
 /// not one, even though the type table calls it the identity: codegen projects a fresh +1 (`nullable_record_projection_is_fresh`).
 pub(crate) fn is_alias_coerce(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+    #[cfg(test)]
+    ALIAS_COERCE_QUESTIONS.with(|c| c.set(c.get() + 1));
     conv::aliases_source(from_ty, to_ty)
         && managed_ty(from_ty)
         && managed_ty(to_ty)
         && !conv::nullable_record_projection_is_fresh(&func.repr_of(src), from_ty, to_ty)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ALIAS_COERCE_QUESTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Module-wide facts the tables need besides the instruction itself.
@@ -1035,66 +1043,124 @@ fn owner_boxes(func: &LinFunction, box_parent: &HashMap<Temp, Temp>) -> HashSet<
     boxes.into_iter().filter(|b| !box_parent.contains_key(b) && ended.contains(&g(*b)) && !tainted.contains(&g(*b))).collect()
 }
 
-/// The `Copy` / `Bind` / identity-`Coerce` alias group of `t` (the same pointer under another name).
-fn pointer_aliases(func: &LinFunction, t: Temp) -> HashSet<Temp> {
-    let mut g: HashSet<Temp> = HashSet::from([t]);
-    loop {
-        let before = g.len();
-        for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
-            let pair = match i {
-                Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => Some((*dst, *src)),
-                Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(func, *src, from_ty, to_ty) => Some((*dst, *src)),
-                _ => None,
-            };
-            if let Some((d, s)) = pair {
-                if g.contains(&d) || g.contains(&s) {
-                    g.insert(d);
-                    g.insert(s);
-                }
-            }
-        }
-        if g.len() == before {
-            return g;
-        }
-    }
+/// What the questions about a container need from its function, each gathered in one walk when first
+/// asked for, so that asking about many instructions does not walk the function for each. It borrows the
+/// function: changing the function means building another.
+pub(crate) struct Facts<'f> {
+    pub func: &'f LinFunction,
+    roots: OnceCell<HashMap<Temp, Temp>>,
+    local: OnceCell<HashSet<Temp>>,
+    defs: OnceCell<HashMap<Temp, Vec<&'f Instruction>>>,
+    pinned: RefCell<HashMap<Temp, bool>>,
 }
 
-/// A container this function allocated (an object or array literal) that never leaves it: no call, closure, store,
-/// cell, global, phi or return ever sees it, so only this function's own writes through it can change it.
-pub(crate) fn local_container(func: &LinFunction, container: Temp) -> bool {
-    let g = pointer_aliases(func, container);
-    let made_here = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } if g.contains(dst)));
-    if !made_here {
-        return false;
+impl<'f> Facts<'f> {
+    pub(crate) fn new(func: &'f LinFunction) -> Self {
+        Facts { func, roots: OnceCell::new(), local: OnceCell::new(), defs: OnceCell::new(), pinned: RefCell::default() }
     }
-    for b in &func.blocks {
-        for i in &b.instructions {
-            let uses = crate::liveness::instr_use_def(i).0;
-            if !uses.iter().any(|u| g.contains(u)) {
-                continue;
-            }
-            let ok = match i {
-                Instruction::Copy { .. } | Instruction::Bind { .. } | Instruction::Coerce { .. } => {
-                    // only an alias of the same pointer (already in the group), never a conversion that may hand it on
-                    crate::liveness::instr_use_def(i).1.iter().all(|d| g.contains(d))
+
+    fn instructions(&self) -> impl Iterator<Item = &'f Instruction> {
+        self.func.blocks.iter().flat_map(|b| b.instructions.iter())
+    }
+
+    /// One temp standing for every name of `t`'s pointer: its `Copy` / `Bind` / identity-`Coerce` alias group.
+    fn root(&self, t: Temp) -> Temp {
+        let roots = self.roots.get_or_init(|| {
+            fn find(parent: &mut HashMap<Temp, Temp>, t: Temp) -> Temp {
+                let mut root = t;
+                while let Some(&p) = parent.get(&root) {
+                    root = p;
                 }
-                Instruction::Index { object, key, .. } => g.contains(object) && !g.contains(key),
-                Instruction::FieldGet { object, .. } => g.contains(object),
-                Instruction::SealedArrayFieldGet { array, .. } | Instruction::BoxedArrayFieldGet { array, .. } => g.contains(array),
-                Instruction::IndexSet { object, key, value, .. } => g.contains(object) && !g.contains(key) && !g.contains(value),
-                Instruction::FieldSet { object, value, .. } => g.contains(object) && !g.contains(value),
-                Instruction::Retain { .. } | Instruction::Release { .. } => true,
-                _ => false,
-            };
-            if !ok {
-                return false;
+                if root != t {
+                    parent.insert(t, root);
+                }
+                root
             }
-        }
-        if crate::liveness::terminator_uses(&b.terminator).iter().any(|u| g.contains(u)) {
-            return false;
+            let mut parent: HashMap<Temp, Temp> = HashMap::new();
+            for i in self.instructions() {
+                let (d, s) = match i {
+                    Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => (*dst, *src),
+                    Instruction::Coerce { dst, src, from_ty, to_ty } if is_alias_coerce(self.func, *src, from_ty, to_ty) => (*dst, *src),
+                    _ => continue,
+                };
+                let (d, s) = (find(&mut parent, d), find(&mut parent, s));
+                if d != s {
+                    parent.insert(d, s);
+                }
+            }
+            let names: Vec<Temp> = parent.keys().copied().collect();
+            names.into_iter().map(|t| (t, find(&mut parent, t))).collect()
+        });
+        roots.get(&t).copied().unwrap_or(t)
+    }
+
+    fn same_pointer(&self, a: Temp, b: Temp) -> bool {
+        a == b || self.root(a) == self.root(b)
+    }
+
+    /// A container this function allocated (an object or array literal) that never leaves it: no call, closure, store,
+    /// cell, global, phi or return ever sees it, so only this function's own writes through it can change it.
+    pub(crate) fn is_local(&self, container: Temp) -> bool {
+        let local = self.local.get_or_init(|| {
+            let mut local: HashSet<Temp> = self
+                .instructions()
+                .filter_map(|i| match i {
+                    Instruction::MakeObject { dst, stack: false, .. } | Instruction::MakeArray { dst, .. } => Some(self.root(*dst)),
+                    _ => None,
+                })
+                .collect();
+            for b in &self.func.blocks {
+                for i in &b.instructions {
+                    for used in crate::liveness::instr_use_def(i).0 {
+                        let group = self.root(used);
+                        if local.contains(&group) && !self.keeps_local(i, group) {
+                            local.remove(&group);
+                        }
+                    }
+                }
+                for used in crate::liveness::terminator_uses(&b.terminator) {
+                    local.remove(&self.root(used));
+                }
+            }
+            local
+        });
+        local.contains(&self.root(container))
+    }
+
+    /// Whether `i`, which uses a member of the alias group `group`, lets no member of it leave the function.
+    fn keeps_local(&self, i: &Instruction, group: Temp) -> bool {
+        let member = |t: &Temp| self.root(*t) == group;
+        match i {
+            Instruction::Copy { .. } | Instruction::Bind { .. } | Instruction::Coerce { .. } => {
+                // only an alias of the same pointer (already in the group), never a conversion that may hand it on
+                crate::liveness::instr_use_def(i).1.iter().all(member)
+            }
+            Instruction::Index { object, key, .. } => member(object) && !member(key),
+            Instruction::FieldGet { object, .. } => member(object),
+            Instruction::SealedArrayFieldGet { array, .. } | Instruction::BoxedArrayFieldGet { array, .. } => member(array),
+            Instruction::IndexSet { object, key, value, .. } => member(object) && !member(key) && !member(value),
+            Instruction::FieldSet { object, value, .. } => member(object) && !member(value),
+            Instruction::Retain { .. } | Instruction::Release { .. } => true,
+            _ => false,
         }
     }
-    true
+
+    /// The instructions that define `t`.
+    pub(crate) fn defs(&self, t: Temp) -> &[&'f Instruction] {
+        let defs = self.defs.get_or_init(|| {
+            let mut defs: HashMap<Temp, Vec<&'f Instruction>> = HashMap::new();
+            for i in self.instructions() {
+                for d in crate::liveness::instr_use_def(i).1 {
+                    let of = defs.entry(d).or_default();
+                    if !of.last().is_some_and(|last| std::ptr::eq(*last, i)) {
+                        of.push(i);
+                    }
+                }
+            }
+            defs
+        });
+        defs.get(&t).map_or(&[], Vec::as_slice)
+    }
 }
 
 /// A slot of this type holds only scalars and `Null`: storing into it overwrites the slot and releases nothing a
@@ -1114,32 +1180,29 @@ pub(crate) fn scalar_only_slot(ty: &Type) -> bool {
 /// the container is local to the function and not handed to the call. Calls proven to leave the heap alone
 /// (`Writes::call_leaves_heap`) and read-only intrinsics change nothing. A container that is immutable and pinned
 /// ([`immutable_pinned`]) is never asked about: nothing changes it.
-pub(crate) fn may_change_container(func: &LinFunction, writes: &crate::rc_elide::Writes, container: Temp, local: bool, instr: &Instruction) -> bool {
+pub(crate) fn may_change_container(facts: &Facts, writes: &crate::rc_elide::Writes, container: Temp, instr: &Instruction) -> bool {
     use Instruction::*;
+    let func = facts.func;
     let loose = |t: &Type| matches!(t, Type::TypeVar(_) | Type::Named(_) | Type::Union(_));
     match instr {
         IndexSet { object, obj_ty, .. } | FieldSet { object, obj_ty, .. } => {
             let cty = ty_of(func, container);
-            pointer_aliases(func, container).contains(object) || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
+            facts.same_pointer(container, *object) || (!facts.is_local(container) && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
         }
-        CellSet { ty, .. } | GlobalValSet { ty, .. } => !local && !scalar_only_slot(ty),
+        CellSet { ty, .. } | GlobalValSet { ty, .. } => !scalar_only_slot(ty) && !facts.is_local(container),
         Call { args, .. } => {
             if writes.call_leaves_heap(&func.temp_types, instr) {
                 return false;
             }
-            !local || {
-                let g = pointer_aliases(func, container);
-                args.iter().any(|a| g.contains(a))
-            }
+            !facts.is_local(container) || args.iter().any(|a| facts.same_pointer(container, *a))
         }
         // an intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed, and changes anything else only by
         // running code it is handed as a callable (`intrinsic_arg_runs_code`); an unaudited one may do anything
         CallIntrinsic { intrinsic, args, .. } => {
             let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
-            let g = pointer_aliases(func, container);
-            let handed = args.iter().enumerate().any(|(k, a)| g.contains(a) && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
+            let handed = args.iter().enumerate().any(|(k, a)| facts.same_pointer(container, *a) && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
             let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(intrinsic_arg_runs_code));
-            handed || (runs_code && (!local || args.iter().any(|a| g.contains(a))))
+            handed || (runs_code && (!facts.is_local(container) || args.iter().any(|a| facts.same_pointer(container, *a))))
         }
         _ => false,
     }
@@ -1320,17 +1383,17 @@ fn is_null_const(func: &LinFunction, t: Temp) -> bool {
 /// `val`, or a field read out of such a record. A slot of it then holds its value for as long as the function can
 /// name the container, whatever the calls and stores in between do. (A record read out of a mutable container
 /// without a reference of its own is not pinned: a store into that container can free it.)
-pub(crate) fn immutable_pinned(func: &LinFunction, writes: &crate::rc_elide::Writes, container: Temp) -> bool {
-    fn pinned(func: &LinFunction, writes: &crate::rc_elide::Writes, t: Temp, depth: u32) -> bool {
+pub(crate) fn immutable_pinned(facts: &Facts, writes: &crate::rc_elide::Writes, container: Temp) -> bool {
+    fn pinned(facts: &Facts, writes: &crate::rc_elide::Writes, t: Temp, depth: u32) -> bool {
+        let func = facts.func;
         if depth > 16 || !writes.immutable_value(&ty_of(func, t)) {
             return false;
         }
-        let mut defs = func.blocks.iter().flat_map(|b| b.instructions.iter()).filter(|i| crate::liveness::instr_use_def(i).1.contains(&t));
-        match (defs.next(), defs.next()) {
-            (None, _) => func.params.iter().any(|(p, _)| *p == t),
-            (Some(def), None) => match def {
-                Instruction::Copy { src, .. } | Instruction::Bind { src, .. } => pinned(func, writes, *src, depth + 1),
-                Instruction::FieldGet { object, obj_ty, .. } => writes.immutable_value(obj_ty) && pinned(func, writes, *object, depth + 1),
+        match facts.defs(t) {
+            [] => func.params.iter().any(|(p, _)| *p == t),
+            [def] => match def {
+                Instruction::Copy { src, .. } | Instruction::Bind { src, .. } => pinned(facts, writes, *src, depth + 1),
+                Instruction::FieldGet { object, obj_ty, .. } => writes.immutable_value(obj_ty) && pinned(facts, writes, *object, depth + 1),
                 Instruction::GlobalValGet { immutable, .. } => *immutable,
                 Instruction::MakeObject { .. } => true,
                 _ => false,
@@ -1338,22 +1401,26 @@ pub(crate) fn immutable_pinned(func: &LinFunction, writes: &crate::rc_elide::Wri
             _ => false,
         }
     }
-    pinned(func, writes, container, 0)
+    if let Some(&known) = facts.pinned.borrow().get(&container) {
+        return known;
+    }
+    let answer = pinned(facts, writes, container, 0);
+    facts.pinned.borrow_mut().insert(container, answer);
+    answer
 }
 
 /// Whether some instruction that may change `container` ([`may_change_container`]) runs while a member of `group` (a
 /// borrowed read out of it) is live or is used by it.
-fn container_may_change_under(func: &LinFunction, writes: &crate::rc_elide::Writes, live: &crate::liveness::Liveness, group: &[Temp], container: Temp) -> bool {
-    if immutable_pinned(func, writes, container) {
+fn container_may_change_under(facts: &Facts, writes: &crate::rc_elide::Writes, live: &crate::liveness::Liveness, group: &[Temp], container: Temp) -> bool {
+    if immutable_pinned(facts, writes, container) {
         return false;
     }
-    let local = local_container(func, container);
-    for b in &func.blocks {
+    for b in &facts.func.blocks {
         for (k, i) in b.instructions.iter().enumerate() {
             if !group.iter().any(|t| live.is_live_before(b.id, k, *t)) {
                 continue;
             }
-            if may_change_container(func, writes, container, local, i) {
+            if may_change_container(facts, writes, container, i) {
                 return true;
             }
         }
@@ -1518,6 +1585,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
     // passed to a borrowing call, copied into a container), so keeping the container alive until its last
     // use is all that is needed; it must never escape (return, phi, closure capture, cell / global store).
     let read_live = if read_candidates.is_empty() { None } else { Some(crate::liveness::Liveness::compute(func)) };
+    let facts = Facts::new(func);
     'read: for (read, container) in read_candidates {
         // the read and its `Copy` / `Bind` aliases (the same pointer): every use of every member must be an instant read
         let mut group: Vec<Temp> = vec![read];
@@ -1599,7 +1667,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
         }
         // the container must not change while the read is live: a write of the slot it points at frees the value (#519)
         if let Some(live) = &read_live {
-            if container_may_change_under(func, writes, live, &group, container) {
+            if container_may_change_under(&facts, writes, live, &group, container) {
                 continue 'read;
             }
         }
@@ -1822,12 +1890,13 @@ pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
                 one(*dst, Def::Unknown("conversion"))
             }
         }
-        Call { dst, callee, ret_ty, .. } => {
+        Call { dst, callee, args, ret_ty } => {
             if !managed_ty(ret_ty) {
                 return vec![];
             }
             match callee {
                 CallTarget::Named(n) if crate::lower::is_borrowed_val_wrapper(n) => one(*dst, Def::Stable),
+                CallTarget::Named(n) if crate::lower::is_map_str_borrow(n) => one(*dst, Def::View(args[0])),
                 _ => one(*dst, Def::Owned),
             }
         }
@@ -1945,6 +2014,7 @@ pub(crate) fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
 /// and build a new value; `lin_stream_cycle` and `lin_stream_repeat` take their own reference with `lin_tagged_clone`.
 const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_iterable_length",
+    "lin_map_or_null",
     "lin_array_concat_dyn",
     "lin_array_append_dyn",
     "lin_array_prepend_dyn",
@@ -2470,6 +2540,9 @@ const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
     "lin_pair_try_parse_float32_range",
     "lin_pair_try_parse_float64_range",
     "lin_string_char_code",
+    "lin_string_ascii_code",
+    "lin_string_ascii_char",
+    "lin_string_ascii_covers",
     "lin_string_ends_with",
     "lin_string_field",
     "lin_string_field_count",
@@ -2500,7 +2573,11 @@ const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
 /// nothing a borrowed view into a container could point at, and no code to run.
 pub(crate) fn leaf_runtime_call(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
     match instr {
-        Instruction::Call { callee: CallTarget::Named(n), args, .. } => LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args),
+        Instruction::Call { callee: CallTarget::Named(n), args, .. } => {
+            // Takes a reference to the map in its box, or builds one, and reading an entry of a map
+            // changes nothing that exists.
+            n == "lin_map_or_null" || crate::lower::is_map_entry_read(n) || (LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args))
+        }
         _ => false,
     }
 }

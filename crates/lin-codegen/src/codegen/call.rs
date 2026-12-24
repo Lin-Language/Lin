@@ -629,6 +629,7 @@ impl<'ctx> Codegen<'ctx> {
                     } else {
                         self.llvm_type(ret).fn_type(&llvm_params, false)
                     };
+                    self.forward_syms.insert(symbol.clone());
                     self.module.add_function(&symbol, fn_ty, None)
                 });
                 self.boxed_abi_wrapper_ret(entry, Some(ret), Some(&params[..arity])).as_global_value().as_pointer_value()
@@ -1020,9 +1021,8 @@ impl<'ctx> Codegen<'ctx> {
             Type::Never => None,
             Type::TypeVar(n) if *n != u32::MAX => None,
             _ if Self::closure_sig_converted(ty) => None,
-            _ if Self::sealed_fields(ty).is_some() => {
-                Self::same_slot_record_layout(ty, ty).then(|| Self::closure_sig_key(ty))
-            }
+            _ if Self::sealed_fields(ty).is_some_and(|f| Type::same_layout(f, f)) => Some(Self::closure_sig_key(ty)),
+            _ if Self::sealed_fields(ty).is_some() => None,
             _ => Some(format!("{:?}", ty.erase_lambda_sets())),
         }
     }
@@ -1063,7 +1063,7 @@ impl<'ctx> Codegen<'ctx> {
 
     fn closure_sig_key(t: &Type) -> String {
         match Self::sealed_fields(t) {
-            Some(f) => format!("{{{}}}", f.iter().map(|(k, ft)| format!("{k}:{}", Self::closure_sig_key(ft))).collect::<Vec<_>>().join(",")),
+            Some(f) => format!("{{{}}}", f.iter().map(|(k, ft)| format!("{k}:{}", Self::closure_sig_key(&ft.by_name()))).collect::<Vec<_>>().join(",")),
             None => format!("{:?}", if matches!(t, Type::StrLit(_)) { Type::Str } else { t.clone() }),
         }
     }

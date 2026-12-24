@@ -1,4 +1,4 @@
-use crate::map::{lin_map_alloc, map_store, lin_map_get_bytes, LinMap};
+use crate::map::{lin_map_alloc, map_store, map_value_bytes, LinMap};
 use crate::tagged::{TaggedVal, TAG_STR, TAG_MAP, TAG_INT32, alloc_tagged};
 use crate::fs::{make_string, resolve_lin_str, make_error_tagged};
 use crate::string::{LinString, lin_string_release};
@@ -208,22 +208,16 @@ unsafe fn build_request_object(req: &ParsedRequest) -> *mut u8 {
 
 /// Read a String field from a LinMap by key bytes, if present and TAG_STR.
 unsafe fn map_get_string(map: *const LinMap, key: &str) -> Option<String> {
-    let tv = lin_map_get_bytes(map, key.as_ptr(), key.len() as u32);
-    if tv.is_null() || (*tv).tag != TAG_STR {
-        return None;
-    }
-    let s = (*tv).payload as *const LinString;
+    let tv = map_value_bytes(map, key.as_ptr(), key.len() as u32).filter(|tv| tv.tag == TAG_STR)?;
+    let s = tv.payload as *const LinString;
     let slice = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
     std::str::from_utf8(slice).ok().map(|x| x.to_string())
 }
 
 /// Read an Int32 field from a LinMap by key bytes, if present and TAG_INT32.
 unsafe fn map_get_i32(map: *const LinMap, key: &str) -> Option<i32> {
-    let tv = lin_map_get_bytes(map, key.as_ptr(), key.len() as u32);
-    if tv.is_null() || (*tv).tag != TAG_INT32 {
-        return None;
-    }
-    Some((*tv).payload as i32)
+    let tv = map_value_bytes(map, key.as_ptr(), key.len() as u32).filter(|tv| tv.tag == TAG_INT32)?;
+    Some(tv.payload as i32)
 }
 
 /// Extract the LinMap from a TaggedVal that may be TAG_MAP or TAG_RECORD (sealed struct).
@@ -299,15 +293,15 @@ unsafe fn serialize_response(resp: *const u8) -> Vec<u8> {
 
     // headers nested map → Vec<(name, value)>
     let mut headers: Vec<(String, String)> = Vec::new();
-    let htv = lin_map_get_bytes(map, b"headers".as_ptr(), 7);
+    let htv = map_value_bytes(map, b"headers".as_ptr(), 7);
     // headers may be TAG_MAP (open) or TAG_RECORD (sealed, e.g. { String: String } typed map).
-    let hmap_opt = if htv.is_null() {
-        None
-    } else if (*htv).tag == TAG_MAP {
-        let hm = (*htv).payload as *const LinMap;
-        if hm.is_null() { None } else { Some((hm, false)) }
-    } else {
-        response_to_map(htv)
+    let hmap_opt = match &htv {
+        None => None,
+        Some(htv) if htv.tag == TAG_MAP => {
+            let hm = htv.payload as *const LinMap;
+            if hm.is_null() { None } else { Some((hm, false)) }
+        }
+        Some(htv) => response_to_map(htv),
     };
     if let Some((hmap, hmap_owned)) = hmap_opt {
         if !(*hmap).order.is_null() {
@@ -321,10 +315,9 @@ unsafe fn serialize_response(resp: *const u8) -> Vec<u8> {
                     Ok(s) => s.to_string(),
                     Err(_) => continue,
                 };
-                let vtv = crate::map::lin_map_get(hmap, key_s);
-                if vtv.is_null() { continue; }
-                if (*vtv).tag == TAG_STR {
-                    let vs = (*vtv).payload as *const LinString;
+                let Some(vtv) = crate::map::map_value(hmap, key_s) else { continue };
+                if vtv.tag == TAG_STR {
+                    let vs = vtv.payload as *const LinString;
                     let vslice = std::slice::from_raw_parts((*vs).data.as_ptr(), (*vs).len as usize);
                     if let Ok(v) = std::str::from_utf8(vslice) {
                         headers.push((name, v.to_string()));

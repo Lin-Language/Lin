@@ -3719,3 +3719,949 @@ print(toString(outer))
         assert_eq!(out, want);
     }
 }
+
+// A read through `{ K: V } | Null` borrows the value from the map in the variable's box, so the value
+// must outlive the variable being assigned, the map being written and the outer entry being replaced.
+#[test]
+fn test_a_value_read_through_a_nullable_map_outlives_its_map() {
+    let src = r##"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+type M = { String: String }
+type I = { Int32: String }
+val outer: { String: M } = {}
+
+var top: M | Null = null
+val run = (i: Int32): Null =>
+  outer["a"] = { "k": "v ${i}" }
+  var m: M | Null = outer["a"]
+  val held = m["k"]
+  m = { "k": "next ${i}" }
+  val second = m["k"] ?? "none"
+  m["k"] = "written ${i}"
+  val third = m["k"]
+  m = null
+  print("${toString(held)} ${second} ${toString(third)} ${toString(m["k"])}")
+  val nested = outer["a"]["k"]
+  outer["a"] = { "k": "replaced ${i}" }
+  print("${toString(nested)} ${toString(outer["b"]["k"])}")
+  var shared: M | Null = { "k": "shared ${i}" }
+  val swap = (): String =>
+    shared = null
+    return "k"
+  print(toString(shared[swap()]))
+  shared = { "k": "again ${i}" }
+  val before = shared["k"]
+  swap()
+  print("${toString(before)} ${toString(shared)}")
+  top = { "k": "top ${i}" }
+  val fromTop = top["k"]
+  top = null
+  print(toString(fromTop))
+  var ints: I | Null = { 1: "one ${i}" }
+  val one = ints[1]
+  ints = null
+  print("${toString(one)} ${toString(ints[1])}")
+  val any: AnyVal = { "k": "any ${i}" }
+  if any is M then
+    var narrowed: M | Null = any
+    val v = narrowed["k"]
+    narrowed = null
+    print(toString(v))
+  return null
+
+range(0, 2).for(i => run(i))
+"##;
+    let want: Vec<String> = (0..2)
+        .flat_map(|i| {
+            vec![
+                format!("v {i} next {i} written {i} null"),
+                format!("v {i} null"),
+                format!("shared {i}"),
+                format!("again {i} null"),
+                format!("top {i}"),
+                format!("one {i} null"),
+                format!("any {i}"),
+            ]
+        })
+        .collect();
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+// A read `m[k()]` takes the map before the key runs; a write `m[k()] = v()` takes it after both, for a
+// plain and a nullable map alike.
+#[test]
+fn test_reads_and_writes_through_a_nullable_map_keep_their_evaluation_order() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+type M = { String: Int32 }
+
+
+var g: M | Null = { "a": 1 }
+var old: M | Null = g
+val swapK = (): String =>
+  g = { "a": 5 }
+  return "a"
+val swapV = (): Int32 =>
+  g = { "a": 6 }
+  return 8
+val dropK = (): String =>
+  g = null
+  return "a"
+val show = (tag: String) =>
+  print("${tag} g=${toString(g)} old=${toString(old)}")
+
+g[swapK()] = 2
+show("global key")
+g = { "a": 1 }
+old = g
+g["a"] = swapV()
+show("global value")
+g = { "a": 1 }
+old = g
+g[dropK()] = 3
+show("global drop")
+g = null
+old = null
+g[swapK()] = 4
+show("global null-then-set")
+
+var p: M = { "a": 1 }
+var pold: M = p
+val pswapK = (): String =>
+  p = { "a": 5 }
+  return "a"
+val pswapV = (): Int32 =>
+  p = { "a": 6 }
+  return 8
+p[pswapK()] = 2
+print("plain key p=${toString(p)} old=${toString(pold)}")
+p = { "a": 1 }
+pold = p
+p["a"] = pswapV()
+print("plain value p=${toString(p)} old=${toString(pold)}")
+
+val local = () =>
+  var h: M | Null = { "a": 1 }
+  var ho: M | Null = h
+  val chg = (): String =>
+    h = { "a": 9 }
+    return "a"
+  val chv = (): Int32 =>
+    h = { "a": 7 }
+    return 8
+  val drop = (): String =>
+    h = null
+    return "a"
+  h[chg()] = 2
+  print("cell key h=${toString(h)} old=${toString(ho)}")
+  h = { "a": 1 }
+  ho = h
+  h["a"] = chv()
+  print("cell value h=${toString(h)} old=${toString(ho)}")
+  h = { "a": 1 }
+  ho = h
+  h[drop()] = 3
+  print("cell drop h=${toString(h)} old=${toString(ho)}")
+local()
+
+val make = (): M | Null =>
+  print("object")
+  return { "a": 1 }
+val kk = (): String =>
+  print("key")
+  return "a"
+val vv = (): Int32 =>
+  print("value")
+  return 3
+val order = () =>
+  var x: M | Null = make()
+  x[kk()] = vv()
+  print(toString(x))
+order()
+
+val ssa = () =>
+  var s: M | Null = { "a": 1 }
+  val so = s
+  s[if true then
+    s = null
+    "a"
+  else
+    "b"] = 4
+  print("ssa key s=${toString(s)} old=${toString(so)}")
+  s = { "a": 1 }
+  print(toString(s[if true then
+    s = { "a": 2 }
+    "a"
+  else
+    "b"]))
+ssa()
+val viaParam = (f: () => String) =>
+  var q: M | Null = { "a": 1 }
+  val chg = (): String =>
+    q = { "a": 9 }
+    return f()
+  print(toString(q[chg()] ?? 0))
+viaParam(() => "a")
+val mk = (b: Boolean): M | Null =>
+  print("map")
+  if b then
+    return { "a": 1 }
+  return null
+val key = (s: String): String =>
+  print("key")
+  return s
+print(toString(mk(true)[key("a")]))
+print(toString(mk(false)[key("a")] ?? 7))
+var rg: M | Null = { "a": 1 }
+val swap = (): String =>
+  rg = { "a": 5 }
+  return "a"
+print(toString(rg[swap()]))
+val readLocal = () =>
+  var h: M | Null = { "a": 1, "b": 2 }
+  val chg = (): String =>
+    h = { "a": 9 }
+    return "a"
+  print(toString(h[chg()] ?? 0))
+  val drop = (): String =>
+    h = null
+    return "a"
+  print(toString(h[drop()] ?? -1))
+readLocal()
+type U = { String: String | Int32[] | { "x": Int32 } }
+val us = (u: U | Null, k: String) =>
+  val v = u[k]
+  print(toString(v))
+  print(toString(u[k] ?? "none"))
+us({ "a": "s", "b": [1, 2], "c": { "x": 1 } }, "b")
+us({ "a": "s", "b": [1, 2], "c": { "x": 1 } }, "c")
+us(null, "c")
+var a: M = { "x": 1 }
+val keepA = a
+val fa = (): Int32 =>
+  a = { "new": 1 }
+  return 9
+a["k"] = fa()
+print("plain global old=${toString(keepA)} new=${toString(a)}")
+var b: M | Null = { "x": 1 }
+val keepB = b
+val fb = (): Int32 =>
+  b = { "new": 1 }
+  return 9
+b["k"] = fb()
+print("nullable global old=${toString(keepB)} new=${toString(b)}")
+val loc = () =>
+  var c: M = { "x": 1 }
+  val keepC = c
+  val fc = (): Int32 =>
+    c = { "new": 1 }
+    return 9
+  c["k"] = fc()
+  print("plain captured old=${toString(keepC)} new=${toString(c)}")
+  var d: M | Null = { "x": 1 }
+  val keepD = d
+  val fd = (): Int32 =>
+    d = { "new": 1 }
+    return 9
+  d["k"] = fd()
+  print("nullable captured old=${toString(keepD)} new=${toString(d)}")
+loc()
+"##;
+    let want = vec![
+        r#"global key g={"a": 2} old={"a": 1}"#,
+        r#"global value g={"a": 8} old={"a": 1}"#,
+        r#"global drop g=null old={"a": 1}"#,
+        r#"global null-then-set g={"a": 4} old=null"#,
+        r#"plain key p={"a": 2} old={"a": 1}"#,
+        r#"plain value p={"a": 8} old={"a": 1}"#,
+        r#"cell key h={"a": 2} old={"a": 1}"#,
+        r#"cell value h={"a": 8} old={"a": 1}"#,
+        r#"cell drop h=null old={"a": 1}"#,
+        r#"object"#,
+        r#"key"#,
+        r#"value"#,
+        r#"{"a": 3}"#,
+        r#"ssa key s=null old={"a": 1}"#,
+        r#"1"#,
+        r#"1"#,
+        r#"map"#,
+        r#"key"#,
+        r#"1"#,
+        r#"map"#,
+        r#"key"#,
+        r#"7"#,
+        r#"1"#,
+        r#"1"#,
+        r#"9"#,
+        r#"[1, 2]"#,
+        r#"[1, 2]"#,
+        r#"{"x": 1}"#,
+        r#"{"x": 1}"#,
+        r#"null"#,
+        r#"none"#,
+        r#"plain global old={"x": 1} new={"new": 1, "k": 9}"#,
+        r#"nullable global old={"x": 1} new={"new": 1, "k": 9}"#,
+        r#"plain captured old={"x": 1} new={"new": 1, "k": 9}"#,
+        r#"nullable captured old={"x": 1} new={"new": 1, "k": 9}"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+const ENTRIES_PARTS: &str = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { for, map, filter, reduce, some, range } from "std/iter"
+import { length, push } from "std/array"
+import { entries } from "std/object"
+
+type P = { "a": Int32 }
+
+val run = (round: Int32) =>
+  val recs: { String: P } = {}
+  val mixed: { String: Int32 | String } = {}
+  val gaps: { String: String | Null } = {}
+  range(0, 3).for(i =>
+    recs["r${i}"] = { "a": i + round }
+    mixed["m${i}"] = if i == 1 then "s${round}" else i
+    gaps["g${i}"] = if i == 1 then null else "v${round}")
+  var seen: String[] = []
+  recs.entries(([k, v]) => seen.push("${k}:${v["a"]}"))
+  mixed.entries(([k, v]) => seen.push("${k}:${toString(v)}"))
+  gaps.entries(([k, v]) => seen.push("${toString(v)}"))
+  recs.entries(([k, v]) => seen.push(k))
+  print(seen.join(" "))
+  print(entries(mixed).map(([k, v]) => k).join(","))
+  print(entries(recs).map(([k, v]) => v["a"]).map(n => toString(n)).join(","))
+  print(toString(entries(recs).some(([k, v]) => k == "r2")))
+  print(entries(gaps).filter(([k, v]) => k != "g0").map(([k, v]) => toString(v)).join(","))
+  print(entries(mixed).filter(([k, v]) => v is String).map(([k, v]) => k).join(","))
+  print(toString(entries(recs).reduce(0, (acc, [k, v]) => acc + v["a"])))
+  val later = entries(recs).map(([k, v]) => [1].map(n => "${k}${n}").join(""))
+  print(later.join(","))
+  // A callback that adds to the map it walks sees the entries the map held when the walk began.
+  var visited = 0
+  mixed.entries(([k, v]) =>
+    mixed["more${k}"] = v
+    visited = visited + 1)
+  print("${visited} ${length(entries(mixed))}")
+
+range(0, 2).for(round => run(round))
+"#;
+
+fn entries_parts_want() -> Vec<String> {
+    (0..2)
+        .flat_map(|r| {
+            vec![
+                format!("r0:{} r1:{} r2:{} m0:0 m1:s{r} m2:2 v{r} null v{r} r0 r1 r2", r, r + 1, r + 2),
+                "m0,m1,m2".to_string(),
+                format!("{},{},{}", r, r + 1, r + 2),
+                "true".to_string(),
+                format!("null,v{r}"),
+                "m1".to_string(),
+                format!("{}", 3 * r + 3),
+                "r01,r11,r21".to_string(),
+                "3 6".to_string(),
+            ]
+        })
+        .collect()
+}
+
+/// A walk of `entries` reads only the parts its callback names, and the two-argument form reads each
+/// entry by position, whatever the values are.
+#[test]
+fn test_entries_walks_read_only_what_the_callback_names() {
+    assert_eq!(run(ENTRIES_PARTS), entries_parts_want());
+    if let Some(out) = run_asan_case_full(ENTRIES_PARTS, None, true, true, true) {
+        assert_eq!(out, entries_parts_want());
+    }
+    let source = r#"import { print } from "std/io"
+import { for, map, some, range } from "std/iter"
+import { entries } from "std/object"
+
+val byKey = (m: { String: String }) => entries(m).some(([k, v]) => k == "none")
+val byValue = (m: { String: String }) => entries(m).map(([k, v]) => v)
+val addUp = (m: { String: { "a": Int32 } }) =>
+  var total = 0
+  m.entries(([k, v]) => total = total + v["a"])
+  return total
+
+print(byKey({ "a": "b" }))
+print(byValue({ "a": "b" }))
+print(addUp({ "a": { "a": 1 } }))
+"#;
+    let ir = build_ir(source);
+    let by_key = ir_function(&ir, "byKey");
+    assert!(!by_key.contains("@lin_map_value_str_at("), "the value was read:\n{by_key}");
+    let by_value = ir_function(&ir, "byValue");
+    assert!(!by_value.contains("@lin_map_key_str_at("), "the key was read:\n{by_value}");
+    let each = ir_function(&ir, "\"addUp$SObj_a_Int32\"");
+    assert!(
+        !each.contains("@lin_map_keys(") && !each.contains("@lin_map_raw_key_at("),
+        "the entry was not read by position:\n{each}"
+    );
+}
+
+#[test]
+fn test_entries_walks_of_record_and_union_values_do_not_leak() {
+    let prog = |n: u32| format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ for, map, range }} from "std/iter"
+import {{ length }} from "std/array"
+import {{ entries }} from "std/object"
+var seen = 0
+range(0, {n}).for(i =>
+  val recs: {{ String: {{ "a": String }} }} = {{ "r": {{ "a": "x${{i}}" }} }}
+  val mixed: {{ String: Int32 | String }} = {{ "m": "s${{i}}" }}
+  recs.entries(([k, v]) => seen = seen + length(v["a"]))
+  mixed.entries(([k, v]) => seen = seen + length(toString(v)))
+  seen = seen + entries(mixed).map(([k, v]) => k).length()
+  seen = seen + entries(recs).map(([k, v]) => v).length())
+print(seen > 0)
+"#
+    );
+    assert_no_per_call_leak(prog, "entries_parts");
+}
+
+const ENTRIES_BORROWED_STRINGS: &str = r#"import { print } from "std/io"
+import { for, map, filter, reduce, some, find, range } from "std/iter"
+import { length, push } from "std/array"
+import { toString, join } from "std/string"
+import { entries, keys, values } from "std/object"
+
+type Box = { "k": String, "v": String }
+
+var held: { String: String } = {}
+val fill = (n: Int32) =>
+  val m: { String: String } = {}
+  range(0, 3).for(i => m["key${n}-${i}"] = "val${n}-${i}")
+  return m
+
+val run = (n: Int32) =>
+  var last = ""
+  var kept: String[] = []
+  var boxes: Box[] = []
+  val m = fill(n)
+  entries(m).for(([k, v]) =>
+    last = v
+    kept.push(k)
+    boxes.push({ "k": k, "v": v }))
+  print("${last} ${kept.join(",")} ${toString(boxes)}")
+  print(entries(m).map(([k, v]) => v).join(","))
+  print(keys(m).map(k => k).join(","))
+  print(values(m).filter(v => v != "").join(","))
+  print(toString(keys(m).find(k => k != "")))
+  print(toString(entries(m).reduce("", (a, [k, v]) => k)))
+  // The variable walked is assigned in the callback, dropping the map it held.
+  held = fill(n + 1)
+  var seen: String[] = []
+  entries(held).for(([k, v]) =>
+    held = fill(n + 2)
+    seen.push("${k}=${v}"))
+  print(seen.join(" "))
+  held = fill(n + 3)
+  keys(held).for(k =>
+    held = fill(n + 4)
+    print(k))
+  held = fill(n + 5)
+  held.entries(([k, v]) =>
+    held = fill(n + 6)
+    print("${k}=${v}"))
+
+range(0, 2).for(r => run(r))
+"#;
+
+/// The strings a map walk reads stay the map's: one that is stored, or whose map is dropped by assigning
+/// the walked variable, takes a reference of its own.
+#[test]
+fn test_strings_read_by_a_map_walk_outlive_the_map() {
+    let want: Vec<&str> = vec![
+        r##"val0-2 key0-0,key0-1,key0-2 [{"k": "key0-0", "v": "val0-0"}, {"k": "key0-1", "v": "val0-1"}, {"k": "key0-2", "v": "val0-2"}]"##,
+        r##"val0-0,val0-1,val0-2"##,
+        r##"key0-0,key0-1,key0-2"##,
+        r##"val0-0,val0-1,val0-2"##,
+        r##"key0-0"##,
+        r##"key0-2"##,
+        r##"key1-0=val1-0 key1-1=val1-1 key1-2=val1-2"##,
+        r##"key3-0"##,
+        r##"key3-1"##,
+        r##"key3-2"##,
+        r##"key5-0=val5-0"##,
+        r##"key5-1=val5-1"##,
+        r##"key5-2=val5-2"##,
+        r##"val1-2 key1-0,key1-1,key1-2 [{"k": "key1-0", "v": "val1-0"}, {"k": "key1-1", "v": "val1-1"}, {"k": "key1-2", "v": "val1-2"}]"##,
+        r##"val1-0,val1-1,val1-2"##,
+        r##"key1-0,key1-1,key1-2"##,
+        r##"val1-0,val1-1,val1-2"##,
+        r##"key1-0"##,
+        r##"key1-2"##,
+        r##"key2-0=val2-0 key2-1=val2-1 key2-2=val2-2"##,
+        r##"key4-0"##,
+        r##"key4-1"##,
+        r##"key4-2"##,
+        r##"key6-0=val6-0"##,
+        r##"key6-1=val6-1"##,
+        r##"key6-2=val6-2"##,
+    ];
+    assert_eq!(run(ENTRIES_BORROWED_STRINGS), want);
+    if let Some(out) = run_asan_case_full(ENTRIES_BORROWED_STRINGS, None, true, true, true) {
+        assert_eq!(out, want);
+    }
+    let source = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length } from "std/array"
+import { entries } from "std/object"
+
+val lengths = (m: { String: String }) =>
+  var total = 0
+  entries(m).for(([k, v]) => total = total + length(k) + length(v))
+  return total
+
+print(lengths({ "a": "bc" }))
+"#;
+    let body = ir_function(&build_ir(source), "lengths");
+    assert!(body.contains("@lin_map_key_str_borrow(") && body.contains("@lin_map_value_str_borrow("), "{body}");
+    assert!(!body.contains("retain") && !body.contains("@lin_string_release("), "a reference was taken:\n{body}");
+}
+
+#[test]
+fn test_strings_read_by_a_map_walk_do_not_leak() {
+    let prog = |n: u32| format!(
+        r#"import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+import {{ push, length }} from "std/array"
+import {{ entries, keys }} from "std/object"
+var seen = 0
+var last = ""
+range(0, {n}).for(i =>
+  val m: {{ String: String }} = {{ "a${{i}}": "x${{i}}" }}
+  var kept: String[] = []
+  entries(m).for(([k, v]) =>
+    last = v
+    kept.push(k))
+  keys(m).for(k => kept.push(k))
+  seen = seen + kept.length())
+print(seen > 0)
+"#
+    );
+    assert_no_per_call_leak(prog, "walk_borrowed_strings");
+}
+
+/// A record that holds itself in a map types the map's values by its name: every store still has to
+/// put the record itself in the slot, not a copy.
+#[test]
+fn test_a_record_stored_in_a_map_named_by_a_recursive_type_is_shared() {
+    let lib = r#"
+export type Node = { "children": { String: Node }, "end": Boolean }
+export val mk = (): Node => { "children": {}, "end": false }
+"#;
+    let src = r#"
+import { print } from "std/io"
+import { fromJson } from "std/json"
+import { push } from "std/array"
+import { async, await, frozen } from "std/async"
+import { Node, mk } from "./{LIB}"
+
+type L = { "kids": { String: L[] }, "n": Int32 }
+type O = { "kids": { String: O } | Null, "n": Int32 }
+type U = { "kids": { String: U | Null }, "n": Int32 }
+type I = { "kids": { Int32: I }, "n": Int32 }
+type Leaf = { "kind": "leaf", "n": Int32 }
+type Br = { "kind": "br", "kids": { String: T } }
+type T = Leaf | Br
+type W = { "kids": { String: W }, "n": Int32 }
+
+type B = { "as": { String: A }, "n": Int32 }
+type A = { "bs": { String: B }, "n": Int32 }
+
+val n = mk()
+val m: { String: Node } = {}
+m["a"] = n
+n["end"] = true
+print("imported ${m}")
+m["a"]["end"] = false
+print("back ${n}")
+
+val lit: { String: Node } = { "a": n }
+n["end"] = true
+print("literal ${lit}")
+
+val list: { String: Node }[] = []
+val lm: { String: Node } = {}
+list.push(lm)
+lm["a"] = n
+n["end"] = false
+print("list of maps ${list}")
+
+val l: L = { "kids": {}, "n": 0 }
+val c: L = { "kids": {}, "n": 1 }
+val cs: L[] = [c]
+l["kids"]["a"] = cs
+c["n"] = 2
+print("map of lists ${l}")
+
+val o: O = { "kids": {}, "n": 0 }
+val oc: O = { "kids": null, "n": 1 }
+o["kids"]["a"] = oc
+oc["n"] = 2
+print("map or null ${o}")
+
+val u: U = { "kids": {}, "n": 0 }
+val uc: U = { "kids": {}, "n": 1 }
+u["kids"]["a"] = uc
+u["kids"]["z"] = null
+uc["n"] = 2
+print("value or null ${u}")
+val um: { String: U | Null } = { "a": uc }
+uc["n"] = 3
+val got = um["a"]
+if got != null then got["n"] = 4
+print("nullable map ${um} ${uc}")
+
+val i: I = { "kids": {}, "n": 0 }
+val ic: I = { "kids": {}, "n": 1 }
+i["kids"][7] = ic
+ic["n"] = 2
+print("int key ${i}")
+
+val a: A = { "bs": {}, "n": 1 }
+val b: B = { "as": {}, "n": 2 }
+a["bs"]["b"] = b
+b["n"] = 3
+b["as"]["a"] = { "bs": {}, "n": 4 }
+print("mutual ${a}")
+val bm: { String: B } = {}
+bm["x"] = b
+b["n"] = 5
+val am: { String: A } = {}
+am["y"] = a
+a["n"] = 6
+print("mutual maps ${bm} ${am}")
+
+val br: Br = { "kind": "br", "kids": {} }
+val leaf: Leaf = { "kind": "leaf", "n": 1 }
+val br2: Br = { "kind": "br", "kids": {} }
+br["kids"]["b"] = br2
+br2["kids"]["x"] = leaf
+print("union ${br}")
+
+val put = <X>(mm: { String: X }, k: String, v: X) => mm[k] = v
+val w: W = { "kids": {}, "n": 0 }
+val wc: W = { "kids": {}, "n": 1 }
+put(w["kids"], "g", wc)
+wc["n"] = 2
+print("generic ${w}")
+val store = (k: String, v: W) =>
+  val add = () => w["kids"][k] = v
+  add()
+  return null
+val wc2: W = { "kids": {}, "n": 1 }
+store("c", wc2)
+wc2["n"] = 3
+print("closure ${w}")
+val pass = (f: (W) => W, x: W) => f(x)
+pass(x => w["kids"]["f"] = x, wc2)
+wc2["n"] = 4
+print("callback ${w}")
+
+val p = async(() =>
+  val t = mk()
+  val h: { String: Node } = {}
+  h["a"] = t
+  t["end"] = true
+  return h)
+print("worker ${p.await()}")
+
+val fz = frozen(w)
+print("frozen ${fz}")
+
+val raw: AnyVal = { "children": { "a": { "children": {}, "end": false } }, "end": false }
+val parsed = Node.fromJson(raw)
+if parsed is Error then print("err") else
+  val kid = parsed["children"]["a"]
+  if kid != null then kid["end"] = true
+  val other: { String: Node } = {}
+  other["p"] = parsed
+  parsed["end"] = true
+  print("fromJson ${parsed} ${other}")
+"#;
+    let expected = [
+        "imported {\"a\": {\"children\": {}, \"end\": true}}",
+        "back {\"children\": {}, \"end\": false}",
+        "literal {\"a\": {\"children\": {}, \"end\": true}}",
+        "list of maps [{\"a\": {\"children\": {}, \"end\": false}}]",
+        "map of lists {\"kids\": {\"a\": [{\"kids\": {}, \"n\": 2}]}, \"n\": 0}",
+        "map or null {\"kids\": {\"a\": {\"kids\": null, \"n\": 2}}, \"n\": 0}",
+        "value or null {\"kids\": {\"a\": {\"kids\": {}, \"n\": 2}, \"z\": null}, \"n\": 0}",
+        "nullable map {\"a\": {\"kids\": {}, \"n\": 4}} {\"kids\": {}, \"n\": 4}",
+        "int key {\"kids\": {\"7\": {\"kids\": {}, \"n\": 2}}, \"n\": 0}",
+        "mutual {\"bs\": {\"b\": {\"as\": {\"a\": {\"bs\": {}, \"n\": 4}}, \"n\": 3}}, \"n\": 1}",
+        "mutual maps {\"x\": {\"as\": {\"a\": {\"bs\": {}, \"n\": 4}}, \"n\": 5}} {\"y\": {\"bs\": {\"b\": {\"as\": {\"a\": {\"bs\": {}, \"n\": 4}}, \"n\": 5}}, \"n\": 6}}",
+        "union {\"kind\": \"br\", \"kids\": {\"b\": {\"kind\": \"br\", \"kids\": {\"x\": {\"kind\": \"leaf\", \"n\": 1}}}}}",
+        "generic {\"kids\": {\"g\": {\"kids\": {}, \"n\": 2}}, \"n\": 0}",
+        "closure {\"kids\": {\"g\": {\"kids\": {}, \"n\": 2}, \"c\": {\"kids\": {}, \"n\": 3}}, \"n\": 0}",
+        "callback {\"kids\": {\"g\": {\"kids\": {}, \"n\": 2}, \"c\": {\"kids\": {}, \"n\": 4}, \"f\": {\"kids\": {}, \"n\": 4}}, \"n\": 0}",
+        "worker {\"a\": {\"children\": {}, \"end\": true}}",
+        "frozen {\"kids\": {\"g\": {\"kids\": {}, \"n\": 2}, \"c\": {\"kids\": {}, \"n\": 4}, \"f\": {\"kids\": {}, \"n\": 4}}, \"n\": 0}",
+        "fromJson {\"children\": {\"a\": {\"children\": {}, \"end\": true}}, \"end\": true} {\"p\": {\"children\": {\"a\": {\"children\": {}, \"end\": true}}, \"end\": true}}",
+    ];
+    for (asan, leaks) in [(false, false), (false, true), (true, true)] {
+        if let Some(out) = run_asan_case_lib(src, Some(lib), asan, leaks) {
+            assert_eq!(out, expected);
+        }
+    }
+}
+
+/// A recursive record is named in the value type of a map that holds it, and packed in the list
+/// `values` makes of it, however the program spells the type and whatever reads the list.
+#[test]
+fn test_values_of_a_map_of_recursive_records_are_a_record_list() {
+    let shapes = [
+        ("type V = { \"stop\": Int32, \"kids\": { Int32: V } }", "{ \"stop\": 0, \"kids\": {} }"),
+        ("type V0 = { \"stop\": Int32, \"kids\": { Int32: V0 } }\ntype V = V0", "{ \"stop\": 0, \"kids\": {} }"),
+        ("type V = { \"stop\": Int32, \"kids\": { Int32: { Int32: V } } }", "{ \"stop\": 0, \"kids\": {} }"),
+    ];
+    for (i, (decl, root)) in shapes.iter().enumerate() {
+        let map = if i == 2 { "  root[\"kids\"][9] = {}\n  val m = root[\"kids\"][9] ?? {}" } else { "  val m = root[\"kids\"]" };
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+import {{ values }} from "std/object"
+import {{ map, for, reduce, find, some }} from "std/iter"
+import {{ sortBy, zip, groupBy, partition, slice }} from "std/array"
+{decl}
+val seen: {{ Int32: Int32 }} = {{}}
+val see = (v: V): Int32 =>
+  seen[v["stop"]] = 1
+  return v["stop"]
+val listed = (m: {{ Int32: V }}): V[] => m.values()
+val run = (): Null =>
+  val root: V = {root}
+{map}
+  m[1] = {{ "stop": 1, "kids": {{}} }}
+  m[2] = {{ "stop": 2, "kids": {{}} }}
+  val held = m.values()
+  print(held[1]["stop"])
+  print([...held, ...held].map(v => v["stop"]))
+  print(listed(m).reduce(0, (t, v) => t + see(v)))
+  print(m.values().map(see))
+  m.values().for((v, i) => print(see(v) + i))
+  print(m.values().some(v => see(v) == 2))
+  val found = m.values().find(v => see(v) == 2)
+  if found != null then print(found["stop"])
+  print(m.values().sortBy(v => 0 - see(v)).map(v => v["stop"]))
+  print(m.values().slice(1, 2).map(v => see(v)))
+  print(zip(m.values(), [10, 20]).map(p => see(p[0]) + p[1]))
+  print(m.values().partition(v => see(v) > 1)[0].map(v => v["stop"]))
+  print((m.values().groupBy(v => "${{see(v)}}")["2"] ?? []).map(v => v["stop"]))
+  return null
+run()
+"#
+        );
+        assert_eq!(
+            run(&src),
+            ["2", "[1, 2, 1, 2]", "3", "[1, 2]", "1", "3", "true", "2", "[2, 1]", "[2]", "[11, 22]", "[2]", "[2]"],
+            "{decl}"
+        );
+    }
+}
+
+/// The map is written by the callback, so the list is made before the loop runs.
+#[test]
+fn test_values_of_a_recursive_record_map_mapped_by_a_callback_that_writes_a_map() {
+    let out = run(r#"import { print } from "std/io"
+import { values } from "std/object"
+import { map } from "std/iter"
+type Node = { "stop": Int32, "children": { Int32: Node } }
+val seen: { Int32: Int32 } = {}
+val visit = (node: Node): Int32 =>
+  seen[node["stop"]] = 1
+  return node["stop"] + 10
+val root: Node = { "stop": 1, "children": {} }
+root["children"][2] = { "stop": 2, "children": {} }
+print(root["children"].values().map(visit))
+"#);
+    assert_eq!(out, ["[12]"]);
+}
+
+/// The kinds of value a map holds in its own layout, as a Lin function of `i` and as JSON.
+type ScalarKind = (&'static str, &'static str, fn(usize) -> serde_json::Value);
+
+const SCALAR_KINDS: [ScalarKind; 5] = [
+    ("Int32", "(i: Int32): Int32 => i", |i| serde_json::json!(i)),
+    ("Int64", "(i: Int64): Int64 => i * 10000000000", |i| serde_json::json!(i as u64 * 10_000_000_000)),
+    ("UInt8", "(i: Int64): UInt8 => toUInt8(i % 256)", |i| serde_json::json!(i % 256)),
+    ("Float64", "(i: Int32): Float64 => toFloat64(i) + 0.5", |i| serde_json::json!(i as f64 + 0.5)),
+    ("Boolean", "(i: Int32): Boolean => i % 3 == 0", |i| serde_json::json!(i % 3 == 0)),
+];
+
+/// Every operation that walks a map whose values share one type reads each key's own value.
+#[test]
+fn test_walking_a_map_of_one_value_type_reads_each_keys_own_value() {
+    for (ty, expr, json) in SCALAR_KINDS {
+        for size in [8, 9, 12, 1000] {
+            let path = std::env::temp_dir().join(format!("lin_map_walk_{}_{ty}_{size}.json", std::process::id()));
+            let out = run(&format!(
+                r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ toUInt8, toFloat64 }} from "std/number"
+import {{ readFile, writeJson }} from "std/fs"
+import {{ toJson, fromJson }} from "std/json"
+import {{ parse, stringify }} from "std/yaml"
+import {{ jq }} from "std/jq"
+import {{ entries, values, fromEntries }} from "std/object"
+import {{ async, await }} from "std/async"
+import {{ for, range }} from "std/iter"
+type Held = {{ String: {ty} }}
+val value = {expr}
+val m: {{ String: {ty} }} = {{}}
+val n: {{ Int32: {ty} }} = {{}}
+range(0, {size}).for(i =>
+  m["k${{toString(i)}}"] = value(i)
+  n[i] = value(i)
+)
+val show = (v: AnyVal): Null =>
+  writeJson("{path}", v, {{ "compact": true }})
+  print(readFile("{path}"))
+  print(toJson(v))
+  print(toString(v))
+  print(toJson(parse(stringify(v))))
+  print(toJson(jq(v, ".")))
+  print(toJson(await(async(() => v))))
+show(m)
+show(n)
+show({{ "a": m, "b": m }})
+show([m, m])
+show({{ "name": "x", "held": m, "list": [n] }})
+val nested: {{ String: {{ String: {ty} }} }} = {{}}
+range(0, 12).for(i => nested["o${{toString(i)}}"] = m)
+show(nested)
+val copy: {{ String: {ty} }} = fromEntries(entries(m))
+print(toString(copy == m))
+print(toJson(values(m)))
+val typed: {{ String: {ty} }} | Error = fromJson(Held, m)
+print(toJson(typed))
+print(toJson({{ ...m, "k0": m["k0"] }}))
+print(toString(nested == fromJson(AnyVal, nested)))
+"#,
+                path = path.display()
+            ));
+            let _ = fs::remove_file(&path);
+            let map = |prefix: &str| {
+                let entries = (0..size).map(|i| (format!("{prefix}{i}"), json(i)));
+                serde_json::Value::Object(entries.collect())
+            };
+            let (m, n) = (map("k"), map(""));
+            let nested: serde_json::Value =
+                serde_json::Value::Object((0..12).map(|i| (format!("o{i}"), m.clone())).collect());
+            let shown = [
+                m.clone(),
+                n.clone(),
+                serde_json::json!({ "a": m, "b": m }),
+                serde_json::json!([m, m]),
+                serde_json::json!({ "name": "x", "held": m, "list": [n] }),
+                nested,
+            ];
+            let mut expected: Vec<serde_json::Value> = Vec::new();
+            for value in &shown {
+                for way in 0..6 {
+                    // `jq` gives the list of its results.
+                    expected.push(if way == 4 { serde_json::json!([value]) } else { value.clone() });
+                }
+            }
+            expected.push(serde_json::json!(true));
+            expected.push(serde_json::Value::Array((0..size).map(json).collect()));
+            expected.push(m.clone());
+            expected.push(m.clone());
+            expected.push(serde_json::json!(true));
+            let lines: Vec<&String> = out.iter().filter(|line| !line.is_empty()).collect();
+            assert_eq!(lines.len(), expected.len(), "{ty} x {size}: {lines:?}");
+            for (at, (line, want)) in lines.iter().zip(&expected).enumerate() {
+                let got: serde_json::Value = serde_json::from_str(line).unwrap_or_else(|e| panic!("{ty} x {size} line {at}: {e}: {line}"));
+                assert!(got == *want, "{ty} x {size}, line {at}: {line}");
+            }
+        }
+    }
+}
+
+/// A value looked up in a map of one value type keeps its own value while the same lookup runs
+/// again: carried round a loop, chosen by a branch, taken into the next tail call, or read by an
+/// inlined callback.
+#[test]
+fn test_a_looked_up_value_outlives_the_next_lookup_at_the_same_site() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map, reduce } from "std/iter"
+type Row = { String: Int32 }
+val numbers: { String: Int32 | Null } = {}
+val rows: { String: Row } = {}
+range(0, 6).for(i =>
+  numbers["k${toString(i)}"] = i
+  rows["k${toString(i)}"] = { "v": i }
+)
+
+val carried = (): Null =>
+  var cur: Int32 | Null = numbers["k0"]
+  var row: Row | Null = rows["k0"]
+  var out = ""
+  range(1, 6).for(i =>
+    val next = numbers["k${toString(i)}"]
+    val nextRow = rows["k${toString(i)}"]
+    out = "${out} ${toString(cur)}${toString(row)}${toString(next)}"
+    cur = next
+    row = nextRow
+  )
+  print(out)
+
+val branched = (): Null =>
+  var best: Int32 | Null = null
+  var bestRow: Row | Null = null
+  range(0, 6).for(i =>
+    val cur = numbers["k${toString(i)}"]
+    val curRow = rows["k${toString(i)}"]
+    if i == 1 || i == 3 then
+      best = cur
+      bestRow = curRow
+  )
+  print("${toString(best)} ${toString(bestRow)}")
+
+val walk = (i: Int32, prev: Int32 | Null, prevRow: Row | Null, out: String): String =>
+  if i == 6 then
+    return out
+  val cur = numbers["k${toString(i)}"]
+  val curRow = rows["k${toString(i)}"]
+  return walk(i + 1, cur, curRow, "${out} ${toString(prev)}${toString(prevRow)}")
+
+val inlined = (): Null =>
+  val found = range(0, 6).map(i => numbers["k${toString(i)}"])
+  val foundRows = range(0, 6).map(i => rows["k${toString(i)}"])
+  print(toString(found))
+  print(toString(foundRows))
+  val last = range(0, 6).reduce("", (acc, i) => "${acc}${toString(numbers["k${toString(i)}"])}")
+  print(last)
+
+carried()
+branched()
+print(walk(0, null, null, ""))
+inlined()
+"#);
+    let row = |i: usize| format!("{{\"v\": {i}}}");
+    assert_eq!(
+        out,
+        vec![
+            (1..6).map(|i| format!(" {}{}{i}", i - 1, row(i - 1))).collect::<String>(),
+            format!("3 {}", row(3)),
+            std::iter::once(" nullnull".to_string()).chain((0..5).map(|i| format!(" {i}{}", row(i)))).collect::<String>(),
+            "[0, 1, 2, 3, 4, 5]".to_string(),
+            format!("[{}]", (0..6).map(row).collect::<Vec<_>>().join(", ")),
+            "012345".to_string(),
+        ]
+    );
+}
