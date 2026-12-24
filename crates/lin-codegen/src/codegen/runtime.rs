@@ -334,7 +334,7 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | lin_print               | Opaque         | stdout I/O |
     /// | lin_panic               | Opaque         | exits/panics |
     /// | lin_array_alloc         | AllocatorNoRead| heap alloc, reads only scalar arg — array.rs:103 |
-    /// | lin_array_push          | Writer         | mutates arr->data + len + cap via argmem — array.rs:617 |
+    /// | lin_array_push          | Opaque         | writes the header and, through `arr->data`, memory that is not argmem |
     /// | lin_array_get           | Opaque         | extern "C-unwind", calls runtime_fault — array.rs:1001 |
     /// | lin_alloc               | AllocatorNoRead| raw heap alloc, no arg reads — memory.rs:45 |
     /// | lin_int_to_string       | Opaque         | OnceLock global init (INT_STR_CACHE) on first call — string.rs:519 |
@@ -435,7 +435,8 @@ impl<'ctx> RuntimeFns<'ctx> {
             None,
         ));
         // lin_array_push(arr: ptr, elem: ptr, tag: i8) -> void
-        let array_push = decl("lin_array_push", MemClass::Writer, module.add_function(
+        // Writes through `arr->data`, which is not argument memory → Opaque.
+        let array_push = decl("lin_array_push", MemClass::Opaque, module.add_function(
             "lin_array_push",
             void_type.fn_type(&[ptr_type.into(), ptr_type.into(), context.i8_type().into()], false),
             None,

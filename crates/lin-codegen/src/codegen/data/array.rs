@@ -397,6 +397,27 @@ impl<'ctx> Codegen<'ctx> {
         unsafe { self.builder.in_bounds_gep(i8_ty, data.into_pointer_value(), &[off], "slot") }.into()
     }
 
+    /// `unbox_tagged_val_to_type` for a slot from `tagged_array_slot`. Where the value is the payload
+    /// pointer itself it is loaded here, tagged as a slot read, so that writes to flat elements
+    /// don't stop LLVM holding it across a loop.
+    ///
+    /// The tag is sound because no flat-element store lands in a slot buffer: they are emitted only
+    /// for a list whose static type makes its storage flat, and by the generic push after testing
+    /// `elem_tag` at run time. Writes to slots carry no tag, so they alias these reads.
+    pub(crate) fn unbox_slot_to_type(&mut self, slot: BasicValueEnum<'ctx>, ty: &Type) -> BasicValueEnum<'ctx> {
+        if !matches!(ty, Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::Str | Type::StrLit(_)) {
+            return self.unbox_tagged_val_to_type(slot, ty);
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let payload_at = self.context.i64_type().const_int(8, false);
+        let payload_p = unsafe {
+            self.builder.in_bounds_gep(self.context.i8_type(), slot.into_pointer_value(), &[payload_at], "slot_payload_p")
+        };
+        let payload = self.builder.load(ptr_ty, payload_p, "slot_payload");
+        self.tbaa_tag_slot(payload);
+        payload
+    }
+
     /// Load a scalar element from a flat unboxed array.
     ///
     /// This is INLINED rather than a `call lin_flat_array_get_<suffix>`: the runtime accessor

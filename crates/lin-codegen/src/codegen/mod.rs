@@ -72,6 +72,10 @@ struct TbaaNodes<'ctx> {
     hdr: MetadataValue<'ctx>,
     /// TBAA access tags for element reads/writes through the data pointer, indexed by `ElemClass`.
     elem: [MetadataValue<'ctx>; ElemClass::COUNT],
+    /// TBAA access tag for a read of a tagged list's 16-byte slot. Only reads carry it: every write
+    /// that can reach a slot (the inline `Boolean[]` store, list literals, copies, the runtime) is
+    /// left untagged, so it aliases them.
+    slot: MetadataValue<'ctx>,
 }
 
 /// Storage class of a flat array element, the unit of TBAA disjointness.
@@ -144,6 +148,7 @@ impl<'ctx> TbaaNodes<'ctx> {
             kind_id,
             hdr: mk_tag(mk_type("linarray_hdr")),
             elem: ElemClass::ALL.map(|c| mk_tag(mk_type(c.name()))),
+            slot: mk_tag(mk_type("linarray_slot")),
         }
     }
 }
@@ -501,6 +506,13 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn tbaa_tag_elem(&self, instr: BasicValueEnum<'ctx>, elem_ty: &lin_check::types::Type) {
         if let (Some(tag), Some(iv)) = (self.tbaa_elem_tag(elem_ty), instr.as_instruction_value()) {
             let _ = iv.set_metadata(tag, self.tbaa.kind_id);
+        }
+    }
+
+    /// Attach the TBAA slot tag to a load from a slot of a tagged list.
+    pub(crate) fn tbaa_tag_slot(&self, instr: BasicValueEnum<'ctx>) {
+        if let Some(iv) = instr.as_instruction_value() {
+            let _ = iv.set_metadata(self.tbaa.slot, self.tbaa.kind_id);
         }
     }
 
