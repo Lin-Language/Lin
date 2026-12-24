@@ -199,10 +199,20 @@ fn boxes_on_stack(ty: &Type) -> bool {
         || matches!(ty, Type::Str | Type::StrLit(_) | Type::Array(_) | Type::Map { .. } | Type::Object { sealed: false, .. })
 }
 
+/// What the functions of a module may write.
+pub struct HeapEffects(crate::rc_elide::Writes);
+
+impl HeapEffects {
+    pub fn of(module: &LinModule) -> HeapEffects {
+        HeapEffects(crate::rc_elide::Writes::build(module))
+    }
+}
+
 /// The reads of `reads` ([`elem_scratch_temps`]) that need no reference of their own: from the read to
 /// every release of it nothing may write or free what a borrowed view points into
-/// ([`crate::rc_insert::clobbers`]), and nothing but strings is released, so the container lives on.
-pub fn borrowed_elem_temps(func: &LinFunction, reads: &HashSet<Temp>) -> HashSet<Temp> {
+/// ([`crate::rc_insert::clobbers`], or a call to a function that leaves the heap alone), and nothing but
+/// strings is released, so the container lives on.
+pub fn borrowed_elem_temps(func: &LinFunction, reads: &HashSet<Temp>, effects: &HeapEffects) -> HashSet<Temp> {
     let at: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let mut defs: HashMap<Temp, (usize, usize)> = HashMap::new();
     for (b, block) in func.blocks.iter().enumerate() {
@@ -228,7 +238,7 @@ pub fn borrowed_elem_temps(func: &LinFunction, reads: &HashSet<Temp>) -> HashSet
         Instruction::Release { val, ty } => *val == temp || matches!(ty, Type::Str | Type::StrLit(_)),
         Instruction::Retain { val, .. } => *val != temp,
         Instruction::FreeBoxShell { .. } => true,
-        _ => !crate::rc_insert::clobbers(&func.temp_types, instr),
+        _ => effects.0.call_leaves_heap(&func.temp_types, instr) || !crate::rc_insert::clobbers(&func.temp_types, instr),
     };
     defs.into_iter()
         .filter(|&(temp, def)| !moved.contains(&temp) && until_released(func, &at, temp, def, |instr| kept(temp, instr)))
