@@ -15624,3 +15624,32 @@ print(f())
         ["6 c200", "c300 [\"t300\"]", "c5 [\"t5\"]", "c7 [\"t7\"]", "c7", "other c8", "[\"c8\"]", "c10"]
     );
 }
+
+/// #1266: `B` written by its name and `B` as `D`'s declaration unfolds it are one layout, so a record
+/// stored into a list of them is that record, whichever is declared first.
+#[test]
+fn test_a_record_spelled_two_ways_is_shared_in_either_declaration_order() {
+    let b = r#"type B = { "back": D | Null }"#;
+    let d = r#"type D = { "n": Int32, "links": B[], "kids": D[] }"#;
+    let writes = [
+        r#"val b: D = { "n": 1, "links": [{ "back": a }], "kids": [] }"#,
+        "val l: B[] = [{ \"back\": a }]\nval b: D = { \"n\": 1, \"links\": l, \"kids\": [] }",
+    ];
+    for decls in [format!("{b}\n{d}"), format!("{d}\n{b}")] {
+        for write in writes {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+{decls}
+val a: D = {{ "n": 5, "links": [], "kids": [] }}
+{write}
+val back = b["links"][0]["back"]
+if back != null then
+  back["n"] = 9
+  print("${{back["n"]}} ${{a["n"]}}")
+else print("lost")
+"#
+            );
+            assert_eq!(run(&src), ["9 9"], "{src}");
+        }
+    }
+}
