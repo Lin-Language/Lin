@@ -53,6 +53,8 @@
 //! Reference: Reinking et al., "Perceus: Garbage Free Reference Counting with
 //! Reuse", PLDI 2021.
 
+use std::cell::{OnceCell, RefCell};
+use std::rc::Rc;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use lin_check::types::Type;
@@ -135,6 +137,7 @@ fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<Fun
     // what holds the value across that call (#519). The path checks below only walk the post-dominator chain, so a call
     // in a loop body or one arm of a branch would be missed; liveness sees every block.
     let view_pinned = views_live_across_a_clobber(func, &liveness);
+    let flow = OnceCell::new();
 
     for block_idx in 0..func.blocks.len() {
         let instrs = func.blocks[block_idx].instructions.clone();
@@ -232,6 +235,10 @@ fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<Fun
                     postdom.post_dominates(release_block_id, retain_block_id)
                         && !release_reachable_bypassing(func, retain_block_id, release_block_id);
                 if region_clobbers_borrowed_read(func, retain_block_id, release_block_id, *retain_val) {
+                    continue;
+                }
+                let (from, to) = ((block_idx, retain_idx), (release_block_idx, release_instr_idx));
+                if flow.get_or_init(|| Flow::of(func)).taken_between(func, from, to, *retain_val, conv_map, named_conv_map) {
                     continue;
                 }
                 // Liveness gate: a pair is elided either when the Release is the
@@ -845,6 +852,157 @@ fn release_reachable_bypassing(func: &LinFunction, retain_block: BlockId, releas
         }
     }
     false
+}
+
+/// Who copies, uses and redefines each value of a function, gathered once for [`Flow::taken_between`].
+struct Flow {
+    succs: HashMap<BlockId, Vec<BlockId>>,
+    copies: HashMap<Temp, Vec<Temp>>,
+    /// `(block, instruction)` of every instruction naming the value but a `Phi` and a copy.
+    sites: HashMap<Temp, Vec<(usize, usize)>>,
+    /// `(block of the Phi, predecessor)` of every edge carrying the value.
+    edges: HashMap<Temp, Vec<(BlockId, BlockId)>>,
+    /// Blocks whose terminator returns the value or hands it to a tail call.
+    leaves: HashMap<Temp, Vec<BlockId>>,
+    /// [`Flow::between`] of the `(Retain, Release)` block pairs asked about so far.
+    regions: RefCell<HashMap<(BlockId, BlockId), Rc<Region>>>,
+}
+
+struct Region {
+    blocks: HashSet<BlockId>,
+    /// The Retain's block can be reached again without passing the Release's.
+    repeats: bool,
+}
+
+impl Flow {
+    fn of(func: &LinFunction) -> Flow {
+        let mut flow = Flow {
+            succs: func.blocks.iter().map(|b| (b.id, terminator_successors(&b.terminator))).collect(),
+            copies: HashMap::new(),
+            sites: HashMap::new(),
+            edges: HashMap::new(),
+            leaves: HashMap::new(),
+            regions: RefCell::default(),
+        };
+        for (at, block) in func.blocks.iter().enumerate() {
+            for (k, instr) in block.instructions.iter().enumerate() {
+                match instr {
+                    Instruction::Phi { incomings, .. } => {
+                        for (t, from) in incomings {
+                            flow.edges.entry(*t).or_default().push((block.id, *from));
+                        }
+                    }
+                    Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => {
+                        flow.copies.entry(*dst).or_default().push(*src);
+                        flow.copies.entry(*src).or_default().push(*dst);
+                    }
+                    _ => {
+                        if let Instruction::Coerce { dst, src, .. } = instr {
+                            flow.copies.entry(*dst).or_default().push(*src);
+                            flow.copies.entry(*src).or_default().push(*dst);
+                        }
+                        let (uses, defs) = crate::liveness::instr_use_def(instr);
+                        for t in uses.into_iter().chain(defs) {
+                            flow.sites.entry(t).or_default().push((at, k));
+                        }
+                    }
+                }
+            }
+            match &block.terminator {
+                Terminator::Return(Some(t)) => flow.leaves.entry(*t).or_default().push(block.id),
+                Terminator::TailCall { args, .. } => {
+                    for t in args {
+                        flow.leaves.entry(*t).or_default().push(block.id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        flow
+    }
+
+    /// The blocks on a path from the Retain's block to the Release's, neither end included.
+    fn between(&self, retain_block: BlockId, release_block: BlockId) -> Rc<Region> {
+        let region = || {
+            let mut region = Region { blocks: HashSet::new(), repeats: false };
+            let mut stack = vec![retain_block];
+            while let Some(b) = stack.pop() {
+                for &next in self.succs.get(&b).into_iter().flatten() {
+                    if next == retain_block {
+                        region.repeats = true;
+                    } else if next != release_block && region.blocks.insert(next) {
+                        stack.push(next);
+                    }
+                }
+            }
+            Rc::new(region)
+        };
+        self.regions.borrow_mut().entry((retain_block, release_block)).or_insert_with(region).clone()
+    }
+
+    /// A Retain/Release pair may be cancelled only if nothing on any path from the Retain to the
+    /// Release consumes, releases or overwrites the value, under any of its names. The search for the
+    /// Release follows the post-dominator chain, so this looks at what that steps over (loop bodies,
+    /// branch and match arms) as well as both end blocks, and at the values `Phi` edges, returns and
+    /// tail calls take with them. `retain` and `release` are `(block index, instruction index)`.
+    fn taken_between(
+        &self,
+        func: &LinFunction,
+        retain: (usize, usize),
+        release: (usize, usize),
+        temp: Temp,
+        conv_map: &HashMap<FuncId, Vec<Convention>>,
+        named_conv_map: &HashMap<String, Vec<Convention>>,
+    ) -> bool {
+        let (retain_block, release_block) = (func.blocks[retain.0].id, func.blocks[release.0].id);
+        // The value under its other names: one reference, whichever name takes it.
+        let mut names = vec![temp];
+        let mut seen = HashSet::from([temp]);
+        let mut at = 0;
+        while at < names.len() {
+            for &other in self.copies.get(&names[at]).into_iter().flatten() {
+                if seen.insert(other) {
+                    names.push(other);
+                }
+            }
+            at += 1;
+        }
+        // Where a name could be taken at all; most values are taken nowhere else.
+        let left: Vec<BlockId> = names.iter().flat_map(|t| self.leaves.get(t).into_iter().flatten().copied()).collect();
+        let mut takes: Vec<(usize, usize)> = Vec::new();
+        for t in &names {
+            for &(b, k) in self.sites.get(t).into_iter().flatten() {
+                if (b == retain.0 && k == retain.1) || (b == release.0 && k == release.1) {
+                    continue;
+                }
+                let instr = &func.blocks[b].instructions[k];
+                let (uses, defs) = crate::liveness::instr_use_def(instr);
+                let adds = matches!(instr, Instruction::Retain { .. }) && *t != temp;
+                if defs.contains(&temp)
+                    || (!adds && uses.contains(t) && instr_is_interference(*t, instr, conv_map, named_conv_map))
+                {
+                    takes.push((b, k));
+                }
+            }
+        }
+        let edges: Vec<(BlockId, BlockId)> = names.iter().flat_map(|t| self.edges.get(t).into_iter().flatten().copied()).collect();
+        if left.is_empty() && takes.is_empty() && edges.is_empty() {
+            return false;
+        }
+        let region = self.between(retain_block, release_block);
+        // Round a loop to the Retain again with no Release on the way.
+        region.repeats
+            || left.iter().any(|b| region.blocks.contains(b))
+            || takes.iter().any(|&(b, k)| {
+                region.blocks.contains(&func.blocks[b].id)
+                    || (b == retain.0 && k > retain.1)
+                    || (b == release.0 && k < release.1)
+            })
+            || edges.iter().any(|(to, from)| {
+                (*to == release_block || region.blocks.contains(to))
+                    && (*from == retain_block || region.blocks.contains(from))
+            })
+    }
 }
 
 fn terminator_successors(term: &Terminator) -> Vec<BlockId> {
@@ -1468,6 +1626,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: 
     let mut elided_srcs: HashSet<Temp> = HashSet::new();
     // Compute liveness and post-dominators once.
     let liveness = Liveness::compute(func);
+    let flow = OnceCell::new();
     let block_index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
 
     let mut elisions: Vec<CloneBoxElision> = Vec::new();
@@ -1501,6 +1660,7 @@ fn elide_clonebox_reads_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: 
                 postdom,
                 conv_map,
                 named_conv_map,
+                &flow,
             );
             let (release_block_idx, release_instr_idx) = match release_loc {
                 Some(x) => x,
@@ -1713,6 +1873,7 @@ struct FieldGetElision {
 
 fn elide_fieldget_retain_fn(func: &mut LinFunction, postdom: &PostDom, conv_map: &HashMap<FuncId, Vec<Convention>>, named_conv_map: &HashMap<String, Vec<Convention>>) {
     let liveness = Liveness::compute(func);
+    let flow = OnceCell::new();
     let block_index: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
 
     let mut elisions: Vec<FieldGetElision> = Vec::new();
@@ -1753,6 +1914,7 @@ fn elide_fieldget_retain_fn(func: &mut LinFunction, postdom: &PostDom, conv_map:
                 postdom,
                 conv_map,
                 named_conv_map,
+                &flow,
             );
             let (release_block_idx, release_instr_idx) = match release_loc {
                 Some(x) => x,
@@ -1998,6 +2160,7 @@ fn find_clonebox_release_cross_block(
     postdom: &PostDom,
     conv_map: &HashMap<FuncId, Vec<Convention>>,
     named_conv_map: &HashMap<String, Vec<Convention>>,
+    flow: &OnceCell<Flow>,
 ) -> Option<(usize, usize)> {
     let clone_block_id = func.blocks[clone_block_idx].id;
 
@@ -2032,7 +2195,9 @@ fn find_clonebox_release_cross_block(
 
         // Search for the Release at the start of this block.
         if let Some(release_pos) = find_release_at_block_start(dst, block, |_| false) {
-            if region_clobbers_borrowed_read(func, clone_block_id, next_id, dst) {
+            if region_clobbers_borrowed_read(func, clone_block_id, next_id, dst)
+                || flow.get_or_init(|| Flow::of(func)).taken_between(func, (clone_block_idx, clone_instr_idx), (idx, release_pos), dst, conv_map, named_conv_map)
+            {
                 return None;
             }
             return Some((idx, release_pos));
@@ -2525,6 +2690,61 @@ mod tests {
     // -------------------------------------------------------------------------
     // Soundness regression tests for the two RC-elision holes (fix/rc-elide-liveness)
     // -------------------------------------------------------------------------
+
+    /// Blocks numbered in order over `t0`, run through the elision pass: what is left of its pair.
+    fn pair_after_elision(blocks: Vec<(Vec<Instruction>, Terminator)>) -> (usize, usize) {
+        let mut func = make_fn(FuncId(0), vec![]);
+        func.blocks = blocks
+            .into_iter()
+            .enumerate()
+            .map(|(i, (instructions, terminator))| BasicBlock {
+                id: BlockId(i as u32),
+                label: None,
+                instructions,
+                terminator,
+                span: None,
+                instr_spans: Vec::new(),
+            })
+            .collect();
+        let mut module = make_module(func);
+        elide_rc(&mut module, &HashMap::new());
+        count_rc(&module.functions[0], Temp(0))
+    }
+
+    #[test]
+    fn a_pair_is_kept_where_anything_between_takes_the_value() {
+        let retain = || Instruction::Retain { val: Temp(0), ty: Type::Str };
+        let release = || Instruction::Release { val: Temp(0), ty: Type::Str };
+        let store = || Instruction::CellSet { cell: Temp(1), value: Temp(0), ty: Type::Str };
+        let alias = || Instruction::Copy { dst: Temp(2), src: Temp(0) };
+        let release_alias = || Instruction::Release { val: Temp(2), ty: Type::Str };
+        let phi = |from: u32| Instruction::Phi { dst: Temp(2), ty: Type::Str, incomings: vec![(Temp(0), BlockId(from))] };
+        let jump = |b: u32| Terminator::Jump(BlockId(b));
+        let branch = |a: u32, b: u32| Terminator::CondJump { cond: Temp(1), then_block: BlockId(a), else_block: BlockId(b) };
+        let end = || Terminator::Return(None);
+        let cases: Vec<(&str, Vec<(Vec<Instruction>, Terminator)>)> = vec![
+            ("a phi on the next block", vec![(vec![retain()], jump(1)), (vec![phi(0)], jump(2)), (vec![release()], end())]),
+            ("a phi on the release block", vec![(vec![retain()], jump(1)), (vec![phi(0), release()], end())]),
+            (
+                "a phi on the retain block, along the back edge",
+                vec![(vec![], jump(1)), (vec![phi(2), retain()], branch(2, 3)), (vec![], jump(1)), (vec![release()], end())],
+            ),
+            ("a loop body", vec![(vec![retain()], jump(1)), (vec![], branch(2, 3)), (vec![store()], jump(1)), (vec![release()], end())]),
+            ("one arm", vec![(vec![retain()], branch(1, 2)), (vec![store()], jump(3)), (vec![], jump(3)), (vec![release()], end())]),
+            ("the retain block's tail", vec![(vec![retain(), store()], jump(1)), (vec![release()], end())]),
+            ("the release block's prefix", vec![(vec![retain()], jump(1)), (vec![store(), release()], end())]),
+            (
+                "an alias released in the retain block's tail",
+                vec![(vec![retain(), alias(), release_alias()], jump(1)), (vec![release()], end())],
+            ),
+            ("an alias released before the Release", vec![(vec![retain(), alias()], jump(1)), (vec![release_alias(), release()], end())]),
+        ];
+        for (name, blocks) in cases {
+            assert_eq!(pair_after_elision(blocks), (1, 1), "{name}");
+        }
+        let quiet = vec![(vec![retain()], branch(1, 2)), (vec![], jump(3)), (vec![], jump(3)), (vec![release()], end())];
+        assert_eq!(pair_after_elision(quiet), (0, 0), "arms that take nothing");
+    }
 
     /// Count remaining Retain/Release of a temp in a whole function.
     fn count_rc(func: &LinFunction, temp: Temp) -> (usize, usize) {
