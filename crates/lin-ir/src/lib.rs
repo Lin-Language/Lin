@@ -34,6 +34,7 @@ pub mod self_unroll;
 pub mod repr;
 pub mod sink_pure_val;
 mod to_string;
+mod dynamic_generics;
 pub mod json_source_fuse;
 pub mod sort_first;
 pub mod char_fuse;
