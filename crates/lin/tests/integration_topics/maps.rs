@@ -4519,3 +4519,78 @@ print(toString(nested == fromJson(AnyVal, nested)))
         }
     }
 }
+
+/// A value looked up in a map of one value type keeps its own value while the same lookup runs
+/// again: carried round a loop, chosen by a branch, taken into the next tail call, or read by an
+/// inlined callback.
+#[test]
+fn test_a_looked_up_value_outlives_the_next_lookup_at_the_same_site() {
+    let out = run(r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range, map, reduce } from "std/iter"
+type Row = { String: Int32 }
+val numbers: { String: Int32 | Null } = {}
+val rows: { String: Row } = {}
+range(0, 6).for(i =>
+  numbers["k${toString(i)}"] = i
+  rows["k${toString(i)}"] = { "v": i }
+)
+
+val carried = (): Null =>
+  var cur: Int32 | Null = numbers["k0"]
+  var row: Row | Null = rows["k0"]
+  var out = ""
+  range(1, 6).for(i =>
+    val next = numbers["k${toString(i)}"]
+    val nextRow = rows["k${toString(i)}"]
+    out = "${out} ${toString(cur)}${toString(row)}${toString(next)}"
+    cur = next
+    row = nextRow
+  )
+  print(out)
+
+val branched = (): Null =>
+  var best: Int32 | Null = null
+  var bestRow: Row | Null = null
+  range(0, 6).for(i =>
+    val cur = numbers["k${toString(i)}"]
+    val curRow = rows["k${toString(i)}"]
+    if i == 1 || i == 3 then
+      best = cur
+      bestRow = curRow
+  )
+  print("${toString(best)} ${toString(bestRow)}")
+
+val walk = (i: Int32, prev: Int32 | Null, prevRow: Row | Null, out: String): String =>
+  if i == 6 then
+    return out
+  val cur = numbers["k${toString(i)}"]
+  val curRow = rows["k${toString(i)}"]
+  return walk(i + 1, cur, curRow, "${out} ${toString(prev)}${toString(prevRow)}")
+
+val inlined = (): Null =>
+  val found = range(0, 6).map(i => numbers["k${toString(i)}"])
+  val foundRows = range(0, 6).map(i => rows["k${toString(i)}"])
+  print(toString(found))
+  print(toString(foundRows))
+  val last = range(0, 6).reduce("", (acc, i) => "${acc}${toString(numbers["k${toString(i)}"])}")
+  print(last)
+
+carried()
+branched()
+print(walk(0, null, null, ""))
+inlined()
+"#);
+    let row = |i: usize| format!("{{\"v\": {i}}}");
+    assert_eq!(
+        out,
+        vec![
+            (1..6).map(|i| format!(" {}{}{i}", i - 1, row(i - 1))).collect::<String>(),
+            format!("3 {}", row(3)),
+            std::iter::once(" nullnull".to_string()).chain((0..5).map(|i| format!(" {i}{}", row(i)))).collect::<String>(),
+            "[0, 1, 2, 3, 4, 5]".to_string(),
+            format!("[{}]", (0..6).map(row).collect::<Vec<_>>().join(", ")),
+            "012345".to_string(),
+        ]
+    );
+}

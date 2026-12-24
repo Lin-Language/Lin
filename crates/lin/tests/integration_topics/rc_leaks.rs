@@ -12946,3 +12946,27 @@ range(0, {n}).for(i => once())
         );
     }
 }
+
+#[test]
+fn test_destructuring_a_sum_field_does_not_leak() {
+    for (ty, shape) in [("S", "{ \"g\": S }"), ("S | Null", "{ \"g\": S | Null }")] {
+        assert_no_per_call_leak(
+            |n| {
+                format!(
+                    r#"import {{ for, range }} from "std/iter"
+type A = {{ "k": "a", "v": Int32 }}
+type B = {{ "k": "b", "l": S | Null }}
+type S = A | B
+val once = (): Null =>
+  val made: {ty} = {{ "k": "a", "v": 5 }}
+  val h: {shape} = {{ "g": made }}
+  val {{ g }} = h
+  return null
+range(0, {n}).for(i => once())
+"#
+                )
+            },
+            "destructured_sum",
+        );
+    }
+}
