@@ -12501,3 +12501,18 @@ fn test_reading_a_recursive_record_out_of_a_list_or_tuple_does_not_leak_per_call
         );
     }
 }
+
+// #1286 and #1256: a list literal holding a self-referencing record leaked it once an element was read.
+#[test]
+fn test_reading_an_element_of_a_list_of_self_referencing_records_does_not_leak() {
+    let programs = [
+        "type D = { \"c\": D[] | Int32, \"n\": Int32 }\nval mk = (v: Int32): D => { \"c\": v, \"n\": v }\nval go = (i: Int32): Null =>\n  val e = mk(i)\n  val got = [e]\n  print(got[0][\"n\"])\n  return null\n",
+        "type Q = { \"t\": \"q\" }\ntype N = { \"t\": \"p\", \"k\": U | Null, \"n\": Int32 }\ntype U = N | Q\nval go = (i: Int32): Null =>\n  val x: N = { \"t\": \"p\", \"k\": null, \"n\": i }\n  val box: N[] = [x]\n  val x2 = box[0]\n  print(\"${x2}\")\n  return null\n",
+    ];
+    for (index, program) in programs.iter().enumerate() {
+        assert_no_per_call_leak(
+            |n| format!("import {{ print }} from \"std/io\"\nimport {{ for, range }} from \"std/iter\"\n{program}range(0, {n}).for(go)\n"),
+            &format!("self_referencing_record_element_{index}"),
+        );
+    }
+}
