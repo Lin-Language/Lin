@@ -11493,3 +11493,70 @@ print(p)
         format!("{{\"t\": {records}}}"),
     ]);
 }
+
+#[test]
+fn test_a_tuple_written_into_a_list_slot_is_a_new_list() {
+    let out = run(r#"import { print } from "std/io"
+import { push, set, append } from "std/array"
+type R = { "n": Int32, "s": String }
+type H = { "xs": R[] | Null }
+val t: [R, R] = [{ "n": 1, "s": "one" }, { "n": 2, "s": "two" }]
+val w: [String, String] = ["a", "b"]
+val num: [Int32, Int32] = [1, 2]
+val pairs: [[String, String], [String, String]] = [w, w]
+val grow = (l: R[] | Null) =>
+  if l != null then l.push({ "n": 3, "s": "three" })
+
+val mm: { String: R[] } = {}
+var key = "k"
+mm[key] = t
+grow(mm["k"])
+val xs: R[][] = [[]]
+xs[0] = t
+xs[0].push({ "n": 3, "s": "three" })
+val h: H = { "xs": null }
+h["xs"] = t
+grow(h["xs"])
+val l: String[][] = [[]]
+l[0] = w
+l.push(w)
+l.push(w)
+l.set(1, w)
+l[0].push("c")
+l[1].push("d")
+val more = l.append(w)
+more[3].push("e")
+val mi: { String: Int32[] } = {}
+mi["a"] = num
+val b = mi["a"]
+if b != null then b.push(3)
+val mp: { String: [String, String][] } = {}
+mp["a"] = pairs
+val c = mp["a"]
+if c != null then c.push(w)
+val opt: R[] | Null = t
+if opt != null then opt.push({ "n": 4, "s": "four" })
+val both: R[] | String = t
+if both is R[] then both.push({ "n": 5, "s": "five" })
+print("${mm}")
+print("${xs}")
+print("${h}")
+print("${l} ${more}")
+print("${mi} ${mp}")
+print("${opt}")
+print("${both}")
+print("${t}")
+print("${w} ${num} ${pairs}")
+"#);
+    assert_eq!(out, [
+        "{\"k\": [{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 3, \"s\": \"three\"}]}",
+        "[[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 3, \"s\": \"three\"}]]",
+        "{\"xs\": [{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 3, \"s\": \"three\"}]}",
+        "[[\"a\", \"b\", \"c\"], [\"a\", \"b\", \"d\"], [\"a\", \"b\"]] [[\"a\", \"b\", \"c\"], [\"a\", \"b\", \"d\"], [\"a\", \"b\"], [\"a\", \"b\", \"e\"]]",
+        "{\"a\": [1, 2, 3]} {\"a\": [[\"a\", \"b\"], [\"a\", \"b\"], [\"a\", \"b\"]]}",
+        "[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 4, \"s\": \"four\"}]",
+        "[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}, {\"n\": 5, \"s\": \"five\"}]",
+        "[{\"n\": 1, \"s\": \"one\"}, {\"n\": 2, \"s\": \"two\"}]",
+        "[\"a\", \"b\"] [1, 2] [[\"a\", \"b\"], [\"a\", \"b\"]]",
+    ]);
+}
