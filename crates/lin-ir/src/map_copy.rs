@@ -1,0 +1,193 @@
+//! A record held as a map (one that reaches itself through a union) is passed about as a pointer. Where
+//! it goes into a record type with other field types it is copied, as a packed record is, so that a
+//! write through the new name cannot put another kind of value under the old one.
+
+use std::collections::HashMap;
+
+use indexmap::IndexMap;
+use lin_check::types::Type;
+
+use crate::anon_safety::{flat_members, same_shape, same_shape_erased, unfolded};
+
+/// What the copy does with one field. A field it does not name is shared.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CopyField {
+    /// Nothing of the value is shared.
+    Deep,
+    /// A record, copied by the node at this index.
+    Record(usize),
+    /// A packed record, rebuilt in the layout of another record type.
+    Packed { from: Type, to: Type },
+}
+
+/// The fields a copied record does not share, by node; the first node is the value copied.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CopyGraph(pub Vec<Vec<(String, CopyField)>>);
+
+/// How to copy a `from` going into a `to`, or `None` when it stays the same record.
+pub fn map_record_copy(from: &Type, to: &Type) -> Option<CopyGraph> {
+    // A sum-typed value is a node, not a map.
+    if from == to || Type::sum_type_or_null(from) || Type::sum_type_or_null(&unfolded(from)) {
+        return None;
+    }
+    let mut graph = CopyGraph::default();
+    node(from, to, false, &mut graph, &mut HashMap::new())?;
+    Some(merged(graph))
+}
+
+/// `graph` with the nodes that copy alike made one. A record reached by two spellings of its type has
+/// a node for each, and the copy tells the records it has already made by their node.
+fn merged(graph: CopyGraph) -> CopyGraph {
+    let mut class = vec![0usize; graph.0.len()];
+    let representatives = loop {
+        let mut representatives: Vec<Vec<(String, CopyField)>> = Vec::new();
+        let next: Vec<usize> = graph
+            .0
+            .iter()
+            .map(|fields| {
+                let mut seen: Vec<(String, CopyField)> = fields.clone();
+                for (_, field) in &mut seen {
+                    if let CopyField::Record(child) = field {
+                        *child = class[*child];
+                    }
+                }
+                seen.sort_by(|a, b| a.0.cmp(&b.0));
+                representatives.iter().position(|r| *r == seen).unwrap_or_else(|| {
+                    representatives.push(seen);
+                    representatives.len() - 1
+                })
+            })
+            .collect();
+        if next == class {
+            break representatives;
+        }
+        class = next;
+    };
+    CopyGraph(representatives)
+}
+
+/// The fields of each record held as a map that a value of type `ty` can be. A sum's variants are
+/// nodes, which the conversion into the sum builds, so they are none of these.
+fn map_records(ty: &Type) -> Vec<IndexMap<String, Type>> {
+    if packed_by_name(ty) {
+        return Vec::new();
+    }
+    let ty = unfolded(ty);
+    if is_sum(&ty) {
+        return Vec::new();
+    }
+    match &ty {
+        Type::Union(members) => {
+            let records = members.iter().filter(|m| !packed_by_name(m) && !is_sum(&unfolded(m)));
+            records.flat_map(|m| match unfolded(m) {
+                Type::Union(inner) => flat_members(&inner).iter().filter(|m| !packed_by_name(m)).flat_map(|m| map_records_of(&unfolded(m))).collect(),
+                other => map_records_of(&other),
+            })
+            .collect()
+        }
+        _ => map_records_of(&ty),
+    }
+}
+
+/// A record type the registry holds a layout for is a packed struct, whatever its body says.
+fn packed_by_name(ty: &Type) -> bool {
+    matches!(ty, Type::Named(name) if Type::named_record_fields(name).is_some())
+}
+
+fn is_sum(ty: &Type) -> bool {
+    Type::sum_type_or_null(ty)
+}
+
+fn map_records_of(ty: &Type) -> Vec<IndexMap<String, Type>> {
+    match ty {
+        Type::Object { fields, .. } if !fields.is_empty() && Type::sealed_fields(ty).is_none() => vec![fields.clone()],
+        _ => Vec::new(),
+    }
+}
+
+/// The packed record a value of type `ty` can be, when that is the only record it can be.
+fn packed_member(ty: &Type) -> Option<Type> {
+    let ty = unfolded(ty);
+    let members = match &ty {
+        Type::Union(members) => flat_members(members),
+        other => vec![other.clone()],
+    };
+    let mut records = members.iter().map(unfolded).filter(|m| matches!(m, Type::Object { .. }));
+    let member = records.next().filter(|m| Type::sealed_fields(m).is_some());
+    member.filter(|_| records.next().is_none())
+}
+
+/// Whether two types hold the same values. Between two declared names (`declared`) the literal types
+/// tell them apart; elsewhere one side may have had its literal types erased.
+fn same(a: &Type, b: &Type, declared: bool) -> bool {
+    if declared || both_named(a, b) { same_shape(a, b) } else { same_shape_erased(a, b) }
+}
+
+fn both_named(a: &Type, b: &Type) -> bool {
+    matches!(a, Type::Named(_)) && matches!(b, Type::Named(_))
+}
+
+/// Whether a value of type `from` is one of the members of `to`, or `to` itself.
+fn stays(from: &Type, to: &Type, declared: bool) -> bool {
+    let declared = declared || both_named(from, to);
+    if same(from, to, declared) {
+        return true;
+    }
+    match unfolded(from) {
+        Type::Union(members) => flat_members(&members).iter().all(|m| stays(m, to, declared)),
+        from => matches!(unfolded(to), Type::Union(members) if flat_members(&members).iter().any(|m| same(&from, m, declared))),
+    }
+}
+
+fn node(from: &Type, to: &Type, declared: bool, graph: &mut CopyGraph, seen: &mut HashMap<(String, String), usize>) -> Option<usize> {
+    let declared = declared || both_named(from, to);
+    if stays(from, to, declared) {
+        return None;
+    }
+    let key = (from.to_string(), to.to_string());
+    if let Some(&at) = seen.get(&key) {
+        return Some(at);
+    }
+    let sources = map_records(from);
+    let targets = map_records(to);
+    // A target member with the same keys as the source is the one the source can be read as.
+    let pairs: Vec<(&IndexMap<String, Type>, &IndexMap<String, Type>)> = sources
+        .iter()
+        .flat_map(|s| targets.iter().filter(move |t| t.keys().all(|k| s.contains_key(k))).map(move |t| (s, t)))
+        .filter(|(s, t)| t.iter().any(|(k, ty)| !stays(&s[k], ty, declared)) && literal_fields_agree(s, t))
+        .collect();
+    if pairs.is_empty() {
+        return None;
+    }
+    let at = graph.0.len();
+    graph.0.push(Vec::new());
+    seen.insert(key, at);
+    let mut fields: Vec<(String, CopyField)> = Vec::new();
+    for (source, target) in pairs {
+        for (name, to_field) in target {
+            let from_field = &source[name];
+            if stays(from_field, to_field, declared) || fields.iter().any(|(n, _)| n == name) {
+                continue;
+            }
+            let action = match node(from_field, to_field, declared, graph, seen) {
+                Some(child) => CopyField::Record(child),
+                None => match (packed_member(from_field), packed_member(to_field)) {
+                    (Some(from), Some(to)) if !same(&from, &to, declared) => CopyField::Packed { from, to },
+                    _ => CopyField::Deep,
+                },
+            };
+            fields.push((name.clone(), action));
+        }
+    }
+    graph.0[at] = fields;
+    Some(at)
+}
+
+/// Whether no literal-typed field tells the two records apart.
+fn literal_fields_agree(source: &IndexMap<String, Type>, target: &IndexMap<String, Type>) -> bool {
+    target.iter().all(|(k, t)| match (&source[k], t) {
+        (Type::StrLit(a), Type::StrLit(b)) => a == b,
+        (Type::IntLit(a), Type::IntLit(b)) => a == b,
+        _ => true,
+    })
+}
