@@ -462,10 +462,6 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
     let empty_replaced: std::collections::HashSet<String> = std::collections::HashSet::new();
     let json_source_fuse = !replaced_by_path.get("std/fs").is_some_and(|names| names.contains("readJson"));
     cg.json_source_fuse = json_source_fuse;
-    // `bounds_elide` proves indexes against the length a list was built with, which holds only in a
-    // program that removes no elements.
-    let bounds_elide = !std::iter::once(&typed_module).chain(imported_modules.values()).any(removes_list_elements);
-    cg.bounds_elide = bounds_elide;
 
     // Register imported modules with codegen in dependency order so cross-module slot
     // resolution works correctly (dependencies must be registered before dependents). Each
@@ -629,7 +625,7 @@ fn compile_once(opts: &CompileOptions) -> Result<(), CompileError> {
             let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
             cg.finish_import_from_ir(path, ir, imp_module, src, replaced);
         }
-        let rc = lin_ir::pipeline::run(&mut ir_module, &cg.import_ret_alias, &cg.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse, bounds_elide, ..lin_ir::pipeline::PassSet::ENTRY });
+        let rc = lin_ir::pipeline::run(&mut ir_module, &cg.import_ret_alias, &cg.import_named_convs, lin_ir::pipeline::PassSet { json_source_fuse, ..lin_ir::pipeline::PassSet::ENTRY });
         let mut untaken = std::mem::take(&mut cg.rc_untaken);
         untaken.extend(rc.untaken);
         if !untaken.is_empty() {
@@ -2961,14 +2957,6 @@ some trailing note";
         assert!(lines.iter().any(|l| l.contains("error: linker command failed")));
         assert!(!lines.iter().any(|l| l.contains("warning")));
     }
-}
-
-/// Whether `module` imports a function that shortens a list.
-fn removes_list_elements(module: &TypedModule) -> bool {
-    module.statements.iter().any(|stmt| {
-        matches!(stmt, lin_check::typed_ir::TypedStmt::Import { path, bindings, .. }
-            if path == "std/array" && bindings.iter().any(|b| matches!(b.name.as_str(), "pop" | "removeAt")))
-    })
 }
 
 /// True when the module calls a thread-spawning concurrency intrinsic.

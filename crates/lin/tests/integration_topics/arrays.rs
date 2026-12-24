@@ -12073,3 +12073,75 @@ fn test_removing_from_and_inserting_into_a_tuple_is_refused() {
         assert!(err.contains(message), "{message}: {err}");
     }
 }
+
+/// A list resized through another name has no trusted length: indexing a second list up to the new
+/// length, or the resized one at an index it has lost, faults.
+#[test]
+fn test_a_list_resized_through_another_name_keeps_its_bounds_checks() {
+    let grows = [
+        "  push(a, 1)",
+        "  grow(a)",
+        "  val r = { \"xs\": a }\n  push(r[\"xs\"], 1)",
+        "  val c = a\n  push(c, 1)",
+        "  val v: AnyVal = a\n  if v is Int32[] then push(v, 1)",
+        "  val f = () => push(a, 1)\n  val ig = f()",
+        "  val rows = [a]\n  push(rows[0], 1)",
+    ];
+    for grow in grows {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ range, for }} from \"std/iter\"\nimport {{ push, length, arrayAllocateFilled }} from \"std/array\"\nimport {{ toString }} from \"std/string\"\nval grow = (xs: Int32[]): Null => push(xs, 1)\nval main = (): Null =>\n  val a = arrayAllocateFilled(3, 1)\n  val b = arrayAllocateFilled(3, 2)\n{grow}\n  var total = 0\n  range(0, length(a)).for(i => total = total + b[i])\n  print(toString(total))\n  return null\n\nmain()\n"
+        );
+        let stderr = run_expecting_fault(&src);
+        assert!(stderr.contains("array index 3 out of bounds (len 3)"), "{grow}: {stderr}");
+    }
+    let written = "import { range, for } from \"std/iter\"\nimport { push, length, arrayAllocateFilled } from \"std/array\"\nval a = arrayAllocateFilled(3, 1)\nval b = arrayAllocateFilled(3, 2)\nval main = (): Null =>\n  push(a, 1)\n  range(0, length(a)).for(i => b[i] = 7)\n  return null\n\nmain()\n";
+    let stderr = run_expecting_fault(written);
+    assert!(stderr.contains("array index 3 out of bounds (len 3)"), "{stderr}");
+
+    let proj = TempProject::new("bounds_resize", &[(
+        "lib.lin",
+        "import { pop } from \"std/array\"\nexport val shorten = (xs: Int32[]): Null =>\n  val ig = xs.pop()\n  return null\n",
+    )]);
+    let shrinks = ["  val ig = a.pop()", "  val c = a\n  val ig = c.removeAt(0)", "  shorten(a)", "  val v: AnyVal = a\n  if v is Int32[] then shorten(v)"];
+    for shrink in shrinks {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ pop, removeAt, arrayAllocateFilled }} from \"std/array\"\nimport {{ toString }} from \"std/string\"\nimport {{ shorten }} from \"{}\"\nval main = (): Null =>\n  val a = arrayAllocateFilled(3, 1)\n{shrink}\n  print(toString(a[2]))\n  return null\n\nmain()\n",
+            proj.path("lib")
+        );
+        let stderr = run_expecting_fault(&src);
+        assert!(stderr.contains("array index 2 out of bounds (len 2)"), "{shrink}: {stderr}");
+    }
+}
+
+/// Popping one list leaves the loops over other lists without their bounds checks.
+#[test]
+fn test_resizing_one_list_keeps_the_elision_of_others() {
+    let proven = |extra: &str| -> u64 {
+        let src = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ range, for }} from \"std/iter\"\nimport {{ push, pop, set, arrayAllocateFilled }} from \"std/array\"\nimport {{ toString }} from \"std/string\"\nval grid: Int32[] = arrayAllocateFilled(64, 1)\nval main = (): Null =>\n  range(0, 8).for(i => range(0, 8).for(j => grid.set(i * 8 + j, grid[j * 8 + i] + 1)))\n  var total = 0\n  range(0, 64).for(i => total = total + grid[i])\n{extra}  print(toString(total))\n  return null\n\nmain()\n"
+        );
+        let ws = workspace_root();
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src_path = ws.join(format!("target/lin_test_{id}.lin"));
+        let bin_path = ws.join(format!("target/lin_test_{id}"));
+        fs::write(&src_path, src).unwrap();
+        let out = lin_cmd()
+            .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+            .env("LIN_DEBUG_BOUNDS", "1")
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin binary");
+        let _ = fs::remove_file(&src_path);
+        let _ = fs::remove_file(&bin_path);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .filter_map(|l| l.strip_prefix("[bounds_elide] total proven_inbounds: "))
+            .map(|n| n.parse::<u64>().unwrap())
+            .sum()
+    };
+    let alone = proven("");
+    assert!(alone > 0, "the loop over the grid should be proven in bounds");
+    let beside = proven("  val stack: Int32[] = []\n  push(stack, 1)\n  val ig = stack.pop()\n");
+    assert!(beside >= alone, "{alone} alone, {beside} beside a popped list");
+}
