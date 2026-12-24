@@ -1975,7 +1975,7 @@ impl Type {
 
     /// The discriminant list a union WOULD have as a sum (the first key every member carries as a
     /// distinct `StrLit`), without checking the payload fields. `None` when there is no such key.
-    fn candidate_sum_tags(ty: &Type) -> Option<Vec<String>> {
+    pub(crate) fn candidate_sum_tags(ty: &Type) -> Option<Vec<String>> {
         let Type::Union(vs) = ty else { return None };
         if vs.len() < 2 {
             return None;

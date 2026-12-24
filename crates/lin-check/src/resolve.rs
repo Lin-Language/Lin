@@ -757,7 +757,11 @@ pub(crate) fn expand_named_body(
             // A name that stands for a union gives its members to the union holding it, as
             // writing it out in the source would.
             let nested = members.iter().any(|m| matches!(m, Type::Union(_)));
-            Ok(if nested { Type::flatten_union(members) } else { Type::Union(members) })
+            let mut union = if nested { Type::flatten_union(members) } else { Type::Union(members) };
+            if Type::candidate_sum_tags(&union).is_some() {
+                write_out_variant_records(&mut union, env, visiting)?;
+            }
+            Ok(union)
         }
         Type::Object { fields, name, .. } => {
             // A record already unfolded from its declaration keeps that name and stops there, so
@@ -802,6 +806,52 @@ pub(crate) fn expand_named_body(
         Type::Map { key, value, name } => Ok(Type::Map { key: Box::new(expand_named_body(key, env, visiting)?), value: Box::new(expand_named_body(value, env, visiting)?), name: name.clone() }),
         other => Ok(other.clone()),
     }
+}
+
+/// A sum is stored by the fields of its variants, so a record one of them holds is written out
+/// also where the sum is reached from inside that record's own declaration: the sum then has one
+/// spelling, and one layout, wherever it is met.
+fn write_out_variant_records(
+    union: &mut Type,
+    env: &TypeEnv,
+    visiting: &mut std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let Type::Union(variants) = union else { return Ok(()) };
+    for variant in variants {
+        let Type::Object { fields, .. } = variant else { continue };
+        for field in fields.values_mut() {
+            match field {
+                Type::Union(members) => {
+                    for member in members {
+                        write_out_record(member, env, visiting)?;
+                    }
+                }
+                _ => write_out_record(field, env, visiting)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_out_record(
+    ty: &mut Type,
+    env: &TypeEnv,
+    visiting: &mut std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let Type::Named(name) = ty else { return Ok(()) };
+    let written = format!("written out {name}");
+    if !visiting.contains(name.as_str()) || visiting.contains(&written) {
+        return Ok(());
+    }
+    let Some(decl) = env.lookup_type(name).filter(|d| d.params.is_empty()) else { return Ok(()) };
+    if !matches!(decl.unfolds_from(), Type::Object { .. }) {
+        return Ok(());
+    }
+    visiting.insert(written.clone());
+    let record = expand_named_body(&body_of_visited(decl.unfolds_from(), visiting), env, visiting)?;
+    visiting.remove(&written);
+    *ty = record.with_type_name(name);
+    Ok(())
 }
 
 fn resolve_generic(
