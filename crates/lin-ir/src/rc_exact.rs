@@ -841,18 +841,7 @@ fn verify_fn_with(
             }
             Liveness::compute(&f2)
         },
-        live_phi: {
-            let mut f2 = func.clone();
-            for b in &mut f2.blocks {
-                for i in b.instructions.iter_mut() {
-                    if let Instruction::Phi { dst, .. } = i {
-                        *i = Instruction::Const { dst: *dst, val: crate::ir::Const::Null };
-                    }
-                }
-                b.instr_spans.clear();
-            }
-            Liveness::compute(&f2)
-        },
+        live_phi: Liveness::compute(func),
         phis_of: func
             .blocks
             .iter()
