@@ -445,8 +445,16 @@ fn object_arm_covers(p: &TypedMatchPattern, key: &str, disc: &str, variant: &Typ
                     Some(crate::typed_ir::TypedExpr::StringLit(s, _, _)) if s == disc => pinned = true,
                     _ => return false,
                 }
-            } else if f.value_pattern.is_some() || f.type_test.is_some() {
+            } else if f.value_pattern.is_some() {
                 return false;
+            } else if let Some(test) = f.type_test.as_deref() {
+                // Irrefutable only if every value the variant holds there passes the test.
+                let Type::Object { fields: vf, .. } = variant else { return false };
+                let passes = matches!(test, TypedPattern::TypeCheck(Type::Str, _))
+                    && matches!(vf.get(&f.key), Some(Type::Str | Type::StrLit(_)));
+                if !passes {
+                    return false;
+                }
             } else {
                 // A plain binding is irrefutable only if the variant has the field, and it is not
                 // nullable (an absent nullable key fails the runtime presence test).

@@ -56,6 +56,8 @@ pub enum JsonSource {
     File,
     /// JSON text: `lin_parse_json_typed`.
     Text,
+    /// The result of a `JsonHold`: `lin_json_held_decode`.
+    Held,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +70,11 @@ pub enum Intrinsic {
     /// The return of a record the function may hold on its own stack: a heap copy of a stack record,
     /// otherwise the record, retained (`escape::analyze`).
     ReturnRecord,
+    /// `readJson` (`file`) or the parse of a string, keeping the checked text in place of the tree
+    /// (`lin_json_hold_file`, `lin_json_hold_text`). `names` are the fields its tests ask for.
+    JsonHold { file: bool, names: Vec<String> },
+    /// Turns a held value into the parsed tree, in place (`lin_json_unhold`).
+    JsonUnhold,
     /// `append(list, item)`: a new list, or `list` extended (`codegen/spread_reuse.rs`).
     ArrayAppend,
     /// `concat(a, b)` of two lists, boxed: a new list, or `a` extended.
@@ -791,6 +798,8 @@ pub struct HasDesc {
     /// `(key, literal)` string-valued discriminants (`{ "type": "error" }`): the field must be present and
     /// equal to the literal. Folded into the object test so no boxed literal or field read is built.
     pub str_fields: Vec<(String, String)>,
+    /// Fields that must hold a String. Read only once the rest of the pattern matches.
+    pub string_fields: Vec<String>,
     /// The scrutinee's static union type decides the test: every object member of the union
     /// satisfies the pattern by its declared fields, and no other member is an object at runtime.
     /// The test is then the value's object tag alone, with no field probe.

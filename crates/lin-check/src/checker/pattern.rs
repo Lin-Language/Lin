@@ -29,7 +29,9 @@ impl Checker {
                     key: "message".to_string(),
                     binding_slot: None,
                     value_pattern: None,
-                    type_test: None,
+                    // `is` narrows, so the binding's `message` is read as a String (ADR-029); `has`
+                    // narrows nothing and tests presence alone.
+                    type_test: (!self.in_has_pattern).then(|| Box::new(TypedPattern::TypeCheck(Type::Str, span))),
                     ty: Type::Str,
                     key_declared: false,
                 },

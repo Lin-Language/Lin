@@ -2640,3 +2640,118 @@ val clear = (): Boolean =>
 val f = (): Boolean => o["o"] != null && clear() && need(o["o"]) > 0
 print("${f()}")
 "##);
+
+/// `is Error` narrows `message` to a String, so it is false of a document whose `message` is not one.
+#[test]
+fn test_is_error_needs_a_string_message() {
+    let output = run(
+        r#"
+import { print } from "std/io"
+import { parseBody } from "std/http"
+import { toString, toUpper } from "std/string"
+
+type User = { "name": String }
+
+val asked = (s: String): String =>
+  val d = parseBody({ "body": s })
+  return if d is Error then "error ${toUpper(d["message"])}" else "data ${d is Error} ${d has Error}"
+
+val matched = (s: String): String =>
+  return match parseBody({ "body": s })
+    is Error => "error"
+    else => "data"
+
+val generic = <T>(x: T | Error): String =>
+  if x is Error then return "error ${toUpper(x["message"])}"
+  return "data"
+
+val named = (r: User | Error): String =>
+  return match r
+    is Error => "error ${toUpper(r["message"])}"
+    is User => "user ${r["name"]}"
+
+val cases = (): Null =>
+  print(asked("{\"type\":\"error\",\"message\":{\"a\":1}}"))
+  print(asked("{\"type\":\"error\",\"message\":5}"))
+  print(asked("{\"type\":\"error\",\"message\":null}"))
+  print(asked("{\"type\":\"error\"}"))
+  print(asked("{\"type\":\"error\",\"message\":\"m\"}"))
+  print(matched("{\"type\":\"error\",\"message\":[1]}"))
+  print(generic(parseBody({ "body": "{\"type\":\"error\",\"message\":true}" })))
+  print(generic(parseBody({ "body": "{\"type\":\"error\",\"message\":\"m\"}" })))
+  val bad: Error = { "type": "error", "message": "own" }
+  print(named(bad))
+  print(named({ "name": "ann" }))
+
+cases()
+"#,
+    );
+    assert_eq!(
+        output,
+        [
+            "data false true", "data false true", "data false true", "data false false", "error M", "data", "data", "error M",
+            "error OWN", "user ann",
+        ]
+    );
+}
+
+/// `is` on a declared record holds every field to its type, on its own or as a `match` arm.
+#[test]
+fn test_is_a_record_checks_every_field_type() {
+    let output = run(
+        r#"
+import { print } from "std/io"
+import { parseBody } from "std/http"
+
+type C = { "type": "c", "message": String, "n": Int32, "flag": Boolean, "xs": Int32[], "in": { "a": String }, "o": Int32 | Null }
+
+val asked = (s: String): Null =>
+  val d = parseBody({ "body": s })
+  val arm = match d
+    is C => "C"
+    else => "-"
+  print("${d is C} ${arm}")
+
+val cases = (): Null =>
+  asked("{\"type\":\"c\",\"message\":\"m\",\"n\":1,\"flag\":true,\"xs\":[1],\"in\":{\"a\":\"s\"}}")
+  asked("{\"type\":\"c\",\"message\":5,\"n\":1,\"flag\":true,\"xs\":[1],\"in\":{\"a\":\"s\"}}")
+  asked("{\"type\":\"c\",\"message\":\"m\",\"n\":1.5,\"flag\":true,\"xs\":[1],\"in\":{\"a\":\"s\"}}")
+  asked("{\"type\":\"c\",\"message\":\"m\",\"n\":1,\"flag\":1,\"xs\":[1],\"in\":{\"a\":\"s\"}}")
+  asked("{\"type\":\"c\",\"message\":\"m\",\"n\":1,\"flag\":true,\"xs\":[\"1\"],\"in\":{\"a\":\"s\"}}")
+  asked("{\"type\":\"c\",\"message\":\"m\",\"n\":1,\"flag\":true,\"xs\":[1],\"in\":{\"a\":1}}")
+  asked("{\"type\":\"c\",\"message\":\"m\",\"n\":1,\"flag\":true,\"xs\":[1],\"in\":{\"a\":\"s\"},\"o\":\"2\"}")
+
+cases()
+"#,
+    );
+    assert_eq!(output, ["true C", "false -", "false -", "false -", "false -", "false -", "false -"]);
+}
+
+/// The test of `message` is left out where the static type answers it.
+#[test]
+fn test_is_error_adds_no_test_to_a_typed_union() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { parseBody } from "std/http"
+
+type User = { "name": String }
+
+val typed = (r: User | Error): String => if r is Error then r["message"] else r["name"]
+
+val counts = (r: { String: Int64 } | Error): String => if r is Error then r["message"] else "counts"
+
+val parsed = (s: String): String =>
+  val d = parseBody({ "body": s })
+  return if d is Error then d["message"] else "data"
+
+print(typed({ "name": "ann" }))
+print(counts({ "a": 1 }))
+print(parsed("{}"))
+"#,
+    );
+    for name in ["typed", "counts"] {
+        assert!(!ir_function(&ir, name).contains("@lin_value_field_is_string("), "{name} has a typed union");
+    }
+    assert!(ir_function(&ir, "parsed").contains("@lin_value_field_is_string("), "parsed data");
+}
