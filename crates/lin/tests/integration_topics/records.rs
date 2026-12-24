@@ -16297,3 +16297,51 @@ fn test_reading_a_field_through_a_name_bound_to_null() {
         }
     }
 }
+
+#[test]
+fn test_a_key_outside_its_literal_type_faults_where_the_record_has_no_null_to_give() {
+    for (record, key, bad) in [
+        (r#"{ "a": Int64, "b": Int64 }"#, r#""a" | "b""#, r#""z""#),
+        (r#"{ "a": String, "b": String }"#, r#""a" | "b""#, r#""z""#),
+        (r#"{ "0": String, "1": String }"#, "0 | 1", "9"),
+        (r#"{ "0": Int64, "1": Int64 }"#, "0 | 1", "-1"),
+    ] {
+        let number = !key.starts_with('"');
+        let (first, value) = (if number { "0" } else { r#""a""# }, if record.contains("Int64") { "1" } else { r#""x""# });
+        let names = if number { [r#""0""#, r#""1""#] } else { [r#""a""#, r#""b""#] };
+        let err = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\ntype U = {key}\ntype M = {record}\ntype D = {{ \"k\": U }}\nval m: M = {{ {}: {value}, {}: {value} }}\nval d: D = {{ \"k\": {first} }}\nval any = (v: AnyVal): AnyVal => v\nany(d)[\"k\"] = {bad}\nprint(m[d[\"k\"]])\n",
+            names[0], names[1]
+        ));
+        assert!(err.contains("the key is not of its type"), "{record} {key}: {err}");
+    }
+}
+
+#[test]
+fn test_a_missing_string_key_of_a_record_stays_null() {
+    for (field, value) in [
+        ("AnyVal", "1"),
+        ("AnyVal | String", r#""s""#),
+        ("Int32", "1"),
+        ("Int32 | Null", "1"),
+        ("Boolean", "true"),
+        ("String", r#""s""#),
+        ("Int32[]", "[1]"),
+        (r#"{ "n": Int32 }"#, r#"{ "n": 1 }"#),
+    ] {
+        let out = run(&format!(
+            "import {{ print }} from \"std/io\"\ntype R = {{ \"a\": {field} }}\nval key = (s: String): String => s\nval r: R = {{ \"a\": {value} }}\nval read = (o: R, j: String): AnyVal => o[j]\nval k = key(\"nope\")\nprint(r[k])\nprint(read(r, k))\nif r[k] == null then print(\"none\") else print(\"some\")\nval d: {field} = {value}\nprint((r[k] ?? d) == d)\n"
+        ));
+        assert_eq!(out, vec!["null", "null", "none", "true"], "{field}");
+    }
+    let out = run(r#"
+import { print } from "std/io"
+type R = { "a": Int32 }
+val key = (s: String): String => s
+val m: AnyVal = { "a": 1 }
+if m is R then
+  print(m[key("nope")])
+  print(m[key("nope")] ?? 5)
+"#);
+    assert_eq!(out, vec!["null", "5"]);
+}
