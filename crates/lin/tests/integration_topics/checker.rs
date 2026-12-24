@@ -6972,7 +6972,8 @@ print("ok")
 "#
         );
         let started = std::time::Instant::now();
-        assert_eq!(run(&src), vec!["ok"], "kids: {kids}");
+        let (ok, out) = check_source(&src);
+        assert!(ok, "kids {kids}: {out}");
         assert!(started.elapsed().as_secs() < 30, "kids {kids} took {:?}", started.elapsed());
     }
 }
