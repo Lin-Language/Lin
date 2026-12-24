@@ -13626,3 +13626,24 @@ print(wrap)
         ]
     );
 }
+
+#[test]
+fn test_a_sum_read_from_a_record_field_narrows_and_reads_its_children() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type E = { "k": "n", "v": Int32 } | { "k": "add", "l": E, "r": E }
+type H = { "g": E }
+val eval = (e: E): Int32 => if e["k"] == "n" then e["v"] else eval(e["l"]) + eval(e["r"])
+val h: H = { "g": { "k": "add", "l": { "k": "n", "v": 2 }, "r": { "k": "n", "v": 4 } } }
+val a = h["g"]
+if a["k"] == "add" then
+  val c: H[] = [{ "g": a["l"] }]
+  c[0] = { "g": a["r"] }
+  val d: E | Null = a["l"]
+  if d != null then print(eval(d))
+  print(eval(c[0]["g"]))
+"#,
+    );
+    assert_eq!(out, vec!["2", "4"]);
+}
