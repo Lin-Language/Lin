@@ -330,14 +330,14 @@ fn view_entry(value: *const TaggedVal, layout: *const Layout, depth: u32) -> Opt
 }
 
 /// Whether two shapes are of one type.
-unsafe fn same_type(of: *const Shape, target: *const Shape) -> bool {
+pub(crate) unsafe fn shapes_of_one_type(of: *const Shape, target: *const Shape) -> bool {
     !of.is_null() && !target.is_null() && (std::ptr::eq(of, target) || (*of).id != 0 && (*of).id == (*target).id)
 }
 
 /// Whether every value a container of shape `of` can be given fits `target`. A null target takes
 /// anything; an unknown or undescribed shape proves nothing.
 unsafe fn within(of: *const Shape, target: *const Shape, depth: u32) -> bool {
-    if target.is_null() || same_type(of, target) {
+    if target.is_null() || shapes_of_one_type(of, target) {
         return true;
     }
     if of.is_null() || (*target).accepts & (shape_bits::UNDESCRIBED | shape_bits::LITERAL) != 0 || depth > 32 {
@@ -436,7 +436,7 @@ pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *con
     if held.is_null() || target.is_null() || (*held).tag != TAG_ARRAY || (*held).payload == 0 {
         return lin_tagged_clone(value);
     }
-    if same_type(crate::shape::list_shape((*held).payload as *const LinArray), (*target).list) {
+    if shapes_of_one_type(crate::shape::list_shape((*held).payload as *const LinArray), (*target).list) {
         return lin_tagged_clone(value);
     }
     copy_containers(held, 0).unwrap_or_else(|| {
@@ -454,6 +454,15 @@ pub unsafe extern "C-unwind" fn lin_list_convert(value: *const u8, target: *cons
     let held = value as *const TaggedVal;
     if held.is_null() || target.is_null() || (*held).tag != TAG_ARRAY || (*held).payload == 0 || (*target).list.is_null() {
         return lin_tagged_clone(value);
+    }
+    if crate::decode::take_whole_float() {
+        if let Some(converted) = integral(&*held, target, 0) {
+            let converted = converted.take();
+            let boxed = alloc_tagged(converted.tag, converted.payload);
+            let out = lin_list_convert(boxed, target);
+            lin_tagged_release(boxed as *mut u8);
+            return out;
+        }
     }
     let arr = (*held).payload as *mut LinArray;
     let element = (*target).list;
@@ -486,6 +495,287 @@ pub unsafe extern "C-unwind" fn lin_list_convert(value: *const u8, target: *cons
         });
     }
     copy_list(arr, |v| unsafe { narrow_containers(v, element, 1) })
+}
+
+/// How a record held as a map is copied: the fields the copy does not share (codegen's constants).
+#[repr(C)]
+pub struct CopyNode {
+    count: usize,
+    fields: *const CopyField,
+}
+
+#[repr(C)]
+struct CopyField {
+    key: *mut LinString,
+    /// The node a record under the field is copied by, or null to share nothing of its value.
+    child: *const CopyNode,
+    /// Rebuilds a packed record under the field in the layout the copy's type gives it.
+    convert: Option<unsafe extern "C-unwind" fn(*mut u8) -> *mut u8>,
+}
+
+/// A copy still to be filled: it holds the source's own values until then.
+enum Unfilled {
+    Record(*mut LinMap, *const CopyNode),
+    Map(*mut LinMap),
+    List(*mut LinArray),
+}
+
+/// Copies a graph of containers as a graph: what the source reaches twice, or through itself, the copy
+/// reaches twice or through itself. It works off a list, not the stack, and allocates none of its
+/// tables for a record that holds no container.
+struct RecordCopier {
+    root: (u64, *const CopyNode, u64),
+    copies: std::collections::HashMap<(u64, *const CopyNode), u64, std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>>,
+    unfilled: Vec<Unfilled>,
+}
+
+/// The copy being built, released if a conversion faults part way.
+struct Unfinished(*mut LinMap);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        unsafe { crate::map::lin_map_release(self.0) }
+    }
+}
+
+unsafe fn shallow_map(map: *mut LinMap) -> *mut LinMap {
+    let copy = crate::map::lin_map_alloc_like(map);
+    crate::map::lin_map_merge(copy, map);
+    copy
+}
+
+/// The descriptor of the record `shape` takes. A self-referencing type's shape holds it apart.
+fn record_of(shape: &Shape) -> *const u8 {
+    if shape.accepts & shape_bits::RECURSIVE != 0 {
+        shape.own
+    } else {
+        shape.record
+    }
+}
+
+/// `value`, checked to be of `shape`, with every whole float that stands where an integer is wanted
+/// made one: a copy of each list and map on the way to such a float, or `None` when there is none.
+unsafe fn integral(value: &TaggedVal, shape: *const Shape, depth: u32) -> Option<crate::shape::Owned> {
+    if shape.is_null() || depth > MAX_DEPTH {
+        return None;
+    }
+    let shape = &*shape;
+    match value.tag {
+        TAG_FLOAT32 | TAG_FLOAT64 if shape.number != 0 => crate::shape::conform(shape, value).ok().flatten(),
+        TAG_ARRAY if !shape.list.is_null() && (*(value.payload as *const LinArray)).elem_tag == 0xFF => {
+            let arr = value.payload as *const LinArray;
+            let slot = |i: usize| &*((*arr).data.add(i) as *const TaggedVal);
+            let changes: Vec<_> = (0..(*arr).len as usize)
+                .filter_map(|i| integral(slot(i), shape.list, depth + 1).map(|new| (i, new)))
+                .collect();
+            if changes.is_empty() {
+                return None;
+            }
+            let out = lin_array_alloc((*arr).len.max(4));
+            let mut changes = changes.into_iter().peekable();
+            for i in 0..(*arr).len as usize {
+                let new = changes.next_if(|(at, _)| *at == i);
+                let element = new.as_ref().map_or(slot(i), |(_, new)| &new.0);
+                lin_push_dyn(out, element);
+            }
+            Some(crate::shape::Owned::new(TAG_ARRAY, out as u64))
+        }
+        TAG_MAP if !record_of(shape).is_null() => {
+            let map = value.payload as *mut LinMap;
+            let mut changes = Vec::new();
+            crate::sealed::record_walk_fields(record_of(shape), |name, _, nkind, nested| {
+                let key = crate::sealed::field_name_key(name);
+                let found = crate::map::lin_map_get(map, key);
+                if found.is_null() {
+                    return;
+                }
+                let field = std::ptr::read(found);
+                let new = match nkind {
+                    NKIND_INT8 | NKIND_INT16 | NKIND_INT32 | NKIND_INT64 | NKIND_UINT8 | NKIND_UINT16 | NKIND_UINT32 | NKIND_UINT64
+                        if matches!(field.tag, TAG_FLOAT32 | TAG_FLOAT64) =>
+                    {
+                        crate::shape::conform_field(nkind, nested, &field).ok().flatten()
+                    }
+                    NKIND_SEALED => {
+                        let mut inner = *shape;
+                        inner.record = nested;
+                        inner.accepts &= !shape_bits::RECURSIVE;
+                        integral(&field, &inner, depth + 1)
+                    }
+                    NKIND_ARRAY | NKIND_TAGGED => integral(&field, nested as *const Shape, depth + 1),
+                    _ => None,
+                };
+                if let Some(new) = new {
+                    changes.push((key, new));
+                }
+            });
+            if changes.is_empty() {
+                return None;
+            }
+            let out = shallow_map(map);
+            for (key, new) in &changes {
+                crate::map::map_store(out, *key, &new.0);
+            }
+            Some(crate::shape::Owned::new(TAG_MAP, out as u64))
+        }
+        _ => None,
+    }
+}
+
+unsafe fn shallow_list(arr: *mut LinArray) -> *mut LinArray {
+    let copy = lin_array_alloc((*arr).len);
+    for i in 0..(*arr).len as i64 {
+        let element = lin_array_get_tagged(arr, i);
+        lin_push_dyn(copy, element as *const TaggedVal);
+        lin_tagged_release(element as *mut u8);
+    }
+    copy
+}
+
+impl RecordCopier {
+    /// The value to hold in a copy in place of `value`, as an owned reference, or `None` to leave it.
+    /// `node` copies a record held as a map; without one nothing of the value is shared.
+    unsafe fn replacement(&mut self, value: TaggedVal, node: *const CopyNode) -> Option<TaggedVal> {
+        let graph = match value.tag {
+            TAG_SUMNODE => true,
+            TAG_MAP => !crate::string::rc_is_frozen(crate::string::rc_peek(&(*(value.payload as *const LinMap)).refcount)),
+            TAG_ARRAY => {
+                let arr = value.payload as *const LinArray;
+                (*arr).elem_tag == 0xFF && !crate::string::rc_is_frozen(crate::string::rc_peek(&(*arr).refcount))
+            }
+            _ => false,
+        };
+        if !graph {
+            if !matches!(value.tag, TAG_MAP | TAG_ARRAY | TAG_RECORD) {
+                return None;
+            }
+            let deep = crate::transfer::transfer_clone_value(&value);
+            crate::shape::clear_shapes(&deep, 0);
+            return Some(deep);
+        }
+        let node = if value.tag == TAG_MAP { node } else { std::ptr::null() };
+        let (root, root_node, root_copy) = self.root;
+        // The root stands for itself wherever it is reached again, also where its type is not stated.
+        let found = if value.payload == root && (node == root_node || node.is_null()) {
+            Some(root_copy)
+        } else {
+            self.copies.get(&(value.payload, node)).copied()
+        };
+        if let Some(payload) = found {
+            let tag = if value.tag == TAG_ARRAY { TAG_ARRAY } else { TAG_MAP };
+            let copy = TaggedVal { tag, _pad: [0; 7], payload };
+            retain_tagged_payload(&copy);
+            return Some(copy);
+        }
+        // A sum node is copied as the record it holds, as it crosses a thread: its children are nodes
+        // still, which may lead back to it.
+        let tag = if value.tag == TAG_ARRAY { TAG_ARRAY } else { TAG_MAP };
+        let payload = if value.tag == TAG_SUMNODE {
+            let copy = crate::sumnode::lin_sumnode_materialize(value.payload as *mut u8) as *mut LinMap;
+            self.unfilled.push(Unfilled::Map(copy));
+            copy as u64
+        } else if value.tag == TAG_ARRAY {
+            let copy = shallow_list(value.payload as *mut LinArray);
+            self.unfilled.push(Unfilled::List(copy));
+            copy as u64
+        } else {
+            let copy = shallow_map(value.payload as *mut LinMap);
+            self.unfilled.push(if node.is_null() { Unfilled::Map(copy) } else { Unfilled::Record(copy, node) });
+            copy as u64
+        };
+        self.copies.insert((value.payload, node), payload);
+        Some(TaggedVal { tag, _pad: [0; 7], payload })
+    }
+
+    unsafe fn fill_record(&mut self, copy: *mut LinMap, node: *const CopyNode) {
+        for i in 0..(*node).count {
+            let field = &*(*node).fields.add(i);
+            let found = crate::map::lin_map_get(copy, field.key);
+            if found.is_null() {
+                continue;
+            }
+            let value = std::ptr::read(found);
+            let new = match field.convert {
+                Some(convert) if value.tag == TAG_RECORD => {
+                    Some(TaggedVal { tag: TAG_RECORD, _pad: [0; 7], payload: convert(value.payload as *mut u8) as u64 })
+                }
+                Some(convert) if value.tag == TAG_SUMNODE => {
+                    Some(TaggedVal { tag: TAG_SUMNODE, _pad: [0; 7], payload: convert(value.payload as *mut u8) as u64 })
+                }
+                _ => self.replacement(value, field.child),
+            };
+            if let Some(new) = new {
+                crate::map::map_store(copy, field.key, &new);
+                release_tagged_payload_pub(&new);
+            }
+        }
+    }
+
+    unsafe fn fill_copies(&mut self) {
+        while let Some(next) = self.unfilled.pop() {
+            match next {
+                Unfilled::Record(copy, node) => self.fill_record(copy, node),
+                Unfilled::Map(copy) => {
+                    let mut held = Vec::new();
+                    crate::map::map_for_each_slot(copy, |key, value| {
+                        if matches!(value.tag, TAG_MAP | TAG_ARRAY | TAG_RECORD | TAG_SUMNODE) {
+                            held.push((key, value));
+                        }
+                    });
+                    for (key, value) in held {
+                        if let Some(new) = self.replacement(value, std::ptr::null()) {
+                            crate::map::lin_map_set_raw_key(copy, key, &new);
+                            release_tagged_payload_pub(&new);
+                        }
+                    }
+                }
+                Unfilled::List(copy) => {
+                    for i in 0..(*copy).len as usize {
+                        let slot = (*copy).data.add(i) as *mut TaggedVal;
+                        let value = std::ptr::read(slot);
+                        if let Some(new) = self.replacement(value, std::ptr::null()) {
+                            std::ptr::write(slot, new);
+                            release_tagged_payload_pub(&value);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+unsafe fn record_copy(map: *mut LinMap, node: *const CopyNode) -> *mut LinMap {
+    let copy = Unfinished(shallow_map(map));
+    let mut copier = RecordCopier {
+        root: (map as u64, node, copy.0 as u64),
+        copies: Default::default(),
+        unfilled: Vec::new(),
+    };
+    copier.fill_record(copy.0, node);
+    copier.fill_copies();
+    let built = copy.0;
+    std::mem::forget(copy);
+    built
+}
+
+/// An owned copy of the record `map` by `node`, or null for no record. `map` is borrowed.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_record_copy_map(map: *mut LinMap, node: *const CopyNode) -> *mut LinMap {
+    if map.is_null() {
+        return map;
+    }
+    record_copy(map, node)
+}
+
+/// [`lin_record_copy_map`] for a boxed value: any other value than a record held as a map is itself.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_record_copy_boxed(value: *const u8, node: *const CopyNode) -> *mut u8 {
+    let held = value as *const TaggedVal;
+    if held.is_null() || (*held).tag != TAG_MAP || (*held).payload == 0 {
+        return lin_tagged_clone(value);
+    }
+    let copy = record_copy((*held).payload as *mut LinMap, node);
+    alloc_tagged(TAG_MAP, copy as u64)
 }
 
 /// Make every whole float of `value`, a copy of a record held as a map, an integer where the record
@@ -547,7 +837,7 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
     if target_shape.accepts & shape_bits::UNDESCRIBED != 0 {
         if target_shape.accepts & shape_bits::OPAQUE != 0 {
             // A tuple declared as this very type holds nothing wider.
-            if held.tag == TAG_ARRAY && same_type(crate::shape::list_shape(held.payload as *const LinArray), target_shape.list) {
+            if held.tag == TAG_ARRAY && shapes_of_one_type(crate::shape::list_shape(held.payload as *const LinArray), target_shape.list) {
                 return None;
             }
             // A record held as a map stays shared when it was declared as this very type.
@@ -570,7 +860,7 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
         TAG_MAP if !target_shape.map.is_null() => {
             let element = target_shape.map;
             let of = crate::shape::map_shape(held.payload as *const LinMap);
-            if same_type(of, element) {
+            if shapes_of_one_type(of, element) {
                 return None;
             }
             let copy = wider(of, element);
@@ -618,7 +908,7 @@ unsafe fn narrow_containers(value: *const TaggedVal, target: *const Shape, depth
             if !is_walked_list(arr) {
                 return None;
             }
-            if same_type(crate::shape::list_shape(arr), element) {
+            if shapes_of_one_type(crate::shape::list_shape(arr), element) {
                 return None;
             }
             if (*arr).elem_tag == 0xFF && wider(crate::shape::list_shape(arr), element) {
@@ -688,6 +978,9 @@ fn narrow_field(value: *const TaggedVal, to: FieldNarrowing, depth: u32) -> Opti
                     map: std::ptr::null(),
                     record,
                     id: 0,
+                    slots: std::ptr::null(),
+                    schema: std::ptr::null(),
+                    own: std::ptr::null(),
                 };
                 narrow_containers(value, &shape, depth)
             }
@@ -705,7 +998,7 @@ unsafe fn narrow_choice(value: *const TaggedVal, target: *const Shape, depth: u3
         TAG_MAP => {
             let of = crate::shape::map_shape(held.payload as *const LinMap);
             if !of.is_null() {
-                return if same_type(of, (*target).map) { None } else { copy_containers(value, depth) };
+                return if shapes_of_one_type(of, (*target).map) { None } else { copy_containers(value, depth) };
             }
             view_map(value, |_| Some(()), false, depth, narrow)
         }
@@ -723,7 +1016,7 @@ unsafe fn narrow_choice(value: *const TaggedVal, target: *const Shape, depth: u3
             }
             let of = crate::shape::list_shape(arr);
             if !of.is_null() {
-                return if same_type(of, (*target).list) { None } else { copy_containers(value, depth) };
+                return if shapes_of_one_type(of, (*target).list) { None } else { copy_containers(value, depth) };
             }
             view_list(arr, |_| (), depth, narrow)
         }
@@ -879,6 +1172,37 @@ unsafe fn make_node_read_only(node: *mut u8) {
         }
         _ => {}
     });
+}
+
+/// Marks a node copied from a sum of another layout, and every node copied with it, read-only. A node
+/// reached twice, as in a value that contains itself, is marked once.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sumnode_mark_copy(node: *mut u8) {
+    use crate::sumnode::VariantSlot;
+    let mut seen = std::collections::HashSet::new();
+    let mut pending = vec![node];
+    while let Some(node) = pending.pop() {
+        if node.is_null() || !seen.insert(node as usize) {
+            continue;
+        }
+        *((node as *mut u32).add(1)) |= crate::sealed::READ_ONLY_BIT;
+        let desc = *((node.add(8)) as *const *const u8);
+        crate::sumnode::for_each_variant_slot(node, desc, false, |slot| match slot {
+            VariantSlot::Child(p) => pending.push(*p),
+            VariantSlot::Sealed(p) if is_copy(*p) => make_read_only(*p),
+            VariantSlot::Array(p) if is_copy(*p) => make_array_read_only(*p as *mut LinArray),
+            VariantSlot::Tagged(value) if (*value).tag == crate::tagged::TAG_SUMNODE => {
+                pending.push((*value).payload as *mut u8)
+            }
+            VariantSlot::Tagged(value) if (*value).tag == TAG_RECORD && is_copy((*value).payload as *const u8) => {
+                make_read_only((*value).payload as *mut u8)
+            }
+            VariantSlot::Tagged(value) if (*value).tag == TAG_ARRAY && is_copy((*value).payload as *const u8) => {
+                make_array_read_only((*value).payload as *mut LinArray)
+            }
+            _ => {}
+        });
+    }
 }
 
 /// `lin_view_as` for a type holding lists of records.

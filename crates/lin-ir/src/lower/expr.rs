@@ -1748,6 +1748,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 Some(re) => (lower_expr(re, builder, ctx), re.ty()),
                 None => (lower_expr(expr, builder, ctx), from.clone()),
             };
+            let src = super::coerce::copy_map_record(src, &from_ty, to, builder);
             let dst = builder.alloc_temp(to.clone());
             builder.emit(Instruction::Coerce {
                 dst,
@@ -1990,6 +1991,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let v = retagged_v.as_ref().unwrap_or(v);
                         let entered = match ty {
                             Type::Map { value, .. } => entering_slot(v, value),
+                            Type::Object { fields, .. } => fields.get(k).and_then(|slot| literal_entering_slot(v, slot)),
                             _ => None,
                         };
                         let v = entered.as_ref().unwrap_or(v);
@@ -1998,6 +2000,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let target = match ty {
                             Type::Object { fields, .. } => fields.get(k),
                             _ => None,
+                        };
+                        let t = match target {
+                            Some(field_ty) => super::coerce::copy_map_record(t, &vty, field_ty, builder),
+                            None => t,
                         };
                         let t = coerce_tuple_field_to_flat(t, &vty, target, builder);
                         let slot = match ty {
@@ -2187,7 +2193,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         Type::FixedArray(positions) if spreads.is_empty() => positions.get(i),
                         _ => None,
                     };
-                    let entered = position.and_then(|slot| entering_slot(e, slot));
+                    let entered = match ty {
+                        Type::Array(element) => literal_entering_slot(e, element),
+                        _ => position.and_then(|slot| entering_slot(e, slot)),
+                    };
                     let e = entered.as_ref().unwrap_or(e);
                     if sealed_arr {
                         // Direct sealed-struct construction when the element is a literal; else
@@ -3101,8 +3110,25 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 None => value,
             };
+            let copied_box;
+            let value: &Box<TypedExpr> = match tuple_entering_list(value, obj_ty, key) {
+                Some(c) => {
+                    copied_box = Box::new(c);
+                    &copied_box
+                }
+                None => value,
+            };
             let entering_box;
-            let value: &Box<TypedExpr> = match slot_type(obj_ty, key).and_then(|slot| entering_slot(value, slot)) {
+            let record_field = match key.as_ref() {
+                TypedExpr::StringLit(name, _, _) => {
+                    Type::sealed_fields(obj_ty).and_then(|fields| fields.get(name))
+                }
+                _ => None,
+            };
+            let entered = slot_type(obj_ty, key)
+                .and_then(|slot| entering_slot(value, slot))
+                .or_else(|| record_field.and_then(|slot| literal_entering_slot(value, slot)));
+            let value: &Box<TypedExpr> = match entered {
                 Some(e) => {
                     entering_box = Box::new(e);
                     &entering_box
@@ -3864,11 +3890,22 @@ fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
     }
 }
 
+/// A tuple written into an element or field with a list type becomes that list first (spec 5.3).
+fn tuple_entering_list(value: &TypedExpr, container: &Type, key: &TypedExpr) -> Option<TypedExpr> {
+    let slot = slot_type(container, key).or_else(|| match (container, key) {
+        (Type::Object { fields, .. }, TypedExpr::StringLit(name, _, _)) => fields.get(name),
+        _ => None,
+    })?;
+    crate::monomorphize::tuple_as_list(value, slot)
+}
+
 /// A record stored into a slot of a union or `AnyVal` that holds it by pointer enters it first, as at any
-/// other boundary: stored as it is, it would be copied into a map.
+/// other boundary: stored as it is, it would be copied into a map. So does one going into a
+/// self-referencing record position of another layout, which is converted at every depth.
 fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
     let from = value.ty();
-    let shares = slot.union_keeps_record_packed(&from)
+    let shares = (slot.is_self_referencing_record() && crate::anon_safety::conversion_copies(&from, slot))
+        || slot.union_keeps_record_packed(&from)
         || (slot.is_any_val() && Type::sealed_fields(&from).is_some())
         || (Type::sum_type_or_null(slot) && matches!(from, Type::Object { .. }));
     shares.then(|| TypedExpr::Coerce {
@@ -3877,6 +3914,13 @@ fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
         to: slot.clone(),
         span: value.span(),
     })
+}
+
+/// A literal stored into a tagged union slot is built as the union's node, so a read of the slot is that
+/// node. A record read from elsewhere is left to the slot's own store.
+pub(crate) fn literal_entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
+    let literal = matches!(value, TypedExpr::MakeObject { .. }) && Type::sum_type_or_null(slot);
+    literal.then(|| entering_slot(value, slot)).flatten()
 }
 
 /// Whether a boxed object or map slot of type `slot` can hold a record of type `vty` itself: a slot typed as an open

@@ -10694,7 +10694,7 @@ val p: P = { "a": 1 }
 val v: AnyVal = p
 v["a"] = "one"
 "#);
-    assert!(kind.contains("record field `a`") && kind.contains("`T.fromJson(value)`"), "{kind}");
+    assert!(kind.contains("record field `a`") && kind.contains("it takes Int32, not a String"), "{kind}");
 }
 
 // A local bound to a nested record of a record parameter is the caller's record, also when the
@@ -14063,4 +14063,1182 @@ go()
         ]
     );
     run_asan_case(src, true, true);
+}
+
+// #1254, #1257, #1261: a value stored through `AnyVal` has the declared type of the slot it goes into.
+const SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Q = { "t": "q" }
+type N = { "t": "p", "k": U | Null, "n": Int32, "s": String, "l": Int32[] }
+type U = N | Q
+type M = { "t": "p", "k": U | Null, "in": N }
+type H = { "p": [String, Int32] }
+type B = { "n": Int32 }
+val s: N = { "t": "p", "k": null, "n": 1, "s": "a", "l": [1] }
+val m: M = { "t": "p", "k": null, "in": s }
+val h: H = { "p": ["a", 1] }
+val t: [String, Int32] = ["abc", 2]
+val fs: [Boolean[], Int32] = [[false], 2]
+val ts: [String, Int32][] = [["abc", 2]]
+val bs: B[] = [{ "n": 1 }]
+val any = (a: AnyVal): AnyVal => return a
+"#;
+
+#[test]
+fn test_a_wrong_value_stored_through_any_val_into_a_typed_slot_faults() {
+    let writes = [
+        "any(s)[\"n\"] = \"boom\"",
+        "any(s)[\"n\"] = 7.5",
+        "any(s)[\"s\"] = null",
+        "any(s)[\"l\"] = [\"x\"]",
+        "any(s)[\"l\"] = [2]\nany(s)[\"l\"][0] = \"x\"",
+        "push(any([s]), { \"t\": \"p\", \"k\": null, \"n\": \"x\", \"s\": \"a\", \"l\": [] })",
+        "any(m)[\"in\"] = { \"t\": \"p\", \"k\": null, \"n\": \"x\", \"s\": \"\", \"l\": [] }",
+        "any(t)[0] = 7",
+        "any(fs)[0] = \"s\"",
+        "any(fs)[0] = [true]\nany(fs)[0][0] = 1",
+        "push(any(ts), [1, 2])",
+        "any(h)[\"p\"][0] = 3",
+        "any(bs)[0] = 1",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{SLOTS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+#[test]
+fn test_a_fitting_value_stored_through_any_val_into_a_typed_slot_is_read_back() {
+    let out = run(&format!(
+        r#"{SLOTS}
+any(s)["n"] = 7.0
+any(s)["s"] = "z"
+any(s)["l"] = [2, 3]
+any(s)["extra"] = 1
+print("${{s["n"] + 1}} ${{s["s"]}} ${{toString(s["l"])}}")
+any(t)[0] = "z"
+any(t)[1] = 5.0
+print("${{t[0]}} ${{t[1] + 1}}")
+any(m)["in"] = s
+any(m)["in"]["n"] = 9
+print("${{s["n"]}}")
+"#
+    ));
+    assert_eq!(out, vec!["8 z [2, 3]", "z 6", "9"]);
+}
+
+// A literal is narrower than the slot it is built for and binds no write: a tuple inside another
+// takes its positions' declared types, and a literal held as `AnyVal` stays open.
+#[test]
+fn test_a_literal_type_does_not_bind_a_later_write() {
+    let out = run(r#"
+import { print } from "std/io"
+val m: [[String | Int32, Int32], Int32] = [["ab", 1], 2]
+val o = m[0]
+o[0] = 5
+val l: [String | Int32, Int32][] = [["ab", 1]]
+val w: AnyVal = l
+w[0][0] = 6
+val free: AnyVal = { "k": "a" }
+free["k"] = null
+print("${m} ${l} ${free}")
+"#);
+    assert_eq!(out, [r#"[[5, 1], 2] [[6, 1]] {"k": null}"#]);
+}
+
+const NAMED_SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Tree = { "v": Int32, "l": Tree | Null }
+type U = { "a": Int32 } | { "b": String }
+val any = (v: AnyVal): AnyVal => v
+val counts: { String: Int32 } = { "a": 1 }
+val tree: Tree = { "v": 1, "l": { "v": 2, "l": null } }
+val us: U[] = [{ "a": 1 }]
+"#;
+
+#[test]
+fn test_a_value_no_member_of_a_slot_type_allows_faults_through_any_val() {
+    let writes = [
+        "any(counts)[\"a\"] = null",
+        "any(counts)[\"new\"] = null",
+        "any(tree)[\"v\"] = \"text\"",
+        "any(tree)[\"l\"] = 5",
+        "any(tree)[\"l\"][\"v\"] = \"text\"",
+        "push(any(us), { \"a\": \"one\" })",
+    ];
+    for write in writes {
+        let err = run_expect_err(&format!("{NAMED_SLOTS}{write}\nprint(\"stored\")\n"));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+#[test]
+fn test_a_member_of_a_slot_type_is_stored_through_any_val() {
+    let out = run(&format!(
+        r#"{NAMED_SLOTS}
+any(counts)["new"] = 2
+any(tree)["l"] = {{ "v": 3, "l": null }}
+any(tree)["l"]["l"] = {{ "v": 4, "l": null }}
+push(any(us), {{ "b": "two" }})
+print("${{counts}} ${{tree}} ${{us}}")
+any(tree)["l"] = null
+print(tree["l"] == null)
+"#
+    ));
+    assert_eq!(
+        out,
+        vec![
+            r#"{"a": 1, "new": 2} {"v": 1, "l": {"v": 3, "l": {"v": 4, "l": null}}} [{"a": 1}, {"b": "two"}]"#,
+            "true"
+        ]
+    );
+}
+
+/// Everyday use of linked records with literal fields: writes reach the record, and a copy made by
+/// widening keeps them to itself (#1287, #1288).
+#[test]
+fn test_linked_records_with_literal_fields_in_everyday_use() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { push } from "std/array"
+import { for, map } from "std/iter"
+type D = { "s": String, "k": "a" | "b", "in": D | Null }
+type W = { "s": String, "k": String, "in": W | Null }
+type L = { "id": 1 | 2, "n": Int32, "next": L | Null }
+type LW = { "id": Int32, "n": Int32, "next": LW | Null }
+type T = { "k": "x" | "y", "kids": T[], "f": Float64 }
+val mk = (): D => { "s": "outer long text", "k": "a", "in": { "s": "inner long text", "k": "b", "in": null } }
+val d = mk()
+d["s"] = "changed text here"
+d["k"] = "b"
+val i = d["in"]
+if i != null then
+  i["s"] = "inner changed text"
+  i["k"] = "a"
+print(d)
+val w: W = d
+w["k"] = "free"
+val wi = w["in"]
+if wi != null then wi["k"] = "deep free"
+print(d)
+print(w)
+val l: L = { "id": 1, "n": 5, "next": { "id": 2, "n": 6, "next": null } }
+l["n"] = 50
+l["id"] = 2
+val lw: LW = l
+lw["id"] = 99
+val ln = lw["next"]
+if ln != null then ln["id"] = 98
+print(l)
+print(lw)
+val ds = [mk(), mk()]
+ds.for(x => x["s"] = "loop changed text")
+ds.push(mk())
+ds[2]["k"] = "b"
+print(ds)
+val t: T = { "k": "x", "kids": [{ "k": "y", "kids": [], "f": 1.5 }], "f": 2.5 }
+t["f"] = 3.5
+t["kids"][0]["k"] = "x"
+t["kids"][0]["f"] = 4.5
+print(t)
+val m: { String: D } = { "one": mk() }
+val md = m["one"]
+if md != null then md["s"] = "through the map text"
+print(m)
+val any: AnyVal = d
+if any is D then print("${any["k"]} ${any["s"]}")
+val back = D.fromJson(any)
+if back is Error then print(back) else print(back["k"])
+val g = <X>(x: X): X => x
+val gd = g(d)
+gd["k"] = "a"
+print(d["k"])
+"#,
+    );
+    assert_eq!(
+        out,
+        [
+            r#"{"s": "changed text here", "k": "b", "in": {"s": "inner changed text", "k": "a", "in": null}}"#,
+            r#"{"s": "changed text here", "k": "b", "in": {"s": "inner changed text", "k": "a", "in": null}}"#,
+            r#"{"s": "changed text here", "k": "free", "in": {"s": "inner changed text", "k": "deep free", "in": null}}"#,
+            r#"{"id": 2, "n": 50, "next": {"id": 2, "n": 6, "next": null}}"#,
+            r#"{"id": 99, "n": 50, "next": {"id": 98, "n": 6, "next": null}}"#,
+            r#"[{"s": "loop changed text", "k": "a", "in": {"s": "inner long text", "k": "b", "in": null}}, {"s": "loop changed text", "k": "a", "in": {"s": "inner long text", "k": "b", "in": null}}, {"s": "outer long text", "k": "b", "in": {"s": "inner long text", "k": "b", "in": null}}]"#,
+            r#"{"k": "x", "kids": [{"k": "x", "kids": [], "f": 4.5}], "f": 3.5}"#,
+            r#"{"one": {"s": "through the map text", "k": "a", "in": {"s": "inner long text", "k": "b", "in": null}}}"#,
+            r#"b changed text here"#,
+            r#"b"#,
+            r#"a"#,
+        ]
+    );
+}
+
+// The records a chain of field reads passes through are borrowed from the value it starts at.
+
+const CHAIN_SRC: &str = r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { toString } from "std/string"
+import { async, await } from "std/async"
+
+type City = { "name": String, "zip": Int32 | Null }
+type Address = { "city": City | Null }
+type User = { "address": Address | Null }
+
+val make = (i: Int32): User =>
+  { "address": if i % 4 == 0 then null else { "city": if i % 3 == 0 then null else { "name": "c${i}", "zip": i } } }
+
+val show = (u: User): String => "${toString(u["address"]["city"]["name"])}/${toString(u["address"]["city"]["zip"])}"
+
+val fixed: User = make(1)
+var global: User = make(2)
+
+val roots = (i: Int32) =>
+  val param = make(i)
+  print(show(param))
+  print(toString(make(i)["address"]["city"]["name"]))
+  var local = make(i)
+  val first = local["address"]["city"]["name"]
+  local = make(i + 1)
+  print("${toString(first)} ${toString(local["address"]["city"]["name"])}")
+  var held = make(i)
+  val swap = () =>
+    held = make(i + 2)
+    return 0
+  val before = held["address"]["city"]["name"]
+  swap()
+  print("${toString(before)} ${toString(held["address"]["city"]["name"])}")
+  print("${toString(fixed["address"]["city"]["name"])} ${toString(global["address"]["city"]["name"])}")
+  val kept = global["address"]["city"]["name"]
+  global = make(i + 3)
+  print("${toString(kept)} ${toString(global["address"]["city"]["name"])}")
+  val users = [make(i), make(i + 1)]
+  users.for(u => print(toString(u["address"]["city"]["name"])))
+  val there = async(() => toString(param["address"]["city"]["name"]))
+  print(there.await())
+  return 0
+
+range(0, 6).for(i => roots(i))
+"##;
+
+#[test]
+fn test_a_chain_of_field_reads_borrows_the_records_it_passes_through() {
+    let plain = run(CHAIN_SRC);
+    assert_eq!(&plain[..2], &["null/null", "null"]);
+    assert_eq!(run_rc_exact(CHAIN_SRC), plain);
+    for env in [&[][..], &[("LIN_UNWIND_PADS", "1")][..]] {
+        if let Some(out) = run_asan_case_full_env(CHAIN_SRC, None, true, true, true, env) {
+            assert_eq!(out, plain);
+        }
+    }
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+type Address = { "city": { "zip": Int32 } | Null }
+type User = { "address": Address | Null }
+val zip = (u: User): Int32 => u["address"]["city"]["zip"] ?? 1
+print(zip({ "address": null }))
+"#,
+    );
+    let body = ir_function(&ir, "zip");
+    assert!(!body.contains("rcret") && !body.contains("srel_"), "an intermediate record was counted:\n{body}");
+}
+
+/// Types that name themselves through a list, map or tuple, and a value of the first.
+const RECURSIVE_SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type R = { "a": Int32, "kids": R[], "m": { String: R }, "t": [R, Int32][], "u": (R | String)[], "bs": B[] }
+type B = { "n": Int32, "rs": R[] }
+val leaf = (a: Int32): R => { "a": a, "kids": [], "m": {}, "t": [], "u": [], "bs": [] }
+val r = leaf(1)
+r["kids"] = [leaf(2)]
+"#;
+
+/// `WRONG` stands for a value two or three levels below the slot written.
+const RECURSIVE_WRITES: [&str; 10] = [
+    r#"x["kids"] = [{ "a": 9, "kids": [BAD], "m": {}, "t": [], "u": [], "bs": [] }]"#,
+    r#"x["kids"].push({ "a": 9, "kids": [BAD], "m": {}, "t": [], "u": [], "bs": [] })"#,
+    r#"x["kids"][0] = { "a": 9, "kids": [BAD], "m": {}, "t": [], "u": [], "bs": [] }"#,
+    r#"x["kids"][0]["kids"] = [{ "a": 9, "kids": [BAD], "m": {}, "t": [], "u": [], "bs": [] }]"#,
+    r#"x["m"] = { "k": { "a": 9, "kids": [], "m": { "j": BAD }, "t": [], "u": [], "bs": [] } }"#,
+    r#"x["m"]["k"] = { "a": 9, "kids": [BAD], "m": {}, "t": [], "u": [], "bs": [] }"#,
+    r#"x["t"] = [[{ "a": 9, "kids": [], "m": {}, "t": [[BAD, 1]], "u": [], "bs": [] }, 3]]"#,
+    r#"x["u"] = ["s", { "a": 9, "kids": [], "m": {}, "t": [], "u": [BAD], "bs": [] }]"#,
+    r#"x["bs"] = [{ "n": 1, "rs": [{ "a": 2, "kids": [], "m": {}, "t": [], "u": [], "bs": [{ "n": 3, "rs": [BAD] }] }] }]"#,
+    r#"var k: AnyVal = BAD
+  k["kids"] = [k]
+  x["kids"] = [k]"#,
+];
+
+fn recursive_write(write: &str, a: &str) -> String {
+    let value = format!(r#"{{ "a": {a}, "kids": [], "m": {{}}, "t": [], "u": [], "bs": [] }}"#);
+    format!(
+        "{RECURSIVE_SLOTS}val put = (x: AnyVal): Null =>\n  {}\n  return null\nput(r)\nprint(\"stored\")\n",
+        write.replace("BAD", &value)
+    )
+}
+
+/// #1307: a wrong value anywhere inside what is written into a recursive slot faults.
+#[test]
+fn test_a_wrong_value_deep_inside_a_recursive_slot_faults() {
+    for write in RECURSIVE_WRITES {
+        let err = run_expect_err(&recursive_write(write, "\"text\""));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
+    }
+}
+
+/// #1307: the same writes of values of the type are stored, also one that holds itself.
+#[test]
+fn test_a_value_of_the_type_is_written_into_a_recursive_slot() {
+    for write in RECURSIVE_WRITES {
+        assert_eq!(run(&recursive_write(write, "4")), ["stored"], "{write}");
+    }
+}
+
+/// #1307: a record laid out like the slot's type but listing something else, and a float where the
+/// type has an integer, are not of the type.
+#[test]
+fn test_a_lookalike_value_is_not_written_into_a_recursive_slot() {
+    let writes = [
+        ("val s: S = { \"a\": 2, \"kids\": [\"no\"] }", "[s]"),
+        ("", "[{ \"a\": 4.0, \"kids\": [] }]"),
+        ("", "[{ \"a\": 4 }]"),
+    ];
+    for (decl, value) in writes {
+        let err = run_expect_err(&format!(
+            r#"import {{ print }} from "std/io"
+type R = {{ "a": Int32, "kids": R[] }}
+type S = {{ "a": Int32, "kids": String[] }}
+{decl}
+val put = (x: AnyVal, v: AnyVal): Null =>
+  x["kids"] = v
+  return null
+val r: R = {{ "a": 1, "kids": [] }}
+put(r, {value})
+print("stored")
+"#
+        ));
+        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{value}: {err}");
+    }
+}
+
+// #1253: a record held as a map is copied where it goes into a record type with other field types.
+const HELD_AS_MAP: &str = r#"
+import { print } from "std/io"
+type Q = { "t": "q" }
+type S = { "n": Int32 }
+type M = { "t": "p", "k": UM | Null, "n": Int32 }
+type UM = M | Q
+type N = { "t": "p", "k": UN | Null, "s": S, "m": M, "n": Int32 }
+type UN = N | Q
+type S2 = { "n": Int32 | String }
+type M2 = { "t": "p", "k": UM | Null, "n": Int32 | String }
+type W = { "t": "p", "k": UN | Null, "s": S2, "m": M2, "n": Int32 | String }
+type HN = { "h": N, "o": N }
+type HW = { "h": W, "o": N }
+val s: S = { "n": 4 }
+val m: M = { "t": "p", "k": null, "n": 3 }
+val a: N = { "t": "p", "k": null, "s": s, "m": m, "n": 5 }
+val poke = (w: W): Null =>
+  w["n"] = "boom"
+  w["s"]["n"] = "s"
+  w["m"]["n"] = "m"
+  print("${w["n"]} ${w["s"]["n"]} ${w["m"]["n"]}")
+  return null
+val show = (): Null =>
+  print("${a["n"] + 1} ${a["s"]["n"] + 1} ${a["m"]["n"] + 1}")
+  return null
+"#;
+
+#[test]
+fn test_a_map_held_record_converted_to_other_field_types_is_a_copy_at_every_depth() {
+    let writes = "w[\"n\"] = \"boom\"\nw[\"s\"][\"n\"] = \"s\"\nw[\"m\"][\"n\"] = \"m\"\nprint(\"${w[\"n\"]} ${w[\"s\"][\"n\"]} ${w[\"m\"][\"n\"]}\")\nshow()\n";
+    let sites = [
+        "val w: W = a\n",
+        "val l: W[] = [a]\nval w = l[0]\n",
+        "val h: HW = { \"h\": a, \"o\": a }\nval w = h[\"h\"]\n",
+        "val h: HN = { \"h\": a, \"o\": a }\nval g: HW = h\nval w = g[\"h\"]\n",
+    ];
+    for site in sites {
+        assert_eq!(run(&format!("{HELD_AS_MAP}{site}{writes}")), vec!["boom s m", "6 5 4"], "{site}");
+    }
+    let nullable = "val o: N | Null = a\nval g: W | Null = o\nif g != null then\n  poke(g)\nshow()\n";
+    assert_eq!(run(&format!("{HELD_AS_MAP}{nullable}")), vec!["boom s m", "6 5 4"]);
+}
+
+#[test]
+fn test_a_map_held_record_bound_to_its_own_type_is_the_same_record() {
+    let out = run(&format!(
+        r#"{HELD_AS_MAP}
+val x: N = a
+val u: UN | Null = a
+x["n"] = 7
+show()
+"#
+    ));
+    assert_eq!(out, vec!["8 5 4"]);
+}
+
+// Literal field types are erased from the types of expressions but not from the bodies of names: the
+// two spellings are one record type.
+#[test]
+fn test_a_map_held_record_with_literal_fields_is_the_same_record_however_its_type_is_spelled() {
+    for tag in [r#""x" | "y""#, "1 | 2", "Tag", r#"("x" | "y")[]"#, r#""x" | "y" | Null"#] {
+        let value = match tag {
+            "1 | 2" => "1",
+            r#"("x" | "y")[]"# => r#"["x"]"#,
+            _ => r#""x""#,
+        };
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type Tag = "x" | "y"
+type E = {{ "n": Int32, "tag": {tag}, "in": E[] | E | String }}
+val write = (e: E): Null =>
+  val l = e["in"]
+  match l
+    is E =>
+      val k: E = l
+      k["n"] = 31
+    else => null
+val e: E = {{ "n": 2, "tag": {value}, "in": {{ "n": 3, "tag": {value}, "in": "end" }} }}
+write(e)
+match e["in"]
+  is E => print(e["n"])
+  else => print("other")
+val l = e["in"]
+match l
+  is E => print(l["n"])
+  else => print("other")
+"#
+        ));
+        assert_eq!(out, vec!["2", "31"], "{tag}");
+    }
+}
+
+#[test]
+fn test_a_map_held_record_converted_from_a_literal_field_to_its_base_type_is_a_copy() {
+    let out = run(r#"
+import { print } from "std/io"
+type D = { "n": Int32, "tag": "x" | "y", "in": D | Int32 }
+type W = { "n": Int32, "tag": String, "in": W | Int32 }
+val d: D = { "n": 1, "tag": "x", "in": 2 }
+val w: W = d
+w["tag"] = "zz"
+print(d["tag"])
+print(w["tag"])
+"#);
+    assert_eq!(out, vec!["x", "zz"]);
+}
+
+#[test]
+fn test_a_call_that_writes_a_copied_map_held_record_is_refused() {
+    for program in ["poke(a)\n", "val g = (): W => return a\nval w = g()\nw[\"n\"] = 1\n"] {
+        let err = run_expect_err(&format!("{HELD_AS_MAP}{program}"));
+        assert!(err.contains("cop"), "{program}: {err}");
+    }
+}
+
+#[test]
+fn test_a_sum_typed_value_converted_to_other_field_types_is_not_copied_as_a_map() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type Q = { "t": "q" }
+type N = { "t": "p", "k": UN | Null, "n": Int32 }
+type UN = N | Q
+type W = { "t": "p", "k": UW | Null, "n": Int32 | String }
+type UW = W | Q
+val a: N = { "t": "p", "k": null, "n": 5 }
+val u: UN = a
+val v: UW = u
+if v is W then
+  print("${v["n"]}")
+"#,
+    );
+    assert_eq!(out, vec!["5"]);
+}
+
+// A sum's variants are not records held as maps: a variant going into the sum, `Sum | Null` or
+// `Sum | String` keeps every field, wherever it is put.
+#[test]
+fn test_a_variant_converted_into_its_sum_keeps_every_field() {
+    let out = run(r#"
+import { print } from "std/io"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "left": Tree | Null, "n": Int32 }
+type Tree = Leaf | Node
+val leaf: Tree = { "type": "leaf", "n": 3 }
+val v: Node = { "type": "node", "left": leaf, "n": 1 }
+val field: { "t": Tree | Null } = { "t": { "type": "node", "left": leaf, "n": 1 } }
+val nested: { "a": { "t": Tree } } = { "a": { "t": { "type": "node", "left": { "type": "node", "left": leaf, "n": 2 }, "n": 1 } } }
+val other: { "t": Tree | String } = { "t": v }
+val tup: [Tree | Null, Int32] = [v, 0]
+val list: { "t": Tree | Null }[] = [{ "t": { "type": "node", "left": leaf, "n": 1 } }]
+val map: { String: { "t": Tree | Null } } = { "k": { "t": v } }
+val give = (): { "t": Tree | Null } => { "t": { "type": "node", "left": leaf, "n": 1 } }
+val take = (c: { "t": Tree | Null }): Null => print(c)
+val spread: { "t": Tree | Null } = { ...field }
+print(field)
+print(nested)
+print(other)
+print(tup)
+print(list)
+print(map)
+print(give())
+take({ "t": v })
+print(spread)
+"#);
+    let node = r#"{"type": "node", "left": {"type": "leaf", "n": 3}, "n": 1}"#;
+    let inner = r#"{"type": "node", "left": {"type": "leaf", "n": 3}, "n": 2}"#;
+    let held = format!(r#"{{"t": {node}}}"#);
+    assert_eq!(
+        out,
+        [
+            held.clone(),
+            format!(r#"{{"a": {{"t": {{"type": "node", "left": {inner}, "n": 1}}}}}}"#),
+            held.clone(),
+            format!("[{node}, 0]"),
+            format!("[{held}]"),
+            format!(r#"{{"k": {held}}}"#),
+            held.clone(),
+            held.clone(),
+            held,
+        ]
+    );
+}
+
+// A record that reaches itself only through `| Null` is packed, not held as a map.
+#[test]
+fn test_a_packed_self_referencing_record_converted_to_other_field_types_is_converted_at_every_depth() {
+    for (from, to, value, shown) in [
+        (r#""s": String, "#, "", r#""s": "x", "#, ""),
+        (r#""t": "x" | "y", "#, r#""t": String, "#, r#""t": "x", "#, r#""t": "x", "#),
+        (r#""t": 1 | 2, "#, r#""t": Int32, "#, r#""t": 1, "#, r#""t": 1, "#),
+        (r#""t": Int32, "#, r#""t": Int32 | String, "#, r#""t": 1, "#, r#""t": 1, "#),
+    ] {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, {from}"in": D | Null }}
+type W = {{ "n": Int32, {to}"in": W | Null }}
+val d: D = {{ "n": 1, {value}"in": {{ "n": 2, {value}"in": null }} }}
+val h: {{ "h": W }} = {{ "h": d }}
+val w = h["h"]
+w["n"] = 77
+val i = w["in"]
+if i != null then
+  val s: W = i
+  s["n"] = 88
+print(w)
+"#
+        ));
+        let expected = format!(r#"{{"n": 77, {shown}"in": {{"n": 88, {shown}"in": null}}}}"#);
+        if shown.is_empty() {
+            assert!(out[0].starts_with(r#"{"n": 77, "#) && out[0].contains(r#""n": 88"#), "{out:?}");
+        } else {
+            assert_eq!(out, vec![expected], "{from}");
+        }
+    }
+}
+
+#[test]
+fn test_a_map_held_record_converted_through_every_holder_is_a_copy_only_when_its_fields_change() {
+    for (holder, value) in [("{N} | Int32", "7"), ("[{N}, Int32] | Int32", "7")] {
+        for (from, to, copied) in [("Int32", "Int32", false), ("Int32", "Int32 | String", true)] {
+            let field = |name: &str| holder.replace("{N}", name);
+            let out = run(&format!(
+                r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, "x": {from}, "in": {} }}
+type W = {{ "n": Int32, "x": {to}, "in": {} }}
+val d: D = {{ "n": 1, "x": 1, "in": {value} }}
+val h: {{ "h": W }} = {{ "h": d }}
+val w = h["h"]
+w["n"] = 77
+print(w["n"])
+print(d["n"])
+"#,
+                field("D"),
+                field("W"),
+            ));
+            assert_eq!(out, vec!["77", if copied { "1" } else { "77" }], "{holder} {from} {to}");
+        }
+    }
+}
+
+#[test]
+fn test_a_callee_that_only_reads_takes_a_map_held_record_of_other_field_types() {
+    let out = run(r#"
+import { print } from "std/io"
+type D = { "n": Int32, "x": "x" | "y", "in": D | Int32 }
+type W = { "n": Int32, "x": String, "in": W | Int32 }
+val show = (w: W): Null =>
+  print("${w["n"]} ${w["x"]}")
+  return null
+val d: D = { "n": 1, "x": "x", "in": 7 }
+show(d)
+"#);
+    assert_eq!(out, vec!["1 x"]);
+}
+
+#[test]
+fn test_a_refused_call_on_a_map_held_record_names_the_differing_field_and_a_type_that_shares() {
+    let program = |param: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, "x": "x" | "y", "in": D | Int32 }}
+type W = {{ "n": Int32, "x": String, "in": W | Int32 }}
+val poke = (w: {param}): Null =>
+  w["n"] = 77
+  return null
+val d: D = {{ "n": 1, "x": "x", "in": 7 }}
+poke(d)
+print(d["n"])
+"#
+        )
+    };
+    let err = run_expect_err(&program("W"));
+    assert!(err.contains("differs from `D` in `x`, `in`") && err.contains(r#"`w: { "n": Int32, "x": String }`"#), "{err}");
+    assert_eq!(run(&program(r#"{ "n": Int32, "x": String }"#)), vec!["77"]);
+}
+
+// Each way a record can hold itself: the copy holds itself the same way, and the source is left alone.
+// It is read through `AnyVal`, as `is` walks a value without end where it holds itself, and the
+// references are broken again at the end, as a record that contains itself is never freed.
+#[test]
+fn test_a_map_held_record_that_contains_itself_is_copied_keeping_its_identity() {
+    for (holder, store, read) in [
+        ("{N} | Int32", r#"d["s"] = d"#, r#"["s"]"#),
+        ("{N} | String | Null", r#"d["s"] = d"#, r#"["s"]"#),
+    ] {
+        let d_holder = holder.replace("{N}", "D");
+        let w_holder = holder.replace("{N}", "W");
+        let end = if holder.ends_with("Null") { "null" } else { "7" };
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, "x": Int32, "s": {d_holder}, "in": D | Int32 }}
+type W = {{ "n": Int32, "x": Int32 | String, "s": {w_holder}, "in": W | Int32 }}
+val d: D = {{ "n": 1, "x": 2, "s": {end}, "in": 7 }}
+{store}
+val w: W = d
+val v: W = d
+w["n"] = 9
+val a: AnyVal = w
+val b: AnyVal = v
+print("${{a{read}["n"]}} ${{d["n"]}} ${{b{read}["n"]}}")
+a["s"] = {end}
+b["s"] = {end}
+d["s"] = {end}
+"#
+        ));
+        assert_eq!(out, vec!["9 1 1"], "{holder} {store}");
+    }
+}
+
+// A tagged union inside a map-held record is held to the other type's spelling of it, also where it
+// is the only thing that differs and where it holds itself.
+#[test]
+fn test_a_tagged_union_inside_a_map_held_record_is_copied_to_a_wider_type() {
+    for leaf in ["Int32", "Null"] {
+        for (build, expected) in [
+            (r#"val x: S = { "k": "a", "n": 1, "in": { "k": "b" } }
+val h: H = { "g": x }"#, "1"),
+            (r#"val x: S = { "k": "a", "n": 1, "in": { "k": "b" } }
+val y: S = { "k": "a", "n": 2, "in": x }
+val h: H = { "g": y }"#, "2"),
+            (r#"val x: S = { "k": "a", "n": 1, "in": { "k": "b" } }
+if x is A then x["in"] = x
+val h: H = { "g": x }"#, "1"),
+        ] {
+            for holder in ["S", "S | Null"] {
+                let wide = holder.replace('S', "T");
+                let out = run(&format!(
+                    r#"
+import {{ print }} from "std/io"
+type A = {{ "k": "a", "n": Int32, "in": S | {leaf} }}
+type S = A | {{ "k": "b" }}
+type TA = {{ "k": "a", "n": Int32 | String, "in": T | {leaf} }}
+type T = TA | {{ "k": "b" }}
+type H = {{ "g": {holder} }}
+type HT = {{ "g": {wide} }}
+{build}
+val w: HT = h
+val g = w["g"]
+if g is TA then g["n"] = "text"
+val o = h["g"]
+if o is A then print(o["n"])
+if g is TA then print(g["n"])
+"#
+                ));
+                assert_eq!(out, vec![expected, "text"], "{leaf} {holder} {build}");
+            }
+        }
+    }
+}
+
+// Read through `AnyVal`: `is` walks a shared record once for every path to it.
+#[test]
+fn test_a_map_held_record_shared_along_many_paths_is_copied_once() {
+    for leaf in ["", r#""x": Int32 | String, "#] {
+        let out = run(&format!(
+            r#"
+import {{ print }} from "std/io"
+type D = {{ "n": Int32, "x": Int32, "l": D | Int32, "r": D | Int32 }}
+type W = {{ "n": Int32, {leaf}"l": W | Int32, "r": W | Int32 }}
+val build = (depth: Int32): D =>
+  if depth == 0 then return {{ "n": 0, "x": 0, "l": 0, "r": 0 }}
+  val below = build(depth - 1)
+  return {{ "n": depth, "x": 0, "l": below, "r": below }}
+val d: D = build(25)
+val w: W = d
+val a: AnyVal = w
+a["l"]["n"] = 99
+print("${{a["r"]["n"]}}")
+val c: AnyVal = d
+print("${{c["l"]["n"]}}")
+"#
+        ));
+        assert_eq!(out, vec!["99", "24"], "{leaf}");
+    }
+}
+
+// A record built from a narrower literal is re-projected through its nullable records as well, so a
+// wider declared field is held the way it is read.
+
+const NESTED_PROJECTION_SRC: &str = r##"import { print } from "std/io"
+import { range, map, flatMap, filter, reduce, for } from "std/iter"
+type City = { "name": String | Null, "id": String | Int32 }
+type User = { "city": City | Null }
+type Deep = { "a": { "u": User | Null } | Null }
+type Either = { "c": City | String }
+type Two = { "c": City | Null, "d": City }
+
+val city = (i: Int32) => { "name": "c${i}", "id": "s${i}" }
+val user = (i: Int32) => { "city": if i == 0 then null else city(i) }
+val deep = (i: Int32) => { "a": if i == 0 then null else { "u": if i == 9 then null else user(i) } }
+val either = (i: Int32) => { "c": if i == 0 then "none" else city(i) }
+val two = (i: Int32) => { "c": if i == 0 then null else city(i), "d": city(i) }
+val empty = (i: Int32) => { "city": if i == 99 then city(i) else null }
+
+val users: User[] = range(1, 3).map(user)
+print("${users[0]["city"]["name"] == "c1"} ${users[1]["city"]["id"] == "s2"}")
+print(users)
+val deeps: Deep[] = range(1, 3).map(deep)
+print("${deeps[0]["a"]["u"]["city"]["name"] == "c1"}")
+print(deeps)
+val eithers: Either[] = range(1, 3).map(either)
+val e = eithers[0]["c"]
+match e
+  is String => print(e)
+  else => print("${e["name"] == "c1"}")
+print(eithers)
+val twos: Two[] = range(1, 3).map(two)
+print("${twos[0]["c"]["name"] == "c1"} ${twos[1]["d"]["name"] == "c2"}")
+val empties: User[] = range(1, 3).map(empty)
+print("${empties[0]["city"]["name"] == null}")
+print(empties)
+val flat: User[] = range(1, 3).flatMap(i => [user(i)])
+print("${flat[0]["city"]["name"] == "c1"}")
+val fn: (Int32) => Deep = deep
+print("${fn(1)["a"]["u"]["city"]["name"] == "c1"}")
+val apply = (f: (Int32) => User, i: Int32): User => f(i)
+print("${apply(user, 1)["city"]["name"] == "c1"} ${apply(user, 0)["city"]["name"] == null}")
+range(0, 200).for(r =>
+  val again: User[] = range(0, 3).map(user)
+  if again[1]["city"]["name"] != "c1" then print("bad"))
+print("done")
+val pick = (i: Int32) => { "city": if i == 0 then null else { "name": "o${i}", "id": "y" } }
+val literal: User[] = range(1, 3).map(i => { "city": if i == 0 then null else { "name": "l${i}", "id": i } })
+print("${literal[0]["city"]["name"] == "l1"} ${literal[1]["city"]["id"] == 2}")
+val g: (Int32) => User = pick
+print("${g(1)["city"]["name"] == "o1"}")
+"##;
+
+#[test]
+fn test_a_projected_record_reprojects_its_nullable_records() {
+    let out = run(NESTED_PROJECTION_SRC);
+    assert!(out.iter().all(|l| !l.contains("false") && !l.contains("[object]") && l != "bad"), "{out:?}");
+    assert_eq!(run_rc_exact(NESTED_PROJECTION_SRC), out);
+    if let Some(checked) = run_asan_case_full(NESTED_PROJECTION_SRC, None, true, true, true) {
+        assert_eq!(checked, out);
+    }
+}
+
+const LITERAL_SLOTS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type D = { "one": "x", "o": "p" | Null, "n": 3, "l": "q"[], "m": { String: "r" } }
+val any = (v: AnyVal): AnyVal => v
+val d: D = { "one": "x", "o": null, "n": 3, "l": ["q"], "m": {} }
+"#;
+
+#[test]
+fn test_the_literal_is_written_through_any_val() {
+    let out = run(&format!(
+        r#"{LITERAL_SLOTS}
+any(d)["one"] = "x"
+any(d)["o"] = "p"
+any(d)["n"] = 3
+push(any(d)["l"], "q")
+any(d)["m"]["k"] = "r"
+print(d)
+any(d)["o"] = null
+print(d["o"] == null)
+"#
+    ));
+    assert_eq!(out, vec![r#"{"one": "x", "o": "p", "n": 3, "l": ["q", "q"], "m": {"k": "r"}}"#, "true"]);
+}
+
+const UNNAMED_RECORDS: &str = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type T = { "v": Int32, "l": T | Null }
+val any = (v: AnyVal): AnyVal => v
+val t: T = { "v": 1, "l": null }
+val x: { "xs": String[], "m": { String: Int32 }, "a": Int32, "t": T } = { "xs": ["a"], "m": { "a": 1 }, "a": 1, "t": t }
+var y = { "a": 1, "t": t }
+"#;
+
+#[test]
+fn test_values_of_the_type_are_written_into_an_unnamed_record_through_any_val() {
+    let out = run(&format!(
+        r#"{UNNAMED_RECORDS}
+push(any(x)["xs"], "b")
+any(x)["m"]["b"] = 2
+any(x)["a"] = 3
+any(x)["t"] = {{ "v": 2, "l": null }}
+any(y)["a"] = 4
+print(x)
+print(y)
+"#
+    ));
+    assert_eq!(
+        out,
+        vec![
+            r#"{"xs": ["a", "b"], "m": {"a": 1, "b": 2}, "a": 3, "t": {"v": 2, "l": null}}"#,
+            r#"{"a": 4, "t": {"v": 1, "l": null}}"#
+        ]
+    );
+}
+
+/// A recursive record with a field no sealed record holds (`D[] | Null`) is a map, so a
+/// `D | Null` field elsewhere is not a record pointer, however the two are declared (#1308).
+#[test]
+fn test_reference_to_a_boxed_recursive_record_in_either_declaration_order() {
+    let holders = [
+        ("B[]", r#"[{ "back": a }]"#, r#"b["links"][0]["back"]"#),
+        ("[B, Int32]", r#"[{ "back": a }, 1]"#, r#"b["links"][0]["back"]"#),
+        ("B", r#"{ "back": a }"#, r#"b["links"]["back"]"#),
+    ];
+    for (holder, value, read) in holders {
+        let empty = match holder {
+            "B[]" => "[]",
+            "B" => r#"{ "back": null }"#,
+            _ => r#"[{ "back": null }, 0]"#,
+        };
+        for kids in ["D[] | Null", "D[] | String"] {
+            let none = if kids.ends_with("Null") { "null" } else { r#""none""# };
+            let b = r#"type B = { "back": D | Null }"#.to_string();
+            let d = format!(r#"type D = {{ "n": Int32, "links": {holder}, "kids": {kids} }}"#);
+            let inline = d.replace("B", r#"{ "back": D | Null }"#);
+            for decls in [format!("{b}\n{d}"), format!("{d}\n{b}"), inline] {
+                let out = run(&format!(
+                    r#"import {{ print }} from "std/io"
+{decls}
+val a: D = {{ "n": 5, "links": {empty}, "kids": {none} }}
+val b: D = {{ "n": 1, "links": {value}, "kids": {none} }}
+val back = {read}
+if back != null then
+  back["n"] = 9
+  print("${{back["n"]}} ${{a["n"]}}")
+else print("lost")
+"#
+                ));
+                assert_eq!(out, ["9 9"], "{decls}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_three_mutually_recursive_records_with_a_boxed_one_in_every_order() {
+    let decls = [
+        r#"type A = { "b": B | Null, "n": Int32 }"#,
+        r#"type B = { "c": C | Null, "n": Int32 }"#,
+        r#"type C = { "a": A | Null, "all": A[] | Null, "n": Int32 }"#,
+    ];
+    for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+        let types = order.map(|i| decls[i]).join("\n");
+        let out = run(&format!(
+            r#"import {{ print }} from "std/io"
+{types}
+val a: A = {{ "b": null, "n": 1 }}
+val c: C = {{ "a": a, "all": [a], "n": 3 }}
+val b: B = {{ "c": c, "n": 2 }}
+val top: A = {{ "b": b, "n": 4 }}
+val x = top["b"]
+if x != null then
+  val y = x["c"]
+  if y != null then
+    val z = y["a"]
+    if z != null then z["n"] = 9
+    else print("lost a")
+  else print("lost c")
+else print("lost b")
+print(a["n"])
+print(top)
+"#
+        ));
+        assert_eq!(
+            out,
+            [
+                "9",
+                r#"{"b": {"c": {"a": {"b": null, "n": 9}, "all": [{"b": null, "n": 9}], "n": 3}, "n": 2}, "n": 4}"#
+            ],
+            "{types}"
+        );
+    }
+}
+
+/// The boxed record is declared in an imported module, which the second build reads from the cache.
+#[test]
+fn test_reference_to_an_imported_boxed_recursive_record() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let dir = ws.join(format!("target/lin_boxed_rec_{}", id));
+    let _ = fs::create_dir_all(&dir);
+    fs::write(
+        dir.join("m.lin"),
+        r#"export type B = { "back": D | Null }
+export type D = { "n": Int32, "links": B[], "kids": D[] | Null }
+export val make = (): D =>
+  val a: D = { "n": 5, "links": [], "kids": null }
+  return { "n": 1, "links": [{ "back": a }], "kids": null }
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.lin"),
+        r#"import { print } from "std/io"
+import { make, D } from "./m"
+type H = { "h": D | Null }
+val h: H = { "h": make() }
+print(h)
+"#,
+    )
+    .unwrap();
+    let bin = dir.join("main");
+    for _ in 0..2 {
+        let build = lin_cmd()
+            .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .current_dir(&ws)
+            .output()
+            .unwrap();
+        assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+        let out = Command::new(&bin).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            r#"{"h": {"n": 1, "links": [{"back": {"n": 5, "links": [], "kids": null}}], "kids": null}}"#
+        );
+    }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+// #1255: a record field takes a whole float into an integer field where an `AnyVal` is converted.
+#[test]
+fn test_whole_floats_in_a_converted_anyval_record_list_are_integers() {
+    let out = run(r#"
+import { print } from "std/io"
+type T = { "f": Int32, "g": UInt8, "h": Int64 }
+type In = { "t": T }
+val v: AnyVal = { "f": 7.0, "g": 200.0, "h": -5.0 }
+val a: AnyVal = [v]
+val u: T[] = a
+print("${u[0]["f"] + 1} ${u}")
+val n: AnyVal = [{ "t": v }]
+val ins: In[] = n
+print(ins)
+print(a)
+type R = { "a": Int32, "kids": R[] }
+val rr: AnyVal = [{ "a": 4.0, "kids": [{ "a": 5.0, "kids": [] }] }]
+val rs: R[] = rr
+print(rs[0]["kids"][0]["a"] + 1)
+print(rs)
+"#);
+    assert_eq!(out, vec![
+        r#"8 [{"f": 7, "g": 200, "h": -5}]"#,
+        r#"[{"t": {"f": 7, "g": 200, "h": -5}}]"#,
+        r#"[{"f": 7.0, "g": 200.0, "h": -5.0}]"#,
+        "6",
+        r#"[{"a": 4, "kids": [{"a": 5, "kids": []}]}]"#,
+    ]);
+}
+
+// #1285: a tuple position of a self-referencing record type converts what goes into it at every depth.
+#[test]
+fn test_a_self_referencing_record_put_into_a_tuple_position_is_converted_at_every_depth() {
+    let out = run(r#"
+import { print } from "std/io"
+type D = { "n": Int32, "x": String, "in": D | Null }
+type W = { "n": Int32, "in": W | Null }
+val d: D = { "n": 1, "x": "x", "in": { "n": 2, "x": "y", "in": null } }
+val a: [D, Int32] = [d, 1]
+val t: [W, Int32] = a
+val i = t[0]["in"]
+if i != null then
+  val s: W = i
+  s["in"] = { "n": 3, "in": null }
+  print(s)
+print(d)
+val mk = (v: D): [W, Int32] => [v, 2]
+print(mk(d)[0])
+val l: [W, Int32][] = [[d, 3]]
+print(l[0][0])
+d["in"] = d
+val cyc = mk(d)
+val c = cyc[0]["in"]
+if c != null then print(c["n"])
+d["in"] = null
+"#);
+    let w = r#"{"n": 1, "in": {"n": 2, "in": null}}"#;
+    assert_eq!(out, vec![
+        r#"{"n": 2, "in": {"n": 3, "in": null}}"#,
+        r#"{"n": 1, "x": "x", "in": {"n": 2, "x": "y", "in": null}}"#,
+        w,
+        w,
+        "1",
+    ]);
+}
+
+// Two records that differ only inside a nullable record field are two layouts.
+#[test]
+fn test_records_differing_only_inside_a_nullable_field_are_not_read_as_one() {
+    let out = run(r#"
+import { print } from "std/io"
+type P = { "x": String, "n": Int32 }
+type Q = { "n": Int32 }
+type H = { "p": P | Null }
+type G = { "p": Q | Null }
+val h: H = { "p": { "x": "z", "n": 5 } }
+val gs: [G, Int32] = [h, 1]
+val gp = gs[0]["p"]
+if gp != null then print(gp["n"])
+val g: G = h
+print(g)
+print(h)
+"#);
+    assert_eq!(out, vec!["5", r#"{"p": {"n": 5}}"#, r#"{"p": {"x": "z", "n": 5}}"#]);
+}
+
+/// A local function that captures calls itself directly from the adapter that fills a default, with
+/// its env as the first argument: a write to the default record must be seen (#1305).
+#[test]
+fn test_writing_a_record_default_of_a_capturing_local_function() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  val base: Int32 = 8
+  var step: Int32 = 100
+  val body = (a: Int32, p: { "k": Int32 } = { "k": 3 }): Int32 =>
+    p["k"] = p["k"] + base
+    return p["k"]
+  val other = (a: Int32, b: Int32 = base, p: { "k": Int32 } = { "k": 5 }): Int32 =>
+    p["k"] = p["k"] + b
+    return p["k"]
+  val count = (n: Int32, p: { "n": Int32 } = { "n": 0 }): Int32 =>
+    p["n"] = p["n"] + step
+    return if n == 0 then p["n"] else count(n - 1, p) + 0
+  print(body(1))
+  print(body(1))
+  print(other(1))
+  print(count(2))
+  val g = body
+  print(g(1))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["11", "11", "13", "300", "11"]);
+}
+
+/// The same direct call with a record that is only passed on: the caller's later read of it must see
+/// the write, not the value it read before (#1305).
+#[test]
+fn test_record_written_through_a_self_call_of_a_capturing_local_function_is_reread() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  var base: Int32 = 8
+  val f = (n: Int32, p: { "k": Int32 }): Int32 =>
+    if n == 0 then
+      p["k"] = p["k"] + base
+      return 0
+    val v = { "k": base, "x": "only passed on" }
+    val before = v["k"]
+    f(n - 1, v) + 0
+    return before * 100 + v["k"]
+  print(f(1, { "k": 1 }))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["816"]);
+}
+
+/// The same with constant fields, where the record became a constant and the write faulted (#1305).
+#[test]
+fn test_writing_a_constant_record_passed_through_a_self_call_does_not_fault() {
+    let out = run(
+        r#"import { print } from "std/io"
+
+val main = (): Null =>
+  var base: Int32 = 8
+  val f = (n: Int32, p: { "k": Int32 }): Int32 =>
+    if n == 0 then
+      p["k"] = p["k"] + base
+      return 0
+    val v = { "k": 3, "x": "only passed on" }
+    val before = v["k"]
+    f(n - 1, v) + 0
+    return before * 100 + v["k"]
+  print(f(1, { "k": 1 }))
+
+main()
+"#,
+    );
+    assert_eq!(out, ["311"]);
+}
+
+#[test]
+fn test_a_literal_in_a_declared_slot_takes_the_other_values_of_its_type_through_any_val() {
+    let out = run(r#"
+import { print } from "std/io"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "u": 1 | 2, "s": "a" | 1, "m": "a" | Null, "f": Tree | Null }
+type Tree = Leaf | Node
+val v: [Node | Null, Int32] = [{ "type": "node", "u": 2, "s": 1, "m": null, "f": null }, 2]
+val x = v[0]
+if x is Node then
+  val m: { String: Node } = { "k": x }
+  val d = m["k"]
+  if d != null then
+    d["u"] = 1
+    d["s"] = "a"
+    d["m"] = "a"
+    print(d["u"])
+    print(d["s"])
+    print(d["m"])
+"#);
+    assert_eq!(out, vec!["1", "a", "a"]);
 }

@@ -56,6 +56,8 @@ struct Cx {
     /// Where to record the lists to repack or mark if the whole value matches; null for a test or
     /// decode that changes nothing.
     plan: *mut Plan,
+    /// The check of a value that may hold itself (see [`fits`]).
+    cyclic: bool,
 }
 
 /// Read-only cursor over the descriptor blob. The blob is a static const global (never freed).
@@ -171,6 +173,37 @@ unsafe fn validate(
     path: &mut String,
     cx: Cx,
 ) -> Result<(), String> {
+    if !cx.cyclic || !matches!(tag_payload(value).0, TAG_ARRAY | TAG_MAP | TAG_RECORD) {
+        return validate_node(value, desc, node, path, cx);
+    }
+    let key = (tag_payload(value).1 as u64, node);
+    let mark = MET.with(|m| {
+        let mut m = m.borrow_mut();
+        m.set.insert(key).then(|| {
+            m.order.push(key);
+            m.order.len() - 1
+        })
+    });
+    let Some(mark) = mark else { return Ok(()) };
+    let result = validate_node(value, desc, node, path, cx);
+    if result.is_err() {
+        MET.with(|m| {
+            let m = &mut *m.borrow_mut();
+            for key in m.order.drain(mark..) {
+                m.set.remove(&key);
+            }
+        });
+    }
+    result
+}
+
+unsafe fn validate_node(
+    value: *const u8,
+    desc: &Desc,
+    node: usize,
+    path: &mut String,
+    cx: Cx,
+) -> Result<(), String> {
     let kind = desc.u8_at(node);
     let (tag, payload) = tag_payload(value);
 
@@ -250,6 +283,9 @@ unsafe fn validate(
                     let f = tagged_as_f64(tag, payload);
                     if f.fract() != 0.0 || !f.is_finite() {
                         return Err(format!("expected an integer at {}, got a non-integral number", path));
+                    }
+                    if cx.checking {
+                        WHOLE_FLOAT.with(|seen| seen.set(true));
                     }
                     f as i128
                 }
@@ -895,7 +931,7 @@ pub(crate) unsafe fn decode(
     }
     let wrapped = desc.u8_at(node) == KIND_CONV;
     let n = unwrap_node(desc, node);
-    let cx = Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut() };
+    let cx = Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut(), cyclic: false };
     if !wrapped && !in_map {
         validate(value, desc, n, path, cx)?;
         return Ok(None);
@@ -947,7 +983,7 @@ unsafe fn decode_map(
     }
     let val_off = desc.u32_at(n + 1) as usize;
     let needs = desc.u8_at(n + 5) != 0;
-    let vcx = Cx { is_mode: false, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut() };
+    let vcx = Cx { is_mode: false, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut(), cyclic: false };
     let (src, owned) = if tag == TAG_MAP {
         (payload as *const LinMap, false)
     } else {
@@ -1303,7 +1339,7 @@ unsafe fn decode_array(
     // element is a number of that kind, so validate in one pass and keep the original (zero-copy).
     if !fixed && !in_map && !arr.is_null() {
         if flat_tag(desc, desc.u32_at(n + 1) as usize) == Some((*arr).elem_tag) {
-            validate(value, desc, n, path, Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut() })?;
+            validate(value, desc, n, path, Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut(), cyclic: false })?;
             return Ok(None);
         }
     }
@@ -1379,7 +1415,7 @@ unsafe fn decode_object(
     in_map: bool,
 ) -> Result<Option<*mut u8>, String> {
     let (tag, payload) = tag_payload(value);
-    let cx = Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut() };
+    let cx = Cx { is_mode: false, in_map, strict_int: false, checking: false, plan: std::ptr::null_mut(), cyclic: false };
     if tag != TAG_MAP {
         // A sealed record carries its own statically-correct field representations.
         validate(value, desc, n, path, cx)?;
@@ -1517,16 +1553,43 @@ pub unsafe extern "C-unwind" fn lin_matches_schema(value: *const u8, desc: *cons
     matched as u8
 }
 
+/// The containers and descriptor nodes met in a [`fits`] check under way, in the order met. One met
+/// again is taken to fit, which ends the check of a value that holds itself; a part that fails takes
+/// back what was met under it.
+#[derive(Default)]
+struct Met {
+    order: Vec<(u64, usize)>,
+    set: std::collections::HashSet<(u64, usize)>,
+}
+
+thread_local! {
+    static MET: std::cell::RefCell<Met> = std::cell::RefCell::default();
+}
+
+/// Whether `value`, which may hold itself, converts to the type of the descriptor `desc`, changing
+/// nothing.
+pub(crate) unsafe fn fits(value: &crate::tagged::TaggedVal, desc: *const u8) -> bool {
+    let cx = Cx { is_mode: false, in_map: false, strict_int: true, checking: false, plan: std::ptr::null_mut(), cyclic: true };
+    let fits = validate(value as *const _ as *const u8, &Desc { base: desc }, 0, &mut String::new(), cx).is_ok();
+    MET.with(|m| *m.borrow_mut() = Met::default());
+    fits
+}
+
 /// Whether `value` passes `is` for the node at `node`, changing nothing.
 pub(crate) unsafe fn is_test(value: *const u8, desc: &Desc, node: usize) -> bool {
-    let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut() };
+    let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan: std::ptr::null_mut(), cyclic: false };
     validate(value, desc, node, &mut String::new(), cx).is_ok()
+}
+
+/// Whether `value` passes `is` for the type of the descriptor `desc`, changing nothing.
+pub(crate) unsafe fn holds(value: &crate::tagged::TaggedVal, desc: *const u8) -> bool {
+    is_test(value as *const _ as *const u8, &Desc { base: desc }, 0)
 }
 
 unsafe fn is_matches(value: *const u8, desc: *const u8, plan: &mut Plan) -> bool {
     let d = Desc { base: desc };
     let mut p = String::new();
-    let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan };
+    let cx = Cx { is_mode: true, in_map: true, strict_int: false, checking: false, plan, cyclic: false };
     validate(value, &d, 0, &mut p, cx).is_ok() && !plan.conflicts()
 }
 
@@ -1549,6 +1612,16 @@ pub(crate) unsafe fn settle_deferred(matched: bool) {
     }
 }
 
+thread_local! {
+    static WHOLE_FLOAT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether the last check of an `AnyVal` accepted a float where an integer is wanted, which the
+/// conversion that follows it has to make an integer.
+pub(crate) fn take_whole_float() -> bool {
+    WHOLE_FLOAT.with(|seen| seen.replace(false))
+}
+
 /// Fault unless the `AnyVal` in `value` has the shape of the descriptor `desc`, naming the path of
 /// the first part that does not. A value of the wrong kind altogether is left to the conversion's own
 /// check where it has one (`lin_anyval_expect`).
@@ -1560,7 +1633,8 @@ pub unsafe extern "C-unwind" fn lin_anyval_check(value: *const u8, desc: *const 
     if matches!(kind, KIND_ARRAY | KIND_FIXED) && tag != TAG_ARRAY {
         return;
     }
-    let cx = Cx { is_mode: false, in_map: false, strict_int: true, checking: true, plan: std::ptr::null_mut() };
+    let cx = Cx { is_mode: false, in_map: false, strict_int: true, checking: true, plan: std::ptr::null_mut(), cyclic: false };
+    take_whole_float();
     let mut path = String::from("$");
     if let Err(problem) = validate(value, &desc, 0, &mut path, cx) {
         drop(path);

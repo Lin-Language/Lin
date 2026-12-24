@@ -457,3 +457,318 @@ print(s)
         assert_eq!(out, vec![r#"{"t": "p", "f": [48]}"#, r#"{"t": "p", "f": [41]}"#], "{union}");
     }
 }
+
+#[test]
+fn test_a_literal_in_a_nullable_tagged_union_slot_is_read_back_as_itself() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type X = { "k": "a", "n": Int32 } | { "k": "b", "s": String }
+type W = { "g": X | Null }
+val put = (g: X): Null =>
+  if g["k"] == "a" then g["n"] = 9
+  return null
+val show = (w: W): Null =>
+  val g = w["g"]
+  if g != null then put(g)
+  print(w)
+  return null
+val get = (): W => { "g": { "k": "a", "n": 5 } }
+val bound: W = { "g": { "k": "a", "n": 5 } }
+show(bound)
+show(get())
+val spread: W = { ...get(), "g": { "k": "a", "n": 5 } }
+show(spread)
+var assigned: W = { "g": null }
+assigned["g"] = { "k": "a", "n": 5 }
+show(assigned)
+val xs: (X | Null)[] = [{ "k": "a", "n": 5 }, null]
+val x = xs[0]
+if x != null then put(x)
+print(xs)
+val t: [X | Null, Int32] = [{ "k": "a", "n": 5 }, 1]
+val first = t[0]
+if first != null then put(first)
+print(t)
+"#,
+    );
+    let w = r#"{"g": {"k": "a", "n": 9}}"#;
+    assert_eq!(
+        out,
+        vec![w, w, w, w, r#"[{"k": "a", "n": 9}, null]"#, r#"[{"k": "a", "n": 9}, 1]"#]
+    );
+}
+
+#[test]
+fn test_a_record_converted_to_another_sum_layout_is_writable_at_every_depth() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type C = { "c": "p", "n": Int32 } | { "c": "q", "s": String }
+type D = { "c": "p", "n": Int32 | String } | { "c": "q", "s": String }
+type S = { "k": "a", "ch": C } | { "k": "b", "s": String }
+type X = { "k": "a", "ch": D } | { "k": "b", "s": String }
+type H = { "g": S }
+type HN = { "g": S | Null }
+type W = { "g": X | Null }
+val write = (w: W): Null =>
+  val k = w["g"]
+  if k != null then
+    if k["k"] == "a" then
+      val ch = k["ch"]
+      if ch["c"] == "p" then ch["n"] = "deep"
+  print(w)
+  return null
+val h: H = { "g": { "k": "a", "ch": { "c": "p", "n": 5 } } }
+val a: W = h
+write(a)
+print(h)
+val hn: HN = { "g": { "k": "a", "ch": { "c": "p", "n": 5 } } }
+val b: W = hn
+write(b)
+print(hn)
+val empty: HN = { "g": null }
+val c: W = empty
+write(c)
+"#,
+    );
+    let copy = r#"{"g": {"k": "a", "ch": {"c": "p", "n": "deep"}}}"#;
+    let own = r#"{"g": {"k": "a", "ch": {"c": "p", "n": 5}}}"#;
+    assert_eq!(out, vec![copy, own, copy, own, r#"{"g": null}"#]);
+}
+
+#[test]
+fn test_a_write_through_a_converted_nullable_sum_field_stays_in_the_right_record() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+type C = { "c": "p", "n": Int32 } | { "c": "q", "s": String }
+type D = { "c": "p", "n": Int32 | String } | { "c": "q", "s": String } | { "c": "r", "z": Float64 }
+type S = { "k": "a", "ch": C } | { "k": "b", "s": String }
+type X = { "k": "a", "ch": D } | { "k": "b", "s": String }
+type H = { "g": S }
+type W = { "g": X | Null }
+val put = (g: X): Null =>
+  if g["k"] == "a" then g["ch"] = { "c": "r", "z": 1.5 }
+  return null
+val own: W = { "g": { "k": "a", "ch": { "c": "p", "n": 5 } } }
+val g = own["g"]
+if g != null then put(g)
+print(own)
+val h: H = { "g": { "k": "a", "ch": { "c": "p", "n": 5 } } }
+val w: W = h
+val k = w["g"]
+if k != null then put(k)
+print(w)
+print(h)
+"#,
+    );
+    let written = r#"{"g": {"k": "a", "ch": {"c": "r", "z": 1.5}}}"#;
+    assert_eq!(out, vec![written, written, r#"{"g": {"k": "a", "ch": {"c": "p", "n": 5}}}"#]);
+}
+
+#[test]
+fn test_a_sum_that_contains_itself_is_converted_into_another_layout() {
+    let types = r#"
+import { print } from "std/io"
+type A = { "k": "add", "n": Int32, "l": E }
+type E = { "k": "n", "v": Int32 } | A
+type B = { "k": "add", "n": Int32 | String, "l": F }
+type F = { "k": "n", "v": Int32 } | B
+"#;
+    let bind = r#"
+val w: HF = h
+print(w["id"])
+val g = w["g"]
+if g is B then print(g["n"])
+"#;
+    for (g, hf) in [("E", "F"), ("E | Null", "F | Null")] {
+        let records = format!("type H = {{ \"g\": {g}, \"id\": Int32 }}\ntype HF = {{ \"g\": {hf}, \"id\": Int32 }}\n");
+        for (value, held, n) in [
+            (r#"
+val x: E = { "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }
+"#, "x", "1"),
+            (r#"
+val x: E = { "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }
+val y: E = { "k": "add", "n": 2, "l": x }
+"#, "y", "2"),
+            (r#"
+val x: E = { "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }
+if x is A then x["l"] = x
+"#, "x", "1"),
+            (r#"
+val x: E = { "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }
+val y: E = { "k": "add", "n": 2, "l": x }
+if x is A then x["l"] = y
+"#, "x", "1"),
+        ] {
+            let program = format!("{types}{records}{value}val h: H = {{ \"g\": {held}, \"id\": 1 }}{bind}");
+            assert_eq!(run(&program), vec!["1", n], "{program}");
+        }
+    }
+}
+
+#[test]
+fn test_a_record_copy_holds_its_own_copy_of_a_sum_field() {
+    let program = r#"
+import { print } from "std/io"
+type A = { "k": "add", "n": Int32, "l": E }
+type E = { "k": "n", "v": Int32 } | A
+type B = { "k": "add", "n": Int32 | String, "l": F }
+type F = { "k": "n", "v": Int32 } | B
+type H = { "g": E | Null, "id": Int32 }
+type HF = { "g": F | Null, "id": Int32 }
+val x: E = { "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }
+if x is A then x["l"] = x
+val h: H = { "g": x, "id": 1 }
+val w: HF = h
+val g = w["g"]
+if g is B then
+  g["n"] = "text"
+  val below = g["l"]
+  if below is B then print(below["n"])
+val old = h["g"]
+if old is A then print(old["n"] + 1)
+"#;
+    assert_eq!(run(program), vec!["text", "2"]);
+}
+
+#[test]
+fn test_a_literal_in_an_inline_record_union_slot_is_read_back_as_itself() {
+    let types = r#"
+import { print } from "std/io"
+type Leaf = { "type": "leaf" }
+type Node = { "type": "node", "f0": Tree | Null, "n": Int32 }
+type Tree = Leaf | Node
+type R = { "t": Tree | Null }
+"#;
+    let node = r#"{ "type": "node", "f0": null, "n": 1 }"#;
+    let write = |read: &str| format!("val g = {read}\nif g is Node then g[\"n\"] = 63\nprint(v)\n");
+    let written = r#"{"t": {"type": "node", "f0": null, "n": 63}}"#;
+    let inline = r#"{ "t": Tree | Null }"#;
+    let literal = format!("{{ \"t\": {node} }}");
+    for bind in [
+        format!("val v: {inline} = {literal}\n"),
+        format!("var v: {inline} = {literal}\n"),
+        format!("var v: {inline} = {{ \"t\": null }}\nv = {literal}\n"),
+        format!("val base: {inline} = {{ \"t\": null }}\nval v: {inline} = {{ ...base, \"t\": {node} }}\n"),
+        format!("val make = (): {inline} => {literal}\nval v = make()\n"),
+        format!("val v: R = {literal}\n"),
+    ] {
+        let program = format!("{types}{bind}{}", write("v[\"t\"]"));
+        assert_eq!(run(&program), vec![written], "{program}");
+    }
+    let nested = format!("{types}val v: {{ \"o\": {inline} }} = {{ \"o\": {literal} }}\n{}", write("v[\"o\"][\"t\"]"));
+    assert_eq!(run(&nested), vec![format!("{{\"o\": {written}}}")], "{nested}");
+}
+
+/// A record passed out of a union that may hold it as a sum's node may be copied, whatever else the
+/// union holds, and the call says so.
+#[test]
+fn test_a_variant_passed_out_of_a_union_holding_a_sum_and_more_warns() {
+    for other in ["Int32", "String", "Int32[]", "{ String: Int32 }", "Other"] {
+        let src = format!(
+            r#"import {{ print }} from "std/io"
+type Leaf = {{ "type": "leaf", "n": Int32 }}
+type Node = {{ "type": "node", "f0": {{ String: Int32 }}, "n": Int32 }}
+type Tree = Leaf | Node
+type Other = {{ "q": Int32 }}
+val v: {{ "t": Tree | {other} }} = {{ "t": {{ "type": "node", "f0": {{ "c": 6 }}, "n": 3 }} }}
+val set = (x: Node): Null => x["n"] = 37
+val g = v["t"]
+if g is Node then set(g)
+print(v)
+"#
+        );
+        let (_, warnings) = check_source(&src);
+        assert!(warnings.contains("may pass a copy of `g`"), "{other}: {warnings}");
+    }
+}
+
+/// A record in a `T | Null` union whose variant holds a literal-union field is the sum's node or a
+/// record, by how it was made: a write after narrowing may reach it, so it warns and is not refused.
+#[test]
+fn test_a_write_to_a_narrowed_nullable_sum_variant_with_a_literal_field_is_warned_about() {
+    let forms = [
+        "  val m: R[] = [g]\n  val d = m[0]\n  d[\"u\"] = NEW\n",
+        "  val m: { String: R } = { \"k\": g }\n  val d = m[\"k\"]\n  if d != null then\n    d[\"u\"] = NEW\n",
+        "  set(g)\n",
+        "  val a: AnyVal = g\n  a[\"u\"] = NEW\n",
+    ];
+    for (field, old, new, printed) in
+        [("1 | 2", "2", "1", "1"), ("\"x\" | \"y\"", "\"y\"", "\"x\"", "x")]
+    {
+        for form in forms {
+            let src = format!(
+                r#"import {{ print }} from "std/io"
+type R = {{ "type": "r", "u": {field}, "next": T | Null }}
+type L = {{ "type": "l", "n": Int32 }}
+type T = L | R
+val set = (r: R): Null => r["u"] = {new}
+val h: (T | Null)[] = [{{ "type": "r", "u": {old}, "next": null }}]
+val g = h[0]
+if g is R then
+{}  print(g["u"])
+val last = h[0]
+if last is R then
+  print(last["u"])
+"#,
+                form.replace("NEW", new)
+            );
+            let (ok, text) = check(&src);
+            assert!(ok && text.contains("may"), "expected a warning only for:\n{src}\ngot: {text}");
+            assert_eq!(run(&src), &[printed, printed], "{src}");
+        }
+    }
+}
+
+/// `(T first, R first)` variant declarations of a record that names its sum, with a write to the
+/// narrowed value as a parameter, through a list and through a closure.
+fn narrowed_variant_program(sum_first: bool, annotation: &str, write: &str) -> String {
+    let sum = "type T = L | R";
+    let variant = r#"type R = { "type": "r", "u": Int32, "next": T | Null }"#;
+    let (first, second) = if sum_first { (sum, variant) } else { (variant, sum) };
+    format!(
+        r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+type L = {{ "type": "l", "n": Int32 }}
+{first}
+{second}
+val h: {annotation} = {{ "type": "r", "u": 1, "next": null }}
+val g = h
+{write}
+print(h)
+"#
+    )
+}
+
+const PARAM_WRITE: &str = "val set = (x: R): Null =>\n  x[\"u\"] = 2\n  return null\nif g is R then\n  set(g)";
+const PUSH_WRITE: &str = "if g is R then\n  val e: R[] = []\n  e.push(g)\n  e[0][\"u\"] = 2";
+const CLOSURE_WRITE: &str = "if g is R then\n  val f = (): Null =>\n    g[\"u\"] = 2\n    return null\n  f()";
+
+#[test]
+fn test_a_write_to_a_narrowed_variant_reaches_it_when_the_sum_is_declared_first() {
+    for annotation in ["T", "T | Null"] {
+        for write in [PARAM_WRITE, PUSH_WRITE, CLOSURE_WRITE] {
+            let src = narrowed_variant_program(true, annotation, write);
+            let (ok, text) = check(&src);
+            assert!(ok && !text.contains("arning"), "{src}\ngot: {text}");
+            assert_eq!(run(&src), &[r#"{"type": "r", "u": 2, "next": null}"#], "{src}");
+        }
+    }
+}
+
+/// With the variant declared first the value is held boxed: the write may go to a copy, which is
+/// warned about for a `T | Null` value and refused for a `T` one.
+#[test]
+fn test_a_write_to_a_narrowed_variant_declared_before_its_sum() {
+    for write in [PARAM_WRITE, PUSH_WRITE] {
+        let src = narrowed_variant_program(false, "T | Null", write);
+        let (ok, text) = check(&src);
+        assert!(ok && text.contains("may"), "{src}\ngot: {text}");
+        assert_eq!(run(&src), &[r#"{"type": "r", "u": 1, "next": null}"#], "{src}");
+        let src = narrowed_variant_program(false, "T", write);
+        let (ok, text) = check(&src);
+        assert!(!ok, "{src}\ngot: {text}");
+    }
+}
