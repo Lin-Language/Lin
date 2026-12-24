@@ -973,7 +973,7 @@ pub(crate) fn lower_from_json(
             named_defs: named_defs.to_vec(),
             view: false,
             tested: false,
-            from_file: false,
+            source: JsonSource::Value,
         },
         args: vec![boxed],
         ret_ty: result_type.clone(),

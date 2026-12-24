@@ -1333,7 +1333,7 @@ mod tests {
             named_defs: Vec::new(),
             view: false,
             tested: false,
-            from_file: false,
+            source: JsonSource::Value,
         })
         .unwrap();
         assert_eq!(fj.params, vec![Convention::Borrow]);

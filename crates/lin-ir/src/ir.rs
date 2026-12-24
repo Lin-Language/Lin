@@ -47,6 +47,17 @@ pub enum ListRange {
 
 /// Known runtime operations that map 1:1 to lin-runtime functions.
 // Note: not `Eq` — `FromJson(Box<Type>)` carries a `Type`, which is only `PartialEq`.
+/// What a `FromJson` argument is (`json_source_fuse`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum JsonSource {
+    /// A parsed value.
+    Value,
+    /// The path of a JSON file: `lin_read_json_typed`.
+    File,
+    /// JSON text: `lin_parse_json_typed`.
+    Text,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intrinsic {
     Print,
@@ -271,11 +282,9 @@ pub enum Intrinsic {
         /// Run `lin_view_as` instead: convert nothing but storage, and only where `target` needs
         /// other storage than the value has (`lower::narrowed_chain`).
         view: bool,
-        /// The argument is the path of a JSON file, not a parsed value: `lin_read_json_typed`
-        /// (`json_source_fuse`).
         /// The view is of a name an `is` test narrowed: what it cannot share is made read-only.
         tested: bool,
-        from_file: bool,
+        source: JsonSource,
     },
     /// A new box owning a reference to the sum node argument (null for a null node), so that a tuple
     /// slot holds the value itself and not a copy of it.

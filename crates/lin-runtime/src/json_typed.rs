@@ -707,6 +707,18 @@ unsafe fn parse(content: &str, desc: *const u8, layout: *const Layout) -> Option
     Some(alloc_tagged(value.0.tag, value.0.payload))
 }
 
+/// `lin_from_json_typed(lin_parse_json(text), desc, layout)`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_parse_json_typed(text: *const u8, desc: *const u8, layout: *const Layout) -> *mut u8 {
+    if let Some(value) = crate::fs::resolve_lin_str(text).and_then(|content| parse(&content, desc, layout)) {
+        return value;
+    }
+    let tree = crate::json::lin_parse_json(text);
+    let out = crate::typed_decode::lin_from_json_typed(tree, desc, layout);
+    lin_tagged_release(tree);
+    out
+}
+
 /// `lin_from_json_typed(lin_fs_read_json(path), desc, layout)`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_read_json_typed(path: *const u8, desc: *const u8, layout: *const Layout) -> *mut u8 {
