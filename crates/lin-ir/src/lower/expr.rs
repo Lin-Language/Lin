@@ -3049,6 +3049,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     return builder.const_temp(Const::Bool(false));
                 }
             }
+            if builder.temp_types.get(&raw).is_some_and(|held| *held == val_ty) {
+                if let Some(record_ty) = super::match_::nr_simple_object_pattern(pattern, &val_ty) {
+                    return super::match_::lower_record_pattern_test(pattern, raw, &val_ty, &record_ty, builder, ctx);
+                }
+            }
             // Every other test needs a boxed TaggedVal*; box a concrete value first. A raw `SumNode`
             // is materialised (as `Has` does): `box_to_json` would forward the raw node unchanged. An
             // object pattern takes the raw node: `lower_object_pattern_test` materialises it itself.
