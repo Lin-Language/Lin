@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
@@ -15,6 +15,8 @@ use std::sync::OnceLock;
 mod leak_runtime;
 #[path = "common/lld.rs"]
 mod lld;
+#[path = "common/test_build.rs"]
+mod test_build;
 
 static TEST_COUNTER: TestCounter = TestCounter(AtomicU64::new(0));
 
@@ -239,37 +241,35 @@ fn run_cases(cases: &[(&str, &str, &[&str])]) {
     panic!("failing cases:\n{}", alone.join("\n"));
 }
 
-/// Compile `source` to a temp binary and return stdout lines.
-/// Panics if compilation or execution fails.
-fn run(source: &str) -> Vec<String> {
+/// Build `source` with `cmd`, a [`lin_cmd`] carrying whatever else the build needs. The binary
+/// belongs to `test_build`, which hands it out again for an identical build: leave it in place.
+fn compiled(cmd: Command, source: &str) -> Result<PathBuf, Output> {
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let ws = workspace_root();
     let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_{}", id));
+    test_build::build(cmd, &ws, source, &src_path, None, scratch(&format!("bin_{id}")))
+}
 
-    fs::write(&src_path, source).unwrap();
+/// [`compiled`], panicking when the build fails.
+fn compiled_ok(cmd: Command, source: &str) -> PathBuf {
+    compiled(cmd, source).unwrap_or_else(|out| {
+        panic!(
+            "compilation failed:\nstderr: {}\nstdout: {}\nsource:\n{}",
+            String::from_utf8_lossy(&out.stderr),
+            String::from_utf8_lossy(&out.stdout),
+            source
+        )
+    })
+}
 
-    let compile = lin_cmd()
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
-
-    let _ = fs::remove_file(&src_path);
-
-    assert!(
-        compile.status.success(),
-        "compilation failed:\nstderr: {}\nstdout: {}\nsource:\n{}",
-        String::from_utf8_lossy(&compile.stderr),
-        String::from_utf8_lossy(&compile.stdout),
-        source
-    );
+/// Compile `source` to a temp binary and return stdout lines.
+/// Panics if compilation or execution fails.
+fn run(source: &str) -> Vec<String> {
+    let bin_path = compiled_ok(lin_cmd(), source);
 
     let run_out = Command::new(&bin_path)
         .output()
         .expect("failed to run compiled binary");
-
-    let _ = fs::remove_file(&bin_path);
 
     assert!(
         run_out.status.success(),
@@ -289,35 +289,20 @@ fn run(source: &str) -> Vec<String> {
 /// Compile and run, expect either compilation or runtime failure.
 /// Returns the combined stderr + stdout for assertion.
 fn run_expect_err(source: &str) -> String {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let ws = workspace_root();
-    let src_path = ws.join(format!("target/lin_test_err_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_err_{}", id));
-
-    fs::write(&src_path, source).unwrap();
-
-    let compile = lin_cmd()
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary");
-
-    let _ = fs::remove_file(&src_path);
-
-    if !compile.status.success() {
-        let _ = fs::remove_file(&bin_path);
-        return format!(
-            "{}{}",
-            String::from_utf8_lossy(&compile.stderr),
-            String::from_utf8_lossy(&compile.stdout)
-        );
-    }
+    let bin_path = match compiled(lin_cmd(), source) {
+        Ok(bin_path) => bin_path,
+        Err(out) => {
+            return format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stderr),
+                String::from_utf8_lossy(&out.stdout)
+            )
+        }
+    };
 
     let run_out = Command::new(&bin_path)
         .output()
         .expect("failed to run compiled binary");
-
-    let _ = fs::remove_file(&bin_path);
 
     assert!(
         !run_out.status.success(),
@@ -334,26 +319,7 @@ fn run_expect_err(source: &str) -> String {
 
 /// Compile source to a binary, pipe stdin_data to it, return trimmed stdout.
 fn run_with_stdin(source: &str, stdin_data: &str) -> String {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let ws = workspace_root();
-    let src_path = ws.join(format!("target/lin_test_stdin_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_stdin_{}", id));
-
-    fs::write(&src_path, source).unwrap();
-
-    let compile = lin_cmd()
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary");
-
-    let _ = fs::remove_file(&src_path);
-
-    assert!(
-        compile.status.success(),
-        "compilation failed:\nstderr: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
+    let bin_path = compiled_ok(lin_cmd(), source);
 
     let mut child = Command::new(&bin_path)
         .stdin(Stdio::piped())
@@ -365,7 +331,6 @@ fn run_with_stdin(source: &str, stdin_data: &str) -> String {
     child.stdin.as_mut().unwrap().write_all(stdin_data.as_bytes()).unwrap();
     drop(child.stdin.take());
     let out = child.wait_with_output().unwrap();
-    let _ = fs::remove_file(&bin_path);
 
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
@@ -373,33 +338,12 @@ fn run_with_stdin(source: &str, stdin_data: &str) -> String {
 /// Compile source to a binary, run it with `prog_args` appended after argv[0],
 /// and return its trimmed stdout. Panics if compilation or execution fails.
 fn run_with_args(source: &str, prog_args: &[&str]) -> String {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let ws = workspace_root();
-    let src_path = ws.join(format!("target/lin_test_args_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_args_{}", id));
-
-    fs::write(&src_path, source).unwrap();
-
-    let compile = lin_cmd()
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
-
-    let _ = fs::remove_file(&src_path);
-
-    assert!(
-        compile.status.success(),
-        "compilation failed:\nstderr: {}",
-        String::from_utf8_lossy(&compile.stderr)
-    );
+    let bin_path = compiled_ok(lin_cmd(), source);
 
     let run_out = Command::new(&bin_path)
         .args(prog_args)
         .output()
         .expect("failed to run compiled binary");
-
-    let _ = fs::remove_file(&bin_path);
 
     assert!(
         run_out.status.success(),
@@ -623,20 +567,8 @@ const WORKER_PRIVATE_STATE_OUT: [&str; 3] = [
 
 /// Build `src` and run it expecting a runtime fault; returns the stderr.
 fn run_expecting_fault(src: &str) -> String {
-    let ws = workspace_root();
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_{}", id));
-    fs::write(&src_path, src).unwrap();
-    let compile = lin_cmd()
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary");
-    let _ = fs::remove_file(&src_path);
-    assert!(compile.status.success(), "build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let bin_path = compiled_ok(lin_cmd(), src);
     let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
-    let _ = fs::remove_file(&bin_path);
     assert!(!out.status.success(), "expected a runtime fault, got success:\n{}", String::from_utf8_lossy(&out.stdout));
     String::from_utf8_lossy(&out.stderr).to_string()
 }
@@ -667,21 +599,11 @@ fn leak_counts_with_leak_runtime_env(source: &str, tag: &str, env: &[(&str, &str
         eprintln!("skipped: leak-count runtime not built");
         return None;
     }
-    let src = scratch(&format!("lin_leak_{tag}.lin"));
-    let bin = scratch(&format!("lin_leak_{tag}"));
-    fs::write(&src, source).unwrap();
-    let compile = lin_cmd()
-        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
-        .env("LIN_RUNTIME_LIB", &rt)
-        .env_remove("LIN_NO_OPT")
-        .envs(env.iter().copied())
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin");
-    let _ = fs::remove_file(&src);
-    assert!(compile.status.success(), "compile failed: {}", String::from_utf8_lossy(&compile.stderr));
+    let mut cmd = lin_cmd();
+    cmd.env("LIN_RUNTIME_LIB", &rt).env_remove("LIN_NO_OPT").envs(env.iter().copied());
+    let bin = compiled(cmd, source)
+        .unwrap_or_else(|out| panic!("compile failed ({tag}): {}", String::from_utf8_lossy(&out.stderr)));
     let out = Command::new(&bin).output().unwrap();
-    let _ = fs::remove_file(&bin);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     let line = err
         .lines()
@@ -1419,25 +1341,11 @@ val f = (x: A[]): Int32 => x.length
 /// Build `source` under `LIN_VERIFY_RC=strict` (the static RC-balance verifier fails the build on
 /// any imbalance), run the binary, and return its stdout lines.
 fn run_rc_strict(source: &str) -> Vec<String> {
-    let ws = workspace_root();
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_{}", id));
-    fs::write(&src_path, source).unwrap();
-    let compile = lin_cmd()
-        .env("LIN_VERIFY_RC", "strict")
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
-    let _ = fs::remove_file(&src_path);
-    assert!(
-        compile.status.success(),
-        "strict build failed:\nstderr: {}",
-        String::from_utf8_lossy(&compile.stderr),
-    );
+    let mut cmd = lin_cmd();
+    cmd.env("LIN_VERIFY_RC", "strict");
+    let bin_path = compiled(cmd, source)
+        .unwrap_or_else(|out| panic!("strict build failed:\nstderr: {}", String::from_utf8_lossy(&out.stderr)));
     let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
-    let _ = fs::remove_file(&bin_path);
     assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect()
 }
@@ -1850,48 +1758,20 @@ fn run_rc_strict_mem_capped(source: &str) -> Vec<String> {
 /// Genuine tail recursion must STILL be a loop: 10M iterations at -O0 would overflow the stack
 /// if the TCO jump were lost.
 fn run_no_opt(source: &str) -> Vec<String> {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let ws = workspace_root();
-    let src_path = ws.join(format!("target/lin_test_tco_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_tco_{}", id));
-    fs::write(&src_path, source).unwrap();
-    let compile = lin_cmd()
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .env("LIN_NO_OPT", "1")
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary");
-    let _ = fs::remove_file(&src_path);
-    assert!(compile.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&compile.stderr));
+    let mut cmd = lin_cmd();
+    cmd.env("LIN_NO_OPT", "1");
+    let bin_path = compiled_ok(cmd, source);
     let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
-    let _ = fs::remove_file(&bin_path);
     assert!(run_out.status.success(), "runtime error (stack overflow?):\nstderr: {}", String::from_utf8_lossy(&run_out.stderr));
     String::from_utf8_lossy(&run_out.stdout).lines().map(|l| l.to_string()).filter(|l| !l.is_empty()).collect()
 }
 
 /// Like `run`, but builds with extra environment variables (e.g. `LIN_NO_OPT=1`).
 fn run_env(source: &str, envs: &[(&str, &str)]) -> Vec<String> {
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let ws = workspace_root();
-    let src_path = ws.join(format!("target/lin_test_env_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_env_{}", id));
-    fs::write(&src_path, source).unwrap();
     let mut cmd = lin_cmd();
-    cmd.args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .current_dir(&ws);
-    for (k, v) in envs {
-        cmd.env(k, v);
-    }
-    let compile = cmd.output().expect("failed to invoke lin binary");
-    let _ = fs::remove_file(&src_path);
-    assert!(
-        compile.status.success(),
-        "compilation failed:\n{}\nsource:\n{}",
-        String::from_utf8_lossy(&compile.stderr),
-        source
-    );
+    cmd.envs(envs.iter().copied());
+    let bin_path = compiled_ok(cmd, source);
     let run_out = Command::new(&bin_path).output().expect("failed to run compiled binary");
-    let _ = fs::remove_file(&bin_path);
     assert!(run_out.status.success(), "runtime error: {}", String::from_utf8_lossy(&run_out.stderr));
     String::from_utf8_lossy(&run_out.stdout)
         .lines()
@@ -1907,25 +1787,11 @@ fn run_env(source: &str, envs: &[(&str, &str)]) -> Vec<String> {
 /// Build `source` under `LIN_VERIFY_RC=exact` (the exact ownership verifier fails the build on any
 /// finding not in its triaged list), run the binary, and return its stdout lines.
 fn run_rc_exact(source: &str) -> Vec<String> {
-    let ws = workspace_root();
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_{}", id));
-    fs::write(&src_path, source).unwrap();
-    let compile = lin_cmd()
-        .env("LIN_VERIFY_RC", "exact")
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
-    let _ = fs::remove_file(&src_path);
-    assert!(
-        compile.status.success(),
-        "exact-ownership build failed:\nstderr: {}",
-        String::from_utf8_lossy(&compile.stderr),
-    );
+    let mut cmd = lin_cmd();
+    cmd.env("LIN_VERIFY_RC", "exact");
+    let bin_path = compiled(cmd, source)
+        .unwrap_or_else(|out| panic!("exact-ownership build failed:\nstderr: {}", String::from_utf8_lossy(&out.stderr)));
     let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
-    let _ = fs::remove_file(&bin_path);
     assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect()
 }
@@ -1951,16 +1817,8 @@ fn run_entry_cycle(tag: &str, main_src: &str, b_src: &str) -> String {
 }
 
 fn run_failing_binary(src: &str) -> String {
-    let ws = workspace_root();
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let path = ws.join(format!("target/lin_test_{}.lin", id));
-    let bin = ws.join(format!("target/lin_test_{}", id));
-    fs::write(&path, src).unwrap();
-    let c = lin_cmd().args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
-    let _ = fs::remove_file(&path);
-    assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
+    let bin = compiled_ok(lin_cmd(), src);
     let out = std::process::Command::new(&bin).output().unwrap();
-    let _ = fs::remove_file(&bin);
     assert!(!out.status.success(), "expected a runtime fault");
     String::from_utf8_lossy(&out.stderr).to_string()
 }
@@ -1998,13 +1856,8 @@ fn run_asan_case_full_env(source: &str, lib: Option<&str>, asan: bool, leaks: bo
     }
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
     let src_path = ws.join(format!("target/lin_test_{}.lin", id));
-    let bin_path = ws.join(format!("target/lin_test_{}", id));
     let lib_name = format!("lin_test_lib_{}", id);
     let lib_path = ws.join(format!("target/{}.lin", lib_name));
-    if let Some(l) = lib {
-        fs::write(&lib_path, l).unwrap();
-    }
-    fs::write(&src_path, source.replace("{LIB}", &lib_name)).unwrap();
     let mut cmd = lin_cmd();
     if exact {
         cmd.env("LIN_VERIFY_RC", "exact");
@@ -2015,19 +1868,13 @@ fn run_asan_case_full_env(source: &str, lib: Option<&str>, asan: bool, leaks: bo
         // ASan one: drop it so the ASan runtime (mimalloc-free, instrumented) is what gets linked.
         cmd.env("LIN_SANITIZE", "address").env_remove("LIN_RUNTIME_LIB");
     }
-    let compile = cmd
-        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin binary — run `cargo build -p lin` first");
-    let _ = fs::remove_file(&src_path);
-    let _ = fs::remove_file(&lib_path);
-    assert!(compile.status.success(), "build failed:\nstderr: {}", String::from_utf8_lossy(&compile.stderr));
+    let lib = lib.map(|text| (text, lib_path.as_path()));
+    let bin_path = test_build::build(cmd, &ws, source, &src_path, lib, scratch(&format!("bin_{id}")))
+        .unwrap_or_else(|out| panic!("build failed:\nstderr: {}", String::from_utf8_lossy(&out.stderr)));
     let out = std::process::Command::new(&bin_path)
         .env("ASAN_OPTIONS", if leaks { "detect_leaks=1" } else { "detect_leaks=0" })
         .output()
         .expect("failed to run binary");
-    let _ = fs::remove_file(&bin_path);
     assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
     Some(String::from_utf8_lossy(&out.stdout).lines().map(|l| l.to_string()).collect())
 }
@@ -2153,16 +2000,8 @@ val mk = (n: String, fs: Assertion[]): TestResult =>
 
 /// Build `src`, run it expecting a runtime fault, and return its STDOUT (what it printed before the fault).
 fn run_failing_binary_stdout(src: &str) -> String {
-    let ws = workspace_root();
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let path = ws.join(format!("target/lin_test_{}.lin", id));
-    let bin = ws.join(format!("target/lin_test_{}", id));
-    fs::write(&path, src).unwrap();
-    let c = lin_cmd().args(["build", path.to_str().unwrap(), "-o", bin.to_str().unwrap()]).current_dir(&ws).output().unwrap();
-    let _ = fs::remove_file(&path);
-    assert!(c.status.success(), "build failed: {}", String::from_utf8_lossy(&c.stderr));
+    let bin = compiled_ok(lin_cmd(), src);
     let out = std::process::Command::new(&bin).output().unwrap();
-    let _ = fs::remove_file(&bin);
     assert!(!out.status.success(), "expected a runtime fault");
     String::from_utf8_lossy(&out.stdout).to_string()
 }
