@@ -4201,3 +4201,280 @@ print("${{count}} ${{chars}}")
         ]
     );
 }
+
+/// Every way a consumer can keep, share or change a row of `recordRows`, whose map is filled again
+/// for the next row when nobody did.
+const CSV_ROW_REUSE_PROG: &str = r###"import { print } from "std/io"
+import { writeFile } from "std/fs"
+import { readStream, collect } from "std/stream"
+import { recordRows } from "std/csv"
+import { toString, join } from "std/string"
+import { length, push } from "std/array"
+import { keys } from "std/object"
+import { for, range, map, take, takeWhile, sliding } from "std/iter"
+import { async, await, frozen } from "std/async"
+
+type Row = { String: String }
+
+val path = "{PATH}"
+val lines = range(0, 12).map(i =>
+  if i == 7 then "short${i}" else "k${i},value ${i / 3},${i % 2}"
+)
+writeFile(path, "k,v,w\n${lines.join("\n")}\n")
+
+val source = () => readStream(path).recordRows()
+
+// Kept nothing: each row is itself.
+source().for(r => print(toString(r)))
+
+// Kept in a list, a variable, a closure and as AnyVal.
+val kept: Row[] = []
+source().for(r =>
+  if (r["w"] ?? "") == "0" then kept.push(r)
+)
+print(toString(kept))
+
+var last: Row = {}
+var seen = ""
+source().for(r =>
+  seen = "${seen}${last["k"] ?? "-"};"
+  if (r["w"] ?? "") == "1" then last = r
+)
+print("${seen} ${toString(last)}")
+
+val readers: (() => String)[] = []
+source().for(r => readers.push(() => "${r["k"] ?? ""}=${r["v"] ?? ""}"))
+print(readers.map(f => f()).join("|"))
+
+val anys: AnyVal[] = []
+source().for(r => anys.push(r))
+print(toString(anys))
+
+// Kept frozen, and by another thread.
+val cold: Row[] = []
+source().for(r => cold.push(frozen(r)))
+print(toString(cold))
+
+val tasks: Promise<String>[] = []
+source().for(r => tasks.push(async(() => "${r["k"] ?? ""}/${r["v"] ?? ""}")))
+print(tasks.map(t => toString(await(t))).join("|"))
+
+// Values that leave the row.
+val values: String[] = []
+source().for(r => values.push(r["v"] ?? "?"))
+print(values.join("|"))
+
+// Writes to a row, then drops it: none of it shows in the next one.
+source().for(r =>
+  print("${toString(r)} ${toString(keys(r))}")
+  r["extra"] = "added ${r["k"] ?? ""}"
+  r["k"] = "changed"
+)
+var n = 0
+source().for(r =>
+  print(toString(r))
+  r["v"] = if n % 2 == 0 then "value ${(n + 1) / 3}" else "other ${n}"
+  n = n + 1
+)
+
+// Projected, kept alternately.
+val some: Row[] = []
+var m = 0
+readStream(path).recordRows({ "columns": ["v", "k"] }).for(r =>
+  if m % 3 == 0 then some.push(r) else print(toString(r))
+  m = m + 1
+)
+print(toString(some))
+
+val collected = readStream(path).recordRows().collect()
+print(toString(collected))
+print(toString(source().sliding(3).take(3).collect()))
+
+// Kept in a map.
+val byValue: { String: Row } = {}
+source().for(r => byValue[r["v"] ?? "none"] = r)
+print(toString(byValue))
+
+// Two streams over the file, one read inside the other: each keeps its own row.
+var outerRows = 0
+source().for(a =>
+  val before = toString(a)
+  var inner = ""
+  source().take(3).for(b => inner = "${inner}${b["k"] ?? "-"}${a["k"] ?? "-"};")
+  if outerRows < 3 || a["k"] == "short7" then print("${before} ${inner} ${toString(a)}")
+  outerRows = outerRows + 1
+)
+
+// A shorter row after a longer one has none of its values.
+source().for(r => print("${r["k"] ?? "-"} ${r["v"] ?? "-"} ${r["w"] ?? "-"} ${length(keys(r))}"))
+
+// A fault halfway through, with a row kept and one not.
+val task = async(() =>
+  var seenRows = 0
+  val outcome = source().for(r =>
+    seenRows = seenRows + 1
+    val beforeFault: Row[] = [r]
+    val one: Int32[] = [1]
+    if seenRows == 5 then print("${toString(beforeFault)} ${toString(one[seenRows])}")
+  )
+  print("finished ${seenRows} ${outcome is Error}")
+)
+print(if await(task) is Error then "faulted" else "finished")
+
+// Stopped early.
+print(toString(source().take(2).collect()))
+print(toString(source().takeWhile((r, _) => r["k"] != "k3").collect()))
+
+// Duplicate header names.
+writeFile(path, "k,k\n1,2\n3,4\n5,4\n")
+source().for(r => print(toString(r)))
+"###;
+
+const CSV_ROW_REUSE_OUT: &str = r###"{"k": "k0", "v": "value 0", "w": "0"}
+{"k": "k1", "v": "value 0", "w": "1"}
+{"k": "k2", "v": "value 0", "w": "0"}
+{"k": "k3", "v": "value 1", "w": "1"}
+{"k": "k4", "v": "value 1", "w": "0"}
+{"k": "k5", "v": "value 1", "w": "1"}
+{"k": "k6", "v": "value 2", "w": "0"}
+{"k": "short7"}
+{"k": "k8", "v": "value 2", "w": "0"}
+{"k": "k9", "v": "value 3", "w": "1"}
+{"k": "k10", "v": "value 3", "w": "0"}
+{"k": "k11", "v": "value 3", "w": "1"}
+[{"k": "k0", "v": "value 0", "w": "0"}, {"k": "k2", "v": "value 0", "w": "0"}, {"k": "k4", "v": "value 1", "w": "0"}, {"k": "k6", "v": "value 2", "w": "0"}, {"k": "k8", "v": "value 2", "w": "0"}, {"k": "k10", "v": "value 3", "w": "0"}]
+-;-;k1;k1;k3;k3;k5;k5;k5;k5;k9;k9; {"k": "k11", "v": "value 3", "w": "1"}
+k0=value 0|k1=value 0|k2=value 0|k3=value 1|k4=value 1|k5=value 1|k6=value 2|short7=|k8=value 2|k9=value 3|k10=value 3|k11=value 3
+[{"k": "k0", "v": "value 0", "w": "0"}, {"k": "k1", "v": "value 0", "w": "1"}, {"k": "k2", "v": "value 0", "w": "0"}, {"k": "k3", "v": "value 1", "w": "1"}, {"k": "k4", "v": "value 1", "w": "0"}, {"k": "k5", "v": "value 1", "w": "1"}, {"k": "k6", "v": "value 2", "w": "0"}, {"k": "short7"}, {"k": "k8", "v": "value 2", "w": "0"}, {"k": "k9", "v": "value 3", "w": "1"}, {"k": "k10", "v": "value 3", "w": "0"}, {"k": "k11", "v": "value 3", "w": "1"}]
+[{"k": "k0", "v": "value 0", "w": "0"}, {"k": "k1", "v": "value 0", "w": "1"}, {"k": "k2", "v": "value 0", "w": "0"}, {"k": "k3", "v": "value 1", "w": "1"}, {"k": "k4", "v": "value 1", "w": "0"}, {"k": "k5", "v": "value 1", "w": "1"}, {"k": "k6", "v": "value 2", "w": "0"}, {"k": "short7"}, {"k": "k8", "v": "value 2", "w": "0"}, {"k": "k9", "v": "value 3", "w": "1"}, {"k": "k10", "v": "value 3", "w": "0"}, {"k": "k11", "v": "value 3", "w": "1"}]
+k0/value 0|k1/value 0|k2/value 0|k3/value 1|k4/value 1|k5/value 1|k6/value 2|short7/|k8/value 2|k9/value 3|k10/value 3|k11/value 3
+value 0|value 0|value 0|value 1|value 1|value 1|value 2|?|value 2|value 3|value 3|value 3
+{"k": "k0", "v": "value 0", "w": "0"} ["k", "v", "w"]
+{"k": "k1", "v": "value 0", "w": "1"} ["k", "v", "w"]
+{"k": "k2", "v": "value 0", "w": "0"} ["k", "v", "w"]
+{"k": "k3", "v": "value 1", "w": "1"} ["k", "v", "w"]
+{"k": "k4", "v": "value 1", "w": "0"} ["k", "v", "w"]
+{"k": "k5", "v": "value 1", "w": "1"} ["k", "v", "w"]
+{"k": "k6", "v": "value 2", "w": "0"} ["k", "v", "w"]
+{"k": "short7"} ["k"]
+{"k": "k8", "v": "value 2", "w": "0"} ["k", "v", "w"]
+{"k": "k9", "v": "value 3", "w": "1"} ["k", "v", "w"]
+{"k": "k10", "v": "value 3", "w": "0"} ["k", "v", "w"]
+{"k": "k11", "v": "value 3", "w": "1"} ["k", "v", "w"]
+{"k": "k0", "v": "value 0", "w": "0"}
+{"k": "k1", "v": "value 0", "w": "1"}
+{"k": "k2", "v": "value 0", "w": "0"}
+{"k": "k3", "v": "value 1", "w": "1"}
+{"k": "k4", "v": "value 1", "w": "0"}
+{"k": "k5", "v": "value 1", "w": "1"}
+{"k": "k6", "v": "value 2", "w": "0"}
+{"k": "short7"}
+{"k": "k8", "v": "value 2", "w": "0"}
+{"k": "k9", "v": "value 3", "w": "1"}
+{"k": "k10", "v": "value 3", "w": "0"}
+{"k": "k11", "v": "value 3", "w": "1"}
+{"k": "k1", "v": "value 0"}
+{"k": "k2", "v": "value 0"}
+{"k": "k4", "v": "value 1"}
+{"k": "k5", "v": "value 1"}
+{"k": "short7"}
+{"k": "k8", "v": "value 2"}
+{"k": "k10", "v": "value 3"}
+{"k": "k11", "v": "value 3"}
+[{"k": "k0", "v": "value 0"}, {"k": "k3", "v": "value 1"}, {"k": "k6", "v": "value 2"}, {"k": "k9", "v": "value 3"}]
+[{"k": "k0", "v": "value 0", "w": "0"}, {"k": "k1", "v": "value 0", "w": "1"}, {"k": "k2", "v": "value 0", "w": "0"}, {"k": "k3", "v": "value 1", "w": "1"}, {"k": "k4", "v": "value 1", "w": "0"}, {"k": "k5", "v": "value 1", "w": "1"}, {"k": "k6", "v": "value 2", "w": "0"}, {"k": "short7"}, {"k": "k8", "v": "value 2", "w": "0"}, {"k": "k9", "v": "value 3", "w": "1"}, {"k": "k10", "v": "value 3", "w": "0"}, {"k": "k11", "v": "value 3", "w": "1"}]
+[[{"k": "k0", "v": "value 0", "w": "0"}, {"k": "k1", "v": "value 0", "w": "1"}, {"k": "k2", "v": "value 0", "w": "0"}], [{"k": "k1", "v": "value 0", "w": "1"}, {"k": "k2", "v": "value 0", "w": "0"}, {"k": "k3", "v": "value 1", "w": "1"}], [{"k": "k2", "v": "value 0", "w": "0"}, {"k": "k3", "v": "value 1", "w": "1"}, {"k": "k4", "v": "value 1", "w": "0"}]]
+{"value 0": {"k": "k2", "v": "value 0", "w": "0"}, "value 1": {"k": "k5", "v": "value 1", "w": "1"}, "value 2": {"k": "k8", "v": "value 2", "w": "0"}, "none": {"k": "short7"}, "value 3": {"k": "k11", "v": "value 3", "w": "1"}}
+{"k": "k0", "v": "value 0", "w": "0"} k0k0;k1k0;k2k0; {"k": "k0", "v": "value 0", "w": "0"}
+{"k": "k1", "v": "value 0", "w": "1"} k0k1;k1k1;k2k1; {"k": "k1", "v": "value 0", "w": "1"}
+{"k": "k2", "v": "value 0", "w": "0"} k0k2;k1k2;k2k2; {"k": "k2", "v": "value 0", "w": "0"}
+{"k": "short7"} k0short7;k1short7;k2short7; {"k": "short7"}
+k0 value 0 0 3
+k1 value 0 1 3
+k2 value 0 0 3
+k3 value 1 1 3
+k4 value 1 0 3
+k5 value 1 1 3
+k6 value 2 0 3
+short7 - - 1
+k8 value 2 0 3
+k9 value 3 1 3
+k10 value 3 0 3
+k11 value 3 1 3
+finished 5 true
+finished
+[{"k": "k0", "v": "value 0", "w": "0"}, {"k": "k1", "v": "value 0", "w": "1"}]
+[{"k": "k0", "v": "value 0", "w": "0"}, {"k": "k1", "v": "value 0", "w": "1"}, {"k": "k2", "v": "value 0", "w": "0"}]
+{"k": "2"}
+{"k": "4"}
+{"k": "4"}
+"###;
+
+#[test]
+fn test_csv_rows_that_are_kept_or_changed_do_not_leak_into_later_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.csv");
+    let src = CSV_ROW_REUSE_PROG.replace("{PATH}", &path.display().to_string());
+    let expected: Vec<&str> = CSV_ROW_REUSE_OUT.lines().collect();
+    assert_eq!(run(&src), expected);
+    if let Some(lines) = run_asan_case(&src, true, true) {
+        assert_eq!(lines, expected);
+    }
+}
+
+#[test]
+fn test_csv_reused_rows_do_not_leak() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.csv").display().to_string();
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ writeFile }} from "std/fs"
+import {{ readStream }} from "std/stream"
+import {{ recordRows }} from "std/csv"
+import {{ join }} from "std/string"
+import {{ push, length }} from "std/array"
+import {{ for, range, map }} from "std/iter"
+
+writeFile("{path}", "k,v\n${{range(0, {n}).map(i => "a${{i % 3}},b").join("\n")}}\n")
+var total = 0
+range(0, 3).for(_ =>
+  val kept: {{ String: String }}[] = []
+  var n = 0
+  readStream("{path}").recordRows().for(r =>
+    if n % 4 == 0 then kept.push(r)
+    if n % 4 == 2 then r["extra"] = "x ${{n % 3}}"
+    n = n + 1
+  )
+  total = total + length(kept)
+)
+print("${{total > 0}}")
+"#
+            )
+        },
+        "csv_row_reuse",
+    );
+}
+
+#[test]
+fn test_csv_row_maps_are_reused_when_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rows.csv").display().to_string();
+    let src = format!(
+        r#"import {{ writeFile }} from "std/fs"
+import {{ readStream }} from "std/stream"
+import {{ recordRows }} from "std/csv"
+import {{ join }} from "std/string"
+import {{ for, range, map }} from "std/iter"
+
+writeFile("{path}", "k,v\n${{range(0, 2000).map(_ => "a,b").join("\n")}}\n")
+readStream("{path}").recordRows().for(r => r["k"])
+"#
+    );
+    let Some((_, total)) = leak_counts_with_leak_runtime_env(&src, "csv_row_map_reuse", &[]) else {
+        return;
+    };
+    // A box for each row and the program around the loop; a map for each row is four more.
+    assert!(total < 6000, "{total} allocations for 2000 rows");
+}
