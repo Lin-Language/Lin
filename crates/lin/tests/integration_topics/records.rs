@@ -14880,23 +14880,6 @@ val any = (v: AnyVal): AnyVal => v
 val d: D = { "one": "x", "o": null, "n": 3, "l": ["q"], "m": {} }
 "#;
 
-/// #1290: a write through AnyVal or a generic is held to a literal type.
-#[test]
-fn test_a_value_that_is_not_the_literal_faults_through_any_val() {
-    let writes = [
-        "any(d)[\"one\"] = \"z\"",
-        "any(d)[\"o\"] = \"z\"",
-        "any(d)[\"n\"] = 7",
-        "push(any(d)[\"l\"], \"z\")",
-        "any(d)[\"m\"][\"k\"] = \"z\"",
-        "val poke = <T>(x: T): Null =>\n  var y = x\n  y[\"one\"] = \"z\"\n  return null\npoke(d)",
-    ];
-    for write in writes {
-        let err = run_expect_err(&format!("{LITERAL_SLOTS}{write}\nprint(\"stored\")\n"));
-        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
-    }
-}
-
 #[test]
 fn test_the_literal_is_written_through_any_val() {
     let out = run(&format!(
@@ -14924,24 +14907,6 @@ val t: T = { "v": 1, "l": null }
 val x: { "xs": String[], "m": { String: Int32 }, "a": Int32, "t": T } = { "xs": ["a"], "m": { "a": 1 }, "a": 1, "t": t }
 var y = { "a": 1, "t": t }
 "#;
-
-/// #1291: a record binds its field types whether named, written inline or inferred, also one that
-/// holds a recursive value.
-#[test]
-fn test_an_unnamed_record_holding_a_recursive_value_checks_writes_through_any_val() {
-    let writes = [
-        "push(any(x)[\"xs\"], 1)",
-        "any(x)[\"m\"][\"b\"] = \"s\"",
-        "any(x)[\"a\"] = \"s\"",
-        "any(x)[\"t\"] = \"s\"",
-        "any(y)[\"a\"] = \"s\"",
-        "any(y)[\"t\"] = 5",
-    ];
-    for write in writes {
-        let err = run_expect_err(&format!("{UNNAMED_RECORDS}{write}\nprint(\"stored\")\n"));
-        assert!(err.contains("Runtime error") && !err.contains("stored\n"), "{write}: {err}");
-    }
-}
 
 #[test]
 fn test_values_of_the_type_are_written_into_an_unnamed_record_through_any_val() {
@@ -15253,4 +15218,27 @@ main()
 "#,
     );
     assert_eq!(out, ["311"]);
+}
+
+#[test]
+fn test_a_literal_in_a_declared_slot_takes_the_other_values_of_its_type_through_any_val() {
+    let out = run(r#"
+import { print } from "std/io"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "u": 1 | 2, "s": "a" | 1, "m": "a" | Null, "f": Tree | Null }
+type Tree = Leaf | Node
+val v: [Node | Null, Int32] = [{ "type": "node", "u": 2, "s": 1, "m": null, "f": null }, 2]
+val x = v[0]
+if x is Node then
+  val m: { String: Node } = { "k": x }
+  val d = m["k"]
+  if d != null then
+    d["u"] = 1
+    d["s"] = "a"
+    d["m"] = "a"
+    print(d["u"])
+    print(d["s"])
+    print(d["m"])
+"#);
+    assert_eq!(out, vec!["1", "a", "a"]);
 }

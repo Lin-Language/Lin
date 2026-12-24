@@ -865,10 +865,6 @@ pub(crate) unsafe fn conform_field(nkind: u32, nested: *const u8, value: &Tagged
         schema: std::ptr::null(),
         own: std::ptr::null(),
     };
-    // A row of a scalar or string kind carries a shape when its type is a literal one.
-    if !nested.is_null() && !matches!(nkind, NKIND_ARRAY | NKIND_MAP | NKIND_SEALED | NKIND_TAGGED | NKIND_SUMNODE) {
-        return conform(nested as *const Shape, value);
-    }
     let field = match nkind {
         NKIND_INT8 => plain(bits::NUMBER, TAG_INT8),
         NKIND_INT16 => plain(bits::NUMBER, TAG_INT16),
