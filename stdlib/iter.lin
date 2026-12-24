@@ -256,6 +256,45 @@ export val findMap = <T, U>(arr: T[] | Iterator | Stream, f: (T, Int32) => U | N
 export val findMap = <T, U>(arr: Stream<T>, f: (T, Int32) => U | Null): U | Null | Error =>
   lin_stream_find(lin_stream_map(arr, f), x => x != null)
 
+// Map each item with a function that can fail, stopping at the first `Error`.
+// Build the error with `error("...")`.
+// @param arr  an Array, Iterator, or Stream of `T`.
+// @param f    `(item, index?) => U | Error`; `f` is not called again after returning an `Error`.
+// @returns a `U[]` of every result, or the first `Error`: `f`'s, or over a Stream a read fault.
+// @example [1, 2, 3].tryMap(x => x * 2)   // [2, 4, 6]
+// @example [1, 2, 3].tryMap(x => if x > 2 then error("too big: ${x}") else x)   // { "type": "error", "message": "too big: 3" }
+export val tryMap = <T, U>(arr: T[] | Iterator | Stream, f: (T, Int32) => U | Error): U[] | Error =>
+  val result: U[] = []
+  var failure: Error | Null = null
+  arr.while((item, idx) =>
+    val r = f(item, idx)
+    if r is Error then
+      failure = r
+      return false
+
+    push(result, r)
+    return true
+  )
+  return failure ?? result
+
+// Over a stream the items are pulled only as far as the first `Error`.
+// @param arr  a Stream of `T`.
+// @param f    `(item, index?) => U | Error`; `f` is not called again after returning an `Error`.
+// @returns a `U[]` of every result, or the first `Error`: `f`'s, or a read fault.
+export val tryMap = <T, U>(arr: Stream<T>, f: (T, Int32) => U | Error): U[] | Error =>
+  val result: U[] = []
+  val failure = lin_stream_find(lin_stream_map(arr, f), r =>
+    if r is Error then
+      return true
+
+    push(result, r)
+    return false
+  )
+  if failure is Error then
+    return failure
+
+  return result
+
 // Map each item to an inner array and concatenate all the results into one array.
 // @param arr  an Array, Iterator, or Stream of `T`.
 // @param f    `(item, index?) => U[]`; the trailing 0-based `Int32` index is optional.

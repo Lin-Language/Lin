@@ -35,7 +35,7 @@ fn without_stream(ty: &Type) -> Type {
 impl Checker {
     fn std_iter_export(&self, local_name: &str) -> Option<&str> {
         let (module, export) = self.import_origins.get(local_name)?;
-        let lazy = super::call::is_std_iter_stream_combinator(export) || export == "findMap";
+        let lazy = super::call::is_std_iter_stream_combinator(export) || matches!(export.as_str(), "findMap" | "tryMap");
         (module == "std/iter" && lazy && !self.lenient_json).then_some(export.as_str())
     }
 

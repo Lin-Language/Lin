@@ -13001,3 +13001,57 @@ range(0, {n}).for(i => once())
         );
     }
 }
+
+const TRY_MAP_SRC: &str = r#"import { print } from "std/io"
+import { tryMap, range, map, for, take, count } from "std/iter"
+import { contains } from "std/array"
+type R = { "n": Int32, "s": String }
+val boom = (s: String): Error => { "type": "error", "message": "bad ${s}" }
+val run = (stop: Int32): Null =>
+  val xs = range(0, 6).map(n => "s${n}")
+  val rs = range(0, 6).map((n): R => { "n": n, "s": "r${n}" })
+  val a = xs.tryMap((x, i) => if i == stop then boom(x) else "${x}!")
+  val b = rs.tryMap(r => if r["n"] == stop then boom(r["s"]) else r)
+  val c = range(0, 6).tryMap(n => if n == stop then boom("${n}") else { "n": n, "s": "i${n}" })
+  val d = count(0).take(6).tryMap(n => if n == stop then boom("${n}") else "c${n}")
+  val e = [rs.contains({ "n": stop, "s": "r${stop}" }), xs.contains("s${stop}")]
+range(0, {N}).for(i =>
+  run(3)
+  run(0)
+  run(9)
+)
+print("done")
+"#;
+
+#[test]
+fn test_try_map_releases_what_it_collected_before_an_error() {
+    let src = |n: u32| TRY_MAP_SRC.replace("{N}", &n.to_string());
+    if let Some(out) = run_asan_case(&src(3), true, true) {
+        assert_eq!(out, vec!["done"]);
+    }
+    assert_no_per_call_leak(src, "try_map");
+}
+
+#[test]
+fn test_fault_in_a_try_map_callback_releases_everything() {
+    assert_no_per_call_leak(
+        |n| {
+            r#"import { print } from "std/io"
+import { tryMap, range, map, for } from "std/iter"
+import { async, await } from "std/async"
+val run = (): Int32 =>
+  val xs = range(0, 5).map(i => "s${i}")
+  val r = xs.tryMap((x, i) => if i == 3 then "${xs[9]}" else "${x}!")
+  print(r)
+  return 0
+range(0, {N}).for(i =>
+  val r = await(async(() => run()))
+  return if !(r is Error) then print("no fault")
+)
+print("done")
+"#
+            .replace("{N}", &n.to_string())
+        },
+        "try_map_fault",
+    );
+}

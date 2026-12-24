@@ -155,6 +155,23 @@ Find the index of the first element equal to `target` (deep `==`), scanning left
 [1, 2, 1, 2].indexOf(1, -1)  // -1   (search starts at index 3)
 ```
 
+#### `contains`
+
+```lin
+val contains = <T>(arr: T[], value: T): Boolean
+```
+
+Test whether any element is equal to `value` (deep `==`), stopping at the first match.
+- **`arr`** — the array to search.
+- **`value`** — the value to look for; must be assignable to the element type `T`.
+- **Returns** `true` if `arr` holds `value`, otherwise `false`.
+
+**Example:**
+
+```lin
+[1, 2, 3].contains(2)   // true
+```
+
 #### `reverse`
 
 ```lin

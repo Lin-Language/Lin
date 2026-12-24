@@ -267,8 +267,9 @@ Say what the loop produces, and reach for `for` with a `var` or a `push` only wh
 | Situation | Write |
 |---|---|
 | Transform, keep some, or give several per item | `map`, `filter`, `flatMap` |
+| Transform with a step that can fail | `tryMap` → `U[] \| Error` |
 | One value out of many | `reduce`; `sum`, `minBy`, `maxBy`, `countBy` where they fit |
-| Is there one? Are they all? Is `x` in the list? | `some`, `every`, `xs.some(y => y == x)` |
+| Is there one? Are they all? Is `x` in the list? | `some`, `every`, `xs.contains(x)` |
 | First item that matches | `find` → `T \| Null` |
 | First result that isn't null (convert and search at once) | `findMap` → `U \| Null` |
 | Leading items | `take(n)`, `takeWhile(f)` |
@@ -278,24 +279,14 @@ Say what the loop produces, and reach for `for` with a `var` or a `push` only wh
 | Walk a map | `m.keys()`, `m.values()`, `m.entries()` |
 | An item that may be out of range, or the last one | `xs.at(i)` → `T \| Null`, `xs.at(-1)` |
 
-**Stopping early.** `return` in a callback ends that one step, not the loop and not the surrounding function. To stop at the first error, return it from `findMap`; `null` means carry on:
+**Stopping early.** `return` in a callback ends that one step, not the loop and not the surrounding function. For a list of results or the first error, use `tryMap`:
 
 ```lin
 val loadAll = (ids: Int32[]): Stop[] | Error =>
-  val loaded: Stop[] = []
-  val failure = ids.findMap(id =>
-    val stop = load(id)             // Stop | Error
-    if stop is Error then
-      return stop                   // stops the loop
-
-    loaded.push(stop)
-    return null
-  )
-
-  return failure ?? loaded
+  ids.tryMap(id => load(id))      // load: Stop | Error
 ```
 
-With nothing to collect it is one line: `ids.findMap(id => check(id))`, where `check` returns `Null | Error`. Don't keep a `var failure` beside a `for`: the loop would run on after the error.
+With nothing to collect use `findMap`, where `null` means carry on: `ids.findMap(id => check(id))`, with `check` returning `Null | Error`. Don't keep a `var failure` beside a `for`: the loop would run on after the error.
 
 **Get or create, and folding a path.** A map keeps the order its keys were added in, so don't keep a list next to it to remember the order. A named function can be the step of a `reduce`:
 
