@@ -26,7 +26,7 @@ pub fn resolve_type_spanned(
 }
 
 /// Most type nodes one expansion may unfold (COMPILER.md § Type size limit).
-pub(crate) const TYPE_SIZE_LIMIT: usize = 100_000;
+pub(crate) const TYPE_SIZE_LIMIT: usize = 1_000_000;
 
 pub(crate) const TYPE_TOO_LARGE: &str = "this type is too large to check: written out in full it has too many parts, \
 which happens when several types refer to each other";

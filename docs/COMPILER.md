@@ -136,9 +136,9 @@ The `Checker` is one `impl` split across a `checker/` module tree by concern: `c
 
 ### Type size limit
 
-A `Type` is a tree: every type a declaration names is written out inside it, except one already being written out, which stays `Named`. Types that all refer to each other are therefore copied once per path between them, and the tree grows exponentially with their number (#1252). `resolve::expand_named_body` counts the nodes of each expansion and fails past `TYPE_SIZE_LIMIT` (100,000), which the checker reports once and stops at.
+A `Type` is a tree: every type a declaration names is written out inside it, except one already being written out, which stays `Named`. Types that all refer to each other are therefore copied once per path between them, and the tree grows exponentially with their number (#1252). `resolve::expand_named_body` counts the nodes of each expansion and fails past `TYPE_SIZE_LIMIT` (1,000,000), which the checker reports once and stops at.
 
-The count depends only on the declarations, so the command line, the language server and every importer agree. The largest expansion among the repository's programs is under 500 nodes. Near the limit, checking takes seconds and hundreds of megabytes; seven types that each name the next two are past it.
+The count depends only on the declarations, so the command line, the language server and every importer agree. The limit is a safety net against using up the machine, not a bound on checking time: eight types that each name the next two are accepted (about 1.8 GB and half a minute to check), nine are refused (they would need over 6 GB). The largest expansion among the repository's programs is under 500 nodes.
 
 ### "Did you mean" diagnostics
 
