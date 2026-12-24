@@ -155,15 +155,24 @@ impl<'ctx> Codegen<'ctx> {
             i64_ty.into(), ptr_ty.into(), ptr_ty.into(), ptr_ty.into(),
         ];
         let global = self.module.add_global(self.context.struct_type(&fields, false), None, name);
-        let members = match ty {
+        // The union a name stands for, where the type is that name alone.
+        let body = match ty {
+            Type::Named(name) => Type::alias_body(name).filter(|body| matches!(body, Type::Union(_))),
+            _ => None,
+        };
+        let members = match body.as_ref().unwrap_or(ty) {
             Type::Union(members) => members.as_slice(),
             single => std::slice::from_ref(single),
         };
         let mut records = members.iter().filter(|m| **m != Type::Null);
         let own = match (records.next(), records.next()) {
-            (Some(Type::Named(n)), None) => Type::alias_body(n)
-                .and_then(|body| Self::sealed_fields(&body).cloned())
-                .map_or(null, |fields| self.sealed_named_descriptor(&fields)),
+            // The body a name stands for holds its record written out.
+            (Some(record), None) => match record {
+                Type::Named(n) => Type::alias_body(n),
+                written => Some(written.clone()),
+            }
+            .and_then(|record| Self::sealed_fields(&record).cloned())
+            .map_or(null, |fields| self.sealed_named_descriptor(&fields)),
             _ => null,
         };
         let schema = self.shape_schema(ty);

@@ -645,6 +645,8 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
             return Ok(None);
         }
     }
+    // First, so that an element made a record here is not a change that copies the list.
+    settle_records(element_shape, arr);
     let mut changes = Vec::new();
     for i in 0..len {
         let value = element(arr, i);
@@ -658,7 +660,6 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
     // A packed buffer where a tagged list is expected could not take the other values the type
     // allows, so it is copied too.
     if tag == 0xFF && changes.is_empty() {
-        settle_records(element_shape, arr);
         set_list_shape(arr, shape);
         stamp_elements(element_shape, shape, arr);
         return Ok(None);
@@ -674,18 +675,24 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
         let value = value.take();
         crate::array::lin_array_push_tagged(copy, &value as *const TaggedVal as *const u8);
     }
-    settle_records(element_shape, copy);
     set_list_shape(copy, shape);
     stamp_elements(element_shape, shape, copy);
     Ok(Some(owned))
 }
 
-/// In a list of a recursive record, make each map that only the list holds, with exactly the record's
+/// In a list of a recursive or an optional record, make each map that only the list holds, with exactly the record's
 /// fields, that record. Typed code reads a record out of a map by copying it, so a write through the
 /// list would otherwise reach only the copy.
 unsafe fn settle_records(element: &Shape, arr: *mut LinArray) {
-    let desc = element.own;
-    if element.accepts & bits::RECURSIVE == 0 || desc.is_null() || (*arr).elem_tag != 0xFF || !may_repack(arr) {
+    // A record type written out inside its own body has no recursive shape, only the record's.
+    let desc = if element.accepts & bits::RECURSIVE != 0 {
+        element.own
+    } else if element.accepts == bits::NULL | bits::OBJECT && element.map.is_null() && element.schema.is_null() {
+        element.record
+    } else {
+        std::ptr::null()
+    };
+    if desc.is_null() || (*arr).elem_tag != 0xFF || !may_repack(arr) {
         return;
     }
     // A list reached again while its own elements are being made is left to the walk already on it.
