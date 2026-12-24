@@ -236,7 +236,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // logically (its join handle is taken) but its box is freed by the caller's scope, not here —
         // so at the pointer level it is read (Borrow); ret = the owned result (Own). CONFIDENT
         // (async_rt.rs:312).
-        Await => IntrinsicConv::new(vec![Borrow], Own),
+        Await | AwaitLast => IntrinsicConv::new(vec![Borrow], Own),
         // parallel(tasks) → lin_parallel(tasks): reads the (unboxed) task array, spawning thunks /
         // awaiting promises and DEEP-COPYING each result into a FRESH result array — the source array
         // and its elements are borrowed (never consumed). ret = fresh +1 array (Own). CONFIDENT
