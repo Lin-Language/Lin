@@ -196,8 +196,9 @@ impl Checker {
         (r, end)
     }
 
-    /// The facts after alternative paths meet: an index place is narrowed only if every path in `ends`
-    /// leaves it narrowed to the same type, whether that fact predates the paths or each made it.
+    /// The facts after alternative paths meet: a place is narrowed only if every path in `ends`
+    /// leaves it narrowed to the same type, whether that fact predates the paths or each made it. What
+    /// was left of a sum variable before them also holds where each path only narrows it further.
     pub(crate) fn join_facts(&mut self, before: Vec<IndexNarrow>, ends: &[Vec<IndexNarrow>]) {
         fn latest<'a>(facts: &'a [IndexNarrow], path: &PlacePath) -> Option<&'a IndexNarrow> {
             facts.iter().rev().find(|n| n.path == *path)
@@ -207,11 +208,24 @@ impl Checker {
             return;
         };
         let same = |c: &Checker, a: &Type, b: &Type| a == b || c.drop_resolved(a) == c.drop_resolved(b);
+        fn within(narrow: &Type, wide: &Type) -> bool {
+            match (narrow, wide) {
+                (Type::Union(ms), _) => ms.iter().all(|m| within(m, wide)),
+                (_, Type::Union(ms)) => ms.contains(narrow),
+                _ => narrow == wide,
+            }
+        }
         let mut joined: Vec<IndexNarrow> = Vec::with_capacity(before.len());
         for mut fact in before {
             if fact.dropped.is_none() {
                 let ends_with = ends.iter().map(|end| latest(end, &fact.path)).collect::<Vec<_>>();
                 let holds = ends_with.iter().all(|n| n.is_some_and(|n| n.dropped.is_none() && same(self, &n.ty, &fact.ty)));
+                let narrowed = matches!(fact.path, PlacePath::Root(_))
+                    && ends_with.iter().all(|n| n.is_some_and(|n| n.dropped.is_none() && within(&n.ty, &fact.ty)));
+                if narrowed && !holds && ends_with.windows(2).any(|w| w[0].zip(w[1]).is_some_and(|(a, b)| a.ty != b.ty)) {
+                    joined.push(fact);
+                    continue;
+                }
                 if holds {
                     fact.assigned |= ends_with.iter().flatten().any(|n| n.assigned);
                 } else {
@@ -224,7 +238,7 @@ impl Checker {
             joined.push(fact);
         }
         for fact in first {
-            if !matches!(fact.path, PlacePath::Index(..)) || fact.group.is_some() {
+            if fact.group.is_some() {
                 continue;
             }
             let Some(fact) = latest(first, &fact.path).filter(|n| n.dropped.is_none()) else { continue };

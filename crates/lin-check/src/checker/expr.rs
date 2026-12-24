@@ -127,6 +127,20 @@ fn place_path_of_expr(expr: &Expr) -> Option<PlacePath> {
     }
 }
 
+/// The read `object[key]` as the diagnostics compare them: a `PlacePath`, but with a number for a key
+/// too, which no narrowing follows.
+fn read_path(object: &Expr, key: &Expr) -> Option<PlacePath> {
+    let base = match object {
+        Expr::Index { object, key, .. } => read_path(object, key)?,
+        _ => place_path_of_expr(object)?,
+    };
+    let key = match key {
+        Expr::IntLit(n, ..) => IndexKey::StrLit(format!("#{n}")),
+        _ => index_key_of_expr(key)?,
+    };
+    Some(PlacePath::Index(Box::new(base), key))
+}
+
 /// True if `name` appears anywhere in `path` — as the root or as an identifier key. Reassigning
 /// such an identifier invalidates the narrowing (the path may denote a different slot/value).
 pub(crate) fn place_path_mentions(path: &PlacePath, name: &str) -> bool {
@@ -254,7 +268,7 @@ fn merge_side_into(acc: &mut Vec<NarrowTest>, incoming: Vec<NarrowTest>, side: S
                         } else if a == b {
                             Some(a.clone())
                         } else {
-                            None // disjoint — drop
+                            members_in_both(a, b)
                         };
                         *acc_slot = tighter;
                     }
@@ -266,6 +280,26 @@ fn merge_side_into(acc: &mut Vec<NarrowTest>, incoming: Vec<NarrowTest>, side: S
         }
         acc.push(new_fact);
     }
+}
+
+/// What `place` is where one of two conditions is known to hold but not which: the union of what `a`
+/// and `b` say of it on `side`, when both say something.
+fn either(place: &NarrowPlace, a: &[NarrowTest], b: &[NarrowTest], side: Side) -> Option<Type> {
+    let of = |facts: &[NarrowTest]| {
+        let fact = facts.iter().find(|f| f.place == *place && f.same_record.is_none())?;
+        match side {
+            Side::Then => fact.then_ty.clone(),
+            Side::Else => fact.else_ty.clone(),
+        }
+    };
+    Some(Type::flatten_union(vec![of(a)?, of(b)?]))
+}
+
+/// The union of the members `a` and `b` share, or `None` when they share none.
+fn members_in_both(a: &Type, b: &Type) -> Option<Type> {
+    let (Type::Union(a), Type::Union(b)) = (a, b) else { return None };
+    let shared: Vec<Type> = a.iter().filter(|m| b.contains(m)).cloned().collect();
+    (!shared.is_empty()).then(|| Type::flatten_union(shared))
 }
 
 /// A flow-narrowing derived from an `if`/`else` condition that is a type/null test on a simple
@@ -1977,6 +2011,9 @@ impl Checker {
             Expr::StringInterp(parts, span)           => self.infer_string_interp(parts, *span),
             Expr::Is { expr, pattern, span } => {
                 let typed_expr = self.infer_expr(expr)?;
+                if !is_null_pattern(pattern) {
+                    self.note_tested_place(expr);
+                }
                 // The pattern's bindings are scoped to this boolean expression: they are never
                 // readable afterwards, and must not leak into the enclosing scope (#245).
                 self.env.push_scope();
@@ -2193,6 +2230,11 @@ impl Checker {
             }
             Some((_, Some(cause))) => self.dropped_reads.push((span, cause)),
             None => {}
+        }
+        if let Some(place) = read_path(object, key) {
+            if self.tested_places.iter().any(|(tested, slot)| *tested == place && self.root_slot(tested) == Some(*slot)) {
+                self.reads_after_test.push(span);
+            }
         }
         // A sum-typed identifier narrowed to one variant by an `if` test keeps its whole-sum slot (reads
         // are not re-typed), so a declared field of that variant is read at the variant's field type.
@@ -3187,14 +3229,15 @@ impl Checker {
     /// `apply_narrowings_list(facts, entering_then=true)` applies `then_ty`; `false` applies `else_ty`.
     pub(crate) fn compound_condition_narrowings(&self, condition: &Expr) -> Vec<NarrowTest> {
         match condition {
-            // `A && B` — then_ty = intersect; else_ty = None.
+            // `A && B` — then_ty = intersect; else_ty = union.
             Expr::BinaryOp { left, op: BinOp::And, right, .. } => {
                 let mut facts_a = self.compound_condition_narrowings(left);
                 let facts_b = self.compound_condition_narrowings(right);
-                merge_side_into(&mut facts_a, facts_b, Side::Then);
-                // Null out the else side — De Morgan: ¬A ∨ ¬B, can't guarantee a single branch.
+                let else_a = facts_a.clone();
+                merge_side_into(&mut facts_a, facts_b.clone(), Side::Then);
+                // The else side is ¬A ∨ ¬B: a place is known there only when both say what it is.
                 for f in &mut facts_a {
-                    f.else_ty = None;
+                    f.else_ty = either(&f.place, &else_a, &facts_b, Side::Else);
                     f.proves.retain(|(_, then)| *then);
                     if matches!(f.same_record, Some((_, false))) {
                         f.same_record = None;
@@ -3202,14 +3245,14 @@ impl Checker {
                 }
                 facts_a
             }
-            // `A || B` — else_ty = intersect; then_ty = None.
+            // `A || B` — else_ty = intersect; then_ty = union.
             Expr::BinaryOp { left, op: BinOp::Or, right, .. } => {
                 let mut facts_a = self.compound_condition_narrowings(left);
                 let facts_b = self.compound_condition_narrowings(right);
-                merge_side_into(&mut facts_a, facts_b, Side::Else);
-                // Null out the then side — De Morgan.
+                let then_a = facts_a.clone();
+                merge_side_into(&mut facts_a, facts_b.clone(), Side::Else);
                 for f in &mut facts_a {
-                    f.then_ty = None;
+                    f.then_ty = either(&f.place, &then_a, &facts_b, Side::Then);
                     f.proves.retain(|(_, then)| !*then);
                     if matches!(f.same_record, Some((_, true))) {
                         f.same_record = None;
@@ -3260,11 +3303,33 @@ impl Checker {
         }
     }
 
+    fn root_slot(&self, path: &PlacePath) -> Option<usize> {
+        match path {
+            PlacePath::Root(name) => self.env.lookup(name).map(|info| info.slot),
+            PlacePath::Index(base, _) => self.root_slot(base),
+        }
+    }
+
+    /// Record that a type test read `expr`, where it is an index place.
+    fn note_tested_place(&mut self, expr: &Expr) {
+        if let Expr::Index { object, key, .. } = expr {
+            let Some(path) = read_path(object, key) else { return };
+            if let Some(slot) = self.root_slot(&path) {
+                self.tested_places.push((path, slot));
+            }
+        }
+    }
+
     /// The current static type of a narrowable place. For an identifier this is the binding's
-    /// declared/narrowed type; for an index path it is the type a read of that path would produce.
+    /// declared/narrowed type, or what earlier tests left of a sum, which the binding's type does
+    /// not carry; for an index path it is the type a read of that path would produce.
     fn narrow_place_type(&self, place: &NarrowPlace) -> Option<Type> {
         match place {
-            NarrowPlace::Ident(name) => Some(self.env.lookup(name)?.ty.clone()),
+            NarrowPlace::Ident(name) => {
+                let ty = &self.env.lookup(name)?.ty;
+                let hint = self.index_narrowings.iter().rev().find(|n| matches!(&n.path, PlacePath::Root(r) if r == name));
+                Some(hint.filter(|n| n.dropped.is_none()).map_or(ty, |n| &n.ty).clone())
+            }
             NarrowPlace::Index(path) => self.place_path_type(path),
         }
     }
@@ -4126,7 +4191,7 @@ impl Checker {
     /// is delegated to `without_variant`, which only subtracts an exactly-matching union member.
     pub(crate) fn arm_excluded_type(&self, arm: &MatchArm, scrutinee_ty: &Type) -> Option<Type> {
         let lin_parse::ast::MatchPattern::Is(pat) = &arm.pattern else { return None };
-        match pat {
+        let tested = match pat {
             lin_parse::ast::Pattern::Literal(e) if matches!(e.as_ref(), Expr::NullLit(_)) => {
                 Some(Type::Null)
             }
@@ -4139,7 +4204,8 @@ impl Checker {
             }
             lin_parse::ast::Pattern::Type(written, _) => resolve_type(written, &self.env).ok(),
             _ => None,
-        }
+        }?;
+        Some(self.member_spelled_otherwise(scrutinee_ty, &tested).unwrap_or(tested))
     }
 
     /// Check a `match` expression with the expected type pushed into each arm body.
@@ -4176,6 +4242,9 @@ impl Checker {
         };
         let mut typed_arms = Vec::new();
         let mut arm_types = Vec::new();
+        if arms.iter().any(|a| matches!(a.pattern, lin_parse::ast::MatchPattern::Is(_))) {
+            self.note_tested_place(scrutinee);
+        }
         let mut flow = self.begin_arms();
         let mut before = self.index_narrowings.clone();
         let mut ends = Vec::new();
@@ -4184,8 +4253,9 @@ impl Checker {
         // scrutinee narrowed to the complement (`union minus X`). Generalizes the old Null-only
         // narrowing to any `is` test, incl. the structural `Error` member. See
         // `complement_narrowing`.
+        let left = scrutinee_name.and_then(|name| self.narrow_place_type(&NarrowPlace::Ident(name.to_string())));
         for (i, arm) in arms.iter().enumerate() {
-            let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
+            let narrowed = self.complement_narrowing(left.as_ref().unwrap_or(&scrutinee_ty), arms, i);
             let not_null = self.scrutinee_past_null(scrutinee, arms, i);
             let (typed_arm, facts) = self.on_path(&before, |this| {
                 this.apply_null_narrowing(&not_null, false);
@@ -4254,13 +4324,17 @@ impl Checker {
         // Affine branch merge (streams brief §7): each arm starts from the consumed set AFTER the
         // scrutinee (the scrutinee runs once, before every arm); afterwards a Stream is consumed
         // if it was consumed in ANY arm (conservative). Mirrors `infer_if`.
+        if arms.iter().any(|a| matches!(a.pattern, lin_parse::ast::MatchPattern::Is(_))) {
+            self.note_tested_place(scrutinee);
+        }
         let mut flow = self.begin_arms();
         let mut before = self.index_narrowings.clone();
         let mut ends = Vec::new();
         // See `check_match`: narrow the scrutinee to the complement of every preceding guard-free
         // `is X` arm (the `X` cases are already handled) in arms reached after them.
+        let left = scrutinee_name.and_then(|name| self.narrow_place_type(&NarrowPlace::Ident(name.to_string())));
         for (i, arm) in arms.iter().enumerate() {
-            let narrowed = self.complement_narrowing(&scrutinee_ty, arms, i);
+            let narrowed = self.complement_narrowing(left.as_ref().unwrap_or(&scrutinee_ty), arms, i);
             let not_null = self.scrutinee_past_null(scrutinee, arms, i);
             let (typed_arm, facts) = self.on_path(&before, |this| {
                 this.apply_null_narrowing(&not_null, false);

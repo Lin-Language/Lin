@@ -311,6 +311,10 @@ pub struct Checker {
     pub(crate) last_branch_events: Vec<Option<String>>,
     /// Reads of an index place whose narrowing was dropped, with why. Used to explain a later error.
     pub(crate) dropped_reads: Vec<(Span, crate::checker::expr::DropCause)>,
+    /// Index places a type test has read, with the slot of the binding each is rooted at.
+    tested_places: Vec<(crate::checker::expr::PlacePath, usize)>,
+    /// Later reads of those places, which the test did not narrow. Used to explain a later error.
+    reads_after_test: Vec<Span>,
     /// The facts of every structural `is` test that kept its value as the same record.
     pub(crate) same_record_views: Vec<same_record::SameView>,
     /// Library functions (module, export) imported as plain bindings, by the slot they were bound to.
@@ -639,6 +643,8 @@ impl Checker {
             index_events: Vec::new(),
             last_branch_events: Vec::new(),
             dropped_reads: Vec::new(),
+            tested_places: Vec::new(),
+            reads_after_test: Vec::new(),
             same_record_views: Vec::new(),
             std_import_slots: std::collections::HashMap::new(),
             mocked_exports: std::collections::HashSet::new(),
@@ -755,6 +761,27 @@ impl Checker {
                 Some(h) => format!("{h}; {advice}"),
                 None => advice.to_string(),
             });
+        }
+    }
+
+    /// A type mismatch at a read of an index place that an earlier test looked at gets the way to make
+    /// the test count: the test narrowed what it read, not what a later read finds.
+    fn explain_reads_after_test(&mut self) {
+        for d in self.diagnostics.iter_mut() {
+            let within = |read: &Span| read.file_id == d.span.file_id && d.span.start <= read.start && read.end <= d.span.end;
+            if d.severity == lin_common::Severity::Error
+                && d.message.starts_with("Expected type")
+                && d.message.contains(" | ")
+                && d.notes.is_empty()
+                && self.reads_after_test.iter().any(within)
+            {
+                let advice = "testing a field, element or map read does not narrow a later read of it: \
+                              read it into a `val` before testing it, or use `match`";
+                d.help = Some(match d.help.take() {
+                    Some(h) => format!("{h}; {advice}"),
+                    None => advice.to_string(),
+                });
+            }
         }
     }
 
@@ -895,6 +922,7 @@ impl Checker {
         self.report_uninferred_handle_calls();
 
         self.explain_dropped_reads();
+        self.explain_reads_after_test();
         self.drop_follow_on_errors();
         self.add_type_name_help();
 
