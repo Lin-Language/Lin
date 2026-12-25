@@ -705,7 +705,7 @@ val _canonicalOffset = (s: String): OffsetDateTime | Null =>
   val mark = byteAt(s, at)
   var offset: Int64 = 0
   if mark == 90 then
-    if byteAt(s, at + 1) != -1 then return null
+    if byteAt(s, at + 1) != -1 then return null else null
   else
     if (mark != 43 && mark != 45) || byteAt(s, at + 3) != 58 || byteAt(s, at + 6) != -1 then
       return null
