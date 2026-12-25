@@ -76,3 +76,17 @@ pub fn restore_process_huge_pages() {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    /// `MI_OPTION_ALLOW_THP` is a bare index, which another mimalloc version would give to another
+    /// option. The test harness does not run `main`, so what the option did is still in place.
+    #[test]
+    fn the_option_index_is_still_allow_thp() {
+        if super::THP_DISABLED_AT_START.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+            return;
+        }
+        // SAFETY: reads a flag of this process.
+        assert_eq!(unsafe { libc::prctl(libc::PR_GET_THP_DISABLE, 0, 0, 0, 0) }, 1);
+    }
+}
