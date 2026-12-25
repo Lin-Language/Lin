@@ -161,6 +161,17 @@ pub unsafe fn alloc_tagged(tag: u8, payload: u64) -> *mut u8 {
 
 /// The address of the string in a boxed value, for appending to it in place; null when it holds
 /// something else.
+/// Whether a string argument is a box. A box's first word is its tag alone and a string's holds
+/// its reference count and length, so only an empty string with `TAG_STR` references reads alike.
+/// Its second word is its hash: 0, or with the ASCII state set above bit 47, which no pointer has.
+pub(crate) unsafe fn is_boxed_str(p: *const u8) -> bool {
+    let words = p as *const u64;
+    words.read_unaligned() == TAG_STR as u64 && {
+        let payload = words.add(1).read_unaligned();
+        payload != 0 && payload < 1 << 48
+    }
+}
+
 /// The list an argument is, or boxes. The first word of a box is its tag alone; that of a list
 /// holds its reference count and, above it, an element tag, which is never 0.
 pub(crate) unsafe fn list_arg(p: *const u8) -> *const crate::array::LinArray {

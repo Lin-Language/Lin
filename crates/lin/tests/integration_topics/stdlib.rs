@@ -5553,3 +5553,42 @@ range(0, 20).for(i =>
     }
     assert!(out[3].starts_with("ABC 414243 "), "{out:?}");
 }
+
+#[test]
+fn test_empty_string_arguments_of_runtime_functions_at_every_reference_count() {
+    let out = run(r#"import { print } from "std/io"
+import { exists } from "std/fs"
+import { compile, isMatch } from "std/regex"
+import { at } from "std/string"
+import { range, for } from "std/iter"
+import { push } from "std/array"
+
+val empty = "abc".at(99)
+val re = compile("^$")
+var held: String[] = []
+range(0, 20).for(i =>
+  push(held, empty)
+  if re is Error then print("bad") else print("${exists(empty)} ${isMatch(re, empty)}")
+)
+"#);
+    assert_eq!(out, vec!["false true"; 20]);
+}
+
+#[test]
+fn test_template_data_held_as_a_map_at_every_reference_count() {
+    let out = run(r#"import { print } from "std/io"
+import { renderWith } from "std/template"
+import { range, for } from "std/iter"
+import { push } from "std/array"
+
+type Box<T> = { "who": T, "extra": { "n": Int32 } }
+val mk = (): Box<String> => { "who": "x", "extra": { "n": 1 } }
+val data = mk()
+var held: Box<String>[] = []
+range(0, 40).for(i =>
+  push(held, data)
+  print("${renderWith("{{ who }}{{ extra.n }}", data)}")
+)
+"#);
+    assert_eq!(out, vec!["x1"; 40]);
+}

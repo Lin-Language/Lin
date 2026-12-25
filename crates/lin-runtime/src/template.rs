@@ -10,6 +10,20 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use crate::fs::{make_error_tagged, resolve_lin_str};
 
+/// Whether `data` is a box rather than a bare `LinMap`. A box's first word is its tag alone; a
+/// map's holds its reference count and length, so only an empty map with as many references as a
+/// tag reads alike. Its second word is its capacity and key kind: a box's is a null payload or a
+/// pointer, and no empty map has a capacity as large as one.
+unsafe fn is_boxed_data(data: *const u8) -> bool {
+    let words = data as *const u64;
+    let head = words.read_unaligned();
+    if ![TAG_MAP, TAG_STR, TAG_ARRAY, TAG_NULL, TAG_RECORD].iter().any(|&tag| head == u64::from(tag)) {
+        return false;
+    }
+    let second = words.add(1).read_unaligned();
+    head == u64::from(TAG_NULL) || second >= 1 << 16
+}
+
 /// Bridge a Lin data value to a `serde_json::Value` for use as a minijinja render
 /// context. `tagged_to_json` expects a `TaggedVal*`; the foreign `{}` arg may instead
 /// arrive as a bare `LinMap*` (the param does not force boxing in every code path),
@@ -21,8 +35,7 @@ unsafe fn data_to_context(data: *const u8) -> Value {
     if data.is_null() {
         return Value::from_object(BTreeMap::<Value, Value>::new());
     }
-    let tag = *data;
-    if tag == TAG_MAP || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_NULL || tag == TAG_RECORD {
+    if is_boxed_data(data) {
         context_value(data as *const TaggedVal, &mut shapes)
     } else {
         let tv = TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: data as u64 };
