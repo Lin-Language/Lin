@@ -1234,6 +1234,37 @@ fn kind_test_covers(target: &Type, decl: &dyn Fn(&str) -> Option<Type>, depth: u
     }
 }
 
+/// `e` typed `String`, when it reads a record field by a written name and every value the field can
+/// hold is a string: for a use that only compares it, the string itself does, with no box around it.
+pub(crate) fn as_string_read(e: &TypedExpr) -> Option<TypedExpr> {
+    // The checker widens a union of literals to `String` around the read.
+    let e = match e {
+        TypedExpr::Coerce { expr, to: Type::Str, .. } => expr.as_ref(),
+        _ => e,
+    };
+    let (TypedExpr::Index { object, result_type: Type::Union(values), .. }
+    | TypedExpr::FieldGet { object, result_type: Type::Union(values), .. }) = e
+    else {
+        return None;
+    };
+    if matches!(e, TypedExpr::Index { key, .. } if !matches!(key.as_ref(), TypedExpr::StringLit(..))) {
+        return None;
+    }
+    let is_record = |t: &Type| matches!(t, Type::Object { .. });
+    let of_records = match object.ty() {
+        Type::Union(members) => members.iter().all(is_record),
+        t => is_record(&t),
+    };
+    if !of_records || !values.iter().all(|v| matches!(v, Type::Str | Type::StrLit(_))) {
+        return None;
+    }
+    let mut read = e.clone();
+    if let TypedExpr::Index { result_type, .. } | TypedExpr::FieldGet { result_type, .. } = &mut read {
+        *result_type = Type::Str;
+    }
+    Some(read)
+}
+
 pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     // Attribute instructions emitted while lowering this expression to its source span (debug-only
     // metadata for DWARF line tables). Restore the enclosing span afterwards so instructions emitted
@@ -1683,6 +1714,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             }
             // The operand type drives equality/comparison dispatch (e.g. object/array
             // deep equality); it differs from result_type for comparisons (which yield Bool).
+            let (mut left_read, mut right_read) = (None, None);
+            if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                (left_read, right_read) = (as_string_read(left), as_string_read(right));
+            }
+            let left = left_read.as_ref().unwrap_or(left);
+            let right = right_read.as_ref().unwrap_or(right);
             let left_ty = left.ty();
             let right_ty = right.ty();
             let mut lhs = lower_expr(left, builder, ctx);
