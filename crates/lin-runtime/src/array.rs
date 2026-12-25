@@ -2733,7 +2733,7 @@ unsafe fn reverse_unshared(out: *mut LinArray) {
 }
 
 /// `_pad3[2]` of a list view: read-only, and dropped by releasing the list it views.
-const LIST_VIEW: u8 = 2;
+pub(crate) const LIST_VIEW: u8 = 2;
 
 /// A list header the caller provides, followed by the list whose elements it reads.
 #[repr(C)]

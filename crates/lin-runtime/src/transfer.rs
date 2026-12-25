@@ -287,16 +287,38 @@ unsafe fn clone_sealed_ptr_array<const LOCAL: bool>(src: *const LinArray) -> *mu
     let named = (*src).elem_named_desc;
     let dst = crate::array::lin_sealed_ptr_array_alloc_with(len.max(4), named, (*src).elem_desc);
     let slots = (*src).data as *const *mut u8;
+    let flat = (*src).elem_desc.is_null();
     for i in 0..len as usize {
         let sptr = *slots.add(i);
         if sptr.is_null() {
             continue; // null slots don't occur in valid 0xFD arrays; skip to preserve length
+        }
+        if flat {
+            crate::array::lin_sealed_ptr_array_push_owned(dst, copy_flat_record(sptr));
+            continue;
         }
         let cloned = clone_sealed::<LOCAL>(sptr);             // rc=1 from alloc
         crate::array::lin_sealed_ptr_array_push(dst, cloned); // retains → rc=2
         crate::sealed::lin_sealed_release_self(cloned);        // release our ref → rc=1
     }
     dst
+}
+
+/// A writable copy, with a count of 1, of a record that has no heap field: its whole block, without
+/// the zeroing and the slot walk of [`copy_sealed`].
+#[inline(always)]
+unsafe fn copy_flat_record(src: *const u8) -> *mut u8 {
+    let size = crate::sealed::header_size(src);
+    let layout = std::alloc::Layout::from_size_align_unchecked(size, 8);
+    let fresh = crate::alloc_object(layout);
+    if fresh.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    std::ptr::copy_nonoverlapping(src, fresh, size);
+    *(fresh as *mut u32) = 1;
+    // The size word of the source may carry the flags of a read-only or shared copy.
+    *(fresh as *mut u32).add(1) = size as u32;
+    fresh
 }
 
 /// Deep-copy a `LinArray`, flat, tagged, or sealed-packed. Flat scalar arrays copy their raw buffer;
@@ -829,6 +851,35 @@ unsafe fn hold_map(m: *const crate::map::LinMap, pending: &mut Vec<Held>) -> boo
         ok = ok && (!string_keys || hold_string(key as *const LinString)) && hold_value(&v, pending);
     });
     ok
+}
+
+/// Whether copying the env of `thunk` only reads what it captures and cannot fail, so that the copy
+/// may be made by the thread that runs the thunk while the spawning thread waits: every capture is a
+/// scalar, a string, or a list of numbers or of records without heap fields.
+pub(crate) unsafe fn copy_only_reads(thunk: *const u8) -> bool {
+    let env = *(thunk.add(16) as *const *const u8);
+    let desc = *(thunk.add(40) as *const *const u8);
+    if !env_is_transferable(env, desc) {
+        return false;
+    }
+    if env.is_null() || desc.is_null() {
+        return true;
+    }
+    let kinds = desc.add(std::mem::size_of::<u32>());
+    (0..capture_count(desc)).all(|i| {
+        let word = *(env.add(8 + i * 8) as *const *const u8);
+        match *kinds.add(i) {
+            CAP_NONE | CAP_STR => true,
+            CAP_ARRAY => {
+                let a = word as *const LinArray;
+                a.is_null()
+                    || crate::array::elements_are_flat_records(a)
+                    || ((*a)._pad3[2] != crate::array::LIST_VIEW
+                        && !matches!((*a).elem_tag, 0xFF | crate::array::SEALED_ARRAY_TAG | crate::array::SEALED_PTR_ARRAY_TAG))
+            }
+            _ => false,
+        }
+    })
 }
 
 /// The env a thread gets to run the thunk whose env is `env_ptr`, or `None` when it cannot be
