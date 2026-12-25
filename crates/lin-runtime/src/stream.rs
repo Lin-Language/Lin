@@ -1654,16 +1654,23 @@ enum Codec {
     DfDec(Inflate),
 }
 
-/// A raw DEFLATE decoder writing into `sink`, which holds the input to ending with its final block.
+/// A raw DEFLATE decoder, which holds the input to ending with its final block. It writes into
+/// `buffer`, initialised once and used again for every chunk: `decompress_vec` would zero its spare
+/// capacity on every call.
 struct Inflate {
     engine: Decompress,
-    sink: Vec<u8>,
+    buffer: Vec<u8>,
+    filled: usize,
     ended: bool,
 }
 
+/// The output buffer's first size, and the largest one kept for the next chunk.
+const OUTPUT_BUFFER: usize = 32 * 1024;
+const OUTPUT_KEPT: usize = 4 * 1024 * 1024;
+
 impl Inflate {
     fn new() -> Self {
-        Inflate { engine: Decompress::new(false), sink: Vec::new(), ended: false }
+        Inflate { engine: Decompress::new(false), buffer: Vec::new(), filled: 0, ended: false }
     }
 
     fn write_all(&mut self, mut input: &[u8]) -> std::io::Result<()> {
@@ -1675,17 +1682,20 @@ impl Inflate {
                     _ => Err(invalid("trailing bytes after the end of the deflate stream")),
                 };
             }
-            self.sink.reserve(32 * 1024);
+            if self.filled == self.buffer.len() {
+                self.buffer.resize((self.buffer.len() * 2).max(OUTPUT_BUFFER), 0);
+            }
             let (read, written) = (self.engine.total_in(), self.engine.total_out());
             let status = self
                 .engine
-                .decompress_vec(input, &mut self.sink, FlushDecompress::None)
+                .decompress(input, &mut self.buffer[self.filled..], FlushDecompress::None)
                 .map_err(|_| invalid("corrupt deflate stream"))?;
+            self.filled += (self.engine.total_out() - written) as usize;
             input = &input[(self.engine.total_in() - read) as usize..];
             self.ended = status == Status::StreamEnd;
             // A full sink may have left output behind in the engine.
             let stalled = self.engine.total_in() == read && self.engine.total_out() == written;
-            if !self.ended && (stalled || (input.is_empty() && self.sink.len() < self.sink.capacity())) {
+            if !self.ended && (stalled || (input.is_empty() && self.filled < self.buffer.len())) {
                 return Ok(());
             }
         }
@@ -1718,14 +1728,32 @@ impl Codec {
             Codec::DfDec(w) => w.try_finish(),
         }
     }
-    /// Drain (take) the bytes accumulated in the engine's sink so far.
-    fn take_sink(&mut self) -> Vec<u8> {
+    /// The bytes produced since the last [`Self::clear_output`].
+    fn output(&self) -> &[u8] {
         match self {
-            Codec::GzEnc(w) => std::mem::take(w.get_mut()),
-            Codec::GzDec(w) => std::mem::take(w.get_mut()),
-            Codec::DfEnc(w) => std::mem::take(w.get_mut()),
-            Codec::DfDec(w) => std::mem::take(&mut w.sink),
+            Codec::GzEnc(w) => w.get_ref(),
+            Codec::GzDec(w) => w.get_ref(),
+            Codec::DfEnc(w) => w.get_ref(),
+            Codec::DfDec(w) => &w.buffer[..w.filled],
         }
+    }
+
+    /// Empty the output, keeping its storage for the next chunk unless an unusually large one grew it.
+    fn clear_output(&mut self) {
+        let sink = match self {
+            Codec::GzEnc(w) => w.get_mut(),
+            Codec::GzDec(w) => w.get_mut(),
+            Codec::DfEnc(w) => w.get_mut(),
+            Codec::DfDec(w) => {
+                w.filled = 0;
+                if w.buffer.len() > OUTPUT_KEPT {
+                    w.buffer = Vec::new();
+                }
+                return;
+            }
+        };
+        sink.clear();
+        sink.shrink_to(OUTPUT_KEPT);
     }
 }
 
@@ -1762,13 +1790,15 @@ impl StreamSource for CodecSource {
             // At upstream EOF, finish the codec once and emit the flushed tail.
             if self.upstream_done {
                 let fin = self.codec.finish();
-                let tail = self.codec.take_sink();
                 self.finished = true;
                 if let Err(e) = fin {
                     return TaggedOutcome::Err(e.to_string());
                 }
+                let tail = self.codec.output();
                 if !tail.is_empty() {
-                    return TaggedOutcome::Item(bytes_to_u8_array(&tail));
+                    let item = bytes_to_u8_array(tail);
+                    self.codec.clear_output();
+                    return TaggedOutcome::Item(item);
                 }
                 return TaggedOutcome::Eof;
             }
@@ -1787,9 +1817,11 @@ impl StreamSource for CodecSource {
                         self.finished = true;
                         return TaggedOutcome::Err(e.to_string());
                     }
-                    let out = self.codec.take_sink();
+                    let out = self.codec.output();
                     if !out.is_empty() {
-                        return TaggedOutcome::Item(bytes_to_u8_array(&out));
+                        let item = bytes_to_u8_array(out);
+                        self.codec.clear_output();
+                        return TaggedOutcome::Item(item);
                     }
                     // Produced nothing this chunk (codec buffering) — pull the next.
                 }
@@ -5353,6 +5385,98 @@ mod tests {
             assert!(saw_err, "gunzip of garbage surfaces an in-band Err");
             crate::tagged::lin_tagged_release(gunzip_stream);
             assert_eq!(cc.load(Ordering::SeqCst), 1, "errored codec still closed upstream once");
+        }
+    }
+
+    type Decoder = fn(*const u8) -> *mut u8;
+    const GUNZIP: Decoder = |s| unsafe { lin_stream_gunzip(s) };
+    const INFLATE: Decoder = |s| unsafe { lin_stream_inflate(s) };
+
+    /// Every byte a decoder yields for `chunks`, or the error it ends in.
+    unsafe fn decoded(chunks: Vec<Vec<u8>>, decoder: Decoder) -> Result<Vec<u8>, String> {
+        let src = make(chunks, Arc::new(AtomicUsize::new(0)), None);
+        let stream = decoder(src as *const u8);
+        crate::tagged::lin_tagged_release(src);
+        let mut out = Vec::new();
+        let result = loop {
+            match pull_tagged(unwrap_stream(stream)) {
+                TaggedOutcome::Err(m) => break Err(m),
+                TaggedOutcome::Eof => break Ok(out),
+                TaggedOutcome::Item(item) => {
+                    append_u8_array_to(&mut out, item);
+                    crate::tagged::lin_tagged_release(item);
+                }
+            }
+        };
+        crate::tagged::lin_tagged_release(stream);
+        result
+    }
+
+    fn gzipped(data: &[u8]) -> Vec<u8> {
+        let mut w = GzEncoder::new(Vec::new(), Compression::new(COMPRESSION_LEVEL));
+        w.write_all(data).unwrap();
+        w.finish().unwrap()
+    }
+
+    fn deflated(data: &[u8]) -> Vec<u8> {
+        let mut w = DeflateEncoder::new(Vec::new(), Compression::new(COMPRESSION_LEVEL));
+        w.write_all(data).unwrap();
+        w.finish().unwrap()
+    }
+
+    /// Text that compresses well, and then bytes that do not.
+    fn mixed_data() -> Vec<u8> {
+        let mut data: Vec<u8> = b"stop_id,arrival_time\n".repeat(40_000);
+        let mut x = 1u32;
+        data.extend((0..200_000).map(|_| {
+            x = x.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (x >> 16) as u8
+        }));
+        data
+    }
+
+    #[test]
+    fn decoders_return_the_input_whatever_the_chunk_size() {
+        let data = mixed_data();
+        let members = [gzipped(&data[..1000]), gzipped(&data[1000..900_000]), gzipped(&data[900_000..])].concat();
+        let raw = deflated(&data);
+        for size in [7, 4096, 65_536, members.len()] {
+            let split = |bytes: &[u8]| bytes.chunks(size).map(<[u8]>::to_vec).collect::<Vec<_>>();
+            unsafe {
+                assert!(decoded(split(&members), GUNZIP) == Ok(data.clone()), "multi-member gzip, {size}");
+                assert!(decoded(split(&raw), INFLATE) == Ok(data.clone()), "deflate, {size}");
+            }
+        }
+    }
+
+    #[test]
+    fn truncated_input_is_an_error() {
+        let data = mixed_data();
+        for (encoded, decoder) in [
+            (gzipped(&data), GUNZIP),
+            (deflated(&data), INFLATE),
+        ] {
+            for keep in [1, encoded.len() / 2, encoded.len() - 1] {
+                unsafe {
+                    assert!(decoded(vec![encoded[..keep].to_vec()], decoder).is_err(), "{keep}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_expansion_is_decoded_and_its_buffer_is_not_kept() {
+        let data = vec![0u8; 32 << 20];
+        let raw = deflated(&data);
+        let mut codec = Codec::DfDec(Inflate::new());
+        codec.feed(&raw).unwrap();
+        codec.finish().unwrap();
+        assert!(codec.output() == data.as_slice());
+        codec.clear_output();
+        let Codec::DfDec(inflate) = &codec else { unreachable!() };
+        assert_eq!(inflate.buffer.capacity(), 0);
+        unsafe {
+            assert!(decoded(vec![raw], INFLATE) == Ok(data));
         }
     }
 
