@@ -24,14 +24,14 @@ use crate::array::{LinArray, lin_array_alloc};
 
 /// Deep-copy a `LinString`. Immortal (interned literal) strings are shared as-is — they are
 /// never mutated or freed, so concurrent reads of their bytes/refcount are race-free.
-unsafe fn clone_string(s: *const LinString) -> *mut LinString {
+unsafe fn clone_string<const LOCAL: bool>(s: *const LinString) -> *mut LinString {
     if s.is_null() {
         return std::ptr::null_mut();
     }
     if crate::string::rc_is_frozen(crate::string::rc_peek(&(*s).refcount)) {
         return s as *mut LinString;
     }
-    if cloning() {
+    if LOCAL {
         crate::string::lin_string_inc_ref(s as *mut LinString);
         return s as *mut LinString;
     }
@@ -58,39 +58,39 @@ unsafe fn clone_string(s: *const LinString) -> *mut LinString {
 /// Every other tag keeps its tag with a deep-cloned payload via `transfer_payload` (scalars
 /// verbatim; string/array/map deep-copy; Shared/TarEntry retained). Used by `clone_map`,
 /// `clone_array`, and the CAP_OBJECT env clone so they share one correct implementation.
-pub(crate) unsafe fn transfer_clone_value(src: &TaggedVal) -> TaggedVal {
+pub(crate) unsafe fn transfer_clone_value<const LOCAL: bool>(src: &TaggedVal) -> TaggedVal {
     use crate::tagged::{TAG_MAP, TAG_RECORD, TAG_SUMNODE};
     if src.tag == TAG_RECORD {
         // Deep-copy the sealed struct directly via clone_sealed (descriptor-walk, no intermediate LinMap).
         // The clone is a fresh TAG_RECORD owned by the worker thread — no aliasing with the source.
-        let cloned = clone_sealed(src.payload as *const u8);
+        let cloned = clone_sealed::<LOCAL>(src.payload as *const u8);
         TaggedVal { tag: TAG_RECORD, _pad: [0; 7], payload: cloned as u64 }
     } else if src.tag == TAG_SUMNODE {
         // KEEP-PACKED-THROUGH-RECORD-FIELDS thread-transfer: a kept-packed `*SumNode` value MUST
         // NOT cross the thread boundary by pointer (it would alias → cross-thread double-free).
         // Materialise it to a fresh +1 LinMap, deep-clone that, and transfer as a uniform TAG_MAP.
         let map = crate::sumnode::lin_sumnode_materialize(src.payload as *mut u8);
-        let cloned = clone_map(map as *const crate::map::LinMap);
+        let cloned = clone_map::<LOCAL>(map as *const crate::map::LinMap);
         if !map.is_null() { crate::map::lin_map_release(map as *mut crate::map::LinMap); }
         TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: cloned as u64 }
     } else {
-        let payload = transfer_payload(src.tag, src.payload);
+        let payload = transfer_payload::<LOCAL>(src.tag, src.payload);
         TaggedVal { tag: src.tag, _pad: [0; 7], payload }
     }
 }
 
-unsafe fn clone_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
+unsafe fn clone_map<const LOCAL: bool>(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) && !cloning() {
+    if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) && !LOCAL {
         return src as *mut crate::map::LinMap;
     }
-    once_on_path(src as usize, || copy_map(src))
+    once_on_path(src as usize, || copy_map::<LOCAL>(src))
 }
 
 #[inline(always)]
-unsafe fn copy_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
+unsafe fn copy_map<const LOCAL: bool>(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
     let dst = crate::map::lin_map_alloc(
         (*src).len,
         (*src).key_kind | if (*src).key_unsigned() { crate::map::KEY_FLAG_UNSIGNED } else { 0 },
@@ -112,7 +112,7 @@ unsafe fn copy_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
             let Some(vsrc) = found else {
                 continue; // key vanished — defensive, should not happen
             };
-            let v = transfer_clone_value(&vsrc);
+            let v = transfer_clone_value::<LOCAL>(&vsrc);
             // Insert into the destination map. For String maps, deep-clone the key; for Int maps
             // the key is a scalar (no RC).
             if is_int {
@@ -120,7 +120,7 @@ unsafe fn copy_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
                 crate::tagged::release_tagged_payload_pub(&v);
             } else {
                 // Deep-clone the string key.
-                let key = clone_string(key_bits as *mut crate::string::LinString);
+                let key = clone_string::<LOCAL>(key_bits as *mut crate::string::LinString);
                 // lin_map_set retains the key (first insert) and retains the value payload.
                 crate::map::map_store(dst, key, &v);
                 crate::string::lin_string_release(key);
@@ -138,14 +138,14 @@ unsafe fn copy_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
 /// Deep-copy a `*SumNode` for cross-thread transfer. Allocates a fresh SumNode of the same total
 /// size (read from header offset 4) and descriptor, byte-copies the header+payload, then recursively
 /// deep-clones any heap fields listed in the variant's SumDesc entry. The fresh node has refcount 1.
-pub(crate) unsafe fn clone_sumnode(src: *mut u8) -> *mut u8 {
+pub(crate) unsafe fn clone_sumnode<const LOCAL: bool>(src: *mut u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    once_on_path(src as usize, || copy_sumnode(src))
+    once_on_path(src as usize, || copy_sumnode::<LOCAL>(src))
 }
 
-unsafe fn copy_sumnode(src: *mut u8) -> *mut u8 {
+unsafe fn copy_sumnode<const LOCAL: bool>(src: *mut u8) -> *mut u8 {
     // Header: [u32 rc | u32 size | u64 desc_ptr | u32 tag | u32 pad | payload...]
     let size = crate::sealed::header_size(src);
     let desc = *((src.add(8)) as *const *const u8); // SumDesc ptr @ 8
@@ -165,14 +165,14 @@ unsafe fn copy_sumnode(src: *mut u8) -> *mut u8 {
         use crate::sumnode::VariantSlot;
         let (p, f): (*mut *mut u8, unsafe fn(*mut u8) -> *mut u8) = match slot {
             VariantSlot::Tagged(tv) => {
-                *tv = transfer_clone_value(&*tv);
+                *tv = transfer_clone_value::<LOCAL>(&*tv);
                 return;
             }
-            VariantSlot::Str(p) => (p, |x| clone_string(x as *const LinString) as *mut u8),
-            VariantSlot::Array(p) => (p, |x| clone_array(x as *const LinArray) as *mut u8),
-            VariantSlot::Sealed(p) => (p, |x| clone_sealed(x as *const u8)),
-            VariantSlot::Child(p) => (p, |x| clone_sumnode(x)),
-            VariantSlot::Map(p) => (p, |x| clone_map(x as *const crate::map::LinMap) as *mut u8),
+            VariantSlot::Str(p) => (p, |x| clone_string::<LOCAL>(x as *const LinString) as *mut u8),
+            VariantSlot::Array(p) => (p, |x| clone_array::<LOCAL>(x as *const LinArray) as *mut u8),
+            VariantSlot::Sealed(p) => (p, |x| clone_sealed::<LOCAL>(x as *const u8)),
+            VariantSlot::Child(p) => (p, |x| clone_sumnode::<LOCAL>(x)),
+            VariantSlot::Map(p) => (p, |x| clone_map::<LOCAL>(x as *const crate::map::LinMap) as *mut u8),
         };
         if !(*p).is_null() {
             *p = f(*p);
@@ -188,15 +188,15 @@ unsafe fn copy_sumnode(src: *mut u8) -> *mut u8 {
 /// would otherwise leave a heap slot ALIASING the source's payload (a cross-thread share, which the
 /// transfer model forbids); replacing each heap slot with a fresh +1 clone makes the copy disjoint.
 /// The fresh struct has refcount 1 (set by `lin_sealed_alloc`); each cloned heap field is +1 owned.
-unsafe fn clone_sealed(src: *const u8) -> *mut u8 {
+unsafe fn clone_sealed<const LOCAL: bool>(src: *const u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    once_on_path(src as usize, || copy_sealed(src))
+    once_on_path(src as usize, || copy_sealed::<LOCAL>(src))
 }
 
 #[inline(always)]
-unsafe fn copy_sealed(src: *const u8) -> *mut u8 {
+unsafe fn copy_sealed<const LOCAL: bool>(src: *const u8) -> *mut u8 {
     let size = crate::sealed::header_size(src);
     let desc = *((src.add(8)) as *const *const u8);   // heap descriptor @ 8
     let named_desc = *((src.add(16)) as *const *const u8); // named descriptor @ 16 (SEALED_HEADER=24)
@@ -212,29 +212,29 @@ unsafe fn copy_sealed(src: *const u8) -> *mut u8 {
         );
     }
     // Deep-clone each heap field, replacing the aliased pointer with a private +1 copy.
-    crate::sealed::for_each_slot(fresh, desc, 0, |s| clone_slot(s));
+    crate::sealed::for_each_slot(fresh, desc, 0, |s| clone_slot::<LOCAL>(s));
     fresh
 }
 
 /// Replace one decoded descriptor slot (currently ALIASING the source after a byte copy) with a
 /// private deep clone. Shared by the struct and the array-element walks.
 #[inline]
-unsafe fn clone_slot(slot: crate::sealed::Slot) {
+unsafe fn clone_slot<const LOCAL: bool>(slot: crate::sealed::Slot) {
     use crate::sealed::{PtrKind, Slot};
     match slot {
         // Inline tagged slot: deep-clone the value by tag.
-        Slot::Tagged(tv) => *tv = transfer_clone_value(&*tv),
+        Slot::Tagged(tv) => *tv = transfer_clone_value::<LOCAL>(&*tv),
         Slot::Ptr(kind, p) => {
             let payload = *p;
             if payload.is_null() {
                 return;
             }
             *p = match kind {
-                PtrKind::Str => clone_string(payload as *const LinString) as *mut u8,
-                PtrKind::Array => clone_array(payload as *const LinArray) as *mut u8,
-                PtrKind::Sealed => clone_sealed(payload as *const u8),
-                PtrKind::Map => clone_map(payload as *const crate::map::LinMap) as *mut u8,
-                PtrKind::SumNode => clone_sumnode(payload),
+                PtrKind::Str => clone_string::<LOCAL>(payload as *const LinString) as *mut u8,
+                PtrKind::Array => clone_array::<LOCAL>(payload as *const LinArray) as *mut u8,
+                PtrKind::Sealed => clone_sealed::<LOCAL>(payload as *const u8),
+                PtrKind::Map => clone_map::<LOCAL>(payload as *const crate::map::LinMap) as *mut u8,
+                PtrKind::SumNode => clone_sumnode::<LOCAL>(payload),
             };
         }
     }
@@ -251,7 +251,7 @@ unsafe fn clone_slot(slot: crate::sealed::Slot) {
 /// is a pure buffer copy (no inner heap to clone). The fresh array has refcount 1; each cloned heap
 /// field is +1 owned by its element slot — so the worker's later `lin_array_release` (which walks
 /// the same descriptor via `release_sealed_array_elems`) frees them exactly once, on the worker.
-unsafe fn clone_sealed_array(src: *const LinArray) -> *mut LinArray {
+unsafe fn clone_sealed_array<const LOCAL: bool>(src: *const LinArray) -> *mut LinArray {
     let len = (*src).len;
     let stride = (*src).elem_stride as u64;
     let desc = (*src).elem_desc;
@@ -272,7 +272,7 @@ unsafe fn clone_sealed_array(src: *const LinArray) -> *mut LinArray {
     // NULL desc (scalar-only) -> nothing to do.
     for ei in 0..len as usize {
         let payload = ((*dst).data as *mut u8).add(ei * stride as usize);
-        crate::sealed::for_each_slot(payload, desc, crate::sealed::SEALED_HEADER, |s| clone_slot(s));
+        crate::sealed::for_each_slot(payload, desc, crate::sealed::SEALED_HEADER, |s| clone_slot::<LOCAL>(s));
     }
     dst
 }
@@ -282,7 +282,7 @@ unsafe fn clone_sealed_array(src: *const LinArray) -> *mut LinArray {
 /// struct pointer via `clone_sealed`. The clone starts at rc=1 (from `clone_sealed`/alloc); we push
 /// it to the new array with `lin_sealed_ptr_array_push` (which retains → rc=2), then release our
 /// construction reference (rc=1). Worker's later `lin_array_release` will release each slot once.
-unsafe fn clone_sealed_ptr_array(src: *const LinArray) -> *mut LinArray {
+unsafe fn clone_sealed_ptr_array<const LOCAL: bool>(src: *const LinArray) -> *mut LinArray {
     let len = (*src).len;
     let named = (*src).elem_named_desc;
     let dst = crate::array::lin_sealed_ptr_array_alloc_with(len.max(4), named, (*src).elem_desc);
@@ -292,7 +292,7 @@ unsafe fn clone_sealed_ptr_array(src: *const LinArray) -> *mut LinArray {
         if sptr.is_null() {
             continue; // null slots don't occur in valid 0xFD arrays; skip to preserve length
         }
-        let cloned = clone_sealed(sptr);             // rc=1 from alloc
+        let cloned = clone_sealed::<LOCAL>(sptr);             // rc=1 from alloc
         crate::array::lin_sealed_ptr_array_push(dst, cloned); // retains → rc=2
         crate::sealed::lin_sealed_release_self(cloned);        // release our ref → rc=1
     }
@@ -303,7 +303,7 @@ unsafe fn clone_sealed_ptr_array(src: *const LinArray) -> *mut LinArray {
 /// tagged arrays recursively transfer each element; sealed-packed (`0xFE`) arrays deep-copy the
 /// packed buffer + each element's heap fields (`clone_sealed_array`); pointer-backed sealed arrays
 /// (`0xFD`) deep-copy each struct pointer slot (`clone_sealed_ptr_array`).
-pub(crate) unsafe fn clone_array(src: *const LinArray) -> *mut LinArray {
+pub(crate) unsafe fn clone_array<const LOCAL: bool>(src: *const LinArray) -> *mut LinArray {
     if src.is_null() {
         return std::ptr::null_mut();
     }
@@ -311,14 +311,14 @@ pub(crate) unsafe fn clone_array(src: *const LinArray) -> *mut LinArray {
     // never deep-copy through (Frozen<T>, ADR-044). Safe because their contents and refcount are never
     // written. An array reachable from a module global (shared count) is writable, so it is copied like
     // any other: share-nothing (ADR-041).
-    if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) && !cloning() {
+    if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) && !LOCAL {
         return src as *mut LinArray;
     }
-    once_on_path(src as usize, || copy_array(src))
+    once_on_path(src as usize, || copy_array::<LOCAL>(src))
 }
 
 #[inline(always)]
-unsafe fn copy_array(src: *const LinArray) -> *mut LinArray {
+unsafe fn copy_array<const LOCAL: bool>(src: *const LinArray) -> *mut LinArray {
     let len = (*src).len;
     let elem_tag = (*src).elem_tag;
     if elem_tag == crate::array::SEALED_ARRAY_TAG {
@@ -326,13 +326,13 @@ unsafe fn copy_array(src: *const LinArray) -> *mut LinArray {
         // preserving stride/desc/named_desc. `lin_array_clone_flat` (below) would MIS-SIZE the
         // buffer (it assumes a flat scalar width, not `elem_stride`) and drop the descriptors,
         // corrupting a packed record-array crossing a thread boundary (PERFORMANCE.md § Representation is determined by the type transfer bug).
-        return clone_sealed_array(src);
+        return clone_sealed_array::<LOCAL>(src);
     }
     if elem_tag == crate::array::SEALED_PTR_ARRAY_TAG {
         // Pointer-backed sealed-record array: each slot is an 8-byte struct pointer.
         // `lin_array_clone_flat` would MIS-SIZE (assumes flat scalar, not 8-byte pointers) and
         // drop the named_desc, corrupting the clone. Deep-copy each struct pointer individually.
-        return clone_sealed_ptr_array(src);
+        return clone_sealed_ptr_array::<LOCAL>(src);
     }
     if elem_tag != 0xFF {
         // Flat scalar array: copy the raw element buffer verbatim (no pointers inside).
@@ -344,7 +344,7 @@ unsafe fn copy_array(src: *const LinArray) -> *mut LinArray {
         let se = (*src).data.add(i);
         let de = (*dst).data.add(i);
         let src_tv = TaggedVal { tag: (*se).tag, _pad: [0; 7], payload: (*se).payload };
-        let cloned = transfer_clone_value(&src_tv);
+        let cloned = transfer_clone_value::<LOCAL>(&src_tv);
         (*de).tag = cloned.tag;
         (*de).payload = cloned.payload;
     }
@@ -361,12 +361,12 @@ unsafe fn copy_array(src: *const LinArray) -> *mut LinArray {
 /// pointers are deep-copied.
 /// NOTE: TAG_RECORD and TAG_SUMNODE are NOT handled here — `transfer_clone_value` handles them
 /// directly (TAG_RECORD via clone_sealed → fresh TAG_RECORD; TAG_SUMNODE via materialize → TAG_MAP).
-unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
+unsafe fn transfer_payload<const LOCAL: bool>(tag: u8, payload: u64) -> u64 {
     use crate::tagged::{TAG_SHARED, TAG_MAP, TAG_TAR_ENTRY, TAG_BIGNUM, TAG_DECIMAL};
     match tag {
-        TAG_STR => clone_string(payload as *const LinString) as u64,
-        TAG_ARRAY => clone_array(payload as *const LinArray) as u64,
-        TAG_MAP => clone_map(payload as *const crate::map::LinMap) as u64,
+        TAG_STR => clone_string::<LOCAL>(payload as *const LinString) as u64,
+        TAG_ARRAY => clone_array::<LOCAL>(payload as *const LinArray) as u64,
+        TAG_MAP => clone_map::<LOCAL>(payload as *const crate::map::LinMap) as u64,
         // A promise embedded in a transferred value (a captured `Promise`) is SHARED, not copied:
         // atomic +1; the worker's env release drops it through the TAG_PROMISE arm (ADR-041).
         crate::tagged::TAG_PROMISE => {
@@ -446,17 +446,6 @@ const CYCLE_FAIL_MSG: &str = "a value that contains itself cannot be copied";
 /// The [`crate::deep::open`] key of a copy.
 const COPY: usize = 4;
 
-thread_local! {
-    /// Set while the copy under way is a `deepClone`, which stays on this thread: strings are
-    /// retained and nothing frozen is shared.
-    static CLONING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[inline]
-fn cloning() -> bool {
-    CLONING.get()
-}
-
 /// Copy the container at `src`, at any depth. One met again inside itself fails the copy, once the
 /// copy is deep enough for that to be noticed.
 #[inline(always)]
@@ -483,10 +472,7 @@ unsafe fn copy_low<T>(src: usize, copy: impl FnOnce() -> *mut T) -> *mut T {
 /// `deepClone(v)`: a copy of `v` sharing nothing that can change.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_deep_clone(p: *const u8) -> *mut u8 {
-    CLONING.set(true);
-    let copy = transfer_clone_checked(p);
-    CLONING.set(false);
-    match copy {
+    match checked_copy::<true>(p) {
         Ok(copy) => copy,
         Err(msg) => crate::fault::runtime_fault(&format!("Runtime error: {msg}")),
     }
@@ -593,7 +579,7 @@ fn xfer_take() -> Option<&'static str> {
 }
 
 /// The raw copy of a boxed value (records, never raises, a non-transferable member).
-unsafe fn clone_boxed_raw(p: *const u8) -> *mut u8 {
+unsafe fn clone_boxed_raw<const LOCAL: bool>(p: *const u8) -> *mut u8 {
     if p.is_null() {
         return std::ptr::null_mut();
     }
@@ -605,7 +591,7 @@ unsafe fn clone_boxed_raw(p: *const u8) -> *mut u8 {
     let src = &*(p as *const TaggedVal);
     // Deep-clone the value graph. transfer_clone_value handles the record/sum-node -> LinMap
     // materialisation (Phase 3 dynamic-object unification) and deep-copies every other tag.
-    let cloned = transfer_clone_value(src);
+    let cloned = transfer_clone_value::<LOCAL>(src);
     crate::tagged::alloc_tagged(cloned.tag, cloned.payload)
 }
 
@@ -615,8 +601,14 @@ unsafe fn clone_boxed_raw(p: *const u8) -> *mut u8 {
 /// the caller can turn it into an Error value or a fault without leaking. The caller owns an `Ok`
 /// result.
 pub unsafe fn transfer_clone_checked(p: *const u8) -> Result<*mut u8, String> {
+    checked_copy::<false>(p)
+}
+
+/// [`transfer_clone_checked`], or with `LOCAL` the copy of a `deepClone`, which stays on this
+/// thread: strings are retained and nothing frozen is shared.
+unsafe fn checked_copy<const LOCAL: bool>(p: *const u8) -> Result<*mut u8, String> {
     xfer_reset();
-    let copy = clone_boxed_raw(p);
+    let copy = clone_boxed_raw::<LOCAL>(p);
     match xfer_take() {
         None => Ok(copy),
         Some(msg) => {
@@ -1120,8 +1112,8 @@ unsafe fn clone_capture_word(kind: u8, src_word: u64) -> u64 {
             }
             clone_closure(src_word as *const u8) as u64
         }
-        CAP_STR => clone_string(src_word as *const LinString) as u64,
-        CAP_ARRAY => clone_array(src_word as *const LinArray) as u64,
+        CAP_STR => clone_string::<false>(src_word as *const LinString) as u64,
+        CAP_ARRAY => clone_array::<false>(src_word as *const LinArray) as u64,
         // CAP_OBJECT: env slot holds a raw *mut LinMap (Phase 3: open objects are LinMap-backed).
         // Deep-clone the map so the worker owns a private copy.
         CAP_OBJECT => {
@@ -1129,12 +1121,12 @@ unsafe fn clone_capture_word(kind: u8, src_word: u64) -> u64 {
             if src_map.is_null() {
                 0u64
             } else {
-                clone_map(src_map) as u64
+                clone_map::<false>(src_map) as u64
             }
         }
-        CAP_TAGGED => clone_boxed_raw(src_word as *const u8) as u64,
-        CAP_SEALED => clone_sealed(src_word as *const u8) as u64,
-        CAP_SUMNODE => clone_sumnode(src_word as *mut u8) as u64,
+        CAP_TAGGED => clone_boxed_raw::<false>(src_word as *const u8) as u64,
+        CAP_SEALED => clone_sealed::<false>(src_word as *const u8) as u64,
+        CAP_SUMNODE => clone_sumnode::<false>(src_word as *mut u8) as u64,
         _ => src_word,
     }
 }
@@ -1157,7 +1149,7 @@ unsafe fn clone_cell(src: *const u8) -> *mut u8 {
     std::ptr::copy_nonoverlapping(src, fresh, value_size);
     if kind != CAP_NONE && value_size >= 8 {
         let w = *(src as *const u64);
-        let c = if kind == CAP_MOVE { clone_boxed_raw(w as *const u8) as u64 } else { clone_capture_word(kind, w) };
+        let c = if kind == CAP_MOVE { clone_boxed_raw::<false>(w as *const u8) as u64 } else { clone_capture_word(kind, w) };
         *(fresh as *mut u64) = c;
     }
     fresh
@@ -1205,7 +1197,7 @@ unsafe fn clone_env_with(env_ptr: *const u8, desc: *const u8, mut mode: EnvMode)
                 // its own, so a thunk can be spawned again (`retry`, `parallel([t, t])`) and a copy
                 // that fails partway releases only references it took. A stream that cannot be
                 // shared (composed with a closure) fails the copy.
-                EnvMode::Spawn | EnvMode::Worker(_) => clone_boxed_raw(src_word as *const u8) as u64,
+                EnvMode::Spawn | EnvMode::Worker(_) => clone_boxed_raw::<false>(src_word as *const u8) as u64,
                 EnvMode::Nested => {
                     xfer_fail(FUNCTION_FAIL_MSG);
                     0
@@ -1354,7 +1346,7 @@ mod tests {
             assert_eq!((*sval).refcount, 1);
 
             // Deep-copy for transfer.
-            let dst = clone_map(src);
+            let dst = clone_map::<false>(src);
             assert!(!dst.is_null() && dst != src);
             assert_eq!(lin_map_length(dst), 2);
             // The cloned string must be a PRIVATE copy: distinct pointer, same bytes, its own rc 1.
@@ -1428,7 +1420,7 @@ mod tests {
             }
             assert_eq!((*src).len, 2);
             // Deep-copy for transfer.
-            let dst = clone_array(src);
+            let dst = clone_array::<false>(src);
             assert!(!dst.is_null() && dst != src);
             assert_eq!((*dst).elem_tag, crate::array::SEALED_ARRAY_TAG);
             assert_eq!((*dst).elem_stride as u64, stride);

@@ -439,7 +439,7 @@ pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *con
         return lin_tagged_clone(value);
     }
     copy_containers(held, 0).unwrap_or_else(|| {
-        let copy = crate::transfer::transfer_clone_value(&*held);
+        let copy = crate::transfer::transfer_clone_value::<false>(&*held);
         crate::shape::clear_shapes(&copy, 0);
         alloc_tagged(copy.tag, copy.payload)
     })
@@ -645,7 +645,7 @@ impl RecordCopier {
             if !matches!(value.tag, TAG_MAP | TAG_ARRAY | TAG_RECORD) {
                 return None;
             }
-            let deep = crate::transfer::transfer_clone_value(&value);
+            let deep = crate::transfer::transfer_clone_value::<false>(&value);
             crate::shape::clear_shapes(&deep, 0);
             return Some(deep);
         }
