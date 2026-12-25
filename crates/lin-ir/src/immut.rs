@@ -1925,12 +1925,12 @@ fn intrinsic_flow(st: &mut State, intrinsic: &Intrinsic, a: &[TRef], d: &TRef, s
                 load(st, c, d);
             }
         }
-        Concat | ArrayConcat | ListCopy | ListReversed | ListWindows | ListJoined { .. } | ListView { .. } => {
+        Concat | ArrayConcat | ListCopy | ListReversed | ListWindows | MapOmit | ListJoined { .. } | ListView { .. } => {
             for x in a {
                 st.mv(x, d, false);
             }
         }
-        ArrayAppend => {
+        ArrayAppend | ArrayPrepend => {
             if let [list, item] = a {
                 st.mv(list, d, false);
                 store(st, item, d);

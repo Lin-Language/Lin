@@ -1667,7 +1667,12 @@ impl<'ctx> Codegen<'ctx> {
             };
             // PERF: mark small leaf user helpers `alwaysinline` so the O2 inliner cannot veto them
             // (sound only for leaves — see `maybe_mark_alwaysinline`).
-            self.maybe_mark_alwaysinline(func, llvm_fn);
+            // Inlined, the parts of a long literal would be one long function again.
+            if name.contains(lin_ir::split_literals::PART_PREFIX) {
+                self.add_fn_attrs(llvm_fn, &["noinline", "optnone"]);
+            } else {
+                self.maybe_mark_alwaysinline(func, llvm_fn);
+            }
             if self.unroll_hint.contains(&func.id)
                 || self.unrolled.contains(&func.id)
                 || self.range_loops.inline.contains(&func.id)
@@ -3416,7 +3421,17 @@ impl<'ctx> Codegen<'ctx> {
                                     continue;
                                 }
                             }
-                            if matches!(intrinsic, lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayConcat) {
+                            if matches!(intrinsic, lir::Intrinsic::MapOmit) {
+                                let omitted = self.compile_map_omit(
+                                    func, args, spread_reuses.get(dst), &mut temp_map, &mut ir_global_vals,
+                                    (&param_allocs, &tco_owns, tco_env_offset),
+                                );
+                                if let Some(omitted) = omitted {
+                                    temp_map.insert(*dst, omitted);
+                                }
+                                continue;
+                            }
+                            if matches!(intrinsic, lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayPrepend | lir::Intrinsic::ArrayConcat) {
                                 let joined = self.compile_list_join(
                                     func, intrinsic, args, spread_reuses.get(dst), &mut temp_map, &mut ir_global_vals,
                                     (&param_allocs, &tco_owns, tco_env_offset), ir_fn_to_llvm[&func.id],
@@ -4243,6 +4258,12 @@ impl<'ctx> Codegen<'ctx> {
                                 arr_v
                             };
                             self.unpin_operands(func, pins, &mut temp_map);
+                            // In place, `[x, ...xs]` was built as `[...xs, x]`.
+                            if let (Some(_), Some(&(front @ 1.., _))) = (reuse, spreads.first()) {
+                                let rotate = self.get_or_declare_fn("lin_list_rotate_front",
+                                    void_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+                                self.builder.call(rotate, &[arr.into(), i64_ty.const_int(front as u64, false).into()], "");
+                            }
                             if matches!(func.temp_types.get(dst), Some(Type::FixedArray(_))) {
                                 self.fix_list_length(arr, elements.len());
                             }

@@ -288,6 +288,9 @@ pub(crate) fn lower_call(
         if let Some(value) = lower_boxed_at(func, args, result_type, builder, ctx) {
             return value;
         }
+        if let Some(map) = lower_map_omit(func, args, result_type, builder, ctx) {
+            return map;
+        }
         mark_map_walk(func, args, builder, ctx);
         if let Some(list) = lower_union_map_values(func, args, result_type, builder, ctx) {
             return list;
@@ -1223,8 +1226,8 @@ pub(crate) fn callback_signature(expr: &TypedExpr) -> (Vec<Type>, Type) {
     }
 }
 
-/// `append(list, item)` and `concat(a, b)` over lists as intrinsics, so that codegen may extend the
-/// first list when the call consumes it.
+/// `append(list, item)`, `prepend(list, item)` and `concat(a, b)` over lists as intrinsics, so that
+/// codegen may extend the first list when the call consumes it.
 fn lower_list_join(
     name: &str,
     args: &[TypedExpr],
@@ -1236,12 +1239,12 @@ fn lower_list_join(
     let [list, other] = args else { return None };
     let Type::Array(elem) = list.ty() else { return None };
     let intrinsic = match name {
-        "append"
+        "append" | "prepend"
             if *result_type == list.ty()
                 && other.ty() == *elem
                 && (elem.is_flat_scalar() || elem.is_string_ish() || elem.is_any_val() || is_sealed_scalar_repr(&elem)) =>
         {
-            Intrinsic::ArrayAppend
+            if name == "append" { Intrinsic::ArrayAppend } else { Intrinsic::ArrayPrepend }
         }
         "concat" if is_union_ty(result_type) && matches!(other.ty(), Type::Array(_)) => Intrinsic::ArrayConcat,
         _ => return None,
@@ -1315,4 +1318,31 @@ fn lower_applied_lambda(
         .collect();
     let (value, ty) = inline_lambda_body(params, &body, &args, builder, ctx);
     Some(coerce_arg_to_param_repr(value, &ty, result_type, builder))
+}
+
+/// `omit(map, keys)`, which removes the keys from the map itself when the call drops the last
+/// reference to it.
+fn lower_map_omit(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let TypedExpr::LocalGet { slot, .. } = func else { return None };
+    let is_omit = ctx.omit_spec_slots.contains(slot)
+        || ctx.import_fn_slots.get(slot).is_some_and(|(sym, _)| {
+            sym.split('$').next() == Some("std_object_omit") && !ctx.replaced_syms.contains(sym)
+        });
+    let [map, keys] = args else { return None };
+    let string_map = |t: &Type| matches!(t, Type::Map { key, .. } if **key == Type::Str);
+    if !is_omit || map.ty() != *result_type || !string_map(result_type) || keys.ty() != Type::Array(Box::new(Type::Str)) {
+        return None;
+    }
+    let map = lower_expr(map, builder, ctx);
+    let keys = lower_expr(keys, builder, ctx);
+    let dst = builder.alloc_temp(result_type.clone());
+    let args = vec![map, keys];
+    builder.emit(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::MapOmit, args, ret_ty: result_type.clone() });
+    Some(dst)
 }

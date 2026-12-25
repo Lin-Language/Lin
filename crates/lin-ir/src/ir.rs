@@ -77,6 +77,8 @@ pub enum Intrinsic {
     JsonUnhold,
     /// `append(list, item)`: a new list, or `list` extended (`codegen/spread_reuse.rs`).
     ArrayAppend,
+    /// `prepend(list, item)`, with the ownership of `ArrayAppend`.
+    ArrayPrepend,
     /// `concat(a, b)` of two lists, boxed: a new list, or `a` extended.
     ArrayConcat,
     StringConcat,
@@ -111,6 +113,9 @@ pub enum Intrinsic {
     ListReversed,
     /// `(a, n, m, b, n2, m2)`: a fresh list of a range of `a` followed by one of `b`, optionally reversed.
     ListJoined { first: ListRange, second: ListRange, reversed: bool },
+    /// `(map, keys) -> map`: the map without the entries under `keys`. The first map itself, with the
+    /// keys removed, when nothing else holds it.
+    MapOmit,
     /// `take`, `drop` or `slice` as a view of the source's elements, for a list that is only read and
     /// outlives no write (`lin_list_view`). Arguments: the list and two `Int32` bounds.
     ListView { range: ListRange },

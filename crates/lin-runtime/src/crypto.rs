@@ -83,6 +83,17 @@ unsafe fn read_byte_buf(arr: *const u8) -> Vec<u8> {
     bytes
 }
 
+/// `std/encoding.hexEncode`: two lower-case hex digits per byte, as an owned `String`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_encoding_hex(arr: *const u8) -> *mut crate::string::LinString {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let hex: Vec<u8> = read_byte_buf(arr)
+        .iter()
+        .flat_map(|&byte| [DIGITS[usize::from(byte >> 4)], DIGITS[usize::from(byte & 15)]])
+        .collect();
+    crate::string::lin_string_from_bytes(hex.as_ptr(), hex.len() as u32)
+}
+
 /// Build an owned raw packed `UInt8[]` (`LinArray*`) from a byte slice, for a `=> UInt8[]` foreign
 /// return: codegen expects the bare array pointer, not a boxed `TaggedVal(Array)` (cf.
 /// `lin_string_utf8_bytes`).

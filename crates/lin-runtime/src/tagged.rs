@@ -2465,7 +2465,7 @@ pub unsafe extern "C-unwind" fn lin_union_set_int(tv: *const u8, idx: i64, value
                 let s = idx.to_string();
                 crate::map::lin_map_set_bytes(map, s.as_ptr(), s.len() as u32, tagged);
             } else {
-                if (*map).key_unsigned != 0 && idx < 0 {
+                if (*map).key_unsigned() && idx < 0 {
                     crate::fault::runtime_fault(&format!(
                         "Runtime error: cannot write key {idx} into a map with unsigned keys"
                     ));

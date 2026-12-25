@@ -263,6 +263,7 @@ fn intrinsic_ret_is_heap(intr: &Intrinsic) -> bool {
             | StringBuildN
             | Concat
             | ArrayAppend
+            | ArrayPrepend
             | ArrayConcat
             | ArrayAlloc
             | ObjectAlloc
@@ -270,6 +271,7 @@ fn intrinsic_ret_is_heap(intr: &Intrinsic) -> bool {
             | ArrayAllocateFilled
             | ListCopy
             | ListWindows
+            | MapOmit
             | ListReversed
             | ListJoined { .. }
             | ListView { .. }

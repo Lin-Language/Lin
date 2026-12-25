@@ -104,7 +104,7 @@ impl Walk<'_> {
                     Ok(s) => shared |= s,
                     Err(()) => kept = true,
                 });
-                if kept { Err(()) } else { Ok(shared && reaches(&e.ty())) }
+                if kept { Err(()) } else { Ok(shared && reaches(&e.ty_ref())) }
             }
             TypedExpr::Is { .. } | TypedExpr::UnaryOp { .. } | TypedExpr::StringInterp { .. } => {
                 let mut kept = false;

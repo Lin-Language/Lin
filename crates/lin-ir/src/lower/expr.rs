@@ -2178,7 +2178,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             dst
         }
 
-        TypedExpr::MakeArray { elements, spreads, ty, .. } => {
+        TypedExpr::MakeArray { elements, spreads, ty, span } => {
+            if spreads.is_empty() {
+                if let Some(parts) = crate::split_literals::split(elements, ty, *span, &mut ctx.next_slot) {
+                    return lower_expr(&parts, builder, ctx);
+                }
+            }
             // A recursive sum's own `S[]` field (`"items": [ ... ]` inside an `S` literal) is typed
             // with the cycle-breaking `Named(S)` element: build it as the sum array it is, or its
             // elements are pushed untagged and every read-back faults (#736).
@@ -2436,6 +2441,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::Index { object, key, result_type, .. } => {
+            if let Some(found) = super::zip::lower_key_at(object, key, result_type, builder, ctx) {
+                return found;
+            }
             // A recursive sum's child read off a node narrowed to one variant is typed by the alias reference
             // (`Named`); the value is the sum's node, so give the read the sum's own type.
             let resolved_sum_result = match result_type {

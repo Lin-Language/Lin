@@ -543,6 +543,14 @@ pub unsafe extern "C-unwind" fn lin_list_move_last(arr: *mut LinArray, at: i64) 
     }
 }
 
+/// Move the last `count` elements of `arr` to its front, keeping their order.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_rotate_front(arr: *mut LinArray, count: i64) {
+    for _ in 0..count {
+        lin_list_move_last(arr, 0);
+    }
+}
+
 /// Move slot `len - 1` of the slots at `data` to `at`, shifting those from there up one.
 #[inline(always)]
 unsafe fn insert_last<T>(data: *mut u8, at: usize, len: usize) {

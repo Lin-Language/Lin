@@ -3276,7 +3276,7 @@ unsafe fn push_json_map(out: &mut String, map: *const crate::map::LinMap) {
                     // into `out` wrapped in quotes, avoiding a per-entry heap allocation.
                     use std::fmt::Write as _;
                     out.push('"');
-                    if (*map).key_unsigned != 0 { let _ = write!(out, "{}", raw); } else { let _ = write!(out, "{}", raw as i64); }
+                    if (*map).key_unsigned() { let _ = write!(out, "{}", raw); } else { let _ = write!(out, "{}", raw as i64); }
                     out.push('"');
                     crate::map::map_value_int(map, raw as i64)
                 } else {
@@ -3403,6 +3403,15 @@ pub unsafe extern "C-unwind" fn lin_string_from_code_points(arr: *const u8) -> *
     if elem_tag == crate::tagged::TAG_INT32 {
         // Flat i32 buffer (the common case — `fromCodePoints` is typed Int32[]): read raw.
         let data = (*lin_arr).data as *const i32;
+        let codes: &[i32] = if len == 0 { &[] } else { std::slice::from_raw_parts(data, len) };
+        if codes.iter().fold(0, |all, &code| all | code as u32) < 128 {
+            let ascii = string_alloc_uninit(len as u32);
+            let bytes = (*ascii).data.as_mut_ptr();
+            for (i, &code) in codes.iter().enumerate() {
+                bytes.add(i).write(code as u8);
+            }
+            return ascii;
+        }
         for i in 0..len {
             push_code_point(&mut out, *data.add(i), &mut cbuf);
         }

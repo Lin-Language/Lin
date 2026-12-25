@@ -160,9 +160,10 @@ pub fn lower_entry_module_with_imports(
     // A mocked export is not the body the module declares.
     if replaced.is_empty() {
         ctx.effects = EffectIndex::new(module, imports);
-        ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports);
+        ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports, true);
     }
     ctx.intrinsics = module.intrinsics.clone();
+    ctx.next_slot = crate::monomorphize::max_slot(module) + 1;
 
     // Allocate the main function id FIRST so it is FuncId(0): codegen names the
     // FuncId(0) function "main", and everything else `__lin_fn_<id>` or its own name.
@@ -213,6 +214,9 @@ pub fn lower_entry_module_with_imports(
                 }
                 if is_std_spec(n, "std/array", "at", module.spec_origins.get(slot)) {
                     ctx.at_spec_slots.insert(*slot);
+                }
+                if is_std_spec(n, "std/object", "omit", module.spec_origins.get(slot)) {
+                    ctx.omit_spec_slots.insert(*slot);
                 }
                 if is_std_spec(n, "std/object", "keys", module.spec_origins.get(slot)) {
                     ctx.keys_spec_slots.insert(*slot);
@@ -819,9 +823,10 @@ pub fn lower_import_module_with_imports(
     ctx.replaced_syms = replaced_symbols(all_replaced);
     if all_replaced.is_empty() {
         ctx.effects = EffectIndex::new(module, imports);
-        ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports);
+        ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports, true);
     }
     ctx.intrinsics = module.intrinsics.clone();
+    ctx.next_slot = crate::monomorphize::max_slot(module) + 1;
 
     // Pre-assign a FuncId + mangled symbol name to every top-level function so sibling
     // Direct calls (and the importer's Named calls) resolve to the same symbol.
@@ -888,6 +893,9 @@ pub fn lower_import_module_with_imports(
             }
             if is_std_spec(name, "std/array", "at", module.spec_origins.get(slot)) {
                 ctx.at_spec_slots.insert(*slot);
+            }
+            if is_std_spec(name, "std/object", "omit", module.spec_origins.get(slot)) {
+                ctx.omit_spec_slots.insert(*slot);
             }
             if is_std_spec(name, "std/object", "keys", module.spec_origins.get(slot)) {
                 ctx.keys_spec_slots.insert(*slot);
@@ -1103,6 +1111,8 @@ pub(crate) struct LowerCtx {
     functions: Vec<LinFunction>,
     pending_functions: Vec<LinFunction>,
     func_counter: u32,
+    /// The module's next local slot that nothing uses.
+    pub(crate) next_slot: usize,
     /// What each function may do that another step of a combinator chain could see.
     effects: EffectIndex,
     /// See [`crate::monomorphize::unwritten_params`].
@@ -1216,6 +1226,7 @@ pub(crate) struct LowerCtx {
     from_entries_spec_slots: std::collections::HashSet<usize>,
     values_spec_slots: std::collections::HashSet<usize>,
     keys_spec_slots: std::collections::HashSet<usize>,
+    omit_spec_slots: std::collections::HashSet<usize>,
     at_spec_slots: std::collections::HashSet<usize>,
     /// The `values(m)` and `keys(m)` calls, by span, whose loop may read `m` itself
     /// ([`mark_map_walk`]).
@@ -1339,6 +1350,7 @@ impl LowerCtx {
             functions: Vec::new(),
             pending_functions: Vec::new(),
             func_counter: 0,
+            next_slot: 0,
             effects: Default::default(),
             unwritten_params: Default::default(),
             synthetic_slots: 0,
@@ -1376,6 +1388,7 @@ impl LowerCtx {
             from_entries_spec_slots: Default::default(),
             values_spec_slots: Default::default(),
             keys_spec_slots: Default::default(),
+            omit_spec_slots: Default::default(),
             at_spec_slots: Default::default(),
             map_walks: Default::default(),
             flat_producer_spec_slots: std::collections::HashSet::new(),
