@@ -604,6 +604,10 @@ impl LinString {
             return None;
         }
         let len = (*this).len as usize;
+        // Hashing a short string once costs less than keeping count of the scans of it.
+        if len <= SHORT_HASHED_LEN {
+            return Self::is_ascii_cached(this, true);
+        }
         let addr = this as usize;
         let pay = SCAN_DEBT.with(|d| {
             let mut slots = d.get();
@@ -630,6 +634,9 @@ const SCAN_DEBT_SLOTS: usize = 4;
 
 /// Below this many scanned bytes the prefix scan is cheaper than any bookkeeping.
 const ASCII_PROBE_THRESHOLD: usize = 32;
+
+/// The longest string [`LinString::ascii_known`] hashes on its first long enough scan.
+const SHORT_HASHED_LEN: usize = 256;
 
 /// Longer non-ASCII strings keep a [`Cursor`]; shorter ones are walked from the start.
 const CURSOR_MIN_LEN: usize = 64;
