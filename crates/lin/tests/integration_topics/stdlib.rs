@@ -6257,3 +6257,49 @@ if lines is Error then print("error") else
     assert_eq!(printed, "written");
     assert!(peak < 120 * 1024, "lines: {peak} KiB");
 }
+
+#[test]
+fn test_a_csv_field_which_is_not_utf8_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_string();
+    let write = |name: &str, text: &[u8]| std::fs::write(dir.path().join(name), text).unwrap();
+    write("row", b"k,v\n1,ok\n2,bad\xff\n3,no\n");
+    write("quoted", b"k,v\n1,\"a\xc3\n\"\n");
+    write("end", b"k,v\n1,\xc3");
+    write("header", b"k,\xff\n1,2\n");
+    // Larger than one read chunk, so characters straddle chunk boundaries, with ASCII after them.
+    let mut text = "k,v\n".to_string();
+    text.push_str(&"\u{20ac},h\u{e9}\n".repeat(20_000));
+    text.push_str(&"a,b\n".repeat(40_000));
+    write("good", text.as_bytes());
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream }} from "std/stream"
+import {{ rows, recordRows }} from "std/csv"
+import {{ for }} from "std/iter"
+import {{ toString }} from "std/string"
+val end = (r: Null | Error) => if r is Error then print(r["message"]) else print("end")
+val show = (name: String) =>
+  end(readStream("{root}/${{name}}").rows().for(row => print(toString(row))))
+  end(readStream("{root}/${{name}}").recordRows().for(row => print(toString(row))))
+  end(readStream("{root}/${{name}}").recordRows({{ "columns": ["k"] }}).for(row => print(toString(row))))
+show("row")
+show("quoted")
+show("end")
+show("header")
+var count = 0
+end(readStream("{root}/good").recordRows().for(row => count = count + 1))
+print(toString(count))
+"#
+    ));
+    let bad = "stream did not contain valid UTF-8";
+    let head = "[\"k\", \"v\"]";
+    let row = ["{\"k\": \"1\", \"v\": \"ok\"}", "{\"k\": \"1\"}"];
+    let mut expected = vec![head, "[\"1\", \"ok\"]", bad, row[0], bad, row[1], bad];
+    // In "quoted" and "end" the first record after the header is the bad one.
+    for _ in 0..2 {
+        expected.extend([head, bad, bad, bad]);
+    }
+    expected.extend([bad, bad, bad, "end", "60000"]);
+    assert_eq!(out, expected);
+}

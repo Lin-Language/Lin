@@ -3548,6 +3548,8 @@ import { parse, parseWithHeader, stringify, stringifyRecords, rows, recordRows }
 
 RFC 4180 CSV parse and stringify — eager (`parse`/`parseWithHeader`/`stringify`/`stringifyRecords`) and streaming (`rows`/`recordRows`).
 
+The streaming forms read bytes: a record with a field which is not valid UTF-8 is an in-band `Error`, as a failed read is.
+
 ---
 
 ### recordRows

@@ -855,6 +855,8 @@ impl LinesSource {
         ))
     }
 }
+const NOT_UTF8: &str = "stream did not contain valid UTF-8";
+
 /// A line as a `String`, or a failure to read it: bytes which are not UTF-8 are not replaced, as
 /// `readFile` does not replace them.
 unsafe fn line_outcome(bytes: &[u8]) -> TaggedOutcome {
@@ -865,7 +867,7 @@ unsafe fn line_outcome(bytes: &[u8]) -> TaggedOutcome {
     } else {
         match std::str::from_utf8(bytes) {
             Ok(text) => text,
-            Err(_) => return TaggedOutcome::Err("stream did not contain valid UTF-8".to_string()),
+            Err(_) => return TaggedOutcome::Err(NOT_UTF8.to_string()),
         }
     };
     TaggedOutcome::Item(alloc_tagged(TAG_STR, crate::fs::make_string(text) as u64))
@@ -3892,6 +3894,12 @@ struct CsvAssembler {
     skip_next_lf: bool,
     /// Field bytes of the in-flight record, for the cap check.
     buffered: usize,
+    /// The first bytes of a character which the input so far stops part way through, held back
+    /// from `buf`.
+    held: Vec<u8>,
+    /// True once the input is known not to be UTF-8. What came before the first bad byte is in
+    /// `buf`, and nothing after it.
+    not_text: bool,
 }
 
 /// The high bit of each byte of `word` that is a delimiter, quote, CR or LF. `delim` is the
@@ -3997,6 +4005,28 @@ impl CsvAssembler {
             record_started: false,
             skip_next_lf: false,
             buffered: 0,
+            held: Vec::new(),
+            not_text: false,
+        }
+    }
+
+    /// Append a chunk of input to `buf`, as far as it is UTF-8. A field is cut from the input at
+    /// ASCII bytes only, so every field of a record in `buf` can be a `String`.
+    fn append_text(&mut self, item: *mut u8) {
+        let kept = self.buf.len();
+        self.buf.append(&mut self.held);
+        unsafe { append_u8_array_to(&mut self.buf, item) };
+        let new = &self.buf[kept..];
+        if new.is_ascii() {
+            return;
+        }
+        if let Err(error) = std::str::from_utf8(new) {
+            let end = kept + error.valid_up_to();
+            match error.error_len() {
+                None => self.held.extend_from_slice(&self.buf[end..]),
+                Some(_) => self.not_text = true,
+            }
+            self.buf.truncate(end);
         }
     }
 
@@ -4274,6 +4304,13 @@ impl CsvRowsSource {
             if let Some(rec) = self.asm.next_record() {
                 return RawRecord::Item(rec);
             }
+            if self.asm.not_text || (self.upstream_done && !self.asm.held.is_empty()) {
+                self.asm.not_text = false;
+                self.asm.held.clear();
+                self.upstream_done = true;
+                self.flushed = true;
+                return RawRecord::Err(NOT_UTF8.to_string());
+            }
             if self.upstream_done {
                 if self.flushed {
                     return RawRecord::Eof;
@@ -4296,7 +4333,7 @@ impl CsvRowsSource {
                 TaggedOutcome::Err(m) => return RawRecord::Err(m),
                 TaggedOutcome::Item(item) => {
                     self.asm.compact();
-                    append_u8_array_to(&mut self.asm.buf, item);
+                    self.asm.append_text(item);
                     crate::tagged::lin_tagged_release(item);
                     if let Err(m) = self.asm.scan() {
                         return RawRecord::Err(m);

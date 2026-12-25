@@ -371,7 +371,8 @@ import foreign "lin-runtime"
 
 // Lazily parse a byte stream into a stream of CSV rows (`String[]` per row), quote-aware so a
 // quoted field may span newlines without splitting the row. Memory is bounded; a malformed input
-// (such as an unterminated quote) surfaces as an `Error` at the terminal.
+// (an unterminated quote, or a field which is not valid UTF-8) surfaces as an `Error` at the
+// terminal.
 // @param src  the source byte stream (e.g. from `readStream`).
 // @param opts  accepts `{ delimiter, trim }`; the delimiter defaults to ",".
 // @returns a `Stream<String[]>` of rows.
@@ -386,7 +387,8 @@ import foreign "lin-runtime"
 
 // Lazily parse a byte stream into a stream of keyed records, using the first row as the header.
 // Each subsequent row becomes a record keyed by the header columns. The header is consumed on the
-// first pull and held for the life of the pipeline.
+// first pull and held for the life of the pipeline. A record with a field which is not valid UTF-8
+// surfaces as an `Error` at the terminal, as for `rows`.
 // @param src   the source byte stream.
 // @param opts  accepts `{ delimiter, trim, columns }`; the delimiter defaults to ",". When
 //              `columns` is provided, only those header columns are materialized per row (others
