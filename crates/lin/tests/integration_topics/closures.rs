@@ -7093,3 +7093,48 @@ fn test_searches_with_a_lambda_at_the_call_behave_as_the_library_functions() {
         assert_eq!(out, expected);
     }
 }
+
+#[test]
+fn test_a_search_of_a_reversed_list_reads_it_backwards() {
+    let source = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { findMap, find, some, every, while } from "std/iter"
+import { reverse, push, findIndex, length } from "std/array"
+
+type R = { "n": Int32, "name": String }
+
+val numbers: Int32[] = [1, 2, 3, 4]
+val names: String[] = ["a", "b", "c"]
+val rows: R[] = [{ "n": 1, "name": "x" }, { "n": 2, "name": "y" }, { "n": 3, "name": "z" }]
+
+val run = (): Null =>
+  var seen = ""
+  val found = rows.reverse().findMap((r, i) =>
+    seen = "${seen}${r["name"]}${i}"
+    return if r["n"] < 3 then "${r["name"]}@${i}" else null
+  )
+  print("${found} ${seen}")
+  print("${numbers.reverse().find(n => n < 3)} ${names.reverse().find(n => n != "c")} ${rows.reverse().find(r => r["n"] > 1)}")
+  print("${numbers.reverse().some(n => n == 4)} ${numbers.reverse().every(n => n > 1)} ${numbers.reverse().findIndex(n => n == 3)}")
+
+  // A callback that writes the list sees the copy made before the walk.
+  val grown: Int32[] = [1, 2]
+  var walked = ""
+  val none = grown.reverse().findMap(n =>
+    walked = "${walked}${n}"
+    grown[0] = 9
+    grown.push(n)
+    return null
+  )
+  print("${none} ${walked} ${grown}")
+  print("${numbers} ${numbers.reverse().findMap(n => null)}")
+  return null
+
+run()
+"#;
+    let expected = vec!["y@1 z0y1", "2 b {\"n\": 3, \"name\": \"z\"}", "true false 1", "null 21 [9, 2, 2, 1]", "[1, 2, 3, 4] null"];
+    assert_eq!(run(source), expected);
+    if let Some(out) = run_asan_case(source, true, true) {
+        assert_eq!(out, expected);
+    }
+}

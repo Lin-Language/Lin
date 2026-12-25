@@ -31,6 +31,9 @@ pub(crate) fn is_inline_scalar(ty: &Type) -> bool {
 /// non-empty scalar array literal (`[1,2,3]`). A `[]`+push builder returns a plain `Array`, never an
 /// `Iterator`, and a bare param/projection is also not trusted.
 pub(crate) fn combinator_read_elem_ty(iterable: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> Type {
+    if let Some(list) = reversed_list(iterable, ctx).filter(|_| ctx.reversed_walks.contains(&iterable.span())) {
+        return combinator_read_elem_ty(list, builder, ctx);
+    }
     let static_elem = iter_elem_type(&iterable.ty());
     if !is_inline_scalar(&static_elem) {
         // Heap/union element: already read tagged; nothing to gate.
@@ -1051,6 +1054,8 @@ pub(crate) fn range_counter_elem(start: Temp, idx: Temp, builder: &mut FuncBuild
 pub(crate) enum LoopSource {
     /// A lowered iterable value, read by index.
     Values(Temp),
+    /// A `reverse(list)` that is never made: element `k` is the list's `len - 1 - k`th.
+    Reversed { list: Temp, len: Temp },
     /// A `range(a, b)` that is never materialised: element `k` is `start + k`, for `k < len`.
     Counter { start: Temp, len: Temp },
     /// A `keys(m)` or `values(m)` that is never materialised: element `k` is the map's `k`th key or
@@ -1064,6 +1069,13 @@ pub(crate) enum LoopSource {
 
 impl LoopSource {
     pub(crate) fn lower(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Self {
+        if ctx.reversed_walks.contains(&expr.span()) {
+            if let Some(source) = reversed_list(expr, ctx) {
+                let list = lower_expr(source, builder, ctx);
+                let len = emit_iterable_len(list, &source.ty(), builder);
+                return LoopSource::Reversed { list, len };
+            }
+        }
         match range_counter_source(expr, builder, ctx) {
             Some((start, len)) => LoopSource::Counter { start, len },
             None => match map_walk_source(expr, ctx).filter(|_| ctx.map_walks.contains(&expr.span())) {
@@ -1078,6 +1090,7 @@ impl LoopSource {
         match self {
             LoopSource::Values(t) => Some(t),
             LoopSource::Counter { .. }
+            | LoopSource::Reversed { .. }
             | LoopSource::MapWalk { .. }
             | LoopSource::Windows(_)
             | LoopSource::Range { .. } => None,
@@ -1088,7 +1101,7 @@ impl LoopSource {
     pub(crate) fn len(self, iterable_ty: &Type, builder: &mut FuncBuilder) -> Temp {
         match self {
             LoopSource::Values(t) => emit_iterable_len(t, iterable_ty, builder),
-            LoopSource::Counter { len, .. } => len,
+            LoopSource::Counter { len, .. } | LoopSource::Reversed { len, .. } => len,
             LoopSource::Windows(id) => builder.window_loops[id].count,
             LoopSource::Range { len, .. } => len,
             LoopSource::MapWalk { map, .. } => {
@@ -1108,7 +1121,7 @@ impl LoopSource {
     pub(crate) fn count(self, iterable_ty: &Type, builder: &mut FuncBuilder) -> Temp {
         let len = self.len(iterable_ty, builder);
         match self {
-            LoopSource::Values(_) | LoopSource::MapWalk { .. } => len,
+            LoopSource::Values(_) | LoopSource::Reversed { .. } | LoopSource::MapWalk { .. } => len,
             LoopSource::Counter { .. } => emit_clamp_nonneg_i64(len, builder),
             LoopSource::Windows(_) | LoopSource::Range { .. } => len,
         }
@@ -1119,6 +1132,13 @@ impl LoopSource {
         match self {
             LoopSource::Values(object) => {
                 read_element(object, iterable_ty, elem_ty, i, builder)
+            }
+            LoopSource::Reversed { list, len } => {
+                let [one, last, at] = [Type::Int64, Type::Int64, Type::Int64].map(|ty| builder.alloc_temp(ty));
+                builder.emit(Instruction::Const { dst: one, val: Const::Int(1, Type::Int64) });
+                builder.emit(Instruction::Binary { dst: last, op: BinOp::Sub, lhs: len, rhs: one, operand_ty: Type::Int64, ty: Type::Int64 });
+                builder.emit(Instruction::Binary { dst: at, op: BinOp::Sub, lhs: last, rhs: i, operand_ty: Type::Int64, ty: Type::Int64 });
+                read_element(list, iterable_ty, elem_ty, at, builder)
             }
             LoopSource::MapWalk { map, keys } => read_map_entry(keys, map, elem_ty, i, builder),
             LoopSource::Counter { start, .. } => {
@@ -3294,7 +3314,7 @@ pub(crate) fn lower_find(args: &[TypedExpr], result_type: &Type, builder: &mut F
     let mut read_elem_ty = combinator_read_elem_ty(&args[0], builder, ctx);
     let source = LoopSource::lower(&args[0], builder, ctx);
     // The element kept is the result, so it must be read as the list's element type.
-    if let LoopSource::Values(list) = source {
+    if let LoopSource::Values(list) | LoopSource::Reversed { list, .. } = source {
         read_elem_ty = checked_elem_ty(list, &iterable_ty, read_elem_ty, builder);
     }
 

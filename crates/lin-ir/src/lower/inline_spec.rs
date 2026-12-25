@@ -46,6 +46,21 @@ pub(crate) fn rewrite_inlined_spec(
     if !ok || calls == 0 {
         return None;
     }
+    // Of a `reverse(list)`, bind `list` and reverse where the walk reads it, so that a walk that may
+    // go backwards over `list` itself makes no copy.
+    let mut list = list.clone();
+    let source = reversed_list(&list, ctx).cloned();
+    if let Some(source) = source.filter(|_| !terminal_effects(&callback, &[], builder, ctx).writes_lists()) {
+        let mut reversed = list.clone();
+        if let TypedExpr::Call { args, .. } = &mut reversed {
+            args[0] = TypedExpr::LocalGet { slot: bound[&list_slot], ty: list_ty.clone(), span };
+        }
+        if reads(&mut body, bound[&list_slot]) == 1 {
+            ctx.reversed_walks.insert(reversed.span());
+            substitute(&mut body, bound[&list_slot], &reversed);
+            list = source;
+        }
+    }
     let param = TypedParam { slot: bound[&list_slot], name: String::new(), ty: list_ty, default: None };
     let walk = TypedExpr::Function {
         thread_bound: false,
@@ -147,6 +162,20 @@ fn rename(e: &mut TypedExpr, bound: &HashMap<usize, usize>) {
         _ => {}
     }
     for_each_child_mut(e, &mut |child| rename(child, bound));
+}
+
+fn reads(e: &mut TypedExpr, slot: usize) -> usize {
+    let mut found = usize::from(matches!(e, TypedExpr::LocalGet { slot: read, .. } if *read == slot));
+    for_each_child_mut(e, &mut |child| found += reads(child, slot));
+    found
+}
+
+fn substitute(e: &mut TypedExpr, slot: usize, with: &TypedExpr) {
+    if matches!(e, TypedExpr::LocalGet { slot: read, .. } if *read == slot) {
+        *e = with.clone();
+        return;
+    }
+    for_each_child_mut(e, &mut |child| substitute(child, slot, with));
 }
 
 /// Replace each call of the callback slot with the lambda applied, and give the functions around it
