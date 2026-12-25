@@ -1184,10 +1184,46 @@ pub fn is_concrete_rc_ty(ty: &Type) -> bool {
     lin_check::classify::classify(ty).is_concrete_rc()
 }
 
-/// Whether any value in the program has a union that shares a record although a member reads it as a
-/// map ([`Type::shares_a_record_beside_a_map`]).
+/// Whether the program can copy a record it shares into a map: a value has a union that shares a
+/// record although a member reads it as a map ([`Type::shares_a_record_beside_a_map`]), or a dynamic
+/// value, which may be such a record, is tested for or converted to a type holding a map.
 pub fn program_copies_shared_records(modules: &[&LinModule]) -> bool {
-    modules.iter().flat_map(|m| &m.functions).flat_map(|f| f.temp_types.values()).any(Type::shares_a_record_beside_a_map)
+    modules.iter().flat_map(|m| &m.functions).any(|f| {
+        f.temp_types.values().any(Type::shares_a_record_beside_a_map)
+            || f.blocks.iter().flat_map(|b| &b.instructions).any(|inst| match inst {
+                // A record widened into a union is still a record, and a union's own map member taken out
+                // of it is that map.
+                Instruction::Coerce { from_ty, to_ty, .. } => {
+                    !matches!(from_ty, Type::Object { .. }) && may_hold_record(from_ty) && holds_map(to_ty) && !has_member(from_ty, to_ty)
+                }
+                Instruction::IsType { val, ty, .. } | Instruction::MatchesSchema { val, target: ty, .. } => {
+                    f.temp_types.get(val).is_some_and(may_hold_record) && holds_map(ty)
+                }
+                _ => false,
+            })
+    })
+}
+
+fn has_member(ty: &Type, member: &Type) -> bool {
+    matches!(ty, Type::Union(members) if members.contains(member))
+}
+
+fn may_hold_record(ty: &Type) -> bool {
+    match ty {
+        Type::Union(members) => members.iter().any(may_hold_record),
+        Type::Object { .. } | Type::Named(_) => true,
+        _ => ty.is_any_val(),
+    }
+}
+
+/// Whether this is a string-keyed map, or a list or map of them. A record with a map field is not one.
+fn holds_map(ty: &Type) -> bool {
+    match ty {
+        Type::Union(members) | Type::FixedArray(members) => members.iter().any(holds_map),
+        Type::Array(element) => holds_map(element),
+        Type::Map { key, value, .. } => !key.is_integer() || holds_map(value),
+        _ => false,
+    }
 }
 
 /// Whether any module reads a value through `lin_view_as`.

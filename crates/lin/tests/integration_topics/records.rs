@@ -18053,3 +18053,101 @@ f([a, a])
         assert_eq!(run_rc_exact(&program), vec!["3 2 2 3 4 4"], "{ty}");
     }
 }
+
+/// A record that went through a union and is narrowed to a map type is a copy there, whatever the other
+/// members of the union are, so a write through the map faults instead of being lost.
+#[test]
+fn test_a_write_through_a_map_view_of_a_record_from_a_union_faults() {
+    let prelude = r##"import { print } from "std/io"
+type R = { "n": Int32 }
+val r: R = { "n": 1 }
+"##;
+    let write = |a: &str| format!("if {a} is {{ String: AnyVal }} then\n  val m: {{ String: AnyVal }} = {a}\n  m[\"n\"] = 2\n");
+    let cases = [
+        ("one", format!("val t: R | String = r\nval a: AnyVal = t\n{}", write("a"))),
+        ("two", format!("val u: R | String = r\nval t: R | String | Boolean = u\nval a: AnyVal = t\n{}", write("a"))),
+        ("record_member", format!("type Q = {{ \"q\": String }}\nval t: R | Q = r\nval a: AnyVal = t\n{}", write("a"))),
+        ("in_list", format!("val l: (R | Int32)[] = [r]\nval a: AnyVal = l[0]\n{}", write("a"))),
+        ("in_map", format!("val h: {{ String: R | String }} = {{ \"k\": r }}\nval a: AnyVal = h[\"k\"]\n{}", write("a"))),
+        ("in_field", format!("type B = {{ \"in\": R | String }}\nval b: B = {{ \"in\": r }}\nval a: AnyVal = b[\"in\"]\n{}", write("a"))),
+        (
+            "returned",
+            "val view = (a: AnyVal): { String: AnyVal } | Null =>\n  if a is { String: AnyVal } then\n    return a\n  return null\nval t: R | String = r\nval m = view(t)\nif m != null then\n  m[\"n\"] = 2\n".to_string(),
+        ),
+        (
+            "generic",
+            "val put = <V>(m: { String: V }, v: V): Null => m[\"n\"] = v\nval t: R | String = r\nval a: AnyVal = t\nif a is { String: Int32 } then\n  put(a, 2)\n".to_string(),
+        ),
+    ];
+    for (name, body) in cases {
+        let err = run_expect_err(&format!("{prelude}{body}print(r)\n"));
+        assert!(err.contains("a write to it would be lost"), "{name}: {err}");
+    }
+    let thread = r##"import { async, await } from "std/async"
+import { print } from "std/io"
+type R = { "n": Int32 }
+val job = async(() =>
+  val r: R = { "n": 1 }
+  val t: R | String = r
+  val a: AnyVal = t
+  if a is { String: AnyVal } then
+    val m: { String: AnyVal } = a
+    m["n"] = 2
+  return r["n"]
+)
+print(await(job))
+"##;
+    let out = run(thread).join("\n");
+    assert!(out.contains("a write to it would be lost"), "{out}");
+}
+
+#[test]
+fn test_a_map_view_of_a_record_from_a_union_made_in_another_module_faults() {
+    let lib = r##"type R = { "n": Int32 }
+export val write = (n: Int32): Int32 =>
+  val r: R = { "n": n }
+  val t: R | String = r
+  val a: AnyVal = t
+  if a is { String: AnyVal } then
+    val m: { String: AnyVal } = a
+    m["n"] = 2
+  return r["n"]
+"##;
+    let proj = TempProject::new("map_view_union", &[("lib.lin", lib)]);
+    let main = format!(
+        "import {{ print }} from \"std/io\"\nimport {{ write }} from \"{}\"\nprint(write(1))\n",
+        proj.path("lib")
+    );
+    let err = run_expect_err(&main);
+    assert!(err.contains("a write to it would be lost"), "{err}");
+}
+
+/// A map held in a union beside a record is the map itself: writes through it arrive and it stays live.
+#[test]
+fn test_a_map_from_a_union_stays_writable_and_live() {
+    let source = r##"import { print } from "std/io"
+type R = { "n": Int32 }
+val r: R = { "n": 1 }
+val h: { String: AnyVal } = { "n": 1 }
+val u: R | { String: AnyVal } = h
+val t: R | { String: AnyVal } | String = u
+val a: AnyVal = t
+if a is { String: AnyVal } then
+  val m: { String: AnyVal } = a
+  h["n"] = 7
+  print(m["n"])
+  m["k"] = 3
+val l: (R | { String: AnyVal })[] = [h, r]
+val set = (m: { String: AnyVal }): Null => m["n"] = 8
+val first: AnyVal = l[0]
+if first is { String: AnyVal } then
+  set(first)
+print(h)
+val second: AnyVal = l[1]
+if second is { String: AnyVal } then
+  val copy: { String: AnyVal } = { ...second }
+  copy["n"] = 9
+  print("${copy["n"]} ${r["n"]}")
+"##;
+    assert_eq!(run(source), ["7", r#"{"n": 8, "k": 3}"#, "9 1"]);
+}
