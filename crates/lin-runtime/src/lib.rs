@@ -45,6 +45,21 @@ unsafe impl std::alloc::GlobalAlloc for FastMiMalloc {
     }
 }
 
+/// `mi_option_page_reclaim_on_free` in mimalloc 3's `mi_option_t`.
+#[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
+const MI_OPTION_PAGE_RECLAIM_ON_FREE: std::ffi::c_int = 35;
+
+/// Let a thread that frees into a full page another thread has given up take the page over, so that
+/// the rest of the page's frees need no atomic operation (values are often freed by another thread
+/// than the one that made them). `MIMALLOC_PAGE_RECLAIM_ON_FREE` still wins.
+pub(crate) fn configure_allocator() {
+    #[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
+    // SAFETY: sets the default of an option; does not allocate.
+    unsafe {
+        mi_option_set_default(MI_OPTION_PAGE_RECLAIM_ON_FREE, 1);
+    }
+}
+
 /// A new block for a heap object, aligned to 8 at most. Under mimalloc a small one is taken straight
 /// from its small-block entry point, without the layers `std::alloc::alloc` goes through. Null when
 /// memory is out.
@@ -82,6 +97,7 @@ const MI_SMALL_SIZE_MAX: usize = 128 * std::mem::size_of::<*const u8>();
 extern "C" {
     fn mi_malloc_small(size: usize) -> *mut std::ffi::c_void;
     fn mi_zalloc_small(size: usize) -> *mut std::ffi::c_void;
+    fn mi_option_set_default(option: std::ffi::c_int, value: std::ffi::c_long);
 }
 
 #[cfg(feature = "leak-count")]
@@ -152,3 +168,24 @@ pub mod regex;
 pub mod repr_verify;
 pub mod url;
 pub mod yaml;
+
+#[cfg(all(test, feature = "mimalloc-allocator", not(feature = "leak-count")))]
+mod allocator_option_tests {
+    /// The option is a bare index, which another mimalloc version would give to another option.
+    #[test]
+    fn the_option_index_is_still_page_reclaim_on_free() {
+        extern "C" {
+            fn mi_option_get(option: std::ffi::c_int) -> std::ffi::c_long;
+        }
+        if std::env::var_os("MIMALLOC_PAGE_RECLAIM_ON_FREE").is_some() {
+            return;
+        }
+        super::configure_allocator();
+        // SAFETY: reads options.
+        unsafe {
+            assert_eq!(mi_option_get(super::MI_OPTION_PAGE_RECLAIM_ON_FREE), 1);
+            // `page_full_retain`, the option after it, by its default.
+            assert_eq!(mi_option_get(super::MI_OPTION_PAGE_RECLAIM_ON_FREE + 1), 2);
+        }
+    }
+}
