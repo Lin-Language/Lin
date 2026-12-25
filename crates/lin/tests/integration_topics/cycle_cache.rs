@@ -121,7 +121,7 @@ fn test_a_cycle_entry_from_another_compiler_or_damaged_is_checked_again() {
 #[test]
 fn test_a_cached_cycle_builds_the_same_binary() {
     let dir = project("binary");
-    let mut built = |name: &str| {
+    let built = |name: &str| {
         let out = lin(&dir, &["build", "main.lin", "-o", name]);
         assert!(out.status.success(), "lin build failed:\n{}", String::from_utf8_lossy(&out.stderr));
         std::fs::read(dir.join(name)).unwrap()
