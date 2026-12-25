@@ -2352,12 +2352,9 @@ impl Checker {
             return Err(Diagnostic::error(
                 span,
                 format!(
-                    "Stream `{}` is used after it was consumed — a Stream is an affine resource \
-                     (use-at-most-once); it is moved into the first stream operation it flows into \
-                     (any std/iter combinator dispatched to a stream backend — map/filter/take/\
-                     drop/flatMap/takeWhile/dropWhile/flatten/concat/reduce/find/some/every/while/\
-                     for — or any std/stream op: lines/linesMax/chunks/writeStream/drain/collect/\
-                     readText/close/promise). Re-open the source for a second pass.",
+                    "Stream `{}` is used after it was consumed — a stream is affine: it can be used once, and \
+                     passing it to a function consumes it. Use the stream that function returns, \
+                     or open the source again for a second pass.",
                     name
                 ),
             ).with_note(def_span.unwrap_or(span), "first bound here"));

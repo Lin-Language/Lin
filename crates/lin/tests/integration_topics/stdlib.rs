@@ -6525,3 +6525,51 @@ show("\"a\"b\"\",c", false)
         ]
     );
 }
+
+// Passing a stream to a function consumes it (spec 27.9.5), whatever the function is.
+#[test]
+fn test_a_stream_passed_to_a_function_is_consumed() {
+    for after in [
+        "val a = peek(s)\nval b = s.collect()",
+        "val a = same(s)\nval b = s.collect()",
+        "val a = s.same()\nval b = s.peek()",
+        "val a = s.peek()\nval b = s.promise()",
+        "val fs = [peek]\nval a = fs[0](s)\nval b = s.collect()",
+    ] {
+        let src = format!(
+            r#"import {{ readStream, lines, collect, promise }} from "std/stream"
+val peek = (x: Stream<String>) => x.collect()
+val same = (x: Stream<String>): Stream<String> => x
+val s = readStream("aff.txt").lines()
+{after}
+"#
+        );
+        let (ok, out) = check_source(&src);
+        assert!(!ok && out.contains("used after it was consumed"), "{after}\n{out}");
+    }
+}
+
+#[test]
+fn test_a_stream_passed_on_once_is_accepted() {
+    let path = scratch("stream_passed_once.txt");
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ writeFile }} from "std/fs"
+import {{ readStream, lines, collect }} from "std/stream"
+writeFile("{path}", "a\nb\n")
+val peek = (x: Stream<String>) => x.collect()
+val same = (x: Stream<String>): Stream<String> => x
+val s = readStream("{path}").lines()
+val t = same(s)
+print("${{t}}")
+val u = t.same()
+print("${{peek(u)}}")
+val pick = (first: Boolean) =>
+  val a = readStream("{path}").lines()
+  return if first then peek(a) else a.collect()
+print("${{pick(true)}} ${{pick(false)}}")
+"#,
+        path = path.display()
+    );
+    assert_eq!(run(&src), ["[object]", r#"["a", "b"]"#, r#"["a", "b"] ["a", "b"]"#]);
+}
