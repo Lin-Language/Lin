@@ -276,12 +276,12 @@ impl Checker {
         self.note_call(callee, &arg_tys, &result_ty, log_mark);
     }
 
-    fn mentions_stream(&self, ty: &Type) -> bool {
+    pub(crate) fn mentions_stream(&self, ty: &Type) -> bool {
         matches!(ty, Type::Stream(_)) || matches!(ty, Type::Union(ms) if ms.iter().any(|m| self.mentions_stream(m)))
     }
 
     /// Whether a value of `ty` can hold a function (so passing it may hand over a closure).
-    fn mentions_function(&self, ty: &Type, fuel: u8) -> bool {
+    pub(crate) fn mentions_function(&self, ty: &Type, fuel: u8) -> bool {
         if fuel == 0 {
             return true;
         }

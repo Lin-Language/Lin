@@ -455,7 +455,18 @@ early()
 
 /// `source` prints `before`, then faults naming `place`, optimised, unoptimised and under ASan.
 fn assert_stale_read_faults(source: &str, before: &str, place: &str) {
-    let want = format!("`{place}` was tested, then changed by a later part of the same condition");
+    assert_changed_read_faults(source, None, before, place, "by a later part of the same condition");
+}
+
+fn assert_changed_read_faults(source: &str, lib: Option<&str>, before: &str, place: &str, cause: &str) {
+    let want = format!("`{place}` was tested, then changed {cause}");
+    let lib_name = lib.map(|lib| {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let name = format!("lin_stale_lib_{id}");
+        std::fs::write(workspace_root().join(format!("target/{name}.lin")), lib).expect("write lib");
+        name
+    });
+    let source = &source.replace("{LIB}", lib_name.as_deref().unwrap_or(""));
     let check = |cmd: Command, how: &str| {
         let bin = compiled_ok(cmd, source);
         let out = Command::new(&bin).output().expect("failed to run binary");
@@ -580,4 +591,180 @@ run({ "type": "r", "u": 1 }, () => true)
 "##;
     let (ok, text) = check_source(src);
     assert!(ok && text.contains("may pass a copy of `c`"), "{text}");
+}
+
+const AFTER_CALL_HEAD: &str = r##"import { print } from "std/io"
+var x: String | Int32 = "text"
+val need = (s: String): String => "${s}!"
+"##;
+
+const AFTER_CALL_TAIL: &str = r##"val g = (): Int32 =>
+  x = 5
+  return 1
+print(f(() => 1))
+print(f(g))
+"##;
+
+/// A function declared after the test, and so unknown where the call is checked.
+#[test]
+fn test_narrowing_is_tested_after_a_call_to_a_function_declared_later() {
+    let bodies = [
+        "  if x is String then\n    val b = g()\n    return need(x)\n  return \"none\"\n",
+        "  if x is Int32 then return \"none\"\n  val b = g()\n  return need(x)\n",
+        "  if x is Int32 then\n    return \"none\"\n  else\n    val b = g()\n  return need(x)\n",
+        "  if x is String then\n    if 1 > 0 then\n      val b = g()\n    return need(x)\n  return \"none\"\n",
+        "  return match x\n    is String when g() > 0 => need(x)\n    else => \"none\"\n",
+        "  return match x\n    is String =>\n      val b = g()\n      need(x)\n    else => \"none\"\n",
+        "  val inner = (): String =>\n    if x is String then\n      val b = g()\n      return need(x)\n    return \"none\"\n  return inner()\n",
+        "  if x is String then\n    val ys = [1].map(i => g())\n    return need(x)\n  return \"none\"\n",
+        "  if x is String then\n    val n = [1].reduce(0, (a, i) => g())\n    return \"${need(x)}\"\n  return \"none\"\n",
+    ];
+    for body in bodies {
+        let source = format!(
+            "import {{ map, reduce }} from \"std/iter\"\n{AFTER_CALL_HEAD}val f = (g: () => Int32): String =>\n{body}{AFTER_CALL_TAIL}"
+        );
+        assert_changed_read_faults(&source, None, "text!", "x", "by a call");
+    }
+}
+
+#[test]
+fn test_narrowing_is_tested_after_a_call_in_a_loop_at_module_level_and_of_an_import() {
+    // Read early in a turn of a loop, written late in the turn before.
+    let source = format!(
+        r##"import {{ range, for }} from "std/iter"
+{AFTER_CALL_HEAD}val f = (g: () => Int32): Null =>
+  range(0, 3).for(i =>
+    if x is String then
+      g()
+      print(need(x))
+  )
+f(() => 1)
+val g = (): Int32 =>
+  x = 5
+  return 1
+f(g)
+"##
+    );
+    assert_changed_read_faults(&source, None, "text!\ntext!\ntext!", "x", "by a call");
+    let source = format!(
+        r##"{AFTER_CALL_HEAD}if x is String then
+  g()
+  print(need(x))
+  g()
+  print(need(x))
+val g = (): Null =>
+  x = 5
+  return null
+"##
+    );
+    assert_changed_read_faults(&source, None, "", "x", "by a call");
+    let source = r##"import { print } from "std/io"
+import { call } from "./{LIB}"
+var n: Int32 | Null = 1
+val f = (g: () => Null): Int32 =>
+  if n != null then
+    call(g)
+    return n + 1
+  return 0
+print(f(() => null))
+print(f((): Null => n = null))
+"##;
+    let lib = "export val call = (g: () => Null): Null => g()\n";
+    assert_changed_read_faults(source, Some(lib), "2", "n", "by a call");
+}
+
+#[test]
+fn test_narrowing_of_any_union_and_of_a_local_var_is_tested_after_a_call() {
+    let source = r##"import { print } from "std/io"
+type R = { "n": Int32 }
+var x: R | Null = { "n": 4 }
+val f = (g: () => Null): Int32 =>
+  if x != null then
+    g()
+    return x["n"]
+  return 0
+print(f(() => null))
+print(f((): Null => x = null))
+"##;
+    assert_changed_read_faults(source, None, "4", "x", "by a call");
+    let source = r##"import { print } from "std/io"
+val outer = (): String =>
+  var y: String | Int32 = "loc"
+  val f = (g: () => Null): String =>
+    if y is String then
+      g()
+      return "s ${y}"
+    return "none"
+  val set = (): Null => y = 5
+  print(f(() => null))
+  return f(set)
+print(outer())
+"##;
+    assert_changed_read_faults(source, None, "s loc", "y", "by a call");
+}
+
+#[test]
+fn test_narrowing_across_calls_that_cannot_write_or_are_tested_again_is_accepted() {
+    let source = r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { length, push } from "std/array"
+type R = { "n": Int32 }
+var x: R | Null = { "n": 4 }
+var s: String | Int32 = "text"
+var total = 0
+val seen: Int32[] = []
+val note = (n: Int32): Null =>
+  seen.push(n)
+  total = total + n
+  return null
+val need = (v: String): String => "${v}!"
+val read = (g: () => Null): String =>
+  if x != null then
+    note(x["n"])
+    range(0, 2).for(i => note(i))
+    print("${seen.length()} ${total} ${x["n"]}")
+  if s is String then
+    g()
+    if s is String then return need(s)
+    return "changed"
+  return "none"
+print(read(() => null))
+print(read((): Null => s = 5))
+val drop = (): Null => x = null
+drop()
+print(x is Null)
+"##;
+    assert_union_case(source, &["3 5 4", "text!", "6 10 4", "changed", "true"]);
+}
+
+/// A test the program makes after the call is enough, and one that proves less than the earlier
+/// narrowing said is not.
+#[test]
+fn test_a_test_after_a_call_settles_only_what_it_proves() {
+    let source = r##"import { print } from "std/io"
+var x: String | Int32 | Boolean = "text"
+val need = (s: String): String => "${s}!"
+val f = (g: () => Null): String =>
+  if x is Boolean then return "boolean"
+  g()
+  if x != "other" then
+    return match x
+      is String => need(x)
+      else => "number ${x}"
+  return "other"
+print(f(() => null))
+print(f((): Null => x = 7))
+"##;
+    assert_union_case(source, &["text!", "number 7"]);
+    let source = r##"import { print } from "std/io"
+var x: String | Int32 | Boolean = "text"
+val f = (g: () => Null): String =>
+  if x is Boolean then return "boolean"
+  g()
+  if x != "other" then return "${x}"
+  return "other"
+print(f(() => null))
+print(f((): Null => x = true))
+"##;
+    assert_changed_read_faults(source, None, "text", "x", "by a call");
 }

@@ -117,6 +117,9 @@ pub(crate) fn written_as(object: &Expr, key: &Expr) -> String {
     format!("{}[{}]", of(object), of(key))
 }
 
+/// What changed a value that a condition tested, for the message of a read that no longer fits.
+const LATER_OPERAND: &str = "by a later part of the same condition";
+
 /// `Null` written as the pattern of an `is`.
 fn is_null_pattern(pattern: &Pattern) -> bool {
     match pattern {
@@ -2444,7 +2447,7 @@ impl Checker {
         Ok(match unsure_of {
             Some(declared) => {
                 let held = TypedExpr::LocalGet { slot, ty: declared, span };
-                self.checked_read(&held, &ty, name, read, span)
+                self.checked_read(&held, &ty, name, LATER_OPERAND, read, span)
             }
             None => read,
         })
@@ -2518,7 +2521,7 @@ impl Checker {
                     },
                 };
                 return Ok(match held {
-                    Some(held) => self.checked_read(&held, &narrowed, &crate::checker::expr::written_as(object, key), read, span),
+                    Some(held) => self.checked_read(&held, &narrowed, &crate::checker::expr::written_as(object, key), LATER_OPERAND, read, span),
                     None => read,
                 });
             }
@@ -2544,7 +2547,7 @@ impl Checker {
                         span,
                     };
                     return Ok(match checked {
-                        Some((held, variant)) => self.checked_read(&held, &variant, name, read, span),
+                        Some((held, variant)) => self.checked_read(&held, &variant, name, LATER_OPERAND, read, span),
                         None => read,
                     });
                 }

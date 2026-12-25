@@ -28,6 +28,7 @@ mod intrinsics;
 mod literal_tails;
 mod pair_shape;
 mod ops;
+mod after_call;
 mod alias_written;
 mod any_widening;
 mod seed_join;
@@ -811,6 +812,13 @@ impl Checker {
         let id = self.next_lambda_id;
         self.next_lambda_id += 1;
         id
+    }
+
+    /// Whether the function bound to `slot` is one of the library's, which runs user code only
+    /// through what it is handed.
+    pub(crate) fn is_library(&self, slot: usize) -> bool {
+        self.intrinsic_slots.contains_key(&slot)
+            || self.std_import_slots.get(&slot).is_some_and(|(path, name)| !self.mocked_exports.contains(&(path.clone(), name.clone())))
     }
 
     fn check_module_pass(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
