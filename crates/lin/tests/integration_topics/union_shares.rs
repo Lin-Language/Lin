@@ -120,3 +120,77 @@ fn test_a_write_to_a_shared_record_read_as_a_map_faults() {
         assert!(err.contains("copied to be read as a map"), "{write}: {err}");
     }
 }
+
+// #1303, #1253: an annotated destructuring converts its value as an annotated `val` does, so a write
+// through a name of a wider type cannot reach the narrower value.
+#[test]
+fn test_annotated_destructuring_to_wider_types_copies_like_a_val() {
+    assert_union_case(
+        r##"import { print } from "std/io"
+type Q = { "t": "q" }
+type N = { "t": "p", "k": UN | Null, "n": Int32 }
+type UN = N | Q
+type W = { "t": "p", "k": UW | Null, "n": Int32 | String }
+type UW = W | Q
+type E = NE | L
+type NE = { "k": "n", "v": Int32, "one": E | Null }
+type L = { "k": "l", "v": Int32 }
+type WE = WNE | WL
+type WNE = { "k": "n", "v": Int32 | String, "one": WE | Null }
+type WL = { "k": "l", "v": Int32 | String }
+val num = (e: E): Int32 => if e is L then e["v"] + 1 else 0
+val leaf: E = { "k": "l", "v": 5 }
+val a: N = { "t": "p", "k": null, "n": 5 }
+val obj: { "a": N } = { "a": a }
+val { "a": w1 }: { "a": W } = obj
+w1["n"] = "boom"
+val tup: [N, Int32] = [a, 1]
+val [w2, i]: [W, Int32] = tup
+w2["n"] = "boom"
+val deep: { "o": { "a": N } } = { "o": { "a": a } }
+val { "o": { "a": w3 } }: { "o": { "a": W } } = deep
+w3["n"] = "boom"
+val two: { "a": N, "b": Int32 } = { "a": a, "b": 1 }
+val { "b": b, ...rest }: { "a": W, "b": Int32 } = two
+val w4 = rest["a"]
+w4["n"] = "boom"
+val es: { "e": E } = { "e": leaf }
+val { "e": w5 }: { "e": WE } = es
+if w5 is WL then w5["v"] = "changed text here"
+val et: [E, Int32] = [leaf, 1]
+val [w6, j]: [WE, Int32] = et
+if w6 is WL then w6["v"] = "changed text here"
+val f = (): Null =>
+  val { "a": w }: { "a": W } = obj
+  w["n"] = "boom"
+  print("${w}")
+f()
+print("${a["n"] + 1} ${obj} ${num(leaf)} ${w1["n"]} ${w2["n"]} ${w3["n"]} ${w4["n"]} ${b} ${i} ${j}")
+"##,
+        &[
+            r#"{"t": "p", "k": null, "n": "boom"}"#,
+            r#"6 {"a": {"t": "p", "k": null, "n": 5}} 6 boom boom boom boom 1 1 1"#,
+        ],
+    );
+}
+
+#[test]
+fn test_annotated_destructuring_to_the_same_types_shares() {
+    assert_union_case(
+        r##"import { print } from "std/io"
+import { push } from "std/array"
+type N = { "n": Int32 }
+val a: N = { "n": 5 }
+val xs: Int32[] = [1]
+val s: { "a": N, "xs": Int32[], "more": Int32 } = { "a": a, "xs": xs, "more": 0 }
+val { "a": x, "xs": ys }: { "a": N, "xs": Int32[] } = s
+x["n"] = 9
+ys.push(2)
+val t: [N, Int32[]] = [a, xs]
+val [y, zs]: [N, Int32[]] = t
+zs.push(3)
+print("${a} ${xs} ${y}")
+"##,
+        &[r#"{"n": 9} [1, 2, 3] {"n": 9}"#],
+    );
+}

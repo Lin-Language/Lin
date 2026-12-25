@@ -99,6 +99,22 @@ impl Checker {
         }
     }
 
+    /// The statements of a destructuring: the conversion of its value, when it has one, then the
+    /// pattern's reads and the nested patterns'.
+    fn after_conversion(&mut self, converted: Option<TypedStmt>, destructure: TypedStmt, mut extra: Vec<TypedStmt>) -> TypedStmt {
+        match converted {
+            Some(first) => {
+                extra.insert(0, destructure);
+                self.trailing_stmts = extra;
+                first
+            }
+            None => {
+                self.trailing_stmts = extra;
+                destructure
+            }
+        }
+    }
+
     pub(crate) fn check_stmt(&mut self, stmt: &Stmt) -> Result<TypedStmt, Diagnostic> {
         match stmt {
             Stmt::Val {
@@ -238,6 +254,25 @@ impl Checker {
                 // Object/array destructuring: bind each field/element to its own slot
                 // by emitting a Destructure statement that codegen handles properly.
                 self.require_destructurable(pattern, &ty, *span)?;
+                // A destructuring annotation converts the value exactly as `val w: T = a` does: bind it
+                // under the written type first and take the pattern apart from that.
+                let mut converted = None;
+                if type_ann.is_some()
+                    && matches!(pattern, lin_parse::ast::Pattern::Object(..) | lin_parse::ast::Pattern::Array(..))
+                    && typed_value.ty() != ty
+                {
+                    let slot = self.env.define("__destr_src".to_string(), ty.clone(), false);
+                    let read = TypedExpr::LocalGet { slot, ty: ty.clone(), span: value.span() };
+                    let value = std::mem::replace(&mut typed_value, read);
+                    converted = Some(TypedStmt::Val {
+                        slot,
+                        name: None,
+                        value,
+                        ty: ty.clone(),
+                        annotated: annotated_concrete,
+                        span: *span,
+                    });
+                }
                 match pattern {
                     lin_parse::ast::Pattern::Object(fields, obj_rest, _) => {
                         self.reject_object_pattern_on_int_map(&ty, !fields.is_empty(), *span)?;
@@ -307,8 +342,7 @@ impl Checker {
                         for (s, pat, nty) in nested {
                             self.bind_destructure_param(&pat, s, &nty, *span, &mut extra)?;
                         }
-                        self.trailing_stmts = extra;
-                        return Ok(result);
+                        return Ok(self.after_conversion(converted, result, extra));
                     }
                     lin_parse::ast::Pattern::Array(elements, arr_rest, _) => {
                         self.reject_refutable_elements(elements);
@@ -375,8 +409,7 @@ impl Checker {
                         for (s, pat, nty) in nested {
                             self.bind_destructure_param(&pat, s, &nty, *span, &mut extra)?;
                         }
-                        self.trailing_stmts = extra;
-                        return Ok(result);
+                        return Ok(self.after_conversion(converted, result, extra));
                     }
                     _ => {}
                 }
