@@ -834,6 +834,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **`groupBy` per-row work.** The map is a `val` (not a captured cell read and retained per row) and the callback's `match` is a statement (no boxed, discarded result) | stdlib | | about 40 ms of 750 on analytics |
 | **Typed `unique` over record arrays.** Record elements are deduplicated with a structural hash of their fields plus the typed same-layout equality (no per-element key string or box); records with array/map/tagged fields keep the dynamic key path | runtime `array.rs`/`sealed.rs` | #596 | `micro_unique_records` 100k records x10: 1960 ms to 19 ms (~100x) |
 | **Typed decode in one pass.** `T.fromJson(readJson(path))`, when the parsed tree has no other use, parses the file straight into `T`'s records, lists and string-keyed maps, builds a sum type's object straight into the map its variant is made from, and reads a `T | U` as whichever member alone can hold an object or a list. Other unions, integer-keyed maps, tuples and `AnyVal` parts are parsed as trees and decoded as before; anything that is not a success (malformed text, a mismatch, a repeated field) reruns the two-step form, which alone produces errors. `LIN_NO_JSON_SOURCE_FUSE=1` disables it | `lin-ir/src/json_source_fuse.rs`, runtime `json_typed.rs` | #1139 | 200,000 six-field records, 15 MB: 270 ms to 52 ms. 1,000 sum values: 675 to 305 µs; 1,000 records holding a map: 970 to 455 µs |
+| **JSON scalars, record shapes and writing.** A typed decode takes a scalar of its field's exact kind and range as it is and writes a number list straight into its flat buffer. A parsed object whose names and types match one of the 16 shapes its thread last built is allocated from that shape, without the descriptor lock or a layout pass. `writeJson` writes its own text, byte for byte what `serde_json` wrote, and reads a number list where it lies | runtime `json_typed.rs`, `json.rs`, `json_serialize.rs` | | § JSON against Go and Node: untyped read of 100k records 71 to 40 ms |
 | **Faster `fromJson`.** Map values validated by a slot-table pass, union probes without path clones, object fields read by byte key | runtime `decode.rs` | #217, `a0dae76f`, `9c7a72a4` | `micro_fromjson_map` −41% |
 | **Threads.** Scalar worker replies and cached-box messages cross threads without a copy | runtime | #449 | |
 | **`std/datetime`** day-of-year from a month table | runtime | `9c93a602` | |
@@ -1289,6 +1290,37 @@ Fourteen small programs doing the same work, Go written as a Go programmer would
 | text search | 222 | 638 | 563 | 0.39 | 10 | 10 |
 | hash join and aggregate | 211 | 688 | 703 | 0.31 | 20 | 21 |
 | sales report | 174 | 1501 | 1476 | 0.12 | 18 | 38 |
+
+### JSON against Go and Node (2026-12-25)
+
+Six programs, each reading a document (`r`) and writing it back (`rw`), against Go 1.27.5 `encoding/json` and Node 26. Median of 7, wall time and peak memory; 7 to 22 MB of JSON each. The programs' output agrees.
+
+| program | what it parses into | Lin | Go | Node |
+|---|---|---|---|---|
+| records r | 100k records, typed | 46 ms, 40 MB | 96 ms, 56 MB | 99 ms, 105 MB |
+| records rw | | 65 ms, 80 MB | 151 ms, 93 MB | 128 ms, 134 MB |
+| anyval r | the same file, untyped | 40 ms, 46 MB | 275 ms, 108 MB | 98 ms, 106 MB |
+| anyval rw | | 59 ms, 74 MB | 387 ms, 188 MB | 128 ms, 136 MB |
+| config r | a 22 KB document, 1000 times | 69 ms, 6 MB | 162 ms, 8 MB | 84 ms, 50 MB |
+| config rw | | 103 ms, 8 MB | 277 ms, 8 MB | 124 ms, 51 MB |
+| nested r | records of records and lists | 36 ms, 48 MB | 78 ms, 40 MB | 83 ms, 90 MB |
+| nested rw | | 52 ms, 72 MB | 114 ms, 66 MB | 104 ms, 107 MB |
+| numbers r | number lists | 23 ms, 18 MB | 39 ms, 20 MB | 43 ms, 59 MB |
+| numbers rw | | 31 ms, 36 MB | 69 ms, 48 MB | 62 ms, 71 MB |
+| strings r | string lists | 19 ms, 30 MB | 40 ms, 25 MB | 65 ms, 94 MB |
+| strings rw | | 25 ms, 54 MB | 67 ms, 47 MB | 84 ms, 127 MB |
+
+Three runtime changes came out of profiling these. Instructions, read and write:
+
+| program | before | exact scalars taken as they are | recent record shapes per thread | own JSON writer |
+|---|---|---|---|---|
+| records rw | 1307M | 1231M | 1230M | 1180M |
+| anyval r | 1214M | 1214M | 786M | 787M |
+| anyval rw | 1543M | 1543M | 1114M | 1060M |
+| config rw | 2028M | 1834M | 1834M | 1738M |
+| nested rw | 889M | 854M | 854M | 809M |
+| numbers rw | 727M | 628M | 627M | 539M |
+| strings rw | 400M | 376M | 376M | 344M |
 
 ### All seven languages, 2026-12-23
 
