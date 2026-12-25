@@ -523,20 +523,17 @@ impl<'ctx> Codegen<'ctx> {
                     // the array's runtime `elem_tag` and coerces the boxed element into the correct
                     // (flat or tagged) slot. This is the `push$AnyVal` / `push(jsonArr, …)` case (e.g.
                     // `(a: AnyVal) => push(a, 1)` applied to a flat `Int32[]`).
-                    // An `Iterator` buffer (`lin_iter`'s eager output, a tagged array of boxed `AnyVal`
-                    // elements) is the same case: the ownership contract says `Push` RETAINS a union
-                    // element's inner, so the move push would hand the slot a reference the caller's
-                    // release then drops (every heap element of `iterOf(local)` read back freed, #737).
-                    let arr_elem_dynamic = matches!(&arr_ty, Type::Array(e) | Type::Iterator(e) if Self::is_union_type(e));
+                    let arr_elem_dynamic = matches!(&arr_ty, Type::Array(e) if Self::is_union_type(e));
                     // A UNION/AnyVal element pushed into a CONCRETE heap `T[]` (e.g. an `AnyVal`-typed
                     // loop element flowing into a `String[]` accumulator — flatMap's inner
-                    // `inner.for(x => push(result, x))`). `rc_insert` models `Push` of a union
+                    // `inner.for(x => push(result, x))`), or into an `Iterator<T>` buffer (`lin_iter`'s
+                    // eager output, a tagged array, whatever `T` is). `rc_insert` models `Push` of a union
                     // element as a borrow (it RETAINS the element's inner, `union_use`), so the move push (`lin_array_push_tagged`,
                     // no retain) would leave the result holding a borrowed inner that the source frees
                     // → UAF. Route through the retaining `lin_push_dyn` to honour that contract. The
                     // element is already a boxed TaggedVal (union), so no fresh box / extra release.
                     let union_elem_into_concrete = Self::is_union_type(&elem_ty)
-                        && matches!(&arr_ty, Type::Array(_));
+                        && matches!(&arr_ty, Type::Array(_) | Type::Iterator(_));
                     if Self::is_union_type(&arr_ty) || arr_elem_flat || arr_elem_dynamic || union_elem_into_concrete {
                         // arr may be a boxed TaggedVal* wrapping a LinArray* (flat or tagged), or a
                         // raw flat LinArray*. Unbox if boxed, then lin_push_dyn dispatches on elem_tag.
