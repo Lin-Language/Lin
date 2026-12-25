@@ -169,7 +169,7 @@ impl Checker {
     /// The TAIL expression a function body evaluates to: the body itself, or a `Block`'s final
     /// expression. Used by the body-dispatch to detect a generic-call tail so the expected return
     /// type can drive its inference (ADR-017).
-    fn body_tail_expr(body: &lin_parse::ast::Expr) -> Option<&lin_parse::ast::Expr> {
+    pub(crate) fn body_tail_expr(body: &lin_parse::ast::Expr) -> Option<&lin_parse::ast::Expr> {
         use lin_parse::ast::Expr;
         match body {
             Expr::Block(_, final_expr, _, _) => match final_expr.as_ref() {
@@ -860,6 +860,8 @@ impl Checker {
         }
         let body_in_fn_ctx = self.function_typed_context || declared_ret.as_ref().is_some_and(super::expr::type_mentions_function);
         let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
+        let outer_guess = self.guessed_expectation;
+        self.guessed_expectation &= declared_ret.is_none();
         let typed_body_raw = match &declared_ret {
             Some(declared)
                 if super::expr::expected_pushes_into_branches(declared)
@@ -868,6 +870,7 @@ impl Checker {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
+            Some(declared) if super::expr::lambda_for_function(declared, body) => self.check_declared(body, declared)?,
             // A declared `AnyVal[]` return with an array-literal body: the literal is FRESH, so it adopts the
             // `AnyVal` element type instead of being inferred (`Int32[]`) and compared (containers are
             // invariant in their element type, simplification stage 7 / decision 4).
@@ -948,6 +951,7 @@ impl Checker {
             Some(declared) if declared.is_any_val() => Self::loosen_dynamic_literal(typed_body_raw),
             _ => typed_body_raw,
         };
+        self.guessed_expectation = outer_guess;
         self.function_typed_context = prev_fn_ctx;
         self.discard_tail = prev_discard;
         let ret_frame = self.pop_ret_frame();
@@ -1400,6 +1404,8 @@ impl Checker {
         }
         let body_in_fn_ctx = self.function_typed_context || declared_ret.as_ref().is_some_and(super::expr::type_mentions_function);
         let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
+        let outer_guess = self.guessed_expectation;
+        self.guessed_expectation &= declared_ret.is_none();
         let typed_body_raw = match &declared_ret {
             Some(declared)
                 if super::expr::expected_pushes_into_branches(declared)
@@ -1408,6 +1414,7 @@ impl Checker {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
+            Some(declared) if super::expr::lambda_for_function(declared, body) => self.check_declared(body, declared)?,
             // Tuple (FixedArray) declared return with an array-literal body: same as the first
             // `infer_function` copy above — see there for the full rationale.
             Some(declared @ Type::FixedArray(_)) if Self::body_tail_is_array_literal(body) => {
@@ -1479,6 +1486,12 @@ impl Checker {
             // callback whose return is still a free generic `U` (the common case) keeps plain
             // inference and stays free for the call site to solve from the body. The post-pass
             // `ret_type` reconciliation below still records the body's resulting type.
+            None if !self.guessed_expectation
+                && !crate::compat::contains_free_type_var(expected_ret)
+                && super::expr::lambda_for_function(expected_ret, body) =>
+            {
+                self.check_expr(body, expected_ret)?
+            }
             None if self.check_callback_body || Self::expected_ret_drives_body(expected_ret) => {
                 self.check_expr(body, expected_ret)?
             }
@@ -1551,6 +1564,7 @@ impl Checker {
             Some(declared) if declared.is_any_val() => Self::loosen_dynamic_literal(typed_body_raw),
             _ => typed_body_raw,
         };
+        self.guessed_expectation = outer_guess;
         self.function_typed_context = prev_fn_ctx;
         self.discard_tail = prev_discard;
         let ret_frame = self.pop_ret_frame();
@@ -1653,7 +1667,7 @@ impl Checker {
 
         let ret_type = if let Some(declared) = declared_ret {
             self.note_generic_tails(body, &declared);
-            if !checked_against_declared && !self.types_compatible(&body_ty, &declared) {
+            if !matches!(declared, Type::Null) && !checked_against_declared && !self.types_compatible(&body_ty, &declared) {
                 let mut msg = format!(
                     "Function body has type {}, declared return type is {}",
                     body_ty, declared

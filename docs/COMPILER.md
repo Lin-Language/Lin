@@ -566,6 +566,8 @@ After codegen emits a `.o` object file, `lin-compile` links it with the runtime 
 
 `LIN_LINKER=bundled|system|auto` (default `auto`) overrides the choice.
 
+On Linux, a `cc` (or `clang`) link under `auto` uses lld when one is installed: `ld.lld` on `PATH`, else `/usr/lib/llvm-22/bin/ld.lld`, passed as `-fuse-ld=lld`. It links several times faster than GNU ld. If that link fails, the same command is run again without it, so a program the system linker can link still links and any error shown is the system linker's. `LIN_LINKER=system` and `LIN_SANITIZE=address` leave the command as it is; `LIN_LINK_VERBOSE=1` prints each command run. A binary linked by lld is about 10% larger than by GNU ld once stripped (about 0.3 MB; 0.7 MB unstripped), as with the bundled lld: lld keeps the `.gcc_except_table` entries of runtime functions that `--gc-sections` removes. `.text` is slightly smaller, and the tables are read only while something unwinds.
+
 ### `LIN_SANITIZE=address` (AddressSanitizer for generated code)
 
 Setting `LIN_SANITIZE=address` makes `lin build` instrument the **generated** code: every defined LLVM function gets the `sanitize_address` attribute, LLVM's `asan` pass runs over the module (after the optimisation pipeline), and the link goes through `clang` with `-fsanitize=address` (system-linker path). Combine it with an ASan-instrumented runtime built **without mimalloc**, so heap operations go through ASan's allocator and a use-after-free in a compiled Lin program is reported as an ASan error rather than silently reusing mimalloc memory:

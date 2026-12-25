@@ -2488,6 +2488,21 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     // user-facing message by `classify_link_failure` (no `ld`/`collect2`/`linker` wording leaks to
     // the user). A successful link normally writes nothing, so capturing doesn't change observable
     // behaviour on success.
+    // lld links much faster than GNU ld. When it fails the command is run again as it was, so
+    // whatever links without lld still does and a failure is reported by the system linker.
+    if pref == toolchain::LinkerPref::Auto && !sanitize {
+        if let Some(lld) = toolchain::find_system_lld() {
+            let mut with_lld = toolchain::link_with_lld(&cmd, &lld);
+            log_link_command(&with_lld);
+            if let Ok(output) = with_lld.output() {
+                log_link_output(&output);
+                if output.status.success() {
+                    return Ok(());
+                }
+            }
+        }
+    }
+
     log_link_command(&cmd);
     let output = cmd.output().map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -2851,6 +2866,7 @@ fn link_inputs() -> Option<Vec<PathBuf>> {
     for tool in ["cc", "clang", "ld", "ld.lld"] {
         files.extend(std::env::split_paths(&path).map(|dir| dir.join(tool)).find(|p| p.is_file()));
     }
+    files.extend(toolchain::find_system_lld());
     Some(files)
 }
 
