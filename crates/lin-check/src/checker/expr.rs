@@ -228,6 +228,11 @@ fn paths_are_disjoint(a: &PlacePath, b: &PlacePath) -> bool {
     false
 }
 
+/// Whether `ty` is `AnyVal`, or a union with an `AnyVal` member.
+fn holds_any_val(ty: &Type) -> bool {
+    ty.is_any_val() || matches!(ty, Type::Union(members) if members.iter().any(Type::is_any_val))
+}
+
 /// The root identifier of a place EXPRESSION (the object of an index-assign target), peeling index
 /// steps. Used to invalidate narrowings rooted at the same identifier after a write through it.
 fn expr_place_root(expr: &Expr) -> Option<&str> {
@@ -932,7 +937,7 @@ impl Checker {
         let own_types = |t: &Type| t.contains_generic_var() && !crate::compat::contains_free_type_var(t);
         let generic_proof = own_types(target) && info.proven.iter().any(own_types);
         if info.proven.is_empty()
-            || !info.ty.is_any_val()
+            || !holds_any_val(&info.ty)
             || (!generic_proof
                 && self.types_compatible(&info.ty, target)
                 && !crate::compat::holds_unconverted_list(target, Some(&self.env))
@@ -1412,9 +1417,9 @@ impl Checker {
                 check_int_literal_fits(*v, expected, *span)?;
                 return Ok(TypedExpr::IntLit(*v, expected.clone(), *span));
             }
-            // A `Number` parameter's type takes a literal that every numeric type holds, as each concrete
-            // type does; specialisation gives it the instantiated type.
-            if matches!(expected, Type::TypeVar(id) if self.is_numeric_tv(*id)) && (0..=i64::from(i8::MAX)).contains(v) {
+            // A `Number` parameter's type takes a literal, as each concrete type does; specialisation
+            // gives it the instantiated type, which has to hold it.
+            if matches!(expected, Type::TypeVar(id) if self.is_numeric_tv(*id)) {
                 return Ok(TypedExpr::IntLit(*v, expected.clone(), *span));
             }
             // Integer-literal singleton refinement (mirrors ADR-010 for StrLit). A bare integer
@@ -2352,12 +2357,9 @@ impl Checker {
             return Err(Diagnostic::error(
                 span,
                 format!(
-                    "Stream `{}` is used after it was consumed — a Stream is an affine resource \
-                     (use-at-most-once); it is moved into the first stream operation it flows into \
-                     (any std/iter combinator dispatched to a stream backend — map/filter/take/\
-                     drop/flatMap/takeWhile/dropWhile/flatten/concat/reduce/find/some/every/while/\
-                     for — or any std/stream op: lines/linesMax/chunks/writeStream/drain/collect/\
-                     readText/close/promise). Re-open the source for a second pass.",
+                    "Stream `{}` is used after it was consumed — a stream is affine: it can be used once, and \
+                     passing it to a function consumes it. Use the stream that function returns, \
+                     or open the source again for a second pass.",
                     name
                 ),
             ).with_note(def_span.unwrap_or(span), "first bound here"));
@@ -3307,7 +3309,19 @@ impl Checker {
         }
         // The complement (union minus the matched member) — also confirms `matched` is an exact
         // member of the union, the precondition for narrowing in either direction.
-        let complement = place_ty.without_variant(&matched)?;
+        let Some(complement) = place_ty.without_variant(&matched) else {
+            // The union's `AnyVal` member takes a value of a type the union does not name.
+            if !(holds_any_val(&place_ty) && then_gets_matched && matches!(place, NarrowPlace::Ident(_)) && matched != Type::Null) {
+                return None;
+            }
+            // A record may hold more fields than the tested type, which stay readable: the test only
+            // proves the type, as it does of a plain `AnyVal`. Anything else is read as tested.
+            let record = self.flat_union_members(&matched).iter().any(|m| {
+                matches!(self.resolve_named_body(m).as_ref().unwrap_or(m), Type::Object { .. })
+            });
+            let (then_ty, proves) = if record { (None, vec![(matched, true)]) } else { (Some(matched), Vec::new()) };
+            return Some(NarrowTest { place, then_ty, else_ty: None, same_record: None, proves });
+        };
         // The matched branch narrows the place to the matched member alone; the other branch to
         // the complement.
         let (then_ty, else_ty) = if then_gets_matched {
@@ -6928,7 +6942,7 @@ pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
 fn adopt_number_literals(value: &mut TypedExpr, number: &Type) {
     fn fits(e: &TypedExpr, number: &Type) -> bool {
         match e {
-            TypedExpr::IntLit(v, ty, _) => (0..=i64::from(i8::MAX)).contains(v) && (ty == number || *ty == Type::Int32),
+            TypedExpr::IntLit(_, ty, _) => ty == number || *ty == Type::Int32,
             TypedExpr::If { then_br, else_br, .. } => fits(then_br, number) && fits(else_br, number),
             TypedExpr::Match { arms, .. } => arms.iter().all(|a| fits(&a.body, number)),
             TypedExpr::Block { expr, .. } => fits(expr, number),

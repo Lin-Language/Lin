@@ -7215,3 +7215,132 @@ fn test_many_recursive_record_unions_check_in_bounded_time() {
     };
     assert!(status.success());
 }
+
+// #1398: a parameter with no written type takes the type the function is used at, result included.
+#[test]
+fn test_function_without_parameter_types_is_refused_where_its_result_does_not_fit() {
+    let id = "val id = (x) => x\n";
+    let run_s = "val run = (g: (Int32) => String): String => g(3)\n";
+    for body in [
+        "val s: (Int32) => String = id\n",
+        "val h: { \"f\": (Int32) => String } = { \"f\": id }\n",
+        "val fs: ((Int32) => String)[] = [id]\n",
+        "val s: (Int32) => { \"a\": String } = (x) => return { \"a\": x }\nval w = (x) => { \"a\": x }\nval t: (Int32) => { \"a\": String } = w\n",
+        "val wrap = (x) => [x]\nval s: (Int32) => String[] = wrap\n",
+        "val gid = <T>(x: T): T => x\nval s: (Int32) => String = gid\n",
+        "val mk = (): (Int32) => (Int32) => String => (a) => return (x) => x\n",
+        "val a = run(if true then ((x) => x) else ((x) => \"a\"))\n",
+        "val a = run(id)\n",
+        "val both = <T>(g: (T) => String, v: T): String => g(v)\nval a = both(id, 3)\n",
+        "val both = <T>(v: T, g: (T) => String): String => g(v)\nval a = both(3, id)\n",
+        "val both = <T>(g: (T) => Int32, v: T): Int32 => g(v)\nval a = both(id, \"q\")\n",
+        // Accepted before a later use gives the parameter another type.
+        "val s: (Int32) => Int32 = id\nval a = id(\"abc\")\n",
+        "val s: (Int32 | String) => Int32 | String = id\nval a = id(3)\n",
+    ] {
+        let src = format!("{id}{run_s}{body}");
+        let (ok, msg) = check_source(&src);
+        assert!(!ok && (msg.contains("Expected type") || msg.contains("expected") || msg.contains("declared return type")), "{src}{msg}");
+    }
+}
+
+#[test]
+fn test_function_without_parameter_types_is_used_at_several_types() {
+    assert_union_case(
+        r##"import { print } from "std/io"
+val id = (x) => x
+val one = (x) => "a"
+val other = (x) => x
+val gid = <T>(x: T): T => x
+val num: (Int32) => Int32 = id
+val text: (String) => String = id
+val any: (Int32) => AnyVal = id
+val h: { "f": (Int32) => Int32, "g": (String) => String } = { "f": id, "g": id }
+val ns: (Int32) => String = one
+val gn: (Int32) => Int32 = gid
+val gs: (String) => String = gid
+val run = (g: (Int32) => Int32): Int32 => g(3)
+val both = <T, U>(g: (T) => U, v: T): U => g(v)
+val same = <T>(g: (T) => T, v: T): T => g(v)
+val mk = (): (Int32) => (Int32) => Int32 => (a) => return (x) => x
+print("${num(1)} ${text("t")} ${any(2)} ${h["f"](3)} ${h["g"]("z")} ${ns(0)} ${gn(4)} ${gs("s")}")
+print("${run(other)} ${run(if true then ((x) => x) else ((x) => 2))} ${mk()(1)(5)}")
+print("${both(id, 6)} ${both(id, "b")} ${same(id, 7)}")
+"##,
+        &["1 t 2 3 z a 4 s", "3 3 5", "6 b 7"],
+    );
+}
+
+// A lambda pushed into a list of functions is reported as the argument at fault, as for a parameter.
+#[test]
+fn test_a_function_pushed_into_a_list_of_another_function_type_is_the_reported_argument() {
+    for (call, argument) in [("hs.push(e => c = c + e)", 2), ("hs.set(0, e => c = c + e)", 3)] {
+        let src = format!(
+            r#"import {{ push, set }} from "std/array"
+var c = 0
+val hs: ((Int32) => Null)[] = []
+{call}
+"#
+        );
+        let (ok, out) = check_source(&src);
+        let want = format!("Argument {argument} has type (Int32) => Int32, expected (Int32) => Null");
+        assert!(!ok && out.contains(&want), "{call}\n{out}");
+    }
+}
+
+#[test]
+fn test_generic_type_is_usable_before_its_declaration() {
+    for (src, printed) in [
+        (r#"import { print } from "std/io"
+type Holder = { "p": Pair<Int32> }
+type Pair<T> = { "a": T, "b": T }
+val h: Holder = { "p": { "a": 1, "b": 2 } }
+print(h)
+"#, r#"{"p": {"a": 1, "b": 2}}"#),
+        (r#"import { print } from "std/io"
+type H = { "p": Outer<Int32> }
+type Outer<T> = { "o": Inner<T>, "n": Name }
+type Inner<T> = { "i": T }
+type Name = String
+val h: H = { "p": { "o": { "i": 1 }, "n": "x" } }
+print(h)
+"#, r#"{"p": {"o": {"i": 1}, "n": "x"}}"#),
+        (r#"import { print } from "std/io"
+type N = { "y": G<Int32> | Null, "k": Int32 }
+type G<T> = { "x": N | Null, "t": T }
+val n: N = { "y": { "x": null, "t": 1 }, "k": 2 }
+print(n)
+"#, r#"{"y": {"x": null, "t": 1}, "k": 2}"#),
+    ] {
+        assert_eq!(run(src), vec![printed]);
+    }
+}
+
+#[test]
+fn test_generic_type_referring_to_itself_is_refused_by_name() {
+    for (src, name) in [
+        (r#"import { print } from "std/io"
+type Node<T> = { "v": T, "next": Node<T> | Null }
+val f = (n: Node<Int32>): Null => print(n)
+print(1)
+"#, "Node"),
+        (r#"import { print } from "std/io"
+type H = { "p": A<Int32> | Null }
+type A<T> = { "b": B<T> | Null }
+type B<T> = { "a": A<T> | Null }
+print(1)
+"#, "A"),
+        (r#"import { print } from "std/io"
+type Node<T> = { "v": T, "next": Node<T[]> | Null }
+print(1)
+"#, "Node"),
+        (r#"import { print } from "std/io"
+type Node<T> = T | { "kids": Node<T>[] }
+print(1)
+"#, "Node"),
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(!ok && output.contains(&format!("a generic type can't refer to itself, and '{name}' does")), "{output}");
+        assert!(!output.contains("type argument"), "{output}");
+    }
+}

@@ -1457,3 +1457,46 @@ fn a_store_in_one_function_says_nothing_about_the_same_names_elsewhere() {
         assert!(ok && !text.contains(COPIED), "{program}\n{text}");
     }
 }
+
+// #1419
+const NARROWED_VARIANT: &str = r#"import { print } from "std/io"
+type R = { "type": "r", "u": Int32, "next": T | Null }
+type L = { "type": "l", "n": Int32 }
+type T = L | R
+val h: T = { "type": "r", "u": 1, "next": { "type": "r", "u": 1, "next": null } }
+val set = (r: R): Null => r["u"] = 2
+val call = (f: (R) => Null, r: R): Null => f(r)
+val apply = <A>(a: A, f: (A) => Null): Null => f(a)
+"#;
+
+#[test]
+fn test_a_lost_write_through_a_function_argument_or_a_child_is_reported() {
+    let called = |body: &str| format!("val run = (g: T | Null): Null =>\n  if g is R then\n    {body}\n  return null\nrun(h)\n");
+    for body in [
+        "call(set, g)",
+        "call((x): Null => x[\"u\"] = 2, g)",
+        "apply(g, set)",
+        "val c = g[\"next\"]\n    if c is R then\n      val m: R[] = [c]\n      m[0][\"u\"] = 2",
+        "val c = g[\"next\"]\n    if c is R then\n      val m = c\n      m[\"u\"] = 2",
+    ] {
+        let src = format!("{NARROWED_VARIANT}{}", called(body));
+        let (ok, text) = check_source(&src);
+        assert!(ok && text.contains("copy"), "{src}\n{text}");
+    }
+    let twice = format!(
+        "{NARROWED_VARIANT}val outer = (r: R, f: (R) => Null): Null => call(f, r)\n{}",
+        called("outer(g, set)")
+    );
+    let (ok, text) = check_source(&twice);
+    assert!(ok && text.contains("may pass a copy of `g`"), "{text}");
+}
+
+#[test]
+fn test_a_function_argument_that_only_reads_a_narrowed_variant_is_not_reported() {
+    for body in ["call((x): Null => print(x[\"u\"]), g)", "apply(g, (x: R): Null => print(x[\"u\"]))"] {
+        let src = format!("{NARROWED_VARIANT}val run = (g: T | Null): Null =>\n  if g is R then\n    {body}\n  return null\nrun(h)\n");
+        let (ok, text) = check_source(&src);
+        assert!(ok && !text.contains("copy"), "{src}\n{text}");
+        assert_eq!(run(&src), &["1"], "{src}");
+    }
+}

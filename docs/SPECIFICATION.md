@@ -1930,6 +1930,11 @@ sub(5, 3)              // a and b are Int32: 2
 sub("x", "y")          // error: `a` took its type, Int32, from its first use
 ```
 
+Holding the function under a function type (an annotated `val`, a record field, a list element)
+does not type the parameter, but the function must fit that type with its parameters taken from it:
+`(x) => x` is an `(Int32) => Int32` and a `(String) => String`, never an `(Int32) => String`. Where a
+use does type the parameter, every such place must agree with it too.
+
 A parameter no use types is dynamic, as is one given a default with `??`. Only uses in the
 function's own module type it: an importer of an exported function never does. Where a body's types
 depend on another body's, through a chain of more than seven such functions, arithmetic on a parameter
@@ -3847,7 +3852,7 @@ Because the pipeline is moved (not copied) and the worker becomes its sole owner
 
 A `Stream<T>` is an **affine resource** (use-at-most-once; ADR-045):
 
-- **Single use.** A stream is consumed by passing it as an argument, returning it, or applying a terminal op. Using a stream again after it has been consumed (or moved to a worker by `.promise()`) is a **compile-time error** (`use of moved value`).
+- **Single use.** A stream is consumed by passing it as an argument, returning it, or applying a terminal op. Using a stream again after it has been consumed (or moved to a worker by `.promise()`) is a **compile-time error** (`use of moved value`). This holds for any function the stream is passed to, the program's own included; a function that returns the stream hands it back under a new binding. `print`, `toString` and the other observers do not consume it, nor do `std/async`'s `request` and `message`, which share the stream with the worker.
 - **Dropping is fine.** A stream that is never consumed is **not** an error — its fd is closed deterministically by the **RC-drop finalizer** when the last reference goes away (§28, ADR-046). Building a stream and never driving it is almost certainly a mistake, so the checker emits a **warning** (`stream is never consumed`), but it does not block compilation.
 - **Explicit close.** `close(s)` (`std/stream`) closes the fd eagerly and is **idempotent**; it is for callers who want deterministic timing rather than scope-end cleanup.
 - **Placement restriction (v1).** A `Stream` value may live only in a `val` binding, a function parameter, or a return position. It may **not** be stored in an object field, an array element, or a `var`. This is a deliberately narrow v1 rule (it keeps the use-after-move check confined to local single-name bindings) and is relaxable later. Storing a stream in a container or `var` is a compile-time error.

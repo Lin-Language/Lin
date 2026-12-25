@@ -73,7 +73,11 @@ impl<'ctx> Codegen<'ctx> {
                 Type::Map { value, .. } => {
                     accepts |= bits::OBJECT;
                     maps += 1;
-                    map = self.shape_of(value).unwrap_or(null);
+                    map = if Type::sum_type_eligible(value) {
+                        self.sum_map_value_shape(value)
+                    } else {
+                        self.shape_of(value).unwrap_or(null)
+                    };
                 }
                 Type::Object { .. } => {
                     accepts |= bits::OBJECT;
@@ -241,6 +245,40 @@ impl<'ctx> Codegen<'ctx> {
             _ => false,
         };
         union.then(|| ty.identity()).filter(|id| *id != 0)
+    }
+
+    /// The shape of a map's tagged-union values: a value stored through an `AnyVal` name, one at a
+    /// time or with the whole map, has to be one of the union's members.
+    fn sum_map_value_shape(&mut self, ty: &Type) -> inkwell::values::PointerValue<'ctx> {
+        let id = ty.identity();
+        let name = format!("__shape_sum_value_{id:x}");
+        if let Some(global) = self.module.get_global(&name) {
+            return global.as_pointer_value();
+        }
+        let i32_ty = self.context.i32_type();
+        let null = self.context.ptr_type(AddressSpace::default()).const_null();
+        let schema = self.shape_schema(ty);
+        let value = self.context.const_struct(
+            &[
+                // Marked as a recursive type's shape, whose descriptor checks a value and converts it.
+                i32_ty.const_int(u64::from((bits::OPAQUE - 1) | bits::RECURSIVE), false).into(),
+                i32_ty.const_zero().into(),
+                null.into(),
+                null.into(),
+                null.into(),
+                self.context.i64_type().const_int(id, false).into(),
+                null.into(),
+                schema.into(),
+                null.into(),
+                null.into(),
+            ],
+            false,
+        );
+        let global = self.module.add_global(value.get_type(), None, &name);
+        global.set_initializer(&value);
+        global.set_constant(true);
+        global.set_alignment(8);
+        global.as_pointer_value()
     }
 
     /// The shape of a type no shape describes: it accepts anything and states only which type it is.

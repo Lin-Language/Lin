@@ -10,6 +10,7 @@ use lin_parse::ast::{BinOp, Expr, Module, Pattern};
 
 use super::thread_globals::{for_each_child, strip_coerce};
 use super::{collect_type_var_ids, Checker};
+use super::helpers::{apply_type_subs, collect_type_subs};
 use crate::typed_ir::*;
 use crate::types::Type;
 use crate::widen::widen_numeric;
@@ -32,9 +33,15 @@ impl Checker {
     pub fn check_module(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
         let unchecked = self.clone();
         let registries = crate::compat::ParamRegistries::current();
+        crate::compat::take_instantiated_params();
         let mut result = self.check_module_pass(module);
         for pass in 1..MAX_PASSES {
-            if result.is_ok() {
+            // A function value accepted at one parameter type before a later use gave the
+            // parameter another is checked again, with that type written.
+            let instantiated = crate::compat::take_instantiated_params();
+            let used_before_typed =
+                pass == 1 && instantiated.iter().any(|id| self.declared_inferred_params.contains(id) && self.solved_type_vars.contains_key(id));
+            if result.is_ok() && !used_before_typed {
                 break;
             }
             // A recursive call may have typed a parameter as dynamic before any other use.
@@ -111,6 +118,47 @@ impl Checker {
                 *ty = self.resolve_inferred_params(ty.clone());
             }
         }
+    }
+
+    /// A function with an open parameter type, passed to a generic parameter, can leave the type
+    /// parameter bound to its own open variable, which every other argument then fits. Check it
+    /// against what the other arguments say the parameter is.
+    pub(super) fn check_passed_open_functions(
+        &mut self,
+        args: &[Expr],
+        typed_args: &[TypedExpr],
+        params: &[Type],
+        subs: &HashMap<u32, Type>,
+    ) -> Result<(), Diagnostic> {
+        let open = |t: &Type| matches!(t, Type::TypeVar(id) if *id < 9000);
+        for (i, (typed, param)) in typed_args.iter().zip(params).enumerate() {
+            let found = typed.ty();
+            let Type::Function { params: own, .. } = &found else { continue };
+            if !matches!(param, Type::Function { .. }) || !own.iter().any(open) {
+                continue;
+            }
+            let mut from_others = HashMap::new();
+            for (j, (other, declared)) in typed_args.iter().zip(params).enumerate() {
+                if i != j && !matches!(args.get(j), Some(Expr::Function { .. })) {
+                    collect_type_subs(declared, &other.ty(), &mut from_others);
+                }
+            }
+            let mut merged = subs.clone();
+            for (id, ty) in from_others {
+                if !open(&ty) && merged.get(&id).is_none_or(open) {
+                    merged.insert(id, ty);
+                }
+            }
+            let wanted = apply_type_subs(param, &merged);
+            if !self.types_compatible(&found, &wanted) {
+                return Err(Diagnostic::error(
+                    args[i].span(),
+                    format!("Argument {} has type {found}, expected {wanted}", i + 1),
+                )
+                .with_help("annotate the function's parameters and return type"));
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn inferred_param_type(&mut self, pattern: &Pattern) -> Type {

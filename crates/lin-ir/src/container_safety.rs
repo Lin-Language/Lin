@@ -745,13 +745,18 @@ impl<'a> Pass<'a> {
 
     /// An argument that the call converts to a copy of the caller's record, handed to a function that
     /// writes through the parameter: the write would land on the copy.
-    fn check_copy_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, arg: &TypedExpr, param: &Type, out: &mut Vec<Diagnostic>) {
+    fn check_copy_arg(&self, key: &str, ix: &ModIndex<'a>, func: &TypedExpr, idx: usize, args: &[TypedExpr], param: &Type, out: &mut Vec<Diagnostic>) {
+        let arg = &args[idx];
         let aggregate = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_) | Type::Union(_) | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } | Type::TypeVar(_) | Type::Function { .. });
         if !aggregate(&arg.ty_ref()) {
             return;
         }
         let callee = self.callee_name(key, func);
-        let use_of = |declared: &Type, origin: &Type| self.copy_use(key, func, idx, declared, origin);
+        let use_of = |declared: &Type, origin: &Type| {
+            let mut u = self.copy_use(key, func, idx, declared, origin)?;
+            u.follow_handed(args, &|f, j| self.copy_use(key, f, j, declared, origin));
+            Some(u)
+        };
         let same_file = matches!(self.resolve(key, func), Res::Def { module, .. } if module == key);
         self.check_copy(key, ix, &callee, &use_of, same_file, self.takes_caller_record(key, func, idx), arg, param, out);
         self.check_function_value_arg(key, ix, func, arg, param, false, out);
@@ -1203,7 +1208,7 @@ impl<'a> Pass<'a> {
                         let wide = widened_by_sibling(&params, args, i);
                         let own_list = self.check_tuple_arg(key, ix, func, i, a, p, out);
                         self.check_arg(key, ix, func, i, a, p, wide.as_ref(), own_list, out);
-                        self.check_copy_arg(key, ix, func, i, a, p, out);
+                        self.check_copy_arg(key, ix, func, i, args, p, out);
                         self.check_layout_arg(key, ix, func, i, a, p, out);
                     }
                 }

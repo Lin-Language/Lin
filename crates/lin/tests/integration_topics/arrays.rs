@@ -15886,3 +15886,42 @@ print(toString(n))
         assert!(err.contains("is not of the list's element type"), "{name}: {err}");
     }
 }
+
+// Two lists whose element types differ only in the order a union was written are lists of one type.
+#[test]
+fn test_concat_of_one_element_type_with_unions_written_in_another_order() {
+    let out = run(r#"import { print } from "std/io"
+import { length } from "std/array"
+import { concat } from "std/iter"
+val a: (() => Null | String)[] = [() => null]
+val b: (() => String | Null)[] = [() => "x"]
+print("${concat(a, b).length()}")
+val c: (() => String | Null)[] = concat(a, a)
+print("${c.length()}")
+val x: { "k": () => Int32 | String }[] = [{ "k": () => 1 }]
+val y: { "k": () => String | Int32 }[] = [{ "k": () => "y" }]
+val z = concat(x, y)
+print("${z.length()}")
+type X = { "k": Null | String, "n": Int32 }
+type Y = { "k": String | Null, "n": Int32 }
+val p: X = { "k": null, "n": 1 }
+val q: Y = { "k": "s", "n": 2 }
+val pick = (first: Boolean) => if first then p else q
+val r: X = pick(true)
+r["n"] = 5
+print("${p} ${pick(false)}")
+"#);
+    assert_eq!(out, ["2", "2", "2", r#"{"k": null, "n": 5} {"k": "s", "n": 2}"#]);
+}
+
+// Lists of two different element types are still not one list type.
+#[test]
+fn test_concat_of_function_lists_with_different_returns_is_refused() {
+    let err = run_expect_err(r#"import { length } from "std/array"
+import { concat } from "std/iter"
+val a: (() => Null | String)[] = [() => null]
+val b: (() => Int32 | String)[] = [() => 1]
+val c = concat(a, b)
+"#);
+    assert!(err.contains("a function cannot be passed"), "{err}");
+}

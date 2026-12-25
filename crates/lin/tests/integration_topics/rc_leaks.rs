@@ -13455,3 +13455,47 @@ print(toString(t))
     }
     assert_no_per_call_leak(prog, "map_wrapped_store");
 }
+
+// A list of a named `T | Null` read through a record field is the list itself, not a copy of it.
+#[test]
+fn test_reads_through_a_list_of_a_named_nullable_record_copy_nothing() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+import {{ push, length }} from "std/array"
+type Node = {{ "kids": Child[], "m": {{ String: Child }}, "g": Child[][], "t": [Child, Child], "a": Int32 }}
+type Child = Node | Null
+val leaf = (a: Int32): Node => {{ "kids": [], "m": {{}}, "g": [], "t": [null, null], "a": a }}
+val once = (i: Int32): Int32 =>
+  val inner: Node = {{ "kids": [null, leaf(4)], "m": {{ "x": leaf(5) }}, "g": [[leaf(6)]], "t": [leaf(7), null], "a": i }}
+  val r: Node = {{ "kids": [null, inner], "m": {{}}, "g": [], "t": [null, null], "a": 0 }}
+  var sum = 0
+  val first = r["kids"][1]
+  if first != null then
+    val k = first["kids"][1]
+    if k != null then sum = sum + k["a"]
+    val x = first["m"]["x"]
+    if x != null then sum = sum + x["a"]
+    val y = first["g"][0][0]
+    if y != null then sum = sum + y["a"]
+    val z = first["t"][0]
+    if z != null then sum = sum + z["a"]
+    val kids = first["kids"]
+    kids.push(leaf(9))
+    val groups = first["g"]
+    groups[0].push(null)
+  return sum + inner["kids"].length() + inner["g"][0].length()
+var t = 0
+range(0, {n}).for(i => t = t + once(i % 10))
+print(toString(t))
+"#
+        )
+    };
+    assert_eq!(run(&prog(10)), ["270"]);
+    if let Some(out) = run_asan_case(&prog(10), true, true) {
+        assert_eq!(out, ["270"]);
+    }
+    assert_no_per_call_leak(prog, "named_nullable_list_read");
+}
