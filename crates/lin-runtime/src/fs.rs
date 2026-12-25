@@ -1,7 +1,9 @@
 use std::ffi::{OsStr, OsString};
+use std::fs::File;
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 
-use crate::string::{LinString, lin_string_from_bytes, lin_string_release, string_len};
+use crate::string::{LinString, lin_string_from_bytes, lin_string_release, string_alloc_uninit, string_len};
 
 use crate::map::{LinMap, lin_map_alloc, map_store};
 use crate::array::{lin_array_alloc, lin_array_release, LinArray, lin_array_length, lin_array_get_tagged,
@@ -94,16 +96,110 @@ pub unsafe extern "C" fn lin_fs_read_file(path: *const u8) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),
     };
-    let too_long = || make_error_tagged("file is larger than 4 GB, the most a String can hold");
-    // Before the file is read, so that no memory is reserved for one which cannot be returned.
-    let size = std::fs::metadata(&path_str).map_or(0, |m| m.len());
-    if usize::try_from(size).ok().and_then(string_len).is_none() {
-        return too_long();
+    match read_string(Path::new(&path_str)) {
+        Ok(text) => alloc_tagged(TAG_STR, text as u64),
+        Err(e) => make_error_tagged(&e),
     }
-    match std::fs::read_to_string(&path_str) {
-        Ok(content) if string_len(content.len()).is_none() => too_long(),
-        Ok(content) => alloc_tagged(TAG_STR, make_string(&content) as u64),
-        Err(e) => make_error_tagged(&e.to_string()),
+}
+
+const NOT_TEXT: &str = "stream did not contain valid UTF-8";
+const FILE_TOO_LONG: &str = "file is larger than 4 GB, the most a String can hold";
+
+/// A file's content, in the memory it was read into if its length was as the file system said.
+enum Content<T> {
+    Whole(T),
+    /// The length was not known, or changed while the file was read.
+    Other(Vec<u8>),
+}
+
+/// Read into `len` bytes at `into` until they are full or the file ends; the count read.
+unsafe fn read_into(file: &File, into: *mut u8, len: usize) -> std::io::Result<usize> {
+    use std::os::fd::AsRawFd;
+    let mut got = 0;
+    while got < len {
+        // SAFETY: the caller owns `len` bytes at `into`, of which `got` are filled.
+        match libc::read(file.as_raw_fd(), into.add(got).cast(), len - got) {
+            0 => break,
+            n if n > 0 => got += n as usize,
+            _ => {
+                let error = std::io::Error::last_os_error();
+                if error.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    Ok(got)
+}
+
+/// Read `file`, of `size` bytes by its metadata, straight into the value `make` gives for that size,
+/// so that its content is held once. `free` releases that value when it is not the answer.
+unsafe fn read_whole<T>(
+    mut file: &File,
+    size: usize,
+    make: impl FnOnce(usize) -> (T, *mut u8),
+    free: impl FnOnce(T),
+) -> std::io::Result<Content<T>> {
+    let mut all = Vec::new();
+    // A pipe or a file of `/proc` says it has no bytes.
+    if size > 0 {
+        let (value, into) = make(size);
+        let mut more = [0u8];
+        let got = read_into(file, into, size);
+        let got = match got.and_then(|got| Ok((got, read_into(file, more.as_mut_ptr(), 1)?))) {
+            Ok((got, 0)) if got == size => return Ok(Content::Whole(value)),
+            Ok(got) => got,
+            Err(e) => {
+                free(value);
+                return Err(e);
+            }
+        };
+        all.extend_from_slice(std::slice::from_raw_parts(into, got.0));
+        all.extend_from_slice(&more[..got.1]);
+        free(value);
+    }
+    file.read_to_end(&mut all)?;
+    Ok(Content::Other(all))
+}
+
+/// The file at `path`, and the length it says it has.
+fn open_sized(path: &Path) -> std::io::Result<(File, u64)> {
+    let file = File::open(path)?;
+    let meta = file.metadata()?;
+    let size = if meta.is_file() { meta.len() } else { 0 };
+    Ok((file, size))
+}
+
+/// The text of the file at `path` as a new `String`.
+unsafe fn read_string(path: &Path) -> Result<*mut LinString, String> {
+    let message = |e: std::io::Error| e.to_string();
+    let (file, size) = open_sized(path).map_err(message)?;
+    // Before the file is read, so that no memory is reserved for one which cannot be returned.
+    let size = usize::try_from(size).ok().filter(|&size| string_len(size).is_some());
+    let size = size.ok_or_else(|| FILE_TOO_LONG.to_string())?;
+    let content = read_whole(
+        &file,
+        size,
+        |size| {
+            let text = string_alloc_uninit(size);
+            (text, (*text).data.as_mut_ptr())
+        },
+        |text| lin_string_release(text),
+    );
+    match content.map_err(message)? {
+        Content::Whole(text) => {
+            let bytes = std::slice::from_raw_parts((*text).data.as_ptr(), size);
+            if std::str::from_utf8(bytes).is_err() {
+                lin_string_release(text);
+                return Err(NOT_TEXT.to_string());
+            }
+            Ok(text)
+        }
+        Content::Other(bytes) => {
+            let text = std::str::from_utf8(&bytes).map_err(|_| NOT_TEXT.to_string())?;
+            string_len(text.len()).ok_or_else(|| FILE_TOO_LONG.to_string())?;
+            Ok(make_string(text))
+        }
     }
 }
 
@@ -127,7 +223,6 @@ pub unsafe extern "C" fn lin_fs_write_file(path: *const u8, content: *const u8) 
 /// Append string content to file. Returns null on success, error object on failure.
 #[no_mangle]
 pub unsafe extern "C" fn lin_fs_append_file(path: *const u8, content: *const u8) -> *mut u8 {
-    use std::io::Write;
     let path_str = match resolve_lin_str(path) {
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
@@ -374,23 +469,63 @@ pub unsafe extern "C-unwind" fn lin_fs_read_lines(path: *const u8) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),
     };
-    let content = match std::fs::read_to_string(&path_str) {
-        Ok(s) => s,
-        Err(e) => return make_error_tagged(&e.to_string()),
+    let arr = lin_array_alloc(8);
+    match each_line(Path::new(&path_str), |line| push_name(arr, line)) {
+        Ok(()) => alloc_tagged(TAG_ARRAY, arr as u64),
+        Err(e) => {
+            lin_array_release(arr);
+            make_error_tagged(&e)
+        }
+    }
+}
+
+/// Give `found` each line of the file at `path`, as `str::lines` splits it, holding no more of the
+/// file than a buffer and the line across its end.
+fn each_line(path: &Path, mut found: impl FnMut(&str)) -> Result<(), String> {
+    const BUFFER: u64 = 64 * 1024;
+    let message = |e: std::io::Error| e.to_string();
+    let (file, size) = open_sized(path).map_err(message)?;
+    let mut reader = BufReader::with_capacity(if size == 0 { BUFFER } else { size.min(BUFFER) } as usize, file);
+    let mut line = |bytes: &[u8]| {
+        let text = std::str::from_utf8(bytes).map_err(|_| NOT_TEXT.to_string())?;
+        if string_len(text.len()).is_none() {
+            return Err("a line is larger than 4 GB, the most a String can hold".to_string());
+        }
+        found(text);
+        Ok(())
     };
-    let lines: Vec<&str> = content.lines().collect();
-    if lines.iter().any(|line| string_len(line.len()).is_none()) {
-        return make_error_tagged("a line is larger than 4 GB, the most a String can hold");
+    let ended = |bytes: &'_ [u8]| bytes.strip_suffix(b"\r").unwrap_or(bytes).len();
+    // The start of a line whose end is not yet in the buffer.
+    let mut held: Vec<u8> = Vec::new();
+    loop {
+        let buffer = match reader.fill_buf() {
+            Ok(buffer) => buffer,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(message(e)),
+        };
+        if buffer.is_empty() {
+            break;
+        }
+        let mut start = 0;
+        for end in memchr::memchr_iter(b'\n', buffer) {
+            let part = &buffer[start..end];
+            if held.is_empty() {
+                line(&part[..ended(part)])?;
+            } else {
+                held.extend_from_slice(part);
+                line(&held[..ended(&held)])?;
+                held.clear();
+            }
+            start = end + 1;
+        }
+        held.extend_from_slice(&buffer[start..]);
+        let read = buffer.len();
+        reader.consume(read);
     }
-    let arr = lin_array_alloc(lines.len().max(4) as u64);
-    for line in &lines {
-        let s = make_string(line);
-        let mut tv: TaggedVal = std::mem::zeroed();
-        tv.tag = TAG_STR;
-        tv.payload = s as u64;
-        crate::array::lin_array_push_tagged(arr, &tv as *const TaggedVal as *const u8);
+    if !held.is_empty() {
+        line(&held)?;
     }
-    alloc_tagged(TAG_ARRAY, arr as u64)
+    Ok(())
 }
 
 /// The device and inode of the file a path names, following links.
@@ -575,16 +710,32 @@ pub unsafe extern "C" fn lin_fs_read_file_bytes(path: *const u8) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),
     };
-    let bytes = match std::fs::read(&path_str) {
-        Ok(b) => b,
-        Err(e) => return make_error_tagged(&e.to_string()),
-    };
-    let arr = lin_flat_array_alloc_u8(bytes.len().max(4) as u64);
-    if !bytes.is_empty() {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*arr).data as *mut u8, bytes.len());
+    match read_byte_array(Path::new(&path_str)) {
+        Ok(arr) => alloc_tagged(TAG_ARRAY, arr as u64),
+        Err(e) => make_error_tagged(&e.to_string()),
     }
-    (*arr).len = bytes.len() as u64;
-    alloc_tagged(TAG_ARRAY, arr as u64)
+}
+
+/// The bytes of the file at `path` as a new `UInt8[]`.
+unsafe fn read_byte_array(path: &Path) -> std::io::Result<*mut LinArray> {
+    let (file, size) = open_sized(path)?;
+    let make = |size: usize| {
+        let arr = lin_flat_array_alloc_u8(size as u64);
+        (arr, (*arr).data as *mut u8)
+    };
+    let size = usize::try_from(size).map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
+    Ok(match read_whole(&file, size, make, |arr| lin_array_release(arr))? {
+        Content::Whole(arr) => {
+            (*arr).len = size as u64;
+            arr
+        }
+        Content::Other(bytes) => {
+            let (arr, data) = make(bytes.len());
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), data, bytes.len());
+            (*arr).len = bytes.len() as u64;
+            arr
+        }
+    })
 }
 
 /// Write a UInt8[] byte buffer as raw bytes to a file.
@@ -603,15 +754,12 @@ pub unsafe extern "C-unwind" fn lin_fs_write_file_bytes(path: *const u8, arr: *c
     }
     let lin_arr = crate::tagged::list_arg(arr);
     let len = lin_array_length(lin_arr) as usize;
-    let mut bytes: Vec<u8> = Vec::with_capacity(len);
+    let mut boxed: Vec<u8> = Vec::new();
     let elem_tag = (*lin_arr).elem_tag;
-    if elem_tag == crate::tagged::TAG_UINT8 || elem_tag == crate::tagged::TAG_INT8 {
-        // Flat 1-byte array: read raw bytes straight from the data buffer.
-        let data = (*lin_arr).data as *const u8;
-        for i in 0..len {
-            bytes.push(*data.add(i));
-        }
+    let bytes: &[u8] = if len > 0 && (elem_tag == crate::tagged::TAG_UINT8 || elem_tag == crate::tagged::TAG_INT8) {
+        std::slice::from_raw_parts((*lin_arr).data as *const u8, len)
     } else {
+        boxed.reserve(len);
         // Fallback for tagged or other-width arrays: box each element and truncate.
         for i in 0..len as i64 {
             let tv_ptr = lin_array_get_tagged(lin_arr, i);
@@ -626,10 +774,11 @@ pub unsafe extern "C-unwind" fn lin_fs_write_file_bytes(path: *const u8, arr: *c
                 crate::tagged::lin_tagged_release(tv_ptr as *mut u8);
                 v as u8
             };
-            bytes.push(val);
+            boxed.push(val);
         }
-    }
-    match std::fs::write(&path_str, &bytes) {
+        &boxed
+    };
+    match std::fs::write(&path_str, bytes) {
         Ok(_) => std::ptr::null_mut(),
         Err(e) => make_error_tagged(&e.to_string()),
     }
@@ -649,28 +798,33 @@ pub unsafe extern "C" fn lin_fs_write_lines(path: *const u8, arr: *const u8) -> 
     }
     let lin_arr = crate::tagged::list_arg(arr);
     let len = lin_array_length(lin_arr) as usize;
-    let mut lines: Vec<String> = Vec::with_capacity(len);
-    // Read each String element's LinString* directly from the array's data buffer
-    // (payload field of the 16-byte LinArrayElem), the same way lin_string_join_arr
-    // does. This avoids lin_array_get_tagged, which allocates a fresh TaggedVal and
-    // retains the payload — the previous `resolve_lin_str(tv as *const u8)` approach
-    // misread that wrapper as a LinString and leaked the retain, causing intermittent
-    // wild-pointer reads under load.
-    for i in 0..len {
-        let elem = (*lin_arr).data.add(i);
-        let s = (*elem).payload as *const crate::string::LinString;
+    // Each element's `LinString*` is read from the array's payload, as `lin_string_join_arr` does:
+    // `lin_array_get_tagged` would box and retain it.
+    let line = |i: usize| {
+        let s = (*(*lin_arr).data.add(i)).payload as *const crate::string::LinString;
         if s.is_null() {
-            lines.push(String::new());
-        } else {
-            let slice = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
-            lines.push(std::str::from_utf8(slice).unwrap_or_default().to_owned());
+            return "";
         }
-    }
-    let content = lines.join("\n") + "\n";
-    match std::fs::write(&path_str, content.as_bytes()) {
+        let slice = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
+        std::str::from_utf8(slice).unwrap_or_default()
+    };
+    match write_each_line(Path::new(&path_str), len, line) {
         Ok(_) => std::ptr::null_mut(),
         Err(e) => make_error_tagged(&e.to_string()),
     }
+}
+
+/// Write `len` lines to the file at `path`, each ended by a newline, and a newline alone for none.
+fn write_each_line<'a>(path: &Path, len: usize, line: impl Fn(usize) -> &'a str) -> std::io::Result<()> {
+    let mut out = BufWriter::with_capacity(64 * 1024, File::create(path)?);
+    for i in 0..len {
+        out.write_all(line(i).as_bytes())?;
+        out.write_all(b"\n")?;
+    }
+    if len == 0 {
+        out.write_all(b"\n")?;
+    }
+    out.flush()
 }
 
 /// Expand a shell-glob `pattern` to every matching path, sorted, as a TaggedVal*(Array of Str).

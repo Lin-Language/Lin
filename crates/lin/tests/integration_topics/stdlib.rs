@@ -6170,3 +6170,90 @@ show("{root}/good")
     let bad = "stream did not contain valid UTF-8";
     assert_eq!(out, vec!["ok", bad, "ok", bad, "h\u{e9}", "\u{20ac}", "end"]);
 }
+
+/// The peak memory of `source`, run alone, in KiB, and what it printed.
+#[cfg(target_os = "linux")]
+fn peak_of(source: &str) -> (u64, String) {
+    let bin = compiled_ok(lin_cmd(), source);
+    let out = Command::new("/usr/bin/env")
+        .args(["python3", "-I", "-c", "import resource, subprocess, sys\nr = subprocess.run([sys.argv[1]], capture_output=True, text=True)\nprint(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)\nprint(r.stdout, end='')"])
+        .arg(&bin)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (peak, printed) = out.split_once('\n').unwrap();
+    (peak.parse().unwrap(), printed.trim().to_string())
+}
+
+#[test]
+fn test_reading_and_writing_split_text_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_string();
+    // Lines across the 64 KiB buffer, `\r\n`, a lone `\r`, and no end to the last one.
+    let long = "y".repeat(70_000);
+    let text = format!("a\r\nb\n\nc\rd\r\n{long}\r\n{long}\n\u{e9}\r");
+    std::fs::write(dir.path().join("in"), &text).unwrap();
+    std::fs::write(dir.path().join("bad"), b"ok\n\xff\n").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readFile, readLines, writeLines, readFileBytes, writeFileBytes, writeFile }} from "std/fs"
+val lines = readLines("{root}/in")
+if lines is Error then print(lines["message"]) else
+  val _ = writeLines("{root}/lines", lines)
+val text = readFile("{root}/in")
+if text is Error then print(text["message"]) else
+  val _ = writeFile("{root}/text", text)
+val bytes = readFileBytes("{root}/in")
+if bytes is Error then print(bytes["message"]) else
+  val _ = writeFileBytes("{root}/bytes", bytes)
+val _n = writeLines("{root}/none", [])
+val bad = readLines("{root}/bad")
+if bad is Error then print(bad["message"]) else print("read")
+val badText = readFile("{root}/bad")
+if badText is Error then print(badText["message"]) else print("read")
+"#
+    ));
+    assert_eq!(out, vec!["stream did not contain valid UTF-8"; 2]);
+    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+    let want: String = text.lines().map(|line| format!("{line}\n")).collect();
+    assert_eq!(read("lines"), want.as_bytes());
+    assert_eq!(read("text"), text.as_bytes());
+    assert_eq!(read("bytes"), text.as_bytes());
+    assert_eq!(read("none"), b"\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_reading_a_file_holds_it_once() {
+    // The sanitiser's own memory would be measured.
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_string();
+    let line = "z".repeat(4095) + "\n";
+    std::fs::write(dir.path().join("in"), line.repeat(16 * 1024)).unwrap();
+    // 64 MiB of text, with room for the program itself but not for a second copy.
+    for (name, expr) in [("readFile", "readFile"), ("readFileBytes", "readFileBytes")] {
+        let (peak, printed) = peak_of(&format!(
+            r#"import {{ print }} from "std/io"
+import {{ {name} }} from "std/fs"
+val read = {expr}("{root}/in")
+if read is Error then print("error") else print("read")
+"#
+        ));
+        assert_eq!(printed, "read");
+        assert!(peak < 110 * 1024, "{name}: {peak} KiB");
+    }
+    let (peak, printed) = peak_of(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readLines, writeLines }} from "std/fs"
+val lines = readLines("{root}/in")
+if lines is Error then print("error") else
+  val _ = writeLines("{root}/out", lines)
+  print("written")
+"#
+    ));
+    assert_eq!(printed, "written");
+    assert!(peak < 120 * 1024, "lines: {peak} KiB");
+}
