@@ -1,0 +1,4 @@
+allowed: lin_flat_array_oob_at=3 lin_panic=6
+main: lin_args_init=1 lin_array_alloc=1 lin_array_borrow_value=1 lin_array_get=1 lin_array_push=3 lin_array_release=4 lin_box_str=1 lin_closure_release=3 lin_flat_array_oob_at=1 lin_global_root=1 lin_panic=3 lin_string_build_parts=1 lin_string_release=2 lin_tagged_drop_value=1 lin_tagged_free_box=1 lin_unbox_int32=1
+parse: lin_array_get=1 lin_array_release=1 lin_flat_array_alloc_i32=1 lin_string_release=1
+solve: lin_anyval_expect=1 lin_flat_array_oob_at=3 lin_tagged_drop_value=4 lin_unbox_int32=4

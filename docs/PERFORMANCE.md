@@ -1260,6 +1260,11 @@ the other on the same machine with nothing else running (1-minute load 1 to 6). 
 | csvparse | 935 | 1155 | 0.81 |
 | hashjoin | 1100 | 1168 | 0.94 |
 | lists | 570 | 619 | 0.92 |
+| sudoku | 958 | 978 | 0.98 |
+
+`sudoku` was added on 2026-12-25 and measured apart from the rest: the min of 15 runs of each, interleaved and pinned to
+one core, both built for the native CPU, at a 1-minute load of 24 to 50 (medians 970 and 989). It is in none of the means
+below.
 
 Rust's time divided by Lin's, geometric mean: 1.12 over the 13 workloads the table below uses for its first mean, 1.12 with
 `lists`, 1.25 with `lists` and `dijkstra`. `pipeline` (42 against 3567) and `recursion` (68 against 1203) are left out for the reason given below.
