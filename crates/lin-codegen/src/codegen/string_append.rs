@@ -44,7 +44,7 @@ pub(crate) enum Slot {
 }
 
 /// The most parts an interpolation may have to be written by generated code.
-const MAX_DIRECT_PARTS: usize = 8;
+const MAX_DIRECT_PARTS: usize = 32;
 
 /// The lengths of an interpolation's pieces, with each number's value widened for writing it.
 struct Measured<'ctx> {

@@ -2582,3 +2582,53 @@ print("[${"".trim()}${"abc".replaceAll("", "")}${"ABC".toUpper()}]")
         ]
     );
 }
+
+// Interpolations of strings, integers and booleans are written by generated code; a float part, or
+// too many parts, goes through the runtime. Both must give the same text.
+#[test]
+fn test_interpolation_written_in_place_matches_to_string() {
+    let out = run(r#"import { print } from "std/io"
+import { length, toString } from "std/string"
+
+val a: Int8 = -128
+val b: Int16 = -32768
+val c: Int32 = -2147483647 - 1
+val d: Int64 = -9223372036854775807 - 1
+val e: UInt8 = 255
+val f: UInt16 = 65535
+val g: UInt32 = 4294967295
+val h: UInt64 = 18446744073709551615
+val empty = ""
+val wide = "né€😀"
+print("${a} ${b} ${c} ${d}")
+print("${e} ${f} ${g} ${h}")
+print("${0}${9}${10}${99}${100}${-1}${true}${false}")
+print("${empty}${empty}".length().toString())
+val mixed = "${wide}-${1}-${wide}"
+print("${mixed} ${mixed.length()} ${mixed[1]} ${mixed[mixed.length() - 1]}")
+val half = 0.5
+print("${wide}${half}${true}${d}")
+
+var seen = "first"
+val next = (): String =>
+  seen = "${seen}+"
+  return "later"
+print("${seen} ${next()} ${seen}")
+
+val n = 7
+print("${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n}")
+"#);
+    assert_eq!(
+        out,
+        [
+            "-128 -32768 -2147483648 -9223372036854775808",
+            "255 65535 4294967295 18446744073709551615",
+            "091099100-1truefalse",
+            "0",
+            "né€😀-1-né€😀 11 é 😀",
+            "né€😀0.5true-9223372036854775808",
+            "first later first+",
+            "7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7",
+        ]
+    );
+}
