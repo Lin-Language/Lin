@@ -1422,13 +1422,14 @@ Single `std` functions over 10 to 100,000 elements, against a hand-written loop 
 | `math.round` | 1.9-2.1 | 0.6-0.7 | 1.0 |
 | `math.trunc` | 1.5-1.6 | 0.5-0.6 | 0.5-0.6 |
 | `math.toFixed` | 110-140 | 14-16 | 24-30 |
-| `iterOf` or `iter` into `reduce` | 20 | | 0.25 |
+| `iterOf` into `reduce`, `for` | 20 | 0.25 or less | 0.25 |
+| `iter` into `reduce` | 20 | | 0.25 |
 | `for`, `reduce` over String elements | 2.9 | | 0.5-0.9 |
 | `set` on a String list | 7 | | 0.5-0.7 |
 | `pop` then `push`, String list | 10x Go (records 4x) | | |
-| `isEmpty` on a map | 8 | | 0.4 |
+| `isEmpty` on a map | 8 | 0.4 or less | 0.4 |
 | `date` | 17 | | 8 |
-| `dateTime` | 58 | | 7 |
+| `dateTime` | 58 | 33 | 7 |
 | `pairwise` | 14.8 | | 1.7 |
 | `toIsoOffsetDateTime` | 170 | | 35 |
 | `parseIsoOffsetDateTime` | 145 | | 25 |
