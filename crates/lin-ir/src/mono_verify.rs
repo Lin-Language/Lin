@@ -272,6 +272,7 @@ impl Verifier<'_> {
             | TypedExpr::StringLit(..)
             | TypedExpr::BoolLit(..)
             | TypedExpr::NullLit(_)
+            | TypedExpr::Fault { .. }
             | TypedExpr::LocalGet { .. } => {}
             TypedExpr::LocalSet { value, ty, span, .. } => {
                 self.expr(value);

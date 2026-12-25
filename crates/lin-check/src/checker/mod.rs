@@ -29,9 +29,11 @@ mod intrinsics;
 mod literal_tails;
 mod pair_shape;
 mod ops;
+mod after_call;
 mod alias_written;
 mod any_widening;
 mod seed_join;
+mod stale;
 mod stored_copy;
 mod local_mix;
 mod param_use;
@@ -102,6 +104,8 @@ pub struct Checker {
     frame_assigned: Vec<std::collections::HashSet<usize>>,
     /// Source offsets of every assignment in the module, by variable name.
     assign_positions: std::collections::HashMap<String, Vec<u32>>,
+    /// The names some function literal of the module assigns.
+    closure_assigned: std::collections::HashSet<String>,
     /// Variables that a closure which is still reachable (stored, returned, or handed to a function
     /// that may keep it) assigns: any call that can run it invalidates their narrowing.
     escaped_assigned: std::collections::HashSet<usize>,
@@ -317,6 +321,12 @@ pub struct Checker {
     /// The facts of every structural `is` test that kept its value as the same record.
     pub(crate) same_record_views: Vec<same_record::SameView>,
     /// Library functions (module, export) imported as plain bindings, by the slot they were bound to.
+    /// Functions bound by `val` that write nothing (`note_write_free`).
+    pub(crate) write_free_slots: std::collections::HashSet<usize>,
+    /// What calling each `val` function certainly writes (see `stale`).
+    pub(crate) function_writes: std::collections::HashMap<usize, stale::Writes>,
+    /// How many right operands of `&&`/`||` are being checked.
+    pub(crate) condition_operands: usize,
     pub(crate) std_import_slots: std::collections::HashMap<usize, (String, String)>,
     /// Exports a `replace` in the program mocks: a call to one may run any code.
     pub mocked_exports: std::collections::HashSet<(String, String)>,
@@ -382,6 +392,9 @@ pub struct Checker {
     pub(crate) index_narrowings: Vec<crate::checker::expr::IndexNarrow>,
     /// The index facts as the last `match` guard left them.
     pub(crate) guard_facts: Vec<crate::checker::expr::IndexNarrow>,
+    /// For each `&&`/`||` (by span), the places tested by its left operand that running the right one
+    /// may have changed.
+    pub(crate) condition_lost: std::collections::HashMap<lin_common::Span, Vec<(crate::checker::expr::NarrowPlace, bool)>>,
     /// Set while checking the left operand of `??`: a field read through a sum identifier narrowed to one variant
     /// is then typed as the unnarrowed (nullable) read.
     pub(crate) plain_sum_field_reads: bool,
@@ -580,6 +593,7 @@ impl Checker {
             fn_starts: Vec::new(),
             frame_assigned: Vec::new(),
             assign_positions: std::collections::HashMap::new(),
+            closure_assigned: Default::default(),
             escaped_assigned: std::collections::HashSet::new(),
             closure_log: Vec::new(),
             span_type_map: Vec::new(),
@@ -652,6 +666,9 @@ impl Checker {
             reads_after_test: Vec::new(),
             anyval_ended: std::collections::HashMap::new(),
             same_record_views: Vec::new(),
+            write_free_slots: Default::default(),
+            function_writes: Default::default(),
+            condition_operands: 0,
             std_import_slots: std::collections::HashMap::new(),
             mocked_exports: std::collections::HashSet::new(),
             param_def_span_types: Vec::new(),
@@ -672,6 +689,7 @@ impl Checker {
             next_lambda_id: 1,
             index_narrowings: Vec::new(),
             guard_facts: Vec::new(),
+            condition_lost: Default::default(),
             plain_sum_field_reads: false,
             coalesced_read: false,
             raw_type_decls: std::collections::HashMap::new(),
@@ -800,6 +818,13 @@ impl Checker {
         id
     }
 
+    /// Whether the function bound to `slot` is one of the library's, which runs user code only
+    /// through what it is handed.
+    pub(crate) fn is_library(&self, slot: usize) -> bool {
+        self.intrinsic_slots.contains_key(&slot)
+            || self.std_import_slots.get(&slot).is_some_and(|(path, name)| !self.mocked_exports.contains(&(path.clone(), name.clone())))
+    }
+
     fn check_module_pass(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
         self.diagnostics.extend(lin_parse::return_check::check_return_placement(module));
         self.mocked_exports.extend(same_record::replaced_exports(module));
@@ -807,6 +832,7 @@ impl Checker {
         self.register_intrinsics();
         self.assign_positions.clear();
         helpers::collect_module_assignments(&module.statements, &mut self.assign_positions);
+        self.closure_assigned = stale::assigned_in_functions(module);
 
         // Pre-scan: register any imported `type` decls into the type env, so that a name
         // brought in by `import { Foo } from "m"` resolves in type annotations below. Must
@@ -2024,7 +2050,7 @@ mod snapshot_tests {
     fn restore_rolls_back_all_speculative_state() {
         let mut c = Checker::new();
         let path = PlacePath::Index(Box::new(PlacePath::Root("m".into())), IndexKey::StrLit("a".into()));
-        c.index_narrowings.push(IndexNarrow { path, ty: Type::Int32, dropped: None, group: None, assigned: false });
+        c.index_narrowings.push(IndexNarrow { path, ty: Type::Int32, dropped: None, group: None, assigned: false, unsure: false });
         c.capture_stack.push(std::collections::HashMap::new());
         c.record_solved(1, Type::Int32);
         c.span_type_map.push((Span::new(0, 0, 0), "T".into(), None));

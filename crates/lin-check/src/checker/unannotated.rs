@@ -60,6 +60,9 @@ impl Checker {
             registries.restore();
             result = self.check_module_pass(module);
         }
+        if let Ok(typed) = &mut result {
+            self.test_narrowed_reads_after_calls(typed);
+        }
         result
     }
 

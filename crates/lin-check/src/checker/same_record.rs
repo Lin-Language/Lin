@@ -53,7 +53,7 @@ fn field_path(name: &str, fields: &[String]) -> PlacePath {
 }
 
 impl Checker {
-    fn resolved(&self, t: &Type) -> Type {
+    pub(crate) fn resolved(&self, t: &Type) -> Type {
         self.resolve_named_body(t).unwrap_or_else(|| t.clone())
     }
 
@@ -173,7 +173,7 @@ impl Checker {
         let mut paths = Vec::new();
         for (fields, ty) in &plan.facts {
             let path = field_path(name, fields);
-            self.index_narrowings.push(IndexNarrow { path: path.clone(), ty: ty.clone(), dropped: None, group: Some(group), assigned: false });
+            self.index_narrowings.push(IndexNarrow { path: path.clone(), ty: ty.clone(), dropped: None, group: Some(group), assigned: false, unsure: false });
             paths.push((path, ty.clone()));
         }
         self.same_record_views.push(SameView { name: name.to_string(), slot, target: plan.target.clone(), paths });
@@ -223,10 +223,12 @@ impl Checker {
                 let narrowed = matches!(fact.path, PlacePath::Root(_))
                     && ends_with.iter().all(|n| n.is_some_and(|n| n.dropped.is_none() && within(&n.ty, &fact.ty)));
                 if narrowed && !holds && ends_with.windows(2).any(|w| w[0].zip(w[1]).is_some_and(|(a, b)| a.ty != b.ty)) {
+                    fact.unsure |= ends_with.iter().flatten().any(|n| n.unsure);
                     joined.push(fact);
                     continue;
                 }
                 if holds {
+                    fact.unsure |= ends_with.iter().flatten().any(|n| n.unsure);
                     fact.assigned |= ends_with.iter().flatten().any(|n| n.assigned);
                 } else {
                     match ends_with.iter().flatten().find_map(|n| n.dropped) {
@@ -248,7 +250,8 @@ impl Checker {
             let others = rest.iter().map(|end| latest(end, &fact.path)).collect::<Vec<_>>();
             if others.iter().all(|n| n.is_some_and(|n| n.dropped.is_none() && same(self, &n.ty, &fact.ty))) {
                 let assigned = fact.assigned || others.iter().flatten().any(|n| n.assigned);
-                joined.push(IndexNarrow { assigned, group: None, ..fact.clone() });
+                let unsure = fact.unsure || others.iter().flatten().any(|n| n.unsure);
+                joined.push(IndexNarrow { assigned, unsure, group: None, ..fact.clone() });
             }
         }
         self.index_narrowings = joined;
@@ -485,7 +488,66 @@ impl Checker {
         }
     }
 
-    /// A call that cannot change a record the caller holds: a library function (by its resolved module and
+    /// Record that calling the function bound to `slot` writes nothing: its body assigns nothing and
+    /// makes no call that could. A `replace` anywhere in the program leaves every function unknown.
+    pub(crate) fn note_write_free(&mut self, slot: usize, value: &TypedExpr) {
+        let TypedExpr::Function { .. } = value else { return };
+        if !self.mocked_exports.is_empty() {
+            return;
+        }
+        let writes = self.writes_of_function(value);
+        self.function_writes.insert(slot, writes);
+        self.write_free_slots.insert(slot);
+        let TypedExpr::Function { body, .. } = value else { return };
+        if !self.writes_nothing(body) {
+            self.write_free_slots.remove(&slot);
+        }
+    }
+
+    /// Whether running `expr` assigns nothing and calls nothing that might.
+    pub(crate) fn writes_nothing(&self, expr: &TypedExpr) -> bool {
+        if matches!(expr, TypedExpr::Function { .. }) {
+            return true;
+        }
+        let harmless = match expr {
+            TypedExpr::LocalSet { .. } | TypedExpr::IndexSet { .. } => false,
+            TypedExpr::Call { .. } => self.call_writes_nothing(expr),
+            _ => true,
+        };
+        let mut all = harmless;
+        crate::typed_ir::for_each_child(expr, &mut |child| all = all && self.writes_nothing(child));
+        all
+    }
+
+    /// Whether the call itself writes nothing: of a function known to, or of a library function that
+    /// only reads and is handed only functions that write nothing.
+    pub(crate) fn call_writes_nothing(&self, call: &TypedExpr) -> bool {
+        let TypedExpr::Call { func, args, .. } = call else { return false };
+        match func.as_ref() {
+            TypedExpr::LocalGet { slot, .. } if self.write_free_slots.contains(slot) => true,
+            TypedExpr::LocalGet { slot, .. } => self.std_import_slots.get(slot).is_some_and(|(path, name)| {
+                !self.mocked_exports.contains(&(path.clone(), name.clone()))
+                    && args.iter().all(|a| {
+                        self.plain_data(&a.ty(), !lin_common::stdlib_effects::only_reads(path, name), 0) || self.writes_nothing_when_run(a)
+                    })
+            }),
+            TypedExpr::Function { body, .. } => self.writes_nothing(body),
+            _ => false,
+        }
+    }
+
+    /// An argument that a callee can run without anything being written.
+    fn writes_nothing_when_run(&self, arg: &TypedExpr) -> bool {
+        match arg {
+            TypedExpr::Function { body, .. } => self.writes_nothing(body),
+            TypedExpr::Coerce { expr, .. } => self.writes_nothing_when_run(expr),
+            TypedExpr::LocalGet { slot, .. } if self.write_free_slots.contains(slot) => true,
+            _ => false,
+        }
+    }
+
+    /// A call that cannot change a record the caller holds: in the right operand of `&&`/`||`, a function
+    /// that writes nothing; anywhere, a library function (by its resolved module and
     /// name, not mocked by a `replace`) that only reads its arguments, or takes nothing but scalars, and is
     /// handed no function or handle that could run other code. Anything unknown may write.
     pub(crate) fn call_keeps_facts(&self, call: &TypedExpr) -> bool {
@@ -494,6 +556,9 @@ impl Checker {
         }
         let TypedExpr::Call { func, args, .. } = call else { return false };
         let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return false };
+        if self.condition_operands > 0 && self.call_writes_nothing(call) {
+            return true;
+        }
         let Some((path, name)) = self.std_import_slots.get(slot) else { return false };
         if self.mocked_exports.contains(&(path.clone(), name.clone())) {
             return false;

@@ -925,6 +925,7 @@ impl<'a> Pass<'a> {
             tos.push(to.clone());
             inner = expr;
         }
+        let inner = strip_coerce(inner);
         if self.is_fresh_result(key, inner, 0) {
             return;
         }
@@ -1701,10 +1702,22 @@ fn close_hidden_params(params: &[TypedParam]) -> Vec<TypedParam> {
 }
 
 pub(crate) fn strip_coerce(mut e: &TypedExpr) -> &TypedExpr {
-    while let TypedExpr::Coerce { expr, .. } = e {
-        e = expr;
+    loop {
+        match e {
+            TypedExpr::Coerce { expr, .. } => e = expr,
+            // A read that first tests a narrowing that may no longer hold is still that read.
+            TypedExpr::Block { stmts, expr, .. } if matches!(stmts.as_slice(), [TypedStmt::Expr(test)] if faults(test)) => e = expr,
+            _ => return e,
+        }
     }
-    e
+}
+
+fn faults(test: &TypedExpr) -> bool {
+    match test {
+        TypedExpr::Fault { .. } => true,
+        TypedExpr::If { then_br, else_br, .. } => faults(then_br) || faults(else_br),
+        _ => false,
+    }
 }
 
 /// How a diagnostic names the value an argument expression reads.

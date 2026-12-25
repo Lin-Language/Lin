@@ -334,6 +334,11 @@ pub enum TypedExpr {
         named_defs: Vec<(String, Type)>,
         span: Span,
     },
+    /// Stop the program with `message`: the other side of a test lowering cannot prove.
+    Fault {
+        message: String,
+        span: Span,
+    },
     Match {
         scrutinee: Box<TypedExpr>,
         arms: Vec<TypedMatchArm>,
@@ -438,6 +443,7 @@ impl TypedExpr {
             TypedExpr::StringLit(_, ty, _) => Cow::Borrowed(ty),
             TypedExpr::BoolLit(_, _) => Cow::Owned(Type::Bool),
             TypedExpr::NullLit(_) => Cow::Owned(Type::Null),
+            TypedExpr::Fault { .. } => Cow::Owned(Type::Never),
             TypedExpr::LocalGet { ty, .. } => Cow::Borrowed(ty),
             TypedExpr::LocalSet { ty, .. } => Cow::Borrowed(ty),
             TypedExpr::BinaryOp { result_type, .. } => Cow::Borrowed(result_type),
@@ -485,6 +491,7 @@ impl TypedExpr {
             TypedExpr::StringLit(_, _, s) => *s,
             TypedExpr::BoolLit(_, s) => *s,
             TypedExpr::NullLit(s) => *s,
+            TypedExpr::Fault { span, .. } => *span,
             TypedExpr::LocalGet { span, .. } => *span,
             TypedExpr::LocalSet { span, .. } => *span,
             TypedExpr::BinaryOp { span, .. } => *span,

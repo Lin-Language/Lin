@@ -52,13 +52,19 @@ match a["o"]
   else => print("null")
 "##);
 
-refused!(test_narrowing_dropped_after_and_chain_with_call, r##"val a: O = { "o": "x" }
+// A write through another name in a later operand is possible, not certain: the read tests the value.
+#[test]
+fn test_narrowing_after_and_chain_with_call_is_checked_at_run_time() {
+    let src = format!("{PRELUDE}{}", r##"val a: O = { "o": "x" }
 val b = a
 val clob = (): Boolean =>
   b["o"] = null
   return true
 if a["o"] != null && clob() && need(a["o"]) > 0 then print("in") else print("out")
 "##);
+    let out = run_expect_err(&src);
+    assert!(out.contains("`a[\"o\"]` was tested, then changed"), "{out}");
+}
 
 refused!(test_narrowing_dropped_after_early_return_and_alias_write, r##"val f = (a: O, b: O): Int32 =>
   if a["o"] == null then return 0

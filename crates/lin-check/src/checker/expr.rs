@@ -62,6 +62,8 @@ pub(crate) struct IndexNarrow {
     pub(crate) group: Option<usize>,
     /// The fact comes from an assignment to the place, not from a test.
     pub(crate) assigned: bool,
+    /// The fact may no longer hold, so a read made under it tests the value.
+    pub(crate) unsure: bool,
 }
 
 /// Why an index fact was dropped, and the source position responsible.
@@ -101,6 +103,22 @@ fn index_key_of_expr(key: &Expr) -> Option<IndexKey> {
         _ => None,
     }
 }
+
+/// The read `object[key]` as the source writes it, for a message.
+pub(crate) fn written_as(object: &Expr, key: &Expr) -> String {
+    fn of(expr: &Expr) -> String {
+        match expr {
+            Expr::Ident(n, _) => n.clone(),
+            Expr::StringLit(s, _) => format!("\"{s}\""),
+            Expr::Index { object, key, .. } => written_as(object, key),
+            _ => "..".to_string(),
+        }
+    }
+    format!("{}[{}]", of(object), of(key))
+}
+
+/// What changed a value that a condition tested, for the message of a read that no longer fits.
+const LATER_OPERAND: &str = "by a later part of the same condition";
 
 /// `Null` written as the pattern of an `is`.
 fn is_null_pattern(pattern: &Pattern) -> bool {
@@ -245,7 +263,7 @@ fn expr_place_root(expr: &Expr) -> Option<&str> {
 
 /// Which side (then/else) of a `NarrowTest` to merge when combining facts from `&&` or `||`.
 #[derive(Clone, Copy, PartialEq)]
-enum Side { Then, Else }
+pub(crate) enum Side { Then, Else }
 
 /// Merge `incoming` facts into `acc` on a single side (`Then` or `Else`), intersecting
 /// same-place types.  For `&&`, we merge the `Then` side (both operands were true); for `||`,
@@ -255,6 +273,7 @@ fn merge_side_into(acc: &mut Vec<NarrowTest>, incoming: Vec<NarrowTest>, side: S
     'outer: for new_fact in incoming {
         for existing in acc.iter_mut() {
             if existing.place == new_fact.place {
+                existing.unsure = [existing.unsure[0] || new_fact.unsure[0], existing.unsure[1] || new_fact.unsure[1]];
                 let holds_in_then = matches!(side, Side::Then);
                 existing.proves.extend(new_fact.proves.iter().filter(|(_, then)| *then == holds_in_then).cloned());
                 if existing.same_record.is_some() || new_fact.same_record.is_some() {
@@ -324,6 +343,18 @@ fn members_in_both(a: &Type, b: &Type) -> Option<Type> {
     (!shared.is_empty()).then(|| Type::flatten_union(shared))
 }
 
+/// A fact in force before an operand is checked, and what shows whether it still is afterwards.
+pub(crate) struct HeldFact {
+    pub(crate) place: NarrowPlace,
+    pub(crate) slot: Option<usize>,
+    pub(crate) index: Option<(PlacePath, Type)>,
+    /// A `var` that some function literal assigns.
+    pub(crate) closure_written: bool,
+    /// The place as a variable and field names, where it is one.
+    pub(crate) known: Option<super::stale::Place>,
+    pub(crate) narrowed: Option<Type>,
+}
+
 /// A flow-narrowing derived from an `if`/`else` condition that is a type/null test on a simple
 /// identifier OR an index place (`m[k]`). Carries the place's narrowed static type for each
 /// branch (or `None` when that branch does not tighten the type). See `Checker::null_test_narrowing`.
@@ -337,9 +368,28 @@ pub(crate) struct NarrowTest {
     same_record: Option<(super::same_record::SamePlan, bool)>,
     /// Types proven of an `AnyVal` identifier, each with the branch (`true`: then) that proves it.
     pub(crate) proves: Vec<(Type, bool)>,
+    /// Whether what the else (`[0]`) and then (`[1]`) branch learn may no longer hold there.
+    pub(crate) unsure: [bool; 2],
 }
 
 impl NarrowTest {
+    pub(crate) fn narrowed_to(&self, then: bool) -> Option<&Type> {
+        if then { self.then_ty.as_ref() } else { self.else_ty.as_ref() }
+    }
+
+    /// Drop what the then or else branch learns.
+    pub(crate) fn forget(&mut self, then: bool) {
+        if then {
+            self.then_ty = None;
+        } else {
+            self.else_ty = None;
+        }
+        self.proves.retain(|(_, t)| *t != then);
+        if matches!(self.same_record, Some((_, t)) if t == then) {
+            self.same_record = None;
+        }
+    }
+
     /// The identifier the tested place is rooted at.
     pub(crate) fn root_name(&self) -> &str {
         fn root(p: &PlacePath) -> &str {
@@ -918,7 +968,11 @@ impl Checker {
             return;
         }
         let proven = info.proven.clone();
+        let unsure = info.unsure;
         self.env.define_proven(name, proven.into_iter());
+        if unsure {
+            self.env.mark_unsure(name);
+        }
     }
 
     /// The type an `is` test has proven of the `AnyVal` variable `expr` that makes it usable as
@@ -1101,8 +1155,13 @@ impl Checker {
         let Some(info) = self.env.lookup(name) else { return self.check_expr(expr, target) };
         let (slot, mutable) = (info.slot, info.mutable);
         let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
+        let unsure = info.unsure
+            || self.index_narrowings.iter().rev().any(|n| n.unsure && matches!(&n.path, PlacePath::Root(r) if r == name));
         self.env.push_scope();
         self.env.define_narrowed(name.to_string(), proven, slot, mutable, declared);
+        if unsure {
+            self.env.mark_unsure(name);
+        }
         let typed = self.check_expr(expr, target);
         self.env.pop_scope();
         typed
@@ -2318,6 +2377,7 @@ impl Checker {
         };
         let (var_scope_depth, info) = self.env.lookup_with_depth(name).unwrap();
         let slot = info.slot;
+        let unsure_of = info.declared_ty.clone().filter(|declared| info.unsure && *declared != info.ty);
         // `lin_*` intrinsics are compiler-internal and must only be referenced from the trusted
         // stdlib (which re-exports them under clean names) — never from user code
         // (ADR-032). The `allow_intrinsics` flag is true for stdlib modules and when the
@@ -2385,7 +2445,14 @@ impl Checker {
             }
         } else { ty };
         self.span_type_map.push((span, ty.to_string(), def_span));
-        Ok(TypedExpr::LocalGet { slot, ty, span })
+        let read = TypedExpr::LocalGet { slot, ty: ty.clone(), span };
+        Ok(match unsure_of {
+            Some(declared) => {
+                let held = TypedExpr::LocalGet { slot, ty: declared, span };
+                self.checked_read(&held, &ty, name, LATER_OPERAND, read, span)
+            }
+            None => read,
+        })
     }
 
     /// Mark the Stream binding referenced by `arg` (a simple identifier bound to a streamish type)
@@ -2438,21 +2505,29 @@ impl Checker {
         // The left of `??` keeps its `Null` when that is all a fact removes, so a default written for a
         // place known to hold a value stays valid.
         let fact = self.lookup_index_narrowing(object, key).filter(|n| !coalesced || !self.only_removes_null(n));
-        match fact.map(|n| (n.ty.clone(), n.dropped)) {
-            Some((narrowed, None)) => {
+        match fact.map(|n| (n.ty.clone(), n.dropped, n.unsure.then(|| n.path.clone()))) {
+            Some((narrowed, None, unsure)) => {
                 // A recursive record is typed as every other read of its place types it.
                 let narrowed = self.unroll_named_record_elem(narrowed);
-                if let Some(read) = self.stored_field_read(&typed_obj, object, &typed_key, &narrowed, span) {
-                    return Ok(read);
-                }
-                return Ok(TypedExpr::Index {
-                    object: Box::new(typed_obj),
-                    key: Box::new(typed_key),
-                    result_type: narrowed,
-                    span,
+                let held = match unsure {
+                    Some(path) => Some(self.read_without_fact(&path, object, key, span)?),
+                    None => None,
+                };
+                let read = match self.stored_field_read(&typed_obj, object, &typed_key, &narrowed, span) {
+                    Some(read) => read,
+                    None => TypedExpr::Index {
+                        object: Box::new(typed_obj),
+                        key: Box::new(typed_key),
+                        result_type: narrowed.clone(),
+                        span,
+                    },
+                };
+                return Ok(match held {
+                    Some(held) => self.checked_read(&held, &narrowed, &crate::checker::expr::written_as(object, key), LATER_OPERAND, read, span),
+                    None => read,
                 });
             }
-            Some((_, Some(cause))) => self.dropped_reads.push((span, cause)),
+            Some((_, Some(cause), _)) => self.dropped_reads.push((span, cause)),
             None => {}
         }
         if let Some(place) = read_path(object, key) {
@@ -2464,13 +2539,18 @@ impl Checker {
         // are not re-typed), so a declared field of that variant is read at the variant's field type.
         if let (Expr::Ident(name, _), TypedExpr::StringLit(key_str, _, _), false) = (object, &typed_key, self.plain_sum_field_reads) {
             let hint = self.index_narrowings.iter().rev().find(|n| matches!(&n.path, PlacePath::Root(r) if r == name));
-            if let Some(IndexNarrow { ty: Type::Object { fields, .. }, .. }) = hint {
+            if let Some(IndexNarrow { ty: variant @ Type::Object { fields, .. }, unsure, .. }) = hint {
                 if let Some(field_ty) = fields.get(key_str) {
-                    return Ok(TypedExpr::Index {
+                    let checked = unsure.then(|| (typed_obj.clone(), variant.clone()));
+                    let read = TypedExpr::Index {
                         object: Box::new(typed_obj),
                         key: Box::new(typed_key),
                         result_type: self.unroll_named_nullable_record(field_ty.clone()),
                         span,
+                    };
+                    return Ok(match checked {
+                        Some((held, variant)) => self.checked_read(&held, &variant, name, LATER_OPERAND, read, span),
+                        None => read,
                     });
                 }
             }
@@ -3207,7 +3287,7 @@ impl Checker {
                         if let Some((variant, rest)) = self.sum_variant_split(&place_ty, Some(disc_key), disc_val) {
                             let eq = matches!(op, lin_parse::ast::BinOp::Eq);
                             let (then_ty, else_ty) = if eq { (Some(variant), rest) } else { (rest, Some(variant)) };
-                            return Some(NarrowTest { place: NarrowPlace::Ident(name.clone()), then_ty, else_ty, same_record: None, proves: Vec::new() });
+                            return Some(NarrowTest { place: NarrowPlace::Ident(name.clone()), then_ty, else_ty, same_record: None, proves: Vec::new(), unsure: [false; 2] });
                         }
                     }
                 }
@@ -3271,14 +3351,14 @@ impl Checker {
             && !matched.is_any_val()
             && matched != Type::Null
         {
-            return Some(NarrowTest { place, then_ty: None, else_ty: None, same_record: None, proves: vec![(matched, true)] });
+            return Some(NarrowTest { place, then_ty: None, else_ty: None, same_record: None, proves: vec![(matched, true)], unsure: [false; 2] });
         }
         // A literal test (`is "r"`, `is StopId` with `StopId = "r" | "o"`) narrows a `String`-ish
         // place to the matching literals (ADR-010), which `without_variant` (exact members only)
         // cannot express.
         if self.literal_members(&matched).is_some() {
             let (then_ty, else_ty) = self.literal_test_narrowing(&place_ty, &matched)?;
-            return Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new() });
+            return Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new(), unsure: [false; 2] });
         }
         // A sum-typed identifier narrows to the variant its discriminant names, even when the written
         // variant type spells a recursive child differently from the union's own member.
@@ -3288,7 +3368,7 @@ impl Checker {
                     if let Some(Type::StrLit(v)) = fields.get(&disc) {
                         if let Some((variant, rest)) = self.sum_variant_split(&place_ty, None, v) {
                             let rest = rest.filter(|_| self.test_takes_its_member(&place_ty, &matched));
-                            return Some(NarrowTest { place, then_ty: Some(variant), else_ty: rest, same_record: None, proves: Vec::new() });
+                            return Some(NarrowTest { place, then_ty: Some(variant), else_ty: rest, same_record: None, proves: Vec::new(), unsure: [false; 2] });
                         }
                     }
                 }
@@ -3296,14 +3376,14 @@ impl Checker {
         }
         if let Some((group, rest)) = self.variant_group_split(&place_ty, &matched) {
             let (then_ty, else_ty) = if then_gets_matched { (Some(group), rest) } else { (rest, Some(group)) };
-            return Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new() });
+            return Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new(), unsure: [false; 2] });
         }
         let matched = self.member_spelled_otherwise(&place_ty, &matched).unwrap_or(matched);
         // A structural test on a value with one matching record member keeps the value as that record.
         if then_gets_matched {
             if let NarrowPlace::Ident(_) = &place {
                 if let Some(plan) = self.same_record_plan(&place_ty, &matched) {
-                    return Some(NarrowTest { place, then_ty: Some(plan.member.clone()), else_ty: None, same_record: Some((plan, true)), proves: Vec::new() });
+                    return Some(NarrowTest { place, then_ty: Some(plan.member.clone()), else_ty: None, same_record: Some((plan, true)), proves: Vec::new(), unsure: [false; 2] });
                 }
             }
         }
@@ -3320,7 +3400,7 @@ impl Checker {
                 matches!(self.resolve_named_body(m).as_ref().unwrap_or(m), Type::Object { .. })
             });
             let (then_ty, proves) = if record { (None, vec![(matched, true)]) } else { (Some(matched), Vec::new()) };
-            return Some(NarrowTest { place, then_ty, else_ty: None, same_record: None, proves });
+            return Some(NarrowTest { place, then_ty, else_ty: None, same_record: None, proves, unsure: [false; 2] });
         };
         // The matched branch narrows the place to the matched member alone; the other branch to
         // the complement.
@@ -3329,7 +3409,7 @@ impl Checker {
         } else {
             (Some(complement), Some(matched))
         };
-        Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new() })
+        Some(NarrowTest { place, then_ty, else_ty, same_record: None, proves: Vec::new(), unsure: [false; 2] })
     }
 
     /// Whether a value of `place` failing `is tested` cannot be the member with the tested tag.
@@ -3479,12 +3559,13 @@ impl Checker {
     pub(crate) fn compound_condition_narrowings(&self, condition: &Expr) -> Vec<NarrowTest> {
         match condition {
             // `A && B` — then_ty = intersect; else_ty = union.
-            Expr::BinaryOp { left, op: BinOp::And, right, .. } => {
+            Expr::BinaryOp { left, op: BinOp::And, right, span } => {
                 let mut facts_a = self.compound_condition_narrowings(left);
                 let facts_b = self.compound_condition_narrowings(right);
                 let else_a = facts_a.clone();
                 let ruled_out = from_failed_tests(left, Side::Then) || from_failed_tests(right, Side::Then);
                 let keep = |place: &NarrowPlace, narrowed: &Type| ruled_out || self.excludes_the_rest(place, narrowed);
+                self.forget_lost(&mut facts_a, *span, Side::Then);
                 merge_side_into(&mut facts_a, facts_b.clone(), Side::Then, &keep);
                 let ruled_out = from_failed_tests(condition, Side::Else);
                 let keep = |place: &NarrowPlace, narrowed: &Type| ruled_out || self.excludes_the_rest(place, narrowed);
@@ -3499,12 +3580,13 @@ impl Checker {
                 facts_a
             }
             // `A || B` — else_ty = intersect; then_ty = union.
-            Expr::BinaryOp { left, op: BinOp::Or, right, .. } => {
+            Expr::BinaryOp { left, op: BinOp::Or, right, span } => {
                 let mut facts_a = self.compound_condition_narrowings(left);
                 let facts_b = self.compound_condition_narrowings(right);
                 let then_a = facts_a.clone();
                 let ruled_out = from_failed_tests(left, Side::Else) || from_failed_tests(right, Side::Else);
                 let keep = |place: &NarrowPlace, narrowed: &Type| ruled_out || self.excludes_the_rest(place, narrowed);
+                self.forget_lost(&mut facts_a, *span, Side::Else);
                 merge_side_into(&mut facts_a, facts_b.clone(), Side::Else, &keep);
                 let ruled_out = from_failed_tests(condition, Side::Then);
                 let keep = |place: &NarrowPlace, narrowed: &Type| ruled_out || self.excludes_the_rest(place, narrowed);
@@ -3687,6 +3769,9 @@ impl Checker {
         if test.proves.iter().any(|(_, then)| *then == entering_then) {
             let proven = test.proves.iter().filter(|(_, then)| *then == entering_then).map(|(t, _)| t.clone());
             self.env.define_proven(name, proven);
+            if test.unsure[usize::from(entering_then)] {
+                self.env.mark_unsure(name);
+            }
         }
     }
 
@@ -3704,12 +3789,16 @@ impl Checker {
                         let (slot, mutable) = (info.slot, info.mutable);
                         let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
                         self.env.define_narrowed(name.clone(), plan.member.clone(), slot, mutable, declared);
+                        if test.unsure[usize::from(entering_then)] {
+                            self.env.mark_unsure(name);
+                        }
                         self.enter_same_record(name, plan);
                     }
                 }
                 return;
             }
             let narrowed_ty = if entering_then { &test.then_ty } else { &test.else_ty };
+            let unsure = test.unsure[usize::from(entering_then)];
             if let Some(narrowed_ty) = narrowed_ty {
                 match &test.place {
                     NarrowPlace::Ident(name) => {
@@ -3721,7 +3810,7 @@ impl Checker {
                         if let Some(sum_ty) = info_ty.as_ref().and_then(|t| self.resolve_named_body(t).or_else(|| Some(t.clone()))) {
                             if Type::sum_type_eligible(&sum_ty) {
                                 if matches!(narrowed_ty, Type::Object { .. } | Type::Union(_)) {
-                                    self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone(), dropped: None, group: None, assigned: false });
+                                    self.index_narrowings.push(IndexNarrow { path: PlacePath::Root(name.clone()), ty: narrowed_ty.clone(), dropped: None, group: None, assigned: false, unsure });
                                 }
                                 return;
                             }
@@ -3733,6 +3822,9 @@ impl Checker {
                             // narrowing shadow, keep its declared_ty; otherwise use its ty.
                             let declared = info.declared_ty.clone().unwrap_or_else(|| info.ty.clone());
                             self.env.define_narrowed(name.clone(), narrowed_ty.clone(), slot, mutable, declared);
+                            if unsure {
+                                self.env.mark_unsure(name);
+                            }
                         }
                     }
                     // Index places are narrowed via the `index_narrowings` stack, which
@@ -3747,11 +3839,21 @@ impl Checker {
                             dropped: None,
                             group: None,
                             assigned: false,
+                            unsure,
                         });
                     }
                 }
             }
         }
+    }
+
+    /// `object[key]` as it reads with nothing narrowed about the place itself.
+    fn read_without_fact(&mut self, path: &PlacePath, object: &Expr, key: &Expr, span: Span) -> Result<TypedExpr, Diagnostic> {
+        let saved = self.index_narrowings.clone();
+        self.index_narrowings.retain(|n| n.path != *path);
+        let read = self.infer_index(object, key, span);
+        self.index_narrowings = saved;
+        read
     }
 
     /// Invalidate any active index-narrowing whose path MENTIONS `name` — as its root object or as
@@ -4533,7 +4635,7 @@ impl Checker {
         }
         let place = self.narrow_place_of(scrutinee)?;
         let rest = self.narrow_place_type(&place)?.without_null()?;
-        Some(NarrowTest { place, then_ty: None, else_ty: Some(rest), same_record: None, proves: Vec::new() })
+        Some(NarrowTest { place, then_ty: None, else_ty: Some(rest), same_record: None, proves: Vec::new(), unsure: [false; 2] })
     }
 
     pub(crate) fn check_match(
@@ -6450,7 +6552,7 @@ impl Checker {
                 if let Some(slot_value_ty) = read_ty.without_null() {
                     let kept_group_fact = self.index_narrowings.iter().any(|n| n.path == path && n.group.is_some() && n.dropped.is_none());
                     if !kept_group_fact && !type_mentions_null(&value_ty) {
-                        self.index_narrowings.push(IndexNarrow { path, ty: slot_value_ty, dropped: None, group: None, assigned: true });
+                        self.index_narrowings.push(IndexNarrow { path, ty: slot_value_ty, dropped: None, group: None, assigned: true, unsure: false });
                     }
                 }
             }
