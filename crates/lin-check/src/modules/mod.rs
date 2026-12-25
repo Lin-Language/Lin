@@ -7,6 +7,7 @@ mod resolve;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lin_lex::Lexer;
 use lin_parse::ast::Module;
@@ -18,6 +19,47 @@ use crate::ModuleSignature;
 
 pub use check::{check_module_with_imports, importing_checker};
 pub use resolve::pre_resolve_imports_from_ast;
+
+/// A checked module with what each of its importers reads from it, worked out once. Resolutions
+/// share it.
+#[derive(Clone)]
+pub struct CheckedModule {
+    pub typed: TypedModule,
+    pub signature: ModuleSignature,
+    /// [`ModuleSignature::content_hash`].
+    pub hash: String,
+}
+
+impl CheckedModule {
+    /// `typed` as just checked.
+    pub fn new(typed: TypedModule) -> Self {
+        let signature = ModuleSignature::from_module(&typed);
+        let hash = signature.content_hash();
+        Self { typed, signature, hash }
+    }
+
+    /// `typed` as read back from a cache, with its signature if that was kept too.
+    pub fn cached(typed: TypedModule, signature: Option<ModuleSignature>) -> Self {
+        register_types(&typed);
+        let signature = signature.unwrap_or_else(|| ModuleSignature::from_module(&typed));
+        let hash = signature.content_hash();
+        Self { typed, signature, hash }
+    }
+
+    /// Register what checking the module did, for a resolution that takes it from a cache.
+    pub fn register(&self) {
+        register_types(&self.typed);
+        // A cached module never re-resolves its `type Name = opaque` declarations (#466).
+        self.signature.register_opaque_ids();
+    }
+}
+
+fn register_types(typed: &TypedModule) {
+    // PERFORMANCE.md § Nullable sum children.
+    crate::types::Type::restore_sum_aliases(&typed.sum_aliases);
+    crate::compat::restore_record_bounds(&typed.record_bounds);
+    crate::compat::restore_widened_params(&typed.any_widened);
+}
 
 /// What a resolution does with a module it cannot resolve.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -47,14 +89,12 @@ pub struct Session<'a> {
 pub trait ModuleStore {
     /// Folded into every key: what besides the sources decides a check's result.
     fn salt(&self) -> String;
-    fn load(&self, dir: &Path, key: &str) -> Option<TypedModule>;
-    fn save(&self, dir: &Path, key: &str, module: &TypedModule);
+    fn load(&self, dir: &Path, key: &str) -> Option<Arc<CheckedModule>>;
+    fn save(&self, dir: &Path, key: &str, module: &Arc<CheckedModule>);
     /// The members of an import cycle, kept together. Under [`OnError::Skip`] those that check are
     /// kept, and an empty list stands for a module or cycle of which none does.
-    fn load_cycle(&self, dir: &Path, key: &str) -> Option<Vec<TypedModule>>;
-    fn save_cycle(&self, dir: &Path, key: &str, modules: &[&TypedModule]);
-    fn load_signature(&self, dir: &Path, key: &str) -> Option<ModuleSignature>;
-    fn save_signature(&self, dir: &Path, key: &str, signature: &ModuleSignature);
+    fn load_cycle(&self, dir: &Path, key: &str) -> Option<Vec<Arc<CheckedModule>>>;
+    fn save_cycle(&self, dir: &Path, key: &str, modules: &[Arc<CheckedModule>]);
 }
 
 #[derive(Debug)]

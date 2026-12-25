@@ -6,10 +6,11 @@ mod cache_dir;
 
 use lin_check::modules::{
     check_module_with_imports, module_identity_of_file, module_key, parse_source, pre_resolve_imports_from_ast,
-    tag_of, ModuleError, ModuleStore, OnError, Session,
+    tag_of, CheckedModule, ModuleError, ModuleStore, OnError, Session,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::process::Command;
 
 use inkwell::context::Context;
@@ -203,7 +204,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
 
     // 3a. Pre-resolve imports so we know real export types before checking the main module.
     // `import_order` preserves DFS insertion order so codegen registers dependencies first.
-    let mut imported_modules: std::collections::BTreeMap<String, TypedModule> = Default::default();
+    let mut resolved: std::collections::BTreeMap<String, Arc<CheckedModule>> = Default::default();
     let mut import_order: Vec<String> = Vec::new();
     // import_sources holds (abs_source_path, source_text) for user-defined (non-stdlib) imports only.
     let mut import_sources: HashMap<String, (String, String)> = HashMap::new();
@@ -216,7 +217,7 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         expr_types: Default::default(),
     };
     let mut spellings = Vec::new();
-    pre_resolve_imports_from_ast(&session, &mut ast_module, &base_dir, source_path, &mut imported_modules, &mut import_order, &mut import_sources, &mut spellings)?;
+    pre_resolve_imports_from_ast(&session, &mut ast_module, &base_dir, source_path, &mut resolved, &mut import_order, &mut import_sources, &mut spellings)?;
     sources.extend(spellings.iter().filter_map(|(path, text)| Some(build_cache::Source::new(path, text.as_deref()?))));
 
     // The entry module's tag: its canonical path relative to its own directory (the project root).
@@ -232,11 +233,15 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     // 3b. Type check main module with pre-resolved import types.
     // `check_warnings` carries non-error diagnostics (e.g. the streams must-use WARNING); the
     // callers (`check()` / `compile()`) render them — `check_front_end` only collects.
-    let (mut typed_module, check_warnings) = check_module_with_imports(&session, &ast_module, &imported_modules, false, &main_tag, &imported_modules.values().map(|m| m.generic_tv_base).collect(), Some(&entry_source_dir))
+    let (mut typed_module, check_warnings) = check_module_with_imports(&session, &ast_module, &resolved, false, &main_tag, &resolved.values().map(|m| m.typed.generic_tv_base).collect(), Some(&entry_source_dir))
         .map_err(CompileError::TypeCheck)?;
     if session.legacy_block_tail {
         LAST_EXPR_TYPES.with(|t| *t.borrow_mut() = session.expr_types.take());
     }
+
+    // Nothing else holds them: the disk cache keeps no module, so none is copied here.
+    let mut imported_modules: std::collections::BTreeMap<String, TypedModule> =
+        resolved.into_iter().map(|(key, m)| (key, Arc::unwrap_or_clone(m).typed)).collect();
 
     // ADR-042: a module-level aggregate read from a thread must be one nothing in the program mutates.
     // Judged here, over the main module and every import together, because the writer may be in
@@ -1033,23 +1038,26 @@ impl ModuleStore for DiskStore {
     fn salt(&self) -> String {
         cache_key_salt()
     }
-    fn load(&self, dir: &Path, key: &str) -> Option<TypedModule> {
-        load_cache(key, dir)
+    fn load(&self, dir: &Path, key: &str) -> Option<Arc<CheckedModule>> {
+        let typed = load_cache(key, dir)?;
+        let signature = load_signature(key, dir);
+        let missing = signature.is_none();
+        let checked = CheckedModule::cached(typed, signature);
+        if missing {
+            save_signature(key, &checked.signature, dir);
+        }
+        Some(Arc::new(checked))
     }
-    fn save(&self, dir: &Path, key: &str, module: &TypedModule) {
-        save_cache(key, module, dir)
+    fn save(&self, dir: &Path, key: &str, module: &Arc<CheckedModule>) {
+        save_cache(key, &module.typed, dir);
+        save_signature(key, &module.signature, dir);
     }
-    fn load_cycle(&self, dir: &Path, key: &str) -> Option<Vec<TypedModule>> {
-        load_scc_cache(key, dir)
+    fn load_cycle(&self, dir: &Path, key: &str) -> Option<Vec<Arc<CheckedModule>>> {
+        let members = load_scc_cache(key, dir)?;
+        Some(members.into_iter().map(|typed| Arc::new(CheckedModule::cached(typed, None))).collect())
     }
-    fn save_cycle(&self, dir: &Path, key: &str, modules: &[&TypedModule]) {
-        save_cache(key, &modules, dir)
-    }
-    fn load_signature(&self, dir: &Path, key: &str) -> Option<ModuleSignature> {
-        load_signature(key, dir)
-    }
-    fn save_signature(&self, dir: &Path, key: &str, signature: &ModuleSignature) {
-        save_signature(key, signature, dir)
+    fn save_cycle(&self, dir: &Path, key: &str, modules: &[Arc<CheckedModule>]) {
+        save_cache(key, &modules.iter().map(|m| &m.typed).collect::<Vec<_>>(), dir)
     }
 }
 

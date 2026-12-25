@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use lin_parse::ast::{Module, Stmt};
 
 use super::check::{build_stdlib_export_index, check_module_with_imports, check_module_with_seeded_imports};
 use super::graph::{build_import_graph, expr_references_any, tarjan_sccs, ImportGraph, LoadedModule};
-use super::{tag_diagnostics, ModuleError, OnError, Session};
-use crate::typed_ir::TypedModule;
+use super::{tag_diagnostics, CheckedModule, ModuleError, OnError, Session};
 use crate::types::Type;
 use crate::{Checker, ModuleSignature};
 
@@ -41,7 +41,7 @@ pub(super) fn compute_cache_key(session: &Session, source: &str, tag: &str, impo
 pub(super) fn transitive_import_bases(
     ids: &[&str],
     graph: &ImportGraph,
-    cache: &std::collections::BTreeMap<String, TypedModule>,
+    cache: &std::collections::BTreeMap<String, Arc<CheckedModule>>,
 ) -> std::collections::HashSet<u32> {
     let mut seen: std::collections::HashSet<&str> = ids.iter().copied().collect();
     let mut stack: Vec<&str> = ids.to_vec();
@@ -51,7 +51,7 @@ pub(super) fn transitive_import_bases(
         for d in &m.deps {
             if seen.insert(d.as_str()) {
                 if let Some(dm) = graph.modules.get(d.as_str()).and_then(|dm| cache.get(&dm.key)) {
-                    out.insert(dm.generic_tv_base);
+                    out.insert(dm.typed.generic_tv_base);
                 }
                 stack.push(d.as_str());
             }
@@ -98,7 +98,7 @@ pub fn pre_resolve_imports_from_ast(
     ast_module: &mut Module,
     base_dir: &Path,
     _entry_path: &Path,
-    cache: &mut std::collections::BTreeMap<String, TypedModule>,
+    cache: &mut std::collections::BTreeMap<String, Arc<CheckedModule>>,
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
     sources: &mut Vec<(PathBuf, Option<String>)>,
@@ -213,18 +213,6 @@ pub(super) fn scc_cache_key(
     Some(format!("{:x}", hasher.finalize()))
 }
 
-/// Re-register what a fresh check of a cached module would have, and return its signature.
-pub(super) fn restore_cached(cached: &TypedModule) -> ModuleSignature {
-    // PERFORMANCE.md § Nullable sum children.
-    crate::types::Type::restore_sum_aliases(&cached.sum_aliases);
-    crate::compat::restore_record_bounds(&cached.record_bounds);
-    crate::compat::restore_widened_params(&cached.any_widened);
-    let sig = ModuleSignature::from_module(cached);
-    // A cached module never re-resolves its `type Name = opaque` declarations (#466).
-    sig.register_opaque_ids();
-    sig
-}
-
 /// Resolve one acyclic module: consult the `.lin-cache`, else type-check it against the already
 /// resolved `cache`, then register it under every path string it was imported by. This is the
 /// unchanged single-module path, lifted out of the old recursive DFS.
@@ -232,7 +220,7 @@ pub(super) fn resolve_singleton(
     session: &Session,
     identity: &str,
     graph: &ImportGraph,
-    cache: &mut std::collections::BTreeMap<String, TypedModule>,
+    cache: &mut std::collections::BTreeMap<String, Arc<CheckedModule>>,
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
     dep_hashes: &mut HashMap<String, String>,
@@ -252,19 +240,8 @@ pub(super) fn resolve_singleton(
 
     // Cache fast path.
     if let Some(cached) = session.store.load(&m.base_dir, &key) {
-        // Re-register the sum aliases a fresh check of this module would have (PERFORMANCE.md § Nullable sum children).
-        crate::types::Type::restore_sum_aliases(&cached.sum_aliases);
-        crate::compat::restore_record_bounds(&cached.record_bounds);
-        crate::compat::restore_widened_params(&cached.any_widened);
-        let sig = session.store.load_signature(&m.base_dir, &key).unwrap_or_else(|| {
-            let sig = ModuleSignature::from_module(&cached);
-            session.store.save_signature(&m.base_dir, &key, &sig);
-            sig
-        });
-        // Likewise the opaque-type display registry: a cached module never re-resolves its `type Name = opaque`
-        // declarations, so register the ids its signature mentions (#466).
-        sig.register_opaque_ids();
-        dep_hashes.insert(identity.to_string(), sig.content_hash());
+        cached.register();
+        dep_hashes.insert(identity.to_string(), cached.hash.clone());
         register_resolved(m, cached, cache, order, import_sources);
         return Ok(());
     }
@@ -276,11 +253,10 @@ pub(super) fn resolve_singleton(
             }
             ModuleError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref()))
         })?;
-    let sig = ModuleSignature::from_module(&typed);
-    session.store.save(&m.base_dir, &key, &typed);
-    session.store.save_signature(&m.base_dir, &key, &sig);
-    dep_hashes.insert(identity.to_string(), sig.content_hash());
-    register_resolved(m, typed, cache, order, import_sources);
+    let checked = Arc::new(CheckedModule::new(typed));
+    session.store.save(&m.base_dir, &key, &checked);
+    dep_hashes.insert(identity.to_string(), checked.hash.clone());
+    register_resolved(m, checked, cache, order, import_sources);
     Ok(())
 }
 
@@ -290,8 +266,8 @@ pub(super) fn resolve_singleton(
 /// duplication behaviour).
 pub(super) fn register_resolved(
     m: &LoadedModule,
-    typed: TypedModule,
-    cache: &mut std::collections::BTreeMap<String, TypedModule>,
+    module: Arc<CheckedModule>,
+    cache: &mut std::collections::BTreeMap<String, Arc<CheckedModule>>,
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
 ) {
@@ -303,7 +279,7 @@ pub(super) fn register_resolved(
         import_sources.entry(path.clone()).or_insert((ap.clone(), m.src_text.clone()));
     }
     order.push(path.clone());
-    cache.insert(path.clone(), typed);
+    cache.insert(path.clone(), module);
 }
 
 /// Type-check the members of a true import cycle (a multi-module SCC, or a self-importing module)
@@ -326,7 +302,7 @@ pub(super) fn check_scc(
     session: &Session,
     scc: &[String],
     graph: &ImportGraph,
-    cache: &mut std::collections::BTreeMap<String, TypedModule>,
+    cache: &mut std::collections::BTreeMap<String, Arc<CheckedModule>>,
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
     dep_hashes: &mut HashMap<String, String>,
@@ -342,10 +318,11 @@ pub(super) fn check_scc(
     let key = scc_cache_key(session, scc, &members, graph, &scc_bases, dep_hashes);
     if let Some(cached) = key.as_deref().and_then(|key| session.store.load_cycle(&members[0].base_dir, key)) {
         if cached.len() == members.len() || session.on_error == OnError::Skip {
-            for typed in cached {
-                let Some((identity, m)) = scc.iter().zip(&members).find(|(_, m)| m.tag == typed.module_tag) else { continue };
-                dep_hashes.insert(identity.clone(), restore_cached(&typed).content_hash());
-                register_resolved(m, typed, cache, order, import_sources);
+            for module in cached {
+                let Some((identity, m)) = scc.iter().zip(&members).find(|(_, m)| m.tag == module.typed.module_tag) else { continue };
+                module.register();
+                dep_hashes.insert(identity.clone(), module.hash.clone());
+                register_resolved(m, module, cache, order, import_sources);
             }
             return Ok(());
         }
@@ -378,8 +355,7 @@ pub(super) fn check_scc(
     // provisional SCC peers on top each pass.
     let mut acyclic_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
     for (path, imp_module) in cache.iter() {
-        let sig = ModuleSignature::from_module(imp_module);
-        for (name, decl) in sig.type_exports {
+        for (name, decl) in imp_module.signature.type_exports.clone() {
             acyclic_type_decls.insert((path.clone(), name), decl);
         }
     }
@@ -391,7 +367,7 @@ pub(super) fn check_scc(
     }
     let mut acyclic_tags: HashMap<String, String> = HashMap::new();
     for (path, imp_module) in cache.iter() {
-        acyclic_tags.insert(path.clone(), imp_module.module_tag.clone());
+        acyclic_tags.insert(path.clone(), imp_module.typed.module_tag.clone());
     }
     let mut provisional_types: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
     for _pass in 0..members.len().max(1) {
@@ -399,7 +375,7 @@ pub(super) fn check_scc(
         for m in &members {
             let mut checker = Checker::new();
             checker.set_module_tag_avoiding(m.tag.clone(), scc_taken_generic_bases(&m.tag, &scc_bases, &peer_tags));
-            checker.seed_foreign_decls(cache.values().flat_map(|t| t.decls.iter()));
+            checker.seed_foreign_decls(cache.values().flat_map(|t| t.typed.decls.iter()));
             checker.import_module_tags = acyclic_tags.clone();
             checker.import_module_tags.extend(peer_tags.clone());
             // Acyclic imported type aliases first; provisional SCC-peer aliases override them.
@@ -549,11 +525,12 @@ pub(super) fn check_scc(
             Err(_) if session.on_error == OnError::Skip => continue,
             Err(diags) => return Err(ModuleError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref()))),
         };
-        dep_hashes.insert(identity.clone(), ModuleSignature::from_module(&typed).content_hash());
-        register_resolved(m, typed, cache, order, import_sources);
+        let checked = Arc::new(CheckedModule::new(typed));
+        dep_hashes.insert(identity.clone(), checked.hash.clone());
+        register_resolved(m, checked, cache, order, import_sources);
     }
     if let Some(key) = key {
-        let checked: Vec<&TypedModule> = members.iter().filter_map(|m| cache.get(&m.key)).collect();
+        let checked: Vec<Arc<CheckedModule>> = members.iter().filter_map(|m| cache.get(&m.key).cloned()).collect();
         session.store.save_cycle(&members[0].base_dir, &key, &checked);
     }
     Ok(())

@@ -10,6 +10,7 @@ use tower_lsp::{Client, LanguageServer, LspService, Server};
 use lin_check::typed_ir::{TypedExpr, TypedModule, TypedStmt};
 use lin_check::modules::{importing_checker, module_identity};
 use lin_check::types::Type;
+#[cfg(test)]
 use lin_check::Checker;
 use lin_common::Severity;
 use lin_parse::ast::{Stmt, TypeExpr};
@@ -1105,7 +1106,7 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
             &imported,
             false,
             &Type::module_tag_for("<buffer>"),
-            &imported.values().map(|m| m.generic_tv_base).collect(),
+            &imported.values().map(|m| m.typed.generic_tv_base).collect(),
             Some(&source_dir),
         )
     });
@@ -3214,7 +3215,7 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     let document = ast.clone();
     let mut checker = resolve::with_session(&document, |session| {
         let imported = resolve::resolve_imports(session, &mut ast, &base);
-        let taken = imported.values().map(|m| m.generic_tv_base).collect();
+        let taken = imported.values().map(|m| m.typed.generic_tv_base).collect();
         // Trusted stdlib: it references `lin_*` intrinsics and forwards AnyVal (ADR-032).
         importing_checker(session, &imported, true, &Type::module_tag_for(module_id), &taken, None)
     });
@@ -9119,7 +9120,7 @@ export val thingCount = 7
         assert!(!msgs.iter().any(|m| m.contains('@')), "{msgs:?}");
     }
 
-    fn resolved(entry: &mut lin_parse::ast::Module, dir: &Path) -> Arc<std::collections::BTreeMap<String, TypedModule>> {
+    fn resolved(entry: &mut lin_parse::ast::Module, dir: &Path) -> Arc<resolve::Modules> {
         let document = entry.clone();
         resolve::with_session(&document, |session| resolve::resolve_imports(session, entry, dir))
     }
@@ -9249,7 +9250,7 @@ export val thingCount = 7
         for k in ["./a/leaf", "./b/leaf", "./a/mid", "./b/mid"] {
             assert!(cache.contains_key(k), "{k} missing: {:?}", cache.keys().collect::<Vec<_>>());
         }
-        let ret = |k: &str| extract_exports(&cache[k]).into_iter().find(|(n, _)| n == "get").unwrap().1.to_string();
+        let ret = |k: &str| extract_exports(&cache[k].typed).into_iter().find(|(n, _)| n == "get").unwrap().1.to_string();
         assert_ne!(ret("./a/mid"), ret("./b/mid"));
 
         let _ = std::fs::remove_dir_all(&dir);

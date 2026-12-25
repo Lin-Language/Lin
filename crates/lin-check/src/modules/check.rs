@@ -1,13 +1,14 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::Arc;
 
 use lin_parse::ast::Module;
 
-use super::Session;
+use super::{CheckedModule, Session};
 use super::resolve::scc_taken_generic_bases;
 use crate::typed_ir::TypedModule;
 use crate::types::Type;
-use crate::{Checker, ModuleSignature};
+use crate::Checker;
 
 /// Files the function aliases `path` exports for its importer, to whom the module's own bindings are
 /// bindings of `path`.
@@ -27,7 +28,7 @@ pub(super) fn collect_aliases(
 /// A checker given what `imported_modules` export, ready to check a module that imports them.
 pub fn importing_checker(
     session: &Session,
-    imported_modules: &std::collections::BTreeMap<String, TypedModule>,
+    imported_modules: &std::collections::BTreeMap<String, Arc<CheckedModule>>,
     lenient_json: bool,
     tag: &str,
     taken_bases: &std::collections::HashSet<u32>,
@@ -41,12 +42,12 @@ pub fn importing_checker(
     let mut import_aliases = HashMap::new();
     let mut import_shared_state: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     for (path, imp_module) in imported_modules {
-        let sig = ModuleSignature::from_module(imp_module);
+        let sig = imp_module.signature.clone();
         for name in &sig.value_exports {
             import_value_exports.insert((path.clone(), name.clone()));
         }
         collect_aliases(&mut import_aliases, path, sig.fn_aliases);
-        for name in &imp_module.shared_state_exports {
+        for name in &imp_module.typed.shared_state_exports {
             import_shared_state.insert((path.clone(), name.clone()));
         }
         import_module_tags.insert(path.clone(), sig.module_tag.clone());
@@ -70,7 +71,7 @@ pub fn importing_checker(
     checker.source_dir = source_dir.map(|d| d.to_string_lossy().into_owned());
     checker.set_module_tag_avoiding(tag.to_string(), taken_bases.iter().copied());
     checker.import_module_tags = import_module_tags;
-    checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
+    checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.typed.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.import_value_exports = import_value_exports;
@@ -96,7 +97,7 @@ pub fn importing_checker(
 pub fn check_module_with_imports(
     session: &Session,
     ast_module: &Module,
-    imported_modules: &std::collections::BTreeMap<String, TypedModule>,
+    imported_modules: &std::collections::BTreeMap<String, Arc<CheckedModule>>,
     lenient_json: bool,
     tag: &str,
     taken_bases: &std::collections::HashSet<u32>,
@@ -127,7 +128,7 @@ pub fn check_module_with_imports(
 pub(super) fn check_module_with_seeded_imports(
     session: &Session,
     ast_module: &Module,
-    imported_modules: &std::collections::BTreeMap<String, TypedModule>,
+    imported_modules: &std::collections::BTreeMap<String, Arc<CheckedModule>>,
     seeded: &HashMap<(String, String), Type>,
     seeded_types: &HashMap<(String, String), (Vec<String>, Type)>,
     seeded_values: &std::collections::HashSet<(String, String)>,
@@ -147,12 +148,12 @@ pub(super) fn check_module_with_seeded_imports(
     let mut import_shared_state: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     // Already-resolved (acyclic) imports first.
     for (path, imp_module) in imported_modules {
-        let sig = ModuleSignature::from_module(imp_module);
+        let sig = imp_module.signature.clone();
         for name in &sig.value_exports {
             import_value_exports.insert((path.clone(), name.clone()));
         }
         collect_aliases(&mut import_aliases, path, sig.fn_aliases);
-        for name in &imp_module.shared_state_exports {
+        for name in &imp_module.typed.shared_state_exports {
             import_shared_state.insert((path.clone(), name.clone()));
         }
         import_module_tags.insert(path.clone(), sig.module_tag.clone());
@@ -187,7 +188,7 @@ pub(super) fn check_module_with_seeded_imports(
     checker.source_dir = source_dir.map(|d| d.to_string_lossy().into_owned());
     checker.mocked_exports = session.mocked.iter().cloned().collect();
     checker.import_module_tags = import_module_tags;
-    checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.decls.iter()));
+    checker.seed_foreign_decls(imported_modules.values().flat_map(|t| t.typed.decls.iter()));
     checker.import_types = import_type_map;
     checker.import_overloads = import_overloads;
     checker.import_value_exports = import_value_exports;
