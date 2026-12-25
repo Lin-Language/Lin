@@ -57,7 +57,7 @@ export val floor = (x: Float64): Float64 => lin_math_floor(x)
 // @returns the smallest integer not less than `x`.
 export val ceil = (x: Float64): Float64 => lin_math_ceil(x)
 
-// Round `x` to the nearest integer (ties round to the larger value).
+// Round `x` to the nearest integer (halves round away from zero: `round(-2.5)` is `-3.0`).
 // @param x  the value to round.
 // @returns the nearest integer to `x`.
 export val round = (x: Float64): Float64 => lin_math_round(x)

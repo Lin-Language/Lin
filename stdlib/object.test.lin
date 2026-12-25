@@ -342,6 +342,18 @@ val s = suite("std/object", [
     ]
   ),
 
+  test("merge keeps the order of the first map and changes neither", () =>
+    val a: { String: Int32 } = { "a": 1, "b": 2 }
+    val b: { String: Int32 } = { "c": 3, "a": 4 }
+    val merged = a.merge(b)
+    return [
+      expect(merged.keys() == ["a", "b", "c"]).toBe(true),
+      expect(merged["a"]).toBe(4),
+      expect(a["a"]).toBe(1),
+      expect(b.keys().length()).toBe(2)
+    ]
+  ),
+
   test("pick returns only specified keys", () =>
     val obj: { String: Int32 } = {
       "a": 1,

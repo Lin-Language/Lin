@@ -227,6 +227,9 @@ pub fn lower_entry_module_with_imports(
                 if is_std_spec(n, "std/object", "omit", module.spec_origins.get(slot)) {
                     ctx.omit_spec_slots.insert(*slot);
                 }
+                if is_std_spec(n, "std/object", "merge", module.spec_origins.get(slot)) {
+                    ctx.merge_spec_slots.insert(*slot);
+                }
                 if inline_spec::INLINED_SPECS.iter().any(|(export, origin)| is_std_spec(n, origin, export, module.spec_origins.get(slot))) {
                     ctx.inlined_spec_bodies.insert(*slot, (params.clone(), (**body).clone()));
                 }
@@ -916,6 +919,9 @@ pub fn lower_import_module_with_imports(
             if is_std_spec(name, "std/object", "omit", module.spec_origins.get(slot)) {
                 ctx.omit_spec_slots.insert(*slot);
             }
+            if is_std_spec(name, "std/object", "merge", module.spec_origins.get(slot)) {
+                ctx.merge_spec_slots.insert(*slot);
+            }
             if is_std_spec(name, "std/object", "keys", module.spec_origins.get(slot)) {
                 ctx.keys_spec_slots.insert(*slot);
             }
@@ -1246,6 +1252,7 @@ pub(crate) struct LowerCtx {
     values_spec_slots: std::collections::HashSet<usize>,
     keys_spec_slots: std::collections::HashSet<usize>,
     omit_spec_slots: std::collections::HashSet<usize>,
+    merge_spec_slots: std::collections::HashSet<usize>,
     at_spec_slots: std::collections::HashSet<usize>,
     reverse_spec_slots: std::collections::HashSet<usize>,
     /// The `reverse(list)` calls, by span, that a walk reads backwards out of `list` without making
@@ -1414,6 +1421,7 @@ impl LowerCtx {
             values_spec_slots: Default::default(),
             keys_spec_slots: Default::default(),
             omit_spec_slots: Default::default(),
+            merge_spec_slots: Default::default(),
             at_spec_slots: Default::default(),
             reverse_spec_slots: Default::default(),
             reversed_walks: Default::default(),

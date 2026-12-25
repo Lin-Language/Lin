@@ -297,6 +297,9 @@ pub(crate) fn lower_call(
         if let Some(map) = lower_map_omit(func, args, result_type, builder, ctx) {
             return map;
         }
+        if let Some(map) = lower_map_merge(func, args, result_type, builder, ctx) {
+            return map;
+        }
         mark_map_walk(func, args, builder, ctx);
         if let Some(search) = mark_reversed_walk(func, args, builder, ctx) {
             return lower_intrinsic_call(search, args, result_type, builder, ctx);
@@ -1338,6 +1341,39 @@ fn lower_applied_lambda(
         .collect();
     let (value, ty) = inline_lambda_body(params, &body, &args, builder, ctx);
     Some(coerce_arg_to_param_repr(value, &ty, result_type, builder))
+}
+
+/// `merge(a, b)` as `{ ...a, ...b }`, which extends `a` itself when the call drops the last
+/// reference to it.
+fn lower_map_merge(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let TypedExpr::LocalGet { slot, .. } = func else { return None };
+    let is_merge = ctx.merge_spec_slots.contains(slot)
+        || ctx.import_fn_slots.get(slot).is_some_and(|(sym, _)| {
+            sym.split('$').next() == Some("std_object_merge") && !ctx.replaced_syms.contains(sym)
+        });
+    let [first, second] = args else { return None };
+    let string_map = matches!(result_type, Type::Map { key, .. } if **key == Type::Str);
+    if !is_merge || !string_map || first.ty() != *result_type || second.ty() != *result_type {
+        return None;
+    }
+    let spreads = vec![lower_expr(first, builder, ctx), lower_expr(second, builder, ctx)];
+    let dst = builder.alloc_temp(result_type.clone());
+    builder.emit(Instruction::MakeObject {
+        dst,
+        fields: Vec::new(),
+        spreads,
+        computed_fields: Vec::new(),
+        order: vec![ObjEntry::Spread(0), ObjEntry::Spread(1)],
+        ty: result_type.clone(),
+        stack: false,
+    });
+    Some(dst)
 }
 
 /// `omit(map, keys)`, which removes the keys from the map itself when the call drops the last

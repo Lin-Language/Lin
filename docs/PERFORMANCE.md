@@ -770,7 +770,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **One-pass intrinsics** for `utf8Bytes`, `fromCodePoints`, `tryParseInt32`/`Float64`; O(1) `byteAt`; `split` without a boxed iterator | runtime | `10b2339e`, `bb365056`, `6a506cf5`, `b8be27f1`, `f628bb20` | |
 | **`hexEncode` in the runtime**, and `fromCodePoints` writes ASCII straight into the string | runtime `crypto.rs`, `string.rs` | | 100,000 base64/hex/SHA-256 records 140 to 60 ms |
 | **Appending to a string in place.** An interpolation whose first part is dropped by the same step (a `var`, a `String \| Null` variable, a sealed record field or a map entry being overwritten, a `reduce` accumulator, a tail-call argument) calls `lin_string_append`, which extends the string when its runtime count is exactly the references about to go, growing by half again into the allocator's usable size. Aliased, literal, shared and frozen strings are copied as before. When no part is a float and the result fits the allocator's size class for the current length (a lower bound on its usable size, so no header field is needed; runtime flag `lin_string_room_is_class`), generated code appends itself, calling only the digit writer for an integer part, and drops the old references the same way | codegen `string_append.rs`, runtime `string.rs`, lowering (`String` `reduce` inlined) | #1076 | 160,000 appended lines 1.8 s to under 10 ms; inline path 173 to 61 instructions a one-character append, `"${s}${i}"` 282 to 137; `micro_string_append` |
-| **Growing a list or map in place.** `[...acc, x]`, `{ ...acc, [k]: v }`, `acc.append(x)` and `concat(acc, ys)` whose first part is dropped by the same step (a `reduce` accumulator, a `var` or record field or map entry being overwritten, a tail-call argument) extend that list or map when its runtime count is exactly the references about to go, and build a new one otherwise. `[x, ...acc]` and `acc.prepend(x)` do the same and then move the new items to the front, which still moves every element but copies and retains none. A `take`, `drop` or `slice` applied to the new list before it is stored (`[x, ...h].take(50)`) does not stop this. Later parts that borrow from the old value are retained first, so reading the accumulator stays correct. Not covered: a reducer that is not inlined, an accumulator spread a second time inside a later part, and lists of records built with `concat` | codegen `spread_reuse.rs`, runtime `array.rs`/`map.rs` | | quadratic to linear: 20,000 `reduce` steps into a 5,000-key map 2,258 to 5 ms, into a list 210 to 4 ms; short lists (8 items) 51 to 9 ms; a 50-item history built at the front 58.1M to 25.1M instructions, a 100-item path built with `prepend` 183M to 16M |
+| **Growing a list or map in place.** `[...acc, x]`, `{ ...acc, [k]: v }`, `acc.append(x)`, `concat(acc, ys)` and `merge(acc, m)` whose first part is dropped by the same step (a `reduce` accumulator, a `var` or record field or map entry being overwritten, a tail-call argument) extend that list or map when its runtime count is exactly the references about to go, and build a new one otherwise. `[x, ...acc]` and `acc.prepend(x)` do the same and then move the new items to the front, which still moves every element but copies and retains none. A `take`, `drop` or `slice` applied to the new list before it is stored (`[x, ...h].take(50)`) does not stop this. Later parts that borrow from the old value are retained first, so reading the accumulator stays correct. Not covered: a reducer that is not inlined, an accumulator spread a second time inside a later part, and lists of records built with `concat` | codegen `spread_reuse.rs`, runtime `array.rs`/`map.rs` | | quadratic to linear: 20,000 `reduce` steps into a 5,000-key map 2,258 to 5 ms, into a list 210 to 4 ms; short lists (8 items) 51 to 9 ms; a 50-item history built at the front 58.1M to 25.1M instructions, a 100-item path built with `prepend` 183M to 16M; 32,000 `merge` steps 23,400 to 5 ms. A `merge` or map spread that must copy takes the first map's tables as they are, so no key is hashed again: merging 5 keys into 100,000, 55 to 15ns a key |
 | **Cutting a list in place.** `take`, `drop` and `slice` of a list whose source is dropped by the same step (the variable or field being overwritten, a temporary) release the elements outside the range and hand the same list back, when its runtime count allows. Both ends cost the elements removed: `slice(0, n - 1)` shortens the list, and `drop(1)` advances its start past the freed slots, moving what stays back only once at least as many slots are free as elements remain, so `q = q.drop(1)` is amortised constant and a list pushed and dropped forever stays bounded. A buffer left more than three quarters empty is shrunk | codegen `spread_reuse.rs`, runtime `lin_list_range` | #1139 | a stack pop on 100,000 numbers 12 µs to 0.1 µs; `drop(1)` on 100,000 strings 1.4 ms to 26 µs |
 | **A part of a list nothing else can reach is a view.** A list made where it is bound and only ever read through its own name cannot be written by any function a callback calls, so `take`, `drop` or `slice` of it read by a loop is not copied | lowering `slice_view::note_private_list` | | the transfer-pattern planner's `sorted.drop(i + 1).some(..)`: instructions 5.2G to 2.15G |
 | **A spread literal is allocated at full length.** `[...legs, leg]` sums the lengths of its spread lists before allocating, so appending them never grows the list. Stamping a list's elements passes over records and scalars, which take no shape | codegen `literal_capacity`, runtime `shape.rs` | | spreading a list of 5 to 40 items plus one: instructions down 40 to 80% (numbers) and 24 to 42% (union records); under 4 items unchanged |
@@ -851,6 +851,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Dates without temporaries.** `std/time` `toIso`/`format`/`parse`/`fromIso` write digits straight into the result and split by iterator | runtime `time.rs` | | toIso 172 to 57 ns, format 188 to 72, fromIso 91 to 48, parse 100 to 53 |
 | **Canonical `parseIso`.** `YYYY-MM-DDTHH:MM:SS[.mmm][Z]` is read by byte position; other text takes the splitting parser | stdlib `datetime.lin` | | 255 to 150 ns; the rest is the record in `DateTime \| Error` being built as a map |
 | **Tooling.** `lin test` compiles test files in parallel; the language server keeps checked imports and analyses cached across edits; the checker skips speculative re-checks of context-independent map spreads | `lin`, `lin-lsp`, `lin-check` | `2731d407`, `7c4a3923`, `1cf43bbc`, #54 | |
+| **`std/math` as machine operations.** `min`, `max`, `round` and `trunc` are LLVM operations like `floor` and `sqrt`, with the runtime's answers for NaN, signed zeros and halves; loops over them vectorise. `toFixed` scales the binary value exactly in integers (up to 20 places, below 2^64). | `codegen/math.rs`, `lin-runtime/src/math.rs` | 2026-12 | `toFixed` 110-140 to 14-16 ns; `round` 2 to 0.6 ns an element |
 
 #### Which CSV columns are interned
 
@@ -1441,6 +1442,35 @@ Sidebars (not in the table; measured 2026-12-19 on the same machine, load 1.5 to
   unchanged; that row then measures a differently compiled program and the cause was not inspected.
 
 ---
+
+### The standard library, function by function, 2026-12-25
+
+Single `std` functions over 10 to 100,000 elements, against a hand-written loop and Go, on one core
+(`benchmarks/stdlib-survey/survey.sh`). Only the outliers are listed, in Lin nanoseconds an element
+(a key for `merge`, a call for dates). "After" is blank where nothing has changed yet.
+
+| Function | Before | After | Go |
+|---|---:|---:|---:|
+| `merge` into a `reduce` accumulator, 32,000 steps (total) | 23,400 ms | 5 ms | 4 ms (spread) |
+| `merge`, one call over maps | 47-59 | 7-12 | 11-17 |
+| `math.min`, `math.max` | 1.1-1.2 | 0.5-0.6 | 0.4 |
+| `math.round` | 1.9-2.1 | 0.6-0.7 | 1.0 |
+| `math.trunc` | 1.5-1.6 | 0.5-0.6 | 0.5-0.6 |
+| `math.toFixed` | 110-140 | 14-16 | 24-30 |
+| `iterOf` or `iter` into `reduce` | 20 | | 0.25 |
+| `for`, `reduce` over String elements | 2.9 | | 0.5-0.9 |
+| `set` on a String list | 7 | | 0.5-0.7 |
+| `pop` then `push`, String list | 10x Go (records 4x) | | |
+| `isEmpty` on a map | 8 | | 0.4 |
+| `date` | 17 | | 8 |
+| `dateTime` | 58 | | 7 |
+| `pairwise` | 14.8 | | 1.7 |
+| `toIsoOffsetDateTime` | 170 | | 35 |
+| `parseIsoOffsetDateTime` | 145 | | 25 |
+| `fromCharCode` | 3x Go | | |
+| `stripIndent`, `stripMargin` | 2-3x Go | | |
+| `findMap`, `findLast` over records | 2-3x Go | | |
+| `lines` | 1.5-2x Go | | |
 
 ## 5. Writing fast Lin
 
