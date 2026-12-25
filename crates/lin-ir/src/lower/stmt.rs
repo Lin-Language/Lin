@@ -455,7 +455,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             }
             let _ = elem_ty;
         }
-        TypedStmt::Expr(expr) => match discarded_union_if(expr) {
+        TypedStmt::Expr(expr) => match discarded_union_branches(expr) {
             Some(effects) => {
                 lower_expr(&effects, builder, ctx);
             }
@@ -466,28 +466,38 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
     }
 }
 
-/// An `if` whose union value is thrown away, rewritten to run its branches for their effects, so no
-/// arm boxes a value nothing reads.
-fn discarded_union_if(expr: &TypedExpr) -> Option<TypedExpr> {
-    let TypedExpr::If { cond, then_br, else_br, result_type, span } = expr else { return None };
-    if !is_union_ty(result_type) {
-        return None;
-    }
-    let effects = |branch: &TypedExpr| {
-        Box::new(TypedExpr::Block {
-            stmts: vec![TypedStmt::Expr(branch.clone())],
-            expr: Box::new(TypedExpr::NullLit(*span)),
-            ty: Type::Null,
-            span: *span,
-        })
+/// An `if` or `match` whose union value is thrown away, rewritten to run its branches for their
+/// effects, so no arm boxes a value nothing reads.
+fn discarded_union_branches(expr: &TypedExpr) -> Option<TypedExpr> {
+    let effects = |branch: &TypedExpr, span: lin_common::Span| TypedExpr::Block {
+        stmts: vec![TypedStmt::Expr(branch.clone())],
+        expr: Box::new(TypedExpr::NullLit(span)),
+        ty: Type::Null,
+        span,
     };
-    Some(TypedExpr::If {
-        cond: cond.clone(),
-        then_br: effects(then_br),
-        else_br: effects(else_br),
-        result_type: Type::Null,
-        span: *span,
-    })
+    match expr {
+        TypedExpr::If { cond, then_br, else_br, result_type, span } if is_union_ty(result_type) => {
+            Some(TypedExpr::If {
+                cond: cond.clone(),
+                then_br: Box::new(effects(then_br, *span)),
+                else_br: Box::new(effects(else_br, *span)),
+                result_type: Type::Null,
+                span: *span,
+            })
+        }
+        TypedExpr::Match { scrutinee, arms, result_type, span } if is_union_ty(result_type) => {
+            Some(TypedExpr::Match {
+                scrutinee: scrutinee.clone(),
+                arms: arms
+                    .iter()
+                    .map(|arm| TypedMatchArm { body: effects(&arm.body, arm.span), ..arm.clone() })
+                    .collect(),
+                result_type: Type::Null,
+                span: *span,
+            })
+        }
+        _ => None,
+    }
 }
 
 /// A top-level destructured binding is an immutable module global (like a top-level `val`), so
