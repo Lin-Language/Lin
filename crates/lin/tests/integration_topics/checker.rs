@@ -7045,3 +7045,84 @@ val a: (Wide | Int32)[] | Error = r
 "#);
     assert!(err.contains("got Int32[] |"), "{err}");
 }
+
+#[test]
+fn test_a_lambda_body_takes_the_declared_return_type() {
+    let shapes = [
+        "val mk = (): F => (x) => x\nval r = mk()(3)",
+        "val mk = (): F => ((x) => x)\nval r = mk()(3)",
+        "val mk = (c: Boolean): F => if c then ((x) => x) else ((x) => \"a\")\nval r = mk(true)(3)",
+        "val mk = (c: Int32): F =>\n  match c\n    is 0 => (x) => x\n    else => (x) => \"a\"\nval r = mk(0)(3)",
+        "val f: F = if true then ((x) => x) else ((x) => \"a\")\nval r = f(3)",
+        "val f: () => F = () => (x) => x\nval r = f()(3)",
+        "val mk = (): { \"f\": F } => { \"f\": (x) => x }\nval r = mk()[\"f\"](3)",
+        "val mk = (): F[] => [(x) => x]\nval r = mk()[0](3)",
+        "val mk = (): F[] => if true then [(x) => x] else []\nval r = mk()[0](3)",
+        "val mk = (): (Int32) => F => (a) => (x) => x\nval r = mk()(1)(3)",
+        "val mk = (): F =>\n  val k = 1\n  return (x) => x\nval r = mk()(3)",
+        "val mk = (c: Boolean): F =>\n  val k = 1\n  return if c then ((x) => x) else ((x) => \"a\")\nval r = mk(true)(3)",
+        "val mk = (): F | Null => (x) => x\nval g = mk()\nval r = if g != null then g(3) else \"\"",
+        "val tw = <T>(f: (T) => T): (T) => String => (x) => f(x)\nval r = tw((a: Int32) => a)(3)",
+        "var s: F = (x) => \"a\"\ns = (x) => x\nval r = s(3)",
+        "type R = { \"f\": F }\nval h: R = { \"f\": (x) => x }\nval r = h[\"f\"](3)",
+    ];
+    for shape in shapes {
+        let program = |result: &str| {
+            format!("import {{ print }} from \"std/io\"\ntype F = (Int32) => {result}\n{shape}\nprint(\"${{r}}!\")\n")
+        };
+        let wrong = program("String");
+        let err = run_expect_err(&wrong);
+        assert!(err.contains("declared return type is String"), "{wrong}\n{err}");
+    }
+}
+
+#[test]
+fn test_a_lambda_body_of_the_declared_type_runs() {
+    let out = run(r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+type F = (Int32) => Int32
+val single = (k: Int32): F => (x) => x * k
+val arms = (c: Boolean): F => if c then ((x) => x + 1) else ((x) => x - 1)
+val pick = (c: Int32): F =>
+  match c
+    is 0 => (x) => x
+    else => (x) => x * x
+val fs = (): F[] => [(x) => x + 2, (x) => x + 3]
+val box = (): { "f": F } => { "f": (x) => x * 10 }
+val nested = (): (Int32) => F => (a) => (x) => a * 100 + x
+val maybe = (c: Boolean): F | Null => if c then ((x) => x) else null
+val twice = <T>(f: (T) => T): (T) => T => (x) => f(f(x))
+val either = (): (Int32) => Int32 | String => (x) => if x > 0 then x else "none"
+val unit = (): (Int32) => Null => (x) => print("unit ${x}")
+print("${single(3)(7)} ${arms(true)(7)} ${arms(false)(7)} ${pick(1)(7)}")
+print("${fs()[1](7)} ${box()["f"](7)} ${nested()(2)(7)}")
+val m = maybe(true)
+if m != null then print("${m(9)}")
+print("${twice((n: Int32) => n * 3)(2)} ${either()(1)} ${either()(0)}")
+unit()(5)
+type Failure = { "type": "error", "message": String }
+type Source = { "get": (Int32) => Int32[][] | Failure }
+val empty: Source = { "get": (k: Int32) => [[]] }
+var seen = 0
+val note: ((Int32) => Null) | Null = (n: Int32): Null => seen = n
+if note != null then note(6)
+print("${empty["get"](1)} ${seen}")
+val words = ["a", "b"].reduce({}, (acc: { String: Int32 }, w) => { ...acc, [w]: 1 })
+val total = [1, 2].reduce(0, (a: Int64, n) => a + n)
+print("${words} ${total}")
+val wider = (): F => (x: Int64) => 7
+val either_in = (): F => (x: Int32 | String) => 8
+val dynamic = (): F => (x: AnyVal) => 9
+print("${wider()(0)}${either_in()(0)}${dynamic()(0)}")
+"#);
+    assert_eq!(out, vec!["21 8 6 49", "10 70 207", "9", "18 1 none", "unit 5", "[[]] 6", "{\"a\": 1, \"b\": 1} 3", "789"]);
+}
+
+#[test]
+fn test_a_lambda_body_takes_its_parameter_types_unboxed() {
+    let ir = build_ir(r#"import { print } from "std/io"
+val scaled = (k: Int32): (Int32) => Int32 => (x) => x * k + 1
+print("${scaled(2)(3)}")
+"#);
+    assert!(!ir.contains("call ptr @lin_tagged_arith"), "{ir}");
+}

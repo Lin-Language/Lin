@@ -192,6 +192,30 @@ impl Checker {
     /// return is solved FROM the body — are completely unaffected. The AnyVal wildcard is excluded by
     /// the `contains_type_var` guard (it counts `u32::MAX`), keeping a heterogeneous `AnyVal` tuple
     /// hint from forcing a strict shape.
+    fn check_declared_result(&mut self, body: &Expr, declared: &Type) -> Result<TypedExpr, Diagnostic> {
+        let outer = std::mem::replace(&mut self.guessed_expectation, false);
+        let typed = self.check_expr(body, declared);
+        self.guessed_expectation = outer;
+        typed
+    }
+
+    /// A function literal written where the result type is fixed must produce that result.
+    pub(crate) fn require_lambda_result(&mut self, typed: &TypedExpr, expected_ret: &Type, span: Span) -> Result<(), Diagnostic> {
+        let TypedExpr::Function { ret_type, .. } = typed else { return Ok(()) };
+        if self.guessed_expectation
+            || matches!(expected_ret, Type::Null | Type::Never)
+            || crate::compat::contains_free_type_var(expected_ret)
+            || self.types_compatible(ret_type, expected_ret)
+        {
+            return Ok(());
+        }
+        let mut msg = format!("Function body has type {}, declared return type is {}", ret_type, expected_ret);
+        if let Some(breakdown) = self.explain_mismatch(ret_type, expected_ret) {
+            msg.push_str(&breakdown);
+        }
+        Err(self.with_rigid_type_param_help(Diagnostic::error(span, msg), ret_type, expected_ret))
+    }
+
     fn expected_ret_drives_body(expected_ret: &Type) -> bool {
         let tuple_shaped = match expected_ret {
             Type::FixedArray(_) => true,
@@ -868,6 +892,7 @@ impl Checker {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
+            Some(declared) if super::expr::lambda_for_function(declared, body) => self.check_declared_result(body, declared)?,
             // A declared `AnyVal[]` return with an array-literal body: the literal is FRESH, so it adopts the
             // `AnyVal` element type instead of being inferred (`Int32[]`) and compared (containers are
             // invariant in their element type, simplification stage 7 / decision 4).
@@ -1408,6 +1433,7 @@ impl Checker {
                 checked_against_declared = true;
                 self.check_expr(body, declared)?
             }
+            Some(declared) if super::expr::lambda_for_function(declared, body) => self.check_declared_result(body, declared)?,
             // Tuple (FixedArray) declared return with an array-literal body: same as the first
             // `infer_function` copy above — see there for the full rationale.
             Some(declared @ Type::FixedArray(_)) if Self::body_tail_is_array_literal(body) => {
@@ -1479,6 +1505,12 @@ impl Checker {
             // callback whose return is still a free generic `U` (the common case) keeps plain
             // inference and stays free for the call site to solve from the body. The post-pass
             // `ret_type` reconciliation below still records the body's resulting type.
+            None if !self.guessed_expectation
+                && !crate::compat::contains_free_type_var(expected_ret)
+                && super::expr::lambda_for_function(expected_ret, body) =>
+            {
+                self.check_expr(body, expected_ret)?
+            }
             None if self.check_callback_body || Self::expected_ret_drives_body(expected_ret) => {
                 self.check_expr(body, expected_ret)?
             }
@@ -1653,7 +1685,7 @@ impl Checker {
 
         let ret_type = if let Some(declared) = declared_ret {
             self.note_generic_tails(body, &declared);
-            if !checked_against_declared && !self.types_compatible(&body_ty, &declared) {
+            if !matches!(declared, Type::Null) && !checked_against_declared && !self.types_compatible(&body_ty, &declared) {
                 let mut msg = format!(
                     "Function body has type {}, declared return type is {}",
                     body_ty, declared

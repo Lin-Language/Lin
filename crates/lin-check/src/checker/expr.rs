@@ -1345,7 +1345,24 @@ impl Checker {
         // For function expressions with a known expected function type, use the expected
         // param types to guide inference (bidirectional type checking).
         if let (Expr::Function { type_params, params, return_type, body, span, full_span: _ }, Type::Function { params: expected_params, ret: expected_ret, .. }) = (expr, expected) {
-            return self.infer_function_with_hints(type_params, params, return_type, body, *span, None, expected_params, expected_ret);
+            let snap = self.checker_state_snapshot();
+            let typed = self.infer_function_with_hints(type_params, params, return_type, body, *span, None, expected_params, expected_ret)?;
+            let Err(mismatch) = self.require_lambda_result(&typed, expected_ret, *span) else { return Ok(typed) };
+            // A body that only fits once the result type reaches it, such as an empty list under a union.
+            self.restore_checker_state(snap);
+            let outer = std::mem::replace(&mut self.check_callback_body, true);
+            let typed = self.infer_function_with_hints(type_params, params, return_type, body, *span, None, expected_params, expected_ret);
+            self.check_callback_body = outer;
+            return match typed {
+                Ok(typed) if self.require_lambda_result(&typed, expected_ret, *span).is_ok() => Ok(typed),
+                _ => Err(mismatch),
+            };
+        }
+        if let (Expr::Function { .. }, Type::Union(members)) = (expr, expected) {
+            let mut functions = members.iter().filter(|m| matches!(m, Type::Function { .. }));
+            if let (Some(only), None) = (functions.next(), functions.next()) {
+                return self.check_expr(expr, only);
+            }
         }
 
         // Integer literal against an expected type. A suffixless literal takes its context
@@ -1686,9 +1703,10 @@ impl Checker {
             let proving = !self.types_compatible(&crate::resolve::any_val_type(), expected)
                 && self.compound_condition_narrowings(condition).iter().any(|f| !f.proves.is_empty());
             if proving
-                || ((expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
+                || ((expected_pushes_into_branches(expected) || array_literal_tails(expected, expr) || lambda_for_function(expected, expr))
                     && array_branches_pushable(expected, expr)
                     && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target
+                        || lambda_for_function(expected, expr)
                         || literal_target
                         || nullable_sum_target
                         || tagged_record_target))
@@ -1795,7 +1813,7 @@ impl Checker {
         // arm declared `: R` was inferred independently, unioned into `AnyVal | {concrete}`, and
         // that union rejected against `R`). Each arm is now checked against `R` directly.
         if let Expr::Match { scrutinee, arms, span, .. } = expr {
-            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr))
+            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr) || lambda_for_function(expected, expr))
                 && array_branches_pushable(expected, expr)
             {
                 return self.check_match(scrutinee, arms, expected, *span);
@@ -1819,6 +1837,7 @@ impl Checker {
         // An expected array type whose block tails are all array literals also pushes
         // (`array_literal_tails`).
         let block_push = expected_pushes_into_branches(expected)
+            || lambda_for_function(expected, expr)
             || array_literal_tails(expected, expr)
             || matches!((expected, final_expr_of_block(expr)), (Type::FixedArray(_), Some(Expr::Array(..))));
         if let (Expr::Block(stmts, final_expr, span, _), true) = (expr, block_push) {
@@ -2126,7 +2145,9 @@ impl Checker {
                     return Ok(TypedExpr::StringLit(dir, Type::Str, *span));
                 }
                 let log_mark = self.closure_log.len();
+                let outer = std::mem::replace(&mut self.guessed_expectation, true);
                 let r = self.infer_call(func, args, *partial, *span);
+                self.guessed_expectation = outer;
                 self.note_typed_call(Self::callee_name(func), &r, log_mark);
                 let keeps = r.as_ref().is_ok_and(|t| self.call_keeps_facts(t));
                 self.clear_index_narrowings_after_call(*span, keeps);
@@ -2135,7 +2156,9 @@ impl Checker {
             }
             Expr::DotCall { receiver, method, method_span, args, partial, span, .. } => {
                 let log_mark = self.closure_log.len();
+                let outer = std::mem::replace(&mut self.guessed_expectation, true);
                 let r = self.infer_dot_call(receiver, method, *method_span, args, *partial, *span);
+                self.guessed_expectation = outer;
                 self.note_typed_call(Some(method.as_str()), &r, log_mark);
                 let keeps = r.as_ref().is_ok_and(|t| self.call_keeps_facts(t));
                 self.clear_index_narrowings_after_call(*span, keeps);
@@ -6436,6 +6459,27 @@ pub(crate) fn expected_pushes_into_branches(ty: &Type) -> bool {
         Type::Array(elem) => expected_pushes_into_branches(elem),
         _ => expected_pushes_scalar_width(ty) || type_mentions_strlit(ty),
     }
+}
+
+/// Whether `expr` can produce a function literal where `expected` asks for a function type, so the
+/// expected type has to reach that literal.
+pub(crate) fn lambda_for_function(expected: &Type, expr: &lin_parse::ast::Expr) -> bool {
+    use lin_parse::ast::{ArrayElement, Expr, ObjectField};
+    fn leads(e: &Expr) -> bool {
+        match e {
+            // Fully annotated parameters need no expected type, and the body's inferred type is
+            // compared with the declared one.
+            Expr::Function { params, body, .. } => params.is_empty() || params.iter().any(|p| p.type_ann.is_none()) || leads(body),
+            Expr::If { then_branch, else_branch, .. } => leads(then_branch) || leads(else_branch),
+            Expr::Match { arms, .. } => arms.iter().any(|a| leads(&a.body)),
+            Expr::Block(_, tail, _, _) => leads(tail),
+            Expr::Return(Some(v), _) => leads(v),
+            Expr::Array(items, ..) => items.iter().any(|i| matches!(i, ArrayElement::Expr(v) if leads(v))),
+            Expr::Object(fields, ..) => fields.iter().any(|f| matches!(f, ObjectField::Pair(_, v) if leads(v))),
+            _ => false,
+        }
+    }
+    type_mentions_function(expected) && leads(expr)
 }
 
 /// For an expected `Array` type, pushing it into `if`/`match` branches is only sound when every
