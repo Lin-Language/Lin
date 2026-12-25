@@ -330,6 +330,35 @@ enum WorkerMsg {
 }
 unsafe impl Send for WorkerMsg {}
 
+/// How long a worker watches an empty mailbox before it parks, so that a sender keeping pace does
+/// not have to wake it for each message. An idle worker spends this much per message it receives and
+/// nothing while it waits.
+const MAILBOX_WATCH: std::time::Duration = std::time::Duration::from_micros(5);
+/// Polls made without giving up the CPU. Later ones yield, for when the sender has nowhere to run.
+const MAILBOX_SPINS: u32 = 64;
+
+fn receive_next<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
+    use std::sync::mpsc::{RecvError, TryRecvError};
+    let mut since = None;
+    let mut polls = 0;
+    loop {
+        match rx.try_recv() {
+            Ok(m) => return Ok(m),
+            Err(TryRecvError::Disconnected) => return Err(RecvError),
+            Err(TryRecvError::Empty) => {}
+        }
+        if since.get_or_insert_with(std::time::Instant::now).elapsed() >= MAILBOX_WATCH {
+            return rx.recv();
+        }
+        polls += 1;
+        if polls < MAILBOX_SPINS {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
 /// A worker's reply to a `request`: the handler's result, or an error if the handler faulted
 /// (the worker survives a faulting message; the in-flight request gets the diagnostic, §24.6.5).
 enum WorkerReply {
@@ -1152,7 +1181,7 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
         }
         let _envs = ReleaseEnvs(msg_priv, close_priv);
         // Process messages sequentially until Close (or the sender is dropped).
-        while let Ok(m) = rx.recv() {
+        while let Ok(m) = receive_next(&rx) {
             match m {
                 WorkerMsg::Request { msg, reply } => {
                     let msg_ptr = msg.into_raw();
