@@ -1431,12 +1431,14 @@ Single `std` functions over 10 to 100,000 elements, against a hand-written loop 
 | `date` | 17 | | 8 |
 | `dateTime` | 58 | 33 | 7 |
 | `pairwise` | 14.8 | | 1.7 |
-| `toIsoOffsetDateTime` | 170 | | 35 |
-| `parseIsoOffsetDateTime` | 145 | | 25 |
+| `toIsoOffsetDateTime` | 180 | 128 | 35 |
+| `parseIsoOffsetDateTime` | 150 | 30 | 25 |
 | `fromCharCode` | 3x Go | | |
-| `stripIndent`, `stripMargin` | 2-3x Go | | |
-| `findMap`, `findLast` over records | 2-3x Go | | |
-| `lines` | 1.5-2x Go | | |
+| `stripIndent` (1,000 indented lines, ns a line) | 39 | 31 | |
+| `stripMargin` | 2-3x Go | | |
+| `findMap` over records and Strings: within 1.7x of `for`, no change | 0.6, 0.45 | | |
+| `findLast` over records and Strings: the loop counts every element although it keeps only matches | 1.1 | | |
+| `lines`: one String an element, no change | 1.5-2x Go | | |
 
 ## 5. Writing fast Lin
 

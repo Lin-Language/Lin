@@ -512,7 +512,19 @@ export val toIsoTime = (t: Time): String =>
     "${pad(hour, 2)}:${pad(minute, 2)}:${pad(second, 2)}.${pad(ms, 3)}"
 
 // The ISO 8601 date-time string for a `DateTime`, e.g. "2024-01-15T10:30:00.500".
-export val toIso = (dt: DateTime): String => "${toIsoDate(dateOf(dt))}T${toIsoTime(timeOf(dt))}"
+export val toIso = (dt: DateTime): String =>
+  val year = dt["year"]
+  val month = dt["month"]
+  val day = dt["day"]
+  val hour = dt["hour"]
+  val minute = dt["minute"]
+  val second = dt["second"]
+  val ms = dt["millis"]
+  // One string where no field needs a sign, which is every valid value.
+  return if year >= 0 && month >= 0 && day >= 0 && hour >= 0 && minute >= 0 && second >= 0 && ms >= 0 then
+    "${_zeros4(year)}${year}-${_zeros2(month)}${month}-${_zeros2(day)}${day}T${_zeros2(hour)}${hour}:${_zeros2(minute)}${minute}:${_zeros2(second)}${second}.${_zeros3(ms)}${ms}"
+  else
+    "${toIsoDate(dateOf(dt))}T${toIsoTime(timeOf(dt))}"
 
 // The ISO 8601 offset suffix for `offsetMinutes`: "Z" for zero, otherwise "+HH:MM" / "-HH:MM".
 // @example toIsoOffset(330)  // "+05:30"     toIsoOffset(0)  // "Z"     toIsoOffset(-300)  // "-05:00"
@@ -522,7 +534,9 @@ export val toIsoOffset = (offsetMinutes: Int64): String =>
   else
     val sign = if offsetMinutes < 0 then "-" else "+"
     val mag = if offsetMinutes < 0 then -offsetMinutes else offsetMinutes
-    "${sign}${pad(mag / 60, 2)}:${pad(mag % 60, 2)}"
+    val hh = mag / 60
+    val mm = mag % 60
+    "${sign}${_zeros2(hh)}${hh}:${_zeros2(mm)}${mm}"
 
 // The ISO 8601 date-time string for an `OffsetDateTime`, e.g. "2024-01-15T10:30:00.500+05:30" (the
 // local wall-clock followed by the offset suffix). Use `toIso` for the bare wall-clock without offset.
@@ -650,16 +664,12 @@ export val parseIsoTime = (s: String): Time | Error =>
           else => error("invalid minutes in ISO time: ${s}")
       else => error("invalid hours in ISO time: ${s}")
 
-// `parseIso` of exactly `YYYY-MM-DDTHH:MM:SS`, optionally with `.mmm` and `Z`, read in place.
-// Null for any other text, valid or not, which the general parser then handles.
-val parseCanonical = (s: String): DateTime | Null =>
+// The `YYYY-MM-DDTHH:MM:SS` that `s` starts with, with the `.mmm` after it where `fraction`, read in
+// place. Null if it does not start so, or is no valid date and time.
+val _canonicalFields = (s: String, fraction: Boolean): DateTime | Null =>
   if byteAt(s, 4) != 45 || byteAt(s, 7) != 45 || byteAt(s, 10) != 84 || byteAt(s, 13) != 58 || byteAt(s, 16) != 58 then
     return null
-  val fraction = byteAt(s, 19) == 46
   val ms = if fraction then digitsAt(s, 20, 3) else 0
-  val last = if fraction then 23 else 19
-  val end = if byteAt(s, last) == 90 then last + 1 else last
-  if byteAt(s, end) != -1 then return null
   val year = digitsAt(s, 0, 4)
   val month = digitsAt(s, 5, 2)
   val day = digitsAt(s, 8, 2)
@@ -677,6 +687,36 @@ val parseCanonical = (s: String): DateTime | Null =>
     "second": second,
     "millis": ms
   }
+
+// `parseIso` of exactly `YYYY-MM-DDTHH:MM:SS`, optionally with `.mmm` and `Z`, read in place.
+// Null for any other text, valid or not, which the general parser then handles.
+val parseCanonical = (s: String): DateTime | Null =>
+  val fraction = byteAt(s, 19) == 46
+  val last = if fraction then 23 else 19
+  val end = if byteAt(s, last) == 90 then last + 1 else last
+  if byteAt(s, end) != -1 then return null
+  return _canonicalFields(s, fraction)
+
+// `parseIsoOffsetDateTime` of the same followed by exactly `Z` or `±HH:MM`. Null as for
+// `parseCanonical`.
+val _canonicalOffset = (s: String): OffsetDateTime | Null =>
+  val fraction = byteAt(s, 19) == 46
+  val at = if fraction then 23 else 19
+  val mark = byteAt(s, at)
+  var offset: Int64 = 0
+  if mark == 90 then
+    if byteAt(s, at + 1) != -1 then return null
+  else
+    if (mark != 43 && mark != 45) || byteAt(s, at + 3) != 58 || byteAt(s, at + 6) != -1 then
+      return null
+    val hh = digitsAt(s, at + 1, 2)
+    val mm = digitsAt(s, at + 4, 2)
+    if hh < 0 || hh > 18 || mm < 0 || mm > 59 then return null
+    offset = hh * 60 + mm
+    if mark == 45 then offset = -offset
+  val fields = _canonicalFields(s, fraction)
+  if fields == null then return null
+  return withOffset(fields, offset)
 
 // Parse an ISO 8601 date-time "YYYY-MM-DDTHH:MM:SS", with an optional fraction of a second read as
 // `parseIsoTime` reads it, into a validated `DateTime`. A trailing "Z" is accepted and ignored, since
@@ -738,6 +778,8 @@ export val parseIsoOffset = (s: String): Int64 | Error =>
 // @returns the `OffsetDateTime`, or an `Error` if any part is malformed, out of range, or the offset
 //   is absent.
 export val parseIsoOffsetDateTime = (s: String): OffsetDateTime | Error =>
+  val canonical = _canonicalOffset(s)
+  if canonical != null then return canonical
   val t = indexOf(s, "T")
   return if t < 0 then
     error("expected ISO date-time with 'T' separator, got: ${s}")
