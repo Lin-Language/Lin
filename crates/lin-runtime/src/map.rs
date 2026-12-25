@@ -59,7 +59,7 @@
 //!   H2_FALSE_POS    — ctrl byte matched h2 but key did not match (7-bit false positive)
 
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::string::{LinString, lin_string_inc_ref, lin_string_release};
 use crate::tagged::{TaggedVal, TAG_INT32, TAG_NULL, is_scalar_tag};
 
@@ -198,9 +198,12 @@ pub struct LinMap {
     /// +48  [`AUX_UNSIGNED`] when the map's static key type is UNSIGNED (`UInt*`): integer keys are
     /// then formatted as `u64` (display / JSON / key strings / merges into a String map), so a
     /// `UInt64` key ≥ 2^63 is not shown negative. Set from `KEY_FLAG_UNSIGNED` in `lin_map_alloc`.
-    /// The other bits count the `order` entries free before `order`, left by keys removed from the
-    /// front; `cap_order` counts from `order`. Runtime-only (codegen never reads it).
-    pub aux: u32,
+    /// [`AUX_SIDE`] when `order` has the header of [`crate::map_order`], in which case `cap_order` is 0
+    /// and the list may have holes, flagged by [`AUX_HOLES`]. The other bits count the `order` entries free before `order`,
+    /// left by keys removed from the front; `cap_order` counts from `order`. Runtime-only (codegen
+    /// never reads it). Atomic because a reader closing up holes writes it while other threads read
+    /// the map; [`LinMap::aux_bits`] reads it, and a writer of the map changes it with `get_mut`.
+    pub aux: AtomicU32,
     /// +52  [`MAP_READ_ONLY`] and [`MAP_UNION_COPIES`], both set by `lin_view_as`. Runtime-only.
     pub read_only: u32,
     /// +56  The [`Shape`](lin_common::shape::Shape) of the values of a map viewed as `AnyVal`, or
@@ -209,17 +212,24 @@ pub struct LinMap {
     pub shape: std::sync::atomic::AtomicPtr<lin_common::shape::Shape>,
 }
 
-const AUX_UNSIGNED: u32 = 1 << 31;
+pub(crate) const AUX_UNSIGNED: u32 = 1 << 31;
+pub(crate) const AUX_SIDE: u32 = 1 << 30;
+pub(crate) const AUX_HOLES: u32 = 1 << 29;
 
 impl LinMap {
     #[inline]
-    pub(crate) fn key_unsigned(&self) -> bool {
-        self.aux & AUX_UNSIGNED != 0
+    pub(crate) fn aux_bits(&self) -> u32 {
+        self.aux.load(Ordering::Relaxed)
     }
 
     #[inline]
-    fn order_skip(&self) -> u32 {
-        self.aux & !AUX_UNSIGNED
+    pub(crate) fn key_unsigned(&self) -> bool {
+        self.aux_bits() & AUX_UNSIGNED != 0
+    }
+
+    #[inline]
+    pub(crate) fn order_skip(&self) -> u32 {
+        self.aux_bits() & !(AUX_UNSIGNED | AUX_SIDE | AUX_HOLES)
     }
 }
 
@@ -246,7 +256,25 @@ pub(crate) unsafe fn order_key(map: *const LinMap, i: usize) -> u64 {
     if (*map).key_kind == KEY_KIND_NARROW {
         *((*map).order as *const i32).add(i) as i64 as u64
     } else {
-        *(*map).order.add(i)
+        wide_order_key(map, i)
+    }
+}
+
+/// [`order_key`] for a map known not to be narrow.
+#[inline(always)]
+unsafe fn wide_order_key(map: *const LinMap, i: usize) -> u64 {
+    // A function of its own, so that a reader of a plain list needs no frame for the call.
+    if crate::map_order::has_holes(map) {
+        return crate::map_order::settled_key(map, i);
+    }
+    *(*map).order.add(i)
+}
+
+/// Positions `0..upto` of `order` are about to be read.
+#[inline(always)]
+pub(crate) unsafe fn settle_order(map: *const LinMap, upto: usize) {
+    if crate::map_order::has_holes(map) {
+        crate::map_order::settle(map, upto);
     }
 }
 
@@ -917,20 +945,24 @@ unsafe fn alloc_ctrl(cap: u32) -> *mut u8 {
     alloc_zeroed(ctrl_layout(cap))
 }
 
-unsafe fn order_layout(cap: u32) -> Layout {
+pub(crate) unsafe fn order_layout(cap: u32) -> Layout {
     Layout::from_size_align_unchecked(
         std::mem::size_of::<u64>() * cap as usize,
         std::mem::align_of::<u64>(),
     )
 }
 
-unsafe fn alloc_order(cap: u32) -> *mut u64 {
+pub(crate) unsafe fn alloc_order(cap: u32) -> *mut u64 {
     alloc(order_layout(cap)) as *mut u64
 }
 
+#[inline(always)]
 unsafe fn order_push(map: *mut LinMap, key: u64) {
     let len = (*map).len;
     if len >= (*map).cap_order {
+        if crate::map_order::has_side(map) {
+            return crate::map_order::push(map, key);
+        }
         order_grow(map);
     }
     *(*map).order.add(len as usize) = key;
@@ -957,7 +989,7 @@ unsafe fn order_grow(map: *mut LinMap) {
         new_order
     };
     (*map).order = new_order;
-    (*map).aux &= AUX_UNSIGNED;
+    *(*map).aux.get_mut() &= AUX_UNSIGNED;
 }
 
 // ── Hash functions ───────────────────────────────────────────────────────────────────────────
@@ -969,7 +1001,7 @@ fn string_hash_word(bytes: &[u8]) -> u64 {
 
 /// Hash word for String keys. Uses `LinString.hash` cache when available.
 #[inline]
-unsafe fn hash_string_key(key: *const LinString) -> u64 {
+pub(crate) unsafe fn hash_string_key(key: *const LinString) -> u64 {
     if key.is_null() {
         return 1;
     }
@@ -985,7 +1017,7 @@ unsafe fn hash_string_key(key: *const LinString) -> u64 {
 /// mixed for sequential, strided and clustered keys. `0` is a possible output (no caller treats
 /// it specially: occupancy lives in the control bytes).
 #[inline(always)]
-fn int_key_hash(k: u64) -> u64 {
+pub(crate) fn int_key_hash(k: u64) -> u64 {
     let m = ((k ^ 0x9E37_79B9_7F4A_7C15) as u128).wrapping_mul(0xA076_1D64_78BD_642F_u128);
     let h = (m as u64) ^ ((m >> 64) as u64);
     h ^ (h >> 32)
@@ -1051,7 +1083,7 @@ unsafe fn string_key_eq(a: *const LinString, b: *const LinString) -> bool {
 /// empty slot (ctrl == 0x00). Scans `ctrl[]` for h2 match or CTRL_EMPTY; loads the slot only
 /// on a ctrl-byte hit — drastically fewer data cache misses on large tables.
 #[inline]
-unsafe fn find_slot_string(map: *const LinMap, key: *const LinString, khash: u64) -> usize {
+pub(crate) unsafe fn find_slot_string(map: *const LinMap, key: *const LinString, khash: u64) -> usize {
     probe_string(map, key, khash)
 }
 
@@ -1357,7 +1389,8 @@ pub unsafe extern "C" fn lin_map_alloc(hint: u32, key_kind: u32) -> *mut LinMap 
     (*ptr).len = 0;
     (*ptr).cap = cap;
     (*ptr).key_kind = key_kind & !KEY_FLAG_UNSIGNED;
-    (*ptr).aux = if key_kind & KEY_FLAG_UNSIGNED != 0 { AUX_UNSIGNED } else { 0 };
+    let aux = if key_kind & KEY_FLAG_UNSIGNED != 0 { AUX_UNSIGNED } else { 0 };
+    std::ptr::addr_of_mut!((*ptr).aux).write(AtomicU32::new(aux));
     (*ptr).slots = std::ptr::null_mut();
     (*ptr).ctrl = std::ptr::null_mut();
     (*ptr).order = if (*ptr).key_kind == KEY_KIND_NARROW {
@@ -1423,6 +1456,7 @@ pub(crate) unsafe fn string_map_holds(
         || (*map).len as usize != slots.len()
         || (*map).cap != cap
         || (*map).read_only != 0
+        || crate::map_order::has_side(map)
         || !crate::shape::map_shape(map).is_null()
     {
         return false;
@@ -2443,7 +2477,9 @@ pub(crate) unsafe fn drop_map(map: *mut LinMap) {
     }
     let skip = (*map).order_skip();
     let cap_order = (*map).cap_order + skip;
-    if cap_order > 0 && !(*map).order.is_null() {
+    if crate::map_order::has_side(map) {
+        crate::map_order::free(map);
+    } else if cap_order > 0 && !(*map).order.is_null() {
         dealloc((*map).order.sub(skip as usize) as *mut u8, order_layout(cap_order));
     }
     dealloc(map as *mut u8, map_header_layout());
@@ -2605,7 +2641,7 @@ pub unsafe extern "C" fn lin_map_key_i64_at(map: *const LinMap, i: i64) -> i64 {
 /// [`lin_map_key_i64_at`] for a string key, with a reference for the caller.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_key_str_at(map: *const LinMap, i: i64) -> *mut LinString {
-    let key = *(*map).order.add(i as usize) as *mut LinString;
+    let key = wide_order_key(map, i as usize) as *mut LinString;
     lin_string_inc_ref(key);
     key
 }
@@ -2630,7 +2666,7 @@ pub unsafe extern "C-unwind" fn lin_map_key_at(map: *const LinMap, i: i64) -> *m
 /// [`lin_map_key_str_at`] with no reference for the caller.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_key_str_borrow(map: *const LinMap, i: i64) -> *mut LinString {
-    *(*map).order.add(i as usize) as *mut LinString
+    wide_order_key(map, i as usize) as *mut LinString
 }
 
 /// [`lin_map_value_str_at`] with no reference for the caller.
@@ -2645,7 +2681,7 @@ unsafe fn value_at(map: *const LinMap, i: i64) -> TaggedVal {
     if (*map).key_kind > KEY_KIND_INT {
         return map_value_int(map, order_key(map, i as usize) as i64).unwrap_unchecked();
     }
-    let key = *(*map).order.add(i as usize);
+    let key = wide_order_key(map, i as usize);
     let hash = if (*map).key_kind == KEY_KIND_STRING {
         hash_string_key(key as *const LinString)
     } else {
@@ -2811,7 +2847,7 @@ pub unsafe extern "C-unwind" fn lin_map_omit(
             lin_map_set(skip, name as *mut LinString, &mark);
         }
         for i in 0..(*src).len as usize {
-            let key = *(*src).order.add(i);
+            let key = order_key(src, i);
             if lin_map_has(skip, key as *const LinString) == 0 {
                 copy_map_entry(out, src, key);
             }
@@ -2858,6 +2894,8 @@ unsafe fn remove_string_key(map: *mut LinMap, name: *const LinString) {
     let gone = slot_at(base, hole, stride);
     let key = slot_key(gone);
     let value = slot_value_owned(gone, vk);
+    let place = crate::map_order::locate(map, key, hole);
+    let indexed = matches!(place, crate::map_order::At::Side(_));
     let mut at = (hole + 1) & mask;
     while *ctrl.add(at) != CTRL_EMPTY {
         let slot = slot_at(base, at, stride);
@@ -2865,63 +2903,17 @@ unsafe fn remove_string_key(map: *mut LinMap, name: *const LinString) {
         if at.wrapping_sub(home) & mask >= at.wrapping_sub(hole) & mask {
             *ctrl.add(hole) = *ctrl.add(at);
             std::ptr::copy_nonoverlapping(slot, slot_at(base, hole, stride), stride);
+            if indexed {
+                crate::map_order::slot_moved(map, at, hole);
+            }
             hole = at;
         }
         at = (at + 1) & mask;
     }
     *ctrl.add(hole) = CTRL_EMPTY;
-    remove_from_order(map, key);
+    crate::map_order::remove(map, key, place);
     lin_string_release(key as *mut LinString);
     crate::tagged::release_tagged_payload_pub(&value);
-}
-
-/// The index of `key` in `keys`.
-fn position_of(keys: &[u64], key: u64) -> Option<usize> {
-    #[cfg(target_arch = "x86_64")]
-    if std::arch::is_x86_feature_detected!("avx2") {
-        return unsafe { position_of_avx2(keys, key) };
-    }
-    position_by_blocks(keys, key)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-unsafe fn position_of_avx2(keys: &[u64], key: u64) -> Option<usize> {
-    position_by_blocks(keys, key)
-}
-
-/// A block is tested whole, without an exit inside it, so that the comparisons are vectorised.
-#[inline(always)]
-fn position_by_blocks(keys: &[u64], key: u64) -> Option<usize> {
-    const BLOCK: usize = 16;
-    let mut blocks = keys.chunks_exact(BLOCK);
-    let before = blocks.by_ref().position(|block| block.iter().fold(false, |found, &k| found | (k == key)));
-    let start = before.map_or(keys.len() - keys.len() % BLOCK, |b| b * BLOCK);
-    keys[start..].iter().position(|&k| k == key).map(|i| start + i)
-}
-
-/// Take `key` out of `order` by moving the shorter side of the list over it, so that removing from
-/// either end moves nothing.
-unsafe fn remove_from_order(map: *mut LinMap, key: u64) {
-    let len = (*map).len as usize;
-    let order = (*map).order;
-    let keys = std::slice::from_raw_parts(order, len);
-    let Some(at) = position_of(keys, key) else { return };
-    if at < len / 2 {
-        std::ptr::copy(order, order.add(1), at);
-        (*map).order = order.add(1);
-        (*map).cap_order -= 1;
-        (*map).aux += 1;
-    } else {
-        std::ptr::copy(order.add(at + 1), order.add(at), len - at - 1);
-    }
-    (*map).len -= 1;
-    if (*map).len == 0 {
-        let skip = (*map).order_skip();
-        (*map).order = (*map).order.sub(skip as usize);
-        (*map).cap_order += skip;
-        (*map).aux &= AUX_UNSIGNED;
-    }
 }
 
 #[no_mangle]
@@ -2964,6 +2956,7 @@ unsafe fn copy_tables(dst: *mut LinMap, src: *const LinMap) -> bool {
     let slots = alloc_slots(cap, stride);
     std::ptr::copy_nonoverlapping((*src).slots, slots, stride * cap as usize);
     let order = alloc_order(cap);
+    settle_order(src, (*src).len as usize);
     std::ptr::copy_nonoverlapping((*src).order, order, (*src).len as usize);
     dealloc((*dst).order as *mut u8, order_layout((*dst).cap_order));
     (*dst).order = order;
@@ -2987,7 +2980,7 @@ unsafe fn copy_tables(dst: *mut LinMap, src: *const LinMap) -> bool {
 /// String-keyed `src` would be merged into an int-keyed `dst` — see `copy_map_entry`.
 unsafe fn check_merge_key_kinds(dst: *const LinMap, src: *const LinMap) {
     if !map_is_int_keyed(src) && map_is_int_keyed(dst) && (*src).len > 0 {
-        let first = *(*src).order;
+        let first = order_key(src, 0);
         let key_ptr = first as *const LinString;
         let ks = if key_ptr.is_null() { "" } else { (*key_ptr).as_str() };
         crate::fault::runtime_fault(&format!(
@@ -3129,19 +3122,6 @@ pub unsafe extern "C" fn lin_map_or_null(tv: *const u8) -> *mut LinMap {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn a_key_is_found_in_every_place_of_the_order_list() {
-        for len in [0u64, 1, 15, 16, 17, 40, 64] {
-            let keys: Vec<u64> = (0..len).map(|k| (k << 32) | 7).collect();
-            for (at, &key) in keys.iter().enumerate() {
-                assert_eq!(super::position_of(&keys, key), Some(at));
-                assert_eq!(super::position_by_blocks(&keys, key), Some(at));
-            }
-            assert_eq!(super::position_of(&keys, 7 | (len << 32)), None);
-            assert_eq!(super::position_by_blocks(&keys, 7 | (len << 32)), None);
-        }
-    }
-
     use super::*;
 
     unsafe fn int32(n: i32) -> TaggedVal {

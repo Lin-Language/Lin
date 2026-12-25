@@ -5642,3 +5642,119 @@ if second is Error then print("error")
         assert_eq!(out, expected);
     }
 }
+
+/// Removing keys from the middle of a large map leaves holes in its insertion order. Every way of
+/// reading the map afterwards gives what a plain list of the entries gives.
+#[test]
+fn test_random_removals_keep_the_order_of_a_large_map() {
+    let src = r#"import { print } from "std/io"
+import { range, for, filter, map, find, reduce, every } from "std/iter"
+import { keys, values, entries, omit } from "std/object"
+import { length, push, at } from "std/array"
+import { toString } from "std/string"
+import { toJson } from "std/json"
+import { async, await, frozen } from "std/async"
+
+type E<V> = { "k": String, "v": V }
+
+var seed = 12345i64
+val random = (n: Int32): Int32 =>
+  seed = (seed * 48271 + 11) % 2147483647
+  return toInt32(seed % n)
+
+val same = <V>(m: { String: V }, ref: E<V>[]): Boolean =>
+  val names = m.keys()
+  val held = m.values()
+  val pairs = m.entries()
+  val n = length(ref)
+  if length(names) != n || length(held) != n || length(pairs) != n then return false
+  return range(0, n).every(i =>
+    val e = ref[i]
+    return names[i] == e["k"] && held[i] == e["v"] && "${pairs[i]}" == "${[e["k"], e["v"]]}" && m[e["k"]] == e["v"]
+  )
+
+val check = <V>(m: { String: V }, ref: E<V>[]): Boolean =>
+  if !same(m, ref) then return false
+  val copy: { String: V } = { ...m }
+  val built: { String: V } = {}
+  ref.for(e => built[e["k"]] = e["v"])
+  return same(copy, ref) && m == built && "${m}" == "${built}" && m.toJson() == built.toJson()
+
+// `burst` removals and stores between two walks, with reads that stop early in between.
+val play = <V>(size: Int32, ops: Int32, burst: Int32, make: (Int32) => V): Boolean =>
+  var m: { String: V } = {}
+  var ref: E<V>[] = []
+  range(0, size).for(i =>
+    m["key${i}"] = make(i)
+    ref.push({ "k": "key${i}", "v": make(i) })
+  )
+  var ok = true
+  range(0, ops).for(op =>
+    val chosen = random(10)
+    val n = length(ref)
+    if chosen < 5 && n > 0 then
+      val where = random(8)
+      val i = if where == 0 then 0 else if where == 1 then n - 1 else if where == 2 && n > 40 then random(40) else random(n)
+      val k = ref[i]["k"]
+      m = m.omit([k])
+      ref = ref.filter(e => e["k"] != k)
+      ok = ok && m[k] == null
+    else if chosen < 8 then
+      val k = "key${random(size * 2)}"
+      val v = make(op)
+      val known = m[k] != null
+      m[k] = v
+      if known then
+        ref = ref.map(e => if e["k"] == k then { "k": k, "v": v } else e)
+      else
+        ref.push({ "k": k, "v": v })
+    else if n > 0 then
+      val i = random(if n > 40 then 40 else n)
+      val want = ref[i]["k"]
+      ok = ok && m.keys()[i] == want && m.keys().find(k => k == want) == want
+    if op % burst == burst - 1 then
+      ok = ok && check(m, ref)
+  )
+  ok = ok && check(m, ref)
+  val cold: { String: V }[] = frozen([{ ...m }])
+  ok = ok && same(cold[0], ref)
+  val held = m
+  val there = await(async(() => held.keys()))
+  ok = ok && there == ref.map(e => e["k"])
+  // Everything goes, from the middle outwards, and the map is used again.
+  val names = m.keys()
+  val count = length(names)
+  if count < 4000 then
+    range(0, count).for(i => m = m.omit([names[(i * 7919 + count / 2) % count]]))
+    m = m.omit(m.keys())
+  else
+    m = m.omit(names)
+  m["again"] = make(1)
+  return ok && m.keys() == ["again"]
+
+type R = { "n": Int32, "s": String }
+val number = (i: Int32): Int32 => i
+val text = (i: Int32): String => "v${i}"
+val record = (i: Int32): R => { "n": i, "s": "r${i}" }
+val list = (i: Int32): Int32[] => [i, i + 1]
+val union = (i: Int32): Int32 | String => if i % 2 == 0 then i else "u${i}"
+val optional = (i: Int32): R | Boolean => if i % 3 == 0 then true else record(i)
+
+print(play(1, 40, 7, number))
+print(play(12, 200, 19, text))
+print(play(300, 600, 101, record))
+print(play(3000, 3000, 1400, number))
+print(play(3000, 2500, 997, text))
+print(play(2500, 2500, 1200, record))
+print(play(2500, 2500, 1100, list))
+print(play(2500, 2500, 1199, union))
+print(play(2500, 2500, 1249, optional))
+print(play(100000, 260, 250, number))
+"#;
+    let src = format!("import {{ toInt32 }} from \"std/number\"\n{src}");
+    let expected = vec!["true"; 10];
+    assert_eq!(run(&src), expected);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected);
+    }
+}

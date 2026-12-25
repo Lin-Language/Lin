@@ -117,6 +117,7 @@ pub mod json_held;
 pub mod json_typed;
 mod keyset;
 pub mod map;
+mod map_order;
 pub mod narrow;
 pub mod narrow_records;
 pub mod view;

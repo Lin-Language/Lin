@@ -200,7 +200,7 @@ unsafe fn read_response(resp: *const u8) -> Response {
         } else if !(*hmap).order.is_null() {
             let len = (*hmap).len as usize;
             for i in 0..len {
-                let key_bits = *(*hmap).order.add(i);
+                let key_bits = crate::map::order_key(hmap, i);
                 let key_s = key_bits as *const LinString;
                 if key_s.is_null() { continue; }
                 let kslice = std::slice::from_raw_parts((*key_s).data.as_ptr(), (*key_s).len as usize);
