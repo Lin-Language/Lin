@@ -13648,3 +13648,59 @@ fn test_pop_of_scalar_lists() {
     let ir = build_ir(POP_SCALARS);
     assert!(ir.contains("pop_store"), "no pop was inlined");
 }
+
+/// `filter` over a large list reserves its result for the whole source and gives the room back when
+/// it keeps little. Each result is read and pushed to afterwards, on every lowering of the predicate.
+#[test]
+fn test_filter_of_a_large_list_sizes_its_result() {
+    let source = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, filter, map, reduce } from "std/iter"
+import { push, length as size } from "std/array"
+import { toInt64 } from "std/number"
+
+type Row = { "id": Int32, "name": String }
+
+val even = (x: Int32): Boolean => x % 2 == 0
+val keep = (xs: Int32[], wanted: (Int32) => Boolean): Int32[] => filter(xs, wanted)
+val show = (xs: Int32[]) =>
+  push(xs, -1)
+  push(xs, -2)
+  print("${toString(size(xs))} ${toString(xs.reduce(toInt64(0), (a, x) => a + x))}")
+
+val numbers = range(0, 300000).map(i => i)
+show(filter(numbers, x => x >= 0))
+show(filter(numbers, x => x % 10 == 0))
+show(filter(numbers, x => x % 100000 == 0))
+show(filter(numbers, x => x < 0))
+show(filter(numbers, even))
+show(keep(numbers, x => x > 299990))
+
+val words = range(0, 300000).map(i => "w${toString(i)}")
+val all = filter(words, w => size(w) > 0)
+val few = filter(words, w => size(w) < 3)
+push(few, "end")
+print("${toString(size(all))} ${toString(all[299999])} ${toString(few)}")
+
+val rows: Row[] = range(0, 300000).map(i => { "id": i, "name": "r" })
+val picked = filter(rows, r => r["id"] % 100000 == 1)
+push(picked, { "id": 7, "name": "x" })
+print("${toString(picked)}")
+"#;
+    let text = run(source);
+    assert_eq!(
+        &text[..7],
+        [
+            "300002 44999849997",
+            "30002 4499849997",
+            "5 299997",
+            "2 -3",
+            "150002 22499849997",
+            "11 2699952",
+            "300000 w299999 [\"w0\", \"w1\", \"w2\", \"w3\", \"w4\", \"w5\", \"w6\", \"w7\", \"w8\", \"w9\", \"end\"]",
+        ]
+    );
+    assert_eq!(text[7].matches("\"id\"").count(), 4, "{}", text[7]);
+    assert!(build_ir(source).contains("@lin_array_reserve_filtered("), "a filter did not reserve");
+}

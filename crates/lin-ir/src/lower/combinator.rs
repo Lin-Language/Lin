@@ -4011,6 +4011,34 @@ fn lower_map_step(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuil
     out
 }
 
+/// The shortest source whose length `filter` reserves for: about 1 MB of elements.
+const FILTER_RESERVE_FROM: i64 = 1 << 18;
+
+/// Before the loop of a `filter` over `len` elements: reserve them all if there are many. The result
+/// is the test `trim_filtered` branches on again.
+fn reserve_filtered(out: Temp, len: Temp, builder: &mut FuncBuilder) -> Temp {
+    let from = builder.const_temp(Const::Int(FILTER_RESERVE_FROM, Type::Int64));
+    let large = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Binary { dst: large, op: BinOp::GtEq, lhs: len, rhs: from, operand_ty: Type::Int64, ty: Type::Bool });
+    call_when(large, "lin_array_reserve_filtered", vec![out, len], builder);
+    large
+}
+
+fn trim_filtered(out: Temp, large: Temp, builder: &mut FuncBuilder) {
+    call_when(large, "lin_array_trim_filtered", vec![out], builder);
+}
+
+fn call_when(cond: Temp, runtime_fn: &str, args: Vec<Temp>, builder: &mut FuncBuilder) {
+    let call_block = builder.alloc_block("filter_large");
+    let join_block = builder.alloc_block("filter_sized");
+    builder.terminate(Terminator::CondJump { cond, then_block: call_block, else_block: join_block });
+    builder.switch_to(call_block);
+    let dst = builder.alloc_temp(Type::Null);
+    builder.emit(Instruction::Call { dst, callee: CallTarget::Named(runtime_fn.to_string()), args, ret_ty: Type::Null });
+    builder.terminate(Terminator::Jump(join_block));
+    builder.switch_to(join_block);
+}
+
 /// `filter(iterable, pred)` → new array of elements where `pred(elem)` is true.
 pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let iterable_ty = args[0].ty();
@@ -4105,6 +4133,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
     }
 
     let source = LoopSource::lower(&args[0], builder, ctx);
+    let len = source.len(&iterable_ty, builder);
 
     // DEVIRTUALIZED FAST PATH (path-8-B): a BARE statically-known predicate (`xs.filter(isEven)`)
     // is called DIRECTLY per element — no closure shell / boxed-ABI / indirect dispatch. The
@@ -4112,7 +4141,8 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
     // native param repr. The keep/skip split + element-box reclaim is byte-for-byte the closure path.
     if let Some((target, native_params)) = bare_fn_call_target(&args[1], builder, ctx) {
         let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
-        emit_index_loop(source, &iterable_ty, &elem_ty, builder, ctx, |i, elem, b, _| {
+        let large = reserve_filtered(out, len, builder);
+        emit_index_loop_with_len(source, &iterable_ty, &elem_ty, len, builder, ctx, |i, elem, b, _| {
             let idx = narrow_loop_index(i, b);
             let keep = call_body_direct(
                 target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &Type::Bool, b);
@@ -4127,6 +4157,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
+        trim_filtered(out, large, builder);
         return out;
     }
 
@@ -4139,7 +4170,8 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         let lam_params = lam_params.to_vec();
         let lam_body = lam_body.clone();
         let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
-        emit_index_loop(source, &iterable_ty, &elem_ty, builder, ctx, |i, elem, b, c| {
+        let large = reserve_filtered(out, len, builder);
+        emit_index_loop_with_len(source, &iterable_ty, &elem_ty, len, builder, ctx, |i, elem, b, c| {
             // Optional 0-based SOURCE index (the source position, even though filter's OUTPUT
             // position differs); narrowed Int64→Int32. Ignored by a 1-param predicate.
             let idx = narrow_loop_index(i, b);
@@ -4172,12 +4204,14 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
+        trim_filtered(out, large, builder);
         return out;
     }
 
     let pred = lower_callback_in_safe_ctx(&args[1], builder, ctx);
     let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
-    emit_index_loop(source, &iterable_ty, &elem_ty, builder, ctx, |i, elem, b, _| {
+    let large = reserve_filtered(out, len, builder);
+    emit_index_loop_with_len(source, &iterable_ty, &elem_ty, len, builder, ctx, |i, elem, b, _| {
         let idx = narrow_loop_index(i, b);
         let keep = call_body_closure(pred, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &param_tys, &Type::Bool, b);
         let keep_block = b.alloc_block("filter_keep");
@@ -4193,6 +4227,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         b.terminate(Terminator::Jump(join_block));
         b.switch_to(join_block);
     });
+    trim_filtered(out, large, builder);
     out
 }
 

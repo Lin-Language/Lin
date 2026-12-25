@@ -391,6 +391,37 @@ unsafe fn element_size_align(arr: *const LinArray) -> (usize, usize) {
     }
 }
 
+/// Set the capacity of `arr`, which has no free slots in front, to `cap` slots.
+unsafe fn set_capacity(arr: *mut LinArray, cap: usize) {
+    debug_assert_eq!((*arr).front, 0);
+    let (size, align) = element_size_align(arr);
+    let layout = Layout::from_size_align_unchecked(size * (*arr).cap as usize, align);
+    let data = realloc((*arr).data as *mut u8, layout, size * cap);
+    if data.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    (*arr).data = data as *mut LinArrayElem;
+    (*arr).cap = cap as u64;
+}
+
+/// Give the new, empty result of a `filter` room for all `len` elements of a large source, so that
+/// it never grows.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_reserve_filtered(arr: *mut LinArray, len: u64) {
+    if len > (*arr).cap {
+        set_capacity(arr, len as usize);
+    }
+}
+
+/// Give back what `lin_array_reserve_filtered` reserved when less than half of it was used.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_trim_filtered(arr: *mut LinArray) {
+    let len = (*arr).len;
+    if len < (*arr).cap / 2 {
+        set_capacity(arr, (len as usize).max(4));
+    }
+}
+
 /// Cut a list nothing else holds down to `start..end` (clamped by the caller). Elements cut from the
 /// front are skipped, not moved over: the rest move back only once at least as many slots are free as
 /// elements remain, so a drain moves each element once at most. A buffer left more than three quarters
