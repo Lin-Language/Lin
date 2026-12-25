@@ -37,7 +37,7 @@ mod math;
 mod arith;
 mod call;
 mod data;
-use data::UpsertKey;
+use data::{UpsertKey, UpsertSlot};
 mod intrinsics;
 mod spread_reuse;
 mod string_append;
@@ -257,6 +257,14 @@ pub struct Codegen<'ctx> {
     scratch_request: bool,
     /// The candidates that need no reference of their own (`borrowed_elem_temps`).
     scratch_borrowed: std::collections::HashSet<lin_ir::ir::Temp>,
+    /// The current function's element reads asked only for their tag (`tag_only_elem_temps`).
+    tag_only_reads: std::collections::HashSet<lin_ir::ir::Temp>,
+    tag_only_request: bool,
+    /// The boxes of records built in the current function, with each record's type.
+    built_records: std::collections::HashMap<lin_ir::ir::Temp, Type>,
+    /// The identity of the element type of the list being stored into, where the value stored is a
+    /// record just built as one of that union's members.
+    stored_member: Option<u64>,
     /// Set while emitting the read of one of them.
     borrow_read: bool,
     /// The current function's record reads that need no reference (`borrowed_record_reads`).
@@ -466,6 +474,10 @@ impl<'ctx> Codegen<'ctx> {
             exclusive_shells: Default::default(),
             scratch_request: false,
             scratch_borrowed: Default::default(),
+            tag_only_reads: Default::default(),
+            tag_only_request: false,
+            built_records: Default::default(),
+            stored_member: None,
             borrow_read: false,
             borrowed_records: Default::default(),
             borrow_record: false,
@@ -1697,6 +1709,8 @@ impl<'ctx> Codegen<'ctx> {
             // Inlined, the parts of a long literal would be one long function again.
             if name.contains(lin_ir::split_literals::PART_PREFIX) {
                 self.add_fn_attrs(llvm_fn, &["noinline", "optnone"]);
+            } else if name.ends_with(lin_ir::lower::ONCE_SUFFIX) {
+                self.add_fn_attrs(llvm_fn, &["noinline"]);
             } else {
                 self.maybe_mark_alwaysinline(func, llvm_fn);
             }
@@ -1920,7 +1934,7 @@ impl<'ctx> Codegen<'ctx> {
             // Cross-block case: Index.object and IndexSet.object may be different temps (two loads
             // of one global slot or cell); the IR pass has already validated soundness, so
             // matching on key_temp alone is sufficient.
-            let mut upsert_slot_map: StdMap<lir::Temp, (lir::Temp, inkwell::values::PointerValue<'ctx>, inkwell::values::PointerValue<'ctx>)> = StdMap::new();
+            let mut upsert_slot_map: StdMap<lir::Temp, UpsertSlot<'ctx>> = StdMap::new();
 
             // Self-tail-call (TCO) support: if any block ends in TailCall, route params
             // through stack allocas so a tail call can update them and branch back to the
@@ -2091,6 +2105,10 @@ impl<'ctx> Codegen<'ctx> {
                 let effects = heap_effects.get_or_init(|| lin_ir::elem_scratch::HeapEffects::of(module));
                 lin_ir::elem_scratch::borrowed_elem_temps(func, &self.scratch_candidates, effects)
             };
+            self.tag_only_reads = lin_ir::elem_scratch::tag_only_elem_temps(func, &self.scratch_candidates);
+            self.built_records = built_records(func);
+            // Its release has nothing to drop.
+            self.scratch_borrowed.extend(self.tag_only_reads.iter().copied());
             self.record_owners.clear();
             self.borrowed_records = if func.blocks.iter().any(|b| b.instructions.iter().any(|i| matches!(i, Instruction::Index { obj_ty: Type::Array(_), result_ty: Type::Object { .. }, .. }))) {
                 let effects = heap_effects.get_or_init(|| lin_ir::elem_scratch::HeapEffects::of(module));
@@ -3523,7 +3541,7 @@ impl<'ctx> Codegen<'ctx> {
                                     continue;
                                 }
                             }
-                            if matches!(intrinsic, lir::Intrinsic::StringBuildN) && args.iter().any(|a| interp_scalar.contains_key(a)) {
+                            if matches!(intrinsic, lir::Intrinsic::StringBuildN) {
                                 let parts: Option<Vec<(BasicValueEnum<'ctx>, Option<&Type>)>> = args
                                     .iter()
                                     .map(|a| match interp_scalar.get(a) {
@@ -3532,9 +3550,15 @@ impl<'ctx> Codegen<'ctx> {
                                     })
                                     .collect();
                                 if let Some(parts) = parts {
-                                    let result = self.compile_string_build_typed(&parts);
-                                    temp_map.insert(*dst, result);
-                                    continue;
+                                    let result = self.compile_direct_build(&parts).or_else(|| {
+                                        args.iter()
+                                            .any(|a| interp_scalar.contains_key(a))
+                                            .then(|| self.compile_string_build_typed(&parts))
+                                    });
+                                    if let Some(result) = result {
+                                        temp_map.insert(*dst, result);
+                                        continue;
+                                    }
                                 }
                             }
                             // Recover each argument's static type so intrinsics can
@@ -3577,7 +3601,8 @@ impl<'ctx> Codegen<'ctx> {
                             if let Type::Map { key: map_key_ty, value: elem_ty, .. } = ty {
                                 let cap = i32_ty.const_int((fields.len() + computed_fields.len()).max(1) as u64, false);
                                 let key_kind_val = i32_ty.const_int(
-                                    (if map_key_ty.is_dense_int_key() { 2 }
+                                    (if **map_key_ty == Type::Int32 && **elem_ty == Type::Int32 { 3 }
+                                    else if map_key_ty.is_dense_int_key() { 2 }
                                     else if map_key_ty.is_int_map_key() { 1 }
                                     else { 0 })
                                     // KEY_FLAG_UNSIGNED (0x100): the runtime formats an unsigned key as u64.
@@ -4414,7 +4439,7 @@ impl<'ctx> Codegen<'ctx> {
                                 if let Some(upsert_key) = upsert_key {
                                     result = Some(self.emit_upsert_index(
                                         obj_v, upsert_key, obj_ty, result_ty,
-                                        *key, &mut upsert_slot_map, *dst, may_fault == Some(true),
+                                        *key, &mut upsert_slot_map, may_fault == Some(true),
                                     ));
                                 }
                                 // Substring-key fusion (non-getset): if key is a fused slice temp, use the
@@ -4441,6 +4466,7 @@ impl<'ctx> Codegen<'ctx> {
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
                                     self.scratch_request = self.scratch_candidates.contains(dst);
                                     self.borrow_read = self.scratch_borrowed.contains(dst);
+                                    self.tag_only_request = self.tag_only_reads.contains(dst);
                                     self.borrow_record = self.borrowed_records.contains(dst);
                                     let field = str_consts.get(key).filter(|_| obj_v.is_pointer_value() && obj_repr.nullable_sumnode_sum_ty().is_none());
                                     let by_layout = field.and_then(|k| Some((k, self.union_field_layouts(obj_ty, k, result_ty)?)));
@@ -4504,8 +4530,8 @@ impl<'ctx> Codegen<'ctx> {
                                 // Get-set fusion: if a prior Index on the same key emitted
                                 // a upsert_slot, write the new value directly to the slot.
                                 // upsert_slot_map is keyed by key_temp (the Index's key temp).
-                                let fused_slot = upsert_slot_map.get(key).map(|&(_, slot_ptr, _)| slot_ptr);
-                                if let Some(slot_ptr) = fused_slot {
+                                if let Some(&slot) = upsert_slot_map.get(key) {
+                                    let slot_ptr = slot.ptr;
                                     let val_repr = func.repr_of(*value);
                                     // The slot is null when the runtime declined it at the read: plain set.
                                     let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -4517,7 +4543,7 @@ impl<'ctx> Codegen<'ctx> {
                                     let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, slot_i, i64_ty.const_zero(), "gs_set_null");
                                     self.builder.conditional_branch(is_null, plain_b, fused_b);
                                     self.builder.position_at_end(fused_b);
-                                    self.emit_upsert_index_set(slot_ptr, val_v, obj_ty, val_ty, &val_repr);
+                                    self.emit_upsert_index_set(slot, val_v, obj_ty, val_ty, &val_repr);
                                     self.builder.unconditional_branch(done_b);
                                     self.builder.position_at_end(plain_b);
                                     if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
@@ -4535,7 +4561,9 @@ impl<'ctx> Codegen<'ctx> {
                                     self.emit_map_set_bytes_fused(obj_v, data_ptr, key_len, val_v, obj_ty, val_ty, &val_repr);
                                 } else if let Some(&key_v) = temp_map.get(key) {
                                     let val_repr = func.repr_of(*value);
+                                    self.stored_member = self.built_member(value, obj_ty);
                                     self.compile_ir_index_set(obj_v, key_v, val_v, obj_ty, key_ty, val_ty, &val_repr, *nonneg, *proven_inbounds);
+                                    self.stored_member = None;
                                 }
                             }
                         }
@@ -4558,7 +4586,17 @@ impl<'ctx> Codegen<'ctx> {
                                 self.compile_ir_field_set(obj_v, field, val_v, obj_ty, val_ty, &obj_repr, &val_repr);
                             }
                         }
-                        Instruction::SealedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
+                        Instruction::SealedElemBase { dst, array, index, arr_ty } => {
+                            if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
+                                let idx_v = match func.temp_types.get(index) {
+                                    Some(t) if t.is_unsigned() && idx_v.is_int_value() => self.array_index_to_i64(idx_v, t).into(),
+                                    _ => idx_v,
+                                };
+                                let result = self.compile_ir_sealed_elem_base(arr_v, idx_v, arr_ty);
+                                temp_map.insert(*dst, result);
+                            }
+                        }
+                        Instruction::SealedArrayFieldGet { dst, array, index, field, arr_ty, result_ty, base } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
                                 // Unsigned index → zero-extend (the helper's own widening is signed).
                                 let idx_v = match func.temp_types.get(index) {
@@ -4566,7 +4604,8 @@ impl<'ctx> Codegen<'ctx> {
                                     _ => idx_v,
                                 };
                                 let arr_repr = func.repr_of(*array);
-                                let result = self.compile_ir_sealed_array_field_get(arr_v, idx_v, field, arr_ty, result_ty, &arr_repr);
+                                let base = base.and_then(|b| temp_map.get(&b).copied());
+                                let result = self.compile_ir_sealed_array_field_get(arr_v, idx_v, field, arr_ty, result_ty, &arr_repr, base);
                                 temp_map.insert(*dst, result);
                             }
                         }
@@ -5682,6 +5721,28 @@ fn set_llvm_options() {
 /// LLVM's `cl::ParseCommandLineOptions` mutates process-global state and is not thread-safe;
 /// every caller (PGO-use, `set_llvm_options`) takes this lock.
 static LLVM_OPTIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The temps of `func` that box a record written out as a literal, with the record's type.
+fn built_records(func: &lir::LinFunction) -> std::collections::HashMap<lir::Temp, Type> {
+    let mut records = std::collections::HashMap::new();
+    let mut boxes = std::collections::HashMap::new();
+    for instr in func.blocks.iter().flat_map(|b| &b.instructions) {
+        match instr {
+            lir::Instruction::MakeObject { dst, fields, spreads, ty, .. } if spreads.is_empty() => {
+                if Codegen::sealed_fields(ty).is_some_and(|declared| declared.len() == fields.len()) {
+                    records.insert(*dst, ty.clone());
+                }
+            }
+            lir::Instruction::Coerce { dst, src, .. } => {
+                if let Some(ty) = records.get(src) {
+                    boxes.insert(*dst, ty.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    boxes
+}
 
 /// `(block, temp) -> types` where `block` is entered only through the TRUE edge of a
 /// `temp is type` test: the single-predecessor `then_block` of a `CondJump` on an `IsType` /

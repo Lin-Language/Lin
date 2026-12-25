@@ -193,6 +193,10 @@ pub enum Intrinsic {
     /// HTTP server (`serve`, spec §25.5). `serve(handler, port)` → `lin_serve(h_fn, h_env,
     /// h_has, port)`. Blocks forever; the handler is invoked once per request.
     Serve,
+    /// `deepClone(v)`: a copy sharing nothing that can change.
+    DeepClone,
+    /// `shallowClone(v)` of a value whose kind is known only at run time.
+    ShallowClone,
     // Shared<T> — opt-in shared mutable state (ADR-043 §2.3.1). shared(v) boxes a private copy;
     // get/set/withLock are the only accessors (copy out / copy in / locked in-place mutate).
     SharedNew,
@@ -631,7 +635,24 @@ pub enum Instruction {
     /// sealed struct for the element: codegen GEPs `data + index*stride + (field_off - HEADER)` and
     /// loads the scalar directly. `arr_ty` is the `Array(elem)` type (so codegen recovers the
     /// element fields/stride); `result_ty` is the field's type. Sound only for SCALAR fields (no RC).
-    SealedArrayFieldGet { dst: Temp, array: Temp, index: Temp, field: String, arr_ty: Type, result_ty: Type },
+    SealedArrayFieldGet {
+        dst: Temp,
+        array: Temp,
+        index: Temp,
+        field: String,
+        arr_ty: Type,
+        result_ty: Type,
+        /// The element's address from `SealedElemBase`, taken while the index was in range.
+        base: Option<Temp>,
+    },
+    /// The address of element `index` of a record array, for field reads while the element stays in
+    /// its place: its fields start here, inline or behind a record header.
+    SealedElemBase {
+        dst: Temp,
+        array: Temp,
+        index: Temp,
+        arr_ty: Type,
+    },
     /// Cache hint in front of an element read in a loop over a record list: fetch the record some elements ahead of
     /// `index`. Reads one element pointer inside the list's bounds, writes nothing and cannot fault.
     PrefetchElem { array: Temp, index: Temp, arr_ty: Type },
@@ -1163,10 +1184,46 @@ pub fn is_concrete_rc_ty(ty: &Type) -> bool {
     lin_check::classify::classify(ty).is_concrete_rc()
 }
 
-/// Whether any value in the program has a union that shares a record although a member reads it as a
-/// map ([`Type::shares_a_record_beside_a_map`]).
+/// Whether the program can copy a record it shares into a map: a value has a union that shares a
+/// record although a member reads it as a map ([`Type::shares_a_record_beside_a_map`]), or a dynamic
+/// value, which may be such a record, is tested for or converted to a type holding a map.
 pub fn program_copies_shared_records(modules: &[&LinModule]) -> bool {
-    modules.iter().flat_map(|m| &m.functions).flat_map(|f| f.temp_types.values()).any(Type::shares_a_record_beside_a_map)
+    modules.iter().flat_map(|m| &m.functions).any(|f| {
+        f.temp_types.values().any(Type::shares_a_record_beside_a_map)
+            || f.blocks.iter().flat_map(|b| &b.instructions).any(|inst| match inst {
+                // A record widened into a union is still a record, and a union's own map member taken out
+                // of it is that map.
+                Instruction::Coerce { from_ty, to_ty, .. } => {
+                    !matches!(from_ty, Type::Object { .. }) && may_hold_record(from_ty) && holds_map(to_ty) && !has_member(from_ty, to_ty)
+                }
+                Instruction::IsType { val, ty, .. } | Instruction::MatchesSchema { val, target: ty, .. } => {
+                    f.temp_types.get(val).is_some_and(may_hold_record) && holds_map(ty)
+                }
+                _ => false,
+            })
+    })
+}
+
+fn has_member(ty: &Type, member: &Type) -> bool {
+    matches!(ty, Type::Union(members) if members.contains(member))
+}
+
+fn may_hold_record(ty: &Type) -> bool {
+    match ty {
+        Type::Union(members) => members.iter().any(may_hold_record),
+        Type::Object { .. } | Type::Named(_) => true,
+        _ => ty.is_any_val(),
+    }
+}
+
+/// Whether this is a string-keyed map, or a list or map of them. A record with a map field is not one.
+fn holds_map(ty: &Type) -> bool {
+    match ty {
+        Type::Union(members) | Type::FixedArray(members) => members.iter().any(holds_map),
+        Type::Array(element) => holds_map(element),
+        Type::Map { key, value, .. } => !key.is_integer() || holds_map(value),
+        _ => false,
+    }
 }
 
 /// Whether any module reads a value through `lin_view_as`.

@@ -2755,3 +2755,137 @@ print(parsed("{}"))
     }
     assert!(ir_function(&ir, "parsed").contains("@lin_value_field_is_string("), "parsed data");
 }
+
+/// `is` and `== null` asked of an element of a union list copy its tag out of the slot: whatever the
+/// list is stored as, and whatever is written to the slot before the answer is used.
+#[test]
+fn test_the_tag_of_a_list_element_is_read_in_place() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+import { frozen, shared } from "std/async"
+type C = { "a": Int32 }
+type V = C | String | Float64 | Int32[] | Int32 | Null
+type E = String | Float64
+val kinds = (xs: V[][], k: Int32, i: Int32): String =>
+  var out = ""
+  if xs[k][i] == null then out = "${out} null"
+  if xs[k][i] != null then out = "${out} some"
+  if xs[k][i] is Int32 then out = "${out} int"
+  if xs[k][i] is String then out = "${out} string"
+  if xs[k][i] is Float64 then out = "${out} float"
+  if xs[k][i] is Int32[] then out = "${out} list"
+  if xs[k][i] is C then out = "${out} record"
+  if xs[k][i] is E then out = "${out} either"
+  return out
+val rows = (): V[][] =>
+  val mixed: V[] = [null, "s", 1.5, [1, 2], 7, { "a": 1 }]
+  val numbers: V[] = [4, 5]
+  val records: V[] = [{ "a": 2 }]
+  val maybe: V[] = [null, { "a": 3 }]
+  return [mixed, numbers, records, maybe]
+val all = (xs: V[][]): Null => range(0, xs.length()).for(k => range(0, xs[k].length()).for(i => print(kinds(xs, k, i))))
+val overwritten = (xs: V[]): String =>
+  val before = xs[0]
+  xs[0] = "now"
+  val empty = before == null
+  val number = before is Int32
+  xs[0] = null
+  return "${empty} ${number} ${xs[0] == null}"
+
+all(rows())
+all(frozen(rows()))
+print(overwritten([5]))
+print(overwritten([null]))
+"#;
+    let row = [
+        " null", " some string either", " some float either", " some list", " some int", " some record",
+        " some int", " some int", " some record", " null", " some record",
+    ];
+    let mut expected: Vec<&str> = row.iter().chain(row.iter()).copied().collect();
+    expected.extend(["false true true", "true false true"]);
+    assert_eq!(run_rc_exact(program), expected);
+    if let Some(out) = run_asan_case(program, true, true) {
+        assert_eq!(out, expected);
+    }
+    assert!(build_ir(program).contains("tag_slot:"), "no tag was read in place");
+}
+
+#[test]
+fn test_the_tag_of_an_element_outside_the_list_faults_as_the_read_does() {
+    for (index, shown) in [("2", "2"), ("0 - 1", "-1")] {
+        let err = run_failing_binary(&format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+val asks = (xs: (Int32 | Null)[][], i: Int32): Boolean => xs[0][i] == null
+print(toString(asks([[1, null]], {index})))
+"#
+        ));
+        assert!(err.contains(&format!("array index {shown} out of bounds (len 2)")), "{err}");
+    }
+}
+
+/// A union-typed value whose lists and maps have been walked once is told by its fields from then on:
+/// the number of tests does not change what the program allocates.
+#[test]
+fn test_is_walks_a_value_of_containers_only_once() {
+    let shapes = [
+        ("Boolean[]", "[true, false]"),
+        ("{ Int32: Boolean }", "{ 1: true }"),
+        ("{ String: String }", r#"{ "a": "b" }"#),
+        ("Day[]", r#"[{ "days": [true], "dates": { 1: true } }]"#),
+        ("Service", r#"{ "key": "k", "patterns": [{ "days": [true], "dates": { 1: true } }] }"#),
+    ];
+    for (i, (ty, value)) in shapes.into_iter().enumerate() {
+        let src = |tests: u32| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Day = {{ "days": Boolean[], "dates": {{ Int32: Boolean }} }}
+type Service = {{ "key": String, "patterns": Day[] }}
+type Timed = {{ "trip": {ty} }}
+type Walk = {{ "duration": Int32 }}
+val count = (leg: Walk | Timed): Int32 =>
+  return match leg
+    is Timed => 1
+    else => 0
+val make = (): Walk | Timed => {{ "trip": {value} }}
+val leg = make()
+var found = 0
+range(0, {tests}).for(_ => found = found + count(leg))
+print(found == {tests})
+"#
+            )
+        };
+        let few = leak_counts_with_leak_runtime_env(&src(30), &format!("settled_{i}_a"), &[]);
+        let many = leak_counts_with_leak_runtime_env(&src(240), &format!("settled_{i}_b"), &[]);
+        let (Some((_, few)), Some((_, many))) = (few, many) else { return };
+        assert_eq!(few, many, "{ty}: the test walks the value again");
+    }
+}
+
+/// The lists and maps the fields answer for are still those a walk has nothing to write to: a test
+/// for another element type after `is M` says no, and a write of another kind faults.
+#[test]
+fn test_is_told_by_fields_keeps_the_answers_for_maps() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+type M = { "flags": Boolean[], "names": { String: String } }
+type W = { "d": Int32 }
+type U = M | W
+type Numbers = { "flags": Int32[], "names": { String: String } }
+type Counts = { "flags": Boolean[], "names": { String: Int32 } }
+val check = (v: AnyVal): Null =>
+  if v is Numbers then print("numbers") else print("not numbers")
+  if v is Counts then print("counts") else print("not counts")
+  return null
+val typed = (v: U): Null =>
+  if v is M then print("M") else print("not M")
+  if v is M then print("M") else print("not M")
+  check(v)
+  return null
+typed({ "flags": [true], "names": { "a": "b" } })
+"#;
+    assert_eq!(run(src), vec!["M", "M", "not numbers", "not counts"]);
+}

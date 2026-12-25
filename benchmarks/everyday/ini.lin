@@ -1,0 +1,74 @@
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { split, lines, trim, startsWith, endsWith, substring, indexOf, join, toString, repeat } from "std/string"
+import { length, push, sort } from "std/array"
+import { keys } from "std/object"
+import { tryParseInt32 } from "std/number"
+
+type Config = { String: { String: String } }
+
+val source = (n: Int32): String =>
+  val out: String[] = []
+  range(0, n).for(s =>
+    out.push("# section ${s}")
+    out.push("[server.${s}]")
+    out.push("host = node${s % 17}.example.com")
+    out.push("port=${8000 + s % 100}")
+    out.push("  timeout = ${s % 60}  ")
+    out.push("; disabled = yes")
+    out.push("name = \"service ${s}\"")
+    out.push("debug = ${if s % 3 == 0 then "true" else "false"}")
+    out.push("")
+  )
+  return out.join("\n")
+
+val unquote = (s: String): String =>
+  if s.startsWith("\"") && s.endsWith("\"") then
+    return s.substring(1, s.length() - 1)
+  else
+    return s
+
+val parse = (text: String): Config =>
+  val config: Config = {}
+  var section = ""
+  text
+    .lines()
+    .for(raw =>
+      val line = raw.trim()
+      if line != "" && !line.startsWith("#") && !line.startsWith(";") then
+        if line.startsWith("[") && line.endsWith("]") then
+          section = line.substring(1, line.length() - 1)
+          config[section] = {}
+        else
+          val eq = line.indexOf("=")
+          if eq >= 0 then
+            val key = line.substring(0, eq).trim()
+            val value = line
+              .substring(eq + 1, line.length())
+              .trim()
+              .unquote()
+            val values = config[section]
+            if values != null then values[key] = value
+    )
+  return config
+
+val text = source(2000)
+var ports = 0
+var timeouts = 0
+var debug = 0
+var names = 0
+range(0, 50).for(_ =>
+  val config = parse(text)
+  config
+    .keys()
+    .for(k =>
+      val s = config[k]
+      if s != null then
+        ports = ports + (tryParseInt32(s["port"] ?? "") ?? 0)
+        timeouts = timeouts + (tryParseInt32(s["timeout"] ?? "") ?? 0)
+        names = names + (s["name"] ?? "").length()
+        if s["debug"] == "true" then debug = debug + 1
+    )
+)
+print("bytes ${text.length()}")
+print("ports ${ports} timeouts ${timeouts} debug ${debug} names ${names}")

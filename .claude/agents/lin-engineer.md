@@ -109,6 +109,7 @@ val a = { "k": 1 }
 val b = a          // b and a alias the SAME record
 a["k"] = 9         // now b["k"] is also 9
 val c = { ...a }   // explicit copy — c is independent
+val d = a.deepClone() // std/object: nothing nested is shared (a spread copies one level)
 ```
 
 ## Functions & dot application

@@ -1,0 +1,61 @@
+import { print } from "std/io"
+import { range, for, map, filter, while } from "std/iter"
+import { push, length, sort, slice } from "std/array"
+
+type Post = { "id": Int32, "author": String, "score": Int32, "created": Int32 }
+type Page = { "items": Post[], "next": Post | Null }
+
+val posts = (n: Int32): Post[] =>
+  range(0, n).map(i => {
+    "id": i,
+    "author": "a${(i * 13) % 31}",
+    "score": (i * 7919) % 100,
+    "created": (i * 104729) % 86400
+  })
+
+val compare = (a: Post, b: Post): Int32 =>
+  if a["score"] != b["score"] then return b["score"] - a["score"]
+  if a["created"] != b["created"] then return a["created"] - b["created"]
+  return a["id"] - b["id"]
+
+val after = (sorted: Post[], cursor: Post): Int32 =>
+  var lo = 0
+  var hi = sorted.length()
+  while(() =>
+    if lo >= hi then return false
+    val mid = (lo + hi) / 2
+    if compare(sorted[mid], cursor) <= 0 then
+      lo = mid + 1
+    else
+      hi = mid
+    return true
+  )
+  return lo
+
+val page = (sorted: Post[], cursor: Post | Null, size: Int32): Page =>
+  val from = if cursor == null then 0 else after(sorted, cursor)
+  val items = sorted.slice(from, from + size)
+  val next = if from + size < sorted.length() then items[items.length() - 1] else null
+  return { "items": items, "next": next }
+
+val all = posts(5000)
+var total = 0
+var shown = ""
+range(0, 250).for(round =>
+  val wanted = "a${round % 31}"
+  val sorted = all.filter(p => p["author"] != wanted).sort(compare)
+  var cursor: Post | Null = null
+  var pages = 0
+  while(() =>
+    val result = page(sorted, cursor, 20)
+    pages = pages + 1
+    result["items"].for(p => total = (total + p["id"] + pages) % 1000003)
+    cursor = result["next"]
+    return cursor != null
+  )
+  if round == 0 then
+    val first = page(sorted, null, 3)
+    shown = "${pages} ${first["items"].map(p => p["id"])}"
+)
+print("${total}")
+print(shown)

@@ -499,7 +499,7 @@ pub enum VariantSlot {
 /// blocks start at byte offset 16
 /// (`SUMDESC_TABLE_OFFSET`). Each VariantDesc is a variable-length `[u32 heap_count | {u32 off, u32 kind}*]`,
 /// so the walk skips forward to the target variant.
-#[inline]
+#[inline(always)]
 pub unsafe fn for_each_variant_slot(node: *mut u8, desc: *const u8, reverse: bool, mut f: impl FnMut(VariantSlot)) {
     if node.is_null() || desc.is_null() {
         return;
@@ -856,7 +856,7 @@ mod tests {
             *((node.add(SUMNODE_TAG_OFFSET)) as *mut u32) = 0;
             let map = crate::map::lin_map_alloc(4, 0);
             *((node.add(SUMNODE_HEADER)) as *mut *mut u8) = map as *mut u8;
-            let copy = crate::transfer::clone_sumnode(node);
+            let copy = crate::transfer::clone_sumnode::<false>(node);
             let copied_map = *((copy.add(SUMNODE_HEADER)) as *const *mut u8);
             assert!(!copied_map.is_null() && copied_map != map as *mut u8, "the map is deep-cloned");
             lin_sumnode_release(node, size);
@@ -887,7 +887,7 @@ mod tests {
             let s = crate::string::lin_string_from_bytes(b"hello".as_ptr(), 5);
             *slot = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: s as u64 };
 
-            let copy = crate::transfer::clone_sumnode(node);
+            let copy = crate::transfer::clone_sumnode::<false>(node);
             let cslot = copy.add(SUMNODE_HEADER) as *const TaggedVal;
             assert_eq!((*cslot).tag, TAG_STR);
             assert_ne!((*cslot).payload, s as u64, "the string is deep-cloned");

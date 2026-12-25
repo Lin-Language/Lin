@@ -124,6 +124,7 @@ impl<'ctx> Codegen<'ctx> {
                 (if records == 1 { slots } else { null }).into(),
                 (if records > 1 || accepts & bits::LITERAL != 0 { self.shape_schema(ty) } else { null }).into(),
                 null.into(),
+                (if records > 1 { self.scalar_members(members) } else { null }).into(),
             ],
             false,
         );
@@ -132,6 +133,40 @@ impl<'ctx> Codegen<'ctx> {
         global.set_constant(true);
         global.set_alignment(8);
         Some(global.as_pointer_value())
+    }
+
+    /// The table of descriptors of the records among `members` that hold only numbers, Booleans and
+    /// strings of no particular value, or null when there is none.
+    fn scalar_members(&mut self, members: &[Type]) -> inkwell::values::PointerValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let plain = |t: &Type| !matches!(t, Type::IntLit(_)) && (t.is_numeric() || matches!(t, Type::Bool | Type::Str));
+        let records: Vec<indexmap::IndexMap<String, Type>> = members
+            .iter()
+            .filter_map(|m| Self::sealed_fields(m))
+            .filter(|fields| fields.values().all(plain))
+            .cloned()
+            .collect();
+        if records.is_empty() {
+            return ptr_ty.const_null();
+        }
+        let mut descs: Vec<_> = records.iter().map(|fields| self.sealed_named_descriptor(fields)).collect();
+        descs.push(ptr_ty.const_null());
+        let table = self.module.add_global(ptr_ty.array_type(descs.len() as u32), None, "__members");
+        table.set_initializer(&ptr_ty.const_array(&descs));
+        table.set_constant(true);
+        table.as_pointer_value()
+    }
+
+    /// The identity of `obj_ty`'s element type, when that is a union and `value` boxes a record built
+    /// as one of its members.
+    pub(crate) fn built_member(&self, value: &lin_ir::ir::Temp, obj_ty: &Type) -> Option<u64> {
+        let record = self.built_records.get(value)?;
+        let Type::Array(element) = obj_ty else { return None };
+        let Type::Union(members) = element.as_ref() else { return None };
+        if !members.contains(record) {
+            return None;
+        }
+        Some(Self::type_identity(element)).filter(|id| *id != 0)
     }
 
     /// Whether `ty` is, or is a union with, a type named for referring to itself.
@@ -150,9 +185,9 @@ impl<'ctx> Codegen<'ctx> {
         let null = ptr_ty.const_null();
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
-        let fields: [inkwell::types::BasicTypeEnum<'ctx>; 9] = [
+        let fields: [inkwell::types::BasicTypeEnum<'ctx>; 10] = [
             i32_ty.into(), i32_ty.into(), ptr_ty.into(), ptr_ty.into(), ptr_ty.into(),
-            i64_ty.into(), ptr_ty.into(), ptr_ty.into(), ptr_ty.into(),
+            i64_ty.into(), ptr_ty.into(), ptr_ty.into(), ptr_ty.into(), ptr_ty.into(),
         ];
         let global = self.module.add_global(self.context.struct_type(&fields, false), None, name);
         // The union a name stands for, where the type is that name alone.
@@ -187,6 +222,7 @@ impl<'ctx> Codegen<'ctx> {
                 null.into(),
                 schema.into(),
                 own.into(),
+                null.into(),
             ],
             false,
         );
@@ -234,6 +270,7 @@ impl<'ctx> Codegen<'ctx> {
                 null.into(),
                 self.context.i64_type().const_int(id, false).into(),
                 slots.into(),
+                null.into(),
                 null.into(),
                 null.into(),
             ],

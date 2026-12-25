@@ -439,7 +439,7 @@ pub unsafe extern "C-unwind" fn lin_tuple_convert(value: *const u8, target: *con
         return lin_tagged_clone(value);
     }
     copy_containers(held, 0).unwrap_or_else(|| {
-        let copy = crate::transfer::transfer_clone_value(&*held);
+        let copy = crate::transfer::transfer_clone_value::<false>(&*held);
         crate::shape::clear_shapes(&copy, 0);
         alloc_tagged(copy.tag, copy.payload)
     })
@@ -645,7 +645,7 @@ impl RecordCopier {
             if !matches!(value.tag, TAG_MAP | TAG_ARRAY | TAG_RECORD) {
                 return None;
             }
-            let deep = crate::transfer::transfer_clone_value(&value);
+            let deep = crate::transfer::transfer_clone_value::<false>(&value);
             crate::shape::clear_shapes(&deep, 0);
             return Some(deep);
         }
@@ -1025,6 +1025,7 @@ fn narrow_field(value: *const TaggedVal, to: FieldNarrowing, depth: u32) -> Opti
                     slots: std::ptr::null(),
                     schema: std::ptr::null(),
                     own: std::ptr::null(),
+                    members: std::ptr::null(),
                 };
                 narrow_containers(value, &shape, depth)
             }
@@ -1529,6 +1530,15 @@ pub unsafe extern "C" fn lin_map_upsert_slot_int_checked(
         return std::ptr::null_mut();
     }
     crate::map::lin_map_upsert_slot_int(map, key, value_tag, is_new_out)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_upsert_value_i32_checked(map: *mut LinMap, key: i64, out: *mut [u8; 2]) -> *mut u8 {
+    if !map.is_null() && (*map).read_only & crate::map::MAP_READ_ONLY != 0 {
+        *out = [0, 0];
+        return std::ptr::null_mut();
+    }
+    crate::map::lin_map_upsert_value_i32(map, key, out)
 }
 
 #[no_mangle]

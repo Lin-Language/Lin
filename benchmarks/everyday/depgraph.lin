@@ -1,0 +1,71 @@
+import { print } from "std/io"
+import { range, for, map, reduce, filter } from "std/iter"
+import { length, push, sortBy, slice, contains } from "std/array"
+import { values } from "std/object"
+import { join, toString } from "std/string"
+
+type Package = { "name": String, "size": Int32, "deps": String[] }
+type Info = { "depth": Int32, "total": Int64, "order": Int32 }
+
+val name = (i: Int32): String => "pkg-${i}"
+
+val pkg = (i: Int32): Package =>
+  val deps = [1, 2, 3, 5, 8].map(k => (i * k * 7919) % (i + 1)).filter(d => d < i)
+  return {
+    "name": name(i),
+    "size": 10 + (i * 31) % 500,
+    "deps": deps.map(d => name(d))
+  }
+
+val resolve = (registry: { String: Package }, memo: { String: Info }, id: String): Info =>
+  val known = memo[id]
+  if known != null then return known
+  var depth = 0
+  var total: Int64 = 0
+  var order = 0
+  val p = registry[id]
+  if p != null then
+    p["deps"].for(d =>
+      val child = resolve(registry, memo, d)
+      if child["depth"] + 1 > depth then depth = child["depth"] + 1
+      total = (total + child["total"]) % 1000000007
+      order = order + 1
+    )
+    total = total + p["size"]
+  val info: Info = {
+    "depth": depth,
+    "total": total,
+    "order": order
+  }
+  memo[id] = info
+  return info
+
+val closure = (registry: { String: Package }, id: String): String[] =>
+  val seen: { String: Boolean } = {}
+  val out: String[] = []
+  val visit = (n: String): Null =>
+    if seen[n] == null then
+      seen[n] = true
+      (registry[n]["deps"] ?? []).for(d => visit(d))
+      out.push(n)
+  visit(id)
+  return out
+
+val registry: { String: Package } = {}
+range(0, 20000).for(i => registry[name(i)] = pkg(i))
+
+var checksum: Int64 = 0
+range(0, 30).for(_ =>
+  val memo: { String: Info } = {}
+  range(0, 20000).for(i =>
+    val info = resolve(registry, memo, name(i))
+    checksum = (checksum + info["total"] + info["depth"] + info["order"]) % 1000000007
+  )
+)
+range(0, 8).for(i =>
+  val order = closure(registry, name(19999 - i * 1000))
+  print(
+    "${name(19999 - i * 1000)}: ${order.length()} ${order.slice(0, 4).join(",")} ${order[order.length() - 1]}"
+  )
+)
+print("checksum ${checksum}")

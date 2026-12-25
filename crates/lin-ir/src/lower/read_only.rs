@@ -177,14 +177,20 @@ pub(crate) fn read_only_params(
 /// What a call of a slot does with a list given to it.
 pub(crate) enum Takes {
     /// A stdlib function that reads its first argument and keeps no hold of it.
-    Reader,
+    Reader {
+        /// It calls the functions it is given before it returns, and keeps none of them.
+        runs_callbacks: bool,
+    },
+    /// `while`: it calls the function it is given until it answers false, and keeps none of it.
+    Loop,
     /// One of these user functions.
     Functions(Vec<(usize, usize)>),
     Unknown,
 }
 
 /// The parameters whose list is only indexed, read by the stdlib or passed on to such a parameter,
-/// so the function keeps no hold of the list itself. Its elements may go anywhere.
+/// in the body or in a callback the stdlib runs while it lasts, so the function keeps no hold of the
+/// list itself. Its elements may go anywhere.
 pub(crate) fn list_only_params(
     functions: &[((usize, usize), &TypedExpr)],
     takes: &dyn Fn(usize, usize) -> Takes,
@@ -231,13 +237,30 @@ fn list_only(slot: usize, e: &TypedExpr, takes: &dyn Fn(usize) -> Takes, passed:
                 TypedExpr::LocalGet { slot: callee, .. } => takes(*callee),
                 _ => Takes::Unknown,
             };
+            // Over a stream the callback is kept for later.
+            let runs = match takes_it {
+                Takes::Loop => true,
+                Takes::Reader { runs_callbacks } => {
+                    runs_callbacks
+                        && args.first().is_some_and(|list| {
+                            matches!(*crate::lower::joined_ranges::peel_widening(list).ty_ref(), Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_))
+                        })
+                }
+                _ => false,
+            };
             list_only(slot, func, takes, passed)
                 && args.iter().enumerate().all(|(i, arg)| {
                     if !is_list(arg) {
-                        return list_only(slot, arg, takes, passed);
+                        return match crate::lower::joined_ranges::peel_widening(arg) {
+                            TypedExpr::Function { params, body, .. } if runs => {
+                                params.iter().all(|p| p.default.is_none()) && list_only(slot, body, takes, passed)
+                            }
+                            _ => list_only(slot, arg, takes, passed),
+                        };
                     }
                     match &takes_it {
-                        Takes::Reader => i == 0,
+                        Takes::Reader { .. } => i == 0,
+                        Takes::Loop => false,
                         Takes::Functions(targets) => {
                             passed.extend(targets.iter().map(|(m, s)| (*m, *s, i)));
                             true

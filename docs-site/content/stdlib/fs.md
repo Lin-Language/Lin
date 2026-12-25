@@ -67,7 +67,7 @@ val readFile = (path: String): String | Error
 
 Read the entire contents of a file as a UTF-8 string.
 - **`path`** — the file to read.
-- **Returns** the file contents as a String, or an Error if it cannot be read.
+- **Returns** the file contents as a String, or an Error if it cannot be read or is larger than 4 GB.
 
 **Example:**
 
@@ -105,7 +105,8 @@ val readLines = (path: String): String[] | Error
 
 Read a file and split it into an array of lines (line terminators removed).
 - **`path`** — the file to read.
-- **Returns** a String[] of the file's lines, or an Error if it cannot be read.
+- **Returns** a String[] of the file's lines, or an Error if it cannot be read or a line is larger than
+  4 GB.
 
 #### `readJson`
 
@@ -336,7 +337,8 @@ Write an array of lines to `path` (each followed by a newline), truncating any e
 val glob = (pattern: String): String[] | Error
 ```
 
-Expand a shell-glob pattern (`**`/`*`/`?`/`[…]`) to the matching paths, sorted.
+Expand a shell-glob pattern (`**`/`*`/`?`/`[…]`) to the matching paths, sorted. `**` follows links
+to folders, but not into a folder it is already below, so links which loop do not repeat files.
 - **`pattern`** — the glob pattern.
 - **Returns** a sorted String[] of matches (an empty array when nothing matches — not a fault), or
   an Error only when the pattern is malformed.
@@ -350,7 +352,8 @@ val tempFile = (opts: TempFileOpts | Null): String | Error
 Create a unique, empty 0600 temp file and return its absolute path. Performs no cleanup (delete
 it with `rm`); prefer withTempFile unless the file must outlive a single lexical scope.
 - **`opts`** — accepts `{ prefix, suffix }` to shape the generated name (e.g. a `.ext` suffix).
-- **Returns** the new file's absolute path, or an Error if it cannot be created.
+- **Returns** the new file's absolute path, or an Error if it cannot be created or if the prefix or
+  suffix contains a path separator.
 
 #### `tempDir`
 

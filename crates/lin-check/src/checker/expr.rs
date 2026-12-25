@@ -428,6 +428,11 @@ impl Checker {
         if expected.is_any_val() {
             typed = Self::loosen_dynamic_literal(typed);
         }
+        if let Type::TypeVar(id) = expected {
+            if self.is_numeric_tv(*id) {
+                adopt_number_literals(&mut typed, expected);
+            }
+        }
         if !crate::compat::mentions_anyval_or_typevar(expected, Some(&self.env)) {
             return self.adopt_joined_type(typed, expected);
         }
@@ -1405,6 +1410,11 @@ impl Checker {
         if let Expr::IntLit(v, None, span) = expr {
             if expected.is_integer() {
                 check_int_literal_fits(*v, expected, *span)?;
+                return Ok(TypedExpr::IntLit(*v, expected.clone(), *span));
+            }
+            // A `Number` parameter's type takes a literal that every numeric type holds, as each concrete
+            // type does; specialisation gives it the instantiated type.
+            if matches!(expected, Type::TypeVar(id) if self.is_numeric_tv(*id)) && (0..=i64::from(i8::MAX)).contains(v) {
                 return Ok(TypedExpr::IntLit(*v, expected.clone(), *span));
             }
             // Integer-literal singleton refinement (mirrors ADR-010 for StrLit). A bare integer
@@ -4041,6 +4051,16 @@ impl Checker {
         Ok(())
     }
 
+    /// Whether `arg` writes out a value for a parameter that the arguments before it fixed to a type of
+    /// the enclosing function's `Number` parameters (`push(xs, { "a": 100 })` with `xs: { "a": T }[]`):
+    /// it is checked against that type, as it is when the type is concrete.
+    pub(crate) fn literal_against_number_param(&self, arg: &Expr, param: &Type, substituted: &Type) -> bool {
+        let (mut declared, mut fixed) = (Vec::new(), Vec::new());
+        super::collect_type_var_ids(param, &mut declared);
+        super::collect_type_var_ids(substituted, &mut fixed);
+        writes_out_a_value(arg) && !fixed.is_empty() && fixed.iter().all(|id| self.is_numeric_tv(*id) && !declared.contains(id))
+    }
+
     /// Resolve the static type of an `if`/`else` expression given the independently-inferred types
     /// of its two branches. This is a lattice join over Lin's type structure; the arms below encode
     /// a fixed precedence — earlier arms override later ones. The ordering is load-bearing:
@@ -5173,7 +5193,9 @@ impl Checker {
                 //       builds the same packed/sealed representation the consumer reads back at
                 //       (Path-9C seal-propagation symmetry — see `expected_field_needs_directing`).
                 if !*sealed
-                    && !expected_fields.values().any(|t| expected_field_needs_directing(t) || self.mentions_shape_var(t))
+                    && !expected_fields.values().any(|t| {
+                        expected_field_needs_directing(t) || self.mentions_shape_var(t) || matches!(t, Type::TypeVar(id) if self.is_numeric_tv(*id))
+                    })
                 {
                     return Ok(None);
                 }
@@ -5855,6 +5877,19 @@ impl Checker {
             }
         }
         self.in_tail_position = saved_tail;
+        if sealed
+            && expected_fields.values().all(|t| t.is_sealed_field() && !self.mentions_shape_var(t))
+            && obj_type.keys().all(|k| expected_fields.contains_key(k.as_str()))
+        {
+            for (key, ft) in expected_fields {
+                if !obj_type.contains_key(key.as_str()) && crate::compat::is_compatible(&Type::Null, ft) {
+                    let null = TypedExpr::NullLit(span);
+                    let value = TypedExpr::Coerce { expr: Box::new(null), from: Type::Null, to: ft.clone(), span };
+                    obj_type.insert(key.clone(), ft.clone());
+                    typed_fields.push((key.clone(), value));
+                }
+            }
+        }
         // Carry the EXPECTED type's seal flag onto the refined literal's own type (Path-9C) — but
         // ONLY when every field is sealed-eligible. This is the producer/consumer SEAL SYMMETRY fix:
         // recording the literal SEALED makes the PRODUCER build the same packed representation the
@@ -6406,6 +6441,10 @@ impl Checker {
                         Expr::Ident(name, _) => self.value_for_copied_member(name, &typed_key, value, typed_value, field_ty, span)?,
                         _ => (typed_value, field_ty.clone()),
                     };
+                    // The assignment's value takes this type, and a sum spelt by its alias alone
+                    // would be read as a boxed value.
+                    let expanded = self.expand_named_aliases(&field_ty);
+                    let field_ty = if matches!(field_ty, Type::Named(_)) && Type::sum_type_or_null(&expanded) { expanded } else { field_ty };
                     if typed_value.ty() != field_ty {
                         let from = typed_value.ty();
                         TypedExpr::Coerce { expr: Box::new(typed_value), from, to: field_ty, span }
@@ -6859,6 +6898,48 @@ pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
         },
         _ => ty.clone(),
     }
+}
+
+/// Gives the literals an `if`, `match` or block ends in the `Number` type `number` expected of it,
+/// when every other ending is of that type already: specialisation then gives them the instantiated
+/// type, as the concrete program's literals take the type expected of them.
+fn adopt_number_literals(value: &mut TypedExpr, number: &Type) {
+    fn fits(e: &TypedExpr, number: &Type) -> bool {
+        match e {
+            TypedExpr::IntLit(v, ty, _) => (0..=i64::from(i8::MAX)).contains(v) && (ty == number || *ty == Type::Int32),
+            TypedExpr::If { then_br, else_br, .. } => fits(then_br, number) && fits(else_br, number),
+            TypedExpr::Match { arms, .. } => arms.iter().all(|a| fits(&a.body, number)),
+            TypedExpr::Block { expr, .. } => fits(expr, number),
+            _ => e.ty() == *number,
+        }
+    }
+    fn retype(e: &mut TypedExpr, number: &Type) {
+        match e {
+            TypedExpr::IntLit(_, ty, _) => *ty = number.clone(),
+            TypedExpr::If { then_br, else_br, result_type, .. } => {
+                retype(then_br, number);
+                retype(else_br, number);
+                *result_type = number.clone();
+            }
+            TypedExpr::Match { arms, result_type, .. } => {
+                arms.iter_mut().for_each(|a| retype(&mut a.body, number));
+                *result_type = number.clone();
+            }
+            TypedExpr::Block { expr, ty, .. } => {
+                retype(expr, number);
+                *ty = number.clone();
+            }
+            _ => {}
+        }
+    }
+    if fits(value, number) {
+        retype(value, number);
+    }
+}
+
+/// Whether `arg` is a value written in place, which an expected type can reach into.
+fn writes_out_a_value(arg: &Expr) -> bool {
+    matches!(arg, Expr::IntLit(..) | Expr::Object(..) | Expr::Array(..) | Expr::If { .. } | Expr::Match { .. } | Expr::Block(..))
 }
 
 /// True when `ty` mentions a GENERIC (quantified, non-AnyVal-wildcard) `TypeVar`. The `AnyVal` wildcard

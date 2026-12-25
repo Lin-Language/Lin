@@ -495,7 +495,7 @@ mod fromjson_record_tests {
     // Helper: create a LinString key and look up a field in a TAG_RECORD box.
     // Returns an OWNED TaggedVal* box (caller must lin_tagged_release).
     unsafe fn record_get(tv_ptr: *mut u8, key: &str) -> *mut u8 {
-        let k = crate::string::lin_string_from_bytes(key.as_ptr(), key.len() as u32);
+        let k = crate::string::lin_string_from_bytes(key.as_ptr(), key.len());
         let sealed = (*(tv_ptr as *const TaggedVal)).payload as *const u8;
         let result = crate::sealed::lin_record_get_field(sealed, k);
         crate::string::lin_string_release(k);

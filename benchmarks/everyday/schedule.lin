@@ -1,0 +1,66 @@
+import { print } from "std/io"
+import { range, for, map, filter, reduce } from "std/iter"
+import { push, length, sortBy, sort } from "std/array"
+
+type Booking = { "id": Int32, "room": Int32, "start": Int32, "end": Int32 }
+type Span = { "start": Int32, "end": Int32 }
+
+val bookings = (seed: Int32, n: Int32): Booking[] =>
+  return range(0, n).map(i =>
+    val start = (i * 7919 + seed * 104729) % 525600
+    return {
+      "id": i,
+      "room": (i * 13 + seed) % 12,
+      "start": start,
+      "end": start + 30 + (i * 37) % 240
+    }
+  )
+
+val merged = (items: Booking[]): Span[] =>
+  val spans: Span[] = []
+  items
+    .sortBy(b => b["start"])
+    .for(b =>
+      if spans.length() > 0 && b["start"] <= spans[spans.length() - 1]["end"] then
+        val last = spans[spans.length() - 1]
+        if b["end"] > last["end"] then last["end"] = b["end"]
+      else
+        spans.push({ "start": b["start"], "end": b["end"] })
+    )
+  return spans
+
+val assign = (items: Booking[]): Int32 =>
+  val free: Int32[] = []
+  items
+    .sortBy(b => b["start"])
+    .for(b =>
+      var placed = false
+      range(0, free.length()).for(r =>
+        if !placed && free[r] <= b["start"] then
+          free[r] = b["end"]
+          placed = true
+      )
+      if !placed then free.push(b["end"])
+    )
+  return free.length()
+
+val day = (minute: Int32): String => "d${minute / 1440}+${minute % 1440}"
+
+var total = 0
+var shown = ""
+range(0, 2000).for(seed =>
+  val all = bookings(seed, 900)
+  val rooms = range(0, 12).map(r => all.filter(b => b["room"] == r))
+  rooms.for(items =>
+    val spans = items.merged()
+    val busy = spans.reduce(0, (acc, s) => acc + s["end"] - s["start"])
+    total = (total + busy + spans.length() * 7) % 1000003
+  )
+  val needed = assign(all.filter(b => b["start"] < 100000))
+  total = (total + needed) % 1000003
+  if seed == 0 then
+    val spans = merged(rooms[0])
+    shown = "${needed} ${spans.length()} ${day(spans[0]["start"])} ${day(spans[spans.length() - 1]["end"])}"
+)
+print("${total}")
+print(shown)

@@ -38,6 +38,58 @@ impl<'ctx> Codegen<'ctx> {
         self.read_into_stack("lin_array_get_value", arr, idx)
     }
 
+    /// The tag of element `idx` of a union-typed list, in an entry-block `TaggedVal` with no payload.
+    /// A tagged list's slot is read in place; any other list, and an index out of bounds, goes
+    /// through the runtime read.
+    pub(crate) fn array_get_tag_only(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>) -> inkwell::values::PointerValue<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let out = self.entry_alloca(i64_ty.array_type(2), "tag_tv");
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let look_bb = self.context.append_basic_block(llvm_fn, "tag_look");
+        let slot_bb = self.context.append_basic_block(llvm_fn, "tag_slot");
+        let call_bb = self.context.append_basic_block(llvm_fn, "tag_call");
+        let done_bb = self.context.append_basic_block(llvm_fn, "tag_done");
+        let arr_ptr = arr.into_pointer_value();
+        let form_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(4, false)], "tag_form_p") };
+        let form = self.builder.load(i8_ty, form_p, "tag_form").into_int_value();
+        let tagged = self.builder.int_compare(IntPredicate::EQ, form, i8_ty.const_int(0xFF, false), "tag_tagged");
+        self.builder.conditional_branch(tagged, look_bb, call_bb);
+        self.builder.position_at_end(look_bb);
+        let len_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(8, false)], "tag_len_p") };
+        let len = self.builder.load(i64_ty, len_p, "tag_len").into_int_value();
+        let inside = self.builder.int_compare(IntPredicate::ULT, idx, len, "tag_inside");
+        self.builder.conditional_branch(inside, slot_bb, call_bb);
+        self.builder.position_at_end(slot_bb);
+        let data_pp = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(24, false)], "tag_data_pp") };
+        let data = self.builder.load(ptr_ty, data_pp, "tag_data").into_pointer_value();
+        let off = self.builder.int_mul(idx, i64_ty.const_int(16, false), "tag_off");
+        let slot = unsafe { self.builder.in_bounds_gep(i8_ty, data, &[off], "tag_slot_p") };
+        let in_slot = self.builder.load(i8_ty, slot, "tag_in_slot").into_int_value();
+        let from_slot = self.builder.build_int_z_extend(in_slot, i64_ty, "tag_wide").unwrap();
+        self.builder.unconditional_branch(done_bb);
+        self.builder.position_at_end(call_bb);
+        let words_ty = self.context.struct_type(&[i64_ty.into(), i64_ty.into()], false);
+        let read = self.get_or_declare_fn("lin_array_borrow_value", words_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+        let words = self.builder.call(read, &[arr.into(), idx.into()], "tag_words").try_as_basic_value().unwrap_basic().into_struct_value();
+        let word = self.builder.extract_value(words, 0, "tag_word").into_int_value();
+        let payload = self.builder.extract_value(words, 1, "tag_payload");
+        // A value built by the read has a reference of its own.
+        let drop_fn = self.get_or_declare_fn("lin_tagged_drop_borrowed", self.context.void_type().fn_type(&[i64_ty.into(), i64_ty.into()], false));
+        self.builder.call(drop_fn, &[word.into(), payload.into()], "");
+        let from_call = self.builder.and(word, i64_ty.const_int(0xFF, false), "tag_only");
+        let call_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done_bb);
+        self.builder.position_at_end(done_bb);
+        let tag = self.builder.phi(i64_ty, "tag_phi");
+        tag.add_incoming(&[(&from_slot, slot_bb), (&from_call, call_end)]);
+        self.builder.store(out, tag.as_basic_value());
+        let payload_p = unsafe { self.builder.gep(i64_ty, out, &[i64_ty.const_int(1, false)], "tag_payload_p") };
+        self.builder.store(payload_p, i64_ty.const_zero());
+        out
+    }
+
     /// Call `reader(container, idx)`, which returns a `TaggedVal` in registers, into an entry-block slot.
     pub(crate) fn read_into_stack(&mut self, reader: &str, container: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>) -> inkwell::values::PointerValue<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
@@ -780,7 +832,18 @@ impl<'ctx> Codegen<'ctx> {
         let shape_p = at_byte(self, arr_ptr, SHAPE);
         let shape = self.builder.load(ptr_ty, shape_p, "tset_shape").into_pointer_value();
         let shapeless = self.builder.build_is_null(shape, "tset_shapeless").unwrap();
-        self.builder.conditional_branch(shapeless, store_bb, slow_bb);
+        if let Some(member_of) = self.stored_member.take() {
+            // A list declared with this union takes a record just built as one of its members as it is.
+            let declared_bb = self.context.append_basic_block(llvm_fn, "tset_declared");
+            self.builder.conditional_branch(shapeless, store_bb, declared_bb);
+            self.builder.position_at_end(declared_bb);
+            let id_p = at_byte(self, shape, std::mem::offset_of!(lin_common::shape::Shape, id) as u64);
+            let id = self.builder.load(i64_ty, id_p, "tset_shape_id").into_int_value();
+            let same = self.builder.int_compare(IntPredicate::EQ, id, i64_ty.const_int(member_of, false), "tset_same_type");
+            self.builder.conditional_branch(same, store_bb, slow_bb);
+        } else {
+            self.builder.conditional_branch(shapeless, store_bb, slow_bb);
+        }
 
         self.builder.position_at_end(store_bb);
         let (new_tag, new_payload) = if boxed {
@@ -806,6 +869,18 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(owns, release_bb, done_bb);
 
         self.builder.position_at_end(release_bb);
+        // Replacing a string with a string is released here; anything else, by its tag.
+        if matches!(val_ty, Type::Str | Type::StrLit(_)) {
+            let string_bb = self.context.append_basic_block(llvm_fn, "tset_old_str");
+            let other_bb = self.context.append_basic_block(llvm_fn, "tset_old_other");
+            let is_str = self.builder.int_compare(IntPredicate::EQ, old_byte, i8_ty.const_int(lin_common::tags::TAG_STR as u64, false), "tset_old_is_str");
+            self.builder.conditional_branch(is_str, string_bb, other_bb);
+            self.builder.position_at_end(string_bb);
+            let old_str = self.builder.build_int_to_ptr(old_payload, ptr_ty, "tset_old_ptr").unwrap();
+            self.emit_string_release_inline(old_str);
+            self.builder.unconditional_branch(done_bb);
+            self.builder.position_at_end(other_bb);
+        }
         let old = self.entry_block_alloca(i64_ty.array_type(2), "tset_old");
         self.builder.store(old, old_tag);
         let old_payload_p = at_byte(self, old, SLOT_PAYLOAD);

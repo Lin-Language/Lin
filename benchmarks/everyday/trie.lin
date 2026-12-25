@@ -1,0 +1,76 @@
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length, sort } from "std/array"
+import { split, join } from "std/string"
+import { keys } from "std/object"
+
+type Node = { "next": { String: Int32 }, "word": Boolean, "count": Int32 }
+
+val letters = "abcdefghij".split("")
+
+val word = (i: Int32): String =>
+  var n = i % 100003 * 7919 % 1000003
+  val parts: String[] = []
+  range(0, 3 + i % 6).for(k =>
+    parts.push(letters[n % 10])
+    n = (n * 7 + k + 3) % 1000003
+  )
+  return parts.join("")
+
+val node = (): Node => {
+  "next": {},
+  "word": false,
+  "count": 0
+}
+
+val insert = (trie: Node[], w: String) =>
+  var at = 0
+  w
+    .split("")
+    .for(c =>
+      trie[at]["count"] = trie[at]["count"] + 1
+      val child = trie[at]["next"][c]
+      if child == null then
+        trie.push(node())
+        trie[at]["next"][c] = trie.length() - 1
+        at = trie.length() - 1
+      else
+        at = child
+    )
+  trie[at]["word"] = true
+
+val collect = (trie: Node[], at: Int32, prefix: String, out: String[]) =>
+  if out.length() >= 5 then return null
+  if trie[at]["word"] then out.push(prefix)
+  letters.for(c =>
+    val child = trie[at]["next"][c]
+    if child != null then collect(trie, child, "${prefix}${c}", out)
+  )
+
+val complete = (trie: Node[], prefix: String): String[] =>
+  var at = 0
+  var missing = false
+  prefix
+    .split("")
+    .for(c =>
+      val child = trie[at]["next"][c]
+      if child == null then
+        missing = true
+      else if !missing then
+        at = child
+    )
+  val out: String[] = []
+  if !missing then collect(trie, at, prefix, out)
+  return out
+
+val trie = [node()]
+range(0, 80000).for(i => insert(trie, word(i)))
+var found = 0
+var checksum = 0
+range(0, 150000).for(i =>
+  val prefix = "${letters[i % 10]}${letters[(i / 10) % 10]}${letters[(i / 7) % 10]}"
+  val matches = complete(trie, prefix)
+  found = found + matches.length()
+  matches.for(m => checksum = (checksum + m.length() * (i % 100)) % 1000003)
+)
+print("${trie.length()} ${found} ${checksum}")

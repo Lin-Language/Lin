@@ -1212,6 +1212,47 @@ pub unsafe extern "C" fn lin_sort_by_difference(arr: *mut crate::array::LinArray
     1
 }
 
+fn sort_in_order<T>(items: &mut [T], descending: i32, cmp: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    if descending != 0 {
+        items.sort_unstable_by(|a, b| cmp(b, a));
+    } else {
+        items.sort_unstable_by(cmp);
+    }
+}
+
+/// Sort a `String[]` in place in natural order (byte order, as `<` compares). Equal strings cannot be
+/// told apart, so the sort need not be stable.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sort_natural_strings(arr: *mut crate::array::LinArray, descending: i32) -> i32 {
+    let items = std::slice::from_raw_parts_mut((*arr).data, (*arr).len as usize);
+    sort_in_order(items, descending, |a, b| {
+        let [a, b] = [a, b].map(|e| (*(e.payload as *const crate::string::LinString)).as_str());
+        a.as_bytes().cmp(b.as_bytes())
+    });
+    1
+}
+
+/// [`lin_sort_natural_strings`] for a flat list of integers of any width.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sort_natural_ints(arr: *mut crate::array::LinArray, descending: i32) -> i32 {
+    unsafe fn sort<T: Ord>(arr: *mut crate::array::LinArray, descending: i32) {
+        let items = std::slice::from_raw_parts_mut((*arr).data as *mut T, (*arr).len as usize);
+        sort_in_order(items, descending, T::cmp);
+    }
+    match (*arr).elem_tag {
+        TAG_INT8 => sort::<i8>(arr, descending),
+        TAG_UINT8 => sort::<u8>(arr, descending),
+        TAG_INT16 => sort::<i16>(arr, descending),
+        TAG_UINT16 => sort::<u16>(arr, descending),
+        TAG_INT32 => sort::<i32>(arr, descending),
+        TAG_UINT32 => sort::<u32>(arr, descending),
+        TAG_INT64 => sort::<i64>(arr, descending),
+        TAG_UINT64 => sort::<u64>(arr, descending),
+        _ => return 0,
+    }
+    1
+}
+
 /// [`lin_sort_by_difference`] for elements ordered by a key each: writes into `order`, a flat `Int32`
 /// list as long as `keys`, the positions in stable key order.
 #[no_mangle]
@@ -1986,7 +2027,7 @@ pub unsafe extern "C" fn lin_tagged_keys(tv: *const u8) -> *mut crate::array::Li
             (*arr).len = field_count;
             let mut i = 0usize;
             crate::sealed::record_walk_fields(named_desc, |name_bytes, _offset, _nkind, _nested| {
-                let ls = crate::string::lin_string_from_bytes(name_bytes.as_ptr(), name_bytes.len() as u32);
+                let ls = crate::string::lin_string_from_bytes(name_bytes.as_ptr(), name_bytes.len());
                 let dst = (*arr).data.add(i) as *mut TaggedVal;
                 (*dst).tag = TAG_STR;
                 (*dst).payload = ls as u64;
@@ -2402,7 +2443,7 @@ mod cache_tests {
             assert_eq!(lin_tagged_sort_cmp(nested_a, nested_b), -1);
             assert_eq!(lin_tagged_sort_cmp(nested_b, nested_a), 1);
             // Tuple keys: ["b", "a"] > ["a", "z"].
-            let s = |x: &[u8]| lin_box_str(crate::string::lin_string_from_bytes(x.as_ptr(), x.len() as u32) as *mut u8);
+            let s = |x: &[u8]| lin_box_str(crate::string::lin_string_from_bytes(x.as_ptr(), x.len()) as *mut u8);
             let ba = tagged_arr(&[s(b"b"), s(b"a")]);
             let az = tagged_arr(&[s(b"a"), s(b"z")]);
             assert_eq!(lin_tagged_sort_cmp(ba, az), 1);
@@ -2502,7 +2543,7 @@ pub unsafe extern "C-unwind" fn lin_union_set_int(tv: *const u8, idx: i64, value
                     unsafe { crate::string::lin_string_release(self.0) }
                 }
             }
-            let key = Key(crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32));
+            let key = Key(crate::string::lin_string_from_bytes(s.as_ptr(), s.len()));
             if tag == TAG_RECORD {
                 crate::sealed::lin_record_set_field(payload as *mut u8, key.0, value.0);
             } else {
@@ -2567,14 +2608,14 @@ pub unsafe extern "C-unwind" fn lin_union_get_int(tv: *const u8, idx: i64) -> *m
                 return std::ptr::null_mut();
             }
             let s = idx.to_string();
-            let key = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+            let key = crate::string::lin_string_from_bytes(s.as_ptr(), s.len());
             let r = crate::sealed::lin_record_get_field(sealed, key);
             crate::string::lin_string_release(key);
             r
         }
         TAG_SUMNODE => {
             let s = idx.to_string();
-            let key = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+            let key = crate::string::lin_string_from_bytes(s.as_ptr(), s.len());
             let r = crate::sumnode::lin_sumnode_get_field(payload as *mut u8, key);
             crate::string::lin_string_release(key);
             r
@@ -2754,7 +2795,7 @@ mod sort_order_tests {
     fn sort_cmp_is_a_total_order_over_mixed_keys() {
         unsafe {
             let long_str = |t: &str| {
-                let p = crate::string::lin_string_from_bytes(t.as_ptr(), t.len() as u32);
+                let p = crate::string::lin_string_from_bytes(t.as_ptr(), t.len());
                 alloc_tagged(TAG_STR, p as u64)
             };
             let keys: Vec<*mut u8> = vec![

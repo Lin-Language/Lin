@@ -1,4 +1,4 @@
-use crate::map::{lin_map_alloc, map_store, map_value_bytes, LinMap};
+use crate::map::{lin_map_alloc, map_store, map_value_bytes, LinMap, KEY_KIND_STRING};
 use crate::tagged::{TaggedVal, TAG_STR, TAG_MAP, TAG_INT32, alloc_tagged};
 use crate::fs::{borrow_lin_str, make_string, make_error_tagged};
 use crate::http_request::ParsedRequest;
@@ -183,6 +183,7 @@ unsafe fn read_response(resp: *const u8) -> Response {
 
     // headers nested map → Vec<(name, value)>
     let mut headers: Vec<(String, String)> = Vec::new();
+    let mut ill_typed = false;
     let htv = map_value_bytes(map, b"headers".as_ptr(), 7);
     // headers may be TAG_MAP (open) or TAG_RECORD (sealed, e.g. { String: String } typed map).
     let hmap_opt = match &htv {
@@ -194,7 +195,9 @@ unsafe fn read_response(resp: *const u8) -> Response {
         Some(htv) => response_to_map(htv),
     };
     if let Some((hmap, hmap_owned)) = hmap_opt {
-        if !(*hmap).order.is_null() {
+        if (*hmap).len > 0 && (*hmap).key_kind != KEY_KIND_STRING {
+            ill_typed = true;
+        } else if !(*hmap).order.is_null() {
             let len = (*hmap).len as usize;
             for i in 0..len {
                 let key_bits = *(*hmap).order.add(i);
@@ -219,7 +222,7 @@ unsafe fn read_response(resp: *const u8) -> Response {
     }
 
     if map_owned { crate::map::lin_map_release(map as *mut LinMap); }
-    if !(200..=999).contains(&status) || !headers.iter().all(|(name, value)| sendable_header(name, value)) {
+    if ill_typed || !(200..=999).contains(&status) || !headers.iter().all(|(name, value)| sendable_header(name, value)) {
         return failed();
     }
     Response { status, headers, body, close: false }
@@ -307,6 +310,29 @@ mod path_match_tests {
             ("/a%20b", "/a b", false),
         ] {
             assert_eq!(path_matches(pattern, path), expected, "{pattern:?} {path:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod response_tests {
+    use super::*;
+
+    #[test]
+    fn an_int_keyed_headers_map_is_a_server_error() {
+        unsafe {
+            for kind in [crate::map::KEY_KIND_INT, crate::map::KEY_KIND_NARROW, crate::map::KEY_KIND_DENSE] {
+                let headers = lin_map_alloc(4, kind);
+                crate::map::lin_map_set_int(headers, 1, &TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: 2 });
+                let response = lin_map_alloc(4, 0);
+                let key = make_string("headers");
+                map_store(response, key, &TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: headers as u64 });
+                lin_string_release(key);
+                crate::map::lin_map_release(headers);
+                let boxed = alloc_tagged(TAG_MAP, response as u64);
+                assert_eq!(read_response(boxed).status, 500);
+                crate::tagged::lin_tagged_release(boxed);
+            }
         }
     }
 }

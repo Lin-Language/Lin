@@ -17860,3 +17860,519 @@ range(0, 4).for(i => one(mkA(i), mkB(i)))
     .collect();
     assert_eq!(out, expected);
 }
+
+/// #1412: in a `Number` function a literal takes the parameter's type where a concrete function
+/// gives it that type, so the record holding it is the list's and the `push` is not made to a copy.
+#[test]
+fn test_a_literal_takes_the_number_type_expected_of_it() {
+    let program = |param: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+val f = (m: {param}, c: Boolean): Null =>
+  val xs = [{{ "a": m }}]
+  xs.push({{ "a": if c then 100 else m }})
+  xs.push({{ "a": if c then m else 7 }})
+  xs.push({{ "a": 100 }})
+  var r = {{ "a": m }}
+  r = {{ "a": if c then 100 else m }}
+  val d = {{ "k": m }}
+  val ds = [d]
+  ds.push({{ "k": 100 }})
+  print("${{xs}} ${{r}} ${{ds}}")
+val x: T = 5
+f(x, true)
+f(x, false)
+"#
+        )
+    };
+    let expected = vec![
+        r#"[{"a": 5}, {"a": 100}, {"a": 5}, {"a": 100}] {"a": 100} [{"k": 5}, {"k": 100}]"#,
+        r#"[{"a": 5}, {"a": 5}, {"a": 7}, {"a": 100}] {"a": 5} [{"k": 5}, {"k": 100}]"#,
+    ];
+    for ty in ["UInt32", "UInt64"] {
+        for param in ["Number", ty] {
+            let source = program(param).replace("val x: T", &format!("val x: {ty}"));
+            assert_eq!(run_rc_exact(&source), expected, "{param} at {ty}");
+        }
+    }
+}
+
+/// A literal that takes a `Number` parameter's type is a float at both float types, so it prints as
+/// the concrete program's does.
+#[test]
+fn test_a_literal_taking_a_float_number_type_is_a_float() {
+    let program = |param: &str, ty: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+val f = (m: {param}, c: Boolean): Null =>
+  val xs = [{{ "a": m }}]
+  xs.push({{ "a": 100 }})
+  xs[0] = {{ "a": if c then 1 else 2 }}
+  val r = {{ "a": m }}
+  r["a"] = 7
+  print("${{xs}} ${{r}}")
+val x: {ty} = 0.5
+f(x, true)
+"#
+        )
+    };
+    for ty in ["Float32", "Float64"] {
+        for param in ["Number", ty] {
+            assert_eq!(run_rc_exact(&program(param, ty)), vec![r#"[{"a": 1.0}, {"a": 100.0}] {"a": 7.0}"#], "{param} at {ty}");
+        }
+    }
+}
+
+/// A record stored into a map slot holds the slot's layout, so a write to what is read from it stays
+/// (#1413).
+#[test]
+fn test_a_write_to_a_record_read_from_a_map_is_kept_when_fields_were_omitted() {
+    let source = r##"import { print } from "std/io"
+type O = { "host": String | Null, "port": Int32 | Null }
+type M = { String: O }
+val m: M = {}
+val p = { "port": 1 }
+val q = { "host": "q" }
+m["literal"] = { "port": 1 }
+m["variable"] = p
+m["spread"] = { ...p }
+m["either"] = if p["port"] == 1 then p else q
+val key = "computed"
+val lit: M = { "entry": { "port": 1 }, "named": p, "spread": { ...p }, [key]: p }
+val nested: { String: M } = {}
+nested["a"] = {}
+nested["a"]["b"] = p
+val inner: { String: M } = { "a": { "b": p } }
+val maybe: { String: O | Null } = {}
+maybe["a"] = p
+val change = (into: M, k: String): Null =>
+  val o = into[k]
+  if o != null then o["host"] = "set"
+  print("${k} ${into[k]}")
+change(m, "literal")
+change(m, "variable")
+change(m, "spread")
+change(m, "either")
+change(lit, "entry")
+change(lit, "named")
+change(lit, "spread")
+change(lit, "computed")
+val a = nested["a"]
+if a != null then change(a, "b")
+val b = inner["a"]
+if b != null then change(b, "b")
+val o = maybe["a"]
+if o != null then
+  o["host"] = "set"
+  print("maybe ${maybe["a"]}")
+print("${p}")
+"##;
+    let want: Vec<String> = ["literal", "variable", "spread", "either", "entry", "named", "spread", "computed", "b", "b", "maybe"]
+        .iter()
+        .map(|k| format!(r#"{k} {{"host": "set", "port": 1}}"#))
+        .chain([r#"{"port": 1}"#.to_string()])
+        .collect();
+    assert_eq!(run(source), want);
+    assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), want);
+}
+
+/// A literal that leaves out a nullable field holds it as `null` in map values and union slots, as in
+/// lists and fields.
+#[test]
+fn test_an_omitted_nullable_field_is_null_in_map_and_union_slots() {
+    let source = r##"import { print } from "std/io"
+import { keys } from "std/object"
+import { toJson } from "std/json"
+import { push } from "std/array"
+type O = { "host": String | Null, "port": Int32 | Null }
+val set: { String: O } = {}
+set["a"] = { "port": 1 }
+val lit: { String: O } = { "a": { "port": 1 } }
+val union: O | String = { "port": 1 }
+val unions: { String: O | String } = { "a": { "port": 1 } }
+val items: (O | String)[] = []
+items.push({ "port": 1 })
+val full: { String: O } = { "a": { "host": null, "port": 1 } }
+print("${set} ${toJson(set)}")
+print("${lit} ${toJson(lit)}")
+print("${union} ${toJson(union)}")
+print("${unions}")
+print("${items}")
+print("${set == full} ${lit == full}")
+val a = set["a"]
+if a != null then print("${a.keys()} ${a has { "host" }}")
+"##;
+    let record = r#"{"host": null, "port": 1}"#;
+    let json = r#"{"host":null,"port":1}"#;
+    assert_eq!(
+        run(source),
+        vec![
+            format!(r#"{{"a": {record}}} {{"a":{json}}}"#),
+            format!(r#"{{"a": {record}}} {{"a":{json}}}"#),
+            format!("{record} {json}"),
+            format!(r#"{{"a": {record}}}"#),
+            format!("[{record}]"),
+            "true true".to_string(),
+            r#"["host", "port"] true"#.to_string(),
+        ]
+    );
+}
+
+/// A record list built by a callback in a `Number` body is the list that `push` then writes to.
+#[test]
+fn test_a_push_into_a_list_a_callback_made_under_number_is_kept() {
+    for ty in ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64"] {
+        let program = format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push, length, sortBy }} from "std/array"
+import {{ map, filter, flatMap, reduce, concat }} from "std/iter"
+val mk = <T, U>(x: T, g: (T) => U): U[] => [g(x)]
+val f = (xs: Number[]): Null =>
+  val mapped = xs.map(x => {{ "v": x }})
+  mapped.push({{ "v": xs[0] }})
+  val made = mk(xs[0], x => {{ "v": x }})
+  made.push({{ "v": xs[0] }})
+  val nested = xs.map(x => [x].map(y => {{ "v": y }}))
+  nested[0].push({{ "v": xs[0] }})
+  val flat = xs.flatMap(x => [{{ "v": x }}])
+  flat.push({{ "v": xs[0] }})
+  val kept = mapped.filter(r => r["v"] == xs[0])
+  kept.push({{ "v": xs[0] }})
+  val sorted = mapped.sortBy(r => r["v"])
+  sorted.push({{ "v": xs[0] }})
+  print("${{mapped.length()}} ${{made.length()}} ${{nested[0].length()}} ${{flat.length()}} ${{kept.length()}} ${{sorted.length()}}")
+val a: {ty} = 5
+f([a, a])
+"#
+        );
+        assert_eq!(run_rc_exact(&program), vec!["3 2 2 3 4 4"], "{ty}");
+    }
+}
+
+/// A field held in a tagged slot (a union, a `Decimal`) is passed by the slot's address only to a
+/// callee that cannot write the heap; whatever could leave that address stale takes a copy.
+#[test]
+fn test_a_field_passed_from_its_slot_survives_whatever_overwrites_it() {
+    let out = run_rc_strict(
+        r##"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { fromInt, add, mul, lt, toString } from "std/decimal"
+import { async, await } from "std/async"
+
+type R = { "d": Decimal, "u": String | Int32, "xs": String | Int32[] }
+
+val make = (n: Int32): R => { "d": fromInt(n), "u": "u${n}", "xs": [n, n + 1] }
+val churn = (): Int32 =>
+  val junk = range(0, 20).map(i => fromInt(i))
+  return junk.length()
+
+// overwrites the field it is given the record of, then allocates
+val bump = (r: R): Int32 =>
+  r["d"] = r["d"].add(fromInt(100))
+  r["u"] = "changed${churn()}"
+  return 1
+
+val both = (d: Decimal, u: String | Int32, n: Int32): String =>
+  val c = churn()
+  return "${toString(d)} ${u} ${n + c}"
+
+val giveD = (d: Decimal): Decimal => d
+val giveU = (u: String | Int32): String | Int32 => u
+val part = (xs: String | Int32[]): Int32[] =>
+  if xs is String then return []
+  else return xs
+val store = (d: Decimal, u: String | Int32, ds: Decimal[], us: (String | Int32)[]): Null =>
+  ds.push(d)
+  us.push(u)
+val capture = (d: Decimal, u: String | Int32): (() => String) =>
+  return () => "${toString(d)}/${u}"
+val passOn = (d: Decimal, u: String | Int32): String => both(d, u, 0)
+val dflt = (d: Decimal, u: String | Int32, extra: Decimal = fromInt(7)): String => "${toString(d.add(extra))} ${u}"
+val spin = (r: R, d: Decimal, n: Int32): Decimal =>
+  if n == 0 then return d
+  else
+    val kept = r["d"]
+    r["d"] = r["d"].add(fromInt(1))
+    return spin(r, kept.add(d), n - 1)
+val after = (d: Decimal, g: () => Null): String =>
+  g()
+  return toString(d)
+
+val r = make(1)
+// a later argument overwrites the field
+print(both(r["d"], r["u"], bump(r)))
+print("${toString(r["d"])} ${r["u"]}")
+// returned, then the field is overwritten
+val d1 = giveD(r["d"])
+val u1 = giveU(r["u"])
+val p1 = part(r["xs"])
+r["d"] = fromInt(50)
+r["u"] = "other"
+r["xs"] = "none"
+val c1 = churn()
+print("${toString(d1)} ${u1} ${p1} ${c1}")
+// stored
+val ds: Decimal[] = []
+val us: (String | Int32)[] = []
+store(r["d"], r["u"], ds, us)
+r["d"] = fromInt(60)
+r["u"] = 9
+val c2 = churn()
+print("${toString(ds[0])} ${us[0]} ${c2}")
+// captured
+val held = capture(r["d"], r["u"])
+r["d"] = fromInt(70)
+r["u"] = "later"
+val c3 = churn()
+print("${held()} ${c3}")
+print(passOn(r["d"], r["u"]))
+print(dflt(r["d"], r["u"]))
+print(toString(spin(r, fromInt(0), 5)))
+// overwritten while the callee runs
+print(after(r["d"], () =>
+  r["d"] = fromInt(1000)
+  val c = churn()
+))
+// the record held only by a temporary
+print(both(make(3)["d"], make(4)["u"], 0))
+print("${make(5)["d"].lt(fromInt(9))} ${toString(make(6)["d"].mul(make(7)["d"]))}")
+// reads only, in a loop
+val rs = range(0, 100).map(i => make(i))
+var total = fromInt(0)
+rs.for(x =>
+  total = total.add(x["d"])
+  if x["d"].lt(fromInt(3)) then print("small ${toString(x["d"])} ${x["u"]}")
+)
+print(toString(total))
+// async
+val w = await(async(() => toString(make(8)["d"].add(fromInt(1)))))
+match w
+  is Error => print("err")
+  else => print(w)
+"##,
+    );
+    assert_eq!(
+        out,
+        [
+            "1 u1 21",
+            "101 changed20",
+            "101 changed20 [1, 2] 20",
+            "50 other 20",
+            "60/9 20",
+            "70 later 20",
+            "77 later",
+            "360",
+            "75",
+            "3 u4 20",
+            "true 42",
+            "small 0 u0",
+            "small 1 u1",
+            "small 2 u2",
+            "4950",
+            "9",
+        ]
+    );
+}
+
+#[test]
+fn test_a_decimal_field_is_copied_only_for_a_callee_that_may_write() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { fromInt, add, lt, toString } from "std/decimal"
+
+type Account = { "balance": Decimal }
+
+val below = (a: Account, d: Decimal): Boolean => a["balance"].lt(d)
+val withDraw = (a: Account, d: Decimal): Null =>
+  a["balance"] = d
+val both = (a: Account, b: Decimal, n: Null): String => toString(b)
+val overwritten = (a: Account, d: Decimal): String => both(a, a["balance"], withDraw(a, d))
+
+val a: Account = { "balance": fromInt(1) }
+print("${below(a, fromInt(2))} ${overwritten(a, fromInt(3))}")
+"#,
+    );
+    let body = |name: &str| {
+        let from = ir
+            .match_indices("\ndefine ")
+            .map(|(at, _)| at + 1)
+            .find(|at| ir[*at..].lines().next().unwrap().contains(&format!("@{name}(")))
+            .unwrap_or_else(|| panic!("no function {name}"));
+        &ir[from..from + ir[from..].find("\n}").unwrap()]
+    };
+    assert!(!body("below").contains("lin_tagged_clone"), "{}", body("below"));
+    assert!(body("overwritten").contains("lin_tagged_clone"), "{}", body("overwritten"));
+}
+
+/// A record that went through a union and is narrowed to a map type is a copy there, whatever the other
+/// members of the union are, so a write through the map faults instead of being lost.
+#[test]
+fn test_a_write_through_a_map_view_of_a_record_from_a_union_faults() {
+    let prelude = r##"import { print } from "std/io"
+type R = { "n": Int32 }
+val r: R = { "n": 1 }
+"##;
+    let write = |a: &str| format!("if {a} is {{ String: AnyVal }} then\n  val m: {{ String: AnyVal }} = {a}\n  m[\"n\"] = 2\n");
+    let cases = [
+        ("one", format!("val t: R | String = r\nval a: AnyVal = t\n{}", write("a"))),
+        ("two", format!("val u: R | String = r\nval t: R | String | Boolean = u\nval a: AnyVal = t\n{}", write("a"))),
+        ("record_member", format!("type Q = {{ \"q\": String }}\nval t: R | Q = r\nval a: AnyVal = t\n{}", write("a"))),
+        ("in_list", format!("val l: (R | Int32)[] = [r]\nval a: AnyVal = l[0]\n{}", write("a"))),
+        ("in_map", format!("val h: {{ String: R | String }} = {{ \"k\": r }}\nval a: AnyVal = h[\"k\"]\n{}", write("a"))),
+        ("in_field", format!("type B = {{ \"in\": R | String }}\nval b: B = {{ \"in\": r }}\nval a: AnyVal = b[\"in\"]\n{}", write("a"))),
+        (
+            "returned",
+            "val view = (a: AnyVal): { String: AnyVal } | Null =>\n  if a is { String: AnyVal } then\n    return a\n  return null\nval t: R | String = r\nval m = view(t)\nif m != null then\n  m[\"n\"] = 2\n".to_string(),
+        ),
+        (
+            "generic",
+            "val put = <V>(m: { String: V }, v: V): Null => m[\"n\"] = v\nval t: R | String = r\nval a: AnyVal = t\nif a is { String: Int32 } then\n  put(a, 2)\n".to_string(),
+        ),
+    ];
+    for (name, body) in cases {
+        let err = run_expect_err(&format!("{prelude}{body}print(r)\n"));
+        assert!(err.contains("a write to it would be lost"), "{name}: {err}");
+    }
+    let thread = r##"import { async, await } from "std/async"
+import { print } from "std/io"
+type R = { "n": Int32 }
+val job = async(() =>
+  val r: R = { "n": 1 }
+  val t: R | String = r
+  val a: AnyVal = t
+  if a is { String: AnyVal } then
+    val m: { String: AnyVal } = a
+    m["n"] = 2
+  return r["n"]
+)
+print(await(job))
+"##;
+    let out = run(thread).join("\n");
+    assert!(out.contains("a write to it would be lost"), "{out}");
+}
+
+#[test]
+fn test_a_map_view_of_a_record_from_a_union_made_in_another_module_faults() {
+    let lib = r##"type R = { "n": Int32 }
+export val write = (n: Int32): Int32 =>
+  val r: R = { "n": n }
+  val t: R | String = r
+  val a: AnyVal = t
+  if a is { String: AnyVal } then
+    val m: { String: AnyVal } = a
+    m["n"] = 2
+  return r["n"]
+"##;
+    let proj = TempProject::new("map_view_union", &[("lib.lin", lib)]);
+    let main = format!(
+        "import {{ print }} from \"std/io\"\nimport {{ write }} from \"{}\"\nprint(write(1))\n",
+        proj.path("lib")
+    );
+    let err = run_expect_err(&main);
+    assert!(err.contains("a write to it would be lost"), "{err}");
+}
+
+/// A map held in a union beside a record is the map itself: writes through it arrive and it stays live.
+#[test]
+fn test_a_map_from_a_union_stays_writable_and_live() {
+    let source = r##"import { print } from "std/io"
+type R = { "n": Int32 }
+val r: R = { "n": 1 }
+val h: { String: AnyVal } = { "n": 1 }
+val u: R | { String: AnyVal } = h
+val t: R | { String: AnyVal } | String = u
+val a: AnyVal = t
+if a is { String: AnyVal } then
+  val m: { String: AnyVal } = a
+  h["n"] = 7
+  print(m["n"])
+  m["k"] = 3
+val l: (R | { String: AnyVal })[] = [h, r]
+val set = (m: { String: AnyVal }): Null => m["n"] = 8
+val first: AnyVal = l[0]
+if first is { String: AnyVal } then
+  set(first)
+print(h)
+val second: AnyVal = l[1]
+if second is { String: AnyVal } then
+  val copy: { String: AnyVal } = { ...second }
+  copy["n"] = 9
+  print("${copy["n"]} ${r["n"]}")
+"##;
+    assert_eq!(run(source), ["7", r#"{"n": 8, "k": 3}"#, "9 1"]);
+}
+
+/// A record written out as a member of a union list's element type is stored as it is into a list
+/// declared with that union. A wider record, or a value through a type parameter, is still checked or
+/// converted by the runtime.
+#[test]
+fn test_a_record_just_built_is_stored_into_a_union_list_as_it_is() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+type C = { "a": Int32, "b": String }
+type T = { "x": Int32, "y": Int32 }
+type W = { "a": Int32, "b": String, "z": Int32 }
+type U = C | T | Null
+val literal = (row: U[], i: Int32): Null =>
+  row[i] = { "a": i, "b": "s${i}" }
+  row[i + 1] = { "x": i, "y": 2 }
+val wider = (row: U[], w: W): Null =>
+  row[0] = w
+val generic = <V>(row: V[], v: V): Null =>
+  row[2] = v
+val seen = (row: U[]): AnyVal => row
+val rows: U[] = [null, null, null]
+val view = seen(rows)
+literal(rows, 0)
+literal(rows, 1)
+print(toString(view))
+wider(rows, { "a": 7, "b": "w", "z": 9 })
+generic(rows, { "x": 5, "y": 6 })
+print(toString(view))
+print(toString(range(0, 3).map(i => rows[i] is C)))
+val others: U[] = [null, null, null]
+literal(others, 1)
+print(toString(others))
+literal(rows, 2)
+"#;
+    let ir = build_ir(program);
+    assert!(ir.contains("tset_same_type"), "the store took the runtime check");
+    let out = run_failing_binary_stdout(program);
+    let expected = r#"[{"a": 0, "b": "s0"}, {"a": 1, "b": "s1"}, {"x": 1, "y": 2}]
+[{"a": 7, "b": "w", "z": 9}, {"a": 1, "b": "s1"}, {"x": 5, "y": 6}]
+[true, true, false]
+[null, {"a": 1, "b": "s1"}, {"x": 1, "y": 2}]
+"#;
+    assert_eq!(out, expected);
+    assert!(run_failing_binary(program).contains("array index 3 out of bounds (len 3)"));
+}
+
+/// An inline record parameter whose fields are declared as unions of literals takes the caller's
+/// record itself, so a write through it is seen by the caller.
+#[test]
+fn test_a_write_through_an_inline_param_with_a_literal_union_field_reaches_the_caller() {
+    let source = r##"import { print } from "std/io"
+type Q = { "a": Int32 } | { "b": String }
+type P = { "u": 1 | 2, "s": Q | Null }
+type N = { "u": 1 | 2 }
+val set = (r: { "u": 1 | 2, "s": Q | Null }): Null => r["u"] = 2
+val bump = (r: { "u": 1 | 2 }): Null => r["u"] = 2
+val h: P[] = [{ "u": 1, "s": null }]
+val g = h[0]
+set(g)
+print(g)
+val n: N = { "u": 1 }
+bump(n)
+print(n)
+"##;
+    assert_eq!(run(source), [r#"{"u": 2, "s": null}"#, r#"{"u": 2}"#]);
+}

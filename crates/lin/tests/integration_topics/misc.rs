@@ -4206,3 +4206,75 @@ fn test_a_missing_foreign_symbol_is_reported_as_the_system_linker_reports_it() {
     assert_eq!(report("auto"), system);
     let _ = fs::remove_dir_all(dir);
 }
+
+/// The check in front of a module value is small enough to inline with the function around it: the
+/// initialiser itself stays in a function of its own.
+#[test]
+fn test_a_module_value_initialiser_is_kept_out_of_its_readers() {
+    let dir = scratch("once_guard_ir");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("b.lin"),
+        r#"val SHIFT: Int32 = 1 << 4
+export val scaled = (xs: Int32[], i: Int32): Int32 => (xs[i] + SHIFT) >> 2
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.lin"),
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, reduce } from "std/iter"
+import { scaled } from "./b"
+val xs = range(0, 100).map(i => i)
+print(toString(range(0, 100).reduce(0, (t, i) => t + scaled(xs, i))))
+"#,
+    )
+    .unwrap();
+    let bin = dir.join("m.out");
+    let built = lin_cmd()
+        .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env_remove("LIN_SANITIZE")
+        .env_remove("LIN_NO_OPT")
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1600\n");
+    let ir = fs::read_to_string(dir.join("m.out.ll")).unwrap();
+    let mut function = "";
+    for line in ir.lines() {
+        if line.starts_with("define") {
+            function = line;
+        }
+        assert!(!line.contains("call i32 @lin_entry_begin") || function.contains("__once"), "initialiser inlined into {function}");
+        assert!(!(line.contains("call ") && line.contains("_scaled(")), "not inlined: {line}");
+    }
+}
+
+/// `lin` turns huge pages off for its own allocator (`src/alloc.rs`); what it runs must not inherit that.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_program_run_by_lin_keeps_the_huge_page_setting() {
+    let own = |status: &str| status.lines().find(|l| l.starts_with("THP_enabled")).map(str::to_string);
+    let Some(expected) = own(&std::fs::read_to_string("/proc/self/status").unwrap()) else {
+        return;
+    };
+    let source = r#"import { print } from "std/io"
+import { readFile } from "std/fs"
+import { split, startsWith } from "std/string"
+import { filter, for } from "std/iter"
+val status = readFile("/proc/self/status")
+if status is Error then
+  print(status["message"])
+else
+  status.split("\n").filter(l => l.startsWith("THP_enabled")).for(l => print(l))
+"#;
+    let dir = std::env::temp_dir().join(format!("lin_huge_page_setting_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.lin"), source).unwrap();
+    let out = lin_cmd().current_dir(&dir).args(["run", "main.lin"]).output().expect("run lin");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "{}", String::from_utf8_lossy(&out.stderr));
+}

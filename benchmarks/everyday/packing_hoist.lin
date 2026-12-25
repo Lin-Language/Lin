@@ -1,0 +1,45 @@
+import { print } from "std/io"
+import { range, for, map, reduce, find } from "std/iter"
+import { length, push, sort, findIndex, arrayAllocateFilled } from "std/array"
+
+type Parcel = { "id": Int32, "weight": Int32, "value": Int32 }
+type Bin = { "free": Int32, "items": Int32[] }
+
+val parcel = (i: Int32): Parcel => {
+  "id": i,
+  "weight": 5 + (i * 7919) % 196,
+  "value": 1 + (i * 104729) % 997
+}
+
+val pack = (parcels: Parcel[], capacity: Int32): Bin[] =>
+  val bins: Bin[] = []
+  parcels
+    .sort((a, b) => b["weight"] - a["weight"])
+    .for(p =>
+      val at = bins.findIndex(b => b["free"] >= p["weight"])
+      if at < 0 then
+        bins.push({ "free": capacity - p["weight"], "items": [p["id"]] })
+      else
+        bins[at]["free"] = bins[at]["free"] - p["weight"]
+        bins[at]["items"].push(p["id"])
+    )
+  return bins
+
+val knapsack = (parcels: Parcel[], capacity: Int32): Int32 =>
+  val best: Int32[] = arrayAllocateFilled(capacity + 1, 0)
+  parcels.for(p =>
+    val w = p["weight"]
+    val value = p["value"]
+    range(capacity, w - 1, -1).for(c =>
+      val with = best[c - w] + value
+      if with > best[c] then best[c] = with
+    )
+  )
+  return best[capacity]
+
+val parcels = range(0, 16000).map(i => parcel(i))
+val bins = pack(parcels, 1000)
+val waste = bins.reduce(0, (t, b) => t + b["free"])
+val biggest = bins.reduce(0, (m, b) => if b["items"].length() > m then b["items"].length() else m)
+print("bins ${bins.length()} waste ${waste} most ${biggest}")
+print("best ${knapsack(parcels, 30000)}")

@@ -700,8 +700,14 @@ A module is type-checked in its own scope; its imports are resolved first and se
 `ModuleSignature`s (exported names, types, overloads, declarations). Checked modules are cached in `.lin-cache` by
 source hash, import signatures and compiler fingerprint. Import cycles are checked together as a strongly connected
 component with a seed-then-recheck pass (`check_scc`); peer type aliases are seeded in a second sweep so value
-signatures carry the right representations. Cycle members are never loaded from the `.typed` cache (their types
-depend on their peers), but their `.sig` is still written for dependents outside the cycle.
+signatures carry the right representations. A member's types depend on its peers, so a cycle is cached as one
+entry (`scc_cache_key`): every member's source in check order, and the signature of everything outside the cycle
+that any member imports, directly or not.
+
+All of this is `lin-check`'s `modules`, which `lin check`, `lin build` and the language server share. The compiler
+stops at the first module that fails and keeps checked modules in `.lin-cache`; the server (`OnError::Skip`) leaves a
+failing module out, keeps them in memory, and keeps the whole result of a document's imports until a file of it
+changes.
 
 ### Runtime archive
 

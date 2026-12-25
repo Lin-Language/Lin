@@ -399,3 +399,53 @@ val v = parse(s).unwrapOr(null)                    // Int32 | Error -> Int32 | N
 - **`x`** — a `T | Error`, `T | Null` or `T | Error | Null` value.
 - **`default`** — the fallback returned for the `Error`/`Null` arms; pins `D`.
 - **Returns** the success value, or `default`, typed `T | D` (just `T` when the default is a `T`).
+
+#### `shallowClone`
+
+```lin
+val shallowClone = <T>(value: T): T
+```
+
+A shallow copy is `[...x]` or `{ ...x }`; a deep copy is the copy a value gets when it crosses to
+another thread, made also of frozen values.
+
+Return a new record, map or list holding the same values as `value`, the same as spreading it.
+Changing the copy does not change `value`; a nested list, map or record is shared by both.
+- **`value`** — a record, map or list; a number, flag or string is returned as it is.
+- **Returns** a value of the type of `value`, with keys and elements in the same order.
+
+**Example:**
+
+```lin
+{ "name": "a", "tags": ["t"] }.shallowClone()["name"]   // "a"
+```
+
+**Example:**
+
+```lin
+[1, 2, 3].shallowClone()   // [1, 2, 3]
+```
+
+#### `deepClone`
+
+```lin
+val deepClone = <T>(value: T): T
+```
+
+Return a copy of `value` that shares nothing that can change with it, at any depth. A list, map or
+record reached twice within `value` becomes two copies. A `Shared` handle stays the same handle.
+The copy of a `frozen` value can be changed. A value that contains itself stops the program.
+- **`value`** — any value whose type holds no function, iterator, stream or promise.
+- **Returns** a value of the type of `value`.
+
+**Example:**
+
+```lin
+[[1], [2]].deepClone()   // [[1], [2]]
+```
+
+**Example:**
+
+```lin
+{ "a": [1, 2] }.deepClone()["a"]   // [1, 2]
+```

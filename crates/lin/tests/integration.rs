@@ -357,6 +357,8 @@ fn run_with_args(source: &str, prog_args: &[&str]) -> String {
     String::from_utf8_lossy(&run_out.stdout).trim().to_string()
 }
 
+#[path = "integration_topics/clone.rs"]
+mod clone;
 #[path = "integration_topics/iterators.rs"]
 mod iterators;
 #[path = "integration_topics/sums.rs"]
@@ -389,6 +391,8 @@ mod anyval_reads;
 mod anyval_functions;
 #[path = "integration_topics/build_cache.rs"]
 mod build_cache;
+#[path = "integration_topics/cycle_cache.rs"]
+mod cycle_cache;
 #[path = "integration_topics/assignment_values.rs"]
 mod assignment_values;
 #[path = "integration_topics/arrays.rs"]

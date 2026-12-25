@@ -1,5 +1,4 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLOAT64, TAG_STR, TAG_FLOAT32, TAG_ARRAY, TAG_MAP};
@@ -430,7 +429,7 @@ pub(crate) unsafe fn intern_csv_field_in(table: &mut CsvInternTable, bytes: &[u8
         }
         table.misses = table.misses.wrapping_add(1);
         if table.is_full() {
-            return lin_string_from_bytes(bytes.as_ptr(), key.len);
+            return lin_string_from_bytes(bytes.as_ptr(), key.len as usize);
         }
         let ptr = immortal_csv_field(bytes);
         table.short.insert(key, ptr);
@@ -441,7 +440,7 @@ pub(crate) unsafe fn intern_csv_field_in(table: &mut CsvInternTable, bytes: &[u8
         }
         table.misses = table.misses.wrapping_add(1);
         if table.is_full() {
-            return lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            return lin_string_from_bytes(bytes.as_ptr(), bytes.len());
         }
         let ptr = immortal_csv_field(bytes);
         table.long.insert(bytes.to_vec().into_boxed_slice(), ptr);
@@ -450,7 +449,7 @@ pub(crate) unsafe fn intern_csv_field_in(table: &mut CsvInternTable, bytes: &[u8
 }
 
 unsafe fn immortal_csv_field(bytes: &[u8]) -> *mut LinString {
-    let ptr = lin_string_alloc(bytes.len() as u32);
+    let ptr = lin_string_alloc(bytes.len());
     (*ptr).refcount = IMMORTAL_RC;
     std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*ptr).data.as_mut_ptr(), bytes.len());
     LinString::store_hash(ptr, string_hash_word(bytes));
@@ -842,8 +841,46 @@ pub(crate) const HEADER_SIZE: usize = std::mem::size_of::<LinString>();
 /// Alignment requirement for LinString allocations (u64 in header = 8 bytes).
 const HEADER_ALIGN: usize = std::mem::align_of::<u64>();
 
+/// The message of every `String` which would be longer than its header's `u32` can say.
+pub(crate) const TOO_LONG: &str = "string overflow: combined length exceeds 4 GB";
+
+/// `len` bytes as a `String`'s length, `None` past the limit.
+#[inline]
+pub(crate) fn string_len(len: usize) -> Option<u32> {
+    u32::try_from(len).ok()
+}
+
+/// [`string_len`], faulting past the limit: for a string a program can ask to be that long, so that
+/// one inside an async boundary becomes an `Error`.
+#[inline]
+pub(crate) fn checked_len(len: usize) -> u32 {
+    string_len(len).unwrap_or_else(|| crate::fault::runtime_fault(TOO_LONG))
+}
+
+/// A new string holding `bytes`, faulting past the limit.
+#[inline]
+pub(crate) unsafe fn string_of(bytes: &[u8]) -> *mut LinString {
+    checked_len(bytes.len());
+    lin_string_from_bytes(bytes.as_ptr(), bytes.len())
+}
+
+/// The allocators' own guard, so that no length is ever cut short. It ends the process rather than
+/// unwinds: most of what allocates cannot unwind.
+#[inline]
+fn alloc_len(len: usize) -> u32 {
+    string_len(len).unwrap_or_else(|| too_long_to_allocate())
+}
+
+#[cold]
+#[inline(never)]
+fn too_long_to_allocate() -> ! {
+    eprintln!("{TOO_LONG}");
+    std::process::exit(1)
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_alloc(len: u32) -> *mut LinString {
+pub unsafe extern "C" fn lin_string_alloc(len: usize) -> *mut LinString {
+    let len = alloc_len(len);
     let layout = Layout::from_size_align_unchecked(HEADER_SIZE + len as usize, HEADER_ALIGN);
     let ptr = crate::alloc_object_zeroed(layout) as *mut LinString;
     (*ptr).refcount = 1;
@@ -853,7 +890,8 @@ pub unsafe extern "C" fn lin_string_alloc(len: u32) -> *mut LinString {
 
 /// Allocate a string whose payload the caller overwrites completely before it is observed.
 #[inline]
-unsafe fn string_alloc_uninit(len: u32) -> *mut LinString {
+unsafe fn string_alloc_uninit(len: usize) -> *mut LinString {
+    let len = alloc_len(len);
     let layout = Layout::from_size_align_unchecked(HEADER_SIZE + len as usize, HEADER_ALIGN);
     let ptr = crate::alloc_object(layout) as *mut LinString;
     if ptr.is_null() {
@@ -879,6 +917,12 @@ pub unsafe extern "C" fn lin_string_free(s: *mut LinString) {
 /// Decrement refcount and free if zero.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_release(s: *mut LinString) {
+    release_string(s)
+}
+
+/// [`lin_string_release`], inline for a loop over many strings.
+#[inline(always)]
+pub(crate) unsafe fn release_string(s: *mut LinString) {
     if s.is_null() {
         return;
     }
@@ -894,10 +938,10 @@ pub unsafe extern "C" fn lin_string_release(s: *mut LinString) {
 
 /// Create a LinString from a raw byte pointer + length. Copies the bytes.
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_from_bytes(data: *const u8, len: u32) -> *mut LinString {
+pub unsafe extern "C" fn lin_string_from_bytes(data: *const u8, len: usize) -> *mut LinString {
     let ptr = string_alloc_uninit(len);
     if len > 0 {
-        std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len as usize);
+        std::ptr::copy_nonoverlapping(data, (*ptr).data.as_mut_ptr(), len);
     }
     ptr
 }
@@ -909,7 +953,7 @@ pub unsafe extern "C-unwind" fn lin_string_concat(a: *const LinString, b: *const
     let new_len = a_len.checked_add(b_len).unwrap_or_else(|| {
         crate::fault::runtime_fault("string concatenation overflow: combined length exceeds 4 GB")
     });
-    let ptr = lin_string_alloc(new_len);
+    let ptr = lin_string_alloc(new_len as usize);
     let dst = (*ptr).data.as_mut_ptr();
     std::ptr::copy_nonoverlapping((*a).data.as_ptr(), dst, a_len as usize);
     std::ptr::copy_nonoverlapping((*b).data.as_ptr(), dst.add(a_len as usize), b_len as usize);
@@ -924,7 +968,7 @@ pub unsafe extern "C-unwind" fn lin_string_build_n(parts: *const *const LinStrin
     let total_len: u32 = parts.iter().try_fold(0u32, |acc, &s| acc.checked_add((*s).len)).unwrap_or_else(|| {
         crate::fault::runtime_fault("string build_n overflow: combined length exceeds 4 GB")
     });
-    let ptr = string_alloc_uninit(total_len);
+    let ptr = string_alloc_uninit(total_len as usize);
     let mut dst = (*ptr).data.as_mut_ptr();
     for &s in parts {
         let len = (*s).len as usize;
@@ -1064,10 +1108,20 @@ pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *
         let total_len = u32::try_from(total).unwrap_or_else(|_| {
             crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
         });
-        let ptr = string_alloc_uninit(total_len);
+        let ptr = string_alloc_uninit(total_len as usize);
         write_parts((*ptr).data.as_mut_ptr(), kinds, vals, slots, 0, n);
         ptr
     })
+}
+
+/// The string generated code writes an interpolation's parts into: `len` bytes, all to be written
+/// before it is observed. `len` is the sum of the parts' lengths, which may not fit a string.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_string_alloc_parts(len: u64) -> *mut LinString {
+    let len = u32::try_from(len).unwrap_or_else(|_| {
+        crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
+    });
+    string_alloc_uninit(len as usize)
 }
 
 /// Whether a string's allocation is at least the size class of its length, which generated code
@@ -1285,7 +1339,7 @@ unsafe fn byte_slice_alloc(s: *const LinString, start: usize, end: usize) -> *mu
         }
     }
     // Every payload byte is overwritten below.
-    let ptr = string_alloc_uninit(slice_len as u32);
+    let ptr = string_alloc_uninit(slice_len);
     if slice_len > 0 {
         std::ptr::copy_nonoverlapping(
             (*s).data.as_ptr().add(start),
@@ -1383,7 +1437,7 @@ pub unsafe extern "C" fn lin_string_slice(
     if ascii {
         return byte_slice_alloc(s, b0, b1);
     }
-    lin_string_from_bytes((*s).data.as_ptr().add(b0), (b1 - b0) as u32)
+    lin_string_from_bytes((*s).data.as_ptr().add(b0), b1 - b0)
 }
 
 /// Substring by UTF-8 BYTE offsets (negative offsets count from the byte end). For byte-oriented
@@ -1436,7 +1490,7 @@ pub unsafe extern "C-unwind" fn lin_string_char_at(s: *const LinString, index: i
     if let Some(c) = cursor_step(s, index) {
         let mut buf = [0u8; 4];
         let encoded = c.encode_utf8(&mut buf);
-        return lin_string_from_bytes(encoded.as_ptr(), encoded.len() as u32);
+        return lin_string_from_bytes(encoded.as_ptr(), encoded.len());
     }
     // ASCII fast path: codepoint index == byte index when the prefix through `index` is ASCII
     // (a SIMD-width `is_ascii` scan instead of a per-codepoint `chars().nth` walk).
@@ -1449,7 +1503,7 @@ pub unsafe extern "C-unwind" fn lin_string_char_at(s: *const LinString, index: i
             Some(c) => {
                 let mut buf = [0u8; 4];
                 let encoded = c.encode_utf8(&mut buf);
-                lin_string_from_bytes(encoded.as_ptr(), encoded.len() as u32)
+                lin_string_from_bytes(encoded.as_ptr(), encoded.len())
             }
         };
     }
@@ -1461,7 +1515,7 @@ pub unsafe extern "C-unwind" fn lin_string_char_at(s: *const LinString, index: i
         Some(c) => {
             let mut buf = [0u8; 4];
             let encoded = c.encode_utf8(&mut buf);
-            lin_string_from_bytes(encoded.as_ptr(), encoded.len() as u32)
+            lin_string_from_bytes(encoded.as_ptr(), encoded.len())
         }
     }
 }
@@ -1530,7 +1584,7 @@ pub unsafe extern "C" fn lin_string_from_char_code(code: i32) -> *mut LinString 
         Some(c) => {
             let mut buf = [0u8; 4];
             let s = c.encode_utf8(&mut buf);
-            lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+            lin_string_from_bytes(s.as_ptr(), s.len())
         }
     }
 }
@@ -1595,7 +1649,7 @@ fn int_str_cache() -> &'static IntStrCache {
             let s = n.to_string();
             // SAFETY: lin_string_alloc returns a fresh, owned LinString of the right size.
             unsafe {
-                let ptr = lin_string_alloc(s.len() as u32);
+                let ptr = lin_string_alloc(s.len());
                 (*ptr).refcount = IMMORTAL_RC;
                 if !s.is_empty() {
                     std::ptr::copy_nonoverlapping(s.as_ptr(), (*ptr).data.as_mut_ptr(), s.len());
@@ -1654,7 +1708,7 @@ pub(crate) unsafe fn text_string(bytes: &[u8]) -> *mut LinString {
     match *bytes {
         [] => ASCII_STR_CACHE.get_or_init(|| immortal_scope(build_ascii_str_cache)).1,
         [byte] if byte < 128 => ascii_char_str(byte),
-        _ => lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32),
+        _ => lin_string_from_bytes(bytes.as_ptr(), bytes.len()),
     }
 }
 
@@ -1672,7 +1726,7 @@ pub extern "C" fn lin_int_format(n: i64) -> *mut LinString {
     let len = dec_len_i64(n);
     // SAFETY: `write_i64_at` fills all `len` bytes of the fresh string.
     unsafe {
-        let s = string_alloc_uninit(len as u32);
+        let s = string_alloc_uninit(len);
         write_i64_at((*s).data.as_mut_ptr(), len, n);
         s
     }
@@ -1683,7 +1737,7 @@ pub extern "C" fn lin_uint_to_string(n: u64) -> *mut LinString {
     let len = dec_len_u64(n);
     // SAFETY: `write_u64_at` fills all `len` bytes of the fresh string.
     unsafe {
-        let s = string_alloc_uninit(len as u32);
+        let s = string_alloc_uninit(len);
         write_u64_at((*s).data.as_mut_ptr(), len, n);
         s
     }
@@ -1844,13 +1898,13 @@ pub extern "C" fn lin_float_to_string(f: f64) -> *mut LinString {
     let mut buf = StackBuf::new();
     fmt_f64_into(&mut buf, f);
     let bytes = buf.as_bytes();
-    unsafe { lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32) }
+    unsafe { lin_string_from_bytes(bytes.as_ptr(), bytes.len()) }
 }
 
 #[no_mangle]
 pub extern "C" fn lin_bool_to_string(b: bool) -> *mut LinString {
     let s = if b { "true" } else { "false" };
-    unsafe { lin_string_from_bytes(s.as_ptr(), s.len() as u32) }
+    unsafe { lin_string_from_bytes(s.as_ptr(), s.len()) }
 }
 
 #[no_mangle]
@@ -1893,7 +1947,7 @@ unsafe fn owned_part(s: *const LinString, part: &str) -> *mut LinString {
     if part.len() == (*s).len as usize {
         share_string(s)
     } else {
-        lin_string_from_bytes(part.as_ptr(), part.len() as u32)
+        lin_string_from_bytes(part.as_ptr(), part.len())
     }
 }
 
@@ -1903,7 +1957,7 @@ unsafe fn owned_change(s: *const LinString, made: &str) -> *mut LinString {
     if made == (*s).as_str() {
         share_string(s)
     } else {
-        lin_string_from_bytes(made.as_ptr(), made.len() as u32)
+        string_of(made.as_bytes())
     }
 }
 
@@ -2085,20 +2139,20 @@ fn push_json_int(out: &mut String, n: impl itoa::Integer) {
 
 /// Escape a string and wrap it in double quotes, producing a valid JSON string literal.
 #[no_mangle]
-pub unsafe extern "C" fn lin_json_escape(s: *const LinString) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_json_escape(s: *const LinString) -> *mut LinString {
     let st = (*s).as_str();
     let mut out = String::with_capacity(st.len() + 2);
     push_json_escaped(&mut out, st);
-    lin_string_from_bytes(out.as_ptr(), out.len() as u32)
+    string_of(out.as_bytes())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_to_upper(s: *const LinString) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_to_upper(s: *const LinString) -> *mut LinString {
     owned_change(s, &(*s).as_str().to_uppercase())
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_to_lower(s: *const LinString) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_to_lower(s: *const LinString) -> *mut LinString {
     owned_change(s, &(*s).as_str().to_lowercase())
 }
 
@@ -2231,60 +2285,58 @@ fn each_match(haystack: &str, needle: &str, mut found: impl FnMut(usize) -> bool
     }
 }
 
-/// `haystack.replace(needle, with)`, borrowing `haystack` when there is nothing to replace.
-fn replaced<'a>(haystack: &'a str, needle: &str, with: &str) -> Cow<'a, str> {
-    if needle.is_empty() {
-        return Cow::Owned(haystack.replace(needle, with));
-    }
-    if haystack.len() <= SHORT_REPLACE && (needle.len() > 1 || haystack.len() <= SHORT_HAYSTACK_ONE_BYTE) {
-        return replaced_short(haystack, needle, with);
-    }
-    let Some(first) = find_bytes(haystack, needle) else {
-        return Cow::Borrowed(haystack);
-    };
-    let mut out = String::with_capacity(haystack.len());
-    let mut from = 0;
-    let mut replace_at = |at: usize| {
-        out.push_str(&haystack[from..at]);
-        out.push_str(with);
-        from = at + needle.len();
-    };
-    let rest = &haystack.as_bytes()[first..];
-    match needle.as_bytes() {
-        [byte] => memchr::memchr_iter(*byte, rest).for_each(|at| replace_at(first + at)),
-        bytes => memchr::memmem::find_iter(rest, bytes).for_each(|at| replace_at(first + at)),
-    }
-    out.push_str(&haystack[from..]);
-    Cow::Owned(out)
-}
+/// How many match positions [`replace_matches`] keeps before it searches a second time.
+const MATCHES_KEPT: usize = 16;
 
-/// The longest haystack [`replaced`] searches in place. It bounds the cost of a plain search, which
+/// The longest haystack [`rfind_bytes`] searches in place. It bounds the cost of a plain search, which
 /// is quadratic on repeated near-matches.
 const SHORT_REPLACE: usize = 64;
 
-/// [`replaced`] for a short haystack and a non-empty needle, without setting up a searcher.
-fn replaced_short<'a>(haystack: &'a str, needle: &str, with: &str) -> Cow<'a, str> {
-    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
-    let mut out = String::new();
-    let (mut copied, mut at) = (0, 0);
-    while at + n.len() <= h.len() {
-        if h[at] == n[0] && h[at..at + n.len()] == *n {
-            if copied == 0 {
-                out.reserve(h.len());
-            }
-            out.push_str(&haystack[copied..at]);
-            out.push_str(with);
-            at += n.len();
-            copied = at;
-        } else {
-            at += 1;
+/// `s` with every occurrence of the non-empty `needle` replaced by `with`, as an owned string built
+/// in one allocation: `s` itself when `needle` does not occur.
+unsafe fn replace_matches(s: *const LinString, needle: &str, with: &str) -> *mut LinString {
+    let haystack = (*s).as_str();
+    let Some(first) = find_bytes(haystack, needle) else {
+        return share_string(s);
+    };
+    let rest = &haystack[first + needle.len()..];
+    let mut kept = [0u32; MATCHES_KEPT];
+    let mut count = 0;
+    each_match(rest, needle, |at| {
+        if count < MATCHES_KEPT {
+            kept[count] = at as u32;
         }
+        count += 1;
+        true
+    });
+    let len = (count + 1)
+        .checked_mul(with.len())
+        .and_then(|added| added.checked_add(haystack.len() - (count + 1) * needle.len()))
+        .unwrap_or(usize::MAX);
+    checked_len(len);
+    let made = string_alloc_uninit(len);
+    let mut out = (*made).data.as_mut_ptr();
+    let mut copied = 0;
+    let mut replace_at = |at: usize| {
+        let before = &haystack.as_bytes()[copied..at];
+        std::ptr::copy_nonoverlapping(before.as_ptr(), out, before.len());
+        out = out.add(before.len());
+        std::ptr::copy_nonoverlapping(with.as_ptr(), out, with.len());
+        out = out.add(with.len());
+        copied = at + needle.len();
+    };
+    replace_at(first);
+    let base = first + needle.len();
+    if count <= MATCHES_KEPT {
+        kept[..count].iter().for_each(|&at| replace_at(base + at as usize));
+    } else {
+        each_match(rest, needle, |at| {
+            replace_at(base + at);
+            true
+        });
     }
-    if copied == 0 {
-        return Cow::Borrowed(haystack);
-    }
-    out.push_str(&haystack[copied..]);
-    Cow::Owned(out)
+    std::ptr::copy_nonoverlapping(haystack.as_ptr().add(copied), out, haystack.len() - copied);
+    made
 }
 
 /// The longest string whose length computes and caches its ASCII state.
@@ -2366,22 +2418,22 @@ pub unsafe extern "C" fn lin_string_ends_with(s: *const LinString, suffix: *cons
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_replace(s: *const LinString, pattern: *const LinString, replacement: *const LinString) -> *mut LinString {
-    let st = (*s).as_str();
+pub unsafe extern "C-unwind" fn lin_string_replace(s: *const LinString, pattern: *const LinString, replacement: *const LinString) -> *mut LinString {
     let pat = (*pattern).as_str();
     let rep = (*replacement).as_str();
-    match replaced(st, pat, rep) {
-        Cow::Borrowed(_) => share_string(s),
-        Cow::Owned(made) => lin_string_from_bytes(made.as_ptr(), made.len() as u32),
+    if pat.is_empty() {
+        return owned_change(s, &(*s).as_str().replace(pat, rep));
     }
+    replace_matches(s, pat, rep)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_repeat(s: *const LinString, count: i32) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_repeat(s: *const LinString, count: i32) -> *mut LinString {
     let st = (*s).as_str();
     let n = count.max(0) as usize;
+    checked_len(st.len().saturating_mul(n));
     let result = st.repeat(n);
-    lin_string_from_bytes(result.as_ptr(), result.len() as u32)
+    lin_string_from_bytes(result.as_ptr(), result.len())
 }
 
 /// `s` with `needed` code points of the repeated `pad` before it, or after it when `at_end`.
@@ -2401,9 +2453,9 @@ unsafe fn string_pad(s: *const LinString, pad: *const LinString, needed: i32, at
         let partial_bytes = pad.char_indices().nth(needed % pad_chars).map_or(0, |(i, _)| i);
         (needed / pad_chars) * pad.len() + partial_bytes
     };
-    let total = u32::try_from(fill + text.len()).expect("padded string is too long");
+    let total = fill + text.len();
     let out = string_alloc_uninit(total);
-    let buf = std::slice::from_raw_parts_mut((*out).data.as_mut_ptr(), total as usize);
+    let buf = std::slice::from_raw_parts_mut((*out).data.as_mut_ptr(), total);
     let (fill_at, text_at) = if at_end { (text.len(), 0) } else { (0, fill) };
     buf[text_at..text_at + text.len()].copy_from_slice(text);
     let filled = &mut buf[fill_at..fill_at + fill];
@@ -2419,12 +2471,12 @@ unsafe fn string_pad(s: *const LinString, pad: *const LinString, needed: i32, at
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_pad_start(s: *const LinString, pad: *const LinString, needed: i32) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_pad_start(s: *const LinString, pad: *const LinString, needed: i32) -> *mut LinString {
     string_pad(s, pad, needed, false)
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_pad_end(s: *const LinString, pad: *const LinString, needed: i32) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_string_pad_end(s: *const LinString, pad: *const LinString, needed: i32) -> *mut LinString {
     string_pad(s, pad, needed, true)
 }
 
@@ -2504,7 +2556,22 @@ pub unsafe extern "C" fn lin_string_field_count(s: *const LinString, delimiter: 
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_field(s: *const LinString, delimiter: *const LinString, index: i64) -> *mut LinString {
     let part = split_field(s, delimiter, index);
-    lin_string_from_bytes(part.as_ptr(), part.len() as u32)
+    lin_string_from_bytes(part.as_ptr(), part.len())
+}
+
+/// `split(st, "")`, whose length is known before the first part, so the list is filled where it is.
+#[inline(never)]
+unsafe fn split_chars(st: &str) -> *mut crate::array::LinArray {
+    if st.is_ascii() {
+        let chars = &ASCII_STR_CACHE.get_or_init(|| immortal_scope(build_ascii_str_cache)).0;
+        let mut bytes = st.bytes();
+        return crate::array::string_list(st.len(), || chars[(bytes.next().unwrap_unchecked() & 0x7f) as usize]);
+    }
+    let mut rest = st.char_indices();
+    crate::array::string_list(count_codepoints(st.as_bytes()), || {
+        let (i, c) = rest.next().unwrap_unchecked();
+        text_string(&st.as_bytes()[i..i + c.len_utf8()])
+    })
 }
 
 #[no_mangle]
@@ -2513,6 +2580,9 @@ pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter:
     use crate::tagged::TAG_STR;
     let st = (*s).as_str();
     let delim = (*delimiter).as_str();
+    if delim.is_empty() {
+        return split_chars(st);
+    }
     let arr = lin_array_alloc(4);
     let push_part = |part: &str| {
         let part_str = text_string(part.as_bytes());
@@ -2543,7 +2613,7 @@ pub unsafe extern "C-unwind" fn lin_string_join(arr: *const crate::array::LinArr
         parts.push((*s_ptr).as_str());
     }
     let result = parts.join(sep);
-    lin_string_from_bytes(result.as_ptr(), result.len() as u32)
+    lin_string_from_bytes(result.as_ptr(), result.len())
 }
 
 /// Walk a named descriptor (STANDALONE struct, struct-relative offsets) and push each field as
@@ -2863,13 +2933,13 @@ unsafe fn push_display_map(out: &mut String, map: *const crate::map::LinMap) {
         // field-declaration order, matching the legacy LinObject behaviour. (Was: collect slots + sort
         // alphabetically — a Phase-3 key-order regression for records.)
         let len = (*map).len as usize;
-        let is_int = (*map).key_kind == crate::map::KEY_KIND_INT || (*map).key_kind == crate::map::KEY_KIND_DENSE;
+        let is_int = crate::map::map_is_int_keyed(map);
         out.push('{');
         if !(*map).order.is_null() {
             for i in 0..len {
                 if i > 0 { out.push_str(", "); }
                 out.push('"');
-                let raw = *(*map).order.add(i);
+                let raw = crate::map::order_key(map, i);
                 let value = if is_int {
                     out.push_str(&crate::map::fmt_int_map_key(map, raw));
                     crate::map::map_value_int(map, raw as i64)
@@ -2893,7 +2963,7 @@ pub unsafe extern "C-unwind" fn lin_array_to_string(arr: *const crate::array::Li
         return lin_string_from_bytes(b"null".as_ptr(), 4);
     }
     let s = array_to_json_string(arr);
-    lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+    string_of(s.as_bytes())
 }
 
 /// Convert a LinMap* (open object / TAG_MAP) to its JSON string representation.
@@ -2904,7 +2974,7 @@ pub unsafe extern "C-unwind" fn lin_map_to_string(map: *const crate::map::LinMap
     }
     let mut out = String::new();
     push_display_map(&mut out, map);
-    lin_string_from_bytes(out.as_ptr(), out.len() as u32)
+    string_of(out.as_bytes())
 }
 
 /// Produce a canonical, type-tagged key string for any value, suitable for use as an object key.
@@ -2925,7 +2995,7 @@ pub unsafe extern "C-unwind" fn lin_map_to_string(map: *const crate::map::LinMap
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_value_key(tagged: *const TaggedVal) -> *mut LinString {
     let s = tagged_to_key_string(tagged);
-    lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+    string_of(s.as_bytes())
 }
 
 unsafe fn tagged_to_key_string(tagged: *const TaggedVal) -> String {
@@ -3012,7 +3082,7 @@ unsafe fn container_key_string(tag: u8, payload: u64) -> String {
         TAG_MAP => {
             let map = payload as *const crate::map::LinMap;
             if map.is_null() { return "o:{}".to_string(); }
-            let is_int = !map.is_null() && ((*map).key_kind == crate::map::KEY_KIND_INT || (*map).key_kind == crate::map::KEY_KIND_DENSE);
+            let is_int = crate::map::map_is_int_keyed(map);
             let mut pairs: Vec<(String, String)> = Vec::new();
             crate::map::map_for_each_slot(map, |key_bits, val| {
                 let key_str = if is_int {
@@ -3068,6 +3138,28 @@ unsafe fn record_key_string(sealed: *const u8, named_desc: *const u8) -> String 
     object_key_string(pairs)
 }
 
+/// Copy `len` bytes, a piece of up to [`SHORT_STRING`] of them by two loads that overlap in the
+/// middle, so that a short piece costs no call. Nothing outside `src..src + len` is read.
+#[inline(always)]
+unsafe fn copy_piece(src: *const u8, dst: *mut u8, len: usize) {
+    if len > SHORT_STRING {
+        std::ptr::copy_nonoverlapping(src, dst, len);
+    } else if len >= 8 {
+        let (a, b) = (src.cast::<u64>().read_unaligned(), src.add(len - 8).cast::<u64>().read_unaligned());
+        dst.cast::<u64>().write_unaligned(a);
+        dst.add(len - 8).cast::<u64>().write_unaligned(b);
+    } else if len >= 4 {
+        let (a, b) = (src.cast::<u32>().read_unaligned(), src.add(len - 4).cast::<u32>().read_unaligned());
+        dst.cast::<u32>().write_unaligned(a);
+        dst.add(len - 4).cast::<u32>().write_unaligned(b);
+    } else if len > 0 {
+        let (a, b, c) = (*src, *src.add(len / 2), *src.add(len - 1));
+        *dst = a;
+        *dst.add(len / 2) = b;
+        *dst.add(len - 1) = c;
+    }
+}
+
 /// Join an array of strings with a separator in a single allocation.
 /// `arr` must be a LinArray* of LinString* elements (TAG_STR).
 #[no_mangle]
@@ -3086,18 +3178,16 @@ pub unsafe extern "C-unwind" fn lin_string_join_arr(arr: *const crate::array::Li
         if s.is_null() { "" } else { (*s).as_str() }
     };
     let total_len: usize = (0..n).map(|i| part(i).len()).sum::<usize>() + sep_len * (n - 1);
-    let total_len_u32 = u32::try_from(total_len).unwrap_or_else(|_| {
-        crate::fault::runtime_fault("string join overflow: combined length exceeds 4 GB")
-    });
-    let result = string_alloc_uninit(total_len_u32);
+    checked_len(total_len);
+    let result = string_alloc_uninit(total_len);
     let mut dst = (*result).data.as_mut_ptr();
     for i in 0..n {
         if i > 0 {
-            std::ptr::copy_nonoverlapping(sep.as_ptr(), dst, sep_len);
+            copy_piece(sep.as_ptr(), dst, sep_len);
             dst = dst.add(sep_len);
         }
         let s = part(i);
-        std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+        copy_piece(s.as_ptr(), dst, s.len());
         dst = dst.add(s.len());
     }
     result
@@ -3105,21 +3195,16 @@ pub unsafe extern "C-unwind" fn lin_string_join_arr(arr: *const crate::array::Li
 
 /// Replace all occurrences of `pattern` in `s` with `replacement` in a single allocation.
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_replace_all(
+pub unsafe extern "C-unwind" fn lin_string_replace_all(
     s: *const LinString,
     pattern: *const LinString,
     replacement: *const LinString,
 ) -> *mut LinString {
-    let src = (*s).as_str();
     let pat = (*pattern).as_str();
-    let rep = (*replacement).as_str();
     if pat.is_empty() {
         return share_string(s);
     }
-    match replaced(src, pat, rep) {
-        Cow::Borrowed(_) => share_string(s),
-        Cow::Owned(made) => lin_string_from_bytes(made.as_ptr(), made.len() as u32),
-    }
+    replace_matches(s, pat, (*replacement).as_str())
 }
 
 /// Convert a TaggedVal* to a string, dispatching on the runtime tag.
@@ -3185,7 +3270,7 @@ pub unsafe extern "C-unwind" fn lin_tagged_to_string(tagged: *const TaggedVal) -
         };
         let mut out = String::new();
         push_display_sealed_struct(&mut out, sealed, named_desc);
-        lin_string_from_bytes(out.as_ptr(), out.len() as u32)
+        string_of(out.as_bytes())
     } else if tag == crate::tagged::TAG_BIGNUM {
         // Opaque BigInt handle: render its exact base-10 form (so accidental interpolation shows
         // the value rather than `[object]`; the canonical entry point is still std/bignum.toString).
@@ -3336,12 +3421,12 @@ unsafe fn push_json_map(out: &mut String, map: *const crate::map::LinMap) {
             return;
         }
         let len = (*map).len as usize;
-        let is_int = (*map).key_kind == crate::map::KEY_KIND_INT || (*map).key_kind == crate::map::KEY_KIND_DENSE;
+        let is_int = crate::map::map_is_int_keyed(map);
         out.push('{');
         if !(*map).order.is_null() {
             for i in 0..len {
                 if i > 0 { out.push(','); }
-                let raw = *(*map).order.add(i);
+                let raw = crate::map::order_key(map, i);
                 let value = if is_int {
                     // Integer keys never need JSON escaping — write the digits directly
                     // into `out` wrapped in quotes, avoiding a per-entry heap allocation.
@@ -3389,6 +3474,9 @@ pub unsafe extern "C-unwind" fn lin_string_from_utf8(arr: *const u8) -> *mut u8 
         return make_error_tagged("fromUtf8: null byte array");
     }
     let len = lin_array_length(lin_arr) as usize;
+    if string_len(len).is_none() {
+        return make_error_tagged("fromUtf8: more than 4 GB, the most a String can hold");
+    }
     let elem_tag = (*lin_arr).elem_tag;
     let boxed: Vec<u8>;
     let bytes: &[u8] = if (elem_tag == TAG_UINT8 || elem_tag == TAG_INT8) && len > 0 {
@@ -3410,7 +3498,7 @@ pub unsafe extern "C-unwind" fn lin_string_from_utf8(arr: *const u8) -> *mut u8 
         &boxed
     };
     match std::str::from_utf8(bytes) {
-        Ok(s) => alloc_tagged(TAG_STR, lin_string_from_bytes(s.as_ptr(), s.len() as u32) as u64),
+        Ok(s) => alloc_tagged(TAG_STR, lin_string_from_bytes(s.as_ptr(), s.len()) as u64),
         Err(_) => make_error_tagged("fromUtf8: invalid UTF-8 byte sequence"),
     }
 }
@@ -3462,7 +3550,8 @@ pub unsafe extern "C-unwind" fn lin_string_from_code_points(arr: *const u8) -> *
         let data = (*lin_arr).data as *const i32;
         let codes: &[i32] = if len == 0 { &[] } else { std::slice::from_raw_parts(data, len) };
         if codes.iter().fold(0, |all, &code| all | code as u32) < 128 {
-            let ascii = string_alloc_uninit(len as u32);
+            checked_len(len);
+            let ascii = string_alloc_uninit(len);
             let bytes = (*ascii).data.as_mut_ptr();
             for (i, &code) in codes.iter().enumerate() {
                 bytes.add(i).write(code as u8);
@@ -3487,7 +3576,7 @@ pub unsafe extern "C-unwind" fn lin_string_from_code_points(arr: *const u8) -> *
             push_code_point(&mut out, cp, &mut cbuf);
         }
     }
-    lin_string_from_bytes(out.as_ptr(), out.len() as u32)
+    string_of(&out)
 }
 
 /// Append the UTF-8 encoding of `code` to `out`; invalid code points contribute nothing.
@@ -3511,7 +3600,7 @@ fn push_code_point(out: &mut Vec<u8>, code: i32, cbuf: &mut [u8; 4]) {
 pub unsafe extern "C-unwind" fn lin_to_json(tagged: *const TaggedVal) -> *mut LinString {
     let mut out = String::new();
     push_json_value(&mut out, tagged);
-    lin_string_from_bytes(out.as_ptr(), out.len() as u32)
+    string_of(out.as_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -3562,9 +3651,9 @@ pub unsafe extern "C" fn lin_strbuf_free(buf: *mut LinStrBuf) {
 /// Materialise the buffer into a fresh owned (+1) LinString, then free the buffer.
 /// Returns a null pointer for an empty buffer (represents "").
 #[no_mangle]
-pub unsafe extern "C" fn lin_strbuf_finish(buf: *mut LinStrBuf) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_strbuf_finish(buf: *mut LinStrBuf) -> *mut LinString {
     let b = Box::from_raw(buf);
-    lin_string_from_bytes(b.bytes.as_ptr(), b.bytes.len() as u32)
+    string_of(&b.bytes)
 }
 
 /// Append the decimal representation of `n` directly into `buf` — no intermediate `LinString`.
@@ -3599,7 +3688,20 @@ pub unsafe extern "C" fn lin_strbuf_push_bool(buf: *mut LinStrBuf, b: bool) {
 
 #[cfg(test)]
 mod replace_tests {
-    use super::{replaced, rfind_bytes, split_parts};
+    use super::{rfind_bytes, split_parts};
+
+    /// `lin_string_replace` over Rust strings.
+    fn replaced(haystack: &str, needle: &str, with: &str) -> String {
+        unsafe {
+            let parts = [haystack, needle, with].map(|t| super::lin_string_from_bytes(t.as_ptr(), t.len()));
+            let made = super::lin_string_replace(parts[0], parts[1], parts[2]);
+            let out = (*made).as_str().to_string();
+            for s in parts.into_iter().chain([made]) {
+                super::lin_string_release(s);
+            }
+            out
+        }
+    }
 
     /// Either side of the length up to which the search is done in place, with near-matches, matches
     /// at both ends and text outside ASCII.
@@ -3693,7 +3795,7 @@ mod ascii_state_tests {
                 let sub = &text[start..end];
                 assert_eq!(count_codepoints(sub.as_bytes()), sub.chars().count(), "{sub:?}");
                 unsafe {
-                    let s = lin_string_from_bytes(sub.as_ptr(), sub.len() as u32);
+                    let s = lin_string_from_bytes(sub.as_ptr(), sub.len());
                     assert_eq!(lin_string_length(s) as usize, sub.chars().count());
                     lin_string_release(s);
                 }
@@ -3720,7 +3822,7 @@ mod ascii_state_tests {
     fn one_shot_operations_do_not_hash_a_large_string() {
         unsafe {
             let bytes = vec![b'a'; 100_000];
-            let s = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            let s = lin_string_from_bytes(bytes.as_ptr(), bytes.len());
             assert_eq!(lin_string_char_code(s, 5000), 97);
             assert_eq!(lin_string_char_at(s, 6000) as usize != 0, true);
             assert_eq!(LinString::load_hash(s), 0);
@@ -3731,7 +3833,7 @@ mod ascii_state_tests {
     fn repeated_operations_on_one_string_eventually_cache_the_state() {
         unsafe {
             let bytes = vec![b'a'; 100_000];
-            let s = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            let s = lin_string_from_bytes(bytes.as_ptr(), bytes.len());
             for i in 0..2000 {
                 assert_eq!(lin_string_char_code(s, 2000 + i), 97);
             }
@@ -3743,8 +3845,8 @@ mod ascii_state_tests {
     fn alternating_between_strings_caches_both() {
         unsafe {
             let bytes = vec![b'a'; 100_000];
-            let a = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
-            let b = lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32);
+            let a = lin_string_from_bytes(bytes.as_ptr(), bytes.len());
+            let b = lin_string_from_bytes(bytes.as_ptr(), bytes.len());
             for i in 0..4000 {
                 assert_eq!(lin_string_char_code(a, 2000 + i), 97);
                 assert_eq!(lin_string_char_code(b, 2000 + i), 97);
@@ -3758,7 +3860,7 @@ mod ascii_state_tests {
     fn non_ascii_string_caches_its_state() {
         unsafe {
             let text = "h\u{e9}llo";
-            let s = lin_string_from_bytes(text.as_ptr(), text.len() as u32);
+            let s = lin_string_from_bytes(text.as_ptr(), text.len());
             assert_eq!(LinString::is_ascii_cached(s, true), Some(false));
             assert_eq!(lin_string_length(s), 5);
             assert_eq!(lin_string_char_code(s, 1), 0xe9);
@@ -3925,7 +4027,7 @@ mod shared_cursor_tests {
     }
 
     unsafe fn make(s: &str) -> *mut LinString {
-        let p = lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+        let p = lin_string_from_bytes(s.as_ptr(), s.len());
         LinString::is_ascii_cached(p, true);
         p
     }
@@ -3964,7 +4066,7 @@ mod shared_cursor_tests {
             let known = make(want);
             for start in -10..11 {
                 for end in -10..11 {
-                    let unknown = lin_string_from_bytes(want.as_ptr(), want.len() as u32);
+                    let unknown = lin_string_from_bytes(want.as_ptr(), want.len());
                     assert_eq!(codepoint_slice_str(known, start, end), codepoint_slice_str(unknown, start, end), "{start} {end}");
                     lin_string_release(unknown);
                 }
@@ -4006,7 +4108,7 @@ mod shared_cursor_tests {
         let want = text(1);
         unsafe {
             // Not yet known to be non-ASCII, so the threads also race to compute the hash word.
-            let s = lin_string_from_bytes(want.as_ptr(), want.len() as u32);
+            let s = lin_string_from_bytes(want.as_ptr(), want.len());
             let addr = s as usize;
             std::thread::scope(|scope| {
                 for _ in 0..8 {
@@ -4054,7 +4156,7 @@ mod cursor_tests {
     use super::*;
 
     unsafe fn lin(s: &str) -> *mut LinString {
-        lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+        lin_string_from_bytes(s.as_ptr(), s.len())
     }
 
     unsafe fn check(s: *const LinString, chars: &[char]) {
@@ -4168,7 +4270,20 @@ mod json_escape_tests {
 
 #[cfg(test)]
 mod search_tests {
-    use super::{find_bytes, replaced, rfind_bytes};
+    use super::{find_bytes, rfind_bytes};
+
+    /// `lin_string_replace` over Rust strings.
+    fn replaced(haystack: &str, needle: &str, with: &str) -> String {
+        unsafe {
+            let parts = [haystack, needle, with].map(|t| super::lin_string_from_bytes(t.as_ptr(), t.len()));
+            let made = super::lin_string_replace(parts[0], parts[1], parts[2]);
+            let out = (*made).as_str().to_string();
+            for s in parts.into_iter().chain([made]) {
+                super::lin_string_release(s);
+            }
+            out
+        }
+    }
 
     #[test]
     fn searches_agree_with_std() {
@@ -4404,7 +4519,7 @@ mod unchanged_tests {
     use super::*;
 
     unsafe fn made(text: &str) -> *mut LinString {
-        lin_string_from_bytes(text.as_ptr(), text.len() as u32)
+        lin_string_from_bytes(text.as_ptr(), text.len())
     }
 
     /// Each transform of `s` that leaves it as it is.
@@ -4510,5 +4625,47 @@ mod unchanged_tests {
                 lin_string_release(r);
             }
         }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod copy_piece_tests {
+    use super::copy_piece;
+
+    // The source ends where an unreadable page begins, so a read past it stops the test.
+    #[test]
+    fn copies_every_length_without_reading_past_it() {
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let map = libc::mmap(std::ptr::null_mut(), 2 * page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            assert_ne!(map, libc::MAP_FAILED);
+            let end = map.cast::<u8>().add(page);
+            assert_eq!(libc::mprotect(end.cast(), page, libc::PROT_NONE), 0);
+            for len in 0..40usize {
+                let src = end.sub(len);
+                for i in 0..len {
+                    *src.add(i) = i as u8 + 1;
+                }
+                let mut dst = vec![0xEEu8; len + 8];
+                copy_piece(src, dst.as_mut_ptr(), len);
+                assert_eq!(&dst[..len], std::slice::from_raw_parts(src, len));
+                assert!(dst[len..].iter().all(|&b| b == 0xEE), "wrote past {len}");
+            }
+            libc::munmap(map, 2 * page);
+        }
+    }
+}
+
+#[cfg(test)]
+mod length_limit_tests {
+    use super::*;
+
+    #[test]
+    fn a_string_holds_up_to_u32_max_bytes() {
+        assert_eq!(string_len(0), Some(0));
+        assert_eq!(string_len(3 << 30), Some(3 << 30));
+        assert_eq!(string_len(u32::MAX as usize), Some(u32::MAX));
+        assert_eq!(string_len(u32::MAX as usize + 1), None);
+        assert_eq!(string_len((4 << 30) + 10), None);
     }
 }

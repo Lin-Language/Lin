@@ -79,7 +79,7 @@ pub unsafe fn decimal_render(payload: *const u8) -> *mut LinString {
         return lin_string_from_bytes(b"0".as_ptr(), 1);
     }
     let s = (*b).val.to_string();
-    lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+    lin_string_from_bytes(s.as_ptr(), s.len())
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -278,7 +278,7 @@ pub unsafe extern "C" fn lin_decimal_to_string(d: *const u8) -> *mut LinString {
     match borrow(d) {
         Some(x) => {
             let s = x.to_string();
-            lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+            lin_string_from_bytes(s.as_ptr(), s.len())
         }
         None => lin_string_from_bytes(b"0".as_ptr(), 1),
     }

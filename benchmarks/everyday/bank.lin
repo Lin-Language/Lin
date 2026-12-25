@@ -1,0 +1,47 @@
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { keys } from "std/object"
+import { async, await, shared, withLock, get } from "std/async"
+
+type Accounts = { String: Int64 }
+
+val name = (i: Int32): String => "acct-${i}"
+
+val opening = (): Accounts =>
+  var a: Accounts = {}
+  range(0, 1000).for(i => a[name(i)] = 10000i64)
+  return a
+
+val bank = shared(opening())
+
+val teller = (id: Int32): Int32 =>
+  var refused = 0
+  range(0, 100000).for(i =>
+    val from = name((i * 7919 + id) % 1000)
+    val to = name((i * 31 + id * 17 + 1) % 1000)
+    val amount = 1i64 + (i + id) % 500
+    val ok = bank.withLock(a =>
+      val have = a[from] ?? 0i64
+      if have < amount then return false
+      a[from] = have - amount
+      a[to] = (a[to] ?? 0i64) + amount
+      return true
+    )
+    if ok != true then refused = refused + 1
+  )
+  return refused
+
+val pending = range(0, 8).map(id => async(() => teller(id)))
+var finished = 0
+pending.for(p =>
+  val r = await(p)
+  if r is Error then
+    print(r["message"])
+  else
+    finished = finished + 1
+)
+val final = bank.get()
+var total = 0i64
+final.keys().for(k => total = total + (final[k] ?? 0i64))
+print("${finished} ${final.keys().length()} ${total}")

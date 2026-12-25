@@ -2583,6 +2583,57 @@ print("[${"".trim()}${"abc".replaceAll("", "")}${"ABC".toUpper()}]")
     );
 }
 
+// Interpolations of strings, integers and booleans are written by generated code; a float part, or
+// too many parts, goes through the runtime. Both must give the same text.
+#[test]
+fn test_interpolation_written_in_place_matches_to_string() {
+    let out = run(r#"import { print } from "std/io"
+import { toString, substring, lengthBytes } from "std/string"
+import { length } from "std/iter"
+
+val a: Int8 = -128
+val b: Int16 = -32768
+val c: Int32 = -2147483647 - 1
+val d: Int64 = -9223372036854775807 - 1
+val e: UInt8 = 255
+val f: UInt16 = 65535
+val g: UInt32 = 4294967295
+val h: UInt64 = 18446744073709551615
+val empty = ""
+val wide = "né€😀"
+print("${a} ${b} ${c} ${d}")
+print("${e} ${f} ${g} ${h}")
+print("${0}${9}${10}${99}${100}${-1}${true}${false}")
+print("${empty}${empty}".length().toString())
+val mixed = "${wide}-${1}-${wide}"
+print("${mixed} ${mixed.length()} ${mixed.lengthBytes()} ${mixed.substring(1, 2)}")
+val half = 0.5
+print("${wide}${half}${true}${d}")
+
+var seen = "first"
+val next = (): String =>
+  seen = "${seen}+"
+  return "later"
+print("${seen} ${next()} ${seen}")
+
+val n = 7
+print("${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n}")
+"#);
+    assert_eq!(
+        out,
+        [
+            "-128 -32768 -2147483648 -9223372036854775808",
+            "255 65535 4294967295 18446744073709551615",
+            "091099100-1truefalse",
+            "0",
+            "né€😀-1-né€😀 11 23 é",
+            "né€😀0.5true-9223372036854775808",
+            "first later first+",
+            "7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7",
+        ]
+    );
+}
+
 // An unsigned value taken from a list, record, map or iterator must behave as the same value held in a
 // typed `val`, whatever consumes it. Each line is `name<tab>got<tab>want`.
 const UNSIGNED_CONSUMERS: &str = r#"import { print } from "std/io"
@@ -2644,4 +2695,57 @@ fn test_unsigned_elements_behave_as_typed_values() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn test_large_uint64_interpolates_unsigned() {
+    let got = run(
+        r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { join } from "std/string"
+
+val x: UInt64 = 9223372036854775808
+val list: UInt64[] = [x, 18446744073709551615]
+print("${x}")
+print("x=${x}, last=${list[1]};")
+print(list.map(v => "${v}").join(","))
+print(list.map(v => "<${v}>").join(","))
+val wrapped = list.map(v => "[${v}]")
+print(wrapped.join(","))
+"#,
+    );
+    assert_eq!(
+        got,
+        vec![
+            "9223372036854775808",
+            "x=9223372036854775808, last=18446744073709551615;",
+            "9223372036854775808,18446744073709551615",
+            "<9223372036854775808>,<18446744073709551615>",
+            "[9223372036854775808],[18446744073709551615]",
+        ]
+    );
+}
+
+#[test]
+fn test_a_string_over_4_gb_faults_before_it_is_made() {
+    for expr in [r#""abc".repeat(2000000000)"#, r#""x".padStart(2000000000, "€")"#, r#""x".padEnd(2000000000, "€")"#] {
+        let err = run_expect_err(&format!(
+            r#"import {{ print }} from "std/io"
+import {{ repeat, padStart, padEnd }} from "std/string"
+print({expr})
+"#
+        ));
+        assert!(err.contains("combined length exceeds 4 GB"), "{expr}: {err}");
+    }
+}
+
+#[test]
+fn test_a_string_over_4_gb_is_an_error_at_an_async_boundary() {
+    let out = run(r#"import { print } from "std/io"
+import { repeat } from "std/string"
+import { async, await } from "std/async"
+val made = await(async(() => "abc".repeat(2000000000)))
+if made is Error then print(made["message"]) else print("made")
+"#);
+    assert_eq!(out, vec!["string overflow: combined length exceeds 4 GB"]);
 }

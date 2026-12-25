@@ -2390,7 +2390,7 @@ mod named_desc_tests {
         use crate::tagged::TaggedVal;
         let map = crate::map::lin_map_alloc(2, crate::map::KEY_KIND_STRING);
         for (name, v) in [("x", xv), ("y", yv)] {
-            let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32);
+            let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len());
             let tv = TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: v as i64 as u64 };
             crate::map::map_store(map, key, &tv);
             crate::string::lin_string_release(key);
@@ -2492,7 +2492,7 @@ mod named_desc_tests {
             // (mirrors what the dynamic boundary sees after fpext boxing).
             let src_map = crate::map::lin_map_alloc(2, crate::map::KEY_KIND_STRING);
             for (name, val) in [("a", 3.0f64), ("b", 4.5f64)] {
-                let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32);
+                let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len());
                 let tv = TaggedVal { tag: TAG_FLOAT64, _pad: [0; 7], payload: val.to_bits() };
                 crate::map::map_store(src_map, key, &tv);
                 crate::string::lin_string_release(key);
@@ -2877,6 +2877,7 @@ mod repr_invariant_tests {
             slots: std::ptr::null(),
             schema: std::ptr::null(),
             own: std::ptr::null(),
+            members: std::ptr::null(),
         };
         let (one, same, other, untold, untold_too) = (shape(7), shape(7), shape(8), shape(0), shape(0));
         let desc = |shape: &lin_common::shape::Shape| {

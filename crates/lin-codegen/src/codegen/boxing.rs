@@ -228,6 +228,26 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// The value of type `ret_ty` in the fresh owned box a copying runtime call returned.
+    pub(crate) fn finish_copied_box(&mut self, tagged: BasicValueEnum<'ctx>, ret_ty: &Type) -> BasicValueEnum<'ctx> {
+        if Self::raw_union_repr_result(ret_ty) {
+            // An `R | Null` value is a raw nullable struct pointer: project it and drop the box.
+            self.finish_owned_union_box(tagged, ret_ty)
+        } else if !Self::is_union_type(ret_ty) && *ret_ty != Type::Null {
+            // The unboxed value carries its own +1 (a sealed record is a fresh projection, an
+            // unsealed object a retained map): reclaim the whole box for an object, else the shell.
+            let v = self.unbox_tagged_val_to_type(tagged, ret_ty);
+            if matches!(ret_ty, Type::Object { .. }) {
+                self.builder.call(self.rt.tagged_release, &[tagged.into()], "");
+            } else {
+                self.free_indirect_ret_shell(tagged, ret_ty);
+            }
+            v
+        } else {
+            tagged
+        }
+    }
+
     /// Box a value into a tagged union pointer (TaggedVal*).
     /// For concrete types, allocates and fills a TaggedVal with the appropriate tag.
     /// For TypeVar, dispatches on the actual LLVM type (int/float/pointer) to pick the right box call.

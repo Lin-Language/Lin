@@ -78,7 +78,7 @@ pub unsafe extern "C-unwind" fn lin_encoding_hex(arr: *const u8) -> *mut crate::
         .iter()
         .flat_map(|&byte| [DIGITS[usize::from(byte >> 4)], DIGITS[usize::from(byte & 15)]])
         .collect();
-    crate::string::lin_string_from_bytes(hex.as_ptr(), hex.len() as u32)
+    crate::string::string_of(&hex)
 }
 
 /// Build an owned raw packed `UInt8[]` (`LinArray*`) from a byte slice, for a `=> UInt8[]` foreign

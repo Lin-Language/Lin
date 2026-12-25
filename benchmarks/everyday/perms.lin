@@ -1,0 +1,64 @@
+import { print } from "std/io"
+import { range, for, map, filter, some, every } from "std/iter"
+import { push, length, contains } from "std/array"
+
+type Role = { "name": String, "grants": String[], "parents": String[] }
+type User = { "name": String, "roles": String[], "denied": String[] }
+
+val resources = [
+  "invoice",
+  "user",
+  "report",
+  "order",
+  "stock",
+  "audit"
+]
+val actions = ["read", "write", "delete", "approve"]
+
+val role = (i: Int32): Role => {
+  "name": "role${i}",
+  "grants": range(0, i % 4 + 1).map(k => "${resources[(i + k * 5) % 6]}:${actions[(i * 3 + k) % 4]}"),
+  "parents": if i < 3 then [] else ["role${i / 2}", "role${i - 3}"]
+}
+
+val user = (i: Int32): User => {
+  "name": "user${i}",
+  "roles": range(0, i % 3 + 1).map(k => "role${(i * 7 + k * 11) % 40}"),
+  "denied": if i % 5 == 0 then ["${resources[i % 6]}:delete"] else []
+}
+
+val grants = (roles: { String: Role }, name: String, permission: String, seen: String[]): Boolean =>
+  if seen.contains(name) then return false
+  seen.push(name)
+  val r = roles[name]
+  if r == null then return false
+  return r["grants"].contains(permission) || r["parents"].some(p => grants(roles, p, permission, seen))
+
+val allowed = (roles: { String: Role }, u: User, permission: String): Boolean =>
+  if u["denied"].contains(permission) then return false
+  val seen: String[] = []
+  return u["roles"].some(r => grants(roles, r, permission, seen))
+
+val roles: { String: Role } = {}
+range(0, 40).for(i => roles["role${i}"] = role(i))
+val users = range(0, 120).map(user)
+val checks = [
+  "invoice:approve",
+  "user:delete",
+  "report:read",
+  "stock:write",
+  "audit:delete"
+]
+
+var total = 0
+range(0, 600).for(round =>
+  users.for(u =>
+    checks.for((permission, p) =>
+      if allowed(roles, u, permission) then
+        total = (total + p + 1 + round) % 1000003
+    )
+  )
+)
+val admins = users.filter(u => checks.every(c => allowed(roles, u, c)))
+print("${total}")
+print("${admins.length()} ${admins.map(u => u["name"])}")

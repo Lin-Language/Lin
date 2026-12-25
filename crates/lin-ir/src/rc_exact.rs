@@ -1811,6 +1811,7 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
     let loose = |t: &Type| matches!(t, Type::TypeVar(_) | Type::Named(_) | Type::Union(_));
     let passed = |args: &[Temp]| args.iter().any(|a| cx.rep(*a) == rc);
     match instr {
+        _ if crate::rc_insert::writes_scalar_field(instr) => false,
         Instruction::IndexSet { object, obj_ty, .. } | Instruction::FieldSet { object, obj_ty, .. } => {
             let cty = ty_of(func, c);
             cx.rep(*object) == rc || crate::rc_insert::writes_element(&cty, obj_ty) || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
@@ -1822,6 +1823,8 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
             }
             !local || passed(args)
         }
+        // The runtime writes a value out as text by reading it: it calls nothing the value holds.
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::ToString | Intrinsic::ToJson, .. } => false,
         Instruction::CallIntrinsic { intrinsic, args, .. } => {
             // An intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed; it changes anything else only by
             // running code it is handed as a callable (`rc_insert::intrinsic_arg_runs_code`: a closure, stream, iterator,

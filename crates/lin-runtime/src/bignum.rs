@@ -1,6 +1,9 @@
 //! `std/bignum` runtime support: arbitrary-precision signed integers (`BigInt`) backed by
 //! `num_bigint::BigInt`.
 //!
+//! A value that fits `i64` is held in the box itself and computed with checked machine arithmetic;
+//! only one that does not fit holds a `num_bigint::BigInt`. A value has exactly one of the two forms.
+//!
 //! A `BigInt` is an **opaque, immutable, refcounted heap handle** in the `Timer`/`Stream`/`Shared`
 //! family (bignum-decimal proposal §"Opaque-handle representation"). The Rust value lives in a
 //! heap-allocated `BigNumBox` (an `AtomicU32` refcount + the `BigInt`), wrapped in a
@@ -25,28 +28,176 @@ use crate::tagged::{alloc_tagged, TaggedVal, TAG_BIGNUM};
 
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero, One};
+use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-/// The heap box behind a `BigInt` value. Owns the `num_bigint::BigInt` and an atomic refcount.
+/// A value in its one form: `Big` only for what `i64` cannot hold.
+enum Num {
+    Small(i64),
+    Big(BigInt),
+}
+
+impl Num {
+    fn from_big(v: BigInt) -> Num {
+        match v.to_i64() {
+            Some(n) => Num::Small(n),
+            None => Num::Big(v),
+        }
+    }
+
+    #[cold]
+    fn from_i128(v: i128) -> Num {
+        match i64::try_from(v) {
+            Ok(n) => Num::Small(n),
+            Err(_) => Num::Big(BigInt::from(v)),
+        }
+    }
+
+    fn big(&self) -> Cow<'_, BigInt> {
+        match self {
+            Num::Small(n) => Cow::Owned(BigInt::from(*n)),
+            Num::Big(v) => Cow::Borrowed(v),
+        }
+    }
+
+    fn is_zero(&self) -> bool {
+        matches!(self, Num::Small(0))
+    }
+
+    fn signum(&self) -> i32 {
+        match self {
+            Num::Small(n) => n.signum() as i32,
+            Num::Big(v) if v.is_negative() => -1,
+            Num::Big(_) => 1,
+        }
+    }
+
+    fn cmp(&self, other: &Num) -> std::cmp::Ordering {
+        match (self, other) {
+            (Num::Small(x), Num::Small(y)) => x.cmp(y),
+            (Num::Big(x), Num::Big(y)) => x.cmp(y),
+            // A `Big` lies outside every `Small`, on the side its sign says.
+            (Num::Big(_), Num::Small(_)) => self.signum().cmp(&0),
+            (Num::Small(_), Num::Big(_)) => 0.cmp(&other.signum()),
+        }
+    }
+
+    #[inline]
+    fn add(&self, other: &Num) -> Num {
+        match (self, other) {
+            (Num::Small(x), Num::Small(y)) => match x.checked_add(*y) {
+                Some(n) => Num::Small(n),
+                None => Num::from_i128(*x as i128 + *y as i128),
+            },
+            (Num::Big(x), Num::Small(y)) | (Num::Small(y), Num::Big(x)) => Num::from_big(x + *y),
+            (Num::Big(x), Num::Big(y)) => Num::from_big(x + y),
+        }
+    }
+
+    #[inline]
+    fn sub(&self, other: &Num) -> Num {
+        match (self, other) {
+            (Num::Small(x), Num::Small(y)) => match x.checked_sub(*y) {
+                Some(n) => Num::Small(n),
+                None => Num::from_i128(*x as i128 - *y as i128),
+            },
+            (Num::Big(x), Num::Small(y)) => Num::from_big(x - *y),
+            (Num::Small(x), Num::Big(y)) => Num::from_big(*x - y),
+            (Num::Big(x), Num::Big(y)) => Num::from_big(x - y),
+        }
+    }
+
+    #[inline]
+    fn mul(&self, other: &Num) -> Num {
+        match (self, other) {
+            (Num::Small(x), Num::Small(y)) => match x.checked_mul(*y) {
+                Some(n) => Num::Small(n),
+                None => Num::from_i128(*x as i128 * *y as i128),
+            },
+            (Num::Big(x), Num::Small(y)) | (Num::Small(y), Num::Big(x)) => Num::from_big(x * *y),
+            (Num::Big(x), Num::Big(y)) => Num::from_big(x * y),
+        }
+    }
+
+    /// Truncating quotient; `other` is not zero.
+    fn div(&self, other: &Num) -> Num {
+        match (self, other) {
+            // `checked_div` declines only `i64::MIN / -1`.
+            (Num::Small(x), Num::Small(y)) => match x.checked_div(*y) {
+                Some(q) => Num::Small(q),
+                None => Num::from_i128(*x as i128 / *y as i128),
+            },
+            (Num::Big(x), Num::Small(y)) => Num::from_big(x / *y),
+            _ => Num::from_big(&*self.big() / &*other.big()),
+        }
+    }
+
+    /// Remainder with the sign of `self`; `other` is not zero.
+    fn rem(&self, other: &Num) -> Num {
+        match (self, other) {
+            // `checked_rem` declines only `i64::MIN % -1`, which is 0.
+            (Num::Small(x), Num::Small(y)) => Num::Small(x.checked_rem(*y).unwrap_or(0)),
+            (Num::Big(x), Num::Small(y)) => Num::from_big(x % *y),
+            _ => Num::from_big(&*self.big() % &*other.big()),
+        }
+    }
+
+    fn neg(&self) -> Num {
+        match self {
+            Num::Small(n) => Num::from_i128(-(*n as i128)),
+            Num::Big(v) => Num::from_big(-v),
+        }
+    }
+
+    fn abs(&self) -> Num {
+        match self {
+            Num::Small(n) => Num::from_i128((*n as i128).abs()),
+            Num::Big(v) => Num::from_big(v.abs()),
+        }
+    }
+
+    fn to_i64(&self) -> Option<i64> {
+        match self {
+            Num::Small(n) => Some(*n),
+            Num::Big(_) => None,
+        }
+    }
+
+    fn to_f64(&self) -> f64 {
+        match self {
+            Num::Small(n) => *n as f64,
+            Num::Big(v) => v.to_f64().unwrap_or(f64::INFINITY),
+        }
+    }
+
+    fn to_decimal_string(&self) -> String {
+        match self {
+            Num::Small(n) => n.to_string(),
+            Num::Big(v) => v.to_string(),
+        }
+    }
+}
+
+/// The heap box behind a `BigInt` value. Owns the number and an atomic refcount.
 /// Atomic (like `StreamBox`/`SharedBox`) purely as defence against a stray cross-thread touch —
 /// the cost is one box, not per-op.
 pub struct BigNumBox {
     rc: AtomicU32,
-    val: BigInt,
+    val: Num,
 }
 
 impl BigNumBox {
     /// Allocate a `BigNumBox` over `val`, boxed into a `TaggedVal*(TAG_BIGNUM)` with refcount 1.
     /// The returned pointer is a fresh +1-owned handle.
-    unsafe fn new_boxed(val: BigInt) -> *mut u8 {
+    unsafe fn new_boxed(val: Num) -> *mut u8 {
         let b = Box::into_raw(Box::new(BigNumBox { rc: AtomicU32::new(1), val }));
         alloc_tagged(TAG_BIGNUM, b as u64)
     }
 }
 
-/// Extract a `&BigInt` from a boxed `BigInt` value (TAG_BIGNUM). Returns `None` for null / wrong tag.
-unsafe fn borrow(p: *const u8) -> Option<&'static BigInt> {
+/// Extract the number from a boxed `BigInt` value (TAG_BIGNUM). Returns `None` for null / wrong tag.
+unsafe fn borrow(p: *const u8) -> Option<&'static Num> {
     if p.is_null() {
         return None;
     }
@@ -68,8 +219,8 @@ pub unsafe fn bignum_render(payload: *const u8) -> *mut LinString {
     if b.is_null() {
         return lin_string_from_bytes(b"0".as_ptr(), 1);
     }
-    let s = (*b).val.to_string();
-    lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+    let s = (*b).val.to_decimal_string();
+    crate::string::string_of(s.as_bytes())
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -79,7 +230,7 @@ pub unsafe fn bignum_render(payload: *const u8) -> *mut LinString {
 /// `bigInt(n)` — exact widen from an `Int64`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_bignum_from_int64(n: i64) -> *mut u8 {
-    BigNumBox::new_boxed(BigInt::from(n))
+    BigNumBox::new_boxed(Num::Small(n))
 }
 
 /// `parseBigInt(s)` — base-10 parse; `{ type:"error" }` on malformed input.
@@ -91,7 +242,7 @@ pub unsafe extern "C" fn lin_bignum_parse(s: *const u8) -> *mut u8 {
     };
     let trimmed = txt.trim();
     match BigInt::from_str(trimmed) {
-        Ok(v) => BigNumBox::new_boxed(v),
+        Ok(v) => BigNumBox::new_boxed(Num::from_big(v)),
         Err(_) => make_error_tagged(&format!("parseBigInt: not a base-10 integer: \"{txt}\"")),
     }
 }
@@ -99,21 +250,21 @@ pub unsafe extern "C" fn lin_bignum_parse(s: *const u8) -> *mut u8 {
 /// `zero` — the constant 0.
 #[no_mangle]
 pub unsafe extern "C" fn lin_bignum_zero() -> *mut u8 {
-    BigNumBox::new_boxed(BigInt::zero())
+    BigNumBox::new_boxed(Num::Small(0))
 }
 
 /// `one` — the constant 1.
 #[no_mangle]
 pub unsafe extern "C" fn lin_bignum_one() -> *mut u8 {
-    BigNumBox::new_boxed(BigInt::one())
+    BigNumBox::new_boxed(Num::Small(1))
 }
 
 // ----------------------------------------------------------------------------------------------
 // Arithmetic (each borrows its args, returns a fresh +1 handle)
 // ----------------------------------------------------------------------------------------------
 
-/// Apply a binary op over two borrowed BigInts; non-bignum args fault to an Error.
-unsafe fn binop(a: *const u8, b: *const u8, name: &str, f: impl FnOnce(&BigInt, &BigInt) -> BigInt) -> *mut u8 {
+/// Apply a binary op over two borrowed numbers; non-bignum args fault to an Error.
+unsafe fn binop(a: *const u8, b: *const u8, name: &str, f: impl FnOnce(&Num, &Num) -> Num) -> *mut u8 {
     match (borrow(a), borrow(b)) {
         (Some(x), Some(y)) => BigNumBox::new_boxed(f(x, y)),
         _ => make_error_tagged(&format!("{name}: argument is not a BigInt")),
@@ -122,17 +273,17 @@ unsafe fn binop(a: *const u8, b: *const u8, name: &str, f: impl FnOnce(&BigInt, 
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_bignum_add(a: *const u8, b: *const u8) -> *mut u8 {
-    binop(a, b, "add", |x, y| x + y)
+    binop(a, b, "add", Num::add)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_bignum_sub(a: *const u8, b: *const u8) -> *mut u8 {
-    binop(a, b, "sub", |x, y| x - y)
+    binop(a, b, "sub", Num::sub)
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_bignum_mul(a: *const u8, b: *const u8) -> *mut u8 {
-    binop(a, b, "mul", |x, y| x * y)
+    binop(a, b, "mul", Num::mul)
 }
 
 /// `div(a, b)` — truncating integer division. `Error` on divide-by-zero.
@@ -143,7 +294,7 @@ pub unsafe extern "C" fn lin_bignum_div(a: *const u8, b: *const u8) -> *mut u8 {
             if y.is_zero() {
                 return make_error_tagged("div: division by zero");
             }
-            BigNumBox::new_boxed(x / y)
+            BigNumBox::new_boxed(x.div(y))
         }
         _ => make_error_tagged("div: argument is not a BigInt"),
     }
@@ -157,7 +308,7 @@ pub unsafe extern "C" fn lin_bignum_mod(a: *const u8, b: *const u8) -> *mut u8 {
             if y.is_zero() {
                 return make_error_tagged("mod: division by zero");
             }
-            BigNumBox::new_boxed(x % y)
+            BigNumBox::new_boxed(x.rem(y))
         }
         _ => make_error_tagged("mod: argument is not a BigInt"),
     }
@@ -173,7 +324,7 @@ pub unsafe extern "C" fn lin_bignum_pow(a: *const u8, e: i64) -> *mut u8 {
     if e < 0 {
         return make_error_tagged("pow: negative exponent");
     }
-    BigNumBox::new_boxed(x.pow(e as u32))
+    BigNumBox::new_boxed(Num::from_big(x.big().pow(e as u32)))
 }
 
 /// `modPow(base, exp, modulus)` — `base^exp mod modulus` without materialising `base^exp`.
@@ -185,10 +336,10 @@ pub unsafe extern "C" fn lin_bignum_modpow(base: *const u8, exp: *const u8, modu
             if m.is_zero() {
                 return make_error_tagged("modPow: modulus is zero");
             }
-            if e.is_negative() {
+            if e.signum() < 0 {
                 return make_error_tagged("modPow: negative exponent");
             }
-            BigNumBox::new_boxed(b.modpow(e, m))
+            BigNumBox::new_boxed(Num::from_big(b.big().modpow(&e.big(), &m.big())))
         }
         _ => make_error_tagged("modPow: argument is not a BigInt"),
     }
@@ -198,7 +349,7 @@ pub unsafe extern "C" fn lin_bignum_modpow(base: *const u8, exp: *const u8, modu
 #[no_mangle]
 pub unsafe extern "C" fn lin_bignum_neg(a: *const u8) -> *mut u8 {
     match borrow(a) {
-        Some(x) => BigNumBox::new_boxed(-x),
+        Some(x) => BigNumBox::new_boxed(x.neg()),
         None => make_error_tagged("neg: argument is not a BigInt"),
     }
 }
@@ -220,11 +371,7 @@ pub unsafe extern "C" fn lin_bignum_abs(a: *const u8) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn lin_bignum_cmp(a: *const u8, b: *const u8) -> i32 {
     match (borrow(a), borrow(b)) {
-        (Some(x), Some(y)) => match x.cmp(y) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-        },
+        (Some(x), Some(y)) => x.cmp(y) as i32,
         _ => 0,
     }
 }
@@ -232,18 +379,7 @@ pub unsafe extern "C" fn lin_bignum_cmp(a: *const u8, b: *const u8) -> i32 {
 /// `sign(a)` — -1, 0, or 1.
 #[no_mangle]
 pub unsafe extern "C" fn lin_bignum_sign(a: *const u8) -> i32 {
-    match borrow(a) {
-        Some(x) => {
-            if x.is_zero() {
-                0
-            } else if x.is_negative() {
-                -1
-            } else {
-                1
-            }
-        }
-        None => 0,
-    }
+    borrow(a).map_or(0, Num::signum)
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -253,11 +389,11 @@ pub unsafe extern "C" fn lin_bignum_sign(a: *const u8) -> i32 {
 /// `toString(a)` — base-10 with a leading `-` if negative. Returns a bare `LinString*` (the
 /// `=> String` foreign ABI: NOT a boxed TaggedVal).
 #[no_mangle]
-pub unsafe extern "C" fn lin_bignum_to_string(a: *const u8) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_bignum_to_string(a: *const u8) -> *mut LinString {
     match borrow(a) {
         Some(x) => {
-            let s = x.to_string();
-            lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+            let s = x.to_decimal_string();
+            crate::string::string_of(s.as_bytes())
         }
         None => lin_string_from_bytes(b"0".as_ptr(), 1),
     }
@@ -284,7 +420,7 @@ unsafe fn bignum_to_int64_boxed(a: *const u8) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn lin_bignum_to_float64(a: *const u8) -> f64 {
     match borrow(a) {
-        Some(x) => x.to_f64().unwrap_or(f64::INFINITY),
+        Some(x) => x.to_f64(),
         None => 0.0,
     }
 }
@@ -337,6 +473,65 @@ mod tests {
             assert_eq!((*s).as_str(), "120");
             crate::string::lin_string_release(s);
             crate::tagged::lin_tagged_release(acc);
+        }
+    }
+
+    fn form(n: &Num) -> (bool, BigInt) {
+        (matches!(n, Num::Small(_)), n.big().into_owned())
+    }
+
+    // The edges of `i64` and `i128`, small numbers, and random ones of every width.
+    fn operands() -> Vec<BigInt> {
+        let mut out: Vec<BigInt> = Vec::new();
+        for edge in [BigInt::from(i64::MIN), BigInt::from(i64::MAX), BigInt::from(i128::MIN), BigInt::from(i128::MAX), BigInt::zero(), BigInt::from(u64::MAX), BigInt::from(1u64 << 53), BigInt::from(1u64 << 32)] {
+            for by in -2i64..=2 {
+                out.push(&edge + by);
+                out.push(-(&edge + by));
+            }
+        }
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..160 {
+            let bits = next() % 200;
+            let mut v = BigInt::zero();
+            for _ in 0..4 {
+                v = (v << 64u32) + BigInt::from(next());
+            }
+            v >>= (256 - bits) as u32;
+            out.push(if next() & 1 == 0 { v } else { -v });
+        }
+        out
+    }
+
+    #[test]
+    fn every_operation_agrees_with_num_bigint_and_keeps_one_form() {
+        let canonical = |v: BigInt| (v.to_i64().is_some(), v);
+        let values = operands();
+        for x in &values {
+            let a = Num::from_big(x.clone());
+            assert_eq!(form(&a), canonical(x.clone()));
+            assert_eq!(form(&a.neg()), canonical(-x), "neg {x}");
+            assert_eq!(form(&a.abs()), canonical(x.abs()), "abs {x}");
+            assert_eq!(a.signum().cmp(&0), x.cmp(&BigInt::zero()), "sign {x}");
+            assert_eq!(a.to_i64(), x.to_i64(), "toInt64 {x}");
+            assert_eq!(a.to_f64().to_bits(), x.to_f64().unwrap_or(f64::INFINITY).to_bits(), "toFloat64 {x}");
+            assert_eq!(a.to_decimal_string(), x.to_string());
+            for y in &values {
+                let b = Num::from_big(y.clone());
+                assert_eq!(form(&a.add(&b)), canonical(x + y), "{x} + {y}");
+                assert_eq!(form(&a.sub(&b)), canonical(x - y), "{x} - {y}");
+                assert_eq!(form(&a.mul(&b)), canonical(x * y), "{x} * {y}");
+                assert_eq!(a.cmp(&b), x.cmp(y), "{x} cmp {y}");
+                if !b.is_zero() {
+                    assert_eq!(form(&a.div(&b)), canonical(x / y), "{x} / {y}");
+                    assert_eq!(form(&a.rem(&b)), canonical(x % y), "{x} % {y}");
+                }
+            }
         }
     }
 

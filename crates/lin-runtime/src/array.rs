@@ -191,6 +191,21 @@ pub unsafe extern "C" fn lin_array_alloc(initial_cap: u64) -> *mut LinArray {
     ptr
 }
 
+/// A list of the `len` strings `next` gives, each with a ref for the list.
+///
+/// # Safety
+/// `next` returns live strings and does not unwind.
+#[inline(always)]
+pub(crate) unsafe fn string_list(len: usize, mut next: impl FnMut() -> *mut crate::string::LinString) -> *mut LinArray {
+    let arr = lin_array_alloc(len as u64);
+    for i in 0..len {
+        let payload = next() as u64;
+        (*arr).data.add(i).write(LinArrayElem { tag: crate::tagged::TAG_STR, _pad: [0; 7], payload });
+    }
+    (*arr).len = len as u64;
+    arr
+}
+
 /// A writable list of the contents of `src`, a constant literal held as static data: its lists are
 /// copied, and its strings, which are immortal, shared.
 #[no_mangle]
@@ -269,6 +284,12 @@ pub unsafe fn lin_flat_array_from_i64_keys(
     len: u64,
     elem_tag: u8,
 ) -> *mut LinArray {
+    flat_array_of_keys(len, elem_tag, |i| *keys.add(i))
+}
+
+/// [`lin_flat_array_from_i64_keys`] with the `i`th key given by `key`.
+#[inline(always)]
+pub(crate) unsafe fn flat_array_of_keys(len: u64, elem_tag: u8, key: impl Fn(usize) -> i64) -> *mut LinArray {
     let cap = len.max(1);
     let (esize, ealign) = flat_elem_size_align(elem_tag);
     let ptr = alloc_header();
@@ -284,7 +305,7 @@ pub unsafe fn lin_flat_array_from_i64_keys(
     let data = alloc(data_layout) as *mut u8;
     (*ptr).data = data as *mut LinArrayElem;
     for i in 0..len as usize {
-        let k = *keys.add(i);
+        let k = key(i);
         // Narrow the i64 key to the element width and store it raw at the correct stride.
         match esize {
             1 => *(data.add(i)) = k as u8,
@@ -357,8 +378,14 @@ unsafe fn release_elements(arr: *mut LinArray, from: usize, count: usize) {
             let drop_elems: unsafe extern "C-unwind" fn(*const LinArrayElem, u64) = std::mem::transmute((*arr).elem_drop);
             drop_elems(slots, count as u64);
         } else {
+            // A list of strings, the common one, is released without the call and dispatch for each.
             for i in 0..count {
-                release_tagged_elem(slots.add(i));
+                let slot = slots.add(i);
+                if (*slot).tag == crate::tagged::TAG_STR {
+                    crate::string::release_string((*slot).payload as *mut crate::string::LinString);
+                } else {
+                    release_tagged_elem(slot);
+                }
             }
         }
     } else if (*arr).elem_tag == SEALED_ARRAY_TAG {
@@ -388,6 +415,41 @@ unsafe fn element_size_align(arr: *const LinArray) -> (usize, usize) {
         SEALED_ARRAY_TAG => ((*arr).elem_stride.max(1) as usize, 8),
         SEALED_PTR_ARRAY_TAG => (8, 8),
         tag => flat_elem_size_align(tag),
+    }
+}
+
+/// Set the capacity of `arr`, which has no free slots in front, to `cap` slots. Where there is no
+/// memory for that, `arr` is left as it is.
+unsafe fn set_capacity(arr: *mut LinArray, cap: usize) {
+    debug_assert_eq!((*arr).front, 0);
+    let (size, align) = element_size_align(arr);
+    let layout = Layout::from_size_align_unchecked(size * (*arr).cap as usize, align);
+    let Some(bytes) = size.checked_mul(cap).filter(|&bytes| bytes <= isize::MAX as usize) else {
+        return;
+    };
+    let data = realloc((*arr).data as *mut u8, layout, bytes);
+    if data.is_null() {
+        return;
+    }
+    (*arr).data = data as *mut LinArrayElem;
+    (*arr).cap = cap as u64;
+}
+
+/// Give the new, empty result of a `filter` room for all `len` elements of a large source, so that
+/// it never grows.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_reserve_filtered(arr: *mut LinArray, len: u64) {
+    if len > (*arr).cap {
+        set_capacity(arr, len as usize);
+    }
+}
+
+/// Give back what `lin_array_reserve_filtered` reserved when less than half of it was used.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_trim_filtered(arr: *mut LinArray) {
+    let len = (*arr).len;
+    if len < (*arr).cap / 2 {
+        set_capacity(arr, (len as usize).max(4));
     }
 }
 
@@ -4566,7 +4628,7 @@ mod free_layout_tests {
         unsafe {
             // Build the growing-accumulator pattern that the pure-Lin/concat path mishandles:
             // acc = append(acc, freshString) in a loop, releasing the previous acc each round.
-            let mk = |s: &str| crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+            let mk = |s: &str| crate::string::lin_string_from_bytes(s.as_ptr(), s.len());
             let mut acc = lin_array_alloc(4); // empty tagged
             (*acc).len = 0;
             for i in 0..200 {
@@ -4854,6 +4916,25 @@ mod unshare_tests {
             assert_eq!((*(*arr).data).tag, crate::tagged::TAG_ARRAY);
             (*(*out).data).tag = crate::tagged::TAG_ARRAY;
             lin_array_release(out);
+            lin_array_release(arr);
+        }
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    #[test]
+    fn a_reservation_that_cannot_be_made_is_not_made() {
+        unsafe {
+            let arr = lin_array_alloc(4);
+            for len in [u64::MAX, u64::MAX / 32, 1 << 50] {
+                lin_array_reserve_filtered(arr, len);
+                assert_eq!((*arr).cap, 4);
+            }
+            lin_array_reserve_filtered(arr, 1000);
+            assert_eq!((*arr).cap, 1000);
             lin_array_release(arr);
         }
     }

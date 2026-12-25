@@ -4653,7 +4653,7 @@ show("-3.0")
         format!("{} {matched} {}", list(is_), list(from))
     };
     assert_eq!(
-        run(&src.replace("@FILE@", workspace_root().join("target/lin_literal_values.json").to_str().unwrap())),
+        run(&src.replace("@FILE@", scratch("lin_literal_values.json").to_str().unwrap())),
         [
             row([1, 0, 0, 0, 0, 0], "no", [1, 0, 0, 0, 0, 0]),
             row([0, 0, 0, 0, 0, 0], "no", [0, 0, 0, 0, 0, 0]),

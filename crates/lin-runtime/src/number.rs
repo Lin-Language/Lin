@@ -465,7 +465,7 @@ mod range_parse_tests {
         ($parse:expr, $range:expr) => {
             unsafe {
                 for input in INPUTS {
-                    let s = lin_string_from_bytes(input.as_ptr(), input.len() as u32);
+                    let s = lin_string_from_bytes(input.as_ptr(), input.len());
                     let n = input.chars().count() as i32;
                     for &a in &bounds(n) {
                         for &b in &bounds(n) {

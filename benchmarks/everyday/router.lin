@@ -1,0 +1,61 @@
+import { print } from "std/io"
+import { range, for, map, find } from "std/iter"
+import { split, toString, join } from "std/string"
+import { length } from "std/array"
+import { matchPath } from "std/http"
+import { parseQuery } from "std/encoding"
+
+type Route = { "name": String, "pattern": String }
+
+val routes: Route[] = [
+  { "name": "home", "pattern": "/" },
+  { "name": "users", "pattern": "/users" },
+  { "name": "user", "pattern": "/users/:id" },
+  { "name": "posts", "pattern": "/users/:id/posts" },
+  { "name": "post", "pattern": "/users/:id/posts/:post" },
+  { "name": "search", "pattern": "/search" },
+  { "name": "asset", "pattern": "/static/:dir/:file" }
+]
+
+val url = (i: Int32): String =>
+  val k = i % 8
+  return if k == 0 then
+    "/"
+  else if k == 1 then
+    "/users?page=${i % 17}&sort=name"
+  else if k == 2 then
+    "/users/${i % 901}"
+  else if k == 3 then
+    "/users/${i % 901}/posts?limit=10&tag=a%20b&tag=c+d"
+  else if k == 4 then
+    "/users/${i % 901}/posts/${i % 77}"
+  else if k == 5 then
+    "/search?q=hello+world&lang=en&n=${i % 13}"
+  else if k == 6 then
+    "/static/css/site${i % 5}.css"
+  else
+    "/missing/${i}"
+
+val handle = (line: String, hits: { String: Int32 }): Int32 =>
+  val parts = line.split("?")
+  val path = parts[0]
+  val query = if parts.length() > 1 then parseQuery(parts[1]) else {}
+  var score = 0
+  (query["page"] ?? []).for(p => score = score + p.length())
+  (query["tag"] ?? []).for(p => score = score + p.length())
+  (query["q"] ?? []).for(p => score = score + p.length())
+  val route = routes.find(r => matchPath(path, r["pattern"]) != null)
+  val name = route["name"] ?? "404"
+  hits[name] = (hits[name] ?? 0) + 1
+  if route != null then
+    val params = matchPath(path, route["pattern"])
+    if params != null then
+      score = score + (params["id"] ?? "").length() + (params["file"] ?? "").length()
+  return score
+
+val hits: { String: Int32 } = {}
+var total = 0
+range(0, 240000).for(i => total = total + handle(url(i), hits))
+print("score ${total}")
+routes.for(r => print("${r["name"]} ${hits[r["name"]] ?? 0}"))
+print("404 ${hits["404"] ?? 0}")

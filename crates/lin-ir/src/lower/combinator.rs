@@ -673,6 +673,13 @@ pub(crate) fn inline_lambda_body_packed_view(
     let elem_slot = params.first().map(|p| p.slot);
     if let Some(slot) = elem_slot {
         ctx.packed_elem_slots.insert(slot, (array, index, elem_ty.clone()));
+        // The address is worth keeping only for reads in an inner loop: taken on every pass of this
+        // one, it would stop LLVM testing the list's layout once, outside it.
+        if super::effects::read_in_function(body, slot) && !ctx.effects.of_body(&[], body).moves_records() {
+            let dst = builder.alloc_temp(Type::Int64);
+            builder.emit(Instruction::SealedElemBase { dst, array, index, arr_ty: Type::Array(Box::new(elem_ty.clone())) });
+            ctx.elem_bases.insert(slot, dst);
+        }
     }
     // Optional index param: bind exactly as the generic inline path does.
     if let Some(p) = params.get(1) {
@@ -685,6 +692,7 @@ pub(crate) fn inline_lambda_body_packed_view(
     let (raw, body_ty) = finish_ret_exit(builder, raw, raw_ty);
     if let Some(slot) = elem_slot {
         ctx.packed_elem_slots.remove(&slot);
+        ctx.elem_bases.remove(&slot);
     }
     (raw, body_ty)
 }
@@ -4014,6 +4022,40 @@ fn lower_map_step(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuil
     out
 }
 
+/// The shortest source whose length `filter` reserves for: about 1 MB of elements.
+const FILTER_RESERVE_FROM: i64 = 1 << 18;
+
+/// Before the loop of a `filter` over `len` elements: reserve them all if there are many. The result
+/// is the test `trim_filtered` branches on again. A counted range takes no memory for its elements,
+/// so its length says nothing of what there is room for, and nothing is reserved.
+fn reserve_filtered(source: LoopSource, out: Temp, len: Temp, builder: &mut FuncBuilder) -> Option<Temp> {
+    if matches!(source, LoopSource::Counter { .. }) {
+        return None;
+    }
+    let from = builder.const_temp(Const::Int(FILTER_RESERVE_FROM, Type::Int64));
+    let large = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Binary { dst: large, op: BinOp::GtEq, lhs: len, rhs: from, operand_ty: Type::Int64, ty: Type::Bool });
+    call_when(large, "lin_array_reserve_filtered", vec![out, len], builder);
+    Some(large)
+}
+
+fn trim_filtered(out: Temp, large: Option<Temp>, builder: &mut FuncBuilder) {
+    if let Some(large) = large {
+        call_when(large, "lin_array_trim_filtered", vec![out], builder);
+    }
+}
+
+fn call_when(cond: Temp, runtime_fn: &str, args: Vec<Temp>, builder: &mut FuncBuilder) {
+    let call_block = builder.alloc_block("filter_large");
+    let join_block = builder.alloc_block("filter_sized");
+    builder.terminate(Terminator::CondJump { cond, then_block: call_block, else_block: join_block });
+    builder.switch_to(call_block);
+    let dst = builder.alloc_temp(Type::Null);
+    builder.emit(Instruction::Call { dst, callee: CallTarget::Named(runtime_fn.to_string()), args, ret_ty: Type::Null });
+    builder.terminate(Terminator::Jump(join_block));
+    builder.switch_to(join_block);
+}
+
 /// `filter(iterable, pred)` → new array of elements where `pred(elem)` is true.
 pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
     let iterable_ty = args[0].ty();
@@ -4108,6 +4150,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
     }
 
     let source = LoopSource::lower(&args[0], builder, ctx);
+    let len = source.len(&iterable_ty, builder);
 
     // DEVIRTUALIZED FAST PATH (path-8-B): a BARE statically-known predicate (`xs.filter(isEven)`)
     // is called DIRECTLY per element — no closure shell / boxed-ABI / indirect dispatch. The
@@ -4115,7 +4158,8 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
     // native param repr. The keep/skip split + element-box reclaim is byte-for-byte the closure path.
     if let Some((target, native_params)) = bare_fn_call_target(&args[1], builder, ctx) {
         let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
-        emit_index_loop(source, &iterable_ty, &elem_ty, builder, ctx, |i, elem, b, _| {
+        let large = reserve_filtered(source, out, len, builder);
+        emit_index_loop_with_len(source, &iterable_ty, &elem_ty, len, builder, ctx, |i, elem, b, _| {
             let idx = narrow_loop_index(i, b);
             let keep = call_body_direct(
                 target.clone(), &[(elem, elem_ty.clone()), (idx, Type::Int32)], &native_params, &Type::Bool, b);
@@ -4130,6 +4174,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
+        trim_filtered(out, large, builder);
         return out;
     }
 
@@ -4142,7 +4187,8 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         let lam_params = lam_params.to_vec();
         let lam_body = lam_body.clone();
         let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
-        emit_index_loop(source, &iterable_ty, &elem_ty, builder, ctx, |i, elem, b, c| {
+        let large = reserve_filtered(source, out, len, builder);
+        emit_index_loop_with_len(source, &iterable_ty, &elem_ty, len, builder, ctx, |i, elem, b, c| {
             // Optional 0-based SOURCE index (the source position, even though filter's OUTPUT
             // position differs); narrowed Int64→Int32. Ignored by a 1-param predicate.
             let idx = narrow_loop_index(i, b);
@@ -4175,12 +4221,14 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
             b.terminate(Terminator::Jump(join_block));
             b.switch_to(join_block);
         });
+        trim_filtered(out, large, builder);
         return out;
     }
 
     let pred = lower_callback_in_safe_ctx(&args[1], builder, ctx);
     let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
-    emit_index_loop(source, &iterable_ty, &elem_ty, builder, ctx, |i, elem, b, _| {
+    let large = reserve_filtered(source, out, len, builder);
+    emit_index_loop_with_len(source, &iterable_ty, &elem_ty, len, builder, ctx, |i, elem, b, _| {
         let idx = narrow_loop_index(i, b);
         let keep = call_body_closure(pred, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &param_tys, &Type::Bool, b);
         let keep_block = b.alloc_block("filter_keep");
@@ -4196,6 +4244,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         b.terminate(Terminator::Jump(join_block));
         b.switch_to(join_block);
     });
+    trim_filtered(out, large, builder);
     out
 }
 
@@ -4815,6 +4864,11 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     };
 
     let arr = lower_expr(&args[0], builder, ctx);
+    if let Some(descending) = super::natural_order::of_comparator(&args[1], &ctx.natural_orders) {
+        if let Some(sorted) = sort_natural(arr, &arr_ty, &elem_ty, result_type, descending, builder) {
+            return sorted;
+        }
+    }
     let (lam_params, lam_body) = match inlinable_capturing_lambda(&args[1], builder, ctx) {
         Some((params, body)) => (params.to_vec(), body.clone()),
         None => comparator_as_lambda(&args[1], builder, ctx),
@@ -4889,6 +4943,39 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.switch_to(sorted);
     }
     copy_records(snapshot, result_type, n, &elem_ty, result_type, builder, Some(order.0))
+}
+
+/// A sorted copy of a list of strings or integers in natural order, without calling the comparator:
+/// equal elements cannot be told apart, so any correct sort gives what the merge would have. `None`
+/// for other elements (floats, whose NaN is neither below nor above).
+fn sort_natural(arr: Temp, arr_ty: &Type, elem_ty: &Type, result_type: &Type, descending: bool, builder: &mut FuncBuilder) -> Option<Temp> {
+    let flat = FlatElemKind::from_type(elem_ty);
+    let symbol = match flat {
+        Some(FlatElemKind::F32 | FlatElemKind::F64) => return None,
+        Some(_) => "lin_sort_natural_ints",
+        None if *elem_ty == Type::Str => "lin_sort_natural_strings",
+        None => return None,
+    };
+    let n = emit_iterable_len(arr, arr_ty, builder);
+    let out = match flat {
+        Some(flat) => {
+            let tag = builder.const_temp(Const::Int(flat_array_tag(flat) as i64, Type::UInt8));
+            let start = builder.const_temp(Const::Int(0, Type::Int64));
+            let buf = builder.alloc_temp(result_type.clone());
+            builder.emit(Instruction::Call {
+                dst: buf,
+                callee: CallTarget::Named("lin_array_slice_as".to_string()),
+                args: vec![arr, start, n, tag],
+                ret_ty: result_type.clone(),
+            });
+            buf
+        }
+        None => copy_records(arr, arr_ty, n, elem_ty, result_type, builder, None),
+    };
+    let descending = builder.const_temp(Const::Int(descending as i64, Type::Int32));
+    let done = builder.alloc_temp(Type::Int32);
+    builder.emit(Instruction::Call { dst: done, callee: CallTarget::Named(symbol.to_string()), args: vec![out, descending], ret_ty: Type::Int32 });
+    Some(out)
 }
 
 /// The runtime's element tag for a flat list of `kind`.

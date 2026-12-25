@@ -41,6 +41,7 @@ mod find_position;
 mod iter_source;
 pub(crate) mod inline_spec;
 mod from_entries;
+mod natural_order;
 mod block_search;
 mod joined_ranges;
 mod windows;
@@ -172,6 +173,9 @@ pub fn lower_entry_module_with_imports(
     }
     ctx.intrinsics = module.intrinsics.clone();
     ctx.next_slot = crate::monomorphize::max_slot(module) + 1;
+    for stmt in &module.statements {
+        natural_order::note(stmt, &mut ctx.natural_orders);
+    }
 
     // Allocate the main function id FIRST so it is FuncId(0): codegen names the
     // FuncId(0) function "main", and everything else `__lin_fn_<id>` or its own name.
@@ -602,8 +606,12 @@ fn init_guard_id(module_key: &str, stmt_index: usize) -> u64 {
     h | (1 << 63)
 }
 
-/// Emit the once-guarded init function for one top-level definition (#298): `if done return;
-/// r = lin_entry_begin(id); if r == 2 or r == 3 fault; if r == 0 return; <definition>; make the bound values
+/// Ends the name of the function holding a once-guarded definition, which codegen keeps out of line
+/// so that the check in front of it can be inlined.
+pub const ONCE_SUFFIX: &str = "__once";
+
+/// Emit the once-guarded init function for one top-level definition (#298): `if done return;` and a
+/// call to a second function, `r = lin_entry_begin(id); if r == 2 or r == 3 fault; if r == 0 return; <definition>; make the bound values
 /// immortal; done = true; lin_entry_end(id)`. `lin_entry_begin` (runtime, `entry_once.rs`) makes the
 /// definition run exactly once across threads: the same thread re-entering it while it runs is
 /// reading the definition during its own initialisation (a runtime fault), another thread waits
@@ -616,9 +624,25 @@ fn init_guard_id(module_key: &str, stmt_index: usize) -> u64 {
 fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, bound: &[(usize, Type)], ctx: &mut LowerCtx) {
     // A per-statement flag global; ids are small indices, so these never collide with real slots.
     let flag_slot = usize::MAX - 1 - id as usize;
+    let once = format!("{}{}", sym, ONCE_SUFFIX);
+    let mut check_done = FuncBuilder::new(ctx.alloc_func_id(), Some(sym.to_string()), vec![], false, Type::Null, ctx.intrinsics.clone());
+    let slow = check_done.alloc_block("entry_init_slow");
+    let ready = check_done.alloc_block("entry_init_ready");
+    let flag = check_done.alloc_temp(Type::Bool);
+    check_done.emit(Instruction::GlobalValGet { dst: flag, slot: flag_slot, ty: Type::Bool, immutable: false });
+    check_done.terminate(Terminator::CondJump { cond: flag, then_block: ready, else_block: slow });
+    check_done.switch_to(slow);
+    let called = check_done.alloc_temp(Type::Null);
+    check_done.emit(Instruction::Call { dst: called, callee: CallTarget::Named(once.clone()), args: vec![], ret_ty: Type::Null });
+    check_done.terminate(Terminator::Jump(ready));
+    check_done.switch_to(ready);
+    check_done.terminate(Terminator::Return(None));
+    check_done.seal();
+    ctx.functions.push(check_done.finish());
+
     let fid = ctx.alloc_func_id();
     ctx.initialises.insert(fid, bound.iter().map(|(slot, _)| *slot).collect());
-    let mut ib = FuncBuilder::new(fid, Some(sym.to_string()), vec![], false, Type::Null, ctx.intrinsics.clone());
+    let mut ib = FuncBuilder::new(fid, Some(once), vec![], false, Type::Null, ctx.intrinsics.clone());
     let begin = ib.alloc_block("entry_init_begin");
     let cycle = ib.alloc_block("entry_init_cycle");
     let not_reentered = ib.alloc_block("entry_init_not_reentered");
@@ -626,9 +650,7 @@ fn emit_entry_init_fn(stmt: &TypedStmt, id: u32, rt_id: u64, sym: &str, bound: &
     let check = ib.alloc_block("entry_init_check");
     let do_init = ib.alloc_block("entry_init_do");
     let done = ib.alloc_block("entry_init_done");
-    let flag = ib.alloc_temp(Type::Bool);
-    ib.emit(Instruction::GlobalValGet { dst: flag, slot: flag_slot, ty: Type::Bool, immutable: false });
-    ib.terminate(Terminator::CondJump { cond: flag, then_block: done, else_block: begin });
+    ib.terminate(Terminator::Jump(begin));
     ib.switch_to(begin);
     let id_t = ib.const_temp(Const::Int(rt_id as i64, Type::Int64));
     let go = ib.alloc_temp(Type::Int32);
@@ -849,6 +871,12 @@ pub fn lower_import_module_with_imports(
     }
     ctx.intrinsics = module.intrinsics.clone();
     ctx.next_slot = crate::monomorphize::max_slot(module) + 1;
+    for stmt in &module.statements {
+        let mocked = matches!(stmt, TypedStmt::Val { name: Some(name), .. } if replaced_exports.contains(name));
+        if !mocked {
+            natural_order::note(stmt, &mut ctx.natural_orders);
+        }
+    }
 
     // Pre-assign a FuncId + mangled symbol name to every top-level function so sibling
     // Direct calls (and the importer's Named calls) resolve to the same symbol.
@@ -1195,6 +1223,8 @@ pub(crate) struct LowerCtx {
     /// export is mocked by an owned `{sym}__val` wrapper rather than the exporter's module global,
     /// so importers read it owned through that wrapper.
     replaced_syms: std::collections::HashSet<String>,
+    /// Comparators bound to a `val` that sort in natural order, by slot: descending or not.
+    pub(crate) natural_orders: HashMap<usize, bool>,
     /// Imported-module `val` slots whose value is a scalar or string LITERAL. They have no global and
     /// no guard: the `__valref`/`__val` wrappers just return the literal, so LLVM inlines and folds
     /// it into every importer exactly like a local constant.
@@ -1319,6 +1349,8 @@ pub(crate) struct LowerCtx {
     /// the inline combinator fast paths over a `is_sealed_scalar_array` receiver, and cleared when
     /// the inlined body's scope exits.
     packed_elem_slots: HashMap<usize, (Temp, Temp, Type)>,
+    /// The `SealedElemBase` of a view in `packed_elem_slots`.
+    elem_bases: HashMap<usize, Temp>,
     /// #298: top-level `val`/`var` slots of an entry module that a dependency imports back, each
     /// mapped to the symbol of its once-guarded init function. A read/write of such a global from
     /// anywhere (an entry function, an importer's `__val` wrapper) first calls that function, so
@@ -1416,6 +1448,7 @@ impl LowerCtx {
             runtime_flat_ret_slots: std::collections::HashSet::new(),
             import_val_slots: HashMap::new(),
             replaced_syms: std::collections::HashSet::new(),
+            natural_orders: HashMap::new(),
             literal_val_slots: std::collections::HashSet::new(),
             mutable_cell_slots: std::collections::HashSet::new(),
             branch_reassigned_var_slots: std::collections::HashSet::new(),
@@ -1451,6 +1484,7 @@ impl LowerCtx {
             thread_bound_imports: Default::default(),
             pending_group: None,
             packed_elem_slots: HashMap::new(),
+            elem_bases: HashMap::new(),
             entry_lazy: HashMap::new(),
             entry_stmt_init: HashMap::new(),
             import_val_borrowed: std::collections::HashSet::new(),

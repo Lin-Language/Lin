@@ -5751,6 +5751,89 @@ range(0, 40).for(i =>
     assert_eq!(out, vec!["x1"; 40]);
 }
 
+// BigInts that cross the Int64 range in both directions, held in maps and lists, shared with threads and frozen.
+#[test]
+fn test_bigint_values_across_the_int64_range() {
+    let src = r##"import { print } from "std/io"
+import { bigInt, add, sub, mul, div, mod, neg, cmp, toString, toInt64, toFloat64, zero, parseBigInt } from "std/bignum"
+import { range, for, map, reduce } from "std/iter"
+import { async, await, shared, withLock, get, frozen } from "std/async"
+
+val text = (v: BigInt | Error): String => if v is Error then v["message"] else v.toString()
+
+val walk = (seed: BigInt, n: Int32): String =>
+  var x = seed
+  var sum = zero
+  var kept: { String: BigInt } = {}
+  range(0, n).for(i =>
+    x = x.mul(bigInt(1000003)).add(bigInt(i))
+    if x.cmp(bigInt(1000000000000000000)) > 0 then x = bigInt(i + 1) else null
+    sum = sum.add(x).sub(bigInt(i)).neg().neg()
+    kept["k${i % 3}"] = (kept["k${i % 3}"] ?? zero).add(x.mul(x))
+  )
+  val q = sum.div(bigInt(-7))
+  val r = sum.mod(bigInt(-7))
+  return "${sum.toString()} ${text(q)} ${text(r)} ${kept["k0"]} ${kept["k1"]} ${kept["k2"]} ${sum.toFloat64()}"
+
+val big = frozen([zero, bigInt(9223372036854775807), bigInt(9223372036854775807).add(bigInt(1))])
+val cell = shared(bigInt(9223372036854775800))
+
+val main = () =>
+  print(walk(bigInt(7), 200))
+  val results = range(0, 4).map(t => async(() =>
+    range(0, 100).for(i => cell.withLock(v => v.add(bigInt(1))))
+    return walk(big[1], 50 + t)
+  )).map(p => p.await())
+  results.for(r => print("${r}"))
+  print(cell.get().toString())
+  print(big.reduce(zero, (a, b) => a.add(b)).toString())
+  print(text(parseBigInt("-9223372036854775808")))
+  print(text(parseBigInt("9223372036854775808")))
+  val back = parseBigInt("170141183460469231731687303715884105728")
+  if back is Error then print("error")
+  else
+    print("${back.toInt64()}")
+    print(text(back.div(back)))
+
+main()
+"##;
+    let expected = [
+        r#"6640053113099645 -948579016157092 1 882245057820115465 882250351300180261656785266561 882189 6640053113099645"#,
+        r#"376003057005804 -53714722429400 4 14297 14297114376228752 11896166544892954170338020216 376003057005804.0"#,
+        r#"425003400006392 -60714771429484 4 14297 14297114376228752 14297200159073127608006427260 425003400006392.0"#,
+        r#"425003400006393 -60714771429484 5 17001 14297114376228752 14297200159073127608006427260 425003400006393.0"#,
+        r#"425003452006549 -60714778858078 3 17001 17001136008272016 14297200159073127608006427260 425003452006549.0"#,
+        r#"9223372036854775800"#,
+        r#"18446744073709551615"#,
+        r#"-9223372036854775808"#,
+        r#"9223372036854775808"#,
+        r#"{"type": "error", "message": "toInt64: value out of Int64 range"}"#,
+        r#"1"#,
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// A map value read into one part of an interpolation is still borrowed while a later part is written out, and
+// writing a value out as text changes no map.
+#[test]
+fn test_a_bigint_read_from_a_map_is_borrowed_across_to_string() {
+    let src = r##"import { print } from "std/io"
+import { bigInt, add, zero, toFloat64 } from "std/bignum"
+import { range, for } from "std/iter"
+
+val show = (n: Int32): String =>
+  var kept: { String: BigInt } = {}
+  range(0, n).for(i => kept["a"] = (kept["a"] ?? zero).add(bigInt(i)))
+  return "${kept["a"]} ${zero.toFloat64()}"
+
+print(show(3))
+"##;
+    assert_eq!(run_rc_exact(src), vec!["3 0.0"]);
+}
+
 /// A folder of the test's own, with `target/keep` in it, for the tests that delete or truncate.
 #[cfg(unix)]
 fn fs_sandbox() -> (tempfile::TempDir, String) {
@@ -5854,4 +5937,129 @@ show(mv("{root}/soft", "{root}/elsewhere"))
     assert_eq!(std::fs::read_to_string(format!("{root}/hard")).unwrap(), "data");
     assert_eq!(std::fs::read_link(format!("{root}/elsewhere")).unwrap().to_str(), Some("x"));
     assert_eq!(std::fs::read_to_string(format!("{root}/x")).unwrap(), "data");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_a_stream_does_not_write_over_a_file_it_reads() {
+    let (_dir, root) = fs_sandbox();
+    let file = format!("{root}/x");
+    std::fs::write(&file, "a\nb\n").unwrap();
+    std::fs::write(format!("{root}/y"), "c\n").unwrap();
+    std::os::unix::fs::symlink(&file, format!("{root}/soft")).unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, lines, writeStream, writeLines, drain }} from "std/stream"
+import {{ gzip, gunzip }} from "std/compress"
+import {{ map, filter, take, concat }} from "std/iter"
+val show = (r: Null | Error): Null => print(if r is Error then "error" else "ok")
+show(readStream("{root}/x").writeStream("{root}/x").drain())
+show(readStream("{root}/x").writeStream("{root}/soft").drain())
+show(readStream("{root}/x").lines().writeLines("{root}/x").drain())
+show(readStream("{root}/x").lines().map(l => l).filter(_ => true).take(1).writeLines("{root}/x").drain())
+show(readStream("{root}/y").lines().concat(readStream("{root}/x").lines()).take(3).writeLines("{root}/x").drain())
+show(readStream("{root}/x").gzip().gunzip().writeStream("{root}/x").drain())
+show(readStream("{root}/y").writeStream("{root}/copy").drain())
+"#
+    ));
+    assert_eq!(out, vec!["error", "error", "error", "error", "error", "error", "ok"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
+    assert_eq!(std::fs::read_to_string(format!("{root}/copy")).unwrap(), "c\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_a_stream_still_writes_to_devices_and_pipes() {
+    let (_dir, root) = fs_sandbox();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, writeStream, drain }} from "std/stream"
+val show = (r: Null | Error): Null => print(if r is Error then r["message"] else "ok")
+show(readStream("/dev/null").writeStream("/dev/null").drain())
+show(readStream("{root}/target/keep").writeStream("/dev/null").drain())
+"#
+    ));
+    assert_eq!(out, vec!["ok", "ok"]);
+}
+
+#[test]
+fn test_a_temp_name_with_a_separator_is_an_error() {
+    let out = run(r#"import { print } from "std/io"
+import { tempFile, rm } from "std/fs"
+val show = (r: String | Error): Null =>
+  if r is Error then print("error")
+  else
+    val _ = rm(r, {})
+    print("made")
+show(tempFile({ "prefix": "../../x-" }))
+show(tempFile({ "prefix": "a/b" }))
+show(tempFile({ "suffix": "/../x" }))
+show(tempFile({ "prefix": "lin-", "suffix": ".tmp" }))
+"#);
+    assert_eq!(out, vec!["error", "error", "error", "made"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_a_bounded_stream_can_append_to_the_file_it_reads() {
+    let (_dir, root) = fs_sandbox();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, lines }} from "std/stream"
+import {{ for, take, takeWhile }} from "std/iter"
+import {{ writeFile, appendFile, readFile }} from "std/fs"
+val x = "{root}/x"
+val add = (line: String) =>
+  val _ = appendFile(x, "${{line}}\n")
+val _a = writeFile(x, "a\nb\nc\nd\n")
+val _b = readStream(x).lines().take(2).for(add)
+val _c = readStream(x).lines().takeWhile(line => line != "c").for(add)
+val text = readFile(x)
+if text is String then print(text)
+"#
+    ));
+    assert_eq!(out.join("\n").trim_end(), "a\nb\nc\nd\na\nb\na\nb");
+}
+
+/// The file is sparse: it has the length and no blocks.
+#[cfg(unix)]
+#[test]
+fn test_read_file_of_more_than_a_string_holds_is_an_error() {
+    let (_dir, root) = fs_sandbox();
+    let file = std::fs::File::create(format!("{root}/big")).unwrap();
+    file.set_len((4 << 30) + 10).unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readFile }} from "std/fs"
+val text = readFile("{root}/big")
+if text is Error then print(text["message"]) else print("read")
+"#
+    ));
+    assert_eq!(out, vec!["file is larger than 4 GB, the most a String can hold"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_glob_ends_on_links_which_loop() {
+    let (_dir, root) = fs_sandbox();
+    let d = format!("{root}/d");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(format!("{d}/x.lin"), "").unwrap();
+    std::os::unix::fs::symlink(".", format!("{d}/l1")).unwrap();
+    std::os::unix::fs::symlink(".", format!("{d}/l2")).unwrap();
+    let out = run_with_timeout(
+        &format!(
+            r#"import {{ print }} from "std/io"
+import {{ glob }} from "std/fs"
+import {{ join }} from "std/string"
+val show = (found: String[] | Error) =>
+  if found is Error then print("error") else print(found.join(" "))
+show(glob("{d}/**/*.lin"))
+show(glob("{d}/l1/*.lin"))
+"#
+        ),
+        "glob_loop",
+        60,
+    );
+    assert_eq!(out.trim_end(), format!("{d}/x.lin\n{d}/l1/x.lin"));
 }

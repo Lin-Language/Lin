@@ -4,7 +4,7 @@
 
 use crate::crypto::{make_byte_buf, read_byte_buf};
 use crate::fs::make_error_tagged;
-use crate::string::{LinString, lin_string_from_bytes};
+use crate::string::{LinString, string_of};
 use crate::tagged::{alloc_tagged, TAG_ARRAY};
 
 const PAD: u8 = b'=';
@@ -14,7 +14,7 @@ unsafe fn text_bytes<'a>(s: *const LinString) -> &'a [u8] {
 }
 
 unsafe fn ascii_string(bytes: &[u8]) -> *mut LinString {
-    lin_string_from_bytes(bytes.as_ptr(), bytes.len() as u32)
+    string_of(bytes)
 }
 
 unsafe fn decoded(result: Result<Vec<u8>, &str>) -> *mut u8 {

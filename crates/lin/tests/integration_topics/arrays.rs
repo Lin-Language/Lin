@@ -11922,7 +11922,7 @@ val l: (String | Int32)[][] = m
 
 #[test]
 fn test_steps_over_windows_of_a_number_list_in_either_storage() {
-    let json_path = workspace_root().join("target/window_storage.json");
+    let json_path = scratch("window_storage.json");
     let src = r#"import { print } from "std/io"
 import { writeFile, readJson } from "std/fs"
 import { toString } from "std/string"
@@ -14167,6 +14167,60 @@ print(toString(walk({ "stops": [1, 2, 3], "seen": [] }, [2, 0, 1])))
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "6");
 }
 
+/// An unrolled loop leaves many compares sharing one clamp and no loop to compute it again, which is cheaper
+/// than an extension in each.
+#[test]
+fn test_clamp_shared_by_an_unrolled_loop_is_kept() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_idx_shared_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_idx_shared_{id}"));
+    let ll_path = ws.join(format!("target/lin_test_idx_shared_{id}.ll"));
+    fs::write(
+        &src,
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { while, range, map } from "std/iter"
+
+val allowed = (grid: Int32[], cell: Int32, digit: Int32): Boolean =>
+  val row = cell / 9
+  val col = cell % 9
+  var i = 0
+  var ok = true
+  while(() =>
+    if !(ok && i < 9) then return false
+    val box = (row / 3 * 3 + i / 3) * 9 + col / 3 * 3 + i % 3
+    if grid[row * 9 + i] == digit || grid[i * 9 + col] == digit || grid[box] == digit then ok = false
+    i = i + 1
+    return true
+  )
+  return ok
+
+val count = (grid: Int32[], cell: Int32): Int32 =>
+  if cell >= 81 then return 0
+  val here = if allowed(grid, cell, cell % 9 + 1) then 1 else 0
+  return here + count(grid, cell + 1)
+
+print(toString(count(range(0, 81).map(i => i % 9), 0)))
+"#,
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let ll = fs::read_to_string(&ll_path).unwrap_or_default();
+    let ran = Command::new(&bin).output().expect("failed to run");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(&ll_path);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ll.contains("@llvm.umin.i64") && !ll.contains("%idx_in_len"), "the shared clamp was rewritten:\n{ll}");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "9");
+}
+
 #[test]
 fn test_index_edges_fault_with_the_index_as_written() {
     for (index, len, list) in [
@@ -14787,6 +14841,62 @@ fn test_tagged_list_stores() {
     }
 }
 
+/// The store releases the old string itself: literal, frozen, shared-between-threads and cursor-indexed
+/// strings, and a string the list holds twice.
+const STRING_STORES: &str = r#"import { print } from "std/io"
+import { async, await, frozen } from "std/async"
+import { range, for } from "std/iter"
+import { at, repeat } from "std/string"
+
+val shared: String[] = ["g${1}", "g${2}"]
+val constant = frozen(["f${1}", "f${2}"])
+
+val round = (n: Int32) =>
+  val long = "é${n}".repeat(100)
+  var xs: String[] = [long, "literal", constant[0], shared[0]]
+  val ch = xs[0].at(150)
+  xs[0] = "a${n}"
+  xs[1] = "b${n}"
+  xs[1] = "literal"
+  xs[2] = constant[1]
+  xs[3] = shared[1]
+  xs[3] = "c${n}"
+  val kept = "k${n}"
+  var twice: String[] = [kept, kept]
+  twice[0] = "d${n}"
+  val alias = twice
+  alias[1] = alias[0]
+  return "${ch} ${xs} ${twice} ${kept}"
+
+val main = () =>
+  val other = async(() => round(1000))
+  var last = ""
+  range(0, 200).for(n =>
+    last = round(n)
+    var own: String[] = [shared[0], shared[1]]
+    own[0] = own[1]
+    own[1] = "e${n}"
+  )
+  print(last)
+  print("${await(other)}")
+  print("${shared} ${constant}")
+
+main()
+"#;
+
+#[test]
+fn test_string_list_stores_release_the_old_string() {
+    let want = vec![
+        r#"9 ["a199", "literal", "f2", "c199"] ["d199", "d199"] k199"#,
+        r#"é ["a1000", "literal", "f2", "c1000"] ["d1000", "d1000"] k1000"#,
+        r#"["g1", "g2"] ["f1", "f2"]"#,
+    ];
+    assert_eq!(run_rc_exact(STRING_STORES), want);
+    if let Some(out) = run_asan_case(STRING_STORES, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
 #[test]
 fn test_tagged_list_store_faults() {
     for (index, message) in [("1", "array index 1 out of bounds (len 1)"), ("0 - 1", "array index -1 out of bounds (len 1)")] {
@@ -14795,5 +14905,958 @@ fn test_tagged_list_store_faults() {
         );
         let err = run_expecting_fault(&src);
         assert!(err.contains(message), "{src}\n{err}");
+    }
+}
+
+/// The address of a record element is taken once per pass for reads in an inner loop; anything that
+/// can move the record (growing the list, assigning its slot, a call into unknown code) rules it out.
+#[test]
+fn test_element_read_in_an_inner_loop_follows_its_list() {
+    let out = run_rc_strict(
+        r##"
+import { print } from "std/io"
+import { range, for, map, some, find } from "std/iter"
+import { push, pop, insertAt, removeAt, length } from "std/array"
+import { async, await } from "std/async"
+
+type Item = { "a": Int32, "name": String }
+type Holder = { "items": Item[] }
+
+val make = (n: Int32): Item[] => range(0, n).map(i => { "a": i + 1, "name": "n${i}" })
+val fresh = (a: Int32): Item => { "a": a, "name": "new${a}" }
+
+val grow = (xs: Item[]): Null => range(0, 50).for(i => xs.push(fresh(100)))
+val swapFirst = (xs: Item[], i: Int32): Null => xs[i] = fresh(1000)
+
+// reads only
+val plain = make(4)
+var total = 0
+var names = ""
+plain.for(p => range(0, 3).for(k =>
+  total = total + p["a"]
+  names = "${names}${p["name"]}"
+))
+print("plain ${total} ${names.length()}")
+
+// push through another name
+val xs = make(3)
+val other = xs
+var t1 = 0
+xs.for((p, i) => range(0, 2).for(k =>
+  t1 = t1 + p["a"]
+  if i == 0 && k == 0 then grow(other)
+  t1 = t1 + p["a"]
+))
+print("alias push ${t1} ${xs.length()}")
+
+val ys = make(3)
+val alias = ys
+var t2 = 0
+ys.for((p, i) => range(0, 2).for(k =>
+  if ys.length() < 40 then alias.insertAt(0, fresh(7))
+  t2 = t2 + p["a"]
+))
+print("alias insertAt ${t2} ${ys.length()}")
+
+// a captured var
+var cur = make(3)
+var t3 = 0
+cur.for((p, i) => range(0, 2).for(k =>
+  t3 = t3 + p["a"]
+  cur.push(fresh(5))
+  t3 = t3 + p["a"]
+))
+print("var push ${t3} ${cur.length()}")
+
+var gone: Item[] | Null = make(3)
+var t4 = 0
+match gone
+  is Null => print("none")
+  else => gone.for(p => range(0, 2).for(k =>
+    gone = null
+    val filler = make(8)
+    t4 = t4 + p["a"] + filler.length()
+  ))
+print("var dropped ${t4}")
+
+val held: Holder = { "items": make(3) }
+var t5 = 0
+held["items"].for(p => range(0, 2).for(k =>
+  held["items"] = make(1)
+  val filler = make(8)
+  t5 = t5 + p["a"] + p["name"].length() + filler.length()
+))
+print("field replaced ${t5}")
+
+// a call into a function that is not known
+val calls = [grow]
+val zs = make(3)
+var t6 = 0
+zs.for((p, i) => range(0, 2).for(k =>
+  t6 = t6 + p["a"]
+  if i == 0 && k == 0 then calls[0](zs)
+  t6 = t6 + p["a"] + p["name"].length()
+))
+print("unknown call ${t6} ${zs.length()}")
+
+val viaParam = (items: Item[], f: (Item[]) => Null): Int32 =>
+  var sum = 0
+  items.for((p, i) => range(0, 2).for(k =>
+    if i == 0 && k == 0 then f(items)
+    sum = sum + p["a"] + p["name"].length()
+  ))
+  return sum
+print("param call ${viaParam(make(3), grow)}")
+
+// a worker
+val ws = make(3)
+var t7 = 0
+ws.for(p => range(0, 2).for(k =>
+  val got = await(async(() => 5))
+  match got
+    is Error => print("err")
+    else => t7 = t7 + p["a"] + got
+))
+print("worker ${t7}")
+
+// the element replaced in its list
+val rs = make(3)
+var t8 = 0
+rs.for((p, i) => range(0, 3).for(k =>
+  t8 = t8 + p["a"] + p["name"].length()
+  rs[i] = fresh(k * 10)
+  val filler = make(8)
+  t8 = t8 + p["a"] + p["name"].length() + filler.length()
+))
+print("index set ${t8}")
+
+val qs = make(3)
+var t9 = 0
+qs.for((p, i) => range(0, 2).for(k =>
+  t9 = t9 + p["name"].length()
+  swapFirst(qs, i)
+  val filler = make(8)
+  t9 = t9 + p["a"] + p["name"].length() + filler.length()
+))
+print("index set in a call ${t9}")
+
+// fields written in place
+val ms = make(3)
+val same = ms
+var t10 = 0
+ms.for((p, i) => range(0, 3).for(k =>
+  val q = same[i]
+  q["name"] = "${q["name"]}+"
+  q["a"] = q["a"] + 1
+  t10 = t10 + p["a"] + p["name"].length()
+))
+print("field write ${t10}")
+
+// three deep, early exit, a closure that escapes
+val deep = make(3)
+var t11 = 0
+deep.for(p => range(0, 2).for(i => range(0, 2).for(j => range(0, 2).for(k =>
+  t11 = t11 + p["a"] + p["name"].length()
+))))
+print("three deep ${t11}")
+
+val hits = deep.map(p => range(0, 100).some(k => k == p["a"]))
+print("early exit ${hits.length()} ${hits[0]} ${hits[2]}")
+val firsts = deep.map(p => range(0, 10).find(k => k * 2 > p["a"]))
+print("find ${firsts}")
+
+val keep: (() => Int32)[] = []
+deep.for(p => range(0, 2).for(k => keep.push(() => p["a"] + k)))
+var t12 = 0
+keep.for(f => t12 = t12 + f())
+print("escaped ${t12}")
+
+val empties = make(3)
+var t13 = 0
+empties.for(p => range(0, 0).for(k => t13 = t13 + p["a"]))
+print("zero ${t13}")
+
+// other element types
+type Other = { "b": String }
+val mixed: (Item | Other)[] = [fresh(1), { "b": "x" }]
+var t14 = 0
+mixed.for(p => range(0, 2).for(k =>
+  match p
+    is { "a": Int32 } => t14 = t14 + (p["a"] ?? 0)
+    else => t14 = t14 + 10
+))
+print("union ${t14}")
+
+type Loose = { "a": Int32 | Null, "tags": String[], "inner": Item }
+val loose: Loose[] = [{ "a": null, "tags": ["p"], "inner": fresh(2) }, { "a": 3, "tags": [], "inner": fresh(4) }]
+var t15 = 0
+loose.for(p => range(0, 2).for(k => t15 = t15 + p["tags"].length() + p["inner"]["a"]))
+print("boxed fields ${t15}")
+
+val lists = [[1, 2], [3]]
+var t16 = 0
+lists.for(p => range(0, 2).for(k => t16 = t16 + p.length() + p[0]))
+print("lists ${t16}")
+"##,
+    );
+    assert_eq!(
+        out,
+        [
+            "plain 30 24",
+            "alias push 24 53",
+            "alias insertAt 30 9",
+            "var push 24 9",
+            "var dropped 60",
+            "field replaced 72",
+            "unknown call 36 53",
+            "param call 24",
+            "worker 42",
+            "index set 144",
+            "index set in a call 84",
+            "field write 72",
+            "three deep 96",
+            "early exit 3 true true",
+            "find [1, 2, 2]",
+            "escaped 15",
+            "zero 0",
+            "union 22",
+            "boxed fields 14",
+            "lists 14",
+        ]
+    );
+}
+
+#[test]
+fn test_element_address_is_taken_only_where_the_record_cannot_move() {
+    let taken = |body: &str| {
+        build_ir(&format!(
+            r##"
+import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ push }} from "std/array"
+
+type Item = {{ "a": Int32 }}
+
+val f = (xs: Item[]): Int32 =>
+  val other = xs
+  var total = 0
+  xs.for((p, i) => range(0, 3).for(k =>
+    {body}
+  ))
+  return total
+
+print("${{f([{{ "a": 1 }}])}}")
+"##
+        ))
+        .contains("sarr_base")
+    };
+    assert!(taken(r#"total = total + p["a"]"#));
+    assert!(taken(r#"other[i]["a"] = total + p["a"]"#));
+    assert!(!taken(r#"if k > 5 then other.push({ "a": p["a"] })"#));
+    assert!(!taken(r#"other[i] = { "a": p["a"] }"#));
+}
+
+/// `filter` over a large list reserves its result for the whole source and gives the room back when
+/// it keeps little. Each result is read and pushed to afterwards, on every lowering of the predicate.
+#[test]
+fn test_filter_of_a_large_list_sizes_its_result() {
+    let source = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, filter, map, reduce } from "std/iter"
+import { push, length as size } from "std/array"
+import { toInt64 } from "std/number"
+
+type Row = { "id": Int32, "name": String }
+
+val even = (x: Int32): Boolean => x % 2 == 0
+val keep = (xs: Int32[], wanted: (Int32) => Boolean): Int32[] => filter(xs, wanted)
+val show = (xs: Int32[]) =>
+  push(xs, -1)
+  push(xs, -2)
+  print("${toString(size(xs))} ${toString(xs.reduce(toInt64(0), (a, x) => a + x))}")
+
+val numbers = range(0, 300000).map(i => i)
+show(filter(numbers, x => x >= 0))
+show(filter(numbers, x => x % 10 == 0))
+show(filter(numbers, x => x % 100000 == 0))
+show(filter(numbers, x => x < 0))
+show(filter(numbers, even))
+show(keep(numbers, x => x > 299990))
+
+val words = range(0, 300000).map(i => "w${toString(i)}")
+val all = filter(words, w => size(w) > 0)
+val few = filter(words, w => size(w) < 3)
+push(few, "end")
+print("${toString(size(all))} ${toString(all[299999])} ${toString(few)}")
+
+val rows: Row[] = range(0, 300000).map(i => { "id": i, "name": "r" })
+val picked = filter(rows, r => r["id"] % 100000 == 1)
+push(picked, { "id": 7, "name": "x" })
+print("${toString(picked)}")
+"#;
+    let text = run(source);
+    assert_eq!(
+        &text[..7],
+        [
+            "300002 44999849997",
+            "30002 4499849997",
+            "5 299997",
+            "2 -3",
+            "150002 22499849997",
+            "11 2699952",
+            "300000 w299999 [\"w0\", \"w1\", \"w2\", \"w3\", \"w4\", \"w5\", \"w6\", \"w7\", \"w8\", \"w9\", \"end\"]",
+        ]
+    );
+    assert_eq!(text[7].matches("\"id\"").count(), 4, "{}", text[7]);
+    assert!(build_ir(source).contains("@lin_array_reserve_filtered("), "a filter did not reserve");
+}
+
+/// A counted range is never a list, so `filter` over a long one must not ask for that much memory.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_filter_of_a_long_range_reserves_nothing() {
+    let source = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, filter } from "std/iter"
+
+print(toString(filter(range(0, 1000000000), x => x % 200000000 == 0)))
+"#;
+    assert_eq!(run_with_vmem_cap_kb(source, 2_000_000), ["[0, 200000000, 400000000, 600000000, 800000000]"]);
+    assert!(!build_ir(source).contains("@lin_array_reserve_filtered("), "a filter of a range reserved");
+}
+
+#[test]
+fn test_filter_of_a_large_list_whose_predicate_changes_it() {
+    let grown = run(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, filter, map } from "std/iter"
+import { push, length as size } from "std/array"
+
+val grown = range(0, 300000).map(i => i)
+val kept = filter(grown, x =>
+  if x < 3 then push(grown, x)
+  return x % 100000 == 0)
+print("${toString(size(grown))} ${toString(kept)}")
+"#);
+    assert_eq!(grown, ["300003 [0, 100000, 200000]"]);
+    let shrunk = run_expect_err(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, filter, map } from "std/iter"
+import { pop } from "std/array"
+
+val shrunk = range(0, 300000).map(i => i)
+print(toString(filter(shrunk, x =>
+  if x == 0 then
+    range(0, 100000).map(i => pop(shrunk))
+  return x % 100000 == 0)))
+"#);
+    assert!(shrunk.contains("array index 200000 out of bounds (len 200000)"), "{shrunk}");
+}
+
+/// The predicate faults late in a large list: the reserved result goes with the frame.
+#[test]
+fn test_filter_of_a_large_list_whose_predicate_faults_in_async() {
+    let program = |len: u32| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, filter, map }} from "std/iter"
+import {{ async, await }} from "std/async"
+
+val numbers = range(0, {len}).map(i => i)
+val none: Int32[] = [0]
+print(toString(await(async(() => filter(numbers, x => x < {len} - 1 || none[x] == 0)))))
+"#
+        )
+    };
+    let out = run(&program(300000));
+    assert!(out[0].contains("out of bounds (len 1)"), "{out:?}");
+    // A small source reserves nothing, so it says what the fault leaves behind without one.
+    if let (Some(large), Some(small)) = (
+        live_allocs_with_leak_runtime(&program(300000), "filter_fault_large"),
+        live_allocs_with_leak_runtime(&program(1000), "filter_fault_small"),
+    ) {
+        assert_eq!(large, small);
+    }
+}
+
+
+const CALLBACK_VIEW_IMPORTS: &str = r#"import { print } from "std/io"
+import { range, map, filter, for, reduce, some, find, while } from "std/iter"
+import { slice, push, pop, set, removeAt, insertAt, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+"#;
+
+/// A slice given to a function that reads it inside callbacks, or counts into a list it
+/// allocates, is not copied.
+#[test]
+fn test_a_slice_read_in_callbacks_is_not_copied() {
+    let src = format!(
+        r#"{CALLBACK_VIEW_IMPORTS}
+val indexed = (xs: Int32[]): Int32 =>
+  var total = 0
+  range(0, length(xs)).for(i => total = total + xs[i])
+  return total
+val first = (xs: Int32[]): Int32 =>
+  var total = 0
+  xs.for(x => total = total + x * 10 + xs[0])
+  return total
+val looped = (xs: Int32[]): Int32 =>
+  var i = 0
+  var total = 0
+  while(() =>
+    if i >= length(xs) then return false
+    total = total + xs[i]
+    i = i + 1
+    return true
+  )
+  return total
+val counted = (xs: Int32[]): Int32 =>
+  var seen: Int32[] = arrayAllocateFilled(10, 0)
+  xs.for(x => seen[x % 10] = seen[x % 10] + 1)
+  var spare: (Int32 | Null)[] = arrayAllocate(1)
+  spare[0] = seen[1]
+  val got = spare[0]
+  return if got is Int32 then got else -1
+val nested = (xs: Int32[]): Int32 =>
+  range(0, 3).map(i => range(0, 3).reduce(0, (t, j) => t + xs[i] * xs[j])).reduce(0, (t, x) => t + x)
+val passedOn = (xs: Int32[]): Int32 =>
+  range(0, 2).map(i => indexed(xs) + i).reduce(0, (t, x) => t + x)
+
+var data: Int32[] = [1, 2, 3, 4, 5, 6, 7, 8]
+range(0, 2).for(k =>
+  data[k] = data[k] + 10
+  print(indexed(data.slice(k, k + 3)))
+  print(first(data.slice(k, k + 3)))
+  print(looped(data.slice(k, k + 3)))
+  print(counted(data.slice(k, k + 3)))
+  print(nested(data.slice(k, k + 3)))
+  print(passedOn(data.slice(k, k + 3)))
+)
+"#
+    );
+    assert_eq!(part_views(&src), 6);
+    let expected = ["16", "193", "16", "1", "256", "33", "19", "226", "19", "0", "361", "39"];
+    assert_eq!(run_rc_exact(&src), expected);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// `bodies` declares `test`, which hands slices of `source` to functions that would see a view of
+/// it: none may be made, and the program prints what copies give.
+fn assert_slices_copied(bodies: &str, expected: &[&str]) {
+    let src = format!("{CALLBACK_VIEW_IMPORTS}{bodies}");
+    assert_eq!(part_views(&src), 0, "a view was made:\n{src}");
+    assert_eq!(run_rc_exact(&src), expected, "{src}");
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected, "{src}");
+    }
+}
+
+#[test]
+fn test_a_slice_is_copied_when_a_callback_writes_its_source() {
+    assert_slices_copied(
+        r#"var source: Int32[] = [1, 2, 3, 4]
+val grows = (xs: Int32[]): Int32 =>
+  var total = 0
+  range(0, 40).for(i =>
+    source.push(i)
+    total = total + xs[0]
+  )
+  return total
+val shrinks = (xs: Int32[]): Int32 =>
+  range(0, 2).for(i => source.pop())
+  return xs.reduce(0, (t, x) => t + x)
+val overwrites = (xs: Int32[]): Int32 =>
+  range(0, 1).for(i => source[0] = 50)
+  return xs[0]
+val removes = (xs: Int32[]): Int32 =>
+  range(0, 1).for(i => source.removeAt(0))
+  return xs[0]
+val inserts = (xs: Int32[]): Int32 =>
+  range(0, 1).for(i => source.insertAt(0, 7))
+  return xs[0]
+val alias = (xs: Int32[]): Int32 =>
+  val other = source
+  xs.for(x => other.set(1, 90))
+  return xs[1]
+val held = (xs: Int32[]): Int32 =>
+  var holder: Int32[][] = arrayAllocateFilled(1, source)
+  xs.for(x => holder[0][1] = 91)
+  return xs[1]
+val reassignedSlot = (xs: Int32[]): Int32 =>
+  var mine: Int32[] = arrayAllocateFilled(4, 0)
+  mine = source
+  xs.for(x => mine[1] = 92)
+  return xs[1]
+val poke = () => source[1] = 93
+val callee = (xs: Int32[]): Int32 =>
+  xs.for(x => poke())
+  return xs[1]
+val handed = (xs: Int32[], f: () => Null): Int32 =>
+  xs.for(x => f())
+  return xs[1]
+
+print(grows(source.slice(0, 2)))
+print(shrinks(source.slice(0, 2)))
+print(overwrites(source.slice(0, 2)))
+print(removes(source.slice(0, 2)))
+print(inserts(source.slice(0, 2)))
+print(alias(source.slice(0, 2)))
+print(held(source.slice(0, 2)))
+print(reassignedSlot(source.slice(0, 2)))
+print(callee(source.slice(0, 2)))
+val bump = (): Null =>
+  source[1] = 94
+  return null
+print(handed(source.slice(0, 2), bump))
+print(source.slice(0, 3))
+"#,
+        &["40", "3", "1", "50", "2", "2", "90", "91", "92", "93", "[7, 94, 3]"],
+    );
+}
+
+#[test]
+fn test_a_slice_is_copied_when_a_callback_could_keep_it() {
+    assert_slices_copied(
+        r#"var source: Int32[] = [1, 2, 3, 4]
+var kept: Int32[][] = []
+var last: Int32[] = []
+var readers: (() => Int32)[] = []
+var box = { "list": last }
+val returned = (xs: Int32[]): (() => Int32) => () => xs[0]
+val stored = (xs: Int32[]): Null => readers.push(() => xs[0])
+val storedInside = (xs: Int32[]): Null => range(0, 1).for(i => readers.push(() => xs[1]))
+val pushed = (xs: Int32[]): Null => range(0, 1).for(i => kept.push(xs))
+val assigned = (xs: Int32[]): Null => range(0, 1).for(i => last = xs)
+val recorded = (xs: Int32[]): Null => range(0, 1).for(i => box["list"] = xs)
+val wrapped = (xs: Int32[]): { "list": Int32[] } => range(0, 1).map(i => { "list": xs })[0]
+val mapped = (xs: Int32[]): Int32[] => range(0, 1).map(i => xs)[0]
+val bound = (xs: Int32[]): Int32[] =>
+  var out: Int32[] = []
+  range(0, 1).for(i =>
+    val same = xs
+    out = same
+  )
+  return out
+val reduced = (xs: Int32[]): Int32[] => range(0, 1).reduce(xs, (t, i) => t)
+val named = (xs: Int32[]): Null =>
+  val read = (i: Int32): Null => readers.push(() => xs[0] + i)
+  range(0, 1).for(read)
+
+val first = returned(source.slice(0, 2))
+stored(source.slice(0, 2))
+storedInside(source.slice(0, 2))
+pushed(source.slice(0, 2))
+assigned(source.slice(0, 2))
+recorded(source.slice(0, 2))
+val w = wrapped(source.slice(0, 2))
+val m = mapped(source.slice(0, 2))
+val b = bound(source.slice(0, 2))
+val r = reduced(source.slice(0, 2))
+named(source.slice(0, 2))
+source[0] = 80
+source[1] = 81
+range(0, 100).for(i => source.push(i))
+print(first())
+print(readers.map(f => f()))
+print(kept)
+print("${last} ${box["list"]} ${w["list"]} ${m} ${b} ${r}")
+"#,
+        &["1", "[1, 2, 1]", "[[1, 2]]", "[1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2]"],
+    );
+}
+
+#[test]
+fn test_a_slice_is_copied_for_a_callback_run_later_or_elsewhere() {
+    let text = scratch("view_stream_lines.txt");
+    fs::write(&text, "a\nb\n").unwrap();
+    assert_slices_copied(
+        &format!(
+            r#"import {{ readStream, lines, collect }} from "std/stream"
+import {{ async, await }} from "std/async"
+var source: Int32[] = [1, 2, 3, 4]
+val later = (xs: Int32[]) => readStream("{}").lines().map(l => xs[0] + xs[1])
+val threaded = (xs: Int32[]): Int32 =>
+  val jobs = range(0, 2).map(i => async(() => xs[i]))
+  return jobs.reduce(0, (t, j) =>
+    val got = await(j)
+    return if got is Int32 then t + got else t
+  )
+
+val pending = later(source.slice(0, 2))
+print(threaded(source.slice(0, 2)))
+source[0] = 80
+source.push(5)
+print(pending.collect())
+"#,
+            text.display()
+        ),
+        &["3", "[3, 3]"],
+    );
+}
+
+#[test]
+fn test_a_slice_given_to_another_module_that_keeps_or_writes_it_is_copied() {
+    let out = run_entry_cycle(
+        "slice_view_callback_import",
+        r#"import { print } from "std/io"
+import { push } from "std/array"
+import { slice } from "std/array"
+import { data, keeps, writes, reads, readers } from "./b"
+val kept = keeps(data.slice(0, 2))
+print(writes(data.slice(0, 2)))
+print(reads(data.slice(0, 2)))
+data.push(9)
+print(kept)
+print(readers[0]())
+print(data)
+"#,
+        r#"import { range, map, for, reduce } from "std/iter"
+import { push } from "std/array"
+export val data = [1, 2, 3, 4]
+export val readers: (() => Int32)[] = []
+export val keeps = (xs: Int32[]): Int32[] =>
+  range(0, 1).for(i => readers.push(() => xs[0]))
+  return range(0, 1).map(i => xs)[0]
+export val writes = (xs: Int32[]): Int32 =>
+  range(0, 1).for(i => data[0] = 60)
+  return xs[0]
+export val reads = (xs: Int32[]): Int32 => range(0, 2).reduce(0, (t, i) => t + xs[i])
+"#,
+    );
+    assert_eq!(out, "1\n62\n[1, 2]\n1\n[60, 2, 3, 4, 9]\n");
+}
+
+// A comparator that asks only for the natural order of strings or integers is sorted by the runtime,
+// however it is written; the elements must come out as the comparator's own merge would give them.
+const NATURAL_SORT: &str = r#"import { print } from "std/io"
+import { sort } from "std/array"
+import { map, for } from "std/iter"
+import { toString, join } from "std/string"
+
+val byName = (a: String, b: String): Int32 =>
+  if a < b then return -1
+  if a > b then return 1
+  return 0
+
+val words = ["pear", "Zoo", "apple", "né", "ne", "", "apple", "z", "éa"]
+val show = (xs: String[]): String => xs.join(",")
+print(show(words.sort((a, b) => if a < b then -1 else if a > b then 1 else 0)))
+print(show(words.sort((a, b) => if a > b then 1 else -1)))
+print(show(words.sort((a, b) => if b <= a then 1 else 0)))
+print(show(words.sort((a, b) => if b < a then -1 else if a != b then 1 else 0)))
+print(show(words.sort((a, b) => if a >= b then -1 else 1)))
+print(show(words.sort(byName)))
+val inside = (xs: String[]): String[] =>
+  val backwards = (a: String, b: String): Int32 => if a < b then 1 else -1
+  return xs.sort(backwards)
+print(show(inside(words)))
+print(show(words))
+
+val small: Int8[] = [5, -128, 127, 0, 5, -1]
+val large: UInt64[] = [18446744073709551615, 0, 9223372036854775808, 1]
+val signed: Int64[] = [9223372036854775807, -9223372036854775808, 0]
+val text = (n: Int64): String => n.toString()
+print(small.sort((a, b) => if a < b then -1 else 1).map(toString).join(","))
+print(large.sort((a, b) => if a > b then -1 else if a < b then 1 else 0))
+print(signed.sort((a, b) => if a <= b then 0 else 1).map(text).join(","))
+
+val floats: Float64[] = [3.0, 0.0 / 0.0, 1.0, 2.0]
+print(floats.sort((a, b) => if a < b then -1 else if a > b then 1 else 0).map(toString).join(","))
+"#;
+
+#[test]
+fn test_natural_order_comparators_sort_as_written() {
+    let up = ",Zoo,apple,apple,ne,né,pear,z,éa";
+    let down = "éa,z,pear,né,ne,apple,apple,Zoo,";
+    let out = run(NATURAL_SORT);
+    assert_eq!(out[..3], [up, up, up]);
+    assert_eq!(out[3..5], [down, down]);
+    assert_eq!(out[5..8], [up, down, "pear,Zoo,apple,né,ne,,apple,z,éa"]);
+    assert_eq!(out[8..11], [
+        "-128,-1,0,5,5,127",
+        "[18446744073709551615, 9223372036854775808, 1, 0]",
+        "-9223372036854775808,0,9223372036854775807",
+    ]);
+}
+
+#[test]
+fn test_natural_order_sorts_use_the_runtime() {
+    let ir = build_ir(NATURAL_SORT);
+    assert!(ir.contains("lin_sort_natural_strings"));
+    assert!(ir.contains("lin_sort_natural_ints"));
+    let other = build_ir(
+        r#"import { print } from "std/io"
+import { sort } from "std/array"
+import { lengthBytes } from "std/string"
+print(["bb", "a"].sort((a, b) => if a.lengthBytes() < b.lengthBytes() then -1 else 1))
+print([2.0, 1.0].sort((a, b) => if a < b then -1 else 1))
+print(["b", "a"].sort((a, b) => if a < b then -1 else if a > b then 1 else if a == b then 1 else 0))
+"#,
+    );
+    assert!(!other.contains("lin_sort_natural_ints"));
+}
+
+/// Reads of a list field held in a `val` while fields of its record are written under one name or another.
+const HELD_LIST_FIELD: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type S = { "at": Int32, "runs": Int32[], "note": Int32 | String }
+val make = (): S => { "at": 0, "runs": [11, 22, 33], "note": "n" }
+val counting = (s: S): Int32 =>
+  val runs = s["runs"]
+  var total = 0
+  range(0, 3).for(i =>
+    s["at"] = i
+    total = total + runs[i]
+  )
+  return total + s["at"]
+val alias = (s: S, t: S, other: Int32[]): Int32 =>
+  val runs = s["runs"]
+  t["at"] = 5
+  t["runs"] = other
+  return runs[2] + s["at"]
+val element = (s: S, all: S[], other: Int32[]): Int32 =>
+  val runs = s["runs"]
+  all[0]["at"] = 6
+  all[0]["runs"] = other
+  return runs[2] + s["at"]
+val anyval = (s: S, v: AnyVal): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 7
+  if v is S then v["runs"] = [1]
+  return runs[2]
+val replace = (t: S): Null =>
+  t["at"] = 8
+  t["runs"] = [1]
+val called = (s: S, t: S): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 1
+  replace(t)
+  return runs[2] + s["at"]
+val closed = (s: S, f: () => Null): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 2
+  f()
+  return runs[2]
+val viewed = (s: S, v: AnyVal): Null =>
+  val x = v["at"]
+  s["at"] = 9
+  print(toString(x))
+val early = (s: S, stop: Boolean): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 3
+  if stop then return runs[1]
+  return runs[2]
+val a = make()
+print(toString(counting(a)))
+val b = make()
+print(toString(alias(b, b, [1])))
+val c = make()
+print(toString(element(c, [c], [1])))
+val d = make()
+print(toString(anyval(d, d)))
+val e = make()
+print(toString(called(e, e)))
+val g = make()
+print(toString(closed(g, () => replace(g))))
+val h = make()
+viewed(h, h)
+print(toString(early(make(), true)))
+print(toString(early(make(), false)))
+print(toString([a, b, c, d, e, g, h]))
+"#;
+
+#[test]
+fn test_a_list_field_held_in_a_val_survives_every_write_of_it_under_asan() {
+    let expected = [
+        "68",
+        "38",
+        "39",
+        "33",
+        "41",
+        "33",
+        "0",
+        "22",
+        "33",
+        r#"[{"at": 2, "runs": [11, 22, 33], "note": "n"}, {"at": 5, "runs": [1], "note": "n"}, {"at": 6, "runs": [1], "note": "n"}, {"at": 7, "runs": [1], "note": "n"}, {"at": 8, "runs": [1], "note": "n"}, {"at": 8, "runs": [1], "note": "n"}, {"at": 9, "runs": [11, 22, 33], "note": "n"}]"#,
+    ];
+    if let Some(lines) = run_asan_case(HELD_LIST_FIELD, true, true) {
+        assert_eq!(lines, expected);
+    }
+}
+
+#[test]
+fn test_a_list_field_is_held_without_a_count_past_writes_of_number_fields() {
+    let source = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { while } from "std/iter"
+type S = { "at": Int32, "runs": UInt8[], "base": Int32 }
+val earliest = (s: S, time: Int32): Int32 =>
+  val runs = s["runs"]
+  var i = s["at"]
+  var found = -1
+  while(() =>
+    if i < time then return false
+    if runs[s["base"] + (i >> 3)] != 0 then found = i
+    s["at"] = i
+    i = i - 1
+    return true
+  )
+  return found
+print(toString(earliest({ "at": 20, "runs": [1u8, 2u8, 4u8], "base": 0 }, 3)))
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_held_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_held_{id}"));
+    fs::write(&src, source).unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_DUMP_FINAL_IR", "earliest")
+        .env("LIN_BUILD_CACHE", "0")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let ran = Command::new(&bin).output().expect("failed to run");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let dump = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{dump}");
+    assert!(dump.contains("field: \"runs\"") && !dump.contains("Retain {") && !dump.contains("Release {"), "{dump}");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "3");
+}
+
+/// Stores into lists of unions of values a store takes as they are, and of ones it has to look into.
+const UNION_STORES: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Conn = { "route": Int32, "trip": Int32 }
+type Walk = { "to": Int32, "name": String, "open": Boolean }
+type Opt = { "a": Int32, "b": Int32 | Null }
+type Deep = { "xs": Int32[] }
+type Leg = { "s": "leg", "n": Int32 }
+val put = (xs: (Conn | Int32 | Null)[], c: Conn): Null =>
+  xs[0] = c
+  xs[1] = 7
+  xs[2] = null
+  xs.push(c)
+val two = (xs: (Conn | Walk | Int32 | Null)[], c: Conn, w: Walk): Null =>
+  xs[0] = c
+  xs[1] = w
+  xs[2] = 3
+  xs[3] = null
+val opt = (xs: (Opt | Deep | Null)[], o: Opt, d: Deep): Null =>
+  xs[0] = o
+  xs[1] = d
+  xs[0] = { "a": 1 }
+  xs.push({ "a": 2, "b": 3 })
+val lit = (xs: (Leg | Null)[], l: Leg): Null =>
+  xs[0] = l
+val scalars = (xs: (Boolean | String | Float64 | Null)[]): Null =>
+  xs[0] = true
+  xs[1] = "s"
+  xs[2] = 1.5
+  xs[3] = null
+  xs[0] = 2.0
+val strs = (xs: ("a" | "b" | Null)[]): Null =>
+  xs[0] = "b"
+  xs[1] = null
+val a: (Conn | Int32 | Null)[] = [null, null, null]
+put(a, { "route": 1, "trip": 2 })
+print(toString(a))
+val b: (Conn | Walk | Int32 | Null)[] = [null, null, null, null]
+two(b, { "route": 1, "trip": 2 }, { "to": 4, "name": "w", "open": true })
+print(toString(b))
+val c: (Opt | Deep | Null)[] = [null, null]
+opt(c, { "a": 9, "b": null }, { "xs": [1] })
+print(toString(c))
+val d: (Leg | Null)[] = [null]
+lit(d, { "s": "leg", "n": 1 })
+print(toString(d))
+val e: (Boolean | String | Float64 | Null)[] = [null, null, null, null]
+scalars(e)
+print(toString(e))
+val f: ("a" | "b" | Null)[] = [null, null]
+strs(f)
+print(toString(f))
+val dyn = (v: AnyVal, x: AnyVal): Null =>
+  if v is AnyVal[] then v[0] = x
+dyn(a, { "route": 3, "trip": 4, "extra": 5 })
+print(toString(a))
+dyn(b, { "route": 3, "trip": 4 })
+dyn(b, 9)
+print(toString(b))
+"#;
+
+#[test]
+fn test_stores_into_a_list_of_a_union_hold_what_was_stored_under_asan() {
+    let expected = [
+        r#"[{"route": 1, "trip": 2}, 7, null, {"route": 1, "trip": 2}]"#,
+        r#"[{"route": 1, "trip": 2}, {"to": 4, "name": "w", "open": true}, 3, null]"#,
+        r#"[{"a": 1, "b": null}, {"xs": [1]}, {"a": 2, "b": 3}]"#,
+        r#"[{"s": "leg", "n": 1}]"#,
+        r#"[2.0, "s", 1.5, null]"#,
+        r#"["b", null]"#,
+        r#"[{"route": 3, "trip": 4}, 7, null, {"route": 1, "trip": 2}]"#,
+        r#"[9, {"to": 4, "name": "w", "open": true}, 3, null]"#,
+    ];
+    if let Some(lines) = run_asan_case(UNION_STORES, true, true) {
+        assert_eq!(lines, expected);
+    }
+}
+
+#[test]
+fn test_a_list_of_a_union_of_records_names_the_layouts_a_store_takes_as_they_are() {
+    let ir = build_ir(UNION_STORES);
+    assert!(ir.contains("@__members"), "no table of member layouts:\n{ir}");
+}
+
+#[test]
+fn test_a_store_no_member_of_a_union_list_takes_still_faults() {
+    for (name, source) in [
+        (
+            "narrower_list",
+            r#"import { print } from "std/io"
+import { toString } from "std/string"
+val dyn = (v: AnyVal, x: AnyVal): Null =>
+  if v is AnyVal[] then v[0] = x
+val n: (Int32 | Null)[] = [1]
+dyn(n, 2)
+print(toString(n))
+dyn(n, "no")
+print(toString(n))
+"#,
+        ),
+        (
+            "other_record",
+            r#"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "a": Int32 }
+type B = { "b": String }
+type C = { "a": String }
+val dyn = (v: AnyVal, x: AnyVal): Null =>
+  if v is AnyVal[] then v[0] = x
+val n: (A | B | Null)[] = [null]
+val x: A = { "a": 1 }
+dyn(n, x)
+print(toString(n))
+val y: B = { "b": "q" }
+dyn(n, y)
+print(toString(n))
+val z: C = { "a": "q" }
+dyn(n, z)
+print(toString(n))
+"#,
+        ),
+    ] {
+        let err = run_expecting_fault(source);
+        assert!(err.contains("is not of the list's element type"), "{name}: {err}");
     }
 }

@@ -326,7 +326,7 @@ Rules:
 2. Commas are required between fields.
 3. Trailing commas are not allowed.
 4. Runtime object values must be JSON-compatible.
-5. An object literal may include spread elements of the form `...expr`. If `expr` evaluates to an object, its fields are copied in. If `expr` is `null` (or an absent/optional value that resolves to null), the spread contributes no fields — it is a no-op, not a runtime error. Fields and spreads are processed left-to-right. When the same key is written more than once (by spread or explicitly), the later value replaces the earlier one and the key keeps its first-occurrence position in iteration order.
+5. An object literal may include spread elements of the form `...expr`. If `expr` evaluates to an object, its fields are copied in. If `expr` is `null` (or an absent/optional value that resolves to null), the spread contributes no fields — it is a no-op, not a runtime error. Fields and spreads are processed left-to-right. When the same key is written more than once (by spread or explicitly), the later value replaces the earlier one and the key keeps its first-occurrence position in iteration order. A spread copies one level: the nested objects and arrays are shared with the source (`deepClone` in `std/object` copies them too).
 
 ```txt
 val person = {
@@ -884,7 +884,9 @@ packed struct: there is no map fallback for a record with a nullable, function o
 association-list or hash lookup; the only overhead over an all-scalar record is the
 reference counting of its heap fields. (A field typed with a generic type parameter keeps
 the generic record boxed until the function is specialised.) A packed record has
-exactly its declared fields, and an omitted nullable one reads as `null`. Field order is no
+exactly its declared fields, and an omitted nullable one reads as `null`; a literal that omits one
+holds it as `null` wherever it is stored at that record type, whether in a field, a list element,
+a map value or a union member. Field order is no
 part of a record's type: equality ignores it, and a record keeps the order it was created
 with (a literal written where a type is expected is created in that type's order). It prints
 and serialises in that order, whatever type it is used as, while `keys`, `entries` and a

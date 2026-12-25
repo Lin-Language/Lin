@@ -1215,6 +1215,14 @@ pub(crate) fn scalar_only_slot(ty: &Type) -> bool {
     }
 }
 
+/// Whether `instr` writes a record field declared as a number or a Boolean. Such a field is held by value, so the write
+/// releases no reference and changes no box a borrowed read points at, through whichever name of the record it is made.
+/// (A union field is excluded even when its members are scalars: a read of it can borrow its box.)
+pub(crate) fn writes_scalar_field(instr: &Instruction) -> bool {
+    let Instruction::FieldSet { field, obj_ty: Type::Object { fields, .. }, .. } = instr else { return false };
+    fields.get(field).is_some_and(|t| t.is_numeric() || matches!(t, Type::Bool))
+}
+
 /// Whether a read made through `container` may point into a record that is an element of it: a field read out of a
 /// list of records is one instruction (`SealedArrayFieldGet`), so its container is the list, not the record.
 pub(crate) fn holds_record_elements(container: &Type) -> bool {
@@ -1244,6 +1252,7 @@ pub(crate) fn may_change_container(facts: &Facts, writes: &crate::rc_elide::Writ
     // (a list that never leaves the function can still hold records that do)
     let local = || facts.is_local(container) && !holds_record_elements(&ty_of(func, container));
     match instr {
+        _ if writes_scalar_field(instr) => false,
         IndexSet { object, obj_ty, .. } | FieldSet { object, obj_ty, .. } => {
             let cty = ty_of(func, container);
             facts.same_pointer(container, *object)
@@ -2101,6 +2110,7 @@ pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
             if managed_ty(ty) { one(*dst, Def::RetainAtDef) } else { vec![] }
         }
         CellSet { .. } | FreeCell { .. } | IndexSet { .. } | FieldSet { .. } | PrefetchElem { .. } => vec![],
+        SealedElemBase { .. } => vec![],
         Retain { .. } | Release { .. } | FreeBoxShell { .. } | FreeBoxShellIfDistinct { .. } | ReleaseIfDistinct { .. } | ReleaseRawIfDistinct { .. } => vec![],
         CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => one(*dst, Def::Alias),
         CloneBox { dst, .. } => one(*dst, Def::Unknown("clone box")),
@@ -2127,6 +2137,42 @@ pub(crate) fn uses_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
     v.extend(extra);
     v
 }
+
+/// The `Decimal` / `BigInt` operators (decimal.rs, bignum.rs): every one of them reads its operands through
+/// `borrow`, which checks the tag and copies (`Decimal`) or reborrows (`BigInt`) the payload behind the box,
+/// and returns a new `DecimalBox` / `BigNumBox`, a new string, a scalar or `make_error_tagged`. No retain, no
+/// release, nothing stored (the `lin_tagged_release` calls in those files are all in their `#[test]` modules).
+/// So they write nothing whatever they are handed, a borrowed view into a container included.
+const READ_ONLY_OPERATORS: &[&str] = &[
+    "lin_decimal_add",
+    "lin_decimal_sub",
+    "lin_decimal_mul",
+    "lin_decimal_div",
+    "lin_decimal_pow",
+    "lin_decimal_neg",
+    "lin_decimal_abs",
+    "lin_decimal_round",
+    "lin_decimal_set_scale",
+    "lin_decimal_scale",
+    "lin_decimal_cmp",
+    "lin_decimal_to_string",
+    "lin_pair_decimal_to_int64",
+    "lin_decimal_to_float64",
+    "lin_bignum_add",
+    "lin_bignum_sub",
+    "lin_bignum_mul",
+    "lin_bignum_div",
+    "lin_bignum_mod",
+    "lin_bignum_pow",
+    "lin_bignum_modpow",
+    "lin_bignum_neg",
+    "lin_bignum_abs",
+    "lin_bignum_cmp",
+    "lin_bignum_sign",
+    "lin_bignum_to_string",
+    "lin_pair_bignum_to_int64",
+    "lin_bignum_to_float64",
+];
 
 /// Runtime symbols audited against their definitions (`lin-runtime/src/array.rs`) to only READ their boxed-union
 /// arguments: `lin_iterable_length` reads the tag and the array length; `lin_array_concat_dyn`,
@@ -2174,6 +2220,9 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     // read an `Int32` key list and write `Int32`s into it or into the position list: no reference is taken
     "lin_sort_by_difference",
     "lin_order_by_difference",
+    // order the elements of a list where they are
+    "lin_sort_natural_ints",
+    "lin_sort_natural_strings",
     // `lin_immortalize` (frozen.rs) seals the value's refcount in place (and a closure's captured env): it takes
     // no reference, frees nothing and stores nothing. The sealed count makes every later retain / release of the
     // value a no-op, so the class's own accounting stays balanced whoever placed it.
@@ -2184,38 +2233,6 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_narrow_settle",
     // sets the list's flag and capacity
     "lin_array_fix_length",
-    // The `Decimal` / `BigInt` operators (decimal.rs, bignum.rs): every one of them reads its operands through
-    // `borrow`, which checks the tag and copies (`Decimal`) or reborrows (`BigInt`) the payload behind the box,
-    // and returns a new `DecimalBox` / `BigNumBox`, a new string, a scalar or `make_error_tagged`. No retain, no
-    // release, nothing stored (the `lin_tagged_release` calls in those files are all in their `#[test]` modules).
-    "lin_decimal_add",
-    "lin_decimal_sub",
-    "lin_decimal_mul",
-    "lin_decimal_div",
-    "lin_decimal_pow",
-    "lin_decimal_neg",
-    "lin_decimal_abs",
-    "lin_decimal_round",
-    "lin_decimal_set_scale",
-    "lin_decimal_scale",
-    "lin_decimal_cmp",
-    "lin_decimal_to_string",
-    "lin_pair_decimal_to_int64",
-    "lin_decimal_to_float64",
-    "lin_bignum_add",
-    "lin_bignum_sub",
-    "lin_bignum_mul",
-    "lin_bignum_div",
-    "lin_bignum_mod",
-    "lin_bignum_pow",
-    "lin_bignum_modpow",
-    "lin_bignum_neg",
-    "lin_bignum_abs",
-    "lin_bignum_cmp",
-    "lin_bignum_sign",
-    "lin_bignum_to_string",
-    "lin_pair_bignum_to_int64",
-    "lin_bignum_to_float64",
     // `lin_jq_query` (jq.rs) and `lin_yaml_stringify` / `lin_yaml_stringify_all` (yaml.rs) read their input with
     // `tagged_to_json`, which walks the value and only releases the temporaries it made itself
     // (`box_field_value`, `dynamic_to_map`), and build a new value / string or `make_error_tagged`.
@@ -2349,7 +2366,7 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &C
         FieldSet { object, .. } if *object == t => base,
         FieldSet { .. } => Use::Unknown("union stored by a field store"),
         // runtime symbols audited to only read their (union) arguments
-        Call { callee: CallTarget::Named(n), .. } if RUNTIME_BORROWS_UNION_ARGS.contains(&n.as_str()) => Use::Borrow,
+        Call { callee: CallTarget::Named(n), .. } if RUNTIME_BORROWS_UNION_ARGS.contains(&n.as_str()) || READ_ONLY_OPERATORS.contains(&n.as_str()) => Use::Borrow,
         Call { callee: CallTarget::Named(n), .. } if n.starts_with("lin_") => Use::Unknown("union argument of a runtime symbol"),
         CallIntrinsic { .. } => if base == Use::Borrow { base } else { Use::Unknown("union to an owning intrinsic") },
         _ => if base == Use::Consume { Use::Unknown("union consumed") } else { base },
@@ -2511,7 +2528,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             v.push((*object, Use::Borrow));
             v.push((*value, if crate::lower::field_set_borrows_value(obj_ty) { Use::Borrow } else { Use::Consume }));
         }
-        PrefetchElem { array, index, .. } | SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
+        PrefetchElem { array, index, .. } | SealedElemBase { array, index, .. } | SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
             v.push((*array, Use::Borrow));
             v.push((*index, Use::Borrow));
         }
@@ -2697,14 +2714,15 @@ const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
     "lin_string_starts_with",
 ];
 
-/// A call of an audited read-only runtime symbol ([`LEAF_RUNTIME_SYMBOLS`]) on scalar / string arguments: it is handed
-/// nothing a borrowed view into a container could point at, and no code to run.
+/// A call of an audited read-only runtime symbol that cannot change what a borrowed view points at: one of
+/// [`LEAF_RUNTIME_SYMBOLS`] on scalar / string arguments, so that it is handed no such thing and no code to run, or
+/// one of [`READ_ONLY_OPERATORS`].
 pub(crate) fn leaf_runtime_call(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool {
     match instr {
         Instruction::Call { callee: CallTarget::Named(n), args, .. } => {
             // Takes a reference to the map in its box, or builds one, and reading an entry of a map
             // changes nothing that exists.
-            n == "lin_map_or_null" || crate::lower::is_map_entry_read(n) || (LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args))
+            n == "lin_map_or_null" || crate::lower::is_map_entry_read(n) || READ_ONLY_OPERATORS.contains(&n.as_str()) || (LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args))
         }
         _ => false,
     }
@@ -2713,7 +2731,7 @@ pub(crate) fn leaf_runtime_call(types: &HashMap<Temp, Type>, instr: &Instruction
 /// A runtime symbol audited to only read its arguments, taking its own reference to whatever it keeps
 /// in its result ([`RUNTIME_BORROWS_UNION_ARGS`], [`LEAF_RUNTIME_SYMBOLS`]).
 pub(crate) fn runtime_symbol_borrows_args(name: &str) -> bool {
-    RUNTIME_BORROWS_UNION_ARGS.contains(&name) || LEAF_RUNTIME_SYMBOLS.contains(&name)
+    RUNTIME_BORROWS_UNION_ARGS.contains(&name) || READ_ONLY_OPERATORS.contains(&name) || LEAF_RUNTIME_SYMBOLS.contains(&name)
 }
 
 /// The container a store writes into, when storing is all the instruction does. Such a write runs no
@@ -2743,6 +2761,8 @@ pub(crate) fn clobbers(types: &HashMap<Temp, Type>, instr: &Instruction) -> bool
         // `Borrow`, and a closure can write through any alias. So an intrinsic is pure only when no
         // argument can hold code: a function, stream, iterator, handle or boxed (`AnyVal`/union/generic)
         // argument makes it a clobber.
+        // Writing a value out as text reads all of it and calls nothing it holds.
+        CallIntrinsic { intrinsic: Intrinsic::ToString | Intrinsic::ToJson, .. } => false,
         CallIntrinsic { intrinsic, args, .. } => {
             let may_run_code = args.iter().any(|a| types.get(a).is_some_and(can_hold_code));
             may_run_code

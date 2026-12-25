@@ -12,8 +12,9 @@ use crate::fs::{make_error_tagged, resolve_lin_str};
 
 /// Whether `data` is a box rather than a bare `LinMap`. A box's first word is its tag alone; a
 /// map's holds its reference count and length, so only an empty map with as many references as a
-/// tag reads alike. Its second word holds a capacity (0 or a power of two) below a key kind (0 or
-/// 1), a form no payload pointer has; the box of null is the one with a null payload.
+/// tag reads alike. Its second word holds a capacity (0 or a power of two) below a key kind (at
+/// most `KEY_KIND_NARROW`), a form no payload pointer has; the box of null is the one with a null
+/// payload.
 unsafe fn is_boxed_data(data: *const u8) -> bool {
     let words = data as *const u64;
     let head = words.read_unaligned();
@@ -22,7 +23,7 @@ unsafe fn is_boxed_data(data: *const u8) -> bool {
     }
     let second = words.add(1).read_unaligned();
     let (capacity, key_kind) = (second as u32, second >> 32);
-    let of_a_map = key_kind <= 1 && (capacity == 0 || capacity.is_power_of_two());
+    let of_a_map = key_kind <= u64::from(crate::map::KEY_KIND_NARROW) && (capacity == 0 || capacity.is_power_of_two());
     head == u64::from(TAG_NULL) || !of_a_map
 }
 
@@ -172,7 +173,7 @@ unsafe fn compound_value(tv: *const TaggedVal, shapes: &mut Shapes) -> Value {
 }
 
 unsafe fn ok_string(out: &str) -> *mut u8 {
-    let ls = lin_string_from_bytes(out.as_ptr(), out.len() as u32);
+    let ls = crate::string::string_of(out.as_bytes());
     alloc_tagged(TAG_STR, ls as u64)
 }
 
@@ -313,7 +314,7 @@ mod tests {
         };
         for tag in [super::TAG_MAP, super::TAG_STR, super::TAG_ARRAY, super::TAG_RECORD] {
             for capacity in [0u64, 1, 8, 1 << 16, 1 << 20] {
-                for key_kind in [0u64, 1] {
+                for key_kind in 0..=u64::from(crate::map::KEY_KIND_NARROW) {
                     assert!(!boxed(tag, capacity | key_kind << 32), "{tag} {capacity} {key_kind}");
                 }
             }

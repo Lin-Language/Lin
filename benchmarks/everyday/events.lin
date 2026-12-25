@@ -1,0 +1,103 @@
+import { print } from "std/io"
+import { range, for, map, reduce } from "std/iter"
+import { push, length } from "std/array"
+import { keys } from "std/object"
+
+type Opened = { "kind": "opened", "account": String, "owner": String }
+type Deposited = { "kind": "deposited", "account": String, "amount": Int32 }
+type Withdrawn = { "kind": "withdrawn", "account": String, "amount": Int32 }
+type Closed = { "kind": "closed", "account": String }
+type Event = Opened | Deposited | Withdrawn | Closed
+type Account = { "owner": String, "balance": Int32, "open": Boolean, "version": Int32 }
+type State = { "accounts": { String: Account }, "rejected": Int32 }
+
+val events = (n: Int32): Event[] =>
+  return range(0, n).map((i: Int32): Event =>
+    val account = "acc${(i * 7919) % 211}"
+    val k = (i * 31 + i / 7) % 20
+    if k < 2 then
+      return {
+        "kind": "opened",
+        "account": account,
+        "owner": "user${i % 97}"
+      }
+    if k < 11 then
+      return {
+        "kind": "deposited",
+        "account": account,
+        "amount": (i * 13) % 500
+      }
+    if k < 19 then
+      return {
+        "kind": "withdrawn",
+        "account": account,
+        "amount": (i * 17) % 600
+      }
+    return { "kind": "closed", "account": account }
+  )
+
+val apply = (state: State, event: Event): State =>
+  val accounts = state["accounts"]
+  val account = accounts[event["account"]]
+  if event is Opened then
+    if account == null || !account["open"] then
+      accounts[event["account"]] = {
+        "owner": event["owner"],
+        "balance": 0,
+        "open": true,
+        "version": 1
+      }
+    else
+      state["rejected"] = state["rejected"] + 1
+    return state
+  if account == null || !account["open"] then
+    state["rejected"] = state["rejected"] + 1
+    return state
+  match event
+    is Deposited =>
+      accounts[event["account"]] = {
+        ...account,
+        "balance": account["balance"] + event["amount"],
+        "version": account["version"] + 1
+      }
+    is Withdrawn =>
+      if account["balance"] < event["amount"] then
+        state["rejected"] = state["rejected"] + 1
+      else
+        accounts[event["account"]] = {
+          ...account,
+          "balance": account["balance"] - event["amount"],
+          "version": account["version"] + 1
+        }
+    is Closed =>
+      accounts[event["account"]] = {
+        ...account,
+        "open": false,
+        "version": account["version"] + 1
+      }
+    else => null
+  return state
+
+val replay = (log: Event[]): State =>
+  val initial: State = { "accounts": {}, "rejected": 0 }
+  return log.reduce(initial, apply)
+
+val log = events(20000)
+var total = 0
+var shown = ""
+range(0, 250).for(round =>
+  val state = replay(log)
+  val accounts = state["accounts"]
+  val names = accounts.keys()
+  total = (total + names.reduce(state["rejected"] + round, (acc, n) =>
+    val a = accounts[n]
+    if a == null then return acc
+    return acc + a["balance"] + a["version"] + (if a["open"] then 1 else 0)
+  )) % 1000003
+  if round == 0 then
+    val first = accounts["acc0"]
+    shown = "${names.length()} ${state["rejected"]} ${first}"
+)
+print("${total}")
+print(shown)
+// w

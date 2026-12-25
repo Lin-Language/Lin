@@ -1,0 +1,111 @@
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { split, join, startsWith, substring, indexOf, trim, replaceAll, repeat } from "std/string"
+
+val source = (n: Int32): String =>
+  val out: String[] = []
+  range(0, n).for(i =>
+    val kind = i % 9
+    if kind == 0 then
+      out.push("# Chapter ${i / 9}")
+    else if kind == 1 then
+      out.push("")
+    else if kind == 2 then
+      out.push("A **bold ${i}** claim about <tags> & `code_${i % 50}` here.")
+    else if kind == 3 then
+      out.push("See [page ${i % 100}](https://example.com/${i}) for more.")
+    else if kind == 4 then
+      out.push("- item ${i} with *stress*")
+    else if kind == 5 then
+      out.push("- item ${i} with `x < y`")
+    else if kind == 6 then
+      out.push("")
+    else if kind == 7 then
+      out.push("## Section ${i}")
+    else
+      out.push("Plain text line number ${i}, nothing special in it at all.")
+  )
+  return out.join("\n")
+
+val escape = (s: String): String =>
+  s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+
+val wrap = (text: String, mark: String, tag: String): String =>
+  val parts = text.split(mark)
+  if parts.length() < 3 then return text
+  val out: String[] = []
+  parts.for((p, i) =>
+    out.push(if i % 2 == 1 then "<${tag}>${p}</${tag}>" else p)
+  )
+  return out.join("")
+
+val links = (text: String): String =>
+  val open = text.indexOf("[")
+  if open < 0 then return text
+  val middle = text.indexOf("](", open)
+  if middle < 0 then return text
+  val close = text.indexOf(")", middle)
+  if close < 0 then return text
+  val label = text.substring(open + 1, middle)
+  val url = text.substring(middle + 2, close)
+  return "${text.substring(0, open)}<a href=\"${url}\">${label}</a>${links(text.substring(close + 1))}"
+
+val inline = (text: String): String =>
+  escape(text)
+    .wrap("`", "code")
+    .wrap("**", "strong")
+    .wrap("*", "em")
+    .links()
+
+val render = (text: String): String =>
+  val out: String[] = []
+  var listed = false
+  var paragraph: String[] = []
+  val flush = () =>
+    if paragraph.length() > 0 then
+      out.push("<p>${paragraph.join(" ")}</p>")
+      paragraph = []
+  val endList = () =>
+    if listed then
+      out.push("</ul>")
+      listed = false
+  text
+    .split("\n")
+    .for(line =>
+      if line.startsWith("#") then
+        flush()
+        endList()
+        val level = if line.startsWith("## ") then 2 else 1
+        out.push("<h${level}>${inline(line.substring(level + 1))}</h${level}>")
+      else if line.startsWith("- ") then
+        flush()
+        if !listed then
+          out.push("<ul>")
+          listed = true
+        out.push("<li>${inline(line.substring(2))}</li>")
+      else if line.trim() == "" then
+        flush()
+        endList()
+      else
+        endList()
+        paragraph.push(inline(line))
+    )
+  flush()
+  endList()
+  return out.join("\n")
+
+var size = 0
+var count = 0
+var sample = ""
+range(0, 200).for(r =>
+  val html = render(source(2700 + r))
+  size = size + html.length()
+  count = count + html.split("</").length()
+  sample = html.substring(0, 120)
+)
+print("${size} ${count}")
+print(sample)

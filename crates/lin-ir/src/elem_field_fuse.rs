@@ -108,6 +108,7 @@ fn apply(block: &mut BasicBlock, fusion: Fusion) {
     for k in reads {
         if let Instruction::FieldGet { dst, field, result_ty, .. } = &block.instructions[k] {
             block.instructions[k] = Instruction::SealedArrayFieldGet {
+                base: None,
                 dst: *dst,
                 array: element.array,
                 index: element.index,
