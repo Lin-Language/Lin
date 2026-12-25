@@ -134,6 +134,18 @@ impl<'ctx> Codegen<'ctx> {
         Some(global.as_pointer_value())
     }
 
+    /// The identity of `obj_ty`'s element type, when that is a union and `value` boxes a record built
+    /// as one of its members.
+    pub(crate) fn built_member(&self, value: &lin_ir::ir::Temp, obj_ty: &Type) -> Option<u64> {
+        let record = self.built_records.get(value)?;
+        let Type::Array(element) = obj_ty else { return None };
+        let Type::Union(members) = element.as_ref() else { return None };
+        if !members.contains(record) {
+            return None;
+        }
+        Some(Self::type_identity(element)).filter(|id| *id != 0)
+    }
+
     /// Whether `ty` is, or is a union with, a type named for referring to itself.
     fn refers_to_itself(ty: &Type) -> bool {
         match ty {

@@ -18309,3 +18309,52 @@ if second is { String: AnyVal } then
 "##;
     assert_eq!(run(source), ["7", r#"{"n": 8, "k": 3}"#, "9 1"]);
 }
+
+/// A record written out as a member of a union list's element type is stored as it is into a list
+/// declared with that union. A wider record, a value from an `AnyVal` or through a type parameter is
+/// still checked or converted by the runtime.
+#[test]
+fn test_a_record_just_built_is_stored_into_a_union_list_as_it_is() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map } from "std/iter"
+type C = { "a": Int32, "b": String }
+type T = { "x": Int32, "y": Int32 }
+type W = { "a": Int32, "b": String, "z": Int32 }
+type U = C | T | Null
+val literal = (row: U[], i: Int32): Null =>
+  row[i] = { "a": i, "b": "s${i}" }
+  row[i + 1] = { "x": i, "y": 2 }
+val wider = (row: U[], w: W): Null =>
+  row[0] = w
+val dynamic = (row: U[], v: AnyVal): Null =>
+  if v is C then row[1] = v
+val generic = <V>(row: V[], v: V): Null =>
+  row[2] = v
+val seen = (row: U[]): AnyVal => row
+val rows: U[] = [null, null, null]
+val view = seen(rows)
+literal(rows, 0)
+literal(rows, 1)
+print(toString(view))
+wider(rows, { "a": 7, "b": "w", "z": 9 })
+generic(rows, { "x": 5, "y": 6 })
+print(toString(view))
+print(toString(range(0, 3).map(i => rows[i] is C)))
+val others: U[] = [null, null, null]
+dynamic(others, { "a": 8, "b": "d", "more": true })
+literal(others, 1)
+print(toString(others))
+literal(rows, 2)
+"#;
+    let ir = build_ir(program);
+    assert!(ir.contains("tset_same_type"), "the store took the runtime check");
+    let out = run_failing_binary_stdout(program);
+    let expected = r#"[{"a": 0, "b": "s0"}, {"a": 1, "b": "s1"}, {"x": 1, "y": 2}]
+[{"a": 7, "b": "w", "z": 9}, {"a": 1, "b": "s1"}, {"x": 5, "y": 6}]
+[true, true, false]
+[null, {"a": 1, "b": "s1"}, {"x": 1, "y": 2}]
+"#;
+    assert_eq!(out, expected);
+    assert!(run_failing_binary(program).contains("array index 3 out of bounds (len 3)"));
+}

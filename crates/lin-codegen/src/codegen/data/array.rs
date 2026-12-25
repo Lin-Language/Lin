@@ -832,7 +832,18 @@ impl<'ctx> Codegen<'ctx> {
         let shape_p = at_byte(self, arr_ptr, SHAPE);
         let shape = self.builder.load(ptr_ty, shape_p, "tset_shape").into_pointer_value();
         let shapeless = self.builder.build_is_null(shape, "tset_shapeless").unwrap();
-        self.builder.conditional_branch(shapeless, store_bb, slow_bb);
+        if let Some(member_of) = self.stored_member.take() {
+            // A list declared with this union takes a record just built as one of its members as it is.
+            let declared_bb = self.context.append_basic_block(llvm_fn, "tset_declared");
+            self.builder.conditional_branch(shapeless, store_bb, declared_bb);
+            self.builder.position_at_end(declared_bb);
+            let id_p = at_byte(self, shape, std::mem::offset_of!(lin_common::shape::Shape, id) as u64);
+            let id = self.builder.load(i64_ty, id_p, "tset_shape_id").into_int_value();
+            let same = self.builder.int_compare(IntPredicate::EQ, id, i64_ty.const_int(member_of, false), "tset_same_type");
+            self.builder.conditional_branch(same, store_bb, slow_bb);
+        } else {
+            self.builder.conditional_branch(shapeless, store_bb, slow_bb);
+        }
 
         self.builder.position_at_end(store_bb);
         let (new_tag, new_payload) = if boxed {

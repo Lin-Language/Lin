@@ -260,6 +260,11 @@ pub struct Codegen<'ctx> {
     /// The current function's element reads asked only for their tag (`tag_only_elem_temps`).
     tag_only_reads: std::collections::HashSet<lin_ir::ir::Temp>,
     tag_only_request: bool,
+    /// The boxes of records built in the current function, with each record's type.
+    built_records: std::collections::HashMap<lin_ir::ir::Temp, Type>,
+    /// The identity of the element type of the list being stored into, where the value stored is a
+    /// record just built as one of that union's members.
+    stored_member: Option<u64>,
     /// Set while emitting the read of one of them.
     borrow_read: bool,
     /// The current function's record reads that need no reference (`borrowed_record_reads`).
@@ -471,6 +476,8 @@ impl<'ctx> Codegen<'ctx> {
             scratch_borrowed: Default::default(),
             tag_only_reads: Default::default(),
             tag_only_request: false,
+            built_records: Default::default(),
+            stored_member: None,
             borrow_read: false,
             borrowed_records: Default::default(),
             borrow_record: false,
@@ -2099,6 +2106,7 @@ impl<'ctx> Codegen<'ctx> {
                 lin_ir::elem_scratch::borrowed_elem_temps(func, &self.scratch_candidates, effects)
             };
             self.tag_only_reads = lin_ir::elem_scratch::tag_only_elem_temps(func, &self.scratch_candidates);
+            self.built_records = built_records(func);
             // Its release has nothing to drop.
             self.scratch_borrowed.extend(self.tag_only_reads.iter().copied());
             self.record_owners.clear();
@@ -4546,7 +4554,9 @@ impl<'ctx> Codegen<'ctx> {
                                     self.emit_map_set_bytes_fused(obj_v, data_ptr, key_len, val_v, obj_ty, val_ty, &val_repr);
                                 } else if let Some(&key_v) = temp_map.get(key) {
                                     let val_repr = func.repr_of(*value);
+                                    self.stored_member = self.built_member(value, obj_ty);
                                     self.compile_ir_index_set(obj_v, key_v, val_v, obj_ty, key_ty, val_ty, &val_repr, *nonneg, *proven_inbounds);
+                                    self.stored_member = None;
                                 }
                             }
                         }
@@ -5704,6 +5714,28 @@ fn set_llvm_options() {
 /// LLVM's `cl::ParseCommandLineOptions` mutates process-global state and is not thread-safe;
 /// every caller (PGO-use, `set_llvm_options`) takes this lock.
 static LLVM_OPTIONS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The temps of `func` that box a record written out as a literal, with the record's type.
+fn built_records(func: &lir::LinFunction) -> std::collections::HashMap<lir::Temp, Type> {
+    let mut records = std::collections::HashMap::new();
+    let mut boxes = std::collections::HashMap::new();
+    for instr in func.blocks.iter().flat_map(|b| &b.instructions) {
+        match instr {
+            lir::Instruction::MakeObject { dst, fields, spreads, ty, .. } if spreads.is_empty() => {
+                if Codegen::sealed_fields(ty).is_some_and(|declared| declared.len() == fields.len()) {
+                    records.insert(*dst, ty.clone());
+                }
+            }
+            lir::Instruction::Coerce { dst, src, .. } => {
+                if let Some(ty) = records.get(src) {
+                    boxes.insert(*dst, ty.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    boxes
+}
 
 /// `(block, temp) -> types` where `block` is entered only through the TRUE edge of a
 /// `temp is type` test: the single-predecessor `then_block` of a `CondJump` on an `IsType` /
