@@ -974,7 +974,18 @@ pub(crate) fn lower_block_stmts(
         // are available. The look-ahead checks ONLY remaining stmts (stmts[i+1..]) and the
         // optional block_expr for whole-value uses of `slot`.
         let mut view_slots_added: Vec<usize> = Vec::new();
+        let mut swapped_to = 0;
         for (i, stmt) in stmts.iter().enumerate() {
+            if i < swapped_to {
+                continue;
+            }
+            if let Some(swap) = super::swap::swap_at(&stmts[i..], block_expr, ctx) {
+                if !builder.is_current_block_terminated() {
+                    super::swap::lower_swap(&swap, builder, ctx);
+                    swapped_to = i + swap.len;
+                    continue;
+                }
+            }
             if let TypedStmt::Val { slot, value, ty, .. } = stmt {
                 crate::lower::slice_view::note_private_list(*slot, value, &stmts[(i + 1)..], block_expr, builder, ctx);
                 if *ty == value.ty() && crate::lower::slice_view::lower_view_binding(*slot, value, &stmts[(i + 1)..], block_expr, builder, ctx) {
@@ -1969,6 +1980,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         TypedExpr::Block { stmts, expr, ty, span } => {
             if let Some(branched) = branch_before_field_read(stmts, expr, ty, *span) {
                 return lower_expr(&branched, builder, ctx);
+            }
+            if let Some(joined) = super::swap::joined_for_swap(stmts, expr, ty, *span, ctx) {
+                return lower_expr(&joined, builder, ctx);
             }
             let outer_slots = builder.slots.clone();
             let cells_before = builder.created_cells.len();
@@ -3858,7 +3872,7 @@ fn branch_before_field_read(stmts: &[TypedStmt], expr: &TypedExpr, ty: &Type, sp
 }
 
 /// Every slot of the enclosing block that `expr` reads, assigns or captures.
-fn expr_mentions(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
+pub(super) fn expr_mentions(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
     match expr {
         TypedExpr::LocalGet { slot, .. } => {
             out.insert(*slot);
