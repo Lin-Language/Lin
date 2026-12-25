@@ -3,8 +3,9 @@
 //! Where the function that assigns is declared further on, or reaches here as a value, checking the
 //! call does not widen the variable. The narrowing is kept, since refusing it would refuse correct
 //! programs, and the first read after such a call on each path tests the value and faults if it no
-//! longer fits, unless a test the program has made since shows that it does. A function literal needs no test of what it sees narrowed from outside: it is not
-//! narrowed there when anything can assign the variable.
+//! longer fits, unless a test the program has made since shows that it does. A function literal
+//! needs no test of what it sees narrowed from outside: it is not narrowed there when anything can
+//! assign the variable.
 
 use super::Checker;
 use crate::compat::is_compatible;
