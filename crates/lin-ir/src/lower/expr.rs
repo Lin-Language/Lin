@@ -2177,7 +2177,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             dst
         }
 
-        TypedExpr::MakeArray { elements, spreads, ty, .. } => {
+        TypedExpr::MakeArray { elements, spreads, ty, span } => {
+            if spreads.is_empty() {
+                if let Some(parts) = crate::split_literals::split(elements, ty, *span, &mut ctx.next_slot) {
+                    return lower_expr(&parts, builder, ctx);
+                }
+            }
             // A recursive sum's own `S[]` field (`"items": [ ... ]` inside an `S` literal) is typed
             // with the cycle-breaking `Named(S)` element: build it as the sum array it is, or its
             // elements are pushed untagged and every read-back faults (#736).

@@ -35,6 +35,7 @@ pub mod redundant_read;
 pub mod self_unroll;
 pub mod repr;
 pub mod sink_pure_val;
+pub mod split_literals;
 mod to_string;
 mod dynamic_generics;
 pub mod json_source_fuse;

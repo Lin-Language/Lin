@@ -160,6 +160,7 @@ pub fn lower_entry_module_with_imports(
         ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports);
     }
     ctx.intrinsics = module.intrinsics.clone();
+    ctx.next_slot = crate::monomorphize::max_slot(module) + 1;
 
     // Allocate the main function id FIRST so it is FuncId(0): codegen names the
     // FuncId(0) function "main", and everything else `__lin_fn_<id>` or its own name.
@@ -815,6 +816,7 @@ pub fn lower_import_module_with_imports(
         ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports);
     }
     ctx.intrinsics = module.intrinsics.clone();
+    ctx.next_slot = crate::monomorphize::max_slot(module) + 1;
 
     // Pre-assign a FuncId + mangled symbol name to every top-level function so sibling
     // Direct calls (and the importer's Named calls) resolve to the same symbol.
@@ -1093,6 +1095,8 @@ pub(crate) struct LowerCtx {
     functions: Vec<LinFunction>,
     pending_functions: Vec<LinFunction>,
     func_counter: u32,
+    /// The module's next local slot that nothing uses.
+    pub(crate) next_slot: usize,
     /// What each function may do that another step of a combinator chain could see.
     effects: EffectIndex,
     /// See [`crate::monomorphize::unwritten_params`].
@@ -1325,6 +1329,7 @@ impl LowerCtx {
             functions: Vec::new(),
             pending_functions: Vec::new(),
             func_counter: 0,
+            next_slot: 0,
             effects: Default::default(),
             unwritten_params: Default::default(),
             synthetic_slots: 0,
