@@ -5562,3 +5562,80 @@ fn test_math_operations_answer_special_values_as_the_runtime_did() {
     ];
     assert_eq!(run(MATH_SPECIALS), want);
 }
+
+#[test]
+fn test_length_and_is_empty_read_a_known_container_and_answer_as_a_dynamic_one() {
+    let source = r#"
+import { print } from "std/io"
+import { length, push } from "std/array"
+import { isEmpty, keys } from "std/object"
+import { for } from "std/iter"
+
+type R = { "a": Int32, "b": Int32 }
+type M = { String: Int32 }
+
+val count = (m: { String: Int32 }): Null => print("${length(m)} ${isEmpty(m)} ${m}")
+val loose = (m: { String: AnyVal }): Null => print("${length(m)} ${isEmpty(m)}")
+val any = (x: AnyVal): Null =>
+  print("${length(x)} ${isEmpty(x)}")
+  if x is M then
+    print("map ${length(x)} ${isEmpty(x)}")
+    count(x)
+val rec: R = { "a": 1, "b": 2 }
+count({})
+count({ "a": 1 })
+loose({})
+any(rec)
+any({})
+any({ "a": 1, "b": 2, "c": 3 })
+any([])
+any([1, 2])
+any("")
+any("héllo")
+any(null)
+val ints: Int32[] = []
+print("${length(ints)} ${isEmpty(ints)}")
+push(ints, 1)
+print("${length(ints)} ${isEmpty(ints)}")
+val pair: [Int32, String] = [1, "x"]
+print("${length(pair)} ${isEmpty(pair)}")
+val byInt: { Int32: String } = {}
+print("${length(byInt)} ${isEmpty(byInt)}")
+byInt[4] = "four"
+print("${length(byInt)} ${isEmpty(byInt)}")
+val s = "héllo"
+print("${length(s)} ${isEmpty(s)} ${isEmpty("")}")
+val recs = [rec]
+print("${length(recs)} ${isEmpty(recs)}")
+val nested: { String: R } = { "x": rec }
+print("${length(nested)} ${isEmpty(nested)} ${length(nested["x"])}")
+"#;
+    let want = [
+        r#"0 true {}"#,
+        r#"1 false {"a": 1}"#,
+        r#"0 true"#,
+        r#"2 false"#,
+        r#"map 2 false"#,
+        r#"2 false {"a": 1, "b": 2}"#,
+        r#"0 true"#,
+        r#"map 0 true"#,
+        r#"0 true {}"#,
+        r#"3 false"#,
+        r#"map 3 false"#,
+        r#"3 false {"a": 1, "b": 2, "c": 3}"#,
+        r#"0 true"#,
+        r#"2 false"#,
+        r#"0 true"#,
+        r#"5 false"#,
+        r#"0 true"#,
+        r#"0 true"#,
+        r#"1 false"#,
+        r#"2 false"#,
+        r#"0 true"#,
+        r#"1 false"#,
+        r#"5 false true"#,
+        r#"1 false"#,
+        r#"1 false 2"#,
+    ];
+    assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), want);
+}
