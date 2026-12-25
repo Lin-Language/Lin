@@ -1413,10 +1413,10 @@ impl<'ctx> Codegen<'ctx> {
                 return;
             }
         }
-        // Flat-scalar value: store unboxed via a stack TaggedVal carrying T's tag/payload. Coerce
+        // Scalar value: store unboxed via a stack TaggedVal carrying T's tag/payload. Coerce
         // the (possibly narrower) source value to T's numeric representation first so the stored
         // payload is T-correct (e.g. a signed Int32 -1 sign-extends to Int64 -1, not 4294967295).
-        if Self::is_flat_scalar(elem_ty) {
+        if Self::is_slot_scalar(elem_ty, val_ty) {
             let coerced = if val_ty == elem_ty {
                 value
             } else {
@@ -1438,6 +1438,11 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Whether a map store of `val_ty` into values of `elem_ty` needs no box: a number, or a flag into flags.
+    fn is_slot_scalar(elem_ty: &Type, val_ty: &Type) -> bool {
+        Self::is_flat_scalar(elem_ty) || (matches!(elem_ty, Type::Bool) && matches!(val_ty, Type::Bool))
+    }
+
     /// Store `value` into an Int-keyed map slot via `lin_map_set_int`.
     /// `map_ptr` is the raw `LinMap*`; `int_key` is an i64 LLVM value; `elem_ty` is the map's value type.
     /// Mirrors `emit_map_set` but calls the int-key runtime entry point.
@@ -1452,7 +1457,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             return;
         }
-        if Self::is_flat_scalar(elem_ty) {
+        if Self::is_slot_scalar(elem_ty, val_ty) {
             let coerced = if val_ty == elem_ty {
                 value
             } else {
