@@ -100,9 +100,9 @@ unsafe fn copy_map<const LOCAL: bool>(src: *const crate::map::LinMap) -> *mut cr
     // declaration order (option A: insertion order everywhere). Inserting in this sequence rebuilds
     // the destination's own order array identically.
     if len > 0 && !(*src).order.is_null() {
-        let is_int = (*src).key_kind == crate::map::KEY_KIND_INT || (*src).key_kind == crate::map::KEY_KIND_DENSE;
+        let is_int = crate::map::map_is_int_keyed(src);
         for i in 0..len {
-            let key_bits = *(*src).order.add(i);
+            let key_bits = crate::map::order_key(src, i);
             // Fetch the value slot for this ordered key.
             let found = if is_int {
                 crate::map::map_value_int(src, key_bits as i64)

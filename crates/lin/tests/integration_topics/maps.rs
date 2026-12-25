@@ -5418,3 +5418,90 @@ print("ok")
         "map_overwrite",
     );
 }
+
+// A `{ Int32: Int32 }` map has its own layout (8-byte slots, 4-byte order entries): keys at the extremes,
+// growth, fused updates, order, and every way a whole map is read, copied or sent.
+#[test]
+fn test_int32_to_int32_map_behaves_as_any_int_map() {
+    let src = r##"import { print } from "std/io"
+import { range, for, map, filter, reduce } from "std/iter"
+import { keys, values, entries } from "std/object"
+import { toString } from "std/string"
+import { toJson } from "std/json"
+import { async, await, shared, get, withLock, frozen } from "std/async"
+
+type Holder = { "m": { Int32: Int32 } }
+
+val dyn = (x: AnyVal): String => "${toString(x)} ${toJson(x)}"
+val bump = <K>(m: { K: Int32 }, k: K): Null => m[k] = (m[k] ?? 0) + 1
+val total = (m: { Int32: Int32 }): Int32 => keys(m).reduce(0, (s, k) => s + (m[k] ?? 0) % 100)
+
+var m: { Int32: Int32 } = { [-2147483648]: 2147483647, [2147483647]: -2147483648, [0]: -1 }
+range(1, 9).for(i => m[i * 65536] = i)
+print(toString(m))
+range(0, 3000).for(i => m[i % 700] = (m[i % 700] ?? 100) + 1)
+print(toString(total(m)))
+print("${m[-2147483648] ?? 0} ${m[2147483647] ?? 0} ${m[699] ?? 0} ${m[700] ?? -7} ${m[-1] ?? -7}")
+entries(m).for(([k, v]) =>
+  if k % 100 == 0 then m[k % 1000 + 1000] = v % 1000
+)
+bump(m, -5)
+bump(m, -5)
+print(toString(total(m)))
+var small: { Int32: Int32 } = {}
+range(0, 8).for(i => small[7 - i] = i)
+print(toString(keys(small)))
+print(toString(values(small)))
+print(dyn(small))
+print(toString(entries(small).filter(([k, v]) => v % 2 == 0).map(([k, v]) => k)))
+val copy: { Int32: Int32 } = { ...small }
+print(toString(copy == small))
+copy[100] = 1
+print(toString(copy == small))
+val h: Holder = { "m": small }
+h["m"][50] = 5
+print(toString(h))
+val threaded = (source: { Int32: Int32 }): Null =>
+  val sent = { ...source }
+  val task = async(() =>
+    var mine: { Int32: Int32 } = { ...sent }
+    mine[100] = (mine[100] ?? 0) + 1
+    return mine
+  )
+  val got = await(task)
+  if got is Error then print("error") else print(toString(got))
+threaded(copy)
+val cell = shared({ ...small })
+withLock(cell, x => bump(x, 3))
+print(toString(get(cell)))
+val cold = frozen({ ...small })
+print(toString(cold))
+print(toString(cold[3] ?? -1))
+var thawed: { Int32: Int32 } = { ...cold }
+thawed[3] = (thawed[3] ?? 0) + 1
+print(toString(thawed))
+"##;
+    let expected = vec![
+        r##"{"-2147483648": 2147483647, "2147483647": -2147483648, "0": -1, "65536": 1, "131072": 2, "196608": 3, "262144": 4, "327680": 5, "393216": 6, "458752": 7, "524288": 8}"##,
+        r##"3034"##,
+        r##"2147483647 -2147483648 104 -7 -7"##,
+        r##"3065"##,
+        r##"[7, 6, 5, 4, 3, 2, 1, 0]"##,
+        r##"[0, 1, 2, 3, 4, 5, 6, 7]"##,
+        r##"{"7": 0, "6": 1, "5": 2, "4": 3, "3": 4, "2": 5, "1": 6, "0": 7} {"7":0,"6":1,"5":2,"4":3,"3":4,"2":5,"1":6,"0":7}"##,
+        r##"[7, 5, 3, 1]"##,
+        r##"true"##,
+        r##"false"##,
+        r##"{"m": {"7": 0, "6": 1, "5": 2, "4": 3, "3": 4, "2": 5, "1": 6, "0": 7, "50": 5}}"##,
+        r##"{"7": 0, "6": 1, "5": 2, "4": 3, "3": 4, "2": 5, "1": 6, "0": 7, "100": 2}"##,
+        r##"{"7": 0, "6": 1, "5": 2, "4": 3, "3": 5, "2": 5, "1": 6, "0": 7, "50": 5}"##,
+        r##"{"7": 0, "6": 1, "5": 2, "4": 3, "3": 4, "2": 5, "1": 6, "0": 7, "50": 5}"##,
+        r##"4"##,
+        r##"{"7": 0, "6": 1, "5": 2, "4": 3, "3": 5, "2": 5, "1": 6, "0": 7, "50": 5}"##,
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

@@ -269,6 +269,12 @@ pub unsafe fn lin_flat_array_from_i64_keys(
     len: u64,
     elem_tag: u8,
 ) -> *mut LinArray {
+    flat_array_of_keys(len, elem_tag, |i| *keys.add(i))
+}
+
+/// [`lin_flat_array_from_i64_keys`] with the `i`th key given by `key`.
+#[inline(always)]
+pub(crate) unsafe fn flat_array_of_keys(len: u64, elem_tag: u8, key: impl Fn(usize) -> i64) -> *mut LinArray {
     let cap = len.max(1);
     let (esize, ealign) = flat_elem_size_align(elem_tag);
     let ptr = alloc_header();
@@ -284,7 +290,7 @@ pub unsafe fn lin_flat_array_from_i64_keys(
     let data = alloc(data_layout) as *mut u8;
     (*ptr).data = data as *mut LinArrayElem;
     for i in 0..len as usize {
-        let k = *keys.add(i);
+        let k = key(i);
         // Narrow the i64 key to the element width and store it raw at the correct stride.
         match esize {
             1 => *(data.add(i)) = k as u8,

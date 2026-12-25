@@ -37,7 +37,7 @@ mod math;
 mod arith;
 mod call;
 mod data;
-use data::UpsertKey;
+use data::{UpsertKey, UpsertSlot};
 mod intrinsics;
 mod spread_reuse;
 mod string_append;
@@ -1920,7 +1920,7 @@ impl<'ctx> Codegen<'ctx> {
             // Cross-block case: Index.object and IndexSet.object may be different temps (two loads
             // of one global slot or cell); the IR pass has already validated soundness, so
             // matching on key_temp alone is sufficient.
-            let mut upsert_slot_map: StdMap<lir::Temp, (lir::Temp, inkwell::values::PointerValue<'ctx>, inkwell::values::PointerValue<'ctx>)> = StdMap::new();
+            let mut upsert_slot_map: StdMap<lir::Temp, UpsertSlot<'ctx>> = StdMap::new();
 
             // Self-tail-call (TCO) support: if any block ends in TailCall, route params
             // through stack allocas so a tail call can update them and branch back to the
@@ -3577,7 +3577,8 @@ impl<'ctx> Codegen<'ctx> {
                             if let Type::Map { key: map_key_ty, value: elem_ty, .. } = ty {
                                 let cap = i32_ty.const_int((fields.len() + computed_fields.len()).max(1) as u64, false);
                                 let key_kind_val = i32_ty.const_int(
-                                    (if map_key_ty.is_dense_int_key() { 2 }
+                                    (if **map_key_ty == Type::Int32 && **elem_ty == Type::Int32 { 3 }
+                                    else if map_key_ty.is_dense_int_key() { 2 }
                                     else if map_key_ty.is_int_map_key() { 1 }
                                     else { 0 })
                                     // KEY_FLAG_UNSIGNED (0x100): the runtime formats an unsigned key as u64.
@@ -4414,7 +4415,7 @@ impl<'ctx> Codegen<'ctx> {
                                 if let Some(upsert_key) = upsert_key {
                                     result = Some(self.emit_upsert_index(
                                         obj_v, upsert_key, obj_ty, result_ty,
-                                        *key, &mut upsert_slot_map, *dst, may_fault == Some(true),
+                                        *key, &mut upsert_slot_map, may_fault == Some(true),
                                     ));
                                 }
                                 // Substring-key fusion (non-getset): if key is a fused slice temp, use the
@@ -4504,8 +4505,8 @@ impl<'ctx> Codegen<'ctx> {
                                 // Get-set fusion: if a prior Index on the same key emitted
                                 // a upsert_slot, write the new value directly to the slot.
                                 // upsert_slot_map is keyed by key_temp (the Index's key temp).
-                                let fused_slot = upsert_slot_map.get(key).map(|&(_, slot_ptr, _)| slot_ptr);
-                                if let Some(slot_ptr) = fused_slot {
+                                if let Some(&slot) = upsert_slot_map.get(key) {
+                                    let slot_ptr = slot.ptr;
                                     let val_repr = func.repr_of(*value);
                                     // The slot is null when the runtime declined it at the read: plain set.
                                     let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -4517,7 +4518,7 @@ impl<'ctx> Codegen<'ctx> {
                                     let is_null = self.builder.int_compare(inkwell::IntPredicate::EQ, slot_i, i64_ty.const_zero(), "gs_set_null");
                                     self.builder.conditional_branch(is_null, plain_b, fused_b);
                                     self.builder.position_at_end(fused_b);
-                                    self.emit_upsert_index_set(slot_ptr, val_v, obj_ty, val_ty, &val_repr);
+                                    self.emit_upsert_index_set(slot, val_v, obj_ty, val_ty, &val_repr);
                                     self.builder.unconditional_branch(done_b);
                                     self.builder.position_at_end(plain_b);
                                     if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {

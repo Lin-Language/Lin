@@ -1532,6 +1532,15 @@ pub unsafe extern "C" fn lin_map_upsert_slot_int_checked(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn lin_map_upsert_value_i32_checked(map: *mut LinMap, key: i64, out: *mut [u8; 2]) -> *mut u8 {
+    if !map.is_null() && (*map).read_only & crate::map::MAP_READ_ONLY != 0 {
+        *out = [0, 0];
+        return std::ptr::null_mut();
+    }
+    crate::map::lin_map_upsert_value_i32(map, key, out)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn lin_map_upsert_slot_bytes_checked(
     map: *mut LinMap,
     key_ptr: *const u8,

@@ -81,6 +81,7 @@ impl<'ctx> RuntimeFns<'ctx> {
         self.map_upsert_slot = checked(self.map_upsert_slot);
         self.map_upsert_slot_int = checked(self.map_upsert_slot_int);
         self.map_upsert_slot_bytes = checked(self.map_upsert_slot_bytes);
+        self.map_upsert_value_i32 = checked(self.map_upsert_value_i32);
     }
 }
 
@@ -281,6 +282,9 @@ pub(crate) struct RuntimeFns<'ctx> {
     pub map_upsert_slot: FunctionValue<'ctx>,
     /// `lin_map_upsert_slot_int(map, key: i64, value_tag, is_new_out) -> *mut u8`: the integer-key twin.
     pub map_upsert_slot_int: FunctionValue<'ctx>,
+    /// `lin_map_upsert_value_i32(map, key: i64, out: *mut [u8; 2]) -> *mut u8`: the value word of an entry of a
+    /// `{ Int32: Int32 }` map; `out` receives whether it is new and whether the word is 4 bytes.
+    pub map_upsert_value_i32: FunctionValue<'ctx>,
     /// `lin_fault_catchable() -> u8`: whether a fault raised now would be caught by a fault boundary.
     pub fault_catchable: FunctionValue<'ctx>,
     /// Cold path for the inline sealed-release when rc hits zero: walks heap fields and frees.
@@ -618,6 +622,10 @@ impl<'ctx> RuntimeFns<'ctx> {
             "lin_map_upsert_slot_int",
             ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), i8_type.into(), ptr_type.into()], false), None));
 
+        let map_upsert_value_i32 = decl("lin_map_upsert_value_i32", MemClass::Opaque, module.add_function(
+            "lin_map_upsert_value_i32",
+            ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), ptr_type.into()], false), None));
+
         let fault_catchable = decl("lin_fault_catchable", MemClass::AllocatorNoRead, module.add_function(
             "lin_fault_catchable", i8_type.fn_type(&[], false), None));
 
@@ -772,6 +780,7 @@ impl<'ctx> RuntimeFns<'ctx> {
             map_upsert_slot_bytes,
             map_upsert_slot,
             map_upsert_slot_int,
+            map_upsert_value_i32,
             fault_catchable,
             sealed_drop_at_zero,
             sealed_free,
