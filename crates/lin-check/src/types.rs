@@ -842,14 +842,13 @@ impl Type {
     //     `Type::is_sealed_array_field_packable` (which lives here).
 
     /// Whether a field of this type, read as `result`, can be loaded from a boxed record or map with
-    /// no conversion that allocates: a number, a boolean, a string, or a list whose elements are
-    /// boxed. The value read belongs to whatever held it.
+    /// no conversion that allocates: a number, a boolean or a string. The value read belongs to
+    /// whatever held it. A list is not one: a conversion can build one that only the copy holds.
     pub fn is_read_from_boxed_record(&self, result: &Type) -> bool {
         match self {
             Type::Str | Type::StrLit(_) => matches!(result, Type::Str | Type::StrLit(_)),
             Type::Bool => self == result,
             t if t.is_numeric() => self == result,
-            Type::Array(elem) => matches!(**elem, Type::Union(_)) && self == result,
             _ => false,
         }
     }

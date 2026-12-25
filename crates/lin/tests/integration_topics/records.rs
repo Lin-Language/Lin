@@ -17547,3 +17547,58 @@ print("${seen} ${total}")
     let expected = [r#"{"a": 6, "y": 1} 1"#];
     assert_eq!(run(src), expected);
 }
+
+/// Narrowed reads of a boxed union whose value is a record of another layout, a sum node or a map: a list
+/// read through one outlives the read, and a number is converted as the record conversion converts it.
+#[test]
+fn test_narrowed_reads_of_a_boxed_union_from_other_layouts() {
+    let src = r#"
+import { print } from "std/io"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+import { fromJson, toJson } from "std/json"
+
+type P = { "a": Int32 }
+type Leaf = { "kind": "leaf", "items": (Int32 | String)[], "ps": (P | Int32)[], "name": String, "w": Float64 }
+type Node = { "kind": "node", "kids": T[] }
+type T = Leaf | Node
+type Flat = { "kind": "leaf", "items": Int32[], "ps": P[], "name": String, "w": Float64, "extra": String }
+type Other = { "kind": "other", "n": Int32 }
+type Sum = Flat | Other
+
+val show = (t: T): String =>
+  match t
+    is Leaf =>
+      val items = t["items"]
+      val ps = t["ps"]
+      val name = t["name"]
+      return "${items} ${items.length()} ${ps} ${name} ${t["w"]} ${t["items"]} ${t["ps"]}"
+    is Node => "node ${t["kids"].length()}"
+
+val try = (v: AnyVal): String =>
+  if v is Leaf then
+    val t: T = v
+    return "${show(t)} ${show(v)}"
+  return "no"
+
+var last = ""
+range(0, 200).for(i =>
+  val flat: Flat = { "kind": "leaf", "items": [i, i + 1], "ps": [{ "a": i }], "name": "flat${i}", "w": 2.5, "extra": "e${i}" }
+  val s: Sum = { "kind": "leaf", "items": [i, i + 2], "ps": [{ "a": i }, { "a": 2 }], "name": "sum${i}", "w": 2.5, "extra": "s${i}" }
+  val wide: AnyVal = { "extra": "x${i}", "w": 1.5, "name": "wide${i}", "ps": [3, { "a": i }], "items": [i, "s${i}"], "kind": "leaf" }
+  val missing: AnyVal = { "kind": "leaf", "name": "m${i}" }
+  val asFlat: AnyVal = flat
+  val asSum: AnyVal = s
+  val mapped: T = { "kind": "leaf", "items": [i], "ps": [], "name": "lit${i}", "w": 3 }
+  last = "${try(asFlat)} | ${try(asSum)} | ${try(wide)} | ${try(missing)} | ${show(mapped)}"
+)
+print(last)
+"#;
+    let expected = [
+        r#"[199, 200] 2 [{"a": 199}] flat199 2.5 [199, 200] [{"a": 199}] [199, 200] 2 [{"a": 199}] flat199 2.5 [199, 200] [{"a": 199}] | [199, 201] 2 [{"a": 199}, {"a": 2}] sum199 2.5 [199, 201] [{"a": 199}, {"a": 2}] [199, 201] 2 [{"a": 199}, {"a": 2}] sum199 2.5 [199, 201] [{"a": 199}, {"a": 2}] | [199, "s199"] 2 [3, {"a": 199}] wide199 1.5 [199, "s199"] [3, {"a": 199}] [199, "s199"] 2 [3, {"a": 199}] wide199 1.5 [199, "s199"] [3, {"a": 199}] | no | [199] 1 [] lit199 3.0 [199] []"#,
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
