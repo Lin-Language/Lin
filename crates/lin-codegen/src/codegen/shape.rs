@@ -546,6 +546,10 @@ impl<'ctx> Codegen<'ctx> {
                 // A spread copies the elements out of its source, so the source is stamped whole.
                 if Self::is_union_type(elem_ty) {
                     for (_, source) in spreads {
+                        // Elements keeping their type were stamped when they took it.
+                        if matches!(temp_types.get(source), Some(Type::Array(element)) if **element == *elem_ty) {
+                            continue;
+                        }
                         // A source built here gives away only what it holds that others hold too.
                         let shared = fresh.get(source).map_or(std::slice::from_ref(source), Vec::as_slice);
                         for t in shared.iter().filter(|t| !fresh.contains_key(t)) {
