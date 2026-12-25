@@ -1171,9 +1171,8 @@ fn lower_fn_group(group: &[&TypedStmt], builder: &mut FuncBuilder, ctx: &mut Low
     let mut members: Vec<GroupMember> = Vec::new();
     for s in group {
         let TypedStmt::Val { slot, value: TypedExpr::Function { params, ret_type, .. }, .. } = s else { continue };
-        let no_defaults = params.iter().all(|p| p.default.is_none());
         let void_ret = matches!(ret_type, Type::Null | Type::Never);
-        let ret = if shared.is_empty() && no_defaults {
+        let ret = if super::func::local_keeps_declared_ret(shared.is_empty(), params, ret_type) {
             ret_type.clone()
         } else if !void_ret && !super::func::returns_raw_string(ret_type) {
             Type::TypeVar(u32::MAX)
