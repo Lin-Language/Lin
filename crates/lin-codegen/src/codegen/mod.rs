@@ -27,6 +27,7 @@ mod builder_ext;
 mod conversion;
 mod string_index;
 mod reloaded_bounds;
+mod split_emit;
 mod runtime;
 mod types;
 mod flat_box;
@@ -1105,28 +1106,8 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     pub fn emit_object_file(&self, output_path: &Path) -> Result<(), String> {
-        Target::initialize_all(&InitializationConfig::default());
-
-        let triple = TargetMachine::get_default_triple();
-        let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
-        let cpu = TargetMachine::get_host_cpu_name();
-        let features = TargetMachine::get_host_cpu_features();
-
-        let machine = target
-            .create_target_machine(
-                &triple,
-                &target_cpu(cpu.to_str().unwrap_or("generic")),
-                &target_features(features.to_str().unwrap_or("")),
-                OptimizationLevel::Aggressive,
-                RelocMode::PIC,
-                CodeModel::Default,
-            )
-            .ok_or("Failed to create target machine")?;
-
-        set_llvm_options();
-        machine
-            .write_to_file(&self.module, FileType::Object, output_path)
-            .map_err(|e| e.to_string())
+        prepare_emission();
+        write_object(&self.module, output_path)
     }
 
     pub fn emit_llvm_ir(&self, output_path: &Path) -> Result<(), String> {
@@ -5649,6 +5630,36 @@ fn type_mentions_typevar(ty: &Type) -> bool {
         Type::Object { fields, .. } => fields.values().any(type_mentions_typevar),
         _ => false,
     }
+}
+
+/// The process-wide setup object emission needs, before any thread emits.
+fn prepare_emission() {
+    Target::initialize_all(&InitializationConfig::default());
+    set_llvm_options();
+}
+
+fn target_machine() -> Result<TargetMachine, String> {
+    let triple = TargetMachine::get_default_triple();
+    let target = Target::from_triple(&triple).map_err(|e| e.to_string())?;
+    let cpu = TargetMachine::get_host_cpu_name();
+    let features = TargetMachine::get_host_cpu_features();
+
+    target
+        .create_target_machine(
+            &triple,
+            &target_cpu(cpu.to_str().unwrap_or("generic")),
+            &target_features(features.to_str().unwrap_or("")),
+            OptimizationLevel::Aggressive,
+            RelocMode::PIC,
+            CodeModel::Default,
+        )
+        .ok_or_else(|| "Failed to create target machine".to_string())
+}
+
+fn write_object(module: &Module, output_path: &Path) -> Result<(), String> {
+    target_machine()?
+        .write_to_file(module, FileType::Object, output_path)
+        .map_err(|e| e.to_string())
 }
 
 /// Align every emitted function to 64 bytes (and raise the `.text` section alignment to match) so

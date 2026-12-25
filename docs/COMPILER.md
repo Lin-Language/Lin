@@ -559,7 +559,7 @@ lin_rc_release(ptr: *u32, size: usize, align: usize) -> void
 
 ## Stage 7 — Linking
 
-After codegen emits a `.o` object file, `lin-compile` links it with the runtime into a standalone native binary, via one of two paths (§ Bundled linker, `crates/lin-compile/src/toolchain.rs`):
+After codegen emits its object file, or files (§ Parallel object emission), `lin-compile` links with the runtime into a standalone native binary, via one of two paths (§ Bundled linker, `crates/lin-compile/src/toolchain.rs`):
 
 - **Bundled toolchain (Linux)** — when a `toolchain/` directory sits next to the `lin` executable (or `LIN_TOOLCHAIN_DIR` names one) and `lin` was built with the `embedded-lld` feature, LLD's ELF driver — linked into `lin` itself, from the same LLVM 22 used for codegen — runs as `lin __lin-lld …` and links the object with the toolchain's musl `liblin_runtime.a`, musl `libc.a`, `libunwind.a` and crt objects into a fully static executable. No system C compiler or linker is involved. The toolchain's `STAMP` must equal `lin __toolchain-stamp` (Lin version + runtime source hash) or it is not used. Release builds ship this toolchain; `scripts/build-toolchain.sh` assembles it.
 - **System `cc`** — otherwise (always on macOS; on Linux for `import foreign` programs, coverage/PGO builds, an explicit `LIN_RUNTIME_LIB`, or `LIN_LINKER=system`), `lin-compile` invokes `cc` to link with the host `liblin_runtime.a`, found next to the executable or by searching the standard cargo target directories (`target/debug/`, `target/release/`, etc.).
@@ -580,7 +580,7 @@ LIN_SANITIZE=address ASAN_OPTIONS=detect_leaks=0 cargo test -p lin --test integr
 
 The same script builds the shared-refcount flavour (`liblin_runtime_shared.a`) next to it, which `lin build` links in place of `liblin_runtime.a` for a program that spawns threads (see below). `find_runtime_lib` picks that archive automatically in this mode, searching the current directory, the repo root derived from the running executable (`<root>/target/debug/lin`), and `CARGO_MANIFEST_DIR`; `LIN_ASAN_RUNTIME_LIB=<path>` overrides the search. An explicit `LIN_RUNTIME_LIB` still wins (an error if it points at a missing file), and if no ASan runtime is found the build **fails** (naming the paths tried and pointing at `scripts/build-asan-runtime.sh`) instead of silently linking the uninstrumented mimalloc runtime, so out-of-repo ASan runs cannot report a false clean. The integration harness skips its stripped-runtime override and lifts the `ulimit -v` caps (ASan reserves terabytes of shadow address space) when `LIN_SANITIZE` is set. Needs `clang-22` and `libclang-rt-22-dev`. CI's "ASan" job runs the integration suite this way.
 
-Files written beside the output are named by adding to its whole name, so `-o x.a` and `-o x.b` share none. The object file is `<output>.<pid>.<n>.o` and is removed however the build ends; a `--debug` build keeps it, as `<output>.o`. `LIN_EMIT_IR=1` writes the LLVM IR to `<output>.ll` before linking.
+Files written beside the output are named by adding to its whole name, so `-o x.a` and `-o x.b` share none. The object file is `<output>.<pid>.<n>.o` (`…<n>.o.<part>.o` for each part of several) and is removed however the build ends; a `--debug` build keeps it, as `<output>.o`. `LIN_EMIT_IR=1` writes the LLVM IR to `<output>.ll` before linking.
 
 ---
 
@@ -672,9 +672,20 @@ A build is never reused or kept when doubt is possible: any other `LIN_*` variab
 
 Measured with a release compiler (2026-12-24), hello world, `examples/report`, the interp and RAPTOR benchmarks: LLVM O2 is 33-39% of the compiler's own instructions for the last three and machine code emission 31-43%; parsing, checking, lowering and the LinIR passes make up the rest. GNU ld adds about 1.2G instructions to every build, which is nearly all of a hello world's; the bundled lld does not.
 
-Emitting machine code from several threads (splitting the optimised module) was estimated at about 30% of RAPTOR's wall time, 20-25% of report's and interp's and nothing for hello world, bounded by the largest functions. Not built: it is much work and would have to be shown to leave the layout and the benchmarks as they are.
+Object emission runs on several threads for a module of any size (§ Parallel object emission). The front end, lowering and the LLVM passes are on one.
 
 Converting a boxed value to a record type has one function per record layout (`__lin_convert_N`). The test for a record already of that layout stays inline; the function reads the value by name or out of its map and builds the record. It borrows the value and returns a +1. The functions are `noinline`, and a layout holding a sum is converted inline, because the sum projector's unwind cleanup belongs to a Lin function's frame.
+
+## Parallel object emission
+
+On Linux, `lin build` and `lin run` emit a large module as up to 6 objects, one thread each (`lin-codegen/src/codegen/split_emit.rs`). The module is optimised whole first, so inlining is unaffected.
+
+- **Partition.** One object for every 1,500 instructions of the optimised module, at most 6, each a contiguous run of functions in module order. Linked in order, the code lies as one object would lay it. The count depends on the module only, so the number of cores does not change the binary; it only sets how many threads work.
+- **Sharing.** Internal and private symbols get the suffix `.lin_local` (no C or runtime symbol has a `.`) and become hidden externals, which the linker makes local again. Every global gets the alignment it would be emitted with. The module goes to bitcode; each thread reads it into its own context and drops the bodies it does not emit. Data is emitted by the first object; the others hold it `available_externally`, so that they fold the same constants.
+- **Not quite one object.** A few functions can differ in register choice (the bitcode round trip does not keep use-list order). `--gc-sections` works on whole `.text` sections, so a part that nothing refers to is dropped with what only it used.
+- **One object** still for `--debug`, coverage, PGO, `LIN_SANITIZE=address`, `LIN_BC_RUNTIME`, hosts other than Linux, and `lin test` of more than one file, which already builds a file per core and would pay for the module copies with nothing to gain. `LIN_CODEGEN_PARTS=<n>` lowers the limit; `1` is the single path.
+
+The cost is memory: the compiler holds a copy of the module per thread.
 
 ## Runtime flavours: plain and shared-refcount (#673)
 
