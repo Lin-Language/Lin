@@ -637,7 +637,7 @@ const ASCII_PROBE_THRESHOLD: usize = 32;
 /// The longest string [`LinString::ascii_known`] hashes on its first long enough scan.
 const SHORT_HASHED_LEN: usize = 256;
 
-/// Longer non-ASCII strings keep a [`Cursor`]; shorter ones are walked from the start.
+/// Longer non-ASCII strings keep a [`Cursor`]; shorter ones are counted from the start, a word at a time.
 const CURSOR_MIN_LEN: usize = 64;
 const CURSOR_SLOTS: usize = 4;
 const COUNT_UNKNOWN: u32 = u32::MAX;
@@ -728,12 +728,12 @@ impl Cursor {
             (self.cp, self.byte) = (self.count, self.len);
         }
         let (mut cp, mut byte) = (self.cp, self.byte as usize);
-        while cp < target && byte < bytes.len() {
-            byte += 1;
-            while byte < bytes.len() && !boundary(bytes[byte]) {
-                byte += 1;
-            }
-            cp += 1;
+        if cp < target {
+            let ahead = (target - cp) as usize;
+            let rest = &bytes[byte..];
+            let at = byte_of_char(rest, ahead);
+            cp = if at < rest.len() { target } else { cp + count_codepoints(rest) as u32 };
+            byte += at;
         }
         while cp > target && byte > 0 {
             byte -= 1;
@@ -765,24 +765,29 @@ unsafe fn cursor_step(s: *const LinString, index: i32) -> Option<char> {
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), len as usize);
     // A stale cursor's offset need not be on a character boundary.
     let starts_char = |at: usize| bytes.get(at).is_some_and(|b| b & 0xC0 != 0x80);
-    let width = |lead: u8| match lead {
-        0x00..=0x7F => 1,
-        0x80..=0xDF => 2,
-        0xE0..=0xEF => 3,
-        _ => 4,
-    };
     let mut at = c.byte as usize;
     if !starts_char(at) {
         return None;
     }
     if index != c.cp {
-        at += width(bytes[at]);
+        at += char_width(bytes[at]);
         if !starts_char(at) {
             return None;
         }
         (c.cp, c.byte) = (index, at as u32);
     }
-    decode_at(bytes, at, width(bytes[at]))
+    decode_at(bytes, at, char_width(bytes[at]))
+}
+
+/// The bytes of the character that starts with `lead`.
+#[inline(always)]
+fn char_width(lead: u8) -> usize {
+    match lead {
+        0x00..=0x7F => 1,
+        0x80..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        _ => 4,
+    }
 }
 
 /// The codepoint of the `width` bytes of UTF-8 at `at`, `None` if the string ends inside it.
@@ -1296,6 +1301,49 @@ fn count_codepoints(bytes: &[u8]) -> usize {
     bytes.len() - cont
 }
 
+/// The byte offset of character `n` (from 0) of the UTF-8 in `bytes`, or `bytes.len()` when it has no
+/// such character. Character starts are counted eight bytes at a time.
+#[inline]
+fn byte_of_char(bytes: &[u8], mut n: usize) -> usize {
+    const LOW: u64 = 0x0101_0101_0101_0101;
+    let len = bytes.len();
+    if n >= len {
+        return len;
+    }
+    // Byte `i` of the result is the number of characters starting in bytes `0..=i` of `w`.
+    let starts_through = |w: u64| ((((w >> 7) & !(w >> 6)) & LOW) ^ LOW).wrapping_mul(LOW);
+    // The first byte whose count exceeds `n`, for `n` below the count of the last.
+    let nth = |through: u64, n: usize| {
+        ((through + (0x7F - n as u64) * LOW) & (0x80 * LOW)).trailing_zeros() as usize / 8
+    };
+    let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+    let mut at = 0;
+    while at + 8 <= len {
+        let through = starts_through(word(at));
+        let count = (through >> 56) as usize;
+        if n < count {
+            return at + nth(through, n);
+        }
+        n -= count;
+        at += 8;
+    }
+    if at == len {
+        return len;
+    }
+    // The last bytes, with zeros (which count as characters, past the end) above them.
+    let tail = if len >= 8 {
+        word(len - 8) >> (8 * (at + 8 - len))
+    } else {
+        bytes.iter().rev().fold(0, |w, &b| w << 8 | u64::from(b))
+    };
+    let through = starts_through(tail);
+    if n < (through >> 56) as usize {
+        (at + nth(through, n)).min(len)
+    } else {
+        len
+    }
+}
+
 /// Number of UTF-8 bytes in `s`, O(1).
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_byte_length(s: *const LinString) -> i32 {
@@ -1351,51 +1399,48 @@ unsafe fn byte_slice_alloc(s: *const LinString, start: usize, end: usize) -> *mu
 }
 
 /// The byte range of the codepoint substring `[start, end)` of `s` (negative indices count from the
-/// codepoint end), and whether the string was ASCII up to the range so that codepoint and byte
-/// indices coincide. With non-negative bounds only the prefix up to `end` is scanned.
+/// codepoint end). In a string not known to be non-ASCII, non-negative bounds scan only the prefix up
+/// to `end`.
 #[inline]
-unsafe fn codepoint_slice_range(s: *const LinString, start: i32, end: i32) -> (usize, usize, bool) {
+unsafe fn codepoint_slice_range(s: *const LinString, start: i32, end: i32) -> (usize, usize) {
     if start >= 0 && end >= start && end as u32 <= (*s).len && LinString::is_ascii_cached(s, false) == Some(true) {
-        return (start as usize, end as usize, true);
+        return (start as usize, end as usize);
     }
     codepoint_slice_range_scan(s, start, end)
 }
 
 /// [`codepoint_slice_range`] for a string not known to be ASCII, or indices that need resolving.
 #[inline(never)]
-unsafe fn codepoint_slice_range_scan(s: *const LinString, start: i32, end: i32) -> (usize, usize, bool) {
+unsafe fn codepoint_slice_range_scan(s: *const LinString, start: i32, end: i32) -> (usize, usize) {
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
     let nonneg = start >= 0 && end >= 0;
     let scan_len = if nonneg { (end as usize).min(bytes.len()) } else { bytes.len() };
     let ascii_prefix = match LinString::ascii_known(s, scan_len) {
-        Some(true) => true,
-        _ if nonneg => bytes[..scan_len].is_ascii(),
-        Some(false) => false,
-        None => bytes.is_ascii(),
+        Some(known) => known,
+        None => bytes[..scan_len].is_ascii(),
     };
     if ascii_prefix {
-        let (b0, b1) = byte_slice_range((*s).len as i32, start, end);
-        return (b0, b1, true);
+        return byte_slice_range((*s).len as i32, start, end);
     }
     if bytes.len() > CURSOR_MIN_LEN {
         if let Some(range) = cursor_range(s, start, end, scan_len) {
             return range;
         }
     }
-    let st = (*s).as_str();
-    let n = st.chars().count() as i32;
+    if bytes.len() <= SHORT_HASHED_LEN && LinString::load_hash(s) == 0 {
+        record_ascii_state(s);
+    }
+    let n = if nonneg { i32::MAX } else { count_codepoints(bytes) as i32 };
     let start = (if start < 0 { start + n } else { start }).clamp(0, n) as usize;
     let end = (if end < 0 { end + n } else { end }).clamp(0, n) as usize;
-    let end = end.max(start);
-    let byte_of = |cp: usize| st.char_indices().nth(cp).map(|(b, _)| b).unwrap_or(st.len());
-    let b0 = byte_of(start);
-    let b1 = if end == n as usize { st.len() } else { byte_of(end) };
-    (b0, b1, false)
+    let b0 = byte_of_char(bytes, start);
+    let b1 = b0 + byte_of_char(&bytes[b0..], end.saturating_sub(start));
+    (b0, b1)
 }
 
 /// `codepoint_slice_range` through a cursor, `None` when `s` has none.
 #[inline(never)]
-unsafe fn cursor_range(s: *const LinString, start: i32, end: i32, scan_len: usize) -> Option<(usize, usize, bool)> {
+unsafe fn cursor_range(s: *const LinString, start: i32, end: i32, scan_len: usize) -> Option<(usize, usize)> {
     if !uses_cursor(s, scan_len) {
         return None;
     }
@@ -1407,7 +1452,7 @@ unsafe fn cursor_range(s: *const LinString, start: i32, end: i32, scan_len: usiz
         let b0 = cursor.seek(bytes, start);
         // A stale cursor can answer the two seeks inconsistently.
         let b1 = cursor.seek(bytes, end).max(b0);
-        (b0, b1, false)
+        (b0, b1)
     }))
 }
 
@@ -1419,8 +1464,7 @@ pub(crate) unsafe fn codepoint_slice_str<'a>(s: *const LinString, start: i32, en
     let (b0, b1) = if inside && LinString::is_ascii_cached(s, false) == Some(true) {
         (start as usize, end as usize)
     } else {
-        let (b0, b1, _) = codepoint_slice_range(s, start, end);
-        (b0, b1)
+        codepoint_slice_range(s, start, end)
     };
     std::str::from_utf8_unchecked(std::slice::from_raw_parts((*s).data.as_ptr().add(b0), b1 - b0))
 }
@@ -1433,11 +1477,8 @@ pub unsafe extern "C" fn lin_string_slice(
     start: i32,
     end: i32,
 ) -> *mut LinString {
-    let (b0, b1, ascii) = codepoint_slice_range(s, start, end);
-    if ascii {
-        return byte_slice_alloc(s, b0, b1);
-    }
-    lin_string_from_bytes((*s).data.as_ptr().add(b0), b1 - b0)
+    let (b0, b1) = codepoint_slice_range(s, start, end);
+    byte_slice_alloc(s, b0, b1)
 }
 
 /// Substring by UTF-8 BYTE offsets (negative offsets count from the byte end). For byte-oriented
@@ -1465,7 +1506,8 @@ unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
         }
         match LinString::ascii_known(s, i + 1) {
             Some(true) => Some(bytes[i]),
-            Some(false) if bytes.len() > CURSOR_MIN_LEN => None,
+            // Counting to the character costs no more than scanning the prefix would.
+            Some(false) => None,
             _ if bytes[..=i].is_ascii() => Some(bytes[i]),
             _ => None,
         }
@@ -1480,66 +1522,100 @@ unsafe fn ascii_byte_at(s: *const LinString, index: i32) -> Option<u8> {
     }
 }
 
+/// A short string recorded as not ASCII: its characters are found by counting, with nothing to try
+/// first.
+#[inline(always)]
+unsafe fn counts_from_start(s: *const LinString) -> bool {
+    (*s).len as usize <= CURSOR_MIN_LEN
+        && lin_common::hash::ascii_state(LinString::load_hash(s)) == lin_common::hash::ASCII_STATE_NON_ASCII
+}
+
+/// The codepoint at `index` (negative counts from the end), `None` when out of range, found by
+/// counting from the start. A short string's ASCII state is recorded, so that the next read comes
+/// straight here, or goes to a cursor.
+#[inline(never)]
+unsafe fn counted_char(s: *const LinString, index: i32) -> Option<char> {
+    if (*s).len as usize <= SHORT_HASHED_LEN && LinString::load_hash(s) == 0 {
+        record_ascii_state(s);
+    }
+    let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
+    let n = if index < 0 { index_from_end(bytes, index)? } else { index as usize };
+    let at = byte_of_char(bytes, n);
+    let lead = *bytes.get(at)?;
+    if lead.is_ascii() {
+        return Some(lead as char);
+    }
+    decode_at(bytes, at, char_width(lead))
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn record_ascii_state(s: *const LinString) {
+    LinString::get_or_init_hash(s);
+}
+
+/// The character index a negative `index` stands for, `None` when it is before the start.
+#[inline(never)]
+fn index_from_end(bytes: &[u8], index: i32) -> Option<usize> {
+    usize::try_from(count_codepoints(bytes) as i64 + i64::from(index)).ok()
+}
+
+/// The string of the one character `c`: the shared immortal one when it is ASCII.
+unsafe fn char_string(c: char) -> *mut LinString {
+    if c.is_ascii() {
+        return ascii_char_str(c as u8);
+    }
+    let mut buf = [0u8; 4];
+    let encoded = c.encode_utf8(&mut buf);
+    lin_string_from_bytes(encoded.as_ptr(), encoded.len())
+}
+
 /// Return the single-character string at Unicode code-point index `index`.
 /// A negative `index` counts from the end (codepoint-wise): -1 is the last codepoint.
 /// Returns "" for out-of-range indices. O(1) on an all-ASCII string once its ASCII state is
-/// cached (see `LinString::ascii_known`), otherwise O(n) — walks the UTF-8 string from the start.
+/// cached (see `LinString::ascii_known`); on others the characters before `index` are counted, or
+/// on a long string those since its cursor's position.
 /// Matches the codepoint indexing of `lin_string_char_code` / `std/string.charCode`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_char_at(s: *const LinString, index: i32) -> *mut LinString {
-    if let Some(c) = cursor_step(s, index) {
-        let mut buf = [0u8; 4];
-        let encoded = c.encode_utf8(&mut buf);
-        return lin_string_from_bytes(encoded.as_ptr(), encoded.len());
-    }
-    // ASCII fast path: codepoint index == byte index when the prefix through `index` is ASCII
-    // (a SIMD-width `is_ascii` scan instead of a per-codepoint `chars().nth` walk).
-    if let Some(b) = ascii_byte_at(s, index) {
+    let c = if counts_from_start(s) {
+        counted_char(s, index)
+    } else if let Some(c) = cursor_step(s, index) {
+        Some(c)
+    } else if let Some(b) = ascii_byte_at(s, index) {
+        // Codepoint index == byte index where the prefix through `index` is ASCII.
         return ascii_char_str(b);
-    }
-    if let Some(c) = cursor_char(s, index) {
-        return match c {
-            None => lin_string_alloc(0),
-            Some(c) => {
-                let mut buf = [0u8; 4];
-                let encoded = c.encode_utf8(&mut buf);
-                lin_string_from_bytes(encoded.as_ptr(), encoded.len())
-            }
-        };
-    }
-    let st = (*s).as_str();
-    let idx = if index < 0 { index + st.chars().count() as i32 } else { index };
-    if idx < 0 { return lin_string_alloc(0); }
-    match st.chars().nth(idx as usize) {
+    } else if let Some(found) = cursor_char(s, index) {
+        found
+    } else {
+        counted_char(s, index)
+    };
+    match c {
+        Some(c) => char_string(c),
         None => lin_string_alloc(0),
-        Some(c) => {
-            let mut buf = [0u8; 4];
-            let encoded = c.encode_utf8(&mut buf);
-            lin_string_from_bytes(encoded.as_ptr(), encoded.len())
-        }
     }
 }
 
 /// Return the Unicode code point at CHAR index `index`. Returns -1 if OOB.
 /// A negative `index` counts from the end (codepoint-wise): -1 is the last codepoint.
-/// O(1) on an all-ASCII string once its ASCII state is cached (see `LinString::ascii_known`),
-/// otherwise O(n): walks the UTF-8 string from the start (codepoint-correct). `lin_string_byte_at`
-/// (exposed as `std/string.byteAt`) is O(1) unconditionally.
+/// Costs as `lin_string_char_at` does. `lin_string_byte_at` (exposed as `std/string.byteAt`) is O(1)
+/// unconditionally.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_char_code(s: *const LinString, index: i32) -> i32 {
+    if counts_from_start(s) {
+        return counted_char(s, index).map_or(-1, |c| c as i32);
+    }
     if let Some(c) = cursor_step(s, index) {
         return c as i32;
     }
     if let Some(b) = ascii_byte_at(s, index) {
         return b as i32;
     }
-    if let Some(c) = cursor_char(s, index) {
-        return c.map_or(-1, |c| c as i32);
-    }
-    let st = (*s).as_str();
-    let idx = if index < 0 { index + st.chars().count() as i32 } else { index };
-    if idx < 0 { return -1; }
-    st.chars().nth(idx as usize).map(|c| c as i32).unwrap_or(-1)
+    let c = match cursor_char(s, index) {
+        Some(found) => found,
+        None => counted_char(s, index),
+    };
+    c.map_or(-1, |c| c as i32)
 }
 
 /// Whether every index in `start..end` can be read straight from the string's bytes: it is all ASCII
@@ -2344,16 +2420,22 @@ const SHORT_CACHED_LEN: u32 = 32;
 
 /// Codepoint index of `byte_pos` within `st` (`byte_pos` must be a char boundary).
 unsafe fn byte_to_cp(s: *const LinString, st: &str, byte_pos: usize) -> i32 {
-    if LinString::ascii_known(s, byte_pos) == Some(true)
-        || st.as_bytes()[..byte_pos].is_ascii()
-    { byte_pos as i32 } else { st[..byte_pos].chars().count() as i32 }
+    let ascii = match LinString::ascii_known(s, byte_pos) {
+        Some(true) => true,
+        Some(false) => false,
+        None => st.as_bytes()[..byte_pos].is_ascii(),
+    };
+    if ascii { byte_pos as i32 } else { count_codepoints(&st.as_bytes()[..byte_pos]) as i32 }
 }
 
 /// Byte offset of codepoint index `cp` in `st`, or `st.len()` if past the end.
 unsafe fn cp_to_byte(s: *const LinString, st: &str, cp: usize) -> usize {
-    if LinString::ascii_known(s, cp) == Some(true)
-        || st.as_bytes()[..cp.min(st.len())].is_ascii()
-    { cp.min(st.len()) } else { st.char_indices().nth(cp).map(|(b, _)| b).unwrap_or(st.len()) }
+    let ascii = match LinString::ascii_known(s, cp) {
+        Some(true) => true,
+        Some(false) => false,
+        None => st.as_bytes()[..cp.min(st.len())].is_ascii(),
+    };
+    if ascii { cp.min(st.len()) } else { byte_of_char(st.as_bytes(), cp) }
 }
 
 /// Codepoint index of first occurrence of `needle` at or after codepoint index `from`. -1 if none.
@@ -2450,7 +2532,7 @@ unsafe fn string_pad(s: *const LinString, pad: *const LinString, needed: i32, at
         needed
     } else {
         let pad_chars = count_codepoints(pad.as_bytes()).max(1);
-        let partial_bytes = pad.char_indices().nth(needed % pad_chars).map_or(0, |(i, _)| i);
+        let partial_bytes = byte_of_char(pad.as_bytes(), needed % pad_chars);
         (needed / pad_chars) * pad.len() + partial_bytes
     };
     let total = fill + text.len();
@@ -4220,6 +4302,131 @@ mod cursor_tests {
                 let s = lin(&text);
                 check(s, &chars);
                 lin_string_release(s);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod char_index_tests {
+    use super::*;
+
+    /// Up to `bytes` bytes of characters one to four bytes long, after `ascii` bytes of ASCII.
+    fn text(random: &mut impl FnMut(usize) -> usize, bytes: usize, ascii: usize) -> String {
+        let mut text = "x".repeat(ascii.min(bytes));
+        // Some strings are all ASCII, some all of one width.
+        let kinds = random(6);
+        loop {
+            let kind = if kinds < 4 { kinds } else { random(4) };
+            let c = ['a', '\u{e9}', '\u{20ac}', '\u{1f600}'][kind];
+            if text.len() + c.len_utf8() > bytes {
+                return text;
+            }
+            text.push(c);
+        }
+    }
+
+    fn generator(mut state: u64) -> impl FnMut(usize) -> usize {
+        move |below| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % below as u64) as usize
+        }
+    }
+
+    /// The string of `text`, with its ASCII state computed or not.
+    unsafe fn lin(text: &str, known: bool) -> *mut LinString {
+        let s = lin_string_from_bytes(text.as_ptr(), text.len());
+        if known {
+            LinString::is_ascii_cached(s, true);
+        }
+        s
+    }
+
+    unsafe fn taken(s: *mut LinString) -> String {
+        let text = (*s).as_str().to_owned();
+        lin_string_release(s);
+        text
+    }
+
+    #[test]
+    fn byte_of_char_finds_every_character() {
+        let mut random = generator(0x9E37_79B9_7F4A_7C15);
+        for bytes in 0..=200 {
+            let text = text(&mut random, bytes, 0);
+            let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+            for n in (0..starts.len() + 20).chain([usize::MAX]) {
+                assert_eq!(byte_of_char(text.as_bytes(), n), starts.get(n).copied().unwrap_or(text.len()), "{n} of {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn indexing_agrees_with_a_list_of_characters() {
+        let mut random = generator(0x2545_F491_4F6C_DD1D);
+        for round in 0..600 {
+            let bytes = random(201);
+            let ascii = if round % 3 == 0 { random(bytes + 1) } else { 0 };
+            let want = text(&mut random, bytes, ascii);
+            let chars: Vec<char> = want.chars().collect();
+            let n = chars.len() as i32;
+            let at = |i: i32| usize::try_from(if i < 0 { i + n } else { i }).ok().and_then(|i| chars.get(i).copied());
+            let cut = |a: i32, b: i32| {
+                let clamp = |i: i32| (i as i64 + if i < 0 { n as i64 } else { 0 }).clamp(0, n as i64) as usize;
+                chars[clamp(a)..clamp(b).max(clamp(a))].iter().collect::<String>()
+            };
+            let indices: Vec<i32> = (-n - 3..n + 3).chain([i32::MIN, i32::MAX]).collect();
+            unsafe {
+                for known in [false, true] {
+                    // One string reused, and a new one per index so that each read starts unrecorded.
+                    let s = lin(&want, known);
+                    assert_eq!(lin_string_length(s), n);
+                    for &i in &indices {
+                        let fresh = lin(&want, known);
+                        let code = at(i).map_or(-1, |c| c as i32);
+                        assert_eq!(lin_string_char_code(s, i), code, "charCode {i} of {want:?}");
+                        assert_eq!(lin_string_char_code(fresh, i), code, "charCode {i} of {want:?}");
+                        let one = at(i).map_or(String::new(), String::from);
+                        assert_eq!(taken(lin_string_char_at(s, i)), one, "at {i} of {want:?}");
+                        lin_string_release(fresh);
+                    }
+                    for &a in &indices {
+                        let near = a.saturating_add(random(9) as i32 - 2);
+                        let any = indices[random(indices.len())];
+                        for b in [near, any, n, -1] {
+                            let fresh = lin(&want, known);
+                            assert_eq!(codepoint_slice_str(fresh, a, b), cut(a, b), "slice {a} {b} of {want:?}");
+                            assert_eq!(taken(lin_string_slice(s, a, b)), cut(a, b), "slice {a} {b} of {want:?}");
+                            lin_string_release(fresh);
+                        }
+                    }
+                    for needle in ["a", "\u{e9}", "\u{20ac}a", "\u{1f600}", "x", "q", ""] {
+                        let part: Vec<char> = needle.chars().collect();
+                        let found: Vec<i32> = (0..=chars.len())
+                            .filter(|&i| chars[i..].starts_with(&part))
+                            .map(|i| i as i32)
+                            .collect();
+                        let pattern = lin(needle, known);
+                        assert_eq!(lin_string_index_of(s, pattern), found.first().map_or(-1, |&i| i));
+                        assert_eq!(lin_string_last_index_of(s, pattern), found.last().map_or(-1, |&i| i));
+                        for &i in &indices {
+                            let after = found.iter().find(|&&f| f >= i.clamp(0, n)).map_or(-1, |&f| f);
+                            assert_eq!(lin_string_index_of_from(s, pattern, i), after, "indexOf {needle:?} {i} of {want:?}");
+                            let before = found.iter().rev().find(|&&f| f <= i).map_or(-1, |&f| f);
+                            assert_eq!(lin_string_last_index_of_from(s, pattern, i), before, "lastIndexOf {needle:?} {i} of {want:?}");
+                        }
+                        lin_string_release(pattern);
+                    }
+                    let pad = lin("-\u{e9}\u{1f600}", known);
+                    for needed in 0..8 {
+                        let fill: String = "-\u{e9}\u{1f600}".chars().cycle().take(needed as usize).collect();
+                        assert_eq!(taken(string_pad(s, pad, needed, false)), format!("{fill}{want}"));
+                        assert_eq!(taken(string_pad(s, pad, needed, true)), format!("{want}{fill}"));
+                    }
+                    lin_string_release(pad);
+                    lin_string_release(s);
+                }
             }
         }
     }
