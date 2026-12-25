@@ -1519,7 +1519,7 @@ pub(crate) struct FuncBuilder {
     /// so the codegen DWARF pass can attach statement-granularity `DILocation`s under `--debug`.
     /// Purely debug metadata — does not affect IR semantics or non-debug codegen.
     current_span: Option<lin_common::Span>,
-    temp_count: u32,
+    pub(crate) temp_count: u32,
     temp_types: HashMap<Temp, Type>,
     /// A raw `SumNode` match scrutinee -> its boxed copy, materialised once per match for the
     /// `is R` schema-walk fallback (`MatchesSchema` needs a `TaggedVal*`).
@@ -1571,6 +1571,8 @@ pub(crate) struct FuncBuilder {
     /// `Instruction::Index` whose `key` temp is in this set, enabling the flat-array read
     /// path to skip the negative-wrap select and emit the IRCE-eligible `0 <= idx < len` form.
     pub(crate) nonneg_range_ivs: std::collections::HashSet<Temp>,
+    /// The conversions that give a store's value back at its own type (`lower_stored`).
+    pub(crate) store_results: Vec<Temp>,
     /// CL.4 LSS: local val bindings whose value is a Function expression (possibly capturing).
     /// Slot → cloned TypedExpr::Function. Populated in `lower_stmt` for non-global `val`s whose
     /// value is a capturing Function literal. `inlinable_local_fn` consults this map to unwrap a
@@ -1696,6 +1698,7 @@ impl FuncBuilder {
             group: None,
             group_calls: HashMap::new(),
             nonneg_range_ivs: std::collections::HashSet::new(),
+            store_results: Vec::new(),
             local_fn_exprs: HashMap::new(),
             splice_candidates: Default::default(),
             spliced: Default::default(),
@@ -1929,7 +1932,33 @@ impl FuncBuilder {
         // No-op placeholder for future dominance/phi optimizations.
     }
 
-    fn finish(self) -> LinFunction {
+    /// Remove the conversions of stored values that nothing reads.
+    fn drop_unread_store_results(&mut self) {
+        let mut candidates: std::collections::HashSet<Temp> = std::mem::take(&mut self.store_results).into_iter().collect();
+        while !candidates.is_empty() {
+            let mut read: std::collections::HashSet<Temp> = std::collections::HashSet::new();
+            for block in &self.blocks {
+                for instr in &block.instructions {
+                    read.extend(crate::liveness::instr_use_def(instr).0);
+                }
+                read.extend(crate::liveness::terminator_uses(&block.terminator));
+            }
+            let unread: Vec<Temp> = candidates.iter().copied().filter(|t| !read.contains(t)).collect();
+            if unread.is_empty() {
+                return;
+            }
+            for block in &mut self.blocks {
+                block.retain_instructions(|i| !matches!(i, Instruction::Coerce { dst, .. } if unread.contains(dst)));
+            }
+            for t in unread {
+                candidates.remove(&t);
+                self.temp_types.remove(&t);
+            }
+        }
+    }
+
+    fn finish(mut self) -> LinFunction {
+        self.drop_unread_store_results();
         if let Ok(want) = std::env::var("LIN_DUMP_IR") {
             let nm = self.name.clone().unwrap_or_default();
             if want.is_empty() || nm.contains(&want) {

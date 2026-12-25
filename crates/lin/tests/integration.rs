@@ -393,6 +393,8 @@ mod anyval_functions;
 mod build_cache;
 #[path = "integration_topics/cycle_cache.rs"]
 mod cycle_cache;
+#[path = "integration_topics/assignment_values.rs"]
+mod assignment_values;
 #[path = "integration_topics/arrays.rs"]
 mod arrays;
 #[path = "integration_topics/static_arrays.rs"]
