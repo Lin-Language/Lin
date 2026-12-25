@@ -389,6 +389,8 @@ mod anyval_reads;
 mod anyval_functions;
 #[path = "integration_topics/build_cache.rs"]
 mod build_cache;
+#[path = "integration_topics/assignment_values.rs"]
+mod assignment_values;
 #[path = "integration_topics/arrays.rs"]
 mod arrays;
 #[path = "integration_topics/static_arrays.rs"]
