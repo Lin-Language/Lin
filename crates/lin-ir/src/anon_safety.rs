@@ -121,6 +121,29 @@ pub struct CopyUse {
     pub kept_copy: Option<(Type, String)>,
     /// The copy is handed to a function that cannot be looked into.
     pub passed_unknown: Option<Span>,
+    /// The copy is handed to a function the callee was itself given: which parameter holds that
+    /// function, and the argument position. The function's own slot until the walk of the body ends.
+    pub handed: Vec<(usize, usize)>,
+}
+
+impl CopyUse {
+    /// Take in what the functions among `args` do with the copy that the callee hands them.
+    pub fn follow_handed(&mut self, args: &[TypedExpr], use_of: &dyn Fn(&TypedExpr, usize) -> Option<CopyUse>) {
+        for &(param, position) in &self.handed {
+            let Some(function) = args.get(param) else { continue };
+            if self.write.is_none() {
+                // Whether the callee gets as far as the call is not known, so the write is only possible.
+                self.write = use_of(function, position).and_then(|u| u.write).map(|mut w| {
+                    if let RejectReason::WriteToCopy { path, .. } = &mut w.reason {
+                        if !is_flowed(path) {
+                            *path = format!("{FLOWED_COPY}{path}");
+                        }
+                    }
+                    Reject { span: function.span(), ..w }
+                });
+            }
+        }
+    }
 }
 
 /// The use a known function makes of the copy `(declared, caller)` passed at an argument position;
@@ -809,6 +832,12 @@ impl Walker<'_> {
         }
     }
 
+    fn hand_to(&mut self, function: usize, position: usize) {
+        if !self.copy_use.handed.contains(&(function, position)) {
+            self.copy_use.handed.push((function, position));
+        }
+    }
+
     fn note_kept(&mut self, k: &Kind) {
         if self.copy_use.kept_copy.is_none() {
             self.copy_use.kept_copy = first_copied(k);
@@ -1136,12 +1165,10 @@ impl Walker<'_> {
 
     /// What reading `slot` at type `ty` gives.
     fn local(&self, slot: usize, ty: &Type) -> Kind {
-        match self.env.get(&slot) {
-            Some(k) => k.clone(),
-            None => match self.decl.and_then(|d| d.get(&slot)) {
-                Some(d) if d != ty && conversion_copies(d, ty) => Kind::Copied(ty.clone(), d.clone(), String::new()),
-                _ => Kind::Plain,
-            },
+        let held = self.env.get(&slot);
+        match self.decl.and_then(|d| d.get(&slot)) {
+            Some(d) if d != ty && conversion_copies(d, ty) && !held.is_some_and(contains_copied) => Kind::Copied(ty.clone(), d.clone(), String::new()),
+            _ => held.cloned().unwrap_or(Kind::Plain),
         }
     }
 
@@ -1319,7 +1346,14 @@ impl Walker<'_> {
                         (Kind::Plain, _) | (_, Callee::ReadOnly) => {}
                         (Kind::Copied(p, l, path), Callee::Library { .. } | Callee::Anon | Callee::Unknown) if self.copy_sub.is_some() && !matches!(callee, Callee::Library { .. }) => {
                             match (self.copy_sub.unwrap())(func, i, p, l) {
-                                Some(u) => {
+                                Some(mut u) => {
+                                    let copy_sub = self.copy_sub.unwrap();
+                                    u.follow_handed(args, &|f, j| copy_sub(f, j, p, l));
+                                    for &(param, position) in &u.handed {
+                                        if let Some(TypedExpr::LocalGet { slot, .. }) = args.get(param).map(|a| strip_coerce(a)) {
+                                            self.hand_to(*slot, position);
+                                        }
+                                    }
                                     self.copy_use.kept |= u.kept;
                                     if u.kept || u.passed_unknown.is_some() {
                                         self.note_kept(&k);
@@ -1346,6 +1380,9 @@ impl Walker<'_> {
                                     }
                                 }
                                 None => {
+                                    if let TypedExpr::LocalGet { slot, .. } = strip_coerce(func) {
+                                        self.hand_to(*slot, i);
+                                    }
                                     if self.copy_use.passed_unknown.is_none() {
                                         self.copy_use.passed_unknown = Some(*span);
                                         self.note_kept(&k);
@@ -1946,6 +1983,7 @@ pub fn judge_copy(
     let top = w.eval(body);
     let mut u = w.copy_use;
     u.note_returned(&top);
+    u.handed = u.handed.iter().filter_map(|&(slot, j)| Some((params.iter().position(|p| p.slot == slot)?, j))).collect();
     u.write = w.reject.filter(|r| matches!(r.reason, RejectReason::WriteToCopy { .. }));
     u
 }

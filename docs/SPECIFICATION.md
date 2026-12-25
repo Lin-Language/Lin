@@ -1930,6 +1930,11 @@ sub(5, 3)              // a and b are Int32: 2
 sub("x", "y")          // error: `a` took its type, Int32, from its first use
 ```
 
+Holding the function under a function type (an annotated `val`, a record field, a list element)
+does not type the parameter, but the function must fit that type with its parameters taken from it:
+`(x) => x` is an `(Int32) => Int32` and a `(String) => String`, never an `(Int32) => String`. Where a
+use does type the parameter, every such place must agree with it too.
+
 A parameter no use types is dynamic, as is one given a default with `??`. Only uses in the
 function's own module type it: an importer of an exported function never does. Where a body's types
 depend on another body's, through a chain of more than seven such functions, arithmetic on a parameter
