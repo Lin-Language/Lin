@@ -5321,3 +5321,88 @@ w.close()
         assert!(copied > moved + 1500, "{tag} must copy a list used again: {copied} against {moved}");
     }
 }
+
+// A record held in a `Shared` cell is the value `withLock` hands to its callback, so a write there is
+// kept; it used to reach a copy read out of a map.
+#[test]
+fn test_with_lock_writes_to_a_shared_record_are_kept() {
+    let out = run(r#"
+import { print } from "std/io"
+import { shared, get, set, withLock, threadPool, poolAsync, await } from "std/async"
+import { map, range, for } from "std/iter"
+import { push } from "std/array"
+
+type Row = { "n": Int32, "label": String, "tags": String[], "inner": { "x": Int32 } }
+
+val s = shared({ "n": 0, "label": "start", "tags": ["a"], "inner": { "x": 1 } })
+s.withLock(r =>
+  r["label"] = "written"
+  r["inner"]["x"] = 2
+  r["tags"].push("b")
+  return null)
+print("${s.get()}")
+val before = s.get()
+var held = s.get()
+s.withLock(r =>
+  held = r
+  return null)
+s.set({ "n": 5, "label": "next", "tags": [], "inner": { "x": 3 } })
+print("${held["label"]} ${before["label"]} ${s.get()["label"]}")
+
+val pool = threadPool(4)
+val tasks = range(0, 8).map(t => pool.poolAsync(() =>
+  range(0, 500).for(i =>
+    s.withLock(r =>
+      r["n"] = r["n"] + 1
+      r["label"] = "t${i}"
+      return null))
+  return s.get()))
+tasks.for(p =>
+  val done = p.await())
+print("${s.get()["n"]}")
+"#);
+    assert_eq!(out, vec![
+        r#"{"n": 0, "label": "written", "tags": ["a", "b"], "inner": {"x": 2}}"#,
+        "written written next",
+        "4005",
+    ]);
+}
+
+#[test]
+fn test_records_cross_threads_without_becoming_maps() {
+    let source = r#"
+import { print } from "std/io"
+import { worker, message, request, close, shared, get, set } from "std/async"
+import { keys } from "std/object"
+
+type Node = { "v": Int32, "next": Node | Null }
+type Row = { "id": Int64, "name": String, "tags": String[], "attrs": { String: Int32 }, "note": String | Null, "inner": { "x": Float64 }, "chain": Node }
+
+val row: Row = { "id": 7, "name": "seven", "tags": ["t"], "attrs": { "a": 1 }, "note": null, "inner": { "x": 0.5 }, "chain": { "v": 1, "next": { "v": 2, "next": null } } }
+val w = worker((r: Row): Row => r, () => null)
+w.message(row)
+val back = w.request(row)
+if !(back is Error) then
+  print("${back}")
+  print("${back.keys()} ${back == row} ${back is Row}")
+w.close()
+
+val s = shared(row)
+s.set(row)
+print("${s.get() == row}")
+"#;
+    assert_eq!(run(source), vec![
+        r#"{"id": 7, "name": "seven", "tags": ["t"], "attrs": {"a": 1}, "note": null, "inner": {"x": 0.5}, "chain": {"v": 1, "next": {"v": 2, "next": null}}}"#,
+        r#"["id", "name", "tags", "attrs", "note", "inner", "chain"] true true"#,
+        "true",
+    ]);
+    let ir = build_ir(source);
+    for intrinsic in ["request", "message", "shared", "set"] {
+        let calls: Vec<&str> = ir
+            .split("\ndefine ")
+            .filter(|f| f.lines().next().unwrap_or("").contains(&format!("\"{intrinsic}$SObj")))
+            .collect();
+        assert!(!calls.is_empty(), "no `{intrinsic}` wrapper for a record in the IR");
+        assert!(calls.iter().all(|f| !f.contains("@lin_map_alloc")), "`{intrinsic}` builds a map from a record");
+    }
+}

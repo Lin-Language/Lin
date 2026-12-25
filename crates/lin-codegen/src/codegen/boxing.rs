@@ -156,6 +156,16 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// `box_arg_for_runtime` for a value the runtime copies into another thread (or a `Shared`
+    /// cell): a packed record is boxed by pointer as `TAG_RECORD`, which the copy and every reader
+    /// take as it is, instead of being built into a map first.
+    pub(crate) fn box_arg_for_transfer(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, raw_nr: bool) -> BasicValueEnum<'ctx> {
+        if !raw_nr && val.is_pointer_value() && Self::sealed_fields(ty).is_some() {
+            return self.builder.call(self.rt.box_record, &[val.into()], "box_xfer_rec").try_as_basic_value().unwrap_basic();
+        }
+        self.box_arg_for_runtime(val, ty, raw_nr)
+    }
+
     /// After a runtime call that takes its own copy or retained reference of a boxed argument
     /// (`shared`/`set`/`request`/`message` deep-copy; the stream constructors retain),
     /// reclaim the box `box_arg_for_runtime` created (the caller owns it; an already-boxed union
