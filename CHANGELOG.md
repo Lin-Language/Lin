@@ -3,6 +3,92 @@
 All notable changes to Lin are documented here.
 ## [2.1.1](https://github.com/Lin-Language/Lin/compare/v2.1.0...v2.1.1) - 2026-12-25
 
+2.1.1 fixes crashes and lost writes in 2.1.0, and makes many programs faster. If you use 2.1.0, please upgrade.
+
+### Security: `serve` in `std/http`
+
+If you run a server with `serve`, please upgrade. In 2.1.0 and earlier:
+
+- one slow client could keep every other client waiting;
+- an incomplete or ambiguous request could reach the handler as if it were complete;
+- a response header value with a line break in it was sent as written, which matters if a handler copies something a client sent into a header.
+
+All three are fixed. The size of a request body is still not limited, and the server listens on all network interfaces, so a server open to the internet should sit behind a proxy that limits requests.
+
+### Fixed
+
+- Changing a record inside `withLock` now changes the shared record. In 2.1.0 the change was silently lost:
+
+  ```lin
+  val s = shared({ "n": 1, "in": { "x": 1 } })
+  s.withLock(v =>
+    v["n"] = 5
+  )
+  print("${get(s)}")   // {"n": 5, "in": {"x": 1}}; 2.1.0 printed "n": 1
+  ```
+
+- Passing a list of bytes or strings to hashing, encoding, file or process functions could crash the program when the list was held in several places.
+- The compiler no longer crashes on a field read in one arm of an `if` and compared afterwards. This worked in 2.0.3:
+
+  ```lin
+  val seen = if x is Named then x["name"] else "nobody"
+  print("${seen == "a"}")
+  ```
+
+- `iter` with a function that builds a new string or list for each item no longer yields garbage.
+- `parseQuery` keeps accented and other non-ASCII characters: `parseQuery("q=café")` gives `{"q": ["café"]}`.
+- Numbers in JSON are read as the nearest `Float64`. About one in ten was off in the last digit.
+- `fetch` returns the response headers, which were always empty. A body over 10 MB is returned in full, where it came back as an empty string.
+- `inflate` gives an error for data that is cut short, instead of returning the part it could read.
+- `readKey` returns `null` instead of waiting when there is nothing to read.
+
+### What may behave differently
+
+- **Parsed JSON keeps the order of its keys**, as the specification says. 2.1.0 sorted them, so a program that prints or loops over parsed JSON may show a different order.
+- **A function is checked against the type declared for it** wherever it is written. This crashed when run, and is now refused:
+
+  ```lin
+  val mk = (): (Int32) => String => (x) => x   // error: the function returns Int32, not String
+  ```
+
+- **`is Error` needs a text message.** `{ "type": "error", "message": 5 }` was accepted as an `Error`, although its message can't be read as a string.
+- **`serve` keeps connections open** for further requests, where 2.1.0 closed them after each response. A client that reads until the connection closes should send `Connection: close`. The new limits:
+  - An idle connection is closed after 30 seconds.
+  - The request line and headers must arrive within 30 seconds and be at most 1 MiB. A body may not pause for 30 seconds or average less than 1 KiB a second.
+  - A response that the client stops taking is abandoned after 30 to 60 seconds. This can affect downloads slower than about 1 KB a second.
+  - A malformed request gets an error status and doesn't reach the handler. A response header with a line break, or a status outside 200 to 999, is sent as a `500`.
+  - The server writes `Content-Length`, `Transfer-Encoding` and `Connection` itself.
+
+  The full list is under `serve` in the standard library reference.
+
+### Faster
+
+We timed 32 everyday programs on 2.1.0 and 2.1.1, and 17 of them take at least 10% less time. Some of the largest changes, in milliseconds:
+
+| Program | 2.1.0 | 2.1.1 |
+|---|---:|---:|
+| Content store (hashing and lookups) | 290 | 134 |
+| Rule interpreter | 366 | 171 |
+| Paging through a list | 90 | 57 |
+| URL router | 228 | 143 |
+| Looking up rates in a table | 224 | 140 |
+| Building HTML | 142 | 96 |
+| Text report | 156 | 108 |
+| Word tree (trie) | 143 | 102 |
+| Event replay | 219 | 160 |
+| Markdown to HTML | 172 | 130 |
+
+One got slower: a sudoku solver, from 200 to 220 ms.
+
+`serve` answers more requests, because it keeps connections open. In requests a second, for a small JSON reply:
+
+| | 2.1.0 | 2.1.1 |
+|---|---:|---:|
+| 1 connection | 21,000 | 67,000 |
+| 32 connections | 43,000 | 160,000 |
+
+`lin run` and `lin build` reuse the program they built last time when nothing it was built from has changed.
+
 ### Bug Fixes
 
 - Narrow by every test of a condition chain, and check an error literal in an if branch
