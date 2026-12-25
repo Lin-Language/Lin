@@ -14,7 +14,7 @@ llvm-sys = "221"
 libc = "0.2"
 indexmap = { workspace = true }
 md5 = "0.7"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 
 [build-dependencies]
 # nothing needed — llvm-sys finds LLVM via LLVM_SYS_221_PREFIX

@@ -5083,3 +5083,192 @@ print(waiting.reduce(0, (ok, p) => if await(p) == "ok" then ok + 1 else ok))
     assert_eq!(log.iter().filter(|(_, head)| head.contains("secret")).count(), 1);
     assert!(other_log.lock().unwrap().iter().all(|(_, head)| !head.contains("secret")));
 }
+
+/// `gzip -n -c` over `bytes`, or `gzip -dc` when `decompress`.
+fn system_gzip(bytes: &[u8], decompress: bool) -> Vec<u8> {
+    use std::io::Write;
+    let mut child = std::process::Command::new("gzip")
+        .args(if decompress { ["-d", "-c"] } else { ["-n", "-c"] })
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("gzip");
+    let mut input = child.stdin.take().unwrap();
+    let out = std::thread::scope(|s| {
+        s.spawn(move || input.write_all(bytes).unwrap());
+        child.wait_with_output().unwrap()
+    });
+    assert!(out.status.success(), "gzip failed");
+    out.stdout
+}
+
+#[test]
+fn test_compression_round_trips_at_window_and_buffer_sizes() {
+    let dir = TempDirGuard::new("lin_compress_round_trip");
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut random = move |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    };
+    let repetitive = |n: usize| -> Vec<u8> { b"abcabcabd the same again\n".iter().copied().cycle().take(n).collect() };
+    let mut inputs = Vec::new();
+    for n in [0, 1, 32_767, 32_768, 32_769, 65_535, 65_536, 65_537, 3_000_000] {
+        inputs.push((format!("random{n}"), random(n)));
+        inputs.push((format!("repeat{n}"), repetitive(n)));
+    }
+    let mut src = String::from(
+        "import { print } from \"std/io\"\nimport { readStream, writeStream, drain, chunks } from \"std/stream\"\n\
+         import { gzip, gunzip, deflate, inflate } from \"std/compress\"\n\n\
+         val done = (r: Null | Error): Null =>\n  return match r\n    is Error => print(r[\"message\"])\n    else => null\n\n",
+    );
+    for (name, bytes) in &inputs {
+        let p = dir.0.join(name).display().to_string();
+        std::fs::write(&p, bytes).unwrap();
+        std::fs::write(format!("{p}.sys.gz"), system_gzip(bytes, false)).unwrap();
+        let mut run = |from: &str, step: &str, to: &str| {
+            src.push_str(&format!("done(readStream(\"{p}{from}\"){step}.writeStream(\"{p}{to}\").drain())\n"));
+        };
+        run("", ".gzip()", ".gz");
+        run(".gz", ".gunzip()", ".back");
+        run("", ".deflate()", ".df");
+        run(".df", ".inflate()", ".inflated");
+        run(".sys.gz", ".gunzip()", ".sys.back");
+        if bytes.len() <= 65_537 {
+            run("", ".chunks(13).gzip()", ".small.gz");
+            run(".gz", ".chunks(7).gunzip()", ".small.back");
+        }
+    }
+    assert_eq!(run(&src), Vec::<String>::new());
+    for (name, bytes) in &inputs {
+        let read = |suffix: &str| std::fs::read(format!("{}{suffix}", dir.0.join(name).display())).unwrap();
+        for suffix in [".back", ".inflated", ".sys.back"] {
+            assert!(read(suffix) == *bytes, "{name}{suffix} differs");
+        }
+        assert!(system_gzip(&read(".gz"), true) == *bytes, "gzip reads {name}.gz differently");
+        if bytes.len() <= 65_537 {
+            assert!(read(".small.back") == *bytes, "{name}.small.back differs");
+            assert!(system_gzip(&read(".small.gz"), true) == *bytes, "gzip reads {name}.small.gz differently");
+        }
+    }
+}
+
+#[test]
+fn test_damaged_compressed_input_reports_the_same_errors() {
+    let dir = TempDirGuard::new("lin_compress_damaged");
+    let text: Vec<u8> = (0..4000).flat_map(|i| format!("line {i} of the input\n").into_bytes()).collect();
+    let g = system_gzip(&text, false);
+    let flip = |at: usize, bits: u8| {
+        let mut b = g.clone();
+        b[at] ^= bits;
+        b
+    };
+    let reserved_block = |mut b: Vec<u8>, at: usize| {
+        b[at] |= 0x06;
+        b
+    };
+    let n = g.len();
+    let raw = g[10..n - 8].to_vec();
+    let checksum = "error: corrupt gzip stream does not have a matching checksum";
+    let header = "error: invalid gzip header";
+    let block = "error: corrupt deflate stream";
+    let whole = text.len().to_string();
+    let cut = "error: truncated deflate stream";
+    let two = (text.len() + 7).to_string();
+    let cases: Vec<(&str, bool, Vec<u8>, &str)> = vec![
+        ("ok.gz", false, g.clone(), &whole),
+        ("two.gz", false, [g.clone(), system_gzip(b"second\n", false)].concat(), &two),
+        ("empty.gz", false, Vec::new(), checksum),
+        ("one.gz", false, g[..1].to_vec(), checksum),
+        ("half.gz", false, g[..n / 2].to_vec(), checksum),
+        ("notrailer.gz", false, g[..n - 8].to_vec(), checksum),
+        ("short.gz", false, g[..n - 1].to_vec(), checksum),
+        ("crc.gz", false, flip(n - 8, 0xff), checksum),
+        ("size.gz", false, flip(n - 1, 0xff), checksum),
+        ("magic.gz", false, flip(0, 0xff), header),
+        ("method.gz", false, flip(2, 0xff), header),
+        ("trailing.gz", false, [g.clone(), b"junk after the member".to_vec()].concat(), header),
+        ("block.gz", false, reserved_block(g.clone(), 10), block),
+        ("ok.df", true, raw.clone(), &whole),
+        ("empty.df", true, Vec::new(), cut),
+        ("one.df", true, raw[..1].to_vec(), cut),
+        ("half.df", true, raw[..raw.len() / 2].to_vec(), cut),
+        ("short.df", true, raw[..raw.len() - 1].to_vec(), cut),
+        ("block.df", true, reserved_block(raw.clone(), 0), block),
+        ("trailing.df", true, [raw.clone(), b"junk after the stream".to_vec()].concat(), "error: trailing bytes after the end of the deflate stream"),
+    ];
+    let mut src = String::from(
+        "import { print } from \"std/io\"\nimport { readStream, collect, chunks, lines } from \"std/stream\"\n\
+         import { gunzip, inflate } from \"std/compress\"\nimport { length } from \"std/array\"\nimport { for, take } from \"std/iter\"\n\n\
+         val show = (name: String, bytes: UInt8[] | Error): Null =>\n  return match bytes\n    is Error => print(\"${name} ${bytes[\"type\"]}: ${bytes[\"message\"]}\")\n    else => print(\"${name} ${length(bytes)}\")\n\n",
+    );
+    let mut want = Vec::new();
+    for (name, is_raw, bytes, result) in &cases {
+        let p = dir.0.join(name);
+        std::fs::write(&p, bytes).unwrap();
+        let step = if *is_raw { "inflate()" } else { "gunzip()" };
+        for (label, chunking) in [("", ""), ("/7", ".chunks(7)")] {
+            src.push_str(&format!("show(\"{name}{label}\", readStream(\"{}\"){chunking}.{step}.collect())\n", p.display()));
+            want.push(format!("{name}{label} {result}"));
+        }
+    }
+    // A reader that stops early never reaches the damage at the end.
+    src.push_str(&format!("readStream(\"{}\").gunzip().lines().take(2).for(l => print(l))\n", dir.0.join("crc.gz").display()));
+    want.extend(["line 0 of the input".to_string(), "line 1 of the input".to_string()]);
+    let half = dir.0.join("half.df").display().to_string();
+    src.push_str(&format!("readStream(\"{half}\").inflate().lines().take(2).for(l => print(l))\n"));
+    src.push_str(&format!("readStream(\"{half}\").chunks(7).inflate().lines().take(1).for(l => print(l))\n"));
+    want.extend(["line 0 of the input".to_string(), "line 1 of the input".to_string()]);
+    want.push("line 0 of the input".to_string());
+    assert_eq!(run(&src), want);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_templates_see_records_as_they_see_the_same_json_maps() {
+    let template = r#"{% for r in rows %}{{ r }}|{{ r.id }},{{ r["name"] }},{{ r.score }},{{ r.gone }},{{ r.missing }}|{% for k in r %}{{ k }};{% endfor %}{% for k in r|reverse %}{{ k }};{% endfor %}{% for k, v in r|items %}{{ k }}={{ v }};{% endfor %}{{ r|length }}{% if r %}t{% endif %}{% if "name" in r %}n{% endif %}
+{% endfor %}{{ rows }}
+{{ rows|length }} {{ rows[-1].name|upper }} {{ rows|map(attribute="id")|join(",") }} {{ (rows|sort(attribute="name"))|map(attribute="name")|join(",") }} {{ rows|selectattr("score")|list|length }}
+{{ rows[0] == rows[0] }} {{ rows[0] == rows[1] }} {% for r in rows|sort %}{{ r.id }}{% endfor %} {{ rows|dictsort|length if false else "" }}
+{% for r in rows %}{% for t in r.tags %}{{ t.label }}-{{ t }}{% endfor %}{% endfor %}"#;
+    let data = r#"[{"id":2,"name":"b","score":1.5,"gone":null,"tags":[{"label":"x","n":-1}]},
+        {"id":1,"name":"a","score":2.0,"gone":null,"tags":[]}]"#;
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ renderWith }} from "std/template"
+import {{ fromJson }} from "std/json"
+import {{ parseBody }} from "std/http"
+
+type Tag = {{ "label": String, "n": Int32 }}
+type Row = {{ "id": Int32, "name": String, "score": Float64, "gone": String | Null, "tags": Tag[] }}
+type Data = {{ "rows": Row[] }}
+
+val page = {page:?}
+val json = {json:?}
+val maps = parseBody({{ "body": json }})
+val records = Data.fromJson(parseBody({{ "body": json }}))
+val show = (out: String | Error): Null =>
+  return if out is Error then print(out["message"]) else print(out)
+
+if maps is Error then print(maps["message"]) else show(renderWith(page, maps))
+print("----")
+if records is Error then print(records["message"]) else show(renderWith(page, records))
+"#,
+        page = template,
+        json = format!("{{\"rows\":{}}}", data.replace('\n', "")),
+    );
+    let out = run(&src);
+    let middle = out.iter().position(|l| l == "----").expect("separator");
+    assert!(out[..middle].len() > 4, "{out:?}");
+    assert_eq!(out[..middle], out[middle + 1..]);
+    if let Some(sanitised) = run_asan_case(&src, true, true) {
+        assert_eq!(sanitised, out);
+    }
+}
