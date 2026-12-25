@@ -14647,6 +14647,62 @@ fn test_tagged_list_stores() {
     }
 }
 
+/// The store releases the old string itself: literal, frozen, shared-between-threads and cursor-indexed
+/// strings, and a string the list holds twice.
+const STRING_STORES: &str = r#"import { print } from "std/io"
+import { async, await, frozen } from "std/async"
+import { range, for } from "std/iter"
+import { at, repeat } from "std/string"
+
+val shared: String[] = ["g${1}", "g${2}"]
+val constant = frozen(["f${1}", "f${2}"])
+
+val round = (n: Int32) =>
+  val long = "é${n}".repeat(100)
+  var xs: String[] = [long, "literal", constant[0], shared[0]]
+  val ch = xs[0].at(150)
+  xs[0] = "a${n}"
+  xs[1] = "b${n}"
+  xs[1] = "literal"
+  xs[2] = constant[1]
+  xs[3] = shared[1]
+  xs[3] = "c${n}"
+  val kept = "k${n}"
+  var twice: String[] = [kept, kept]
+  twice[0] = "d${n}"
+  val alias = twice
+  alias[1] = alias[0]
+  return "${ch} ${xs} ${twice} ${kept}"
+
+val main = () =>
+  val other = async(() => round(1000))
+  var last = ""
+  range(0, 200).for(n =>
+    last = round(n)
+    var own: String[] = [shared[0], shared[1]]
+    own[0] = own[1]
+    own[1] = "e${n}"
+  )
+  print(last)
+  print("${await(other)}")
+  print("${shared} ${constant}")
+
+main()
+"#;
+
+#[test]
+fn test_string_list_stores_release_the_old_string() {
+    let want = vec![
+        r#"9 ["a199", "literal", "f2", "c199"] ["d199", "d199"] k199"#,
+        r#"é ["a1000", "literal", "f2", "c1000"] ["d1000", "d1000"] k1000"#,
+        r#"["g1", "g2"] ["f1", "f2"]"#,
+    ];
+    assert_eq!(run_rc_exact(STRING_STORES), want);
+    if let Some(out) = run_asan_case(STRING_STORES, true, true) {
+        assert_eq!(out, want);
+    }
+}
+
 #[test]
 fn test_tagged_list_store_faults() {
     for (index, message) in [("1", "array index 1 out of bounds (len 1)"), ("0 - 1", "array index -1 out of bounds (len 1)")] {

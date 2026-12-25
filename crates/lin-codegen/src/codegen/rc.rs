@@ -20,6 +20,7 @@ pub(crate) enum SharedSlow<'ctx> {
     Retain,
     SealedRelease(Option<inkwell::values::IntValue<'ctx>>),
     SumNodeRelease(Option<inkwell::values::IntValue<'ctx>>),
+    StringRelease,
 }
 
 use lin_common::tags::MAX_DROP_DEPTH;
@@ -353,6 +354,11 @@ impl<'ctx> Codegen<'ctx> {
                 let f = self.get_or_declare_fn("lin_sumnode_shared_release", self.context.void_type().fn_type(&[ptr_ty.into(), i32_ty.into()], false));
                 self.builder.call(f, &[ptr.into(), d.into()], "");
             }
+            SharedSlow::StringRelease => {
+                let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+                let f = self.get_or_declare_fn("lin_string_release", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                self.builder.call(f, &[ptr.into()], "");
+            }
         }
         self.builder.unconditional_branch(cont);
     }
@@ -405,6 +411,29 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.store(ptr, new_rc);
         self.builder.unconditional_branch(cont_bb);
 
+        self.builder.position_at_end(cont_bb);
+    }
+
+    /// Release a string that is not null: a plain count is decremented in place, an immortal one is left
+    /// alone and a shared one goes to `lin_string_release`. The free is out of line.
+    pub(crate) fn emit_string_release_inline(&mut self, ptr: PointerValue<'ctx>) {
+        let i32_ty = self.context.i32_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let dec_bb = self.context.append_basic_block(llvm_fn, "strrel_dec");
+        let free_bb = self.context.append_basic_block(llvm_fn, "strrel_free");
+        let cont_bb = self.context.append_basic_block(llvm_fn, "strrel_cont");
+        let rc = self.builder.load(i32_ty, ptr, "strrel_rc").into_int_value();
+        self.route_shared(rc, ptr, cont_bb, dec_bb, SharedSlow::StringRelease);
+        self.builder.position_at_end(dec_bb);
+        let new_rc = self.builder.int_sub(rc, i32_ty.const_int(1, false), "strrel_new");
+        self.builder.store(ptr, new_rc);
+        let now_zero = self.builder.int_compare(IntPredicate::EQ, new_rc, i32_ty.const_zero(), "strrel_zero");
+        self.builder.conditional_branch(now_zero, free_bb, cont_bb);
+        self.builder.position_at_end(free_bb);
+        let free = self.get_or_declare_fn("lin_string_free", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+        self.builder.call(free, &[ptr.into()], "");
+        self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
     }
 

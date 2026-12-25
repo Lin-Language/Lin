@@ -806,6 +806,18 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(owns, release_bb, done_bb);
 
         self.builder.position_at_end(release_bb);
+        // Replacing a string with a string is released here; anything else, by its tag.
+        if matches!(val_ty, Type::Str | Type::StrLit(_)) {
+            let string_bb = self.context.append_basic_block(llvm_fn, "tset_old_str");
+            let other_bb = self.context.append_basic_block(llvm_fn, "tset_old_other");
+            let is_str = self.builder.int_compare(IntPredicate::EQ, old_byte, i8_ty.const_int(lin_common::tags::TAG_STR as u64, false), "tset_old_is_str");
+            self.builder.conditional_branch(is_str, string_bb, other_bb);
+            self.builder.position_at_end(string_bb);
+            let old_str = self.builder.build_int_to_ptr(old_payload, ptr_ty, "tset_old_ptr").unwrap();
+            self.emit_string_release_inline(old_str);
+            self.builder.unconditional_branch(done_bb);
+            self.builder.position_at_end(other_bb);
+        }
         let old = self.entry_block_alloca(i64_ty.array_type(2), "tset_old");
         self.builder.store(old, old_tag);
         let old_payload_p = at_byte(self, old, SLOT_PAYLOAD);
