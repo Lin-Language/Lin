@@ -7172,3 +7172,46 @@ print("${lists(1)(2)} ${lists(3)(2)}")
 "#);
     assert_eq!(out, vec!["[] [2, 3]"]);
 }
+
+// Questions about a union are asked all through a check, and answering one must not cost a pass over
+// every union declared.
+#[test]
+fn test_many_recursive_record_unions_check_in_bounded_time() {
+    let mut src = String::from(
+        "import { print } from \"std/io\"\nimport { map } from \"std/iter\"\nimport { join } from \"std/string\"\n",
+    );
+    for u in 0..40 {
+        src.push_str(&format!("type Leaf{u} = {{ \"type\": \"leaf{u}\", \"n\": Int32 }}\n"));
+        for k in 0..5 {
+            src.push_str(&format!(
+                "type N{u}x{k} = {{ \"type\": \"n{u}x{k}\", \"op\": \"+\" | \"-\", \"f{k}\": Int32, \"kids\": T{u}[], \"next\": T{u} | Null }}\n"
+            ));
+        }
+        src.push_str(&format!("type T{u} = Leaf{u} | N{u}x0 | N{u}x1 | N{u}x2 | N{u}x3 | N{u}x4\n"));
+        src.push_str(&format!("val show{u} = (t: T{u}): String =>\n  match t\n    is Leaf{u} => \"${{t[\"n\"]}}\"\n"));
+        for k in 0..5 {
+            src.push_str(&format!(
+                "    is N{u}x{k} => \"${{t[\"f{k}\"]}} ${{t[\"op\"]}} ${{t[\"kids\"].map(show{u}).join(\",\")}}\"\n"
+            ));
+        }
+        src.push_str(&format!(
+            "val v{u}: T{u} = {{ \"type\": \"n{u}x1\", \"op\": \"+\", \"f1\": {u}, \"kids\": [{{ \"type\": \"leaf{u}\", \"n\": 1 }}], \"next\": null }}\nprint(show{u}(v{u}))\n"
+        ));
+    }
+    let path = scratch("many_recursive_unions.lin");
+    std::fs::write(&path, src).unwrap();
+    let start = std::time::Instant::now();
+    let mut child = lin_cmd().arg("check").arg(&path).env("LIN_BUILD_CACHE", "0").spawn().unwrap();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed().as_secs() > 30 {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("lin check of 40 recursive record unions did not finish in 30 s");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+    assert!(status.success());
+}

@@ -543,6 +543,21 @@ pub(crate) fn boxed_for_walk(val: Temp, builder: &mut FuncBuilder) -> Temp {
     }
 }
 
+/// The record types among the members of a small union (`HasDesc::layouts`).
+fn record_layouts(ty: &Type, named_defs: &[(String, Type)]) -> Vec<Type> {
+    let mut members = Vec::new();
+    if !super::member_test::members(ty, named_defs, 0, &mut members) || !(2..=8).contains(&members.len()) {
+        return Vec::new();
+    }
+    members.into_iter().filter(|m| matches!(m, Type::Object { .. })).collect()
+}
+
+/// The layouts a discriminator test is answered from: those of a union whose values are records by membership.
+fn membership_layouts(ty: &Type) -> Vec<Type> {
+    let layouts = record_layouts(ty, &[]);
+    if layouts.iter().any(Type::is_record_by_union_membership) { layouts } else { Vec::new() }
+}
+
 /// Emit the IR for a chosen `Discriminator` over the boxed scrutinee `scrut`,
 /// returning the Bool result temp. Reuses the existing `Index`+`Eq` machinery —
 /// no new instructions.
@@ -591,7 +606,7 @@ pub(crate) fn emit_discriminator(
                     str_fields: vec![(key.clone(), value.clone())],
                     string_fields: vec![],
                     by_type: false,
-                    layouts: vec![],
+                    layouts: membership_layouts(scrut_ty),
                 },
             });
             dst
@@ -1983,10 +1998,7 @@ fn object_pattern_parts(
     let mut cond = builder.alloc_temp(Type::Bool);
     let mut layouts = Vec::new();
     if !required_fields.is_empty() && !by_type {
-        let mut members = Vec::new();
-        if super::member_test::members(static_ty, &[], 0, &mut members) && (2..=8).contains(&members.len()) {
-            layouts = members.into_iter().filter(|m| matches!(m, Type::Object { .. })).collect();
-        }
+        layouts = record_layouts(static_ty, &[]);
     }
     // A test that a field is a String, binding nothing, is part of the probe.
     let string_fields: Vec<String> = match tp {

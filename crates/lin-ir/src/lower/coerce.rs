@@ -292,7 +292,7 @@ pub(crate) fn arg_projects_unsealed_into_nullable_record(arg_ty: &Type, param_ty
     }
     match arg_ty {
         Type::Object { fields, sealed: false, .. } => {
-            !fields.is_empty() && fields.values().all(|f| f.is_sealed_field())
+            !fields.is_empty() && Type::sealable_record_fields(fields)
         }
         _ => false,
     }

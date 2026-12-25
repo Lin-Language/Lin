@@ -455,14 +455,22 @@ impl<'ctx> Codegen<'ctx> {
     /// would. A layout with them all answers true unless a literal is still to be compared.
     fn known_layouts(&mut self, pattern: &lir::HasDesc) -> Vec<(PointerValue<'ctx>, bool)> {
         let mut known: Vec<(PointerValue<'ctx>, bool)> = Vec::new();
+        let held_by_membership = pattern.layouts.iter().any(Type::is_record_by_union_membership);
         for ty in &pattern.layouts {
             let Some(fields) = Self::sealed_fields(ty) else { continue };
             let desc = self.sealed_named_descriptor(fields);
             if known.iter().all(|(d, _)| *d != desc) {
                 let mut probed = pattern.required_fields.iter().chain(pattern.str_fields.iter().map(|(k, _)| k)).chain(&pattern.string_fields);
                 let has_all = probed.all(|f| fields.contains_key(f));
+                // A literal field's value is stated by the descriptor, which tells the variants apart.
+                let stated = || pattern.str_fields.iter().try_fold(true, |all, (key, lit)| match fields.get(key) {
+                    Some(Type::StrLit(value)) if held_by_membership => Some(all && value == lit),
+                    _ => None,
+                });
                 if !has_all || pattern.str_fields.is_empty() {
                     known.push((desc, has_all));
+                } else if let Some(matches) = stated() {
+                    known.push((desc, matches));
                 }
             }
         }
@@ -644,8 +652,8 @@ impl<'ctx> Codegen<'ctx> {
         result.as_basic_value()
     }
 
-    /// An owned copy of the record `val`, held as a map, in the form a `to_ty` slot takes.
-    fn compile_map_copy(
+    /// An owned copy of the records of `val`, held as maps, in the form a `to_ty` slot takes.
+    pub(crate) fn compile_map_copy(
         &mut self,
         val: BasicValueEnum<'ctx>,
         from_ty: &Type,
@@ -653,25 +661,51 @@ impl<'ctx> Codegen<'ctx> {
         graph: &lin_ir::map_copy::CopyGraph,
     ) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let any = Type::TypeVar(u32::MAX);
         let node = self.map_copy_nodes(graph);
+        let release = self.rt.tagged_release;
         if matches!((from_ty, to_ty), (Type::Array(_), Type::Array(_)) | (Type::FixedArray(_), Type::FixedArray(_))) {
             let copy = self.get_or_declare_fn("lin_record_copy_list", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-            return self.builder.call(copy, &[val.into(), node.into()], "record_copy_list").try_as_basic_value().unwrap_basic();
-        }
-        let boxed = Self::is_union_type(from_ty);
-        let name = if boxed { "lin_record_copy_boxed" } else { "lin_record_copy_map" };
-        let copy = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-        let copied = self.builder.call(copy, &[val.into(), node.into()], "record_copy").try_as_basic_value().unwrap_basic();
-        match (boxed, Self::is_union_type(to_ty)) {
-            (false, true) => self.box_value(copied, from_ty),
-            (true, false) => {
-                let map = self.builder.call(self.rt.unbox_ptr, &[copied.into()], "record_copy_map").try_as_basic_value().unwrap_basic();
-                let free = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
-                self.builder.call(free, &[copied.into()], "");
-                map
+            let list = self.builder.call(copy, &[val.into(), node.into()], "record_copy_list").try_as_basic_value().unwrap_basic();
+            if Self::sealed_array_elem(to_ty).is_none() {
+                return list;
             }
-            _ => copied,
+            let boxed = self.box_value(list, &Type::Array(Box::new(any.clone())));
+            let packed = self.sealed_array_project_owned(boxed, &any, to_ty, false);
+            self.builder.call(release, &[boxed.into()], "");
+            let free = self.get_or_declare_fn("lin_array_release", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+            self.builder.call(free, &[list.into()], "");
+            return packed;
         }
+        let record = Self::sealed_fields(from_ty).is_some();
+        let copied = if !record && !Self::is_union_type(from_ty) {
+            let copy = self.get_or_declare_fn("lin_record_copy_map", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            let map = self.builder.call(copy, &[val.into(), node.into()], "record_copy").try_as_basic_value().unwrap_basic();
+            if !Self::is_union_type(to_ty) && Self::sealed_fields(to_ty).is_none() {
+                return map;
+            }
+            self.box_value(map, from_ty)
+        } else {
+            let source = if record { self.builder.call(self.rt.box_record, &[val.into()], "record_copy_box").try_as_basic_value().unwrap_basic() } else { val };
+            let copy = self.get_or_declare_fn("lin_record_copy_boxed", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+            let copied = self.builder.call(copy, &[source.into(), node.into()], "record_copy").try_as_basic_value().unwrap_basic();
+            if record {
+                self.builder.call(release, &[source.into()], "");
+            }
+            copied
+        };
+        if Self::is_union_type(to_ty) {
+            return copied;
+        }
+        if Self::sealed_fields(to_ty).is_some() {
+            let projected = self.compile_ir_coerce(copied, &any, to_ty);
+            self.builder.call(release, &[copied.into()], "");
+            return projected;
+        }
+        let map = self.builder.call(self.rt.unbox_ptr, &[copied.into()], "record_copy_map").try_as_basic_value().unwrap_basic();
+        let free = self.get_or_declare_fn("lin_tagged_free_box", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+        self.builder.call(free, &[copied.into()], "");
+        map
     }
 
     fn compile_sum_list_copy(&mut self, val: BasicValueEnum<'ctx>, element: &Type) -> BasicValueEnum<'ctx> {
@@ -872,6 +906,7 @@ impl<'ctx> Codegen<'ctx> {
             return false;
         }
         match (x, y) {
+            _ if x.is_boxed_record_union() && y.is_boxed_record_union() => x.layout_eq(y),
             (Type::Named(n), Type::Named(m)) => {
                 if n == m || !assumed.insert((n.clone(), m.clone())) {
                     return true;
