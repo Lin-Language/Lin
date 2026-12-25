@@ -1691,7 +1691,18 @@ impl<'ctx> Codegen<'ctx> {
                 } else {
                     let name = if matches!(intrinsic, Intrinsic::ListRemoveAt) { "lin_list_remove_at" } else { "lin_list_move_last" };
                     let f = self.get_or_declare_fn(name, self.context.void_type().fn_type(&params, false));
-                    self.builder.call(f, &[list.into(), idx.into()], "");
+                    let scalar = match &list_ty {
+                        Type::Array(elem) if elem.is_numeric() => Some(self.flat_elem_tag(elem)),
+                        _ => None,
+                    };
+                    match scalar {
+                        Some(tag) if matches!(intrinsic, Intrinsic::ListRemoveAt) && idx.get_sign_extended_constant() == Some(-1) => {
+                            self.pop_scalar_slot(list, tag, f, idx);
+                        }
+                        _ => {
+                            self.builder.call(f, &[list.into(), idx.into()], "");
+                        }
+                    }
                     ptr_ty.const_null().into()
                 }
             }

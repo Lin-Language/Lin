@@ -974,7 +974,18 @@ pub(crate) fn lower_block_stmts(
         // are available. The look-ahead checks ONLY remaining stmts (stmts[i+1..]) and the
         // optional block_expr for whole-value uses of `slot`.
         let mut view_slots_added: Vec<usize> = Vec::new();
+        let mut swapped_to = 0;
         for (i, stmt) in stmts.iter().enumerate() {
+            if i < swapped_to {
+                continue;
+            }
+            if let Some(swap) = super::swap::swap_at(&stmts[i..], block_expr, ctx) {
+                if !builder.is_current_block_terminated() {
+                    super::swap::lower_swap(&swap, builder, ctx);
+                    swapped_to = i + swap.len;
+                    continue;
+                }
+            }
             if let TypedStmt::Val { slot, value, ty, .. } = stmt {
                 crate::lower::slice_view::note_private_list(*slot, value, &stmts[(i + 1)..], block_expr, builder, ctx);
                 if *ty == value.ty() && crate::lower::slice_view::lower_view_binding(*slot, value, &stmts[(i + 1)..], block_expr, builder, ctx) {
@@ -1232,6 +1243,37 @@ fn kind_test_covers(target: &Type, decl: &dyn Fn(&str) -> Option<Type>, depth: u
         Type::Named(n) if depth < 4 => decl(n).is_some_and(|body| kind_test_covers(&body, decl, depth + 1)),
         _ => false,
     }
+}
+
+/// `e` typed `String`, when it reads a record field by a written name and every value the field can
+/// hold is a string: for a use that only compares it, the string itself does, with no box around it.
+pub(crate) fn as_string_read(e: &TypedExpr) -> Option<TypedExpr> {
+    // The checker widens a union of literals to `String` around the read.
+    let e = match e {
+        TypedExpr::Coerce { expr, to: Type::Str, .. } => expr.as_ref(),
+        _ => e,
+    };
+    let (TypedExpr::Index { object, result_type: Type::Union(values), .. }
+    | TypedExpr::FieldGet { object, result_type: Type::Union(values), .. }) = e
+    else {
+        return None;
+    };
+    if matches!(e, TypedExpr::Index { key, .. } if !matches!(key.as_ref(), TypedExpr::StringLit(..))) {
+        return None;
+    }
+    let is_record = |t: &Type| matches!(t, Type::Object { .. });
+    let of_records = match object.ty() {
+        Type::Union(members) => members.iter().all(is_record),
+        t => is_record(&t),
+    };
+    if !of_records || !values.iter().all(|v| matches!(v, Type::Str | Type::StrLit(_))) {
+        return None;
+    }
+    let mut read = e.clone();
+    if let TypedExpr::Index { result_type, .. } | TypedExpr::FieldGet { result_type, .. } = &mut read {
+        *result_type = Type::Str;
+    }
+    Some(read)
 }
 
 pub(crate) fn lower_expr(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
@@ -1683,6 +1725,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             }
             // The operand type drives equality/comparison dispatch (e.g. object/array
             // deep equality); it differs from result_type for comparisons (which yield Bool).
+            let (mut left_read, mut right_read) = (None, None);
+            if matches!(op, BinOp::Eq | BinOp::NotEq) {
+                (left_read, right_read) = (as_string_read(left), as_string_read(right));
+            }
+            let left = left_read.as_ref().unwrap_or(left);
+            let right = right_read.as_ref().unwrap_or(right);
             let left_ty = left.ty();
             let right_ty = right.ty();
             let mut lhs = lower_expr(left, builder, ctx);
@@ -1932,6 +1980,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         TypedExpr::Block { stmts, expr, ty, span } => {
             if let Some(branched) = branch_before_field_read(stmts, expr, ty, *span) {
                 return lower_expr(&branched, builder, ctx);
+            }
+            if let Some(joined) = super::swap::joined_for_swap(stmts, expr, ty, *span, ctx) {
+                return lower_expr(&joined, builder, ctx);
             }
             let outer_slots = builder.slots.clone();
             let cells_before = builder.created_cells.len();
@@ -3821,7 +3872,7 @@ fn branch_before_field_read(stmts: &[TypedStmt], expr: &TypedExpr, ty: &Type, sp
 }
 
 /// Every slot of the enclosing block that `expr` reads, assigns or captures.
-fn expr_mentions(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
+pub(super) fn expr_mentions(expr: &TypedExpr, out: &mut std::collections::HashSet<usize>) {
     match expr {
         TypedExpr::LocalGet { slot, .. } => {
             out.insert(*slot);

@@ -516,6 +516,39 @@ pub unsafe extern "C-unwind" fn lin_list_insert_index(arr: *mut LinArray, idx: i
     at
 }
 
+/// `a[i]` and `a[j]` exchange their slots, whatever the list holds: no reference count changes. The
+/// compiled code has checked both indices.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_swap(arr: *mut LinArray, i: i64, j: i64) {
+    if arr.is_null() {
+        return;
+    }
+    if (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
+        crate::view::fault_read_only();
+    }
+    let len = (*arr).len;
+    if i as u64 >= len {
+        lin_flat_array_oob(arr, i);
+    }
+    if j as u64 >= len {
+        lin_flat_array_oob(arr, j);
+    }
+    if i == j {
+        return;
+    }
+    let (size, _) = element_size_align(arr);
+    let data = (*arr).data as *mut u8;
+    let (a, b) = (data.add(i as usize * size), data.add(j as usize * size));
+    match size {
+        1 => std::ptr::swap(a, b),
+        2 => std::ptr::swap(a as *mut u16, b as *mut u16),
+        4 => std::ptr::swap(a as *mut u32, b as *mut u32),
+        8 => std::ptr::swap(a as *mut u64, b as *mut u64),
+        16 => std::ptr::swap(a as *mut [u64; 2], b as *mut [u64; 2]),
+        _ => std::ptr::swap_nonoverlapping(a, b, size),
+    }
+}
+
 /// Move the last element of `arr`, just pushed, to position `at`, moving those from there up one.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_list_move_last(arr: *mut LinArray, at: i64) {

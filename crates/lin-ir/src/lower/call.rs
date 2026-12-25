@@ -1349,6 +1349,13 @@ fn lower_map_omit(
         return None;
     }
     let map = lower_expr(map, builder, ctx);
+    // A list written out with one key is not built: the key itself is passed.
+    let keys = match keys {
+        TypedExpr::MakeArray { elements, spreads, .. } if spreads.is_empty() && matches!(elements.as_slice(), [key] if key.ty() == Type::Str) => {
+            &elements[0]
+        }
+        _ => keys,
+    };
     let keys = lower_expr(keys, builder, ctx);
     let dst = builder.alloc_temp(result_type.clone());
     let args = vec![map, keys];

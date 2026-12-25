@@ -7172,3 +7172,146 @@ strings(["a", "b"], "a")
         .collect();
     assert!(copies.is_empty(), "{copies:?}");
 }
+
+const LOCAL_CLOSURE_SHAPES: &str = r#"
+import { print } from "std/io"
+import { range, for, map, reduce, while } from "std/iter"
+import { push, length } from "std/array"
+import { async, await } from "std/async"
+import { toString } from "std/string"
+
+type Ops = { "f": (Int32) => Int32 }
+
+val apply = (f: (Int32) => Int32, v: Int32): Int32 => f(v)
+val applyWide = (f: (Int32) => Int32 | String, v: Int32): Int32 | String => f(v)
+
+val shapes = (n: Int32): Int32 =>
+  val add = (v: Int32): Int32 => v + n
+  val same = add
+  val ops: Ops = { "f": add }
+  val list: ((Int32) => Int32)[] = [add, same]
+  val outer = (v: Int32): Int32 => add(v) * 2
+  print("${add(1)} ${same(2)} ${apply(add, 3)} ${ops["f"](4)} ${list[0](5)} ${list[1](6)} ${outer(7)}")
+  print("${range(0, 5).map(add)} ${applyWide(add, 8)}")
+  val wide: (Int32) => Int32 | String = add
+  return range(0, 100).reduce(0, (t, i) => t + add(i) + outer(i)) + (if wide(1) is Int32 then 1 else 0)
+
+val maker = (n: Int32): (Int32) => Int32 =>
+  val add = (v: Int32): Int32 => v - n
+  return add
+
+val scalars = (n: Int32): String =>
+  val flag = (v: Int32): Boolean => v > n
+  val half = (v: Float64): Float64 => v / 2.0 + n
+  val step: Float32 = 1.5
+  val narrow = (v: Float32): Float32 => v + step + step
+  val long = (v: Int64): Int64 => v * 1000000007 + n
+  val small = (v: UInt8): UInt8 => v + 1
+  val nothing = (): Int32 | Null => if n > 0 then n else null
+  val either = (): Int32 | String => if n > 100 then n else "low"
+  val small8: UInt8 = 200
+  return "${flag(1)} ${flag(9)} ${half(3.0)} ${narrow(2.25)} ${long(12345678)} ${small(small8)} ${nothing()} ${either()}"
+
+val early = (xs: Int32[]): Int32 =>
+  var seen = 0
+  val find = (wanted: Int32): Int32 =>
+    var i = 0
+    while(() =>
+      if i >= xs.length() || xs[i] == wanted then return false
+      i = i + 1
+      return true
+    )
+    seen = seen + 1
+    if i == xs.length() then return -1
+    return i
+  val a = find(2)
+  val b = find(9)
+  return a * 100 + b + seen
+
+val recursive = (n: Int32): String =>
+  val count = (v: Int32, acc: Int32): Int32 => if v == 0 then acc + n else count(v - 1, acc + 1)
+  val even = (v: Int32): Boolean => if v == 0 then n > 0 else odd(v - 1)
+  val odd = (v: Int32): Boolean => if v == 0 then n < 0 else even(v - 1)
+  return "${count(100000, 0)} ${even(10)} ${odd(10)}"
+
+val partial = (n: Int32): Int32 =>
+  val add3 = (a: Int32, b: Int32, c: Int32): Int32 => a * 100 + b * 10 + c + n
+  val one = add3(1,)
+  val two = one(2,)
+  return two(3) + one(4, 5)
+
+val defaults = (n: Int32): Int32 =>
+  val add = (a: Int32, b: Int32 = 10): Int32 => a + b + n
+  val f = add
+  return add(1) * 10000 + add(1, 2) * 100 + f(3)
+
+val oneVar = (n: Int32): Int32 =>
+  val add = (v: Int32): Int32 => v + n
+  val mul = (v: Int32): Int32 => v * n
+  val anon: (Int32) => Int32 = (v) => v - n
+  var total = 0
+  var f = add
+  range(0, 9).for(i =>
+    total = total + f(i)
+    f = if i % 3 == 0 then mul else if i % 3 == 1 then anon else add
+  )
+  return total
+
+val inAsync = (n: Int32): Int32 =>
+  val add = (v: Int32): Int32 => v + n
+  val job = async(() => add(1))
+  val direct: () => Int32 = () => add(2)
+  val other = async(direct)
+  val a = await(job)
+  val b = await(other)
+  return (if a is Int32 then a else 0) * 100 + (if b is Int32 then b else 0)
+
+print("${shapes(3)}")
+print("${apply(maker(2), 50)}")
+print(scalars(4))
+print("${early([1, 2, 3])}")
+print(recursive(2))
+print("${partial(1)}")
+print("${defaults(1)}")
+print("${oneVar(3)}")
+print("${inAsync(5)}")
+"#;
+
+// A local function that captures returns its scalar unboxed, however it comes to be called.
+#[test]
+fn test_local_closure_scalar_returns_through_every_caller() {
+    assert_eq!(run(LOCAL_CLOSURE_SHAPES), vec![r#"4 5 6 7 8 9 20"#, r#"[3, 4, 5, 6, 7] 11"#, r#"15751"#, r#"48"#, r#"false true 5.5 5.25 12345678086419750 201 4 low"#, r#"101"#, r#"100002 true false"#, r#"270"#, r#"120414"#, r#"60"#, r#"607"#]);
+}
+
+#[test]
+fn test_local_closure_fault_in_a_scalar_return() {
+    let source = r#"
+import { print } from "std/io"
+
+val read = (xs: Int32[]): Int32 =>
+  val at = (i: Int32): Int32 => xs[i]
+  return at(1) + at(7)
+
+print("${read([1, 2])}")
+"#;
+    assert!(run_expecting_fault(source).contains("array index 7 out of bounds (len 2)"));
+}
+
+#[test]
+fn test_local_closure_scalar_return_is_not_boxed() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+
+val sum = (n: Int32): Int32 =>
+  val add = (v: Int32): Int32 => v + n
+  val again = add
+  return add(1) + again(2)
+
+print("${sum(3)}")
+"#,
+    );
+    let body = ir_function(&ir, "add");
+    assert!(body.contains("ret i32"), "{body}");
+    assert!(!body.contains("lin_box_int32"), "{body}");
+}

@@ -93,8 +93,7 @@ impl<'ctx> Codegen<'ctx> {
     /// One row of a record's named descriptor as a key: name, offset, kind, and for a tagged slot the
     /// field's static type (every tagged field shares one kind, and two records that differ only in
     /// a tagged field's type must not share a descriptor).
-    fn named_row_key(fields: &indexmap::IndexMap<String, Type>, k: &str, fty: &Type) -> String {
-        let (off, _) = Self::sealed_field_layout(fields, k);
+    fn named_row_key(off: u64, k: &str, fty: &Type) -> String {
         let nk = Self::sealed_named_field_kind(fty).unwrap_or(0);
         let tagged = if Self::field_slot(fty).is_tagged() {
             use std::hash::{Hash, Hasher};
@@ -123,12 +122,13 @@ impl<'ctx> Codegen<'ctx> {
                 return "@deep".to_string();
             }
             stack.push(fields.clone());
-            let mut by_offset: Vec<(&String, &Type)> = fields.iter().collect();
-            by_offset.sort_by_key(|(k, _)| Codegen::sealed_field_layout(fields, k).0);
+            let (offsets, _) = Codegen::sealed_offsets(fields);
+            let mut by_offset: Vec<(u64, &String, &Type)> = offsets.into_iter().zip(fields).map(|(off, (k, t))| (off, k, t)).collect();
+            by_offset.sort_by_key(|row| row.0);
             let rows: Vec<String> = by_offset
                 .into_iter()
-                .map(|(k, fty)| {
-                    let row = Codegen::named_row_key(fields, k, fty);
+                .map(|(off, k, fty)| {
+                    let row = Codegen::named_row_key(off, k, fty);
                     let nested = Codegen::sealed_fields(fty).cloned().or_else(|| Type::nullable_record_fields(fty));
                     match nested {
                         Some(nf) if !Codegen::field_slot(fty).is_tagged() => format!("{row}{}", go(&nf, stack)),
@@ -191,9 +191,10 @@ impl<'ctx> Codegen<'ctx> {
         let i32_ty = self.context.i32_type();
         // Cache key: the per-field (name, offset, nkind) sequence (`named_row_key`), which the
         // immutability analysis' layout key is also built from (`record_layout_key`).
+        let (offsets, _) = Self::sealed_offsets(all_fields);
         let key: String = format!(
             "__sealednameddesc_{}",
-            all_fields.iter().map(|(k, fty)| {
+            all_fields.iter().zip(offsets).map(|((k, fty), off)| {
                 // A NESTED record (or an array of records) row points at a nested descriptor, so the
                 // nested layout (field ORDER included) is part of the key too: `{ "in": { "y", "x" } }`
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
@@ -212,7 +213,7 @@ impl<'ctx> Codegen<'ctx> {
                 } else {
                     String::new()
                 };
-                format!("{}{}", Self::named_row_key(all_fields, k, fty), nested)
+                format!("{}{}", Self::named_row_key(off, k, fty), nested)
             }).collect::<Vec<_>>().join("__")
         ) + &partial_suffix;
         if let Some(g) = self.module.get_global(&key) {

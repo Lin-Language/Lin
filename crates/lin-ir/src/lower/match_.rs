@@ -947,6 +947,15 @@ pub(crate) fn lower_match(
     // (a projection or a materialized box of the whole subtree per nested match).
     let widened = crate::lower::expr::widen_narrowed_sum_local(scrutinee, builder);
     let scrutinee = widened.as_ref().unwrap_or(scrutinee);
+    let compares_only = arms.iter().all(|arm| {
+        match &arm.pattern {
+            TypedMatchPattern::Else | TypedMatchPattern::Is(TypedPattern::Wildcard(_)) => true,
+            TypedMatchPattern::Is(TypedPattern::Literal(lit)) => matches!(lit.as_ref(), TypedExpr::StringLit(..)),
+            _ => false,
+        }
+    });
+    let string_read = compares_only.then(|| crate::lower::expr::as_string_read(scrutinee)).flatten();
+    let scrutinee = string_read.as_ref().unwrap_or(scrutinee);
     let scrut_ty = scrutinee.ty();
     let raw_scrut = lower_expr(scrutinee, builder, ctx);
     // PERFORMANCE.md § Nullable sums: a `S | Null` scrutinee is a raw nullable `*SumNode`. Variant arms test the inline
