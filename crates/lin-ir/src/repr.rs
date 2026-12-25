@@ -2997,7 +2997,13 @@ pub fn declared_violations(func: &LinFunction, a: &Analysis) -> Vec<String> {
     for t in 0..func.temp_count as usize {
         let (dec, res) = (&a.declared[t], &a.result[t]);
         let same_sum = matches!((dec, res), (Repr::Packed(Layout::SumNode { sum_ty: d }), Repr::Packed(Layout::SumNode { sum_ty: r })) if Type::same_sum_tags(d, r));
-        if matches!(dec, Repr::Unknown) || dec == res || same_sum {
+        // One record type can be declared with a union's members in another order.
+        let same_record = matches!(
+            (dec, res),
+            (Repr::Packed(Layout::PackedStruct { fields: d }), Repr::Packed(Layout::PackedStruct { fields: r }))
+                if d.len() == r.len() && d.iter().all(|(key, ty)| r.get(key).is_some_and(|other| ty.is_same_type(other)))
+        );
+        if matches!(dec, Repr::Unknown) || dec == res || same_sum || same_record {
             continue;
         }
         out.push(format!(

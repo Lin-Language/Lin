@@ -440,17 +440,6 @@ impl Checker {
         }
     }
 
-    /// Does a call to the callee bound to `local_name` ROUTE to a stream operation that takes
-    /// ownership of its stream argument(s)? Keyed on the callee's IMPORT ORIGIN
-    /// `(module_path, export_name)` — the SAME dispatch fact that `streamish_combinator_ret`
-    /// (re-typing) and `stream_combinator_intrinsic_name` (IR redirect) use — so the affine
-    /// consume-check, the result re-typing, and the IR move can never diverge. A user-defined
-    /// function with one of these names is never affected (it has no std/iter|std/stream origin).
-    ///
-    /// True for: the genuine std/iter combinators that dispatch to a `lin_stream_*` backend on a
-    /// stream receiver, and the genuine std/stream stream-specific ops. The actual consumption is
-    /// then applied PER ARGUMENT to every definitely-stream argument (mirroring the IR's
-    /// `move_streamish_arg`), which handles `concat`'s two stream args automatically.
     fn callee_reads_object_as_map(&self, typed_func: &TypedExpr) -> bool {
         // ADR-026: the read-only std/object wrappers that admit a record / `AnyVal` object into
         // their generic `{ K: V }` param. Keyed on the callee's resolved BINDING SLOT — the import
@@ -499,6 +488,12 @@ impl Checker {
                 | ("std/string", "toString")
                 | ("std/io", "print" | "printErr")
                 | ("std/object", "isEmpty" | "isError" | "isOk" | "isNull")))
+    }
+
+    fn callee_shares_stream_with_worker(&self, func: &Expr) -> bool {
+        Self::callee_name(func)
+            .and_then(|name| self.import_origins.get(name))
+            .is_some_and(|(module, name)| module == "std/async" && matches!(name.as_str(), "request" | "message"))
     }
 
     /// The function, iterator, stream, promise or archive entry that a value of type `ty` holds.
@@ -550,23 +545,8 @@ impl Checker {
                 | "toFloat32" | "toFloat64"))
     }
 
-    fn callee_routes_to_stream_op(&self, local_name: &str) -> bool {
-        let Some((module_path, export_name)) = self.import_origins.get(local_name) else {
-            return false;
-        };
-        match module_path.as_str() {
-            "std/iter" => is_std_iter_stream_combinator(export_name),
-            "std/stream" => is_std_stream_consuming_export(export_name),
-            "std/archive" => is_std_archive_consuming_export(export_name),
-            _ => false,
-        }
-    }
-
-    /// Mark CONSUMED every argument in `arg_exprs` whose inferred type (from the parallel
-    /// `arg_tys`) is DEFINITELY a stream — the affine mirror of the IR's `move_streamish_arg`,
-    /// which unregisters any streamish arg from the caller's owning scope. Applies only when the
-    /// callee routes to a stream op (gated by the caller). Per-argument so `concat(a, b)` consumes
-    /// BOTH stream arguments, not just arg0.
+    /// Mark consumed every argument that is definitely a stream: passing a stream moves it
+    /// (spec 27.9.5), whatever the callee does with it.
     fn consume_definite_stream_args<'a>(
         &mut self,
         arg_exprs: impl Iterator<Item = (&'a Expr, &'a Type)>,
@@ -2398,6 +2378,9 @@ impl Checker {
                         if let Some(error) = callback_error.take() {
                             return Err(error);
                         }
+                        if let Some(error) = self.later_function_mismatch(i, params, args, &typed_args) {
+                            return Err(error);
+                        }
                         let arg_ty = crate::compat::declared_object_type(&arg_ty);
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
@@ -2778,22 +2761,10 @@ impl Checker {
             result_type
         };
 
-        // Affine consume (streams brief §7): a call that ROUTES to a stream op MOVES its
-        // stream argument(s) — mark each definitely-stream argument consumed so a later use of the
-        // same binding errors. Keyed on the callee's import origin (the dispatch fact), not a name
-        // list, and applied PER ARGUMENT so `concat(a, b)` consumes BOTH streams. This mirrors the
-        // IR's `move_streamish_arg` exactly; the two cannot diverge.
-        if !partial {
-            if let Expr::Ident(callee, _) = func {
-                if self.callee_routes_to_stream_op(callee) {
-                    let pairs: Vec<(&Expr, Type)> = args
-                        .iter()
-                        .zip(typed_args.iter())
-                        .map(|(e, t)| (e, t.ty()))
-                        .collect();
-                    self.consume_definite_stream_args(pairs.iter().map(|(e, t)| (*e, t)));
-                }
-            }
+        // The stdlib's observers do not read the stream, and a worker shares the one it is sent.
+        if !self.callee_is_stdlib_observer(func) && !self.callee_shares_stream_with_worker(func) {
+            let pairs: Vec<(&Expr, Type)> = args.iter().zip(typed_args.iter()).map(|(e, t)| (e, t.ty())).collect();
+            self.consume_definite_stream_args(pairs.iter().map(|(e, t)| (*e, t)));
         }
 
         // `concat` of two lists of one element type is a list of that type (#1073). The function itself
@@ -2950,6 +2921,31 @@ impl Checker {
         }
     }
 
+    /// Where argument `i` fails because a later function argument rebound a type parameter that `i`
+    /// had fixed (`hs.push(f)`), the error that names the function and the type `i` gives it.
+    fn later_function_mismatch(&self, i: usize, params: &[Type], args: &[Expr], typed: &[TypedExpr]) -> Option<Diagnostic> {
+        let mut fixed = std::collections::HashMap::new();
+        super::helpers::collect_type_subs(&params[i], &typed[i].ty(), &mut fixed);
+        params.iter().enumerate().skip(i + 1).find_map(|(j, param)| {
+            let Type::TypeVar(id) = param else { return None };
+            let want = fixed.get(id)?;
+            let got = typed.get(j)?.ty();
+            if !matches!(want, Type::Function { .. }) || !matches!(got, Type::Function { .. }) || self.arg_compatible(&got, want) {
+                return None;
+            }
+            let mut msg = format!(
+                "Argument {} has type {}, expected {}",
+                j + 1,
+                crate::compat::alias_display_type(&got, &self.env),
+                crate::compat::alias_display_type(want, &self.env)
+            );
+            if let Some(breakdown) = self.explain_mismatch(&got, want) {
+                msg.push_str(&breakdown);
+            }
+            Some(Diagnostic::error(args[j].span(), msg))
+        })
+    }
+
     fn callee_is_std_list_writer(&self, func: &Expr) -> bool {
         Self::callee_name(func)
             .and_then(|name| self.import_origins.get(name))
@@ -3025,7 +3021,7 @@ impl Checker {
         let a = elem_of(&args[0], typed_args[0].ty())?;
         let b = elem_of(&args[1], typed_args[1].ty())?;
         let elem = match (a, b) {
-            (Some(a), Some(b)) if a == b => a,
+            (Some(a), Some(b)) if self.same_spelled_out(&a, &b) => a,
             (Some(a), None) => a,
             (None, Some(b)) => b,
             _ => return None,
@@ -3035,7 +3031,7 @@ impl Checker {
         }
         let list = Type::Array(Box::new(elem));
         match expected_list {
-            Some(want) if want != list && matches!(expected, Some(Type::Array(_))) => None,
+            Some(want) if !self.same_spelled_out(&want, &list) && matches!(expected, Some(Type::Array(_))) => None,
             _ => Some(list),
         }
     }
@@ -3597,24 +3593,6 @@ impl Checker {
     }
 }
 
-/// The std/stream exports that take OWNERSHIP of their `Stream` argument (streams brief §7/§9):
-/// every stream-specific op in `stdlib/stream.lin`. Each is a wrapper over a `lin_stream_*`
-/// intrinsic that moves the boxed-stream pointer, so the IR's `move_streamish_arg`
-/// (lin-ir/src/lower.rs) unregisters the arg from the caller's owning scope — the caller must
-/// never use it again. There are NO borrow ops among the exports: even `close` ENDS the stream's
-/// life (its box is released), and `promise` MOVES the whole pipeline onto a worker thread (the
-/// worker becomes its sole owner — a parent reuse is a cross-thread use-after-move). This set MUST
-/// stay in sync with `move_streamish_arg`'s rule (any streamish arg is moved); it exists only to
-/// avoid consuming a stream passed to a NON-stream callee (none exist today — Stream is opaque and
-/// rejected everywhere else — but the gate keeps the rule precise and divergence-proof).
-fn is_std_stream_consuming_export(export_name: &str) -> bool {
-    matches!(
-        export_name,
-        "lines" | "linesMax" | "chunks" | "writeStream" | "drain" | "collect"
-            | "readText" | "close" | "promise"
-    )
-}
-
 /// A type parameter fixed by the literal argument `at` alone, at the literal's `default` type.
 struct LiteralBound {
     id: u32,
@@ -3693,14 +3671,6 @@ pub(super) fn is_std_iter_stream_combinator(export_name: &str) -> bool {
             | "flatten" | "concat" | "reduce" | "find" | "some" | "every" | "while" | "for"
             | "sliding" | "pairwise" | "intersperse" | "dedup" | "zipWith"
     )
-}
-
-/// The std/archive exports that CONSUME their `Stream` argument: `untar` (terminal driver),
-/// `manifest`/`files` (adapters that move the parent stream into the splitter). All three route to a
-/// `lin_stream_*` intrinsic that moves the boxed-stream pointer, so a later use of the same binding
-/// must be a compile-time error — mirrors the IR's type-based `move_streamish_arg`.
-fn is_std_archive_consuming_export(export_name: &str) -> bool {
-    matches!(export_name, "untar" | "manifest" | "files" | "entries")
 }
 
 /// True when `param_ty` can structurally ACCEPT a `Stream` argument: a `Stream<U>` (incl. the

@@ -2889,3 +2889,33 @@ typed({ "flags": [true], "names": { "a": "b" } })
 "#;
     assert_eq!(run(src), vec!["M", "M", "not numbers", "not counts"]);
 }
+
+// An `is` test of a type a union holds only through its `AnyVal` member narrows, as `match` does.
+#[test]
+fn test_is_narrows_a_union_that_includes_anyval() {
+    let out = run(r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { length, push } from "std/array"
+val f = (d: AnyVal | String) =>
+  if d is AnyVal[] then d.for(r => print(r))
+  else print("other")
+f([1, 2])
+f("a")
+val g = (d: AnyVal | String) =>
+  if d is Int32 then print(d + 1)
+  if d is Int32[] then
+    d.push(7)
+    print(d[0] + d.length())
+  print(d)
+g(1)
+val xs: Int32[] = [1, 2]
+g(xs)
+print(xs)
+type R = { "a": Int32 }
+val h = (d: AnyVal | String) =>
+  if d is R then print(d["b"])
+  print(d)
+h({ "a": 1, "b": 2 })
+"#);
+    assert_eq!(out, ["1", "2", "other", "2", "1", "4", "[1, 2, 7]", "[1, 2, 7]", "2", r#"{"a": 1, "b": 2}"#]);
+}

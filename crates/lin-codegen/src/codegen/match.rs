@@ -1766,6 +1766,7 @@ impl<'ctx> Codegen<'ctx> {
             debug_assert!(
                 !(Self::ty_contains_sealed(inner_to)
                     && inner_from.as_ref() != inner_to.as_ref()
+                    && !inner_from.layout_eq(inner_to)
                     && !Type::nested_sum_array_passthrough(inner_from, inner_to)
                     && val.is_pointer_value())
                     || lin_ir::conv_plan(from_ty, to_ty) == Some(lin_ir::ConvKind::NestedArrayReproject),
