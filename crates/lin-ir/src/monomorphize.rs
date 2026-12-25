@@ -6019,11 +6019,10 @@ fn natural_field_type(t: &Type, k: &str) -> Option<Type> {
 }
 
 fn subst_expr_inner(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
-    // An integer literal typed as a `Number` parameter instantiated at `Float64` is the float literal;
-    // at `Float32` it stays an `Int32` literal, which the arithmetic widens as the concrete program's does.
+    // An integer literal typed as a `Number` parameter instantiated at a float is the float literal.
     if let TypedExpr::IntLit(v, ty @ Type::TypeVar(_), span) = &*expr {
         let inst = subst_type(ty, subs);
-        if inst == Type::Float64 {
+        if inst.is_float() {
             *expr = TypedExpr::FloatLit(*v as f64, inst, *span);
             return;
         }

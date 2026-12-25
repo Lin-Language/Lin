@@ -1552,6 +1552,7 @@ impl Checker {
                                 }
                             }
                         } else if call_arg_against_determined_param
+                            || self.literal_against_number_param(arg, param_ty, &substituted_param)
                             || sole_list_lit
                             || literal_against_bound_param
                             || object_lit_against_determined_union_or_record

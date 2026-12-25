@@ -17638,3 +17638,69 @@ g()
         assert_eq!(got, want);
     }
 }
+
+/// #1412: in a `Number` function a literal takes the parameter's type where a concrete function
+/// gives it that type, so the record holding it is the list's and the `push` is not made to a copy.
+#[test]
+fn test_a_literal_takes_the_number_type_expected_of_it() {
+    let program = |param: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+val f = (m: {param}, c: Boolean): Null =>
+  val xs = [{{ "a": m }}]
+  xs.push({{ "a": if c then 100 else m }})
+  xs.push({{ "a": if c then m else 7 }})
+  xs.push({{ "a": 100 }})
+  var r = {{ "a": m }}
+  r = {{ "a": if c then 100 else m }}
+  val d = {{ "k": m }}
+  val ds = [d]
+  ds.push({{ "k": 100 }})
+  print("${{xs}} ${{r}} ${{ds}}")
+val x: T = 5
+f(x, true)
+f(x, false)
+"#
+        )
+    };
+    let expected = vec![
+        r#"[{"a": 5}, {"a": 100}, {"a": 5}, {"a": 100}] {"a": 100} [{"k": 5}, {"k": 100}]"#,
+        r#"[{"a": 5}, {"a": 5}, {"a": 7}, {"a": 100}] {"a": 5} [{"k": 5}, {"k": 100}]"#,
+    ];
+    for ty in ["UInt32", "UInt64"] {
+        for param in ["Number", ty] {
+            let source = program(param).replace("val x: T", &format!("val x: {ty}"));
+            assert_eq!(run_rc_exact(&source), expected, "{param} at {ty}");
+        }
+    }
+}
+
+/// A literal that takes a `Number` parameter's type is a float at both float types, so it prints as
+/// the concrete program's does.
+#[test]
+fn test_a_literal_taking_a_float_number_type_is_a_float() {
+    let program = |param: &str, ty: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+val f = (m: {param}, c: Boolean): Null =>
+  val xs = [{{ "a": m }}]
+  xs.push({{ "a": 100 }})
+  xs[0] = {{ "a": if c then 1 else 2 }}
+  val r = {{ "a": m }}
+  r["a"] = 7
+  print("${{xs}} ${{r}}")
+val x: {ty} = 0.5
+f(x, true)
+"#
+        )
+    };
+    for ty in ["Float32", "Float64"] {
+        for param in ["Number", ty] {
+            assert_eq!(run_rc_exact(&program(param, ty)), vec![r#"[{"a": 1.0}, {"a": 100.0}] {"a": 7.0}"#], "{param} at {ty}");
+        }
+    }
+}
