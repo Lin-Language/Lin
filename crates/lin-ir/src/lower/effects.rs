@@ -494,6 +494,76 @@ pub(crate) struct EffectIndex {
     read_only: HashSet<super::read_only::Param>,
     /// The list parameters whose function keeps no hold of the list itself.
     list_only: HashSet<super::read_only::Param>,
+    /// The slots of maps nothing else refers to ([`super::private_maps`]).
+    private_maps: HashSet<usize>,
+}
+
+struct MapNames<'a> {
+    index: &'a EffectIndex,
+    bodies: &'a [HashMap<usize, &'a TypedExpr>],
+}
+
+impl MapNames<'_> {
+    fn new_map_from(&self, module: usize, slot: usize, depth: u8) -> bool {
+        let targets = callees(&self.index.modules, &self.index.paths, module, slot);
+        depth < 4
+            && !targets.is_empty()
+            && targets.iter().all(|(m, s)| match self.bodies[*m].get(s) {
+                Some(TypedExpr::Function { body, .. }) => {
+                    let mut all = self.is_new_map(*m, body, depth);
+                    returns_of(body, &mut |value| all &= self.is_new_map(*m, value, depth));
+                    all
+                }
+                _ => false,
+            })
+    }
+
+    fn is_new_map(&self, module: usize, e: &TypedExpr, depth: u8) -> bool {
+        match e {
+            TypedExpr::MakeObject { .. } => true,
+            TypedExpr::Coerce { expr, .. } => self.is_new_map(module, expr, depth),
+            TypedExpr::Block { expr, .. } => self.is_new_map(module, expr, depth),
+            TypedExpr::Return { value, .. } => self.is_new_map(module, value, depth),
+            TypedExpr::If { then_br, else_br, .. } => {
+                self.is_new_map(module, then_br, depth) && self.is_new_map(module, else_br, depth)
+            }
+            TypedExpr::Call { func, partial: false, .. } => {
+                matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. } if self.new_map_from(module, *slot, depth + 1))
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Every value a `return` of this function body hands back.
+fn returns_of<'a>(e: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
+    match e {
+        TypedExpr::Function { .. } => {}
+        TypedExpr::Return { value, .. } => f(value),
+        _ => for_each_child(e, &mut |child| returns_of(child, f)),
+    }
+}
+
+impl super::private_maps::Names for MapNames<'_> {
+    fn reads_only(&self, func: &TypedExpr) -> bool {
+        let TypedExpr::LocalGet { slot, .. } = func else { return false };
+        let m = &self.index.modules[0];
+        let std = |path: &str| matches!(path, "std/array" | "std/object" | "std/string");
+        let name = if let Some(intrinsic) = m.intrinsics.get(slot) {
+            intrinsic.strip_prefix("lin_")
+        } else if let Some((_, name)) = m.imports.get(slot).filter(|(path, _)| std(path)) {
+            Some(name.as_str())
+        } else if m.spec_origins.get(slot).is_some_and(|path| std(path)) {
+            m.names.get(slot).map(|name| name.split('$').next().unwrap_or(name))
+        } else {
+            None
+        };
+        matches!(name, Some("keys" | "values" | "entries" | "length"))
+    }
+
+    fn returns_new_map(&self, func: &TypedExpr) -> bool {
+        matches!(func, TypedExpr::LocalGet { slot, .. } if self.new_map_from(0, *slot, 0))
+    }
 }
 
 /// The effects of one body in module `module`, without those of the functions it calls, and those calls.
@@ -593,7 +663,28 @@ impl EffectIndex {
         let defined: Vec<(Var, &TypedExpr)> = bodies.iter().enumerate().flat_map(|(i, b)| b.iter().map(move |(slot, body)| ((i, *slot), *body))).collect();
         let read_only = super::read_only::read_only_params(&defined, &|module, slot| callees(&modules, &paths, module, slot));
         let list_only = super::read_only::list_only_params(&defined, &|module, slot| takes(&modules, &paths, module, slot));
-        EffectIndex { modules, paths, functions, hidden: HashSet::new(), read_only, list_only }
+        let mut index = EffectIndex { modules, paths, functions, hidden: HashSet::new(), read_only, list_only, private_maps: HashSet::new() };
+        let names = MapNames { index: &index, bodies: &bodies };
+        index.private_maps = super::private_maps::private_maps(module, &names);
+        index
+    }
+
+    /// The effects `run` sees when writes to maps nothing else refers to, other than the one in
+    /// `except`, are left out.
+    pub(crate) fn apart_from_private_maps<T>(ctx: &mut super::LowerCtx, except: Option<usize>, run: impl FnOnce(&mut super::LowerCtx) -> T) -> T {
+        let added: Vec<usize> = ctx
+            .effects
+            .private_maps
+            .iter()
+            .filter(|slot| Some(**slot) != except && !ctx.effects.hidden.contains(slot))
+            .copied()
+            .collect();
+        ctx.effects.hidden.extend(added.iter().copied());
+        let result = run(ctx);
+        for slot in &added {
+            ctx.effects.hidden.remove(slot);
+        }
+        result
     }
 
     /// Whether every function `func` can name, in the module being lowered, only reads its argument
