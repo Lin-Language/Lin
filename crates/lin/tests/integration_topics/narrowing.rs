@@ -2825,3 +2825,67 @@ print(toString(asks([[1, null]], {index})))
         assert!(err.contains(&format!("array index {shown} out of bounds (len 2)")), "{err}");
     }
 }
+
+/// A union-typed value whose lists and maps have been walked once is told by its fields from then on:
+/// the number of tests does not change what the program allocates.
+#[test]
+fn test_is_walks_a_value_of_containers_only_once() {
+    let shapes = [
+        ("Boolean[]", "[true, false]"),
+        ("{ Int32: Boolean }", "{ 1: true }"),
+        ("{ String: String }", r#"{ "a": "b" }"#),
+        ("Day[]", r#"[{ "days": [true], "dates": { 1: true } }]"#),
+        ("Service", r#"{ "key": "k", "patterns": [{ "days": [true], "dates": { 1: true } }] }"#),
+    ];
+    for (i, (ty, value)) in shapes.into_iter().enumerate() {
+        let src = |tests: u32| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Day = {{ "days": Boolean[], "dates": {{ Int32: Boolean }} }}
+type Service = {{ "key": String, "patterns": Day[] }}
+type Timed = {{ "trip": {ty} }}
+type Walk = {{ "duration": Int32 }}
+val count = (leg: Walk | Timed): Int32 =>
+  return match leg
+    is Timed => 1
+    else => 0
+val make = (): Walk | Timed => {{ "trip": {value} }}
+val leg = make()
+var found = 0
+range(0, {tests}).for(_ => found = found + count(leg))
+print(found == {tests})
+"#
+            )
+        };
+        let few = leak_counts_with_leak_runtime_env(&src(30), &format!("settled_{i}_a"), &[]);
+        let many = leak_counts_with_leak_runtime_env(&src(240), &format!("settled_{i}_b"), &[]);
+        let (Some((_, few)), Some((_, many))) = (few, many) else { return };
+        assert_eq!(few, many, "{ty}: the test walks the value again");
+    }
+}
+
+/// The lists and maps the fields answer for are still those a walk has nothing to write to: a test
+/// for another element type after `is M` says no, and a write of another kind faults.
+#[test]
+fn test_is_told_by_fields_keeps_the_answers_for_maps() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+type M = { "flags": Boolean[], "names": { String: String } }
+type W = { "d": Int32 }
+type U = M | W
+type Numbers = { "flags": Int32[], "names": { String: String } }
+type Counts = { "flags": Boolean[], "names": { String: Int32 } }
+val check = (v: AnyVal): Null =>
+  if v is Numbers then print("numbers") else print("not numbers")
+  if v is Counts then print("counts") else print("not counts")
+  return null
+val typed = (v: U): Null =>
+  if v is M then print("M") else print("not M")
+  if v is M then print("M") else print("not M")
+  check(v)
+  return null
+typed({ "flags": [true], "names": { "a": "b" } })
+"#;
+    assert_eq!(run(src), vec!["M", "M", "not numbers", "not counts"]);
+}

@@ -1139,73 +1139,124 @@ unsafe fn stamp_declared_field(desc: *const u8, key: &[u8], value: *const Tagged
 /// Whether an `is` walk of the field `key` of `value` would leave it as it is, so that a test
 /// answered without the walk is the same test. A walk gives a list or map that has no shape yet the
 /// one its owner declares, marks a list it matched as not of numbers, and may convert either.
+///
+/// This is read off the value as it is now: nothing is written or remembered.
 #[no_mangle]
 pub unsafe extern "C" fn lin_value_field_settled(value: *const TaggedVal, key: *const LinString) -> bool {
     if value.is_null() || (*value).payload == 0 {
         return true;
     }
-    match (*value).tag {
-        TAG_MAP => {
-            crate::map::map_value((*value).payload as *const LinMap, key).map_or(true, |found| settled(&found, 0))
-        }
+    let found = match (*value).tag {
+        TAG_MAP => crate::map::map_value((*value).payload as *const LinMap, key),
         TAG_RECORD => {
             let record = (*value).payload as *const u8;
             let desc = *(record.add(16) as *const *const u8);
-            // A field held as a number, a Boolean or a string is left alone, and reading it would box it.
-            // A list is looked at where it is.
             match crate::sealed::record_find_field(desc, (*key).as_str().as_bytes()) {
-                None => return true,
-                Some((_, nkind, _)) if is_plain_kind(nkind) => return true,
-                Some((offset, nkind, _)) if nkind & !lin_common::tags::NKIND_NOT_NULL == lin_common::tags::NKIND_ARRAY => {
-                    let list = *(record.add(offset as usize) as *const u64);
-                    return settled(&TaggedVal { tag: TAG_ARRAY, _pad: [0; 7], payload: list }, 0);
-                }
-                Some(_) => {}
+                None => None,
+                Some((_, nkind, _)) if is_plain_kind(nkind) => None,
+                Some((offset, nkind, _)) => Some(held(record.add(offset as usize), nkind)),
             }
-            let found = crate::sealed::record_get_field_bytes(record, (*key).as_str().as_bytes());
-            if found.is_null() {
-                return true;
-            }
-            let settled = settled(&*(found as *const TaggedVal), 0);
-            lin_tagged_release(found);
-            settled
         }
-        _ => true,
-    }
+        _ => None,
+    };
+    found.map_or(true, |found| settled(&found, 0, &mut { SETTLED_BUDGET }))
 }
 
-unsafe fn settled(value: &TaggedVal, depth: u32) -> bool {
-    if value.payload == 0 {
+/// The containers one [`settled`] looks into before it leaves the value to the walk, which visits
+/// each once however they are shared.
+const SETTLED_BUDGET: u32 = 64;
+
+/// Whether no walk can write anywhere in `value`: every list and map in it already has the shape and
+/// marks a walk would give it, and every value in those is of a kind a walk leaves alone.
+unsafe fn settled(value: &TaggedVal, depth: u32, budget: &mut u32) -> bool {
+    if value.payload == 0 || !matches!(value.tag, TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE) {
         return true;
     }
+    if depth >= 8 || *budget == 0 {
+        return false;
+    }
+    *budget -= 1;
     match value.tag {
         TAG_ARRAY => {
             let arr = value.payload as *const LinArray;
             match (*arr).elem_tag {
-                // Stamped, and marked as walked as a list that is not of numbers.
-                0xFF => holds_only_strings(arr) && crate::narrow::is_kept(arr),
-                SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG => holds_no_container((*arr).elem_named_desc),
+                // Stamped, so that every store is checked, and marked as walked.
+                0xFF => holds_only(list_shape(arr), bits::NULL | bits::BOOL | bits::STRING) && crate::narrow::is_kept(arr),
+                SEALED_ARRAY_TAG => records_settled(arr, depth, budget, |i| {
+                    ((*arr).data as *const u8).add(i * (*arr).elem_stride as usize)
+                }),
+                SEALED_PTR_ARRAY_TAG => records_settled(arr, depth, budget, |i| {
+                    let record = *((*arr).data as *const *const u8).add(i);
+                    if record.is_null() { record } else { record.add(crate::sealed::SEALED_HEADER) }
+                }),
                 _ => true,
             }
         }
-        TAG_RECORD if depth < 8 => {
+        TAG_MAP => {
+            let map = value.payload as *const LinMap;
+            holds_only(map_shape(map), bits::NULL | bits::BOOL | bits::STRING | bits::NUMBER)
+        }
+        TAG_RECORD => {
             let record = value.payload as *const u8;
             let desc = *(record.add(16) as *const *const u8);
-            let mut all = !desc.is_null();
-            crate::sealed::record_walk_fields(desc, |_, offset, nkind, nested| {
-                if all && !is_plain_kind(nkind) {
-                    let field = crate::sealed::box_field_value(record as *mut u8, offset, nkind, nested);
-                    if !field.is_null() {
-                        all = settled(&*(field as *const TaggedVal), depth + 1);
-                        lin_tagged_release(field);
-                    }
-                }
-            });
-            all
+            fields_settled(record.add(crate::sealed::SEALED_HEADER), desc, depth, budget)
         }
-        TAG_MAP | TAG_RECORD | TAG_SUMNODE => false,
-        _ => true,
+        _ => false,
     }
+}
+
+/// Whether `shape` is recorded and accepts nothing outside `kinds`.
+unsafe fn holds_only(shape: *const Shape, kinds: u32) -> bool {
+    !shape.is_null() && (*shape).accepts != 0 && (*shape).accepts & !(kinds | bits::LITERAL) == 0
+}
+
+/// [`settled`] for a list of records, `payload` giving the fields of each.
+unsafe fn records_settled(
+    arr: *const LinArray,
+    depth: u32,
+    budget: &mut u32,
+    payload: impl Fn(usize) -> *const u8,
+) -> bool {
+    let desc = (*arr).elem_named_desc;
+    if holds_no_container(desc) {
+        return true;
+    }
+    (0..(*arr).len as usize).all(|i| {
+        let fields = payload(i);
+        if fields.is_null() {
+            return true;
+        }
+        if *budget == 0 {
+            return false;
+        }
+        *budget -= 1;
+        fields_settled(fields, desc, depth + 1, budget)
+    })
+}
+
+/// [`settled`] for the fields of one record, which start at `fields`, past any header.
+unsafe fn fields_settled(fields: *const u8, desc: *const u8, depth: u32, budget: &mut u32) -> bool {
+    let mut all = !desc.is_null();
+    crate::sealed::record_walk_fields(desc, |_, offset, nkind, _| {
+        if all && !is_plain_kind(nkind) {
+            let slot = fields.add(offset as usize - crate::sealed::SEALED_HEADER);
+            all = settled(&held(slot, nkind), depth + 1, budget);
+        }
+    });
+    all
+}
+
+/// The value in the record slot at `slot` of a kind that is not plain, borrowed.
+unsafe fn held(slot: *const u8, nkind: u32) -> TaggedVal {
+    use lin_common::tags::*;
+    let tag = match nkind & !NKIND_NOT_NULL {
+        NKIND_ARRAY => TAG_ARRAY,
+        NKIND_MAP => TAG_MAP,
+        NKIND_SEALED => TAG_RECORD,
+        NKIND_SUMNODE => TAG_SUMNODE,
+        _ => return std::ptr::read(slot as *const TaggedVal),
+    };
+    TaggedVal { tag, _pad: [0; 7], payload: *(slot as *const u64) }
 }
 
 /// Whether a record field of this kind can hold nothing a walk changes.
