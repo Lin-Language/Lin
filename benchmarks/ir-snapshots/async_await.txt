@@ -1,3 +1,4 @@
+__lin_unwind_release: lin_closure_release=1
 async$Int32: lin_async_spawn=1 lin_box_promise=1
 async$Int32$last: lin_async_spawn_last=1 lin_box_promise=1
 await$Int32: lin_await_promise=1 lin_tagged_free_box=1 lin_unbox_promise=1
