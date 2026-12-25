@@ -12,8 +12,8 @@ use crate::fs::{make_error_tagged, resolve_lin_str};
 
 /// Whether `data` is a box rather than a bare `LinMap`. A box's first word is its tag alone; a
 /// map's holds its reference count and length, so only an empty map with as many references as a
-/// tag reads alike. Its second word is its capacity and key kind: a box's is a null payload or a
-/// pointer, and no empty map has a capacity as large as one.
+/// tag reads alike. Its second word holds a capacity (0 or a power of two) below a key kind (0 or
+/// 1), a form no payload pointer has; the box of null is the one with a null payload.
 unsafe fn is_boxed_data(data: *const u8) -> bool {
     let words = data as *const u64;
     let head = words.read_unaligned();
@@ -21,7 +21,9 @@ unsafe fn is_boxed_data(data: *const u8) -> bool {
         return false;
     }
     let second = words.add(1).read_unaligned();
-    head == u64::from(TAG_NULL) || second >= 1 << 16
+    let (capacity, key_kind) = (second as u32, second >> 32);
+    let of_a_map = key_kind <= 1 && (capacity == 0 || capacity.is_power_of_two());
+    head == u64::from(TAG_NULL) || !of_a_map
 }
 
 /// Bridge a Lin data value to a `serde_json::Value` for use as a minijinja render
@@ -303,6 +305,24 @@ pub unsafe extern "C-unwind" fn lin_template_render_path(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn an_empty_map_is_not_a_box_whatever_its_capacity_and_key_kind() {
+        let boxed = |head: u8, second: u64| {
+            let words = [u64::from(head), second];
+            unsafe { super::is_boxed_data(words.as_ptr() as *const u8) }
+        };
+        for tag in [super::TAG_MAP, super::TAG_STR, super::TAG_ARRAY, super::TAG_RECORD] {
+            for capacity in [0u64, 1, 8, 1 << 16, 1 << 20] {
+                for key_kind in [0u64, 1] {
+                    assert!(!boxed(tag, capacity | key_kind << 32), "{tag} {capacity} {key_kind}");
+                }
+            }
+            let payload = Box::new(0u64);
+            assert!(boxed(tag, &*payload as *const u64 as u64));
+        }
+        assert!(boxed(super::TAG_NULL, 0));
+    }
+
     use super::*;
 
     #[test]
