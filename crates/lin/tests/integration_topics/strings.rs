@@ -2696,3 +2696,32 @@ fn test_unsigned_elements_behave_as_typed_values() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn test_large_uint64_interpolates_unsigned() {
+    let got = run(
+        r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { join } from "std/string"
+
+val x: UInt64 = 9223372036854775808
+val list: UInt64[] = [x, 18446744073709551615]
+print("${x}")
+print("x=${x}, last=${list[1]};")
+print(list.map(v => "${v}").join(","))
+print(list.map(v => "<${v}>").join(","))
+val wrapped = list.map(v => "[${v}]")
+print(wrapped.join(","))
+"#,
+    );
+    assert_eq!(
+        got,
+        vec![
+            "9223372036854775808",
+            "x=9223372036854775808, last=18446744073709551615;",
+            "9223372036854775808,18446744073709551615",
+            "<9223372036854775808>,<18446744073709551615>",
+            "[9223372036854775808],[18446744073709551615]",
+        ]
+    );
+}
