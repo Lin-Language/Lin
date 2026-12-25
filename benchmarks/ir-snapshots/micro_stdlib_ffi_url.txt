@@ -1,3 +1,3 @@
 __drop_72_1,96_6,24_1,40_6,32_1,56_6,80_6: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1 lin_string_release=3 lin_tagged_slot_release=4
 __lin_convert: lin_get_tag=2 lin_map_get_into=9 lin_map_release=2 lin_named_desc_same=2 lin_obj_alloc=4 lin_record_get_field=4 lin_record_read_i64=2 lin_record_read_ptr_retain=3 lin_tagged_release=4 lin_tagged_slot_set=8 lin_unbox_int64=2 lin_unbox_ptr=5 lin_union_force_to_map=2
-main: lin_args_init=1 lin_box_str=1 lin_get_tag=5 lin_int_format=1 lin_sealed_drop_at_zero=1 lin_sealed_free=1 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_release=5 lin_unbox_int32=1 lin_unbox_ptr=3 lin_value_field_is_str=2 lin_value_has_field=2
+main: lin_args_init=1 lin_box_str=1 lin_get_tag=7 lin_int_format=1 lin_sealed_drop_at_zero=1 lin_sealed_free=1 lin_string_release=1 lin_tagged_free_box=1 lin_tagged_release=5 lin_unbox_int32=1 lin_unbox_ptr=3 lin_value_field_is_str=2 lin_value_has_field=2
