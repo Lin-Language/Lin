@@ -3658,11 +3658,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
 
 /// Lower the value of a store. `stored` is `source` as the slot takes it, `wraps` conversions around
 /// it. Returns what the store takes and what the assignment evaluates to, which every consumer reads
-/// as `source`'s type. `into_node` builds a literal straight into a sum type's node.
+/// as `source`'s type. `into_node` builds the value straight into a sum type's node.
 ///
 /// A value that is read from somewhere is lowered once and converted for the slot, and is itself the
 /// result, so a write through the result is a write to it. A literal is built as the slot takes it,
-/// and converted back for the result.
+/// and converted back for the result; nothing reads the result of most stores, and
+/// `FuncBuilder::finish` drops the conversion then.
 fn lower_stored(
     source: &TypedExpr,
     stored: &TypedExpr,
@@ -3671,8 +3672,12 @@ fn lower_stored(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> (Temp, Temp) {
+    let lower = |e: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx| match e {
+        TypedExpr::Coerce { expr, to, .. } if into_node => lower_value_into_slot(expr, to, builder, ctx),
+        _ => lower_expr(e, builder, ctx),
+    };
     if std::ptr::eq(source, stored) {
-        let value = lower_expr(source, builder, ctx);
+        let value = lower(source, builder, ctx);
         return (value, value);
     }
     let literal = matches!(source, TypedExpr::MakeObject { .. } | TypedExpr::MakeArray { .. });
@@ -3687,15 +3692,15 @@ fn lower_stored(
             inner = expr;
         }
         *inner = TypedExpr::LocalGet { slot, ty: source.ty(), span: source.span() };
-        let value = lower_expr(&converted, builder, ctx);
+        let value = lower(&converted, builder, ctx);
         builder.slots.remove(&slot);
         return (value, held);
     }
-    let value = match stored {
-        TypedExpr::Coerce { expr, to, .. } if into_node => lower_value_into_slot(expr, to, builder, ctx),
-        _ => lower_expr(stored, builder, ctx),
-    };
-    (value, coerce_to_slot_type(value, &stored.ty(), &source.ty(), builder))
+    let value = lower(stored, builder, ctx);
+    let first = builder.temp_count;
+    let result = coerce_to_slot_type(value, &stored.ty(), &source.ty(), builder);
+    builder.store_results.extend((first..builder.temp_count).map(Temp));
+    (value, result)
 }
 
 use crate::repr::index_receiver_is_map;
