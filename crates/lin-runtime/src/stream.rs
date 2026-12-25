@@ -3879,8 +3879,6 @@ struct CsvAssembler {
     after_quote: bool,
     /// True if the current field began with a `"` (a quoted field).
     field_quoted: bool,
-    /// Strip the spaces and tabs from both ends of a field which was not quoted.
-    trim: bool,
     /// True if anything (any field/byte) has been seen for the current record — distinguishes a
     /// genuine empty final record (drop a spurious trailing newline) from a one-empty-field row.
     record_started: bool,
@@ -3985,7 +3983,6 @@ impl CsvAssembler {
     fn new(delim: u8) -> CsvAssembler {
         CsvAssembler {
             delim,
-            trim: false,
             buf: Vec::new(),
             pos: 0,
             record_start: 0,
@@ -4071,22 +4068,8 @@ impl CsvAssembler {
         Ok(())
     }
 
-    /// `span` of `buf` without the spaces and tabs at its ends.
-    fn trimmed(&self, (mut start, mut end): (usize, usize)) -> (usize, usize) {
-        let blank = |i: usize| matches!(self.buf[i], b' ' | b'\t');
-        while start < end && blank(start) {
-            start += 1;
-        }
-        while end > start && blank(end - 1) {
-            end -= 1;
-        }
-        (start, end)
-    }
-
     fn end_field(&mut self) {
-        let span = (self.field_start, self.field_end);
-        let span = if self.trim && !self.field_quoted { self.trimmed(span) } else { span };
-        self.fields.push(span);
+        self.fields.push((self.field_start, self.field_end));
         self.field_quoted = false;
         self.after_quote = false;
     }
@@ -4208,14 +4191,7 @@ impl CsvAssembler {
                 // Otherwise the quoted field is closed.
             }
             if self.field_end == self.pos {
-                let ended = self.fields.len();
                 self.scan_plain()?;
-                // The block loop ends only fields which were not quoted.
-                if self.trim {
-                    for at in ended..self.fields.len() {
-                        self.fields[at] = self.trimmed(self.fields[at]);
-                    }
-                }
                 if self.pos == self.buf.len() {
                     break;
                 }
@@ -4270,6 +4246,26 @@ impl CsvAssembler {
         Some(start..end)
     }
 
+    /// Strip the spaces and tabs from both ends of each field of `record` which was not quoted.
+    #[inline(never)]
+    fn trim(&mut self, record: std::ops::Range<usize>) {
+        let buf = &self.buf;
+        let blank = |i: usize| matches!(buf[i], b' ' | b'\t');
+        for (start, end) in &mut self.fields[record] {
+            // Before a quoted field is its opening quote, and before any other a delimiter or the
+            // end of a line.
+            if *start > 0 && buf[*start - 1] == b'"' {
+                continue;
+            }
+            while start < end && blank(*start) {
+                *start += 1;
+            }
+            while end > start && blank(*end - 1) {
+                *end -= 1;
+            }
+        }
+    }
+
     #[inline]
     fn field(&self, i: usize) -> &[u8] {
         let (start, end) = self.fields[i];
@@ -4312,6 +4308,7 @@ struct CsvRowsSource {
     flushed: bool,
     /// The delimiter was refused, and the `Error` saying so has not been handed out yet.
     refused: bool,
+    trim: bool,
 }
 
 /// `delim` as the byte to split at, if it can be one: a field cut at a byte which is not ASCII could
@@ -4323,15 +4320,21 @@ fn csv_delimiter(delim: i32) -> Option<u8> {
 impl CsvRowsSource {
     unsafe fn over(s: *const u8, delim: i32, trim: bool) -> CsvRowsSource {
         let delimiter = csv_delimiter(delim);
-        let mut asm = CsvAssembler::new(delimiter.unwrap_or(b','));
-        asm.trim = trim;
         CsvRowsSource {
             up: own_upstream(s),
-            asm,
+            asm: CsvAssembler::new(delimiter.unwrap_or(b',')),
+            trim,
             upstream_done: false,
             flushed: false,
             refused: delimiter.is_none(),
         }
+    }
+
+    fn record(&mut self, record: std::ops::Range<usize>) -> RawRecord {
+        if self.trim {
+            self.asm.trim(record.clone());
+        }
+        RawRecord::Item(record)
     }
 
     /// Pull one record from the assembler, threading EOF/Err. The record stays readable until the
@@ -4346,7 +4349,7 @@ impl CsvRowsSource {
         }
         loop {
             if let Some(rec) = self.asm.next_record() {
-                return RawRecord::Item(rec);
+                return self.record(rec);
             }
             if self.asm.not_text || (self.upstream_done && !self.asm.held.is_empty()) {
                 self.asm.not_text = false;
@@ -4368,7 +4371,7 @@ impl CsvRowsSource {
                 }
                 self.asm.finish();
                 return match self.asm.next_record() {
-                    Some(rec) => RawRecord::Item(rec),
+                    Some(rec) => self.record(rec),
                     None => RawRecord::Eof,
                 };
             }
