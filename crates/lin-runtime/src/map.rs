@@ -3116,6 +3116,13 @@ pub unsafe extern "C" fn lin_union_force_to_map(tv: *const u8) -> *mut LinMap {
     dynamic_to_map(tv as *const TaggedVal)
 }
 
+/// Whether storing into `map` the value an entry already holds does nothing: the map may be written
+/// and has no element type to check or convert what it is given.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_plain(map: *const LinMap) -> bool {
+    !map.is_null() && (*map).read_only == 0 && crate::shape::map_shape(map).is_null()
+}
+
 /// The map a `{ K: V } | Null` box holds, with a reference of its own, or null for `Null`. A record in
 /// the box is materialised as [`dynamic_to_map`] does.
 #[no_mangle]

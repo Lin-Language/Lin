@@ -53,6 +53,7 @@ pub fn run(
     crate::elem_field_fuse::run(module);
     crate::split_fields::run(module);
     crate::narrowed_read::run(module);
+    crate::map_reuse::run(module, import_ret_alias);
     check_spans(module, "before ownership insertion");
     crate::box_shell::resolve_guarded_shell_frees(module, import_ret_alias, true);
     let stats = crate::rc_insert::run(module, import_ret_alias, true);
