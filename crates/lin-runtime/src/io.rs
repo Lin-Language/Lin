@@ -83,12 +83,14 @@ pub unsafe extern "C" fn lin_io_print_err(s: *const LinString) {
 static ARGC: AtomicI32 = AtomicI32::new(0);
 static ARGV: AtomicPtr<*const c_char> = AtomicPtr::new(std::ptr::null_mut());
 
-/// Called by the generated `main`. Rust's std only learns the command line from its own `main` or, on
-/// glibc alone, from `.init_array`, so it sees none in a static musl program.
+/// Called by the generated `main`, first: the runtime's start-up. Rust's std only learns the command
+/// line from its own `main` or, on glibc alone, from `.init_array`, so it sees none in a static musl
+/// program.
 #[no_mangle]
 pub unsafe extern "C" fn lin_args_init(argc: i32, argv: *const *const c_char) {
     ARGC.store(argc, Ordering::Relaxed);
     ARGV.store(argv.cast_mut(), Ordering::Release);
+    crate::configure_allocator();
 }
 
 /// The command line, program name first. Bytes that are not UTF-8 become U+FFFD.

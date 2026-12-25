@@ -9,7 +9,7 @@
 //! exited by the time `await` reads it — ownership transfer, no shared access).
 
 use crate::memory::lin_alloc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -244,28 +244,37 @@ unsafe fn worker_release(w: *mut LinWorker) {
 
 /// Shared task queue + shutdown flag, guarded by a mutex with a condvar for idle workers.
 ///
-/// At most one wake-up is in flight: a push wakes a parked worker only if none is already on its way,
-/// and a worker that takes a task and leaves more behind wakes the next. A task cannot be stranded,
-/// since every awake worker looks at the queue under the lock before it parks.
+/// A worker that finds the queue empty watches it for `IDLE_WATCH` before it parks, one worker at a
+/// time, so that a sender keeping pace does not have to wake anyone. At most one wake-up is in
+/// flight: a parked worker is woken only if none is on its way and none is watching, and a worker
+/// that takes a task and leaves more behind wakes the next.
+///
+/// No task is stranded: `watching`, `waking`, `parked` and the queue change under one lock. A push
+/// that wakes nobody because a worker is watching happened before that worker took the lock again,
+/// and it looks at the queue in the same critical section in which it stops being the watcher. So a
+/// non-empty queue has a worker watching or woken, or none parked.
 struct PoolQueue<T = PoolTask> {
     tasks: Mutex<PoolQueueState<T>>,
     cvar: Condvar,
+    /// Whether the queue holds a task, for the watcher to read without the lock.
+    queued: AtomicBool,
 }
 struct PoolQueueState<T> {
     queue: std::collections::VecDeque<T>,
     shutdown: bool,
     parked: usize,
     waking: bool,
+    watching: bool,
 }
 
 impl<T> PoolQueue<T> {
     fn new() -> Self {
-        let state = PoolQueueState { queue: std::collections::VecDeque::new(), shutdown: false, parked: 0, waking: false };
-        PoolQueue { tasks: Mutex::new(state), cvar: Condvar::new() }
+        let state = PoolQueueState { queue: std::collections::VecDeque::new(), shutdown: false, parked: 0, waking: false, watching: false };
+        PoolQueue { tasks: Mutex::new(state), cvar: Condvar::new(), queued: AtomicBool::new(false) }
     }
 
     fn wake_one(&self, state: &mut PoolQueueState<T>) {
-        if state.parked > 0 && !state.waking {
+        if state.parked > 0 && !state.waking && !state.watching {
             state.waking = true;
             self.cvar.notify_one();
         }
@@ -274,15 +283,19 @@ impl<T> PoolQueue<T> {
     fn push(&self, task: T) {
         let mut state = self.tasks.lock().unwrap();
         state.queue.push_back(task);
+        self.queued.store(true, Ordering::Relaxed);
         self.wake_one(&mut state);
     }
 
     /// The next task, waiting for one; `None` once the queue is shut down and empty.
     fn take(&self) -> Option<T> {
         let mut state = self.tasks.lock().unwrap();
+        let mut watched = false;
         loop {
             if let Some(task) = state.queue.pop_front() {
-                if !state.queue.is_empty() {
+                if state.queue.is_empty() {
+                    self.queued.store(false, Ordering::Relaxed);
+                } else {
                     self.wake_one(&mut state);
                 }
                 return Some(task);
@@ -290,6 +303,16 @@ impl<T> PoolQueue<T> {
             if state.shutdown {
                 return None;
             }
+            if !watched && !state.watching {
+                state.watching = true;
+                drop(state);
+                watch(|| self.queued.load(Ordering::Relaxed).then_some(()));
+                state = self.tasks.lock().unwrap();
+                state.watching = false;
+                watched = true;
+                continue;
+            }
+            watched = false;
             state.parked += 1;
             state = self.cvar.wait(state).unwrap();
             state.parked -= 1;
@@ -330,33 +353,41 @@ enum WorkerMsg {
 }
 unsafe impl Send for WorkerMsg {}
 
-/// How long a worker watches an empty mailbox before it parks, so that a sender keeping pace does
-/// not have to wake it for each message. An idle worker spends this much per message it receives and
-/// nothing while it waits.
-const MAILBOX_WATCH: std::time::Duration = std::time::Duration::from_micros(5);
+/// How long a thread watches an empty mailbox or task queue before it parks, so that a sender
+/// keeping pace does not have to wake it for each message. An idle thread spends this much per
+/// message it receives and nothing while it waits.
+const IDLE_WATCH: std::time::Duration = std::time::Duration::from_micros(5);
 /// Polls made without giving up the CPU. Later ones yield, for when the sender has nowhere to run.
-const MAILBOX_SPINS: u32 = 64;
+const WATCH_SPINS: u32 = 64;
 
-fn receive_next<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
-    use std::sync::mpsc::{RecvError, TryRecvError};
+/// Poll `found` until it answers or `IDLE_WATCH` has passed.
+fn watch<T>(mut found: impl FnMut() -> Option<T>) -> Option<T> {
     let mut since = None;
     let mut polls = 0;
     loop {
-        match rx.try_recv() {
-            Ok(m) => return Ok(m),
-            Err(TryRecvError::Disconnected) => return Err(RecvError),
-            Err(TryRecvError::Empty) => {}
+        if let Some(t) = found() {
+            return Some(t);
         }
-        if since.get_or_insert_with(std::time::Instant::now).elapsed() >= MAILBOX_WATCH {
-            return rx.recv();
+        if since.get_or_insert_with(std::time::Instant::now).elapsed() >= IDLE_WATCH {
+            return None;
         }
         polls += 1;
-        if polls < MAILBOX_SPINS {
+        if polls < WATCH_SPINS {
             std::hint::spin_loop();
         } else {
             std::thread::yield_now();
         }
     }
+}
+
+fn receive_next<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
+    use std::sync::mpsc::{RecvError, TryRecvError};
+    let polled = watch(|| match rx.try_recv() {
+        Ok(m) => Some(Ok(m)),
+        Err(TryRecvError::Disconnected) => Some(Err(RecvError)),
+        Err(TryRecvError::Empty) => None,
+    });
+    polled.unwrap_or_else(|| rx.recv())
 }
 
 /// A worker's reply to a `request`: the handler's result, or an error if the handler faulted
@@ -546,33 +577,50 @@ unsafe fn spawn_thunk(thunk: *mut u8, dying: bool) -> *mut LinPromise {
     let Some(env_copy) = env_copy else {
         return run_thunk_inline(fn_ptr, env_ptr);
     };
-    // env_size for releasing the copy on the worker: 8 + count*8, recovered from the descriptor.
-    let env_size: u64 = if env_copy.is_null() {
-        0
-    } else {
-        let count = crate::transfer::capture_count(cap_desc) as u64;
-        8 + count * 8
-    };
-
-    let inner = Arc::new((Mutex::new(PromiseState::Pending(false)), Condvar::new()));
-    let inner_for_thread = Arc::clone(&inner);
     // Capture the pointers as usize (unconditionally Send) and recast inside; the safety
     // invariant — env_copy is a thread-private deep copy, fn_ptr is read-only code — is
     // upheld manually (ADR-041 Option C).
-    let fn_addr = fn_ptr as usize;
     let env_addr = env_copy as usize;
+    start_thunk(fn_ptr, cap_desc, move || env_addr as *mut u8)
+}
+
+/// [`spawn_thunk`] with the env copied by the new thread, which then frees what it allocated itself
+/// and copies at the same time as its siblings.
+///
+/// # Safety
+/// `thunk` satisfies `transfer::copy_only_reads`, and the calling thread neither runs Lin code nor
+/// releases `thunk` before it has awaited the promise.
+unsafe fn spawn_thunk_copying_there(thunk: *mut u8) -> *mut LinPromise {
+    let fn_ptr = *(thunk.add(8) as *const *mut u8);
+    let cap_desc = *(thunk.add(40) as *const *const u8);
+    let thunk_addr = thunk as usize;
+    start_thunk(fn_ptr, cap_desc, move || {
+        let thunk = thunk_addr as *const u8;
+        let env_ptr = *(thunk.add(16) as *const *mut u8);
+        let desc = *(thunk.add(40) as *const *const u8);
+        crate::transfer::spawn_env(thunk, env_ptr, desc, false).expect("an env that was checked before the spawn")
+    })
+}
+
+/// Call `fn_ptr` on a thread of its own with the env `env` returns there, which the thread owns.
+unsafe fn start_thunk(fn_ptr: *mut u8, cap_desc: *const u8, env: impl FnOnce() -> *mut u8 + Send + 'static) -> *mut LinPromise {
+    let inner = Arc::new((Mutex::new(PromiseState::Pending(false)), Condvar::new()));
+    let inner_for_thread = Arc::clone(&inner);
+    let fn_addr = fn_ptr as usize;
     let desc_addr = cap_desc as usize;
 
     let handle = crate::thread_cache::run(inner_for_thread, Box::new(move || {
         let fn_ptr = fn_addr as *mut u8;
-        let env_ptr = env_addr as *mut u8;
+        let desc = desc_addr as *const u8;
+        let env_ptr = env();
         let outcome = crate::fault::with_async_boundary(|| {
             let call: unsafe extern "C-unwind" fn(*mut u8) -> *mut u8 = std::mem::transmute(fn_ptr);
             call(env_ptr)
         });
         // Free the thread-private env copy now that the thunk has finished with it.
-        if !env_ptr.is_null() && env_size > 0 {
-            crate::transfer::release_env_copy(env_ptr, desc_addr as *const u8, env_size);
+        if !env_ptr.is_null() {
+            let env_size = 8 + crate::transfer::capture_count(desc) as u64 * 8;
+            crate::transfer::release_env_copy(env_ptr, desc, env_size);
         }
         outcome
     }));
@@ -910,13 +958,21 @@ pub unsafe extern "C-unwind" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
         /// A non-task element — pass the value through (deep-copied into the result).
         Passthrough(*const u8),
     }
+    // With every thunk's captures only read by a copy, each thread copies its own: this one runs no
+    // Lin code until all are joined, so nothing writes what they read. A thunk that had to run here
+    // could, so one such thunk keeps every copy on this thread, made before the next thunk runs.
+    let copy_there = (0..len as usize).all(|i| {
+        let elem = (*arr).data.add(i);
+        (*elem).tag != TAG_FUNCTION
+            || ((*elem).payload != 0 && crate::transfer::copy_only_reads((*elem).payload as *const u8))
+    });
     let mut slots: Vec<Slot> = Vec::with_capacity(len as usize);
     for i in 0..len as usize {
         let elem = (*arr).data.add(i);
         match (*elem).tag {
             TAG_FUNCTION => {
                 let cls = (*elem).payload as *mut u8; // closure ptr (TAG_FUNCTION payload)
-                slots.push(Slot::Owned(lin_async_spawn(cls)));
+                slots.push(Slot::Owned(if copy_there { spawn_thunk_copying_there(cls) } else { lin_async_spawn(cls) }));
             }
             TAG_PROMISE => {
                 let p = (*elem).payload as *mut LinPromise; // already-spawned promise
@@ -1652,6 +1708,15 @@ mod await_last_tests {
                     sent += 1;
                     for _ in 0..next(3) {
                         std::thread::yield_now();
+                    }
+                    // Gaps on both sides of `IDLE_WATCH`, so that pushes meet a worker that is
+                    // watching, about to park and parked.
+                    if next(4) == 0 {
+                        let gap = IDLE_WATCH * next(5) as u32 / 2;
+                        let since = std::time::Instant::now();
+                        while since.elapsed() < gap {
+                            std::hint::spin_loop();
+                        }
                     }
                 }
                 let barrier = Arc::new(std::sync::Barrier::new(WORKERS + 1));

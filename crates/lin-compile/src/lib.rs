@@ -654,7 +654,10 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         // Representation is settled before ownership, by one authority: which `Scalar | Null` temps are held flat
         // is decided here, and every later pass (shell-free resolution, insertion, elision) reads it.
         lin_ir::repr::mark_flat_nullable(&mut ir_module);
-        lin_ir::flat_box::mark_flat_box(&mut ir_module);
+        {
+            let mut modules: Vec<&mut lin_ir::LinModule> = staged.iter_mut().map(|(_, m)| m).chain(std::iter::once(&mut ir_module)).collect();
+            cg.boxed_returns = lin_ir::flat_box::mark_flat_box(&mut modules);
+        }
         let modules: Vec<_> = std::iter::once(&ir_module).chain(staged.iter().map(|(_, m)| m)).collect();
         if lin_ir::ir::program_copies_shared_records(&modules) {
             cg.set_marked_record_copies();

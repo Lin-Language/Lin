@@ -14574,3 +14574,875 @@ if z != null then
 "#;
     assert_eq!(run_rc_exact(source), vec!["3.5", "[2]"]);
 }
+
+/// A union of records returned from a function, used along every route a value can take.
+const RECORD_UNION_ROUTES: &str = r#"
+import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { push } from "std/array"
+import { error } from "std/object"
+
+type Acc = { "id": Int32, "bal": Int64 }
+type Cust = { "name": String }
+
+val find = (pool: Acc[], i: Int32): Acc | Error =>
+  if i >= 3 then
+    return error("no ${i}")
+  return pool[i]
+
+val relay = (pool: Acc[], i: Int32): Acc | Error => find(pool, i)
+val either = (i: Int32): Acc | Cust => if i % 2 == 0 then { "id": i, "bal": 1 } else { "name": "c${i}" }
+val three = (i: Int32): Acc | Cust | Null =>
+  if i % 3 == 0 then
+    return null
+  return either(i)
+val mixed = (i: Int32): Cust | { String: Int32 } | Int32[] | String =>
+  match i % 4
+    is 0 => { "name": "n" }
+    is 1 =>
+      var m: { String: Int32 } = {}
+      m["k"] = i
+      return m
+    is 2 => [i]
+    else => "s${i}"
+
+val show = (v: Acc | Error): String =>
+  match v
+    is Error => v["message"]
+    is Acc => "acc ${v["id"]} ${v["bal"]}"
+
+val passOn = (pool: Acc[], i: Int32): Int64 | Error =>
+  val a = relay(pool, i)
+  if a is Error then
+    return a
+  return a["bal"]
+
+val widen = (pool: Acc[], i: Int32): Cust | Error =>
+  val a = relay(pool, i)
+  if a is Error then
+    return a
+  return { "name": "ok" }
+
+val loop = (pool: Acc[], i: Int32, n: Int32): Acc | Error =>
+  if n == 0 then
+    return find(pool, i)
+  return loop(pool, i, n - 1)
+
+val pick = <T>(a: T, b: T, first: Boolean): T => if first then a else b
+
+val pool: Acc[] = [{ "id": 0, "bal": 10 }, { "id": 1, "bal": 20 }, { "id": 2, "bal": 30 }]
+
+val hit = find(pool, 0)
+if hit is Acc then
+  hit["bal"] = 11
+print(pool[0]["bal"])
+
+var list: (Acc | Error)[] = []
+list.push(find(pool, 1))
+var byKey: { String: Acc | Error } = {}
+byKey["a"] = relay(pool, 1)
+val box = { "f": find(pool, 1) }
+val kept = find(pool, 1)
+val get = () => kept
+val viaValue = find
+val fromValue = viaValue(pool, 1)
+val g = get()
+if g is Acc then
+  g["bal"] = g["bal"] + 1
+if fromValue is Acc then
+  fromValue["bal"] = fromValue["bal"] + 1
+print(show(list[0]))
+print(show(box["f"]))
+print(show(byKey["a"] ?? error("gone")))
+print(show(find(pool, 9)))
+print(show(loop(pool, 2, 5)))
+print(show(pick(find(pool, 2), find(pool, 7), true)))
+print(show(pick(find(pool, 2), find(pool, 7), false)))
+print(passOn(pool, 2))
+print(passOn(pool, 5))
+print(widen(pool, 0))
+print(widen(pool, 4))
+range(0, 6).for(i => print(three(i)))
+range(0, 4).for(i => print(mixed(i)))
+range(0, 3).map(i => find(pool, i)).for(v => print(show(v)))
+"#;
+
+const RECORD_UNION_ROUTES_OUTPUT: &[&str] = &[
+    "11",
+    "acc 1 22", "acc 1 22", "acc 1 22", "no 9", "acc 2 30", "acc 2 30", "no 7",
+    "30", r#"{"type": "error", "message": "no 5"}"#,
+    r#"{"name": "ok"}"#, r#"{"type": "error", "message": "no 4"}"#,
+    "null", r#"{"name": "c1"}"#, r#"{"id": 2, "bal": 1}"#, "null", r#"{"id": 4, "bal": 1}"#, r#"{"name": "c5"}"#,
+    r#"{"name": "n"}"#, r#"{"k": 1}"#, "[2]", "s3",
+    "acc 0 11", "acc 1 22", "acc 2 30",
+];
+
+#[test]
+fn test_record_union_returns_keep_identity_on_every_route() {
+    assert_eq!(run_rc_exact(RECORD_UNION_ROUTES), RECORD_UNION_ROUTES_OUTPUT);
+}
+
+#[test]
+fn test_record_union_return_allocates_no_box() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+type Acc = { "bal": Int64 }
+type Cust = { "name": String }
+val pick = (a: Acc, c: Cust, n: Int64): Acc | Cust => if n > 0 then a else c
+val v = pick({ "bal": 1 }, { "name": "x" }, 1)
+if v is Acc then
+  print(v["bal"])
+"#,
+    );
+    assert!(!ir.contains("call ptr @lin_box_record"), "a returned record was boxed:\n{ir}");
+}
+
+#[test]
+fn test_record_union_returns_do_not_leak() {
+    let prog = |n: u32| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ for, range }} from "std/iter"
+import {{ push }} from "std/array"
+import {{ error }} from "std/object"
+type Acc = {{ "id": Int32, "tag": String }}
+val make = (i: Int32): Acc | Error => if i % 3 == 0 then error("e${{i}}") else {{ "id": i, "tag": "t${{i}}" }}
+val relay = (i: Int32): Acc | Error => make(i)
+val pass = (i: Int32): Int32 | Error =>
+  val a = relay(i)
+  if a is Error then
+    return a
+  return a["id"]
+var n = 0
+var keep: (Acc | Error)[] = []
+range(0, {n}).for(i =>
+  relay(i)
+  val a = relay(i)
+  if a is Acc then
+    n = n + a["id"]
+  keep = [relay(i)]
+  val p = pass(i)
+  if p is Error then
+    n = n - 1
+)
+print(n)
+"#
+        )
+    };
+    assert_no_per_call_leak(prog, "record_union_return");
+}
+
+#[test]
+fn test_record_union_returned_across_modules_and_async() {
+    let dir = scratch("record_union_modules");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("lib.lin"),
+        r#"import { error } from "std/object"
+export type Acc = { "id": Int32 }
+export val find = (i: Int32): Acc | Error => if i < 0 then error("neg") else { "id": i }
+export val twice = (i: Int32): Acc | Error => find(i * 2)
+"#,
+    )
+    .unwrap();
+    let main = r#"
+import { print } from "std/io"
+import { async, await } from "std/async"
+import { Acc, find, twice } from "lib"
+val show = (v: Acc | Error): Null =>
+  if v is Error then
+    print(v["message"])
+  else
+    print(v["id"])
+  return null
+show(twice(3))
+show(find(0 - 1))
+val f = twice
+show(f(4))
+val p = async(() => find(5))
+val r = await(p)
+if r is Acc then
+  print(r["id"])
+"#;
+    std::fs::write(dir.join("main.lin"), main).unwrap();
+    let bin = dir.join("main_bin");
+    let out = lin_cmd()
+        .env("LIN_VERIFY_RC", "exact")
+        .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .expect("failed to invoke lin");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), vec!["6", "neg", "8", "5"]);
+}
+
+/// What a write through a value passed on into another union reaches: the original, or a trimmed copy.
+const UNION_PASS_ON_WRITES: &str = r#"
+import { print } from "std/io"
+import { push } from "std/array"
+
+type A = { "id": Int32 }
+type B = { "other": Int32 }
+type F = { "code": Int32, "why": String }
+type W = { "code": Int32, "why": String, "extra": Int32 }
+type N = { "in": F, "n": Int32 }
+
+val exactSrc = (s: A | F): A | F => s
+
+val exactRet = (s: A | F): B | F =>
+  val x = exactSrc(s)
+  if x is F then return x
+  return { "other": 1 }
+
+val exactIf = (s: A | F): B | F | Null =>
+  val x = exactSrc(s)
+  return if x is F then x else null
+
+val exactMatch = (s: A | F): B | F =>
+  val x = exactSrc(s)
+  return match x
+    is F => x
+    else => { "other": 1 }
+
+val exactVal = (s: A | F): B | F =>
+  val x = exactSrc(s)
+  if x is F then
+    val z: B | F = x
+    return z
+  return { "other": 1 }
+
+val exactKeep = (u: B | F): B | F => u
+
+val exactArg = (s: A | F): B | F =>
+  val x = exactSrc(s)
+  if x is F then return exactKeep(x)
+  return { "other": 1 }
+
+val wideSrc = (s: A | F): A | F => s
+
+val wideRet = (s: A | F): B | F =>
+  val x = wideSrc(s)
+  if x is F then return x
+  return { "other": 1 }
+
+val wideIf = (s: A | F): B | F | Null =>
+  val x = wideSrc(s)
+  return if x is F then x else null
+
+val wideMatch = (s: A | F): B | F =>
+  val x = wideSrc(s)
+  return match x
+    is F => x
+    else => { "other": 1 }
+
+val wideVal = (s: A | F): B | F =>
+  val x = wideSrc(s)
+  if x is F then
+    val z: B | F = x
+    return z
+  return { "other": 1 }
+
+val wideKeep = (u: B | F): B | F => u
+
+val wideArg = (s: A | F): B | F =>
+  val x = wideSrc(s)
+  if x is F then return wideKeep(x)
+  return { "other": 1 }
+
+val errSrc = (s: A | Error): A | Error => s
+
+val errRet = (s: A | Error): B | Error =>
+  val x = errSrc(s)
+  if x is Error then return x
+  return { "other": 1 }
+
+val errIf = (s: A | Error): B | Error | Null =>
+  val x = errSrc(s)
+  return if x is Error then x else null
+
+val errMatch = (s: A | Error): B | Error =>
+  val x = errSrc(s)
+  return match x
+    is Error => x
+    else => { "other": 1 }
+
+val errVal = (s: A | Error): B | Error =>
+  val x = errSrc(s)
+  if x is Error then
+    val z: B | Error = x
+    return z
+  return { "other": 1 }
+
+val errKeep = (u: B | Error): B | Error => u
+
+val errArg = (s: A | Error): B | Error =>
+  val x = errSrc(s)
+  if x is Error then return errKeep(x)
+  return { "other": 1 }
+
+val listSrc = (s: A | Int32[]): A | Int32[] => s
+
+val listRet = (s: A | Int32[]): B | Int32[] =>
+  val x = listSrc(s)
+  if x is Int32[] then return x
+  return { "other": 1 }
+
+val listIf = (s: A | Int32[]): B | Int32[] | Null =>
+  val x = listSrc(s)
+  return if x is Int32[] then x else null
+
+val listMatch = (s: A | Int32[]): B | Int32[] =>
+  val x = listSrc(s)
+  return match x
+    is Int32[] => x
+    else => { "other": 1 }
+
+val listVal = (s: A | Int32[]): B | Int32[] =>
+  val x = listSrc(s)
+  if x is Int32[] then
+    val z: B | Int32[] = x
+    return z
+  return { "other": 1 }
+
+val listKeep = (u: B | Int32[]): B | Int32[] => u
+
+val listArg = (s: A | Int32[]): B | Int32[] =>
+  val x = listSrc(s)
+  if x is Int32[] then return listKeep(x)
+  return { "other": 1 }
+
+val nestSrc = (s: A | N): A | N => s
+
+val nestRet = (s: A | N): B | N =>
+  val x = nestSrc(s)
+  if x is N then return x
+  return { "other": 1 }
+
+val nestIf = (s: A | N): B | N | Null =>
+  val x = nestSrc(s)
+  return if x is N then x else null
+
+val nestMatch = (s: A | N): B | N =>
+  val x = nestSrc(s)
+  return match x
+    is N => x
+    else => { "other": 1 }
+
+val nestVal = (s: A | N): B | N =>
+  val x = nestSrc(s)
+  if x is N then
+    val z: B | N = x
+    return z
+  return { "other": 1 }
+
+val nestKeep = (u: B | N): B | N => u
+
+val nestArg = (s: A | N): B | N =>
+  val x = nestSrc(s)
+  if x is N then return nestKeep(x)
+  return { "other": 1 }
+
+val wideinSrc = (s: A | N): A | N => s
+
+val wideinRet = (s: A | N): B | N =>
+  val x = wideinSrc(s)
+  if x is N then return x
+  return { "other": 1 }
+
+val wideinIf = (s: A | N): B | N | Null =>
+  val x = wideinSrc(s)
+  return if x is N then x else null
+
+val wideinMatch = (s: A | N): B | N =>
+  val x = wideinSrc(s)
+  return match x
+    is N => x
+    else => { "other": 1 }
+
+val wideinVal = (s: A | N): B | N =>
+  val x = wideinSrc(s)
+  if x is N then
+    val z: B | N = x
+    return z
+  return { "other": 1 }
+
+val wideinKeep = (u: B | N): B | N => u
+
+val wideinArg = (s: A | N): B | N =>
+  val x = wideinSrc(s)
+  if x is N then return wideinKeep(x)
+  return { "other": 1 }
+
+val widenestSrc = (s: A | N): A | N => s
+
+val widenestRet = (s: A | N): B | N =>
+  val x = widenestSrc(s)
+  if x is N then return x
+  return { "other": 1 }
+
+val widenestIf = (s: A | N): B | N | Null =>
+  val x = widenestSrc(s)
+  return if x is N then x else null
+
+val widenestMatch = (s: A | N): B | N =>
+  val x = widenestSrc(s)
+  return match x
+    is N => x
+    else => { "other": 1 }
+
+val widenestVal = (s: A | N): B | N =>
+  val x = widenestSrc(s)
+  if x is N then
+    val z: B | N = x
+    return z
+  return { "other": 1 }
+
+val widenestKeep = (u: B | N): B | N => u
+
+val widenestArg = (s: A | N): B | N =>
+  val x = widenestSrc(s)
+  if x is N then return widenestKeep(x)
+  return { "other": 1 }
+
+val exactRetShow = (): Null =>
+  val o: F = { "code": 1, "why": "x" }
+  val s: A | F = o
+  val r = exactRet(s)
+  if r is F then
+    r["code"] = 5
+  print("exactRet ${o} ${s} ${r}")
+
+exactRetShow()
+
+val exactIfShow = (): Null =>
+  val o: F = { "code": 1, "why": "x" }
+  val s: A | F = o
+  val r = exactIf(s)
+  if r is F then
+    r["code"] = 5
+  print("exactIf ${o} ${s} ${r}")
+
+exactIfShow()
+
+val exactMatchShow = (): Null =>
+  val o: F = { "code": 1, "why": "x" }
+  val s: A | F = o
+  val r = exactMatch(s)
+  if r is F then
+    r["code"] = 5
+  print("exactMatch ${o} ${s} ${r}")
+
+exactMatchShow()
+
+val exactValShow = (): Null =>
+  val o: F = { "code": 1, "why": "x" }
+  val s: A | F = o
+  val r = exactVal(s)
+  if r is F then
+    r["code"] = 5
+  print("exactVal ${o} ${s} ${r}")
+
+exactValShow()
+
+val exactArgShow = (): Null =>
+  val o: F = { "code": 1, "why": "x" }
+  val s: A | F = o
+  val r = exactArg(s)
+  if r is F then
+    r["code"] = 5
+  print("exactArg ${o} ${s} ${r}")
+
+exactArgShow()
+
+val wideRetShow = (): Null =>
+  val o: W = { "code": 1, "why": "x", "extra": 9 }
+  val s: A | F = o
+  val r = wideRet(s)
+  if r is F then
+    r["code"] = 5
+  print("wideRet ${o} ${s} ${r}")
+
+wideRetShow()
+
+val wideIfShow = (): Null =>
+  val o: W = { "code": 1, "why": "x", "extra": 9 }
+  val s: A | F = o
+  val r = wideIf(s)
+  if r is F then
+    r["code"] = 5
+  print("wideIf ${o} ${s} ${r}")
+
+wideIfShow()
+
+val wideMatchShow = (): Null =>
+  val o: W = { "code": 1, "why": "x", "extra": 9 }
+  val s: A | F = o
+  val r = wideMatch(s)
+  if r is F then
+    r["code"] = 5
+  print("wideMatch ${o} ${s} ${r}")
+
+wideMatchShow()
+
+val wideValShow = (): Null =>
+  val o: W = { "code": 1, "why": "x", "extra": 9 }
+  val s: A | F = o
+  val r = wideVal(s)
+  if r is F then
+    r["code"] = 5
+  print("wideVal ${o} ${s} ${r}")
+
+wideValShow()
+
+val wideArgShow = (): Null =>
+  val o: W = { "code": 1, "why": "x", "extra": 9 }
+  val s: A | F = o
+  val r = wideArg(s)
+  if r is F then
+    r["code"] = 5
+  print("wideArg ${o} ${s} ${r}")
+
+wideArgShow()
+
+val errRetShow = (): Null =>
+  val o: A | Error = { "type": "error", "message": "m", "line": 7 }
+  val s: A | Error = o
+  val r = errRet(s)
+  if r is Error then
+    r["message"] = "changed"
+  print("errRet ${o} ${s} ${r}")
+
+errRetShow()
+
+val errIfShow = (): Null =>
+  val o: A | Error = { "type": "error", "message": "m", "line": 7 }
+  val s: A | Error = o
+  val r = errIf(s)
+  if r is Error then
+    r["message"] = "changed"
+  print("errIf ${o} ${s} ${r}")
+
+errIfShow()
+
+val errMatchShow = (): Null =>
+  val o: A | Error = { "type": "error", "message": "m", "line": 7 }
+  val s: A | Error = o
+  val r = errMatch(s)
+  if r is Error then
+    r["message"] = "changed"
+  print("errMatch ${o} ${s} ${r}")
+
+errMatchShow()
+
+val errValShow = (): Null =>
+  val o: A | Error = { "type": "error", "message": "m", "line": 7 }
+  val s: A | Error = o
+  val r = errVal(s)
+  if r is Error then
+    r["message"] = "changed"
+  print("errVal ${o} ${s} ${r}")
+
+errValShow()
+
+val errArgShow = (): Null =>
+  val o: A | Error = { "type": "error", "message": "m", "line": 7 }
+  val s: A | Error = o
+  val r = errArg(s)
+  if r is Error then
+    r["message"] = "changed"
+  print("errArg ${o} ${s} ${r}")
+
+errArgShow()
+
+val listRetShow = (): Null =>
+  val o = [1, 2]
+  val s: A | Int32[] = o
+  val r = listRet(s)
+  if r is Int32[] then
+    r.push(3)
+  print("listRet ${o} ${s} ${r}")
+
+listRetShow()
+
+val listIfShow = (): Null =>
+  val o = [1, 2]
+  val s: A | Int32[] = o
+  val r = listIf(s)
+  if r is Int32[] then
+    r.push(3)
+  print("listIf ${o} ${s} ${r}")
+
+listIfShow()
+
+val listMatchShow = (): Null =>
+  val o = [1, 2]
+  val s: A | Int32[] = o
+  val r = listMatch(s)
+  if r is Int32[] then
+    r.push(3)
+  print("listMatch ${o} ${s} ${r}")
+
+listMatchShow()
+
+val listValShow = (): Null =>
+  val o = [1, 2]
+  val s: A | Int32[] = o
+  val r = listVal(s)
+  if r is Int32[] then
+    r.push(3)
+  print("listVal ${o} ${s} ${r}")
+
+listValShow()
+
+val listArgShow = (): Null =>
+  val o = [1, 2]
+  val s: A | Int32[] = o
+  val r = listArg(s)
+  if r is Int32[] then
+    r.push(3)
+  print("listArg ${o} ${s} ${r}")
+
+listArgShow()
+
+val nestRetShow = (): Null =>
+  val o: N = { "in": { "code": 1, "why": "x" }, "n": 1 }
+  val s: A | N = o
+  val r = nestRet(s)
+  if r is N then
+    r["in"]["code"] = 5
+  print("nestRet ${o} ${s} ${r}")
+
+nestRetShow()
+
+val nestIfShow = (): Null =>
+  val o: N = { "in": { "code": 1, "why": "x" }, "n": 1 }
+  val s: A | N = o
+  val r = nestIf(s)
+  if r is N then
+    r["in"]["code"] = 5
+  print("nestIf ${o} ${s} ${r}")
+
+nestIfShow()
+
+val nestMatchShow = (): Null =>
+  val o: N = { "in": { "code": 1, "why": "x" }, "n": 1 }
+  val s: A | N = o
+  val r = nestMatch(s)
+  if r is N then
+    r["in"]["code"] = 5
+  print("nestMatch ${o} ${s} ${r}")
+
+nestMatchShow()
+
+val nestValShow = (): Null =>
+  val o: N = { "in": { "code": 1, "why": "x" }, "n": 1 }
+  val s: A | N = o
+  val r = nestVal(s)
+  if r is N then
+    r["in"]["code"] = 5
+  print("nestVal ${o} ${s} ${r}")
+
+nestValShow()
+
+val nestArgShow = (): Null =>
+  val o: N = { "in": { "code": 1, "why": "x" }, "n": 1 }
+  val s: A | N = o
+  val r = nestArg(s)
+  if r is N then
+    r["in"]["code"] = 5
+  print("nestArg ${o} ${s} ${r}")
+
+nestArgShow()
+
+val wideinRetShow = (): Null =>
+  val w: W = { "code": 1, "why": "x", "extra": 9 }
+  val o: N = { "in": w, "n": 1 }
+  val s: A | N = o
+  val r = wideinRet(s)
+  if r is N then
+    r["in"]["code"] = 5
+  print("wideinRet ${w} ${s} ${r}")
+
+wideinRetShow()
+
+val wideinIfShow = (): Null =>
+  val w: W = { "code": 1, "why": "x", "extra": 9 }
+  val o: N = { "in": w, "n": 1 }
+  val s: A | N = o
+  val r = wideinIf(s)
+  if r is N then
+    r["in"]["code"] = 5
+  print("wideinIf ${w} ${s} ${r}")
+
+wideinIfShow()
+
+val wideinMatchShow = (): Null =>
+  val w: W = { "code": 1, "why": "x", "extra": 9 }
+  val o: N = { "in": w, "n": 1 }
+  val s: A | N = o
+  val r = wideinMatch(s)
+  if r is N then
+    r["in"]["code"] = 5
+  print("wideinMatch ${w} ${s} ${r}")
+
+wideinMatchShow()
+
+val wideinValShow = (): Null =>
+  val w: W = { "code": 1, "why": "x", "extra": 9 }
+  val o: N = { "in": w, "n": 1 }
+  val s: A | N = o
+  val r = wideinVal(s)
+  if r is N then
+    r["in"]["code"] = 5
+  print("wideinVal ${w} ${s} ${r}")
+
+wideinValShow()
+
+val wideinArgShow = (): Null =>
+  val w: W = { "code": 1, "why": "x", "extra": 9 }
+  val o: N = { "in": w, "n": 1 }
+  val s: A | N = o
+  val r = wideinArg(s)
+  if r is N then
+    r["in"]["code"] = 5
+  print("wideinArg ${w} ${s} ${r}")
+
+wideinArgShow()
+
+val widenestRetShow = (): Null =>
+  val o = { "in": { "code": 1, "why": "x" }, "n": 1, "extra": 9 }
+  val s: A | N = o
+  val r = widenestRet(s)
+  if r is N then
+    r["n"] = 5
+  print("widenestRet ${o} ${s} ${r}")
+
+widenestRetShow()
+
+val widenestIfShow = (): Null =>
+  val o = { "in": { "code": 1, "why": "x" }, "n": 1, "extra": 9 }
+  val s: A | N = o
+  val r = widenestIf(s)
+  if r is N then
+    r["n"] = 5
+  print("widenestIf ${o} ${s} ${r}")
+
+widenestIfShow()
+
+val widenestMatchShow = (): Null =>
+  val o = { "in": { "code": 1, "why": "x" }, "n": 1, "extra": 9 }
+  val s: A | N = o
+  val r = widenestMatch(s)
+  if r is N then
+    r["n"] = 5
+  print("widenestMatch ${o} ${s} ${r}")
+
+widenestMatchShow()
+
+val widenestValShow = (): Null =>
+  val o = { "in": { "code": 1, "why": "x" }, "n": 1, "extra": 9 }
+  val s: A | N = o
+  val r = widenestVal(s)
+  if r is N then
+    r["n"] = 5
+  print("widenestVal ${o} ${s} ${r}")
+
+widenestValShow()
+
+val widenestArgShow = (): Null =>
+  val o = { "in": { "code": 1, "why": "x" }, "n": 1, "extra": 9 }
+  val s: A | N = o
+  val r = widenestArg(s)
+  if r is N then
+    r["n"] = 5
+  print("widenestArg ${o} ${s} ${r}")
+
+widenestArgShow()
+"#;
+
+const UNION_PASS_ON_WRITES_OUTPUT: &[&str] = &[
+    r#"exactRet {"code": 5, "why": "x"} {"code": 5, "why": "x"} {"code": 5, "why": "x"}"#,
+    r#"exactIf {"code": 5, "why": "x"} {"code": 5, "why": "x"} {"code": 5, "why": "x"}"#,
+    r#"exactMatch {"code": 5, "why": "x"} {"code": 5, "why": "x"} {"code": 5, "why": "x"}"#,
+    r#"exactVal {"code": 5, "why": "x"} {"code": 5, "why": "x"} {"code": 5, "why": "x"}"#,
+    r#"exactArg {"code": 5, "why": "x"} {"code": 5, "why": "x"} {"code": 5, "why": "x"}"#,
+    r#"wideRet {"code": 1, "why": "x", "extra": 9} {"code": 1, "why": "x", "extra": 9} {"code": 5, "why": "x"}"#,
+    r#"wideIf {"code": 1, "why": "x", "extra": 9} {"code": 1, "why": "x", "extra": 9} {"code": 5, "why": "x"}"#,
+    r#"wideMatch {"code": 1, "why": "x", "extra": 9} {"code": 1, "why": "x", "extra": 9} {"code": 5, "why": "x"}"#,
+    r#"wideVal {"code": 1, "why": "x", "extra": 9} {"code": 1, "why": "x", "extra": 9} {"code": 5, "why": "x"}"#,
+    r#"wideArg {"code": 1, "why": "x", "extra": 9} {"code": 1, "why": "x", "extra": 9} {"code": 5, "why": "x"}"#,
+    r#"errRet {"type": "error", "message": "changed", "line": 7} {"type": "error", "message": "changed", "line": 7} {"type": "error", "message": "changed", "line": 7}"#,
+    r#"errIf {"type": "error", "message": "changed", "line": 7} {"type": "error", "message": "changed", "line": 7} {"type": "error", "message": "changed", "line": 7}"#,
+    r#"errMatch {"type": "error", "message": "changed", "line": 7} {"type": "error", "message": "changed", "line": 7} {"type": "error", "message": "changed", "line": 7}"#,
+    r#"errVal {"type": "error", "message": "changed", "line": 7} {"type": "error", "message": "changed", "line": 7} {"type": "error", "message": "changed", "line": 7}"#,
+    r#"errArg {"type": "error", "message": "changed", "line": 7} {"type": "error", "message": "changed", "line": 7} {"type": "error", "message": "changed", "line": 7}"#,
+    r#"listRet [1, 2, 3] [1, 2, 3] [1, 2, 3]"#,
+    r#"listIf [1, 2, 3] [1, 2, 3] [1, 2, 3]"#,
+    r#"listMatch [1, 2, 3] [1, 2, 3] [1, 2, 3]"#,
+    r#"listVal [1, 2, 3] [1, 2, 3] [1, 2, 3]"#,
+    r#"listArg [1, 2, 3] [1, 2, 3] [1, 2, 3]"#,
+    r#"nestRet {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1}"#,
+    r#"nestIf {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1}"#,
+    r#"nestMatch {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1}"#,
+    r#"nestVal {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1}"#,
+    r#"nestArg {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1}"#,
+    r#"wideinRet {"code": 1, "why": "x", "extra": 9} {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1}"#,
+    r#"wideinIf {"code": 1, "why": "x", "extra": 9} {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1}"#,
+    r#"wideinMatch {"code": 1, "why": "x", "extra": 9} {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1}"#,
+    r#"wideinVal {"code": 1, "why": "x", "extra": 9} {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1}"#,
+    r#"wideinArg {"code": 1, "why": "x", "extra": 9} {"in": {"code": 5, "why": "x"}, "n": 1} {"in": {"code": 5, "why": "x"}, "n": 1}"#,
+    r#"widenestRet {"in": {"code": 1, "why": "x"}, "n": 1, "extra": 9} {"in": {"code": 1, "why": "x"}, "n": 1, "extra": 9} {"in": {"code": 1, "why": "x"}, "n": 5}"#,
+    r#"widenestIf {"in": {"code": 1, "why": "x"}, "n": 1, "extra": 9} {"in": {"code": 1, "why": "x"}, "n": 1, "extra": 9} {"in": {"code": 1, "why": "x"}, "n": 5}"#,
+    r#"widenestMatch {"in": {"code": 1, "why": "x"}, "n": 1, "extra": 9} {"in": {"code": 1, "why": "x"}, "n": 1, "extra": 9} {"in": {"code": 1, "why": "x"}, "n": 5}"#,
+    r#"widenestVal {"in": {"code": 1, "why": "x"}, "n": 1, "extra": 9} {"in": {"code": 1, "why": "x"}, "n": 1, "extra": 9} {"in": {"code": 1, "why": "x"}, "n": 5}"#,
+    r#"widenestArg {"in": {"code": 1, "why": "x"}, "n": 1, "extra": 9} {"in": {"code": 1, "why": "x"}, "n": 1, "extra": 9} {"in": {"code": 1, "why": "x"}, "n": 5}"#,
+];
+
+#[test]
+fn test_union_pass_on_writes_reach_what_they_reached() {
+    assert_eq!(run_rc_exact(UNION_PASS_ON_WRITES), UNION_PASS_ON_WRITES_OUTPUT);
+    let mut cmd = lin_cmd();
+    cmd.env("LIN_NO_OPT", "1");
+    let bin_path = compiled(cmd, UNION_PASS_ON_WRITES)
+        .unwrap_or_else(|out| panic!("unoptimised build failed:\n{}", String::from_utf8_lossy(&out.stderr)));
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    assert!(out.status.success(), "binary failed: {}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), UNION_PASS_ON_WRITES_OUTPUT);
+}
+
+#[test]
+fn test_record_union_read_from_storage_is_returned_as_its_box() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+type Acc = { "bal": Int64 }
+type Cust = { "name": String }
+val m: { String: Acc | Cust } = { "a": { "bal": 1 } }
+val xs: (Acc | Cust)[] = [{ "bal": 2 }]
+val fromMap = (k: String): Acc | Cust =>
+  val v = m[k]
+  if v == null then
+    return { "bal": 0 }
+  return v
+val fromList = (i: Int32): Acc | Cust => xs[i]
+val passedOn = (k: String): Acc | Cust => fromMap(k)
+val built = (n: Int64): Acc | Cust => if n > 0 then { "bal": n } else { "name": "x" }
+print(fromMap("a"))
+print(fromList(0))
+print(passedOn("a"))
+print(built(1))
+"#,
+    );
+    let returns = |name: &str| {
+        ir.lines()
+            .find(|l| l.starts_with("define") && l.contains(&format!("@{name}(")))
+            .unwrap_or_else(|| panic!("no function {name}:\n{ir}"))
+            .contains("{ i8, i64 }")
+    };
+    assert!(returns("built"), "a built record was not returned as a pair:\n{ir}");
+    for name in ["fromMap", "fromList", "passedOn"] {
+        assert!(!returns(name), "{name} empties a stored box into a pair:\n{ir}");
+    }
+}

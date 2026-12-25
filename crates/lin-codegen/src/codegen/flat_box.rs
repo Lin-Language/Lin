@@ -1,6 +1,7 @@
 //! Codegen for the `{ i8 tag, i64 payload }` pair held by `Repr::FlatBox` (`lin_ir::flat_box`).
 //!
-//! The pair owns a +1 on `payload` exactly when `tag` is not the scalar's tag. A borrowed read of
+//! The pair owns a +1 on `payload` exactly when `tag` is not the scalar's tag; a union of heap types has no
+//! scalar. A borrowed read of
 //! it (a pattern test, an unbox) goes through a stack `TaggedVal` view; only a conversion to a
 //! boxed temp allocates.
 
@@ -19,7 +20,12 @@ impl<'ctx> Codegen<'ctx> {
         lin_ir::flat_box::flat_box_scalar(ty).cloned()
     }
 
-    /// The LLVM type of a parameter slot or temp of static type `ty`: the pair for a pair-eligible type.
+    /// Whether a function returning `ty` returns the pair.
+    pub(crate) fn returns_pair(ty: &Type) -> bool {
+        lin_ir::flat_box::returns_pair(ty)
+    }
+
+    /// The LLVM type of a parameter slot of static type `ty`: the pair for a `Scalar | Object`.
     pub(crate) fn slot_type(&self, ty: &Type) -> inkwell::types::BasicTypeEnum<'ctx> {
         if Self::flat_box_scalar_type(ty).is_some() {
             self.fb_struct_type().into()
@@ -69,6 +75,29 @@ impl<'ctx> Codegen<'ctx> {
         self.emit_rc_retain_inline(rec);
         let payload = self.builder.ptr_to_int(rec, self.context.i64_type(), "fb_rec_payload");
         self.fb_make(self.context.i8_type().const_int(TAG_RECORD as u64, false), payload)
+    }
+
+    /// The pair holding `value`, a `from_ty` that is not a sealed record, with its own +1 on it.
+    pub(crate) fn fb_from_heap(&mut self, from_ty: &Type, value: BasicValueEnum<'ctx>) -> StructValue<'ctx> {
+        let i64_ty = self.context.i64_type();
+        let tag = match from_ty {
+            Type::Null => return self.fb_struct_type().const_zero(),
+            Type::Str | Type::StrLit(_) => TAG_STR,
+            Type::Array(_) => TAG_ARRAY,
+            _ => TAG_MAP,
+        };
+        let ptr = value.into_pointer_value();
+        self.emit_rc_retain_inline(ptr);
+        let payload = self.builder.ptr_to_int(ptr, i64_ty, "fb_heap_payload");
+        self.fb_make(self.context.i8_type().const_int(tag as u64, false), payload)
+    }
+
+    /// The pair owning a map of the fields of the sealed record `record`, a `from_ty`.
+    pub(crate) fn fb_from_record_as_map(&mut self, from_ty: &Type, record: PointerValue<'ctx>) -> StructValue<'ctx> {
+        let fields = Self::sealed_fields(from_ty).expect("a sealed record").clone();
+        let map = self.sealed_materialize_to_map(record.into(), &fields).into_pointer_value();
+        let payload = self.builder.ptr_to_int(map, self.context.i64_type(), "fb_map_payload");
+        self.fb_make(self.context.i8_type().const_int(TAG_MAP as u64, false), payload)
     }
 
     /// The scalar of type `s` held by `pair` (the caller has established the scalar tag).
@@ -174,15 +203,15 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// The pair owning its own +1, cloned from the box `p`.
-    pub(crate) fn fb_from_box_clone(&mut self, p: PointerValue<'ctx>, s: &Type) -> StructValue<'ctx> {
-        let pair = self.fb_from_box_view(p, Some(s));
+    pub(crate) fn fb_from_box_clone(&mut self, p: PointerValue<'ctx>, s: Option<&Type>) -> StructValue<'ctx> {
+        let pair = self.fb_from_box_view(p, s);
         self.fb_retain(pair, s);
         pair
     }
 
-    /// An independently owned copy of `pair`: a retain of the payload unless the tag is the scalar's.
+    /// An independently owned copy of `pair`: a retain of the payload unless the tag is that of the scalar `s`.
     /// A packed record's count is bumped inline.
-    pub(crate) fn fb_retain(&mut self, pair: StructValue<'ctx>, s: &Type) {
+    pub(crate) fn fb_retain(&mut self, pair: StructValue<'ctx>, s: Option<&Type>) {
         self.fb_if_heap(pair, s, |this, pair| {
             this.fb_if_record(
                 pair,
@@ -202,7 +231,7 @@ impl<'ctx> Codegen<'ctx> {
     /// Drop `pair`'s +1: a payload release unless the tag is the scalar's. A packed record that
     /// other owners still hold is decremented inline; the last reference, an immortal count, a
     /// shared count and every other object go to the runtime.
-    pub(crate) fn fb_release(&mut self, pair: StructValue<'ctx>, s: &Type) {
+    pub(crate) fn fb_release(&mut self, pair: StructValue<'ctx>, s: Option<&Type>) {
         self.fb_if_heap(pair, s, |this, pair| {
             let i32_ty = this.context.i32_type();
             let ptr_ty = this.context.ptr_type(inkwell::AddressSpace::default());
@@ -292,9 +321,10 @@ impl<'ctx> Codegen<'ctx> {
     fn fb_if_heap(
         &mut self,
         pair: StructValue<'ctx>,
-        s: &Type,
+        s: Option<&Type>,
         body: impl FnOnce(&mut Self, StructValue<'ctx>),
     ) {
+        let Some(s) = s else { return body(self, pair) };
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let is_scalar = self.fb_is_scalar(pair, s);
         let heap_bb = self.context.append_basic_block(llvm_fn, "fb_heap");

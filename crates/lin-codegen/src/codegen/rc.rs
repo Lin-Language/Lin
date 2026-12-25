@@ -1332,7 +1332,7 @@ impl<'ctx> Codegen<'ctx> {
             return self.call_pad_release(val, ty, Some(repr));
         }
         if let (Repr::FlatBox { scalar }, true) = (repr, val.is_struct_value()) {
-            self.fb_release(val.into_struct_value(), scalar);
+            self.fb_release(val.into_struct_value(), scalar.as_ref());
             return;
         }
         if !val.is_pointer_value() { return; }
