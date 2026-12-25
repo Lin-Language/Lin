@@ -4,7 +4,7 @@
 use super::*;
 
 const STRING_RETURN_CLOSURE_SRC: &str = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for, range } from "std/iter"
 import { length } from "std/array"
 import { async, await } from "std/async"
@@ -53,7 +53,7 @@ fn test_string_returning_anonymous_closure_does_not_allocate_or_leak_per_call() 
 #[test]
 fn test_frozen_capturing_closure_called_from_async_thunk() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { async, await, frozen } from "std/async"
 
 type R = { "name": String, "run": (Int32) => Int32 }
@@ -72,7 +72,7 @@ print(toString(fz[0]["run"](40)))
 #[test]
 fn test_frozen_closure_captures_are_a_private_copy() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { frozen } from "std/async"
 
 val run = (): Null =>
@@ -92,7 +92,7 @@ run()
 }
 
 const STATIC_CLOSURE_SRC: &str = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for, range, map } from "std/iter"
 import { length } from "std/array"
 import { async, await, frozen } from "std/async"
@@ -129,7 +129,7 @@ fn test_static_closure_is_a_constant_not_an_allocation() {
     let ir = build_ir(STATIC_CLOSURE_SRC);
     assert!(ir.contains("@__scls_"), "capture-less function values should be static closure constants");
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for, range } from "std/iter"
 val inc = (x: Int64): Int64 => x + 1
 val dbl = (x: Int64): Int64 => x * 2
@@ -165,7 +165,7 @@ bump()
 #[test]
 fn test_anonymous_closure_scalar_return_is_unboxed() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { async, await } from "std/async"
 import { for, range } from "std/iter"
 val mk = (k: Int64): (Int64) => Int64 => (x: Int64): Int64 =>
@@ -201,7 +201,7 @@ print(toString(acc))
 #[test]
 fn test_anonymous_closure_scalar_return_has_no_result_box_in_ir() {
     let ir = build_ir(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for, range } from "std/iter"
 val mk = (k: Int64): (Int64) => Int64 => (x: Int64): Int64 => (x + k) % 1000003i64
 val fs: ((Int64) => Int64)[] = [mk(1), mk(2)]
@@ -215,7 +215,7 @@ print(toString(total))
 #[test]
 fn test_capturing_closure_and_env_share_one_allocation() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for, range } from "std/iter"
 import { async, await } from "std/async"
 val mk = (k: Int64): (Int64) => Int64 => (x: Int64): Int64 => x + k
@@ -246,7 +246,7 @@ print(await(async(() => n(1))))
 #[test]
 fn test_six_capture_closure_cloned_through_async_and_partial_application_release_cleanly() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for, range } from "std/iter"
 import { async, await } from "std/async"
 val mk6 = (a: Int64, b: Int64, c: Int64, d: String, e: Int64, f: Int64): (Int64) => String =>
@@ -337,7 +337,7 @@ print("imported: ${toString(impF != null)} ${toString(impF == null)} ${(impF ?? 
 #[test]
 fn test_function_literal_in_wider_union_bindings_and_top_level_var() {
     let out = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 type F = (Int32) => Int32
 var tv: F | Null = (x: Int32): Int32 => x + 1
 print("${toString(tv != null)} ${toString(tv == null)}")
@@ -360,7 +360,7 @@ print(toString(dflt(5)))
 #[test]
 fn test_local_function_val_called_directly_from_nested_lambdas_and_callbacks() {
     let src = r##"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { some, for, map, reduce } from "std/iter"
 import { length } from "std/array"
 type St = { "arr": Int32, "name": String }
@@ -416,7 +416,7 @@ print(toString(asValue(7)))
 #[test]
 fn test_anon_spec_var_bound_and_curried_closures_keep_the_argument_layout() {
     let src = r##"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val mk = (o: { "b": Int32 }) =>
   var g = () => [o]
   return g
@@ -438,7 +438,7 @@ print(toString(mk2({ "b": 2, "a": "s" })()()[0]["b"]))
 }
 
 const RECORD_PARAM_CLOSURE_SRC: &str = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for, range } from "std/iter"
 import { push, length, partition, sortBy } from "std/array"
 type Row = { "id": Int32, "region": String, "score": Int32 }
@@ -494,7 +494,7 @@ fn test_typed_closure_entry_record_parameters_do_not_box_or_leak() {
 #[test]
 fn test_closures_and_var() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val makeCounter = (start: Int32) =>
   var count = start
@@ -523,7 +523,7 @@ fn test_closure_local_var_reassigned_in_if_read_after_join() {
     let output = run(r#"import { for } from "std/iter"
 import { length, push } from "std/array"
 import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val run = (): Null =>
   val groups = [[10,11],[20,21],[30,31]]
   var g = 0
@@ -550,7 +550,7 @@ fn test_closure_local_var_reassigned_in_if_else_edge() {
     let output = run(r#"import { for } from "std/iter"
 import { length, push } from "std/array"
 import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val run = (): Null =>
   val groups = [[10,11],[20,21],[30,31]]
   var g = 0
@@ -581,7 +581,7 @@ fn test_local_tco_fn_with_captured_var_does_not_self_capture() {
     // the actual env, causing a segfault / misaligned-pointer panic on the phantom slot.
     let output = run(r#"import { print } from "std/io"
 import { push } from "std/array"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val run = (maxI: Int32): Int32 =>
   var acc = 0
   val step = (i: Int32): Int32 =>
@@ -596,7 +596,7 @@ print(toString(run(5)))
 
     // Also test with multiple captured values to exercise the specific capdesc/env size mismatch.
     let output2 = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val outer = (base: Int32, limit: Int32): Int32 =>
   var total = base
   val iter = (i: Int32): Int32 =>
@@ -617,7 +617,7 @@ print(toString(outer(10, 5)))
 #[test]
 fn test_escaping_captured_cell_not_freed() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val mk = () =>
   var n = 0
@@ -641,7 +641,7 @@ fn test_captured_var_array_inplace_push_in_for() {
     let output = run(r#"import { range, for } from "std/iter"
 import { push, length } from "std/array"
 import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 var acc: Int32[] = []
 range(0, 5).for(i => push(acc, i * 10))
@@ -728,7 +728,7 @@ fn test_entries_callback_non_inlinable_over_int_keyed_map() {
     // the runtime key tag (it used to read the UInt8 key box as a String and segfault).
     let out = run(r#"import { print } from "std/io"
 import { entries } from "std/object"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 var m: { UInt8: Float64 } = {}
 m[3] = 1.5
@@ -753,7 +753,7 @@ im.entries(mkI(2))
 #[test]
 fn test_multiple_closures_share_var() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val makePair = () =>
   var count = 0
@@ -785,7 +785,7 @@ fn test_objlit_field_closure_captures_var_escapes() {
     // forms (see test_multiple_closures_share_var) already worked; only the object field was
     // broken. Must increment correctly across calls (1, then 2).
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 type Counter = { "inc": () => Int32 }
 val mk = (): Counter =>
@@ -990,7 +990,7 @@ fn test_dot_call_callback_annotation_checked() {
     // silently ignored and the program type-checked.
     let err = run_expect_err(r#"import { print } from "std/io"
 import { map } from "std/iter"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 print(toString([1, 2, 3].map((x: String) => x)))
 "#);
     assert!(
@@ -1006,7 +1006,7 @@ print(toString([1, 2, 3].map((x: String) => x)))
     //    (arity-width subtyping must survive the new gate).
     let output = run(r#"import { print } from "std/io"
 import { map } from "std/iter"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 print(toString([1, 2, 3].map(x => x)))
 print(toString([1, 2, 3].map((x: Int32) => x * 2)))
 print(toString([1, 2, 3].map((x, i) => x + i)))
@@ -1054,7 +1054,7 @@ run()
     // map/filter over an `Int32[]` literal back-infer the element param identically (dot-call path).
     let err = run_expect_err(r#"import { print } from "std/io"
 import { map } from "std/iter"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 print(toString([1, 2, 3].map(x => x["k"])))
 "#);
     assert!(
@@ -1073,7 +1073,7 @@ print(toString([1, 2, 3].map(x => x["k"])))
     let output = run(r#"import { print } from "std/io"
 import { map, filter, reduce } from "std/iter"
 import { sort, sortBy } from "std/array"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val xs: Int32[] = [3, 1, 2]
 print(toString(xs.map(x => x * 2)))
 print(toString(xs.filter(x => x % 2 == 1)))
@@ -1095,7 +1095,7 @@ print(toString(empty.sort((a, b) => a - b)))
 #[test]
 fn test_multi_statement_if_then_in_inline_lambda() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, for } from "std/iter"
 
 var hits = 0
@@ -1119,7 +1119,7 @@ print(toString(hits))
 #[test]
 fn test_statements_after_nested_if_in_inline_lambda() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, for } from "std/iter"
 
 var a = 0
@@ -1145,7 +1145,7 @@ print(toString(b))
 #[test]
 fn test_statements_after_match_in_inline_lambda() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, for } from "std/iter"
 
 range(0, 2).for(i =>
@@ -1166,7 +1166,7 @@ range(0, 2).for(i =>
 #[test]
 fn test_wavec_named_callback_devirt_find_some_every() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { find, some, every } from "std/iter"
 
 val isEven = (x: Int32) => x % 2 == 0
@@ -1187,7 +1187,7 @@ print(toString(find(xs, x => x > threshold)))   // 5 (capturing lambda — old p
 #[test]
 fn test_user_generic_hof_named_callback_devirt() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for, range, map } from "std/iter"
 import { sortBy, partition, findIndex, length } from "std/array"
 
@@ -1227,7 +1227,7 @@ print(toString(partition(ps, big)[0].length()))
 #[test]
 fn test_user_nongeneric_hof_callback_devirt() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for, range } from "std/iter"
 
 val triple = (v: Int64): Int64 => v * 3 % 1000003 + 1
@@ -1268,7 +1268,7 @@ print(toString(shortCb((a: Int64, b: Int64): Int64 => a - b, 9)))
 #[test]
 fn test_lambda_callback_specs_do_not_consume_type_budget() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val app = <T>(f: (T) => T, x: T): T => f(x)
 print(toString(app((v: Int32): Int32 => v + 0, 1)))
 print(toString(app((v: Int32): Int32 => v + 1, 1)))
@@ -1347,7 +1347,7 @@ print(toString(app((b: Boolean): Boolean => !b, true)))
 #[test]
 fn test_named_callback_specs_do_not_consume_type_budget() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val app = <T>(f: (T) => T, x: T): T => f(x)
 val f0 = (v: Int32): Int32 => v + 0
 val f1 = (v: Int32): Int32 => v + 1
@@ -1484,7 +1484,7 @@ print(app(bang, "late"))
 #[test]
 fn test_combinator_literal_lambdas_stay_inline_in_ir() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { find, some, every, flatMap, map, reduce, filter } from "std/iter"
 import { length } from "std/array"
 type P = { "n": Int32 }
@@ -1534,7 +1534,7 @@ fn test_foreign_function_is_not_devirtualised_as_callback() {
         "cc/ar are required to build the C archive (set LIN_SKIP_FFI_TESTS to skip)"
     );
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import foreign "{LIB}"
   val square: (Float64) => Float64
 val ap = (f: (Float64) => Float64, x: Float64): Float64 => f(x)
@@ -1563,7 +1563,7 @@ print(toString(ap(square, 3.0)))
 #[test]
 fn test_overloaded_imported_generics_keep_named_callback_devirt() {
     let ir = build_ir(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { while as iterWhile } from "std/iter"
 import { entries } from "std/object"
 import { length } from "std/array"
@@ -1581,7 +1581,7 @@ print(toString([1].length()))
 #[test]
 fn test_user_hof_rejects_callbacks_with_fewer_parameters() {
     let err = run_expect_err(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 var n: Int64 = 0
 val tick = (): Int64 =>
   n = n + 1
@@ -1596,7 +1596,7 @@ print(toString(ap(id1, 5)))
 #[test]
 fn test_mutually_recursive_hofs_share_lifted_lambda_specs() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, for } from "std/iter"
 val a = (f: (Int64) => Int64, n: Int64): Int64 =>
   var s: Int64 = 0
@@ -1644,7 +1644,7 @@ print(total)
 #[test]
 fn test_recursive_hof_lambda_chain_is_bounded() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range } from "std/iter"
 val dbl = (v: Int32): Int32 => v * 2
 val rec = (f: (Int32) => Int32, x: Int32, n: Int32): Int32 =>
@@ -1663,7 +1663,7 @@ print(toString(rec((v: Int32): Int32 => v + 3, 1, 5)))
 #[test]
 fn test_find_named_callback_is_direct_in_ir() {
     let ir = build_ir(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { find, some } from "std/iter"
 val isEven = (x: Int32): Boolean => x % 2 == 0
 print(toString(find([1, 3, 6], isEven)))
@@ -1720,7 +1720,7 @@ fn test_timeout_expires_when_thunk_captures_function_param() {
     // forms below run on a worker and time out to `null`. 300ms-vs-30ms is a ~10x margin (matching
     // the existing timeout tests CI already runs).
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { async, await, timeout } from "std/async"
 import { sleep } from "std/time"
 
@@ -1781,7 +1781,7 @@ fn test_generic_combinator_inline_vs_closure_paths() {
     // path). All four must produce the right values.
     let out = run(r#"import { map, filter, reduce } from "std/iter"
 import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 // capture-less literal -> inline path
 print(toString([1, 2, 3].map(x => x + 1)))
@@ -1815,7 +1815,7 @@ fn test_for_callback_json_assign_loop_correct() {
     let out = run(r#"import { length } from "std/array"
 import { range, for, concat } from "std/iter"
 import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 var acc: AnyVal = []
 range(0, 5000).for(i => acc = concat(acc, [i]))
@@ -1833,7 +1833,7 @@ fn test_for_callback_side_effect_sum_loop_correct() {
     // sum(0..10000) = 10000*9999/2 = 49995000.
     let out = run(r#"import { range, for } from "std/iter"
 import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 var s = 0
 range(0, 10000).for(i => s = s + i)
@@ -1883,7 +1883,7 @@ fn object_index_assign_of_callback_param() {
 
     // Int value via `for` callback param.
     let out = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for } from "std/iter"
 [5].for(n =>
   var o: {} = {}
@@ -1895,7 +1895,7 @@ import { for } from "std/iter"
 
     // Int values accumulated via `map` callback, returning the built object.
     let out = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { map } from "std/iter"
 val rs = [5, 6].map(n =>
   var o: {} = {}
@@ -1908,7 +1908,7 @@ print(toString(rs))
 
     // String value via callback param.
     let out = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for } from "std/iter"
 ["hi"].for(s =>
   var o: {} = {}
@@ -1921,7 +1921,7 @@ import { for } from "std/iter"
     // Captured-`var` object accumulated across a loop, with the callback param as the KEY
     // (a boxed string key must be unboxed to a raw LinString*).
     let out = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for } from "std/iter"
 var out: {} = {}
 ["a", "b", "c"].for(k =>
@@ -2168,7 +2168,7 @@ main()
 #[test]
 fn test_capturing_for_array_var_cell_accumulation() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for } from "std/iter"
 
 val main = () =>
@@ -2188,7 +2188,7 @@ main()
 #[test]
 fn test_capturing_for_block_emitting_body_inner_filter() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for, filter, length } from "std/iter"
 
 val main = () =>
@@ -2208,7 +2208,7 @@ main()
 #[test]
 fn test_capturing_for_block_emitting_body_match() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for } from "std/iter"
 
 val main = () =>
@@ -2231,7 +2231,7 @@ main()
 #[test]
 fn test_capturing_for_top_level_global_var() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for } from "std/iter"
 
 var counter: Int32 = 0
@@ -2246,7 +2246,7 @@ print(toString(counter))
 #[test]
 fn test_capturing_range_for_var_accumulation() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, for } from "std/iter"
 
 val main = () =>
@@ -2263,7 +2263,7 @@ main()
 #[test]
 fn test_capturing_range_for_block_emitting_body() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, for } from "std/iter"
 
 val main = () =>
@@ -2283,7 +2283,7 @@ main()
 #[test]
 fn test_non_literal_closure_for_unchanged_path() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for } from "std/iter"
 
 val main = () =>
@@ -2323,7 +2323,7 @@ main()
 #[test]
 fn test_cl4_lss_stored_capturing_lambda_for_var() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for } from "std/iter"
 
 val sumWithBase = (nums: Int32[], base: Int32): Int32 =>
@@ -2477,7 +2477,7 @@ fn test_generic_inner_named_fn_captures_and_mutates() {
     // Variant: inner closure captures the generic param AND a `var` counter. Each specialisation
     // must capture its own `x` value (not bleed across specialisations).
     let out = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val accumulate = <T>(x: T): (() => T) =>
   var seen = 0
   val capture = () =>
@@ -2502,7 +2502,7 @@ fn test_generic_inner_named_fn_callback_devirt_axis() {
     // get a distinct LLVM symbol (the same collision would occur on the devirt spec as on the
     // generic spec if rename_inner_fns were not applied in the shared worklist drain).
     let out = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for } from "std/iter"
 val applyCount = <T>(xs: T[], pred: (T) => Boolean): Int32 =>
   val inner = (x: T) => pred(x)
@@ -2906,7 +2906,7 @@ print(t)
 #[test]
 fn test_anyval_closure_returning_sum_is_dynamically_readable() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { map } from "std/iter"
 import { keys } from "std/object"
 type Leaf = { "k": "leaf", "v": Int64 }
@@ -3131,7 +3131,7 @@ fn test_bare_entry_filename_gives_checkout_independent_symbols() {
 #[test]
 fn test_escaping_closure_keeps_captured_var_cell_alive() {
     let out = run(r##"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val mk = (): (() => String) =>
   var s = "a"
   var n = 0
@@ -3174,7 +3174,7 @@ print(f())
 #[test]
 fn test_recursive_closure_through_captured_var_works() {
     let out = run(r##"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val total = (n: Int32): Int32 =>
   var f = (k: Int32): Int32 => 0
   f = (k: Int32): Int32 => if k == 0 then 0 else k + f(k - 1)
@@ -3265,7 +3265,7 @@ nullableFieldRecord()
 #[test]
 fn test_closure_reassigning_a_captured_sum_var_is_sound() {
     let prelude = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { reduce } from "std/iter"
 
 type Num = { "k": "num", "v": Int32 }
@@ -3354,7 +3354,7 @@ export val applyAll = (f: (V) => V, xs: V[]): V[] => xs.map(f)
 export val keep = (xs: V[], p: (V) => Boolean): V[] => xs.filter(p)
 "#;
     let main = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { length } from "std/array"
 import { frozen } from "std/async"
 import { apply, applyAll, keep } from "./{LIB}"
@@ -3383,7 +3383,7 @@ print(toString(run(1)))
 fn test_partial_application_owns_the_arguments_it_was_given() {
     partial_application_all_argument_kinds();
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 type V = Int32 | String
 val apply = (f: (Int32) => Int32, x: Int32): Int32 => f(x)
 val make = (k: Int32): (Int32) => Int32 => apply(y => y + k,)
@@ -3416,7 +3416,7 @@ print(toString(m(1)))
 #[test]
 fn test_bare_anyval_binds_generic_params() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { sort } from "std/array"
 
 val tup = <T>(p: [String, T]): T => p[1]
@@ -3508,7 +3508,7 @@ fn test_closure_returning_a_captured_anyval_checks_the_box() {
 #[test]
 fn test_open_record_closure_result_of_anon_layout_specialisation() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val mk = (o: { "b": Int32 }) => () => o
 print(toString(mk({ "b": 11, "a": "s" })()["b"]))
 val c = mk({ "b": 12, "a": "s" })
@@ -3575,7 +3575,7 @@ fn test_anon_layout_specialisation_returned_closure_array() {
 #[test]
 fn test_closure_record_abi_boxes_by_pointer() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { async, await } from "std/async"
 
 type P = { "x": Int64, "y": Int64 }
@@ -3663,7 +3663,7 @@ print(toString(af[0](p0)))
 #[test]
 fn test_closure_record_abi_matches_direct_calls() {
     let src = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 type P = { "x": Int64, "y": Int64 }
 
@@ -4100,7 +4100,7 @@ print(toString(total))
 #[test]
 fn test_match_arm_record_over_a_captured_cell_sum_var_reads_its_child() {
     let out = run(r##"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for, range } from "std/iter"
 type Leaf = { "k": "leaf" }
 type Node = { "k": "node", "v": Int32, "next": L | Null }
@@ -4152,7 +4152,7 @@ fn test_stray_bracket_in_lambda_params_is_parse_error() {
 fn batch_closures_1() {
     run_cases(&[
         ("test_functions_and_partial_application", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val add = (a: Int32, b: Int32): Int32 => a + b
 val addTen = add(10,)
@@ -4166,7 +4166,7 @@ print(toString(add(3, 4)))
         // from garbage and mutations through it were silently lost (the array stayed empty).
         ("test_array_passed_to_closure_value_mutates", r####"import { print } from "std/io"
 import { push, length } from "std/array"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val acc: Int32[] = []
 val f = (a: Int32[]) => push(a, 1)
@@ -4180,7 +4180,7 @@ print(toString(length(acc)))
         // (`shl i32 %x, i64 1` / i32-into-i64 flat-push). Covers map (Int32→Int64, Int32→Float64) and a
         // widening filter predicate. The same-width and lambda forms already worked.
         ("test_combinator_bare_fn_widening_callback", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { map, filter } from "std/iter"
 
 val widenMul = (x: Int64) => x * 2
@@ -4193,14 +4193,14 @@ val widenPred = (x: Int64) => x > 1
 print(toString([1, 2, 3].filter(widenPred)))
 "####, &["[2, 4, 6]", "[1.5, 3.0, 4.5]", "[2, 3]"]),
         ("test_multi_param_lambda", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { reduce } from "std/iter"
 
 val total = [1, 2, 3].reduce(0, (sum, x) => sum + x)
 print(toString(total))
 "####, &["6"]),
         ("test_partial_application_chain", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val add3 = (a: Int32, b: Int32, c: Int32): Int32 => a + b + c
 val step1 = add3(1,)
@@ -4224,7 +4224,7 @@ print("${g(7u32)}")
         // reused. Before the owning-capture fix, calling a thunk returned garbage (`[[object]…]`)
         // because the captured value pointed at freed-then-reused memory.
         ("test_map_returns_capturing_closures", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { map } from "std/iter"
 
 val thunks = map([5, 6, 7], i => () => i)
@@ -4246,7 +4246,7 @@ print(g1())
 print(g0())
 "####, &["hi alice", "hi bob", "hi alice"]),
         ("test_multi_statement_lambda_in_parens", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { for } from "std/iter"
 
 val data = [1, 2, 3]
@@ -4273,7 +4273,7 @@ range(0, 3).for(i =>
         // A multi-statement arm body inside a parenthesised match keeps ALL its statements (offside
         // floor = the arm column), while the NEXT arm (aligned at the same column) terminates the body.
         ("test_multi_statement_match_arm_in_inline_lambda", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, for } from "std/iter"
 
 range(0, 3).for(i =>
@@ -4306,7 +4306,7 @@ range(0, 2).for(i =>
         // expression (ADR-001). The offside guard only runs BETWEEN statements, never within a single
         // `parse_expr()`, so continuation lines of one expression are never split.
         ("test_dot_chain_across_newlines_in_inline_lambda", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, for, map, filter } from "std/iter"
 
 val run = (): Null =>
@@ -4323,7 +4323,7 @@ run()
         // run. In-bounds reads the element; out-of-bounds yields the default.
         ("test_at_with_matching_default_is_bare_t", r####"import { at } from "std/array"
 import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val ints: Int32[] = [1, 2, 3]
 val present: Int32 = ints.at(1, 0)
@@ -4333,7 +4333,7 @@ print(toString(fallback))
 "####, &["2", "0"]),
         // Bitwise/shift ops between a UInt8[] element and a bare literal stay byte-width.
         ("test_smallint_array_elem_with_bare_literal_bitwise", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val buf: UInt8[] = [255, 4, 8]
 print(toString(buf[0] & 0x0F))
@@ -4361,7 +4361,7 @@ print("${makeGetter()}")
 fn batch_closures_2() {
     run_cases(&[
         ("test_dot_partial_application", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val add = (a: Int32, b: Int32): Int32 => a + b
 val addFive = 5.add
@@ -4389,7 +4389,7 @@ data.for(x =>
 )
 "####, &["a", "b", "a", "b", "a", "b"]),
         ("test_bare_expr_side_effects_top_level_func", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val myFunc = () =>
   print("first")
@@ -4411,7 +4411,7 @@ print(g1())
         // It must now default to the smallest type that PRESERVES the value (Int64 here), so the
         // full value survives — no truncation, and no annotation required.
         ("test_bare_literal_overflowing_int32_preserved", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val c = 1705314600000
 print(toString(c))
 val big = 3000000000   // > Int32 max, fits Int64
@@ -4422,7 +4422,7 @@ print(toString(big))
         // (returning the thunk), not bundle it into a partial-application closure. Before the arg-count
         // vs arity disambiguation it returned garbage (a pointer reinterpreted as the value).
         ("test_map_callback_returns_curried_closure_full_apply", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { map } from "std/iter"
 val thunks = map([5, 6, 7], i => () => i)
 print(toString(thunks[0]()))
@@ -4466,7 +4466,7 @@ main()
 "####, &["case1=7", "case2=7", "case3=7", "case4=7"]),
         // Partial application of an overloaded function selects on the supplied prefix.
         ("test_overload_partial_application", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val h = (a: Int32, b: Int32): Int32 => a + b
 val h = (a: String, b: String): String => "${a}${b}"
 val add5 = h(5,)
@@ -4553,7 +4553,7 @@ src.for(push(acc,))
 print("${acc.length()}")
 "####, &["3"]),
         ("test_lifted_lambda_in_generic_body_has_no_unresolved_type_variable", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { length } from "std/array"
 val applyN = (f: (Int64) => Int64, n: Int64, x: Int64): Int64 => if n <= 0 then x else applyN(f, n - 1, f(x))
 val g = <T>(x: T): Int64 =>
@@ -4564,7 +4564,7 @@ print(toString(g(5)))
 print(toString(g("s")))
 "####, &["1", "1"]),
         ("test_nongeneric_hof_partial_application_is_untouched", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, for } from "std/iter"
 val dec = (v: Int64): Int64 => v - 1
 val ap = (f: (Int64) => Int64, x: Int64): Int64 => f(x)
@@ -4574,7 +4574,7 @@ print(toString(ap(dec, 10)))
 range(0, 1).for(i => print(toString(i)))
 "####, &["2", "9", "0"]),
         ("test_forward_reference_in_closure", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { map } from "std/iter"
 import { for } from "std/iter"
 
@@ -4590,7 +4590,7 @@ result.for(x => print(toString(x)))
         // the literal adopts the operand's type (spec §21) so no spurious widening crashes codegen
         // and the arithmetic result is correct.
         ("test_smallint_value_with_bare_literal_arith", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val a: UInt8 = 250
 print(toString(a + 5))
@@ -4602,7 +4602,7 @@ print(toString(header & 0x1F))
         ("test_captured_array_nested_for_regression", r####"import { print } from "std/io"
 import { for, range } from "std/iter"
 import { push, length } from "std/array"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val fill = (dst: String[]): Null =>
   range(0, 2).for(j => push(dst, "f"))
 val rows: String[] = []
@@ -4627,7 +4627,7 @@ fn batch_closures_4() {
         // Without this, `f` below parsed as `push(acc, 4)[ ... ]` and the body's value was the index
         // result (Null) instead of the array. Mirrors the post-Dedent `[` suppression of ADR-001.
         ("test_line_leading_array_after_statement_in_inline_lambda", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { push, length } from "std/array"
 
 val f = (): AnyVal =>
@@ -4665,7 +4665,7 @@ pairs.for(([a, b]) => print(a * b))
         // lin_rc_retain(0x41) → SIGBUS. Fix: lower_block_stmts topo-sorts inner fn stmts so that
         // dependencies are lowered before their capturers.
         ("test_inner_fn_capture_sibling_out_of_order", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { push } from "std/array"
 
 val outer = () =>
@@ -4720,7 +4720,7 @@ val mk = (s: String): Parsed =>
 fn batch_closures_5() {
     run_cases(&[
         ("test_anon_layout_spec_body_with_lambda_callback", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val app = (f: (Int32) => Int32, x: Int32): Int32 => f(x)
 val area = (p: { "w": Int32, "h": Int32 }): Int32 => app((v: Int32): Int32 => v * 2, p["w"] * p["h"])
 val big = { "w": 3, "h": 4, "name": "x" }
@@ -4728,7 +4728,7 @@ print(toString(area(big)))
 "####, &["24"]),
         // Capturing `.map` and `.reduce`: a captured `offset`/`base` is read inside the inlined body.
         ("test_capturing_map_and_reduce", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { map, reduce, for } from "std/iter"
 
 val main = () =>
@@ -4787,7 +4787,7 @@ fn batch_closures_6() {
         // call site when a bare function is passed where only data is valid.
         // `iter` with proper function params compiles and runs (stdlib/iter.lin signature fix).
         ("test_iter_with_typed_closures_compiles_and_runs", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { iter, for } from "std/iter"
 import { push } from "std/array"
 
@@ -4842,7 +4842,7 @@ g([10, 20], 5)
         // #692 review: an un-annotated reduce callback whose body is not a variant record of the accumulator sum
         // (a generic call, an `AnyVal` read, another variant) is left alone.
         ("test_reduce_callback_with_generic_or_anyval_body_keeps_its_own_return_type", r####"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, reduce } from "std/iter"
 type Nil = { "k": "nil" }
 type Cons = { "k": "cons", "v": Int64, "rest": L }
@@ -4867,7 +4867,7 @@ fn batch_closures_8() {
         ("test_flat_nullable_closure", r####"import { print } from "std/io"
 import { range, for, map } from "std/iter"
 import { push, length } from "std/array"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 
 val pick = (i: Int32): Int32 | Null => if i % 3 == 0 then null else i * 100000
 
@@ -5720,7 +5720,7 @@ fn test_callback_specialisation_keeps_meaning() {
 import { print } from "std/io"
 import { range, map, reduce, for, filter } from "std/iter"
 import { push, length, sortBy, minBy, partition, groupBy } from "std/array"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { eachTwice, sumDown, both } from "./{LIB}"
 
 type P = { "name": String, "age": Int32 }
@@ -5878,7 +5878,7 @@ fn test_specialised_imported_function_keeps_fault_location() {
 #[test]
 fn test_a_lambda_applied_where_it_is_written() {
     let output = run(r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { push } from "std/array"
 type R = { "k": Int32 }
 
@@ -5928,7 +5928,7 @@ print(((x29) => x29 + 1)(((x28) => x28 + 1)(((x27) => x27 + 1)(((x26) => x26 + 1
 #[test]
 fn test_a_partial_application_that_writes_a_var_being_read_under_asan() {
     let program = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { map } from "std/iter"
 import { maxBy, length } from "std/array"
 var zs: Int32[] = [33, 41, 44]
@@ -5957,7 +5957,7 @@ print(toString(xs.maxBy(x => length(x))))
 #[test]
 fn test_a_partial_application_keeps_the_bounds_check_on_its_open_argument() {
     let program = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 val xs: Int32[] = [1, 2, 3, 4]
 val at = (n: Int32, i: Int32): Int32 =>
   if i < 4 then
@@ -6061,7 +6061,7 @@ export val runStep = (f: (String) => Null): String =>
 #[test]
 fn test_an_imported_modules_var_is_held_while_a_callback_writes_it_under_asan() {
     let main = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { put, each, rename, eachName, setWho, withWho, setRec, readRec, setKey, withKey, setStep, runStep } from "./lib"
 print(toString(each(x => put(x))))
 print(toString(each(put)))
@@ -6103,7 +6103,7 @@ export val on = (f: (Int32) => Int32): Null =>
 export val fire = (x: Int32): Int32 => held[0](x)
 "#;
     let main = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { map } from "std/iter"
 import { viaMid } from "./mid"
 import { on, fire } from "./store"
@@ -6128,7 +6128,7 @@ fn test_a_thread_may_not_reach_an_imported_modules_var() {
     fs::create_dir_all(&dir).unwrap();
     fs::write(dir.join("lib.lin"), STATEFUL_LIB).unwrap();
     let main = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { async, await } from "std/async"
 import { put, each } from "./lib"
 val t = async(() => each(x => put(x)))
@@ -6152,7 +6152,7 @@ export val extra: Int32[] = if true then zs = [9, 9, 9] else []
 export val walk = (): Int32[] => zs.map(x => x + extra[0])
 "#;
     let main = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { walk } from "./lib"
 print(toString(walk()))
 print(toString(walk()))
@@ -6176,7 +6176,7 @@ export val backA = (): Int32 => inA[0]
 export val fromB: Int32[] = [backA() + 10]
 "#;
     let main = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { useB } from "./main_a"
 print(toString(useB()))
 "#;
@@ -6284,7 +6284,7 @@ fn test_calls_through_a_function_value_take_the_typed_entry_for_boxed_and_pointe
 #[test]
 fn test_a_var_captured_through_nested_closures_is_shared() {
     let src = r##"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, for, map } from "std/iter"
 
 type R = { "n": Int32 }
@@ -6714,7 +6714,7 @@ main()
 #[test]
 fn test_a_fault_releases_the_cells_of_nested_closures() {
     let src = r##"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { async, await } from "std/async"
 import { range, for } from "std/iter"
 
@@ -6928,7 +6928,7 @@ threaded(10)
 }
 
 const BOXED_FALLBACK_SRC: &str = r#"import { print } from "std/io"
-import { toString, join } from "std/string"
+import { toString } from "std/string"
 import { range, for, map } from "std/iter"
 
 type Row = { "id": Int32, "name": String }
