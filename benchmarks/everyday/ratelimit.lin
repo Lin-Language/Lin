@@ -1,0 +1,48 @@
+import { print } from "std/io"
+import { range, for, while } from "std/iter"
+import { push, length } from "std/array"
+import { keys } from "std/object"
+import { split } from "std/string"
+
+type Window = { "times": Int32[], "start": Int32 }
+type Stats = { "allowed": Int32, "denied": Int32 }
+
+val allow = (windows: { String: Window }, client: String, now: Int32): Boolean =>
+  val w = windows[client] ?? { "times": [], "start": 0 }
+  while(() =>
+    if !(w["start"] < w["times"].length() && w["times"][w["start"]] <= now - 1000) then
+      return false
+    w["start"] = w["start"] + 1
+    return true
+  )
+  val ok = w["times"].length() - w["start"] < 8
+  if ok then w["times"].push(now)
+  windows[client] = w
+  return ok
+
+var windows: { String: Window } = {}
+var stats: { String: Stats } = {}
+var now = 0
+range(0, 1500000).for(i =>
+  now = now + i % 3
+  val busy = if i % 5 == 0 then i % 20 else (i % 100000 * 7919) % 3000
+  val client = "client-${busy}"
+  val s = stats[client] ?? { "allowed": 0, "denied": 0 }
+  if allow(windows, client, now) then
+    s["allowed"] = s["allowed"] + 1
+  else
+    s["denied"] = s["denied"] + 1
+  stats[client] = s
+)
+var allowed = 0
+var denied = 0
+var throttled = 0
+stats
+  .keys()
+  .for(k =>
+    val s = stats[k] ?? { "allowed": 0, "denied": 0 }
+    allowed = allowed + s["allowed"]
+    denied = denied + s["denied"]
+    if s["denied"] > 0 then throttled = throttled + 1
+  )
+print("${stats.keys().length()} ${allowed} ${denied} ${throttled} ${now}")

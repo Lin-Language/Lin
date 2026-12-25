@@ -1,0 +1,84 @@
+import { print } from "std/io"
+import { range, for, map, filter, reduce } from "std/iter"
+import { split, toString, padStart, padEnd, repeat } from "std/string"
+import { length, push, sortBy, slice } from "std/array"
+import { keys, values } from "std/object"
+import { parseInt32 } from "std/number"
+
+type Order = { "month": String, "region": String, "product": String, "customer": String, "qty": Int32, "pence": Int32, "kind": String }
+type Row = { "label": String, "orders": Int32, "units": Int32, "pence": Int64 }
+
+val pence = (s: String): Int32 =>
+  val parts = s.split(".")
+  return parseInt32(parts[0]) * 100 + parseInt32(parts[1])
+
+val parse = (line: String): Order =>
+  val f = line.split("|")
+  return {
+    "month": f[0].split("-")[1],
+    "region": f[1],
+    "product": f[2],
+    "customer": f[3],
+    "qty": parseInt32(f[4]),
+    "pence": pence(f[5]),
+    "kind": f[6]
+  }
+
+val summarise = (orders: Order[], key: (Order) => String): Row[] =>
+  val rows: { String: Row } = {}
+  orders.for(o =>
+    val k = key(o)
+    val row = rows[k] ?? {
+      "label": k,
+      "orders": 0,
+      "units": 0,
+      "pence": 0
+    }
+    val sign = if o["kind"] == "refund" then -1 else 1
+    rows[k] = {
+      "label": k,
+      "orders": row["orders"] + 1,
+      "units": row["units"] + sign * o["qty"],
+      "pence": row["pence"] + sign * o["qty"] * o["pence"]
+    }
+  )
+  return rows.values().sortBy(r => r["label"])
+
+val money = (p: Int64): String => "${p / 100}.${toString(p % 100).padStart(2, "0")}"
+
+val printTable = (title: String, rows: Row[]): Null =>
+  print(
+    "${title.padEnd(16)}${"orders".padStart(8)}${"units".padStart(9)}${"total".padStart(15)}"
+  )
+  print("-".repeat(48))
+  rows.for(r =>
+    print(
+      "${r["label"].padEnd(16)}${toString(r["orders"]).padStart(8)}${toString(r["units"]).padStart(9)}${money(r["pence"]).padStart(15)}"
+    )
+  )
+
+val REGIONS = ["north", "south", "east", "west"]
+val PRODUCTS = [
+  "widget",
+  "gadget",
+  "sprocket",
+  "flange",
+  "grommet"
+]
+
+val line = (i: Int32): String =>
+  val month = toString(i % 12 + 1).padStart(2, "0")
+  val region = REGIONS[i / 3 % 4]
+  val product = PRODUCTS[i % 5]
+  val qty = i % 9 + 1
+  val price = "${i % 90 + 1}.${toString(i % 100).padStart(2, "0")}"
+  val kind = if i % 17 == 0 then "refund" else "sale"
+  return "2026-${month}-${month}|${region}|${product}|cust-${i * 919 % 2800}|${qty}|${price}|${kind}"
+
+val orders = range(0, 200000).map(line).map(parse)
+print("${orders.length()} orders")
+printTable("region", summarise(orders, o => o["region"]))
+printTable("product", summarise(orders, o => o["product"]))
+printTable("month", summarise(orders, o => o["month"]))
+val top = summarise(orders, o => o["customer"]).sortBy(r => -r["pence"]).slice(0, 10)
+printTable("customer", top)

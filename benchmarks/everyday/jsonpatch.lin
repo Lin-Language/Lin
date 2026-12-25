@@ -1,0 +1,67 @@
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { split, join, toString } from "std/string"
+import { toJson, fromJson } from "std/json"
+
+type Patch = { "op": "set" | "remove" | "append", "path": String, "value": Int32 }
+
+val document = (i: Int32): AnyVal =>
+  return {
+    "id": i,
+    "user": {
+      "name": "user${i}",
+      "address": { "city": "city${i % 20}", "zip": i % 10000 }
+    },
+    "tags": [i % 7, i % 11],
+    "counters": { "visits": i % 100, "likes": i % 13 }
+  }
+
+val patch = (i: Int32): Patch =>
+  val k = i % 6
+  if k == 0 then
+    return {
+      "op": "set",
+      "path": "user/address/zip",
+      "value": i % 9973
+    }
+  if k == 1 then
+    return {
+      "op": "set",
+      "path": "counters/visits",
+      "value": i % 500
+    }
+  if k == 2 then return { "op": "append", "path": "tags", "value": i % 17 }
+  if k == 3 then return { "op": "remove", "path": "counters/likes", "value": 0 }
+  if k == 4 then return { "op": "set", "path": "meta/seen", "value": i }
+  return {
+    "op": "set",
+    "path": "counters/likes",
+    "value": i % 29
+  }
+
+val apply = (doc: AnyVal, p: Patch) =>
+  val parts = p["path"].split("/")
+  var at = doc
+  range(0, parts.length() - 1).for(i =>
+    if at[parts[i]] == null then at[parts[i]] = {}
+    at = at[parts[i]]
+  )
+  val last = parts[parts.length() - 1]
+  if p["op"] == "set" then
+    at[last] = p["value"]
+  else if p["op"] == "remove" then
+    at[last] = null
+  else
+    at[last].push(p["value"])
+
+val docs = range(0, 20000).map(document)
+range(0, 800000).for(i =>
+  apply(docs[(i % 20000 * 7919) % 20000], patch(i))
+)
+var size = 0
+docs.for(d => size = size + toJson(d).length())
+print("${size}")
+print(
+  "${docs[1234]["user"]["address"]["zip"]} ${docs[1234]["tags"].length()} ${docs[1234]["counters"]["visits"]}"
+)

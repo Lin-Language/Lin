@@ -1,0 +1,15 @@
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+
+type Row = { "bias": Int32, "scale": Int32, "shift": Int32 }
+
+val rows = range(0, 4000).map(i => { "bias": i % 17, "scale": 1 + i % 5, "shift": i % 11 })
+val out: Int32[] = range(0, 512).map(_ => 0)
+range(0, 60).for(_ =>
+  rows.for(r =>
+    range(0, 512).for(c => out[c] = (out[c] + c * r["scale"] + r["bias"] - r["shift"]) % 100003)
+  )
+)
+var sum = 0
+out.for(v => sum = (sum + v) % 1000000)
+print("sum ${sum}")

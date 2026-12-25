@@ -1,0 +1,20 @@
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+
+type Order = { "customer": Int32, "region": Int32, "amount": Int32 }
+type Customer = { "id": Int32, "region": Int32, "rate": Int32 }
+
+val orders = range(0, 12000).map(i => { "customer": (i * 7919) % 3000, "region": i % 8, "amount": 1 + i % 997 })
+val customers = range(0, 3000).map(i => { "id": i, "region": i % 8, "rate": 1 + i % 9 })
+var total: Int64 = 0
+var matched = 0
+range(0, 3).for(_ =>
+  orders.for(o =>
+    customers.for(c =>
+      if c["id"] == o["customer"] && c["region"] == o["region"] then
+        total = total + o["amount"] * c["rate"]
+        matched = matched + 1
+    )
+  )
+)
+print("total ${total} matched ${matched}")

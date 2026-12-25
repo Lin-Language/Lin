@@ -1,0 +1,81 @@
+import { print } from "std/io"
+import { range, for, while, map, reduce } from "std/iter"
+import { push, length, arrayAllocateFilled, reverse, slice } from "std/array"
+import { split, join, startsWith } from "std/string"
+
+val words = [
+  "alpha",
+  "beta",
+  "gamma",
+  "delta",
+  "epsilon",
+  "zeta",
+  "eta",
+  "theta"
+]
+
+val line = (i: Int32): String => "  ${words[i % 8]} = ${words[(i / 8) % 8]}(${i % 97}, ${i % 13});"
+
+val document = (seed: Int32, edit: Int32): String =>
+  val out: String[] = []
+  range(0, 1200).for(i =>
+    val k = seed + i
+    if edit > 0 && (k * 31) % 53 == 0 then out.push(line(k + edit * 1000))
+    if edit == 0 || (k * 17) % 41 != 0 then
+      out.push(if edit > 0 && (k * 13) % 37 == 0 then "${line(k)} // ${edit}" else line(k))
+  )
+  return out.join("\n")
+
+val diff = (a: String[], b: String[]): String[] =>
+  val n = a.length()
+  val m = b.length()
+  val width = m + 1
+  val table = arrayAllocateFilled((n + 1) * width, 0)
+  range(n - 1, -1, -1).for(i =>
+    range(m - 1, -1, -1).for(j =>
+      table[i * width + j] = if a[i] == b[j] then
+        table[(i + 1) * width + j + 1] + 1
+      else if table[(i + 1) * width + j] >= table[i * width + j + 1] then
+        table[(i + 1) * width + j]
+      else
+        table[i * width + j + 1]
+    )
+  )
+  val out: String[] = []
+  var i = 0
+  var j = 0
+  while(() =>
+    if i >= n && j >= m then return false
+    if i < n && j < m && a[i] == b[j] then
+      out.push("  ${a[i]}")
+      i = i + 1
+      j = j + 1
+    else if j >= m || i < n && table[(i + 1) * width + j] >= table[i * width + j + 1] then
+      out.push("- ${a[i]}")
+      i = i + 1
+    else
+      out.push("+ ${b[j]}")
+      j = j + 1
+    return true
+  )
+  return out
+
+var removed = 0
+var added = 0
+var kept = 0
+var size = 0
+range(0, 72).for(r =>
+  val before = document(r * 500, 0).split("\n")
+  val after = document(r * 500, r + 1).split("\n")
+  val result = diff(before, after)
+  result.for(l =>
+    if l.startsWith("- ") then
+      removed = removed + 1
+    else if l.startsWith("+ ") then
+      added = added + 1
+    else
+      kept = kept + 1
+  )
+  size = size + result.join("\n").length()
+)
+print("${removed} ${added} ${kept} ${size}")

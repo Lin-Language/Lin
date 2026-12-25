@@ -1,0 +1,70 @@
+import { print } from "std/io"
+import { range, for, map, reduce, take } from "std/iter"
+import { push, length, sort } from "std/array"
+import { split, join, toLower } from "std/string"
+import { entries, keys } from "std/object"
+
+type Posting = { "doc": Int32, "count": Int32 }
+type Hit = { "doc": Int32, "score": Int32 }
+type Index = { String: Posting[] }
+
+val word = (i: Int32): String => "w${((i % 4001) * (i % 4001) + 7 * i) % 4001}"
+
+val document = (d: Int32): String =>
+  range(0, 30).map(k => word(d * 13 + k * k + k)).join(" ")
+
+val build = (docs: String[]): Index =>
+  var index: Index = {}
+  docs.for((text, doc) =>
+    var counts: { String: Int32 } = {}
+    text
+      .split(" ")
+      .for(w =>
+        counts[w] = (counts[w] ?? 0) + 1
+      )
+    counts
+      .keys()
+      .for(w =>
+        val list = index[w] ?? []
+        list.push({ "doc": doc, "count": counts[w] ?? 0 })
+        index[w] = list
+      )
+  )
+  return index
+
+val search = (index: Index, total: Int32, query: String): Hit[] =>
+  var scores: { Int32: Int32 } = {}
+  query
+    .split(" ")
+    .for(w =>
+      val list = index[w] ?? []
+      if list.length() > 0 then
+        val rarity = total / list.length()
+        list.for(p =>
+          scores[p["doc"]] = (scores[p["doc"]] ?? 0) + p["count"] * rarity
+        )
+    )
+  return scores
+    .entries()
+    .map(e => { "doc": e[0], "score": e[1] })
+    .sort((a, b) =>
+      if a["score"] != b["score"] then
+        b["score"] - a["score"]
+      else
+        a["doc"] - b["doc"]
+    )
+    .take(5)
+
+val total = 12000
+val docs = range(0, total).map(document)
+val index = build(docs)
+var checksum = 0i64
+var found = 0
+range(0, 6000).for(q =>
+  val query = "${word(q)} ${word(q * 3 + 1)} ${word(q * 7 + 2)}"
+  search(index, total, query).for(h =>
+    checksum = (checksum * 31i64 + h["doc"] + h["score"]) % 1000000007i64
+    found = found + 1
+  )
+)
+print("${index.keys().length()} ${found} ${checksum}")

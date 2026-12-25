@@ -1,0 +1,57 @@
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { length, push, sort, slice } from "std/array"
+import { keys } from "std/object"
+import { toString, repeat, join } from "std/string"
+import { sha256 } from "std/crypto"
+import { toUInt8 } from "std/number"
+import { hexEncode, base64Encode, base64Decode } from "std/encoding"
+
+type Entry = { "hash": String, "size": Int32, "refs": String[] }
+
+val content = (i: Int32): UInt8[] =>
+  val seed = i % 7000
+  return range(0, 200 + seed % 300).map(j => toUInt8((seed * 31 + j * 7) % 256))
+
+val store: { String: Entry } = {}
+val blobs: { String: String } = {}
+var bytes = 0
+
+range(0, 240000).for(i =>
+  val data = content(i)
+  val hash = hexEncode(sha256(data))
+  val path = "files/${i % 97}/file-${i}.bin"
+  bytes = bytes + data.length()
+  val entry = store[hash]
+  if entry != null then
+    entry["refs"].push(path)
+  else
+    store[hash] = {
+      "hash": hash,
+      "size": data.length(),
+      "refs": [path]
+    }
+    blobs[hash] = base64Encode(data)
+)
+
+var stored = 0
+var checked = 0
+val hashes = store.keys().sort((a, b) => if a < b then -1 else if a > b then 1 else 0)
+hashes.for(h =>
+  val entry = store[h]
+  val blob = blobs[h]
+  if entry != null && blob != null then
+    stored = stored + entry["size"]
+    val data = base64Decode(blob)
+    if data is UInt8[] && hexEncode(sha256(data)) == h then
+      checked = checked + 1
+)
+print(
+  "files 240000 unique ${hashes.length()} bytes ${bytes} stored ${stored} verified ${checked}"
+)
+hashes
+  .slice(0, 3)
+  .for(h =>
+    val entry = store[h]
+    if entry != null then print("${h} ${entry["refs"].length()}")
+  )
