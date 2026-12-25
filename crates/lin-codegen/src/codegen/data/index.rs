@@ -1952,7 +1952,7 @@ impl<'ctx> Codegen<'ctx> {
                 } else if matches!(elem.as_ref(), Type::Bool) && matches!(val_ty, Type::Bool) {
                     self.bool_array_set(obj, idx, value);
                 } else {
-                    self.emit_array_set(obj, idx, value, val_ty);
+                    self.tagged_array_set(obj, idx, value, val_ty);
                 }
             }
             Type::FixedArray(_) => {

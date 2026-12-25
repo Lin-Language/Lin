@@ -725,6 +725,101 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// `arr[i] = value` on a list of tagged slots, for a string, a list or a boxed union value. Stored inline
+    /// where `lin_array_set` would do no more than that: a plain tagged list with no declared element shape,
+    /// neither immortal nor a read-only copy, and an index in bounds. Anything else goes to the runtime, which
+    /// faults or converts. As there, the slot takes the value's reference, and the one it held is released
+    /// once it no longer holds it.
+    pub(crate) fn tagged_array_set(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type) {
+        // `LinArray` header offsets, held to the runtime's layout by its own assertions.
+        const ELEM_TAG: u64 = 4;
+        const READ_ONLY: u64 = 7;
+        const DATA: u64 = 24;
+        const SHAPE: u64 = 48;
+        const SLOT_SIZE: u64 = 16;
+        const SLOT_PAYLOAD: u64 = 8;
+        let boxed = Self::is_union_type(val_ty);
+        let inline = if boxed { value.is_pointer_value() } else { matches!(val_ty, Type::Str | Type::StrLit(_) | Type::Array(_)) };
+        if !inline {
+            return self.emit_array_set(arr, idx, value, val_ty);
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let (i8_ty, i32_ty, i64_ty) = (self.context.i8_type(), self.context.i32_type(), self.context.i64_type());
+        let arr_ptr = arr.into_pointer_value();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let shape_bb = self.context.append_basic_block(llvm_fn, "tset_shape");
+        let store_bb = self.context.append_basic_block(llvm_fn, "tset_store");
+        let release_bb = self.context.append_basic_block(llvm_fn, "tset_release");
+        let slow_bb = self.context.append_basic_block(llvm_fn, "tset_slow");
+        let done_bb = self.context.append_basic_block(llvm_fn, "tset_done");
+        let at_byte = |cg: &mut Self, base: inkwell::values::PointerValue<'ctx>, at: u64| unsafe { cg.builder.gep(i8_ty, base, &[i64_ty.const_int(at, false)], "tset_p") };
+
+        let rc = self.builder.load(i32_ty, arr_ptr, "tset_rc").into_int_value();
+        let counted = self.builder.int_compare(IntPredicate::SGE, rc, i32_ty.const_zero(), "tset_counted");
+        let tag_p = at_byte(self, arr_ptr, ELEM_TAG);
+        let tag = self.builder.load(i8_ty, tag_p, "tset_etag");
+        self.tbaa_tag_hdr(tag);
+        let tagged = self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(0xFF, false), "tset_tagged");
+        let flag_p = at_byte(self, arr_ptr, READ_ONLY);
+        let flag = self.builder.load(i8_ty, flag_p, "tset_ro").into_int_value();
+        let writable = self.builder.int_compare(IntPredicate::EQ, flag, i8_ty.const_zero(), "tset_writable");
+        let len = self.array_len_inline(arr);
+        let inside = self.builder.int_compare(IntPredicate::ULT, idx, len, "tset_inside");
+        let a = self.builder.and(counted, tagged, "tset_a");
+        let b = self.builder.and(writable, inside, "tset_b");
+        let mut ok = self.builder.and(a, b, "tset_ok");
+        if boxed {
+            // A null box is the value `null`; the runtime writes it.
+            let held = self.builder.build_is_not_null(value.into_pointer_value(), "tset_held").unwrap();
+            ok = self.builder.and(ok, held, "tset_ok_held");
+        }
+        self.builder.conditional_branch(ok, shape_bb, slow_bb);
+
+        // The `SHAPE` word is the element shape only in a tagged list.
+        self.builder.position_at_end(shape_bb);
+        let shape_p = at_byte(self, arr_ptr, SHAPE);
+        let shape = self.builder.load(ptr_ty, shape_p, "tset_shape").into_pointer_value();
+        let shapeless = self.builder.build_is_null(shape, "tset_shapeless").unwrap();
+        self.builder.conditional_branch(shapeless, store_bb, slow_bb);
+
+        self.builder.position_at_end(store_bb);
+        let (new_tag, new_payload) = if boxed {
+            let cell = value.into_pointer_value();
+            let new_tag = self.builder.load(i64_ty, cell, "tset_new_tag").into_int_value();
+            let payload_p = at_byte(self, cell, SLOT_PAYLOAD);
+            (new_tag, self.builder.load(i64_ty, payload_p, "tset_new_payload").into_int_value())
+        } else {
+            (i64_ty.const_int(Self::type_tag(val_ty) as u64, false), self.tagged_payload_i64(&value, val_ty))
+        };
+        let data_p = at_byte(self, arr_ptr, DATA);
+        let data = self.builder.load(ptr_ty, data_p, "tset_data").into_pointer_value();
+        let at = self.builder.int_mul(idx, i64_ty.const_int(SLOT_SIZE, false), "tset_at");
+        let slot = unsafe { self.builder.gep(i8_ty, data, &[at], "tset_elem") };
+        let payload_p = at_byte(self, slot, SLOT_PAYLOAD);
+        let old_tag = self.builder.load(i64_ty, slot, "tset_old_tag").into_int_value();
+        let old_payload = self.builder.load(i64_ty, payload_p, "tset_old_payload").into_int_value();
+        self.builder.store(slot, new_tag);
+        self.builder.store(payload_p, new_payload);
+        // Every tag that owns a payload is `TAG_STR` or above.
+        let old_byte = self.builder.int_truncate(old_tag, i8_ty, "tset_old_byte");
+        let owns = self.builder.int_compare(IntPredicate::UGE, old_byte, i8_ty.const_int(lin_common::tags::TAG_STR as u64, false), "tset_owns");
+        self.builder.conditional_branch(owns, release_bb, done_bb);
+
+        self.builder.position_at_end(release_bb);
+        let old = self.entry_block_alloca(i64_ty.array_type(2), "tset_old");
+        self.builder.store(old, old_tag);
+        let old_payload_p = at_byte(self, old, SLOT_PAYLOAD);
+        self.builder.store(old_payload_p, old_payload);
+        let release = self.get_or_declare_fn("lin_tagged_release_payload", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+        self.builder.call(release, &[old.into()], "");
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(slow_bb);
+        self.emit_array_set(arr, idx, value, val_ty);
+        self.builder.unconditional_branch(done_bb);
+        self.builder.position_at_end(done_bb);
+    }
+
     /// Store `value` into an array slot: `lin_array_set(arr_ptr, idx_i64, tagged(value))`.
     /// `arr_ptr` must already be a RAW (unboxed) `LinArray*`.
     ///
