@@ -1087,6 +1087,8 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | A fused `flatMap` whose callback builds its list, under a fold | 10x slower (23 to 230 ms) | The fused engine allocates each inner list; the plain `flatMap` pushes literal elements. Written-out lists are now spliced. |
 | 64-byte function alignment for the runtime library (`-align-all-functions=6`, as generated code has) | Over 95 benchmarks a median -0.3% against a -0.7% control; `micro_string_literal_eq` 14–21% slower (controls within 4%); binaries about 10 KB larger | Runtime hot functions move 5–10% on where they land in a cache line (`lin_string_append`); aligning their starts only changes which program is unlucky. |
 | Setting a new string's ASCII state in `replaceAll`/`toUpper`, to save `length` its scan | Not built | The state is part of the cached hash word, so setting it at creation costs a full hash, more than the scan. |
+| Emitting object code from several threads (the LLVM module split into 8 parts) | Not built. Estimated wall time -19 to -22% on the `transfer-patterns`, `plan` and `raptor` port builds (5.46 to 4.35, 3.53 to 2.85, 3.46 to 2.71 s), 0.62 to 0.52 s on a 200-line program; 4 parts -14 to -19% | It saves only 0.7 to 1.1 s. The LLVM C API cannot split a module (a C++ shim or our own partitioning on every release platform), several objects change function order and visibility, so the layout and every benchmark would need proving again, and the part count would have to be fixed for builds to match across machines. The LLVM passes (45 to 48% of the build) stay on one thread unless inlining is lost. |
+| Reading a top-level literal `val` (`M = 1000003`) as the constant inside functions, not as a global | Not built: no time difference (`closures` 736 against 735 ms) | LLVM shrinks the global to "0 or the literal" and keeps a predicted zero check before each `%`. The literal written by hand removes it. |
 | Faster list growth (4x instead of 2x, or a capacity hint) | Not built. The class counter's `memcpy` is 14% of instructions but not time: 48 ms now, 47 with 4x, 49 with a hint (Rust 30). Only one very large list gains: 10M pushes 15 to 11 ms (4x) or 8 (hint), peak memory 119 to 72 or 47 MB | 10M pushes spread over lists of 1k or 100k do not change (18 to 19 ms, 10 ms). mimalloc's `realloc` never grew a buffer in place (every one of 80,000, 1,500, 22 and 48,000 growths moved, up to 64 MB), so each growth is a copy. If memory matters, use 4x only above a few MB. |
 | A closure that can release something holds itself while it runs, so a caller borrows a closure read from a field or list element instead of retaining it around the call | Not built: about 2% of time on `closures` (retain and release are 11 of the 34 instructions of a handler in `applyAll`; removing them by patching the binary took 700 to 688 ms) | An ownership change that every way of making a closure has to follow, or it is a use after free. |
 | Borrowing a record and the closures in its fields across calls of those closures (`rule["test"](i)` in a `reduce` over rules) | Not built: ceiling 1.4x (about 85M of 122M instructions; each element is retained once and each closure read out of a field once, about 32 of 59 instructions a rule). Deleting the pair by hand in `compare/closures` saves 3% of wall time (693 to 671 ms, median of 9) | The called closures are unknown, so proving that they write neither the list nor the record needs a whole-program effect summary over closures. |
@@ -1160,6 +1162,12 @@ RAPTOR, min of eight interleaved runs, ms, the same journeys from all three:
 | group queries | 426 | 490 | 736 |
 | range queries | 1220 | 1455 | 2016 |
 | total | 2685 | 4135 | 4129 |
+
+Re-measured on `f47281f86` (native CPU, median of 7, interleaved, one program at a time), ms, Lin against Rust: `closures`
+678 against 648, `optres` 677 against 655, `records` 1564 against 1597, `interp` 695 against 725. `closures` is noisy (a second
+run of 11 gave 735 against 649). Its extra instructions are all in the fold over the handler list (7.41G against 5.95G in
+total, AVX-512 off), and `optres`'s are the reference count of its shared error value (6.36G against 5.91G): both are rows
+of the measured-negative results.
 
 ### Input and output, Lin and Rust, 2026-12-24
 
