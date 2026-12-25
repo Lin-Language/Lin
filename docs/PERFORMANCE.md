@@ -1095,6 +1095,26 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | `#[inline]` on the runtime's `close_gap`, `removable`, `element_size_align` and `retain_tagged_payload` | No change in instruction counts | The optimiser already makes these choices for the release runtime. |
 | Shared constant nodes for sum variants whose one field is a Boolean, a literal union or a small integer | Not built. Over 531 `.lin` files, literals of never-written sums: 0 sites with a Boolean or literal field, 35 integer-field sites in 13 programs (mostly the interp benchmark and test fixtures) | A table for -128..1023 is about 36–55 KB per variant. A miss costing about 3 instructions against about 65 to allocate and free a node is an estimate from reading, not measured. Variants with no field already share one node. |
 
+### Small string maps: the layout (2026-12-25)
+
+A `{ String: String }` map of 1 to 6 entries takes 264 bytes in four blocks (header 64, order list 64, control bytes 8, slots 128). Making, filling and freeing one of 3 entries takes 961 instructions, of which about 206 are the allocator; the rest is hashing, probing, order keeping, reference counts and the release walk. With one, three and eight entries: fill and free 693, 961, 2304; reading every entry 101, 263, 668; copy by merging and free 822, 1320, 3238; `==` 551, 883, 1769.
+
+Layouts tried as standalone prototypes, instructions for one, three and eight entries (bytes as the allocator rounds them):
+
+| Layout | Make, fill, free | Read every entry | Miss | Bytes |
+|---|---|---|---|---|
+| As built (four blocks, 8 slots at least) | 512, 594, 858 | 71, 171, 421 | 39, 54, 39 | 264, 264, 464 |
+| One block | 329, 411, 675 | as built | as built | 320, 320, 512 |
+| Table sized to the entry count | 467, 564, 858 | as built | 54, 68, 39 | 120, 168, 464 |
+| Sized, one block | 287, 381, 675 | as built | as built | 128, 192, 512 |
+| No hash table or control bytes, keys compared in turn | 224, 397, 1092 | 79, 210, 625 | 86, 116, 191 | 192 (8 slots) |
+
+Rejected:
+
+- **No hash table.** At three entries it fills no faster than one block, and it loses every read: with keys that are equal but other string objects, reading every entry takes 128, 402, 1437 against 104, 270, 685.
+- **Exact sizing with the runtime as it is.** The empty literal `{}` passes a size hint of 1, so maps start at two slots and grow: 9% more instructions on a program that builds maps key by key. Keeping 8 slots for a hint below 2 gives 0.9% fewer and takes a two-key literal from 264 to 168 bytes.
+- **Fewer blocks.** Not built. On a program that decodes 20,000 rows of JSON into maps each round, removing two of the four allocations and frees would save at most about 3% of instructions, under the 10% set for trying it.
+
 ### Everyday operations against Rust (2026-12-24)
 
 Instructions a round, Lin over Rust, on small programs doing the same work (`Rc` where Lin shares, `String` where Lin copies), master `45729fdb4`. Counts, not times.
