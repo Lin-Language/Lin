@@ -488,6 +488,7 @@ pub(crate) fn nested_array(from: &Type, to: &Type) -> Option<ConvKind> {
     if let (Type::Array(inner_to), Type::Array(inner_from)) = (to, from) {
         if contains_sealed(inner_to)
             && inner_from.as_ref() != inner_to.as_ref()
+            && !inner_from.layout_eq(inner_to)
             && !Type::nested_sum_array_passthrough(inner_from, inner_to)
         {
             return Some(ConvKind::NestedArrayReproject);

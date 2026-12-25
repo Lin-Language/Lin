@@ -1432,6 +1432,12 @@ impl Type {
             _ if self != other && self.is_boxed_record_union() && self.is_same_type(other) => {
                 true
             }
+            // An alias of a union holds what the union written out holds.
+            (Type::Named(n), written @ Type::Union(_)) | (written @ Type::Union(_), Type::Named(n))
+                if Type::alias_body(n).is_some_and(|body| matches!(body, Type::Union(_)) && body.layout_eq(written)) =>
+            {
+                true
+            }
             (Type::Named(n), Type::Object { name: Some(m), fields, .. })
             | (Type::Object { name: Some(m), fields, .. }, Type::Named(n))
                 if n == m && Type::is_declared_layout(m, fields) => true,
