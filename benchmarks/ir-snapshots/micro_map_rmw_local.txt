@@ -1,4 +1,4 @@
 countBuckets: lin_map_alloc=1 lin_map_get_int_into=2 lin_map_release=1 lin_map_set_int=1 lin_map_upsert_slot_int=1
 countKeys: lin_array_get=1 lin_map_get_into=1 lin_map_set=2 lin_map_upsert_slot=1 lin_panic=1 lin_string_release=2
-main: lin_args_init=1 lin_array_alloc=1 lin_array_release=1 lin_box_str=2 lin_closure_release=3 lin_global_root=2 lin_int_format=2 lin_map_alloc=1 lin_map_get_into=1 lin_map_release=1 lin_string_build_n=1 lin_string_release=5 lin_tagged_free_box=2
+main: lin_args_init=1 lin_array_alloc=1 lin_array_release=1 lin_box_str=2 lin_closure_release=3 lin_global_root=2 lin_int_format=2 lin_map_alloc=1 lin_map_get_into=1 lin_map_release=1 lin_string_alloc_parts=1 lin_string_release=5 lin_tagged_free_box=2
 push$String: lin_array_push=1
