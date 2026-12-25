@@ -3397,7 +3397,7 @@ impl Checker {
                 matches!(self.resolve_named_body(m).as_ref().unwrap_or(m), Type::Object { .. })
             });
             let (then_ty, proves) = if record { (None, vec![(matched, true)]) } else { (Some(matched), Vec::new()) };
-            return Some(NarrowTest { place, then_ty, else_ty: None, same_record: None, proves });
+            return Some(NarrowTest { place, then_ty, else_ty: None, same_record: None, proves, unsure: [false; 2] });
         };
         // The matched branch narrows the place to the matched member alone; the other branch to
         // the complement.
