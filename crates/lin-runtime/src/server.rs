@@ -1,10 +1,10 @@
 use crate::map::{lin_map_alloc, map_store, map_value_bytes, LinMap};
 use crate::tagged::{TaggedVal, TAG_STR, TAG_MAP, TAG_INT32, alloc_tagged};
 use crate::fs::{borrow_lin_str, make_string, make_error_tagged};
+use crate::http_request::ParsedRequest;
+use crate::http_serve::{Limits, Response};
 use crate::string::{LinString, lin_string_release};
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::net::TcpListener;
 
 /// Whether `path` has as many `/`-separated segments as `pattern`, each equal to its own or standing
 /// for a `:param`.
@@ -49,119 +49,13 @@ pub unsafe extern "C-unwind" fn lin_server_path_match(
 // ---------------------------------------------------------------------------
 // HTTP/1.1 server (`serve`, spec §25.5)
 //
-// A minimal, dependency-free HTTP/1.1 server. `lin_serve` binds a TCP listener,
-// then serves connections SEQUENTIALLY (one request at a time): read + parse the
-// request, build an HttpRequest object, invoke the Lin handler closure, read the
-// returned HttpResponse object, and write it back on the wire.
-//
-// The handler closure is invoked through the same raw fn/env ABI the async/worker
-// runtime uses (`extern "C-unwind"`, env-or-no-env), inside a fault-isolation
-// boundary so a faulting handler yields a 500 rather than killing the server. The
-// handler `env_ptr` lives for the whole server (single serving thread, sequential)
-// and is NOT deep-copied or freed between requests — unlike async's per-spawn env.
+// `lin_serve` binds a TCP listener and hands it to the connection loop (`http_serve`), which calls
+// back once per whole request. The handler closure is invoked through the same raw fn/env ABI the
+// async/worker runtime uses (`extern "C-unwind"`, env-or-no-env), inside a fault-isolation
+// boundary so a faulting handler yields a 500 rather than killing the server. The handler
+// `env_ptr` lives for the whole server and is NOT deep-copied or freed between requests — unlike
+// async's per-spawn env.
 // ---------------------------------------------------------------------------
-
-/// A parsed HTTP request line + headers + body.
-pub(crate) struct ParsedRequest {
-    pub method: String,
-    pub path: String,
-    pub query: String,
-    pub headers: Vec<(String, String)>,
-    pub body: String,
-}
-
-/// Parse a raw HTTP request (request line + headers + optional body) from `buf`.
-/// `header_end` is the index of the `\r\n\r\n` that terminates the header block;
-/// bytes after it are the body. Returns `None` on a malformed request line.
-pub(crate) fn parse_http_request(buf: &[u8], header_end: usize) -> Option<ParsedRequest> {
-    let head = std::str::from_utf8(&buf[..header_end]).ok()?;
-    let mut lines = head.split("\r\n");
-
-    // Request line: METHOD SP target SP HTTP/1.1
-    let request_line = lines.next()?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let target = parts.next()?.to_string();
-    // HTTP version is parts.next(); ignored.
-
-    let (path, query) = match target.split_once('?') {
-        Some((p, q)) => (p.to_string(), q.to_string()),
-        None => (target, String::new()),
-    };
-
-    let mut headers: Vec<(String, String)> = Vec::new();
-    for line in lines {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, value)) = line.split_once(':') {
-            headers.push((name.trim().to_string(), value.trim().to_string()));
-        }
-    }
-
-    // Body: whatever was read past the header terminator (the caller has already
-    // ensured Content-Length bytes are present).
-    let body_start = header_end + 4; // skip the "\r\n\r\n"
-    let body = if body_start <= buf.len() {
-        String::from_utf8_lossy(&buf[body_start..]).into_owned()
-    } else {
-        String::new()
-    };
-
-    Some(ParsedRequest { method, path, query, headers, body })
-}
-
-/// Locate the end of the header block (index of the start of `\r\n\r\n`) within `buf`.
-fn find_header_end(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-/// Read a full HTTP request from `stream`: the header block, then the body per
-/// `Content-Length`. Returns the raw bytes and the header-block end index, or
-/// `None` on EOF/timeout/error before a complete header block arrived.
-fn read_request(stream: &mut TcpStream) -> Option<(Vec<u8>, usize)> {
-    let mut buf: Vec<u8> = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 4096];
-
-    // Phase 1: read until we have the full header block.
-    let mut searched = 0;
-    let header_end = loop {
-        if let Some(pos) = find_header_end(&buf[searched..]) {
-            break searched + pos;
-        }
-        searched = buf.len().saturating_sub(3);
-        match stream.read(&mut chunk) {
-            Ok(0) => return None, // peer closed before headers completed
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => return None,
-        }
-        if buf.len() > 1024 * 1024 {
-            return None; // header block too large; bail
-        }
-    };
-
-    // Phase 2: read the body if Content-Length says so.
-    let content_length = {
-        let head = std::str::from_utf8(&buf[..header_end]).unwrap_or("");
-        head.split("\r\n")
-            .filter_map(|l| l.split_once(':'))
-            .find(|(n, _)| n.trim().eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
-            .unwrap_or(0)
-    };
-
-    let body_start = header_end + 4;
-    let want_total = body_start + content_length;
-    while buf.len() < want_total {
-        match stream.read(&mut chunk) {
-            Ok(0) => break, // peer closed early; serve what we have
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(_) => break,
-        }
-    }
-
-    Some((buf, header_end))
-}
 
 /// Build an HttpRequest map `{ method, path, query, headers, body }` as an owned
 /// `TaggedVal*(Map)`. Mirrors the `{ status, headers, body }` construction in `http.rs`.
@@ -261,18 +155,18 @@ pub(crate) unsafe fn response_to_map(tv: *const TaggedVal) -> Option<(*const Lin
     }
 }
 
-/// Serialize a Lin HttpResponse object (a `TaggedVal*(TAG_MAP or TAG_RECORD)`) into an HTTP/1.1
-/// wire response. Reads `status` (Int32, default 200), `headers` (TAG_MAP), and
-/// `body` (Str). An error-shaped object (`{ "type": "error", ... }`) or a
-/// missing/ill-typed value yields a 500.
-unsafe fn serialize_response(resp: *const u8) -> Vec<u8> {
+/// Read a Lin HttpResponse object (a `TaggedVal*(TAG_MAP or TAG_RECORD)`): `status` (Int32,
+/// default 200), `headers` (a map) and `body` (Str). An error-shaped object (`{ "type": "error",
+/// ... }`), a missing or ill-typed value, or a header that cannot be written yields a 500.
+unsafe fn read_response(resp: *const u8) -> Response {
+    let failed = || Response::plain(500, "Internal Server Error");
     if resp.is_null() {
-        return wire_response(500, &[], "Internal Server Error");
+        return failed();
     }
     let tv = resp as *const TaggedVal;
     let (map, map_owned) = match response_to_map(tv) {
         Some(pair) => pair,
-        None => return wire_response(500, &[], "Internal Server Error"),
+        None => return failed(),
     };
 
     // Error-shaped result → 500.
@@ -280,7 +174,7 @@ unsafe fn serialize_response(resp: *const u8) -> Vec<u8> {
         if t == "error" {
             let msg = map_get_string(map, "message").unwrap_or_else(|| "error".to_string());
             if map_owned { crate::map::lin_map_release(map as *mut LinMap); }
-            return wire_response(500, &[], &msg);
+            return Response::plain(500, &msg);
         }
     }
 
@@ -325,48 +219,16 @@ unsafe fn serialize_response(resp: *const u8) -> Vec<u8> {
     }
 
     if map_owned { crate::map::lin_map_release(map as *mut LinMap); }
-    wire_response(status, &headers, &body)
+    if !(200..=999).contains(&status) || !headers.iter().all(|(name, value)| sendable_header(name, value)) {
+        return failed();
+    }
+    Response { status, headers, body, close: false }
 }
 
-/// Format an HTTP/1.1 response. Always sets Content-Length; adds Connection: close
-/// so the sequential server can close the socket after each response.
-fn wire_response(status: i32, headers: &[(String, String)], body: &str) -> Vec<u8> {
-    let reason = reason_phrase(status);
-    let mut out = format!("HTTP/1.1 {} {}\r\n", status, reason);
-    let mut saw_content_length = false;
-    for (name, value) in headers {
-        if name.eq_ignore_ascii_case("content-length") {
-            saw_content_length = true;
-        }
-        out.push_str(&format!("{}: {}\r\n", name, value));
-    }
-    if !saw_content_length {
-        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    out.push_str("Connection: close\r\n");
-    out.push_str("\r\n");
-    let mut bytes = out.into_bytes();
-    bytes.extend_from_slice(body.as_bytes());
-    bytes
-}
-
-fn reason_phrase(status: i32) -> &'static str {
-    match status {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        301 => "Moved Permanently",
-        302 => "Found",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        500 => "Internal Server Error",
-        503 => "Service Unavailable",
-        _ => "OK",
-    }
+/// Whether a response header can be written as one line: a line break in either part would add
+/// header lines, or end the headers and start a body.
+fn sendable_header(name: &str, value: &str) -> bool {
+    crate::http::is_http_token(name) && !value.bytes().any(|b| matches!(b, b'\r' | b'\n' | 0))
 }
 
 /// Invoke a serve handler closure `(env?, req) -> resp` by raw fn/env pointers.
@@ -384,9 +246,9 @@ unsafe fn call_serve_handler(fn_ptr: *mut u8, env_ptr: *mut u8, has_env: u8, req
     }
 }
 
-/// Start an HTTP/1.1 server on `port` and serve requests sequentially, calling
-/// `handler` for each. `handler_*` is the Lin handler closure `(HttpRequest) -> HttpResponse`.
-/// Blocks forever; returns only on bind failure (as an `Error` object).
+/// Start an HTTP/1.1 server on `port` and call `handler` for each request, one at a time, on this
+/// thread. `handler_*` is the Lin handler closure `(HttpRequest) -> HttpResponse`. Blocks forever;
+/// returns only on bind failure (as an `Error` object).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_serve(
     handler_fn: *mut u8,
@@ -401,98 +263,27 @@ pub unsafe extern "C-unwind" fn lin_serve(
         Err(e) => return make_error_tagged(&format!("failed to bind port {}: {}", port, e)),
     };
 
-    for incoming in listener.incoming() {
-        let mut stream = match incoming {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
-        // A slow/half-open client must not wedge the sequential loop forever.
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-
-        let parsed = match read_request(&mut stream) {
-            Some((buf, header_end)) => parse_http_request(&buf, header_end),
-            None => None,
-        };
-
-        let wire = match parsed {
-            Some(req) => {
-                // The handler borrows the request object and returns an owned result, the same
-                // convention as a worker's message handler.
-                let req_obj = build_request_object(&req);
-                let outcome = crate::fault::with_async_boundary(|| {
-                    call_serve_handler(handler_fn, handler_env, has_env, req_obj)
-                });
-                match outcome {
-                    Ok(resp) => {
-                        let wire = serialize_response(resp);
-                        crate::async_rt::release_handler_temps(req_obj, resp);
-                        wire
-                    }
-                    Err(_) => {
-                        crate::async_rt::release_handler_temps(req_obj, std::ptr::null_mut());
-                        wire_response(500, &[], "Internal Server Error")
-                    }
-                }
+    crate::http_serve::serve_connections(listener, Limits::standard(), |req| {
+        // The handler borrows the request object and returns an owned result, the same
+        // convention as a worker's message handler.
+        let req_obj = build_request_object(req);
+        let outcome = crate::fault::with_async_boundary(|| {
+            call_serve_handler(handler_fn, handler_env, has_env, req_obj)
+        });
+        match outcome {
+            Ok(resp) => {
+                let response = read_response(resp);
+                crate::async_rt::release_handler_temps(req_obj, resp);
+                response
             }
-            None => wire_response(400, &[], "Bad Request"),
-        };
-
-        let _ = stream.write_all(&wire);
-        let _ = stream.flush();
-        // Connection: close — drop the stream to close the socket.
-    }
+            Err(_) => {
+                crate::async_rt::release_handler_temps(req_obj, std::ptr::null_mut());
+                Response { close: true, ..Response::plain(500, "Internal Server Error") }
+            }
+        }
+    });
 
     std::ptr::null_mut()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn parse(raw: &[u8]) -> Option<ParsedRequest> {
-        let header_end = find_header_end(raw)?;
-        parse_http_request(raw, header_end)
-    }
-
-    #[test]
-    fn parses_simple_get() {
-        let r = parse(b"GET /hello HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
-        assert_eq!(r.method, "GET");
-        assert_eq!(r.path, "/hello");
-        assert_eq!(r.query, "");
-        assert!(r.headers.iter().any(|(n, v)| n == "Host" && v == "x"));
-        assert_eq!(r.body, "");
-    }
-
-    #[test]
-    fn parses_path_and_query() {
-        let r = parse(b"GET /users/1?verbose=true HTTP/1.1\r\n\r\n").unwrap();
-        assert_eq!(r.path, "/users/1");
-        assert_eq!(r.query, "verbose=true");
-    }
-
-    #[test]
-    fn parses_body() {
-        let raw = b"POST /api HTTP/1.1\r\nContent-Length: 5\r\n\r\nhello";
-        let r = parse(raw).unwrap();
-        assert_eq!(r.method, "POST");
-        assert_eq!(r.body, "hello");
-    }
-
-    #[test]
-    fn malformed_request_line_is_none() {
-        // Empty request line yields no method/target.
-        assert!(parse(b"\r\n\r\n").is_none());
-    }
-
-    #[test]
-    fn wire_response_has_content_length() {
-        let bytes = wire_response(200, &[], "ok");
-        let s = String::from_utf8(bytes).unwrap();
-        assert!(s.starts_with("HTTP/1.1 200 OK\r\n"));
-        assert!(s.contains("Content-Length: 2\r\n"));
-        assert!(s.ends_with("\r\nok"));
-    }
 }
 
 #[cfg(test)]

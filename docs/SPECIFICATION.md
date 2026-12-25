@@ -3450,7 +3450,7 @@ Server support lives in `std/http` alongside the client. The serving loop itself
 lin_serve: (handler: (HttpRequest) => HttpResponse, port: Int32) => Null
 ```
 
-`lin_serve` binds a TCP listener on `port`, then serves connections **sequentially** (one request at a time): it parses each incoming HTTP/1.1 request into an `HttpRequest`, invokes `handler`, and writes the returned `HttpResponse` back on the wire. It blocks indefinitely (it only returns — as an `Error`-shaped value — if the port cannot be bound). The handler runs inside a fault-isolation boundary: a faulting handler yields a `500` response and the server keeps serving.
+`lin_serve` binds a TCP listener on `port`, then serves requests **sequentially** (one request at a time, from any number of open connections, which it reads and writes together): it parses each incoming HTTP/1.1 request into an `HttpRequest`, invokes `handler`, and writes the returned `HttpResponse` back on the wire. It blocks indefinitely (it only returns — as an `Error`-shaped value — if the port cannot be bound). The handler runs inside a fault-isolation boundary: a faulting handler yields a `500` response and the server keeps serving.
 
 The handler argument comes **first** so the dot-call form reads naturally: `router.serve(3000)` desugars (first-argument application, §16.1) to `serve(router, 3000)`. Both forms are equivalent.
 

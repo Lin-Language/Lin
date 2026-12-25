@@ -101,7 +101,7 @@ unsafe fn make_error_object(msg: &str) -> *mut u8 {
 
 /// True for an RFC 9110 `token` (one or more `tchar`s): the grammar of both header field names
 /// and request methods.
-fn is_http_token(s: &str) -> bool {
+pub(crate) fn is_http_token(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
 }
 
