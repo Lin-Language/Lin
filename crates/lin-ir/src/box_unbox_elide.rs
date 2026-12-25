@@ -149,8 +149,9 @@ fn uses_of(instr: &Instruction, t: Temp) -> usize {
         Instruction::FieldGet { object, .. } => usize::from(*object == t),
         Instruction::FieldSet { object, value, .. } => usize::from(*object == t) + usize::from(*value == t),
         Instruction::PrefetchElem { array, index, .. } => usize::from(*array == t) + usize::from(*index == t),
-        Instruction::SealedArrayFieldGet { array, index, .. } => {
-            usize::from(*array == t) + usize::from(*index == t)
+        Instruction::SealedElemBase { array, index, .. } => usize::from(*array == t) + usize::from(*index == t),
+        Instruction::SealedArrayFieldGet { array, index, base, .. } => {
+            usize::from(*array == t) + usize::from(*index == t) + usize::from(*base == Some(t))
         }
         Instruction::BoxedArrayFieldGet { array, index, .. } => {
             usize::from(*array == t) + usize::from(*index == t)
@@ -340,7 +341,8 @@ fn all_uses(instr: &Instruction) -> Vec<Temp> {
         }
         Instruction::FieldGet { object, .. } => uses.push(*object),
         Instruction::FieldSet { object, value, .. } => { uses.push(*object); uses.push(*value); }
-        Instruction::PrefetchElem { array, index, .. } | Instruction::SealedArrayFieldGet { array, index, .. } => { uses.push(*array); uses.push(*index); }
+        Instruction::PrefetchElem { array, index, .. } | Instruction::SealedElemBase { array, index, .. } => { uses.push(*array); uses.push(*index); }
+        Instruction::SealedArrayFieldGet { array, index, base, .. } => { uses.push(*array); uses.push(*index); uses.extend(*base); }
         Instruction::BoxedArrayFieldGet { array, index, .. } => { uses.push(*array); uses.push(*index); }
         Instruction::EnvCapture { env, .. } => uses.push(*env),
         Instruction::ArrayLenCheck { val, .. } => uses.push(*val),
