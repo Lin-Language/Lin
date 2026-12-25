@@ -17454,3 +17454,196 @@ g()
         assert_eq!(got, want);
     }
 }
+
+
+const FIELD_THROUGH_NULLABLE: &str = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+
+type Address = { "city": String | Null, "tag": Int32 | String }
+type Profile = { "address": Address | Null }
+
+val make = (n: Int32): Profile => { "address": { "city": "city${n}", "tag": "tag${n}" } }
+
+val def = (p: Profile): String =>
+  val city = p["address"]["city"] ?? "none"
+  return "${city}:${p["address"]["city"]}:${p["address"]["tag"]}"
+
+val same = (p: Profile): Boolean => (p["address"]["city"] ?? "none") == "city1"
+
+val kind = (p: Profile): Int32 =>
+  val t = p["address"]["tag"]
+  match t
+    is String => return 1
+    is Int32 => return 2
+    else => return 3
+
+val change = (a: Address | Null): Null =>
+  if a != null then
+    a["city"] = "changed${1 + 1}"
+    a["tag"] = 7
+  return null
+
+val written = (p: Profile): String =>
+  val city = p["address"]["city"] ?? "none"
+  val c = p["address"]["city"]
+  val t = p["address"]["tag"]
+  change(p["address"])
+  return "${city} ${c} ${t} ${p["address"]["city"]}"
+
+val between = (p: Profile): String =>
+  val c = p["address"]["city"]
+  val a = p["address"]
+  if a != null then a["city"] = "other${2}"
+  return "${c ?? "none"}"
+
+val dropped = (p: Profile): String =>
+  var q = p
+  val c = q["address"]["city"]
+  q = make(9)
+  return "${c} ${q["address"]["city"]}"
+
+val kept: String[] = []
+val keep = (p: Profile): Null =>
+  val city = p["address"]["city"] ?? "none"
+  kept.push(city)
+  return null
+
+val gives = (p: Profile): String => p["address"]["city"] ?? "none"
+
+range(0, 3).for(i =>
+  val p = make(i)
+  val empty: Profile = { "address": null }
+  keep(p)
+  print("${def(p)} ${def(empty)} ${same(p)} ${kind(p)} ${kind(empty)} ${gives(p)}")
+  print("${between(make(i))} ${dropped(make(i))} ${written(p)}")
+)
+print("${kept}")
+"#;
+
+// A union field read through a nullable record is a view of the record's slot while only read, and
+// has its own box wherever the slot may be written before the last use.
+#[test]
+fn test_union_field_through_a_nullable_record() {
+    let want: Vec<String> = (0..3)
+        .flat_map(|i| {
+            [
+                format!("city{i}:city{i}:tag{i} none:null:null {} 1 3 city{i}", i == 1),
+                format!("city{i} city{i} city9 city{i} city{i} tag{i} changed2"),
+            ]
+        })
+        .chain([r#"["city0", "city1", "city2"]"#.to_string()])
+        .collect();
+    assert_eq!(run_rc_exact(FIELD_THROUGH_NULLABLE), want);
+    if let Some(got) = run_asan_case(FIELD_THROUGH_NULLABLE, true, true) {
+        assert_eq!(got, want);
+    }
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_clone_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_clone_{}", id));
+    std::fs::write(&src, FIELD_THROUGH_NULLABLE).unwrap();
+    for name in ["def", "same", "kind"] {
+        let out = lin_cmd()
+            .env("LIN_DUMP_FINAL_IR", name)
+            .env("LIN_BUILD_CACHE", "0")
+            .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(ir.contains("FieldGet {"), "no field read in {name}: {ir}");
+        assert!(!ir.contains("CloneBox {"), "{name} copies a field it only reads:\n{ir}");
+    }
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+}
+
+
+/// A field read through a chain of nullable records, handed straight to every kind of reader.
+#[test]
+fn test_a_field_read_through_a_chain_reaches_every_reader() {
+    // (field, its value at depth `n`, what printing that value gives)
+    let fields = |n: usize| {
+        [
+            ("s", format!("\"s{n}\""), format!("s{n}")),
+            ("i", format!("{n}"), format!("{n}")),
+            ("b", "true".to_string(), "true".to_string()),
+            ("l", format!("[\"l{n}\"]"), format!("[\"l{n}\"]")),
+            ("r", format!("{{ \"k\": \"k{n}\" }}"), format!("{{\"k\": \"k{n}\"}}")),
+            ("z", "null".to_string(), "null".to_string()),
+        ]
+    };
+    let record = |n: usize, inner: Option<String>| {
+        let mut out: Vec<String> = fields(n).iter().map(|(f, v, _)| format!("\"{f}\": {v}")).collect();
+        out.extend(inner.map(|i| format!("\"in\": {i}")));
+        format!("{{ {} }}", out.join(", "))
+    };
+    let value = record(1, Some(record(2, Some(record(3, None)))));
+    let mut readers = String::new();
+    let mut names = Vec::new();
+    let mut want = Vec::new();
+    for (depth, path) in [(1, "p"), (2, "p[\"in\"]"), (3, "p[\"in\"][\"in\"]")] {
+        for (field, literal, printed) in fields(depth) {
+            let x = format!("{path}[\"{field}\"]");
+            let quoted = if field == "s" { format!("\"{printed}\"") } else { printed.clone() };
+            let listed = format!("[{quoted}]");
+            let null = printed == "null";
+            let mut cases = vec![
+                (format!("print(\"${{{x}}}\")"), printed.clone()),
+                (format!("print(\"a ${{{x}}} b\")"), format!("a {printed} b")),
+                (format!("print({x} == {literal})"), "true".to_string()),
+                (format!("print(show({x}))"), format!("<{printed}>")),
+                (format!("print(match {x}\n    is Null => \"none\"\n    else => \"some\")"), if null { "none" } else { "some" }.to_string()),
+                (format!("print([{x}])"), listed),
+                (format!("print({x})"), printed.clone()),
+                (format!("print(toString({x}))"), printed.clone()),
+                (format!("print(toJson({x}))"), if field == "s" { quoted.clone() } else if field == "r" { format!("{{\"k\":\"k{depth}\"}}") } else { printed.clone() }),
+            ];
+            if field == "s" {
+                cases.push((format!("print(length({x} ?? \"\"))"), "2".to_string()));
+                cases.push((format!("val d: {{ String: Int32 }} = {{ \"s{depth}\": 7 }}\n  print(\"${{d[{x} ?? \"\"]}}\")"), "7".to_string()));
+            }
+            if field == "l" {
+                cases.push((format!("print(length({x} ?? []))"), "1".to_string()));
+            }
+            for (body, expected) in cases {
+                let name = format!("read{}", names.len());
+                readers.push_str(&format!("val {name} = (p: Top | Error): Null =>\n  {body}\n\n"));
+                names.push(name);
+                want.push(expected);
+            }
+        }
+    }
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ length }} from "std/array"
+import {{ fromJson, toJson }} from "std/json"
+
+type Leaf = {{ "k": String }}
+type Low = {{ "s": String, "i": Int32, "b": Boolean, "l": String[], "r": Leaf, "z": String | Null }}
+type Mid = Low & {{ "in": Low }}
+type Top = Low & {{ "in": Mid }}
+val show = <T>(v: T): String => "<${{v}}>"
+
+{readers}val literal: Top = {value}
+val raw: AnyVal = {value}
+val decoded = Top.fromJson(raw)
+{calls}if raw is Top then
+{narrowed}"#,
+        calls = ["literal", "decoded"].iter().flat_map(|v| names.iter().map(move |n| format!("{n}({v})\n"))).collect::<String>(),
+        narrowed = names.iter().map(|n| format!("  {n}(raw)\n")).collect::<String>(),
+    );
+    let want: Vec<String> = want.iter().chain(&want).chain(&want).cloned().collect();
+    let check = |got: Vec<String>| {
+        assert_eq!(got.len(), want.len());
+        for (i, (got, want)) in got.iter().zip(&want).enumerate() {
+            assert_eq!(got, want, "line {i}");
+        }
+    };
+    check(run_rc_exact(&src));
+    if let Some(got) = run_asan_case(&src, true, true) {
+        check(got);
+    }
+}
