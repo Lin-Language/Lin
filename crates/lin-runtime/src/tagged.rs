@@ -2031,40 +2031,51 @@ pub unsafe extern "C" fn lin_value_field_is_str(
 ) -> u8 {
     if tagged.is_null() || key.is_null() || lit.is_null() { return 0; }
     let lit_bytes = std::slice::from_raw_parts((*lit).data.as_ptr(), (*lit).len as usize);
-    let owned_is_lit = |boxed: *mut u8| -> u8 {
-        if boxed.is_null() { return 0; }
+    field_str_is(tagged, key, |text| text == lit_bytes) as u8
+}
+
+/// Whether `tagged` is an object holding a String at `key`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_value_field_is_string(tagged: *const u8, key: *const crate::string::LinString) -> u8 {
+    if tagged.is_null() || key.is_null() { return 0; }
+    field_str_is(tagged, key, |_| true) as u8
+}
+
+unsafe fn field_str_is(tagged: *const u8, key: *const crate::string::LinString, accept: impl Fn(&[u8]) -> bool) -> bool {
+    let owned_is_lit = |boxed: *mut u8| -> bool {
+        if boxed.is_null() { return false; }
         let tv = boxed as *const TaggedVal;
         let hit = (*tv).tag == TAG_STR && {
             let s = (*tv).payload as *const crate::string::LinString;
-            !s.is_null() && std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize) == lit_bytes
+            !s.is_null() && accept(std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize))
         };
         lin_tagged_release(boxed);
-        hit as u8
+        hit
     };
     let tv = tagged as *const TaggedVal;
     match (*tv).tag {
         TAG_MAP => {
             let map = (*tv).payload as *const crate::map::LinMap;
-            let Some(v) = crate::map::map_value(map, key).filter(|v| v.tag == TAG_STR) else { return 0 };
+            let Some(v) = crate::map::map_value(map, key).filter(|v| v.tag == TAG_STR) else { return false };
             let s = v.payload as *const crate::string::LinString;
-            (!s.is_null() && std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize) == lit_bytes) as u8
+            !s.is_null() && accept(std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize))
         }
         TAG_RECORD => {
             let sealed = (*tv).payload as *const u8;
-            if sealed.is_null() { return 0; }
+            if sealed.is_null() { return false; }
             let named_desc = *((sealed.add(16)) as *const *const u8);
             let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
             match crate::sealed::record_find_field(named_desc, key_bytes) {
                 Some((offset, nkind, _)) if nkind == lin_common::tags::NKIND_STRING => {
                     let s = *(sealed.add(offset as usize) as *const *const crate::string::LinString);
-                    (!s.is_null() && std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize) == lit_bytes) as u8
+                    !s.is_null() && accept(std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize))
                 }
                 Some(_) => owned_is_lit(crate::sealed::record_get_field_bytes(sealed, key_bytes)),
-                None => 0,
+                None => false,
             }
         }
         TAG_SUMNODE => owned_is_lit(crate::sumnode::lin_sumnode_get_field((*tv).payload as *mut u8, key)),
-        _ => 0,
+        _ => false,
     }
 }
 

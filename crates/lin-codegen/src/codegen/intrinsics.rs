@@ -1957,6 +1957,7 @@ impl<'ctx> Codegen<'ctx> {
                     lir::JsonSource::Value => None,
                     lir::JsonSource::File => Some("lin_read_json_typed"),
                     lir::JsonSource::Text => Some("lin_parse_json_typed"),
+                    lir::JsonSource::Held => Some("lin_json_held_decode"),
                 };
                 if let Some(parser) = parser {
                     let read_fn = self.get_or_declare_fn(
@@ -2020,6 +2021,31 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.call(self.rt.tagged_release, &[narrowed.into()], "");
                 }
                 result
+            }
+            Intrinsic::JsonHold { file, names } => {
+                let symbol = if *file { "lin_json_hold_file" } else { "lin_json_hold_text" };
+                let i64_ty = self.context.i64_type();
+                let hold_fn = self.get_or_declare_fn(symbol, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i64_ty.into()], false));
+                let mut bytes = Vec::new();
+                for name in names {
+                    bytes.extend_from_slice(&(name.len() as u32).to_le_bytes());
+                    bytes.extend_from_slice(name.as_bytes());
+                }
+                let constant = self.context.const_string(&bytes, false);
+                let global = self.module.add_global(constant.get_type(), None, "json_held_names");
+                global.set_initializer(&constant);
+                global.set_constant(true);
+                global.set_linkage(inkwell::module::Linkage::Private);
+                let len = i64_ty.const_int(bytes.len() as u64, false);
+                self.builder
+                    .call(hold_fn, &[args[0].into(), global.as_pointer_value().into(), len.into()], "json_held")
+                    .try_as_basic_value()
+                    .unwrap_basic()
+            }
+            Intrinsic::JsonUnhold => {
+                let unhold_fn = self.get_or_declare_fn("lin_json_unhold", self.context.void_type().fn_type(&[ptr_ty.into()], false));
+                self.builder.call(unhold_fn, &[args[0].into()], "");
+                ptr_ty.const_null().into()
             }
             Intrinsic::BoxSum => {
                 use lin_ir::repr::{Layout, Repr};

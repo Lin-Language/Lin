@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use super::*;
 
 // -------------------------------------------------------------------------
@@ -825,6 +826,7 @@ fn raw_record_fields(ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
 /// no `...rest` or type sub-pattern, every key a declared field (so its presence is static), and every
 /// value constraint a literal that compares natively with the field's type.
 pub(crate) fn nr_simple_object_pattern(tp: &TypedPattern, scrut_ty: &Type) -> Option<Type> {
+    let tp = &*without_tests_by_type(tp, scrut_ty);
     let TypedPattern::Object { fields, rest: None, .. } = tp else { return None };
     let record = raw_record_fields(scrut_ty)?;
     let served = |f: &TypedPatternField| {
@@ -1799,6 +1801,88 @@ fn object_pattern_decided_by_type(
     members.iter().any(|m| matches!(m, Type::Object { .. })) && members.iter().all(|m| never_an_object(m) || satisfies(m))
 }
 
+/// Whether every object a value of `ty` can be, and that has the pattern's string literals, holds a
+/// String at `key`.
+fn string_field_by_type(ty: &Type, key: &str, fields: &[TypedPatternField]) -> bool {
+    match ty {
+        Type::Union(members) => members.iter().all(|m| string_field_by_type(m, key, fields)),
+        Type::Object { fields: declared, .. } => {
+            // A named record holds exactly its declared fields, so one lacking a literal's key
+            // never matches.
+            let exact = matches!(ty, Type::Object { sealed: true, name: Some(_), .. });
+            let ruled_out = fields.iter().any(|f| match (f.value_pattern.as_deref(), declared.get(&f.key)) {
+                (Some(TypedExpr::StringLit(want, _, _)), Some(Type::StrLit(has))) => want != has,
+                (Some(TypedExpr::StringLit(..)), None) => exact,
+                _ => false,
+            });
+            ruled_out || matches!(declared.get(key), Some(Type::Str | Type::StrLit(_)))
+        }
+        // A map of Strings holds one wherever it has the key, and a map that can hold none never
+        // matches a literal.
+        Type::Map { value, .. } => {
+            matches!(**value, Type::Str | Type::StrLit(_))
+                || never_a_string(value) && fields.iter().any(|f| matches!(f.value_pattern.as_deref(), Some(TypedExpr::StringLit(..))))
+        }
+        // The only object a stream can be is the runtime's own `Error`.
+        Type::Stream(_) => true,
+        ty => never_an_object_type(ty),
+    }
+}
+
+fn never_an_object_type(ty: &Type) -> bool {
+    ty.is_numeric()
+        || matches!(
+            ty,
+            Type::Bool
+                | Type::Null
+                | Type::Str
+                | Type::StrLit(_)
+                | Type::IntLit(_)
+                | Type::Array(_)
+                | Type::FixedArray(_)
+                | Type::Function { .. }
+                | Type::Iterator(_)
+                | Type::Shared(_)
+                | Type::Promise(_)
+                | Type::Opaque(..)
+        )
+}
+
+fn never_a_string(ty: &Type) -> bool {
+    match ty {
+        Type::Union(members) => members.iter().all(never_a_string),
+        Type::Str | Type::StrLit(_) => false,
+        ty => never_an_object_type(ty) || matches!(ty, Type::Object { .. } | Type::Map { .. }),
+    }
+}
+
+fn tests_for_string(f: &TypedPatternField) -> bool {
+    f.binding_slot.is_none() && matches!(f.type_test.as_deref(), Some(TypedPattern::TypeCheck(Type::Str, _)))
+}
+
+/// `tp` without the String tests of its fields that `static_ty` already answers.
+pub(crate) fn without_tests_by_type<'a>(tp: &'a TypedPattern, static_ty: &Type) -> Cow<'a, TypedPattern> {
+    let TypedPattern::Object { fields, rest, span } = tp else { return Cow::Borrowed(tp) };
+    let answered = |f: &TypedPatternField| {
+        matches!(f.type_test.as_deref(), Some(TypedPattern::TypeCheck(Type::Str, _)))
+            && string_field_by_type(static_ty, &f.key, fields)
+    };
+    if !fields.iter().any(answered) {
+        return Cow::Borrowed(tp);
+    }
+    let fields = fields
+        .iter()
+        .map(|f| {
+            let mut f = f.clone();
+            if answered(&f) {
+                f.type_test = None;
+            }
+            f
+        })
+        .collect();
+    Cow::Owned(TypedPattern::Object { fields, rest: rest.clone(), span: *span })
+}
+
 pub(crate) fn lower_object_pattern_test(
     tp: &TypedPattern,
     scrut: Temp,
@@ -1807,6 +1891,7 @@ pub(crate) fn lower_object_pattern_test(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> PatternTest {
+    let tp = &*without_tests_by_type(tp, static_ty);
     builder.compound_pattern += 1;
     let test = object_pattern_parts(tp, scrut, static_ty, is_form, builder, ctx);
     settle_compound(test, builder)
@@ -1913,10 +1998,15 @@ fn object_pattern_parts(
             layouts = members.into_iter().filter(|m| matches!(m, Type::Object { .. })).collect();
         }
     }
+    // A test that a field is a String, binding nothing, is part of the probe.
+    let string_fields: Vec<String> = match tp {
+        TypedPattern::Object { fields, .. } => fields.iter().filter(|f| tests_for_string(f)).map(|f| f.key.clone()).collect(),
+        _ => Vec::new(),
+    };
     builder.emit(Instruction::HasPattern {
         dst: cond,
         val: actual_scrut,
-        pattern: HasDesc { required_fields, require_object: matches!(tp, TypedPattern::Object { .. }), str_fields: str_fields.clone(), by_type, layouts },
+        pattern: HasDesc { required_fields, require_object: matches!(tp, TypedPattern::Object { .. }), str_fields: str_fields.clone(), string_fields, by_type, layouts },
     });
     // For object fields with a value constraint (e.g. `{ "type": "success" }`), also require
     // scrut[key] == literal, AND-ed into the condition. The transient comparison temps (boxed
@@ -1926,7 +2016,7 @@ fn object_pattern_parts(
         let obj_ty = builder.temp_types.get(&actual_scrut).cloned().unwrap_or(json_ty.clone());
         for field in fields {
             // Type-name sub-pattern (`{ "c": Int32 }`): fetch the field and run the `is T` test.
-            if let Some(tt) = &field.type_test {
+            if let Some(tt) = field.type_test.as_ref().filter(|_| !tests_for_string(field)) {
                 let got = builder.alloc_temp(json_ty.clone());
                 let key_temp = builder.const_temp(Const::Str(field.key.clone()));
                 builder.emit(Instruction::Index {

@@ -1,127 +1,306 @@
+use super::super::builder_ext::BuilderExt;
 use super::super::rc::IMMORTAL_RC;
 use super::super::Codegen;
 use lin_check::types::Type;
+use lin_common::tags::{TAG_ARRAY, TAG_STR};
 use lin_ir::ir as lir;
 use std::collections::{HashMap, HashSet};
 
-impl<'ctx> Codegen<'ctx> {
-    /// `MakeArray` temps that build an array nothing can write to, mapped to the little-endian
-    /// element bytes of the contents (empty for `[]`). Either no elements, or a flat scalar array
-    /// whose every element is a literal constant of the element type. No spreads, and every use of
-    /// the value (followed through `Copy`/`Phi`) is a retain, a release, a `length` or an index
-    /// read. Such an array is one immortal read-only global instead of an allocation per
-    /// evaluation (retain/release are no-ops on an immortal refcount).
-    pub(crate) fn const_array_temps(func: &lir::LinFunction) -> HashMap<lir::Temp, Vec<u8>> {
-        let mut consts: HashMap<lir::Temp, &lir::Const> = HashMap::new();
-        let mut candidates: Vec<(lir::Temp, Vec<u8>)> = Vec::new();
-        for blk in &func.blocks {
-            for ins in &blk.instructions {
-                if let lir::Instruction::Const { dst, val } = ins {
-                    consts.insert(*dst, val);
-                }
-            }
-        }
-        for blk in &func.blocks {
-            for ins in &blk.instructions {
-                if let lir::Instruction::MakeArray { dst, elements, spreads, elem_ty } = ins {
-                    if !spreads.is_empty()
-                        || func.repr_of(*dst).packed_sealed_array_layout().is_some()
-                        || matches!(elem_ty, Type::Object { .. } | Type::Named(_))
-                    {
-                        continue;
-                    }
-                    if elements.is_empty() {
-                        candidates.push((*dst, Vec::new()));
-                    } else if Self::is_flat_scalar(elem_ty) {
-                        let mut bytes = Vec::new();
-                        let all_const = elements.iter().all(|e| match consts.get(e) {
-                            Some(lir::Const::Int(v, ty)) if ty == elem_ty && !matches!(elem_ty, Type::Float32 | Type::Float64) => {
-                                match elem_ty {
-                                    Type::Int8 => bytes.extend_from_slice(&(*v as i8).to_ne_bytes()),
-                                    Type::UInt8 => bytes.extend_from_slice(&(*v as u8).to_ne_bytes()),
-                                    Type::Int16 => bytes.extend_from_slice(&(*v as i16).to_ne_bytes()),
-                                    Type::UInt16 => bytes.extend_from_slice(&(*v as u16).to_ne_bytes()),
-                                    Type::Int32 => bytes.extend_from_slice(&(*v as i32).to_ne_bytes()),
-                                    Type::UInt32 => bytes.extend_from_slice(&(*v as u32).to_ne_bytes()),
-                                    _ => bytes.extend_from_slice(&v.to_ne_bytes()),
-                                }
-                                true
-                            }
-                            Some(lir::Const::Float(v, ty)) if ty == elem_ty => {
-                                match elem_ty {
-                                    Type::Float32 => bytes.extend_from_slice(&(*v as f32).to_ne_bytes()),
-                                    _ => bytes.extend_from_slice(&v.to_ne_bytes()),
-                                }
-                                true
-                            }
-                            _ => false,
-                        });
-                        if all_const {
-                            candidates.push((*dst, bytes));
-                        }
-                    }
-                }
-            }
-        }
-        if candidates.is_empty() {
-            return HashMap::new();
-        }
+/// The contents of a list literal held as static data.
+#[derive(Clone)]
+pub(crate) enum ConstList {
+    /// Scalars as their bytes, or an empty list of any element type.
+    Flat { elem_ty: Type, bytes: Vec<u8> },
+    /// Strings or lists, held in tagged slots.
+    Tagged(Vec<ConstList>),
+    /// An element of a `Tagged` list.
+    Str(String),
+}
 
-        // `forwarded[t]`: temps that take `t`'s value unchanged (`Copy`/`Phi` results).
-        // `blocked`: temps with a use other than retain/release/length/forwarding.
-        let mut forwarded: HashMap<lir::Temp, Vec<lir::Temp>> = HashMap::new();
-        let mut blocked: HashSet<lir::Temp> = HashSet::new();
+/// The `MakeArray` temps of a function whose contents are all constants.
+#[derive(Default)]
+pub(crate) struct ConstLists {
+    /// Lists nothing can write to: each is one immortal read-only global.
+    pub(crate) shared: HashMap<lir::Temp, ConstList>,
+    /// Large literals that may be written: each evaluation copies static data.
+    pub(crate) copied: HashMap<lir::Temp, ConstList>,
+    /// The lists held inside a `copied` one, which are made by copying it.
+    pub(crate) inside_copied: HashSet<lir::Temp>,
+}
+
+/// The values a literal must hold, counted through its lists, to be copied from static data.
+const COPY_MIN_VALUES: usize = 64;
+
+/// The instructions using each temp of a function, and the temps its terminators let go.
+#[derive(Default)]
+struct Uses<'m> {
+    of: HashMap<lir::Temp, Vec<&'m lir::Instruction>>,
+    escaping: HashSet<lir::Temp>,
+}
+
+impl<'m> Uses<'m> {
+    fn new(func: &'m lir::LinFunction) -> Self {
+        let mut uses = Uses::default();
         for blk in &func.blocks {
             for ins in &blk.instructions {
-                match ins {
-                    lir::Instruction::Copy { dst, src } => forwarded.entry(*src).or_default().push(*dst),
-                    lir::Instruction::Phi { dst, incomings, .. } => {
-                        for (t, _) in incomings {
-                            forwarded.entry(*t).or_default().push(*dst);
-                        }
-                    }
-                    lir::Instruction::Retain { .. } | lir::Instruction::Release { .. } => {}
-                    lir::Instruction::Index { key, .. } => {
-                        blocked.insert(*key);
-                    }
-                    lir::Instruction::CallIntrinsic { intrinsic: lir::Intrinsic::Length, args, .. } if args.len() == 1 => {}
-                    _ => blocked.extend(lin_ir::liveness::instr_use_def(ins).0),
+                for used in lin_ir::liveness::instr_use_def(ins).0 {
+                    uses.of.entry(used).or_default().push(ins);
                 }
             }
             match &blk.terminator {
-                lir::Terminator::Return(Some(t)) => {
-                    blocked.insert(*t);
-                }
-                lir::Terminator::CondJump { cond, .. } => {
-                    blocked.insert(*cond);
-                }
-                lir::Terminator::Switch { val, .. } => {
-                    blocked.insert(*val);
-                }
-                lir::Terminator::TailCall { args, .. } => blocked.extend(args.iter().copied()),
+                lir::Terminator::Return(Some(t)) => uses.escaping.extend([*t]),
+                lir::Terminator::CondJump { cond, .. } => uses.escaping.extend([*cond]),
+                lir::Terminator::Switch { val, .. } => uses.escaping.extend([*val]),
+                lir::Terminator::TailCall { args, .. } => uses.escaping.extend(args.iter().copied()),
                 _ => {}
             }
         }
+        uses
+    }
+}
 
-        candidates
-            .into_iter()
-            .filter(|(cand, _)| {
-                let cand = *cand;
-                let mut seen: HashSet<lir::Temp> = HashSet::from([cand]);
-                let mut work = vec![cand];
-                while let Some(t) = work.pop() {
-                    if blocked.contains(&t) {
-                        return false;
+struct ReadScan<'m> {
+    module: &'m lir::LinModule,
+    functions: HashMap<lir::FuncId, &'m lir::LinFunction>,
+    uses: HashMap<lir::FuncId, std::rc::Rc<Uses<'m>>>,
+}
+
+impl ConstList {
+    /// The values it holds, counted through its lists.
+    fn values(&self) -> usize {
+        match self {
+            ConstList::Tagged(elements) => elements.iter().map(|e| 1 + e.values()).sum(),
+            ConstList::Flat { elem_ty, bytes } if Codegen::is_flat_scalar(elem_ty) => bytes.len() / Codegen::flat_elem_bytes(elem_ty),
+            _ => 0,
+        }
+    }
+
+    /// The levels of lists held inside this one.
+    fn depth(&self) -> u32 {
+        match self {
+            ConstList::Tagged(elements) => {
+                elements.iter().filter(|e| !matches!(e, ConstList::Str(_))).map(|e| 1 + e.depth()).max().unwrap_or(0)
+            }
+            _ => 0,
+        }
+    }
+}
+
+impl<'m> ReadScan<'m> {
+    fn uses(&mut self, func: &'m lir::LinFunction) -> std::rc::Rc<Uses<'m>> {
+        self.uses.entry(func.id).or_insert_with(|| std::rc::Rc::new(Uses::new(func))).clone()
+    }
+
+    /// Whether the list in `list`, holding `depth` levels of lists, is only ever read in `func` and
+    /// in the functions of this module it is passed to. `lists` are the literals of `func` still
+    /// thought static, which may hold it; `seen` ends recursion.
+    fn only_read(
+        &mut self,
+        func: &'m lir::LinFunction,
+        list: lir::Temp,
+        depth: u32,
+        lists: &HashMap<lir::Temp, ConstList>,
+        seen: &mut HashSet<(lir::FuncId, lir::Temp, u32)>,
+    ) -> bool {
+        if !seen.insert((func.id, list, depth)) {
+            return true;
+        }
+        let uses = self.uses(func);
+        !uses.escaping.contains(&list)
+            && uses.of.get(&list).into_iter().flatten().all(|&ins| match ins {
+                    lir::Instruction::Copy { dst, .. } | lir::Instruction::Bind { dst, .. } | lir::Instruction::Phi { dst, .. } => {
+                        self.only_read(func, *dst, depth, lists, seen)
                     }
-                    for &next in forwarded.get(&t).into_iter().flatten() {
-                        if seen.insert(next) {
-                            work.push(next);
-                        }
+                    lir::Instruction::Retain { .. } | lir::Instruction::Release { .. } => true,
+                    lir::Instruction::CallIntrinsic { intrinsic: lir::Intrinsic::Length, args, .. } => args.len() == 1,
+                    lir::Instruction::Index { dst, object, key, .. } => {
+                        *object == list && *key != list && (depth == 0 || self.only_read(func, *dst, depth - 1, lists, seen))
                     }
-                }
-                true
+                    lir::Instruction::MakeArray { dst, spreads, .. } => spreads.is_empty() && lists.contains_key(dst),
+                    lir::Instruction::Call { callee: lir::CallTarget::Direct(id), args, .. } => {
+                        self.functions.get(id).copied().is_some_and(|callee| {
+                            callee.params.len() == args.len()
+                                && args.iter().zip(&callee.params).filter(|(a, _)| **a == list).all(|(_, (param, _))| {
+                                    self.only_read(callee, *param, depth, &HashMap::new(), seen)
+                                })
+                        })
+                    }
+                    _ => false,
             })
-            .collect()
+    }
+}
+
+impl<'ctx> Codegen<'ctx> {
+    /// The `MakeArray` temps of `func` that are empty, or hold literal constants of a flat scalar
+    /// element type, string literals, or further such lists, with no spreads. One whose every use
+    /// (followed through `Copy`/`Phi`, the lists read out of it, and the parameters it is passed to
+    /// in this module) only reads is one immortal read-only global instead of an allocation per
+    /// evaluation (retain/release are no-ops on an immortal refcount).
+    pub(crate) fn const_list_temps<'m>(module: &'m lir::LinModule, func: &'m lir::LinFunction) -> ConstLists {
+        let mut consts: HashMap<lir::Temp, &lir::Const> = HashMap::new();
+        for ins in func.blocks.iter().flat_map(|b| &b.instructions) {
+            if let lir::Instruction::Const { dst, val } = ins {
+                consts.insert(*dst, val);
+            }
+        }
+        let mut lists: HashMap<lir::Temp, ConstList> = HashMap::new();
+        // The lists each candidate holds, which are static only if it is, and it only if they are.
+        let mut children: Vec<(lir::Temp, Vec<lir::Temp>)> = Vec::new();
+        for ins in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let lir::Instruction::MakeArray { dst, elements, spreads, elem_ty } = ins else { continue };
+            if !spreads.is_empty()
+                || func.repr_of(*dst).packed_sealed_array_layout().is_some()
+                || matches!(elem_ty, Type::Object { .. } | Type::Named(_))
+            {
+                continue;
+            }
+            let mut held = Vec::new();
+            let list = if elements.is_empty() {
+                Some(ConstList::Flat { elem_ty: elem_ty.clone(), bytes: Vec::new() })
+            } else if Self::is_flat_scalar(elem_ty) {
+                Self::scalar_bytes(elem_ty, elements, &consts).map(|bytes| ConstList::Flat { elem_ty: elem_ty.clone(), bytes })
+            } else if matches!(elem_ty, Type::Str | Type::StrLit(_)) {
+                elements
+                    .iter()
+                    .map(|e| match consts.get(e) {
+                        Some(lir::Const::Str(s)) => Some(ConstList::Str(s.clone())),
+                        _ => None,
+                    })
+                    .collect::<Option<_>>()
+                    .map(ConstList::Tagged)
+            } else if matches!(elem_ty, Type::Array(_) | Type::FixedArray(_)) {
+                held.clone_from(elements);
+                elements.iter().map(|e| lists.get(e).cloned()).collect::<Option<_>>().map(ConstList::Tagged)
+            } else {
+                None
+            };
+            if let Some(list) = list {
+                lists.insert(*dst, list);
+                children.push((*dst, held));
+            }
+        }
+        let candidates = lists.clone();
+        let mut scan = ReadScan {
+            module,
+            functions: module.functions.iter().map(|f| (f.id, f)).collect(),
+            uses: HashMap::new(),
+        };
+        loop {
+            let refused: Vec<lir::Temp> = children
+                .iter()
+                .filter(|(t, held)| {
+                    lists.contains_key(t)
+                        && (held.iter().any(|h| !lists.contains_key(h))
+                            || !scan.only_read(func, *t, lists[t].depth(), &lists, &mut HashSet::new()))
+                })
+                .map(|(t, _)| *t)
+                .collect();
+            if refused.is_empty() {
+                break;
+            }
+            for t in refused {
+                lists.remove(&t);
+            }
+        }
+        let mut result = ConstLists { shared: lists, ..ConstLists::default() };
+        if candidates.len() > result.shared.len() || candidates.values().any(|l| l.values() >= COPY_MIN_VALUES) {
+            Self::copied_lists(func, &candidates, &children, &mut scan, &mut result);
+        }
+        result
+    }
+
+    /// Fill `result.copied` with the outermost large `candidates` whose inner lists have no other
+    /// holder, so one copy of static data builds the whole literal.
+    fn copied_lists<'m>(
+        func: &'m lir::LinFunction,
+        candidates: &HashMap<lir::Temp, ConstList>,
+        children: &[(lir::Temp, Vec<lir::Temp>)],
+        scan: &mut ReadScan<'m>,
+        result: &mut ConstLists,
+    ) {
+        let uses = scan.uses(func);
+        let held_once = |t: &lir::Temp| !uses.escaping.contains(t) && uses.of.get(t).is_some_and(|u| u.len() == 1);
+        // Lists are built before the lists that hold them.
+        let mut whole: HashSet<lir::Temp> = HashSet::new();
+        for (t, held) in children {
+            if held.iter().all(|h| whole.contains(h) && held_once(h)) {
+                whole.insert(*t);
+            }
+        }
+        for (t, held) in children.iter().rev() {
+            if result.inside_copied.contains(t) {
+                result.inside_copied.extend(held.iter().copied());
+            } else if whole.contains(t) && !result.shared.contains_key(t) && candidates[t].values() >= COPY_MIN_VALUES {
+                result.copied.insert(*t, candidates[t].clone());
+                result.inside_copied.extend(held.iter().copied());
+            }
+        }
+    }
+
+    /// The little-endian bytes of `elements`, when each is a literal constant of `elem_ty`.
+    fn scalar_bytes(elem_ty: &Type, elements: &[lir::Temp], consts: &HashMap<lir::Temp, &lir::Const>) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        for e in elements {
+            match consts.get(e) {
+                Some(lir::Const::Int(v, ty)) if ty == elem_ty && !matches!(elem_ty, Type::Float32 | Type::Float64) => {
+                    bytes.extend_from_slice(&v.to_le_bytes()[..Self::flat_elem_bytes(elem_ty)])
+                }
+                Some(lir::Const::Float(v, ty)) if ty == elem_ty => match elem_ty {
+                    Type::Float32 => bytes.extend_from_slice(&(*v as f32).to_ne_bytes()),
+                    _ => bytes.extend_from_slice(&v.to_ne_bytes()),
+                },
+                _ => return None,
+            }
+        }
+        Some(bytes)
+    }
+
+    /// A new writable list of the contents of `list`.
+    pub(crate) fn copy_const_list(&mut self, list: &ConstList) -> inkwell::values::BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let copy = self.get_or_declare_fn("lin_array_copy_static", ptr_ty.fn_type(&[ptr_ty.into()], false));
+        let data = self.const_list_global(list);
+        self.builder.call(copy, &[data.into()], "ir_copy").try_as_basic_value().unwrap_basic()
+    }
+
+    /// The immortal global holding `list`, and everything in it.
+    pub(crate) fn const_list_global(&self, list: &ConstList) -> inkwell::values::PointerValue<'ctx> {
+        match list {
+            ConstList::Str(s) => self.compile_string_lit(s).into_pointer_value(),
+            ConstList::Flat { elem_ty, bytes } => {
+                let (tag, width) = if Self::is_flat_scalar(elem_ty) {
+                    (self.flat_elem_tag(elem_ty), Self::flat_elem_bytes(elem_ty))
+                } else {
+                    (0xFF, 1)
+                };
+                self.const_array_global(tag, width, bytes)
+            }
+            ConstList::Tagged(elements) => {
+                let i8_ty = self.context.i8_type();
+                let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+                let slot_ty = self.context.struct_type(&[i8_ty.into(), i8_ty.array_type(7).into(), ptr_ty.into()], false);
+                let slots: Vec<_> = elements
+                    .iter()
+                    .map(|element| {
+                        let tag = if matches!(element, ConstList::Str(_)) { TAG_STR } else { TAG_ARRAY };
+                        let value = self.const_list_global(element);
+                        slot_ty.const_named_struct(&[
+                            i8_ty.const_int(tag as u64, false).into(),
+                            i8_ty.array_type(7).const_zero().into(),
+                            value.into(),
+                        ])
+                    })
+                    .collect();
+                let data = slot_ty.const_array(&slots);
+                let global = self.module.add_global(data.get_type(), None, "__imm_list_data");
+                global.set_constant(true);
+                global.set_initializer(&data);
+                global.set_linkage(inkwell::module::Linkage::Internal);
+                global.set_unnamed_addr(true);
+                global.set_alignment(8);
+                self.const_list_header(0xFF, elements.len() as u64, global.as_pointer_value(), "__imm_list")
+            }
+        }
     }
 
     /// The storage of the static numeric array in `slot` (`lin_ir::static_array`): a constant immortal
@@ -205,6 +384,36 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// A constant immortal `LinArray` header over `data`.
+    fn const_list_header(&self, elem_tag: u8, len: u64, data: inkwell::values::PointerValue<'ctx>, name: &str) -> inkwell::values::PointerValue<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let init = self.context.const_struct(
+            &[
+                i32_ty.const_int(IMMORTAL_RC as u64, false).into(),
+                i8_ty.const_int(elem_tag as u64, false).into(),
+                i8_ty.array_type(3).const_zero().into(),
+                i64_ty.const_int(len, false).into(),
+                i64_ty.const_int(len, false).into(),
+                data.into(),
+                i64_ty.const_zero().into(),
+                ptr_ty.const_null().into(),
+                ptr_ty.const_null().into(),
+                ptr_ty.const_null().into(),
+            ],
+            false,
+        );
+        let global = self.module.add_global(init.get_type(), None, name);
+        global.set_constant(true);
+        global.set_initializer(&init);
+        global.set_linkage(inkwell::module::Linkage::Internal);
+        global.set_unnamed_addr(true);
+        global.set_alignment(8);
+        global.as_pointer_value()
+    }
+
     /// The shared immortal array for an element kind and contents: a constant `LinArray` header
     /// (`IMMORTAL_RC`, `elem_tag`, len, cap, data pointer) plus a constant data buffer in rodata.
     /// Layout mirrors `lin_runtime::array::LinArray`. The empty array has null data.
@@ -218,8 +427,6 @@ impl<'ctx> Codegen<'ctx> {
             format!("__imm_arr_{elem_tag}_{}", self.const_array_globals.borrow().len())
         };
         let i8_ty = self.context.i8_type();
-        let i32_ty = self.context.i32_type();
-        let i64_ty = self.context.i64_type();
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let len = (data.len() / elem_bytes.max(1)) as u64;
         let data_ptr = if data.is_empty() {
@@ -235,28 +442,7 @@ impl<'ctx> Codegen<'ctx> {
             g.set_alignment(8);
             g.as_pointer_value()
         };
-        let init = self.context.const_struct(
-            &[
-                i32_ty.const_int(IMMORTAL_RC as u64, false).into(),
-                i8_ty.const_int(elem_tag as u64, false).into(),
-                i8_ty.array_type(3).const_zero().into(),
-                i64_ty.const_int(len, false).into(),
-                i64_ty.const_int(len, false).into(),
-                data_ptr.into(),
-                i64_ty.const_zero().into(),
-                ptr_ty.const_null().into(),
-                ptr_ty.const_null().into(),
-                ptr_ty.const_null().into(),
-            ],
-            false,
-        );
-        let global = self.module.add_global(init.get_type(), None, &name);
-        global.set_constant(true);
-        global.set_initializer(&init);
-        global.set_linkage(inkwell::module::Linkage::Internal);
-        global.set_unnamed_addr(true);
-        global.set_alignment(8);
-        let ptr = global.as_pointer_value();
+        let ptr = self.const_list_header(elem_tag, len, data_ptr, &name);
         self.const_array_globals.borrow_mut().insert((elem_tag, data.to_vec()), ptr);
         ptr
     }

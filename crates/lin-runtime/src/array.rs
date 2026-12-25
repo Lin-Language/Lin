@@ -191,6 +191,36 @@ pub unsafe extern "C" fn lin_array_alloc(initial_cap: u64) -> *mut LinArray {
     ptr
 }
 
+/// A writable list of the contents of `src`, a constant literal held as static data: its lists are
+/// copied, and its strings, which are immortal, shared.
+#[no_mangle]
+pub unsafe extern "C" fn lin_array_copy_static(src: *const LinArray) -> *mut LinArray {
+    let (tag, len) = ((*src).elem_tag, (*src).len);
+    let cap = len.max(4);
+    if tag == 0xFF {
+        let arr = lin_array_alloc(cap);
+        std::ptr::copy_nonoverlapping((*src).data, (*arr).data, len as usize);
+        for i in 0..len as usize {
+            let slot = (*arr).data.add(i);
+            if (*slot).tag == crate::tagged::TAG_ARRAY {
+                (*slot).payload = lin_array_copy_static((*slot).payload as *const LinArray) as u64;
+            }
+        }
+        (*arr).len = len;
+        return arr;
+    }
+    let (size, align) = flat_elem_size_align(tag);
+    let arr = alloc_header();
+    (*arr).refcount = 1;
+    (*arr).elem_tag = tag;
+    (*arr)._pad3 = [0; 3];
+    (*arr).len = len;
+    (*arr).cap = cap;
+    (*arr).data = alloc(Layout::from_size_align_unchecked(size * cap as usize, align)) as *mut LinArrayElem;
+    std::ptr::copy_nonoverlapping((*src).data as *const u8, (*arr).data as *mut u8, size * len as usize);
+    arr
+}
+
 /// `lin_array_alloc` for an array whose static element type is a sum: `elem_drop` is the generated
 /// `void(slots: *mut LinArrayElem, len: u64)` loop that releases `len` slots (a sum node inline, any
 /// other tag through `lin_array_release_elem`).
@@ -1074,6 +1104,17 @@ pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_get_ptr(arr: *const LinArra
     }
     let slot = ((*arr).data as *const *mut u8).add(idx as usize);
     *slot
+}
+
+/// The slot holding element `idx` of a pointer-backed record list that may be written, or null for
+/// any other list or an index outside it.
+#[no_mangle]
+pub unsafe extern "C" fn lin_record_list_slot(arr: *const LinArray, idx: i64) -> *const *mut u8 {
+    let writable = !arr.is_null() && (*arr).elem_tag == SEALED_PTR_ARRAY_TAG && (*arr)._pad3[2] & !FIXED_LENGTH == 0;
+    if !writable || idx < 0 || idx >= (*arr).len as i64 {
+        return std::ptr::null();
+    }
+    ((*arr).data as *const *mut u8).add(idx as usize)
 }
 
 /// Set element at index in a pointer-backed sealed-record array (0xFD). Releases the OLD struct

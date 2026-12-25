@@ -20,6 +20,7 @@ use lin_check::types::Type;
 use lin_ir::ir as lir;
 use crate::coverage::{self, CoverageEmitter};
 use runtime::RuntimeFns;
+use spread_reuse::RecordTarget;
 use builder_ext::BuilderExt;
 
 mod builder_ext;
@@ -780,7 +781,14 @@ impl<'ctx> Codegen<'ctx> {
         // `examples/report` → `std/array.reduce`) are specialized here, not left as a boxed
         // type-erased call that crashes a concrete use site.
         let mut ir_module =
-            lin_ir::lower_import_module_with_imports(module, &module_key, imports, replaced_exports, all_replaced);
+            lin_ir::lower_import_module_with_imports(
+                module,
+                &module_key,
+                imports,
+                replaced_exports,
+                all_replaced,
+                self.specialises_functions(),
+            );
         if std::env::var_os("LIN_CONV_TRACE").is_some() {
             for line in lin_ir::conv_coerce_report(&ir_module) {
                 eprintln!("{line}");
@@ -1806,7 +1814,7 @@ impl<'ctx> Codegen<'ctx> {
             // literal of that sum type is stored keep-packed (`TAG_SUMNODE`) instead of materialised to a
             // `LinMap`: the box is consumed only by the `MakeArray` move and its shell free.
             let kp_array_elem_coerce = lin_ir::array_form::keep_packed_literal_elems(func);
-            let const_arrays = Self::const_array_temps(func);
+            let const_lists = Self::const_list_temps(module, func);
             // A string literal boxed only to be compared (`Coerce` of a literal to a union whose sole
             // uses are `==`/`!=` operands and `FreeBoxShell`) is never materialised: the compare is
             // done inline against the literal (`emit_tagged_eq_str_literal`) and the shell free is a
@@ -1870,6 +1878,7 @@ impl<'ctx> Codegen<'ctx> {
                 string_appends.values().flat_map(|p| p.members.iter().copied()).collect();
             let spread_reuses = spread_reuse::plans(func);
             let fresh = Self::fresh_containers(func);
+            let record_reuses = spread_reuse::record_plans(func);
             // Temps rebound to a moved string for the rest of its block, with their old values.
             let mut moved_strings: Vec<(lir::Temp, BasicValueEnum<'ctx>)> = Vec::new();
             // Get-set fusion (getset_map_fuse pass): for each fused Index, stores the raw slot
@@ -3432,6 +3441,8 @@ impl<'ctx> Codegen<'ctx> {
                                 let target = match &plan.slot {
                                     None => Some((null, i32_ty.const_int(plan.releases as u64, false))),
                                     Some(string_append::Slot::Cell(cell)) => pointer(cell).map(|p| (p, with_slot)),
+                                    // (only a record is stored into a list this way)
+                                    Some(string_append::Slot::Element { .. }) => None,
                                     Some(string_append::Slot::BoxCell(cell)) => pointer(cell).map(|p| {
                                         let boxed = self.builder.load(ptr_ty, p, "append_box").into_pointer_value();
                                         self.found_string_slot("lin_tagged_string_slot", &[boxed.into()], with_slot)
@@ -3800,7 +3811,19 @@ impl<'ctx> Codegen<'ctx> {
                                         let dest = llvm_fn.get_nth_param(0).expect("a $dps entry has a destination").into_pointer_value();
                                         self.sealed_construct_into(dest, sf, &field_vals)
                                     } else {
-                                        self.sealed_construct(sf, &field_vals)
+                                        let reuse = record_reuses.get(dst).and_then(|plan| {
+                                            let record = match plan.source {
+                                                Some(x) => Some(temp_map.get(&x).filter(|v| v.is_pointer_value())?.into_pointer_value()),
+                                                None => None,
+                                            };
+                                            let (slot, expected) = self.overwritten_slot(func, &plan.reuse, ty, &temp_map, &mut ir_global_vals, (&param_allocs, &tco_owns, tco_env_offset))?;
+                                            let old = record.unwrap_or_else(|| self.record_in_slot(slot));
+                                            Some((RecordTarget { old, slot, expected }, plan))
+                                        });
+                                        match reuse {
+                                            Some((target, plan)) => self.record_reuse_or_build(target, sf, &field_vals, &plan.unchanged, llvm_fn),
+                                            None => self.sealed_construct(sf, &field_vals),
+                                        }
                                     };
                                     temp_map.insert(*dst, obj);
                                     continue;
@@ -3944,13 +3967,16 @@ impl<'ctx> Codegen<'ctx> {
                             temp_map.insert(*dst, hdr.into());
                         }
                         Instruction::MakeArray { dst, elements, spreads, elem_ty } => {
-                            if let Some(data) = const_arrays.get(dst) {
-                                let (tag, width) = if Self::is_flat_scalar(elem_ty) {
-                                    (self.flat_elem_tag(elem_ty), Self::flat_elem_bytes(elem_ty))
-                                } else {
-                                    (0xFF, 1)
-                                };
-                                temp_map.insert(*dst, self.const_array_global(tag, width, data).into());
+                            if let Some(list) = const_lists.shared.get(dst) {
+                                temp_map.insert(*dst, self.const_list_global(list).into());
+                                continue;
+                            }
+                            if let Some(list) = const_lists.copied.get(dst) {
+                                let copy = self.copy_const_list(list);
+                                temp_map.insert(*dst, copy);
+                                continue;
+                            }
+                            if const_lists.inside_copied.contains(dst) {
                                 continue;
                             }
                             let cap = i64_ty.const_int(elements.len().max(4) as u64, false);

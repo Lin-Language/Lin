@@ -976,6 +976,7 @@ pub(crate) fn lower_block_stmts(
         let mut view_slots_added: Vec<usize> = Vec::new();
         for (i, stmt) in stmts.iter().enumerate() {
             if let TypedStmt::Val { slot, value, ty, .. } = stmt {
+                crate::lower::slice_view::note_private_list(*slot, value, &stmts[(i + 1)..], block_expr, builder, ctx);
                 if *ty == value.ty() && crate::lower::slice_view::lower_view_binding(*slot, value, &stmts[(i + 1)..], block_expr, builder, ctx) {
                     continue;
                 }

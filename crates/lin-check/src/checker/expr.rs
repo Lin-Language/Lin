@@ -2115,6 +2115,7 @@ impl Checker {
                 if self.callee_starts.contains(&span.start) {
                     return Ok(typed);
                 }
+                let typed = self.with_expanded_signature(typed);
                 Ok(self.eager_value_type(name, typed))
             }
             Expr::BinaryOp { left, op, right, span } => self.infer_binary_op(left, *op, right, *span),
@@ -2206,6 +2207,20 @@ impl Checker {
                 ),
             )),
         }
+    }
+
+    /// A function used as a value is declared with its parameter and return types in full: one
+    /// named before its declaration still has the alias names its forward declaration recorded,
+    /// which lay a record out differently from the function's own body.
+    fn with_expanded_signature(&self, value: TypedExpr) -> TypedExpr {
+        let TypedExpr::LocalGet { slot, mut ty, span } = value else { return value };
+        if let Type::Function { params, ret, .. } = &mut ty {
+            for param in params.iter_mut() {
+                *param = self.expand_named_aliases(param);
+            }
+            **ret = self.expand_named_aliases(ret);
+        }
+        TypedExpr::LocalGet { slot, ty, span }
     }
 
     pub(crate) fn infer_ident(&mut self, name: &str, span: Span) -> Result<TypedExpr, Diagnostic> {

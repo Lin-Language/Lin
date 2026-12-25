@@ -110,6 +110,7 @@ pub mod io;
 pub mod jq;
 pub mod json;
 mod json_serialize;
+pub mod json_held;
 pub mod json_typed;
 mod keyset;
 pub mod map;
