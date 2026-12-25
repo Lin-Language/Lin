@@ -1,0 +1,49 @@
+import { print } from "std/io"
+import { range, for, map, reduce } from "std/iter"
+import { push, length } from "std/array"
+import { join, padStart, padEnd, repeat, toString } from "std/string"
+
+type Item = { "name": String, "qty": Int32, "price": Int32, "region": String }
+
+val names = [
+  "widget",
+  "gadget",
+  "sprocket",
+  "flange",
+  "grommet",
+  "bearing",
+  "coupling"
+]
+val regions = ["north", "south", "east", "west"]
+
+val item = (i: Int32): Item => {
+  "name": "${names[i % 7]}-${i % 113}",
+  "qty": (i * 37) % 91 + 1,
+  "price": (i * 7919) % 100000,
+  "region": regions[(i / 3) % 4]
+}
+
+val money = (pence: Int32): String => "${pence / 100}.${toString(pence % 100).padStart(2, "0")}"
+
+val render = (items: Item[]): String =>
+  val header = ["item", "region", "qty", "price"]
+  val rows = items.map(it => [it["name"], it["region"], toString(it["qty"]), money(it["price"])])
+  val widths = range(0, header.length()).map(
+    c => rows.reduce(header[c].length(), (w, r) => if r[c].length() > w then r[c].length() else w)
+  )
+  val line = (cells: String[]): String =>
+    cells.map((cell, c) => if c < 2 then cell.padEnd(widths[c], " ") else cell.padStart(widths[c], " ")).join(" | ")
+  val rule = widths.map(w => "-".repeat(w)).join("-+-")
+  val out = [line(header), rule]
+  rows.for(r => out.push(line(r)))
+  return out.join("\n")
+
+val items = range(0, 400).map(item)
+var total = 0
+var last = ""
+range(0, 1500).for(round =>
+  last = render(items)
+  total = (total + last.length() + round) % 1000003
+)
+print("${total}")
+print(render(range(0, 5).map(item)))

@@ -15284,3 +15284,250 @@ print("reread ${reread(range(0, 3).map(make))}")"#;
     }
 }
 
+
+const CALLBACK_VIEW_IMPORTS: &str = r#"import { print } from "std/io"
+import { range, map, filter, for, reduce, some, find, while } from "std/iter"
+import { slice, push, pop, set, removeAt, insertAt, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+"#;
+
+/// A slice given to a function that reads it inside callbacks, or counts into a list it
+/// allocates, is not copied.
+#[test]
+fn test_a_slice_read_in_callbacks_is_not_copied() {
+    let src = format!(
+        r#"{CALLBACK_VIEW_IMPORTS}
+val indexed = (xs: Int32[]): Int32 =>
+  var total = 0
+  range(0, length(xs)).for(i => total = total + xs[i])
+  return total
+val first = (xs: Int32[]): Int32 =>
+  var total = 0
+  xs.for(x => total = total + x * 10 + xs[0])
+  return total
+val looped = (xs: Int32[]): Int32 =>
+  var i = 0
+  var total = 0
+  while(() =>
+    if i >= length(xs) then return false
+    total = total + xs[i]
+    i = i + 1
+    return true
+  )
+  return total
+val counted = (xs: Int32[]): Int32 =>
+  var seen: Int32[] = arrayAllocateFilled(10, 0)
+  xs.for(x => seen[x % 10] = seen[x % 10] + 1)
+  var spare: (Int32 | Null)[] = arrayAllocate(1)
+  spare[0] = seen[1]
+  val got = spare[0]
+  return if got is Int32 then got else -1
+val nested = (xs: Int32[]): Int32 =>
+  range(0, 3).map(i => range(0, 3).reduce(0, (t, j) => t + xs[i] * xs[j])).reduce(0, (t, x) => t + x)
+val passedOn = (xs: Int32[]): Int32 =>
+  range(0, 2).map(i => indexed(xs) + i).reduce(0, (t, x) => t + x)
+
+var data: Int32[] = [1, 2, 3, 4, 5, 6, 7, 8]
+range(0, 2).for(k =>
+  data[k] = data[k] + 10
+  print(indexed(data.slice(k, k + 3)))
+  print(first(data.slice(k, k + 3)))
+  print(looped(data.slice(k, k + 3)))
+  print(counted(data.slice(k, k + 3)))
+  print(nested(data.slice(k, k + 3)))
+  print(passedOn(data.slice(k, k + 3)))
+)
+"#
+    );
+    assert_eq!(part_views(&src), 6);
+    let expected = ["16", "193", "16", "1", "256", "33", "19", "226", "19", "0", "361", "39"];
+    assert_eq!(run_rc_exact(&src), expected);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// `bodies` declares `test`, which hands slices of `source` to functions that would see a view of
+/// it: none may be made, and the program prints what copies give.
+fn assert_slices_copied(bodies: &str, expected: &[&str]) {
+    let src = format!("{CALLBACK_VIEW_IMPORTS}{bodies}");
+    assert_eq!(part_views(&src), 0, "a view was made:\n{src}");
+    assert_eq!(run_rc_exact(&src), expected, "{src}");
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected, "{src}");
+    }
+}
+
+#[test]
+fn test_a_slice_is_copied_when_a_callback_writes_its_source() {
+    assert_slices_copied(
+        r#"var source: Int32[] = [1, 2, 3, 4]
+val grows = (xs: Int32[]): Int32 =>
+  var total = 0
+  range(0, 40).for(i =>
+    source.push(i)
+    total = total + xs[0]
+  )
+  return total
+val shrinks = (xs: Int32[]): Int32 =>
+  range(0, 2).for(i => source.pop())
+  return xs.reduce(0, (t, x) => t + x)
+val overwrites = (xs: Int32[]): Int32 =>
+  range(0, 1).for(i => source[0] = 50)
+  return xs[0]
+val removes = (xs: Int32[]): Int32 =>
+  range(0, 1).for(i => source.removeAt(0))
+  return xs[0]
+val inserts = (xs: Int32[]): Int32 =>
+  range(0, 1).for(i => source.insertAt(0, 7))
+  return xs[0]
+val alias = (xs: Int32[]): Int32 =>
+  val other = source
+  xs.for(x => other.set(1, 90))
+  return xs[1]
+val held = (xs: Int32[]): Int32 =>
+  var holder: Int32[][] = arrayAllocateFilled(1, source)
+  xs.for(x => holder[0][1] = 91)
+  return xs[1]
+val reassignedSlot = (xs: Int32[]): Int32 =>
+  var mine: Int32[] = arrayAllocateFilled(4, 0)
+  mine = source
+  xs.for(x => mine[1] = 92)
+  return xs[1]
+val poke = () => source[1] = 93
+val callee = (xs: Int32[]): Int32 =>
+  xs.for(x => poke())
+  return xs[1]
+val handed = (xs: Int32[], f: () => Null): Int32 =>
+  xs.for(x => f())
+  return xs[1]
+
+print(grows(source.slice(0, 2)))
+print(shrinks(source.slice(0, 2)))
+print(overwrites(source.slice(0, 2)))
+print(removes(source.slice(0, 2)))
+print(inserts(source.slice(0, 2)))
+print(alias(source.slice(0, 2)))
+print(held(source.slice(0, 2)))
+print(reassignedSlot(source.slice(0, 2)))
+print(callee(source.slice(0, 2)))
+val bump = (): Null =>
+  source[1] = 94
+  return null
+print(handed(source.slice(0, 2), bump))
+print(source.slice(0, 3))
+"#,
+        &["40", "3", "1", "50", "2", "2", "90", "91", "92", "93", "[7, 94, 3]"],
+    );
+}
+
+#[test]
+fn test_a_slice_is_copied_when_a_callback_could_keep_it() {
+    assert_slices_copied(
+        r#"var source: Int32[] = [1, 2, 3, 4]
+var kept: Int32[][] = []
+var last: Int32[] = []
+var readers: (() => Int32)[] = []
+var box = { "list": last }
+val returned = (xs: Int32[]): (() => Int32) => () => xs[0]
+val stored = (xs: Int32[]): Null => readers.push(() => xs[0])
+val storedInside = (xs: Int32[]): Null => range(0, 1).for(i => readers.push(() => xs[1]))
+val pushed = (xs: Int32[]): Null => range(0, 1).for(i => kept.push(xs))
+val assigned = (xs: Int32[]): Null => range(0, 1).for(i => last = xs)
+val recorded = (xs: Int32[]): Null => range(0, 1).for(i => box["list"] = xs)
+val wrapped = (xs: Int32[]): { "list": Int32[] } => range(0, 1).map(i => { "list": xs })[0]
+val mapped = (xs: Int32[]): Int32[] => range(0, 1).map(i => xs)[0]
+val bound = (xs: Int32[]): Int32[] =>
+  var out: Int32[] = []
+  range(0, 1).for(i =>
+    val same = xs
+    out = same
+  )
+  return out
+val reduced = (xs: Int32[]): Int32[] => range(0, 1).reduce(xs, (t, i) => t)
+val named = (xs: Int32[]): Null =>
+  val read = (i: Int32): Null => readers.push(() => xs[0] + i)
+  range(0, 1).for(read)
+
+val first = returned(source.slice(0, 2))
+stored(source.slice(0, 2))
+storedInside(source.slice(0, 2))
+pushed(source.slice(0, 2))
+assigned(source.slice(0, 2))
+recorded(source.slice(0, 2))
+val w = wrapped(source.slice(0, 2))
+val m = mapped(source.slice(0, 2))
+val b = bound(source.slice(0, 2))
+val r = reduced(source.slice(0, 2))
+named(source.slice(0, 2))
+source[0] = 80
+source[1] = 81
+range(0, 100).for(i => source.push(i))
+print(first())
+print(readers.map(f => f()))
+print(kept)
+print("${last} ${box["list"]} ${w["list"]} ${m} ${b} ${r}")
+"#,
+        &["1", "[1, 2, 1]", "[[1, 2]]", "[1, 2] [1, 2] [1, 2] [1, 2] [1, 2] [1, 2]"],
+    );
+}
+
+#[test]
+fn test_a_slice_is_copied_for_a_callback_run_later_or_elsewhere() {
+    let text = scratch("view_stream_lines.txt");
+    fs::write(&text, "a\nb\n").unwrap();
+    assert_slices_copied(
+        &format!(
+            r#"import {{ readStream, lines, collect }} from "std/stream"
+import {{ async, await }} from "std/async"
+var source: Int32[] = [1, 2, 3, 4]
+val later = (xs: Int32[]) => readStream("{}").lines().map(l => xs[0] + xs[1])
+val threaded = (xs: Int32[]): Int32 =>
+  val jobs = range(0, 2).map(i => async(() => xs[i]))
+  return jobs.reduce(0, (t, j) =>
+    val got = await(j)
+    return if got is Int32 then t + got else t
+  )
+
+val pending = later(source.slice(0, 2))
+print(threaded(source.slice(0, 2)))
+source[0] = 80
+source.push(5)
+print(pending.collect())
+"#,
+            text.display()
+        ),
+        &["3", "[3, 3]"],
+    );
+}
+
+#[test]
+fn test_a_slice_given_to_another_module_that_keeps_or_writes_it_is_copied() {
+    let out = run_entry_cycle(
+        "slice_view_callback_import",
+        r#"import { print } from "std/io"
+import { push } from "std/array"
+import { slice } from "std/array"
+import { data, keeps, writes, reads, readers } from "./b"
+val kept = keeps(data.slice(0, 2))
+print(writes(data.slice(0, 2)))
+print(reads(data.slice(0, 2)))
+data.push(9)
+print(kept)
+print(readers[0]())
+print(data)
+"#,
+        r#"import { range, map, for, reduce } from "std/iter"
+import { push } from "std/array"
+export val data = [1, 2, 3, 4]
+export val readers: (() => Int32)[] = []
+export val keeps = (xs: Int32[]): Int32[] =>
+  range(0, 1).for(i => readers.push(() => xs[0]))
+  return range(0, 1).map(i => xs)[0]
+export val writes = (xs: Int32[]): Int32 =>
+  range(0, 1).for(i => data[0] = 60)
+  return xs[0]
+export val reads = (xs: Int32[]): Int32 => range(0, 2).reduce(0, (t, i) => t + xs[i])
+"#,
+    );
+    assert_eq!(out, "1\n62\n[1, 2]\n1\n[60, 2, 3, 4, 9]\n");
+}

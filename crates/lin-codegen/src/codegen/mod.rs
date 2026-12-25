@@ -3523,7 +3523,7 @@ impl<'ctx> Codegen<'ctx> {
                                     continue;
                                 }
                             }
-                            if matches!(intrinsic, lir::Intrinsic::StringBuildN) && args.iter().any(|a| interp_scalar.contains_key(a)) {
+                            if matches!(intrinsic, lir::Intrinsic::StringBuildN) {
                                 let parts: Option<Vec<(BasicValueEnum<'ctx>, Option<&Type>)>> = args
                                     .iter()
                                     .map(|a| match interp_scalar.get(a) {
@@ -3532,9 +3532,15 @@ impl<'ctx> Codegen<'ctx> {
                                     })
                                     .collect();
                                 if let Some(parts) = parts {
-                                    let result = self.compile_string_build_typed(&parts);
-                                    temp_map.insert(*dst, result);
-                                    continue;
+                                    let result = self.compile_direct_build(&parts).or_else(|| {
+                                        args.iter()
+                                            .any(|a| interp_scalar.contains_key(a))
+                                            .then(|| self.compile_string_build_typed(&parts))
+                                    });
+                                    if let Some(result) = result {
+                                        temp_map.insert(*dst, result);
+                                        continue;
+                                    }
                                 }
                             }
                             // Recover each argument's static type so intrinsics can

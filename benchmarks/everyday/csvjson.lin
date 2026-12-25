@@ -1,0 +1,80 @@
+import { print } from "std/io"
+import { range, for, map, filter, reduce } from "std/iter"
+import { push, length, groupBy } from "std/array"
+import { entries } from "std/object"
+import { split, join } from "std/string"
+import { parseInt32 } from "std/number"
+import { toJson } from "std/json"
+
+type Sale = { "region": String, "rep": String, "month": Int32, "units": Int32, "pence": Int32 }
+type Total = { "rep": String, "units": Int32, "pence": Int32 }
+
+val regions = [
+  "north",
+  "south",
+  "east",
+  "west",
+  "central"
+]
+
+val csv = (n: Int32): String =>
+  val rows = range(0, n).map(
+    i => "${regions[(i * 7) % 5]},rep${(i * 11) % 37},${i % 12 + 1},${(i * 13) % 50},${(i * 7919) % 100000}"
+  )
+  return "region,rep,month,units,pence\n${rows.join("\n")}"
+
+val parse = (text: String): Sale[] =>
+  return text
+    .split("\n")
+    .filter((line, i) => i > 0)
+    .map(line =>
+      val cells = line.split(",")
+      return {
+        "region": cells[0],
+        "rep": cells[1],
+        "month": parseInt32(cells[2]),
+        "units": parseInt32(cells[3]),
+        "pence": parseInt32(cells[4])
+      }
+    )
+
+val totals = (sales: Sale[]): Total[] =>
+  val order: String[] = []
+  val byRep: { String: Total } = {}
+  sales.for(s =>
+    val t = byRep[s["rep"]]
+    if t == null then
+      order.push(s["rep"])
+      byRep[s["rep"]] = {
+        "rep": s["rep"],
+        "units": s["units"],
+        "pence": s["pence"]
+      }
+    else
+      t["units"] = t["units"] + s["units"]
+      t["pence"] = t["pence"] + s["pence"]
+  )
+  return order.map(r =>
+    val t = byRep[r]
+    return t ?? {
+      "rep": r,
+      "units": 0,
+      "pence": 0
+    }
+  )
+
+val report = (text: String): String =>
+  val grouped = text.parse().groupBy(s => s["region"])
+  val out: { String: Total[] } = {}
+  grouped.entries(([region, sales]) => out[region] = totals(sales))
+  return toJson(out)
+
+val text = csv(5000)
+var total = 0
+var last = ""
+range(0, 300).for(round =>
+  last = report(text)
+  total = (total + last.length() + round) % 1000003
+)
+print("${total}")
+print(report(csv(12)))

@@ -1,0 +1,84 @@
+import { print } from "std/io"
+import { range, for, while } from "std/iter"
+import { push, pop, length } from "std/array"
+
+type Task = { "id": Int32, "priority": Int32 }
+type Queue = { "heap": Task[], "place": { Int32: Int32 } }
+
+val before = (a: Task, b: Task): Boolean =>
+  if a["priority"] == b["priority"] then
+    a["id"] < b["id"]
+  else
+    a["priority"] < b["priority"]
+
+val put = (q: Queue, at: Int32, t: Task) =>
+  q["heap"][at] = t
+  q["place"][t["id"]] = at
+
+val up = (q: Queue, from: Int32) =>
+  val t = q["heap"][from]
+  var at = from
+  while(() =>
+    if at == 0 || !before(t, q["heap"][(at - 1) / 2]) then return false
+    put(q, at, q["heap"][(at - 1) / 2])
+    at = (at - 1) / 2
+    return true
+  )
+  put(q, at, t)
+
+val down = (q: Queue, from: Int32) =>
+  val t = q["heap"][from]
+  val n = q["heap"].length()
+  var at = from
+  while(() =>
+    if 2 * at + 1 >= n then return false
+    var child = 2 * at + 1
+    if child + 1 < n && before(q["heap"][child + 1], q["heap"][child]) then
+      child = child + 1
+    if !before(q["heap"][child], t) then return false
+    put(q, at, q["heap"][child])
+    at = child
+    return true
+  )
+  put(q, at, t)
+
+val add = (q: Queue, t: Task) =>
+  q["heap"].push(t)
+  up(q, q["heap"].length() - 1)
+
+val reprioritise = (q: Queue, id: Int32, priority: Int32) =>
+  val at = q["place"][id]
+  if at != null && at >= 0 then
+    val old = q["heap"][at]["priority"]
+    q["heap"][at] = { "id": id, "priority": priority }
+    if priority < old then up(q, at) else down(q, at)
+
+val next = (q: Queue): Task | Null =>
+  if q["heap"].length() == 0 then return null
+  val first = q["heap"][0]
+  val last = q["heap"].pop()
+  q["place"][first["id"]] = -1
+  if last != null && q["heap"].length() > 0 then
+    put(q, 0, last)
+    down(q, 0)
+  return first
+
+val queue: Queue = { "heap": [], "place": {} }
+var checksum = 0i64
+var id = 0
+range(0, 250000).for(step =>
+  add(queue, { "id": id, "priority": (id * 7919) % 100003 })
+  id = id + 1
+  reprioritise(queue, (step * 31) % id, (step * 613) % 100003)
+  if step % 3 == 0 then
+    val t = next(queue)
+    if t != null then checksum = (checksum * 31i64 + t["id"]) % 1000000007i64
+)
+while(() =>
+  if !(queue["heap"].length() > 0) then return false
+  val t = next(queue)
+  if t != null then
+    checksum = (checksum * 31i64 + t["priority"]) % 1000000007i64
+  return true
+)
+print("${id} ${checksum}")

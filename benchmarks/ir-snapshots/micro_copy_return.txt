@@ -1,4 +1,4 @@
 __lin_convert: lin_get_tag=1 lin_map_get_into=2 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_record_read_i64=2 lin_unbox_int64=2 lin_unbox_ptr=1 lin_union_force_to_map=1
-main: lin_args_init=1 lin_box_str=1 lin_closure_release=2 lin_int_format=1 lin_panic=4 lin_string_build_n=1 lin_string_release=3 lin_tagged_free_box=1
+main: lin_args_init=1 lin_box_str=1 lin_closure_release=2 lin_int_format=1 lin_panic=4 lin_string_alloc_parts=1 lin_string_release=3 lin_tagged_free_box=1
 mk: lin_obj_alloc=2
 step: lin_obj_alloc=2

@@ -180,7 +180,8 @@ pub(crate) fn lower_view_binding(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> bool {
-    if ctx.global_val_slots.contains_key(&slot) {
+    // What a test replaces is not the body whose writes were looked at.
+    if ctx.global_val_slots.contains_key(&slot) || !ctx.replaced_syms.is_empty() {
         return false;
     }
     let Some(operand) = viewable(value, builder, ctx) else { return false };
@@ -219,7 +220,7 @@ pub(crate) fn view_argument(
     let first = args.first()?;
     let inner = peel_widening(first);
     let operand = viewable(inner, builder, ctx)?;
-    if !takes_view(func, is_tail, builder, ctx) {
+    if !ctx.replaced_syms.is_empty() || !takes_view(func, is_tail, builder, ctx) {
         return None;
     }
     // The call as a whole: a function passed by value runs, which reading it alone would not show.

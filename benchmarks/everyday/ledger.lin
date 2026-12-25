@@ -1,0 +1,55 @@
+import { print } from "std/io"
+import { range, for, map, reduce } from "std/iter"
+import { length, push, sortBy, slice } from "std/array"
+import { values } from "std/object"
+import { decimal, fromInt, add, sub, lt, gt, mul, round, toString, zero, RoundHalfEven } from "std/decimal"
+
+type Account = { "id": String, "balance": Decimal, "count": Int32 }
+type Txn = { "from": String, "to": String, "amount": String }
+
+val rate = decimal("0.0025")
+
+val txn = (i: Int32): Txn => {
+  "from": "acc-${(i * 7) % 500}",
+  "to": "acc-${(i * 13 + 1) % 500}",
+  "amount": "${(i * 37) % 900}.${10 + i % 90}"
+}
+
+val open = (ledger: { String: Account }, id: String): Account =>
+  val found = ledger[id]
+  if found != null then return found
+  val account: Account = {
+    "id": id,
+    "balance": fromInt(1000),
+    "count": 0
+  }
+  ledger[id] = account
+  return account
+
+val ledger: { String: Account } = {}
+var rejected = 0
+var fees = zero
+range(0, 600000).for(i =>
+  val t = txn(i)
+  val amount = decimal(t["amount"])
+  if amount is Decimal && rate is Decimal then
+    val from = open(ledger, t["from"])
+    val to = open(ledger, t["to"])
+    val fee = amount.mul(rate).round(2, RoundHalfEven)
+    val debit = amount.add(fee)
+    if from["balance"].lt(debit) then
+      rejected = rejected + 1
+    else
+      from["balance"] = from["balance"].sub(debit)
+      to["balance"] = to["balance"].add(amount)
+      from["count"] = from["count"] + 1
+      fees = fees.add(fee)
+)
+val accounts = ledger.values()
+val total = accounts.reduce(zero, (t, a) => t.add(a["balance"]))
+print("accounts ${accounts.length()} rejected ${rejected}")
+print("total ${toString(total)} fees ${toString(fees)}")
+accounts
+  .sortBy(a => a["id"])
+  .slice(0, 5)
+  .for(a => print("${a["id"]} ${toString(a["balance"])} ${a["count"]}"))

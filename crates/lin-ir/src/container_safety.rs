@@ -413,7 +413,6 @@ impl<'a> Pass<'a> {
 
     fn export_def(&self, path: &str, name: &str, ty: &Type) -> Option<&'a TypedExpr> {
         let m = self.imports.get(path)?;
-        let want = ty.erase_lambda_sets();
         let mut found: Vec<&'a TypedExpr> = m
             .statements
             .iter()
@@ -423,7 +422,7 @@ impl<'a> Pass<'a> {
             })
             .collect();
         if found.len() > 1 {
-            found.retain(|f| f.ty_ref().erase_lambda_sets() == want);
+            found.retain(|f| same_without_lambda_sets(&f.ty_ref(), ty));
         }
         match found.as_slice() {
             [f] => Some(f),
@@ -1859,6 +1858,18 @@ enum ListCopy {
     Spread,
 }
 
+/// `a.erase_lambda_sets() == b.erase_lambda_sets()`, rebuilding no more of two function types than
+/// it takes to tell them apart.
+fn same_without_lambda_sets(a: &Type, b: &Type) -> bool {
+    let same = |a: &Type, b: &Type| a.erase_lambda_sets() == b.erase_lambda_sets();
+    match (a, b) {
+        (Type::Function { params, ret, required, .. }, Type::Function { params: ps, ret: r, required: q, .. }) => {
+            required == q && params.len() == ps.len() && params.iter().zip(ps).all(|(a, b)| same(a, b)) && same(ret, r)
+        }
+        _ => same(a, b),
+    }
+}
+
 /// Check each such argument where the call makes it, as `a[0] = v` checks `v`. The argument keeps its type.
 pub fn insert_checks(module: &mut TypedModule, imports: &std::collections::BTreeMap<String, TypedModule>, checks: &[RuntimeCheck]) {
     // The type a generic check is instantiated at may name any declared type.
@@ -1945,6 +1956,41 @@ pub fn insert_checks(module: &mut TypedModule, imports: &std::collections::BTree
                 name_types(e, &declared);
             }
             _ => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod same_without_lambda_sets_tests {
+    use super::*;
+    use lin_check::types::LambdaSet;
+
+    #[test]
+    fn agrees_with_erasing_both_sides() {
+        let function = |params: Vec<Type>, ret: Type, required: usize, opaque: bool| Type::Function {
+            params,
+            ret: Box::new(ret),
+            required,
+            lset: LambdaSet::Top,
+            opaque,
+        };
+        let inner = |opaque| function(vec![Type::Int32], Type::Str, 1, opaque);
+        let types = [
+            Type::Int32,
+            Type::Array(Box::new(inner(true))),
+            function(vec![], Type::Null, 0, false),
+            function(vec![Type::Int32], Type::Null, 1, false),
+            function(vec![Type::Int32], Type::Null, 0, false),
+            function(vec![Type::Int32], Type::Str, 1, true),
+            function(vec![Type::Str], Type::Null, 1, false),
+            function(vec![inner(true)], Type::Null, 1, false),
+            function(vec![inner(false)], Type::Null, 1, true),
+            function(vec![Type::Int32, Type::Str], inner(true), 2, false),
+        ];
+        for a in &types {
+            for b in &types {
+                assert_eq!(same_without_lambda_sets(a, b), a.erase_lambda_sets() == b.erase_lambda_sets(), "{a:?} {b:?}");
+            }
         }
     }
 }

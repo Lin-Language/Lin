@@ -1069,6 +1069,16 @@ pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *
     })
 }
 
+/// The string generated code writes an interpolation's parts into: `len` bytes, all to be written
+/// before it is observed. `len` is the sum of the parts' lengths, which may not fit a string.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_string_alloc_parts(len: u64) -> *mut LinString {
+    let len = u32::try_from(len).unwrap_or_else(|_| {
+        crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
+    });
+    string_alloc_uninit(len)
+}
+
 /// Whether a string's allocation is at least the size class of its length, which generated code
 /// relies on to append without asking: true under mimalloc, unless allocations are accounted by size.
 #[no_mangle]

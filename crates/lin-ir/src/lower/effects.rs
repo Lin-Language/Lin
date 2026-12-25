@@ -218,6 +218,34 @@ impl Module {
     }
 }
 
+impl Module {
+    /// Whether `e` is a call that always answers with a list made for it.
+    fn allocates(&self, e: &TypedExpr) -> bool {
+        match e {
+            TypedExpr::Coerce { expr, .. } => self.allocates(expr),
+            TypedExpr::FromJson { value, .. } => self.allocates(value),
+            TypedExpr::Call { func, partial: false, .. } => {
+                let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return false };
+                let name = if let Some(intrinsic) = self.intrinsics.get(slot) {
+                    match intrinsic.as_str() {
+                        "lin_array_allocate" => Some("arrayAllocate"),
+                        "lin_array_allocate_filled" => Some("arrayAllocateFilled"),
+                        _ => None,
+                    }
+                } else if let Some((_, name)) = self.imports.get(slot).filter(|(path, _)| path == "std/array") {
+                    Some(name.as_str())
+                } else if self.spec_origins.get(slot).is_some_and(|path| path == "std/array") {
+                    self.names.get(slot).map(|name| name.split('$').next().unwrap_or(name))
+                } else {
+                    None
+                };
+                matches!(name, Some("arrayAllocate" | "arrayAllocateFilled"))
+            }
+            _ => false,
+        }
+    }
+}
+
 /// The slots a body declares, and those of them bound only to a container it built itself.
 #[derive(Default)]
 struct Locals {
@@ -227,16 +255,16 @@ struct Locals {
 }
 
 impl Locals {
-    fn of(e: &TypedExpr) -> Locals {
+    fn of(e: &TypedExpr, module: &Module) -> Locals {
         let mut locals = Locals::default();
-        locals.visit(e);
+        locals.visit(e, module);
         for slot in &locals.assigned {
             locals.fresh.remove(slot);
         }
         locals
     }
 
-    fn visit(&mut self, e: &TypedExpr) {
+    fn visit(&mut self, e: &TypedExpr, module: &Module) {
         match e {
             TypedExpr::Function { params, .. } => self.declared.extend(params.iter().map(|p| p.slot)),
             TypedExpr::LocalSet { slot, .. } => {
@@ -247,7 +275,7 @@ impl Locals {
                     match stmt {
                         TypedStmt::Val { slot, value, .. } | TypedStmt::Var { slot, value, .. } => {
                             self.declared.insert(*slot);
-                            if matches!(value, TypedExpr::MakeArray { .. } | TypedExpr::MakeObject { .. }) {
+                            if matches!(value, TypedExpr::MakeArray { .. } | TypedExpr::MakeObject { .. }) || module.allocates(value) {
                                 self.fresh.insert(*slot);
                             }
                         }
@@ -262,7 +290,7 @@ impl Locals {
             }
             _ => {}
         }
-        for_each_child(e, &mut |child| self.visit(child));
+        for_each_child(e, &mut |child| self.visit(child, module));
     }
 }
 
@@ -612,7 +640,7 @@ fn walk_body(
     body: &TypedExpr,
     hidden: &HashSet<usize>,
 ) -> (Effects, Vec<Var>) {
-    let mut locals = Locals::of(body);
+    let mut locals = Locals::of(body, &modules[module]);
     locals.fresh.extend(hidden);
     locals.declared.extend(params.iter().map(|p| p.slot));
     let mut walk = Walk { modules, paths, module, locals, effects: Effects::default(), calls: Vec::new() };
@@ -650,8 +678,12 @@ fn takes(modules: &[Rc<Module>], paths: &HashMap<String, usize>, module: usize, 
     } else {
         None
     };
-    if name.and_then(super::slice_view::reader_name).is_some() {
-        return Takes::Reader;
+    if let Some(reader) = name.and_then(super::slice_view::reader_name) {
+        let runs_callbacks = matches!(reader, "for" | "map" | "filter" | "reduce" | "some" | "every" | "find" | "findMap" | "findIndex");
+        return Takes::Reader { runs_callbacks };
+    }
+    if name == Some("while") {
+        return Takes::Loop;
     }
     let functions = callees(modules, paths, module, slot);
     if functions.is_empty() { Takes::Unknown } else { Takes::Functions(functions) }

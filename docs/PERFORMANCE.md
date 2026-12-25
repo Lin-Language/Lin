@@ -752,7 +752,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **`matchPath` allocates on a match only.** The segments are compared as they are split, with no list of them, and the map of params is built when all match | runtime `server.rs` | | instructions of a URL routing program -26% |
 | **`unique` without key strings.** Elements are hashed and compared where they are (cached string hash, record and map entries in any order), with no formatted string per element; flat integer and packed record lists keep their own paths | runtime `keyset.rs` | | |
 | **`minBy`/`maxBy` over records.** With a literal key function that writes no list or record, the loop reads each record in place and remembers the winner's position, so only the record returned takes a reference | lowering `lower/arg_by.rs` | | 10,000 records: 40 to 24 instructions a record |
-| **Slice views.** A `take`, `drop` or `slice` whose result is only indexed, passed to a stdlib function that reads it, or given to a function that does no more with it (not as a tail call), while no list is written, is a header on the stack over the source's elements: no allocation and no element copy | lowering `lower/slice_view.rs`, runtime `lin_list_view` | | `slice` then `min`, `max` and `sum` of a short list: 327M to 245M instructions; a slice summed by a function it is passed to, 735M to 337M |
+| **Slice views.** A `take`, `drop` or `slice` whose result is only indexed, passed to a stdlib function that reads it, or given to a function that does no more with it (not as a tail call), including inside a callback that a stdlib function runs before it returns, while no list that existed before is written (writes to a list allocated meanwhile don't count), is a header on the stack over the source's elements: no allocation and no element copy | lowering `lower/slice_view.rs`, runtime `lin_list_view` | | `slice` then `min`, `max` and `sum` of a short list: 327M to 245M instructions; a slice summed by a function it is passed to, 735M to 337M; a poker hand evaluator counting ranks inside a callback, 3.59G to 2.75G |
 | **One string search.** `contains`, `indexOf`, `lastIndexOf`, `split` and `replace`/`replaceAll` use `memchr` for a one-byte needle. For a longer one, `contains`/`indexOf` scan haystacks of up to 32 bytes (16 for a one-byte needle) in place (no searcher to set up) and use `memchr::memmem` above that. The long-string searchers are out of line, so the one-byte scan of a short string has no large frame to set up (`contains` over 6-byte words: 76 to 57 instructions a call, `lists` `searchWords` 43 to 32 ms) | runtime `string.rs` | #1139 | long one-byte miss 2.5 us to 0.35 us; long word miss 3.9 us to 0.9 us |
 | **Character compares without a string.** `at(s, i) == "x"`, `!=`, a `match` on literal arms and a compare of two `at` results read code points, when nothing else uses the one-character string. `LIN_NO_CHAR_FUSE=1` turns it off | `lin-ir/src/char_fuse.rs` | #1139 | 10,000 characters 47 us to 4 us (ASCII), 160 us to 55 us (non-ASCII) |
 | **Stepping a non-ASCII string.** `charCode`/`at` of the character the last cursor stands on, or the next one, is answered in one step | runtime `string.rs` `cursor_step` | #1139 | `charCode` loop over 10,000 characters 94 us to 55 us |
@@ -838,6 +838,8 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **SLP capped at 128 bits** (`-slp-max-reg-size`, applied before the optimisation pipeline). Wider straight-line stores lose more to lane shuffles and store forwarding than they gain; loop vectorisation keeps the full width, and LLVM does not apply the limit to every SLP tree. `LIN_SLP_MAX_BITS=<n>` changes the cap, `0` removes it | codegen | | nbody 834 → 679 ms |
 | **Dead-code stripping** at link (`--gc-sections` / `-dead_strip`); the bundled musl runtime archive is shrunk | `lin-compile` | `3c392575`, #72 | test-suite link 109 s → 22 s |
 | **Profile-guided optimisation**, opt-in (`LIN_PGO_GEN=1`, `LIN_PGO_USE=<profdata>`) | `lin-codegen` | `16a94cf6` | |
+| **Bundled linker on one thread** (`--threads=1`): the same bytes; a thread per core added CPU time and no speed to a link this small | `lin-compile` `toolchain.rs` | | links of 1 to 614 KB of objects, 128 cores: CPU 95-130 to 35-57 ms, wall within 2 ms |
+| **Import cycles cached.** A cycle is one `.lin-cache` entry, keyed by every member and everything they import | `lin-compile` `scc_cache_key` | | warm `lin check` of two journey planners 151 to 77 and 221 to 193 ms |
 
 ### 2.10 Runtime, stdlib and tooling
 
@@ -1096,6 +1098,8 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | `!invariant.load` on a closure's environment, signature and entry loads | 0% | 24.6 against 25.3 ms on an indirect-call loop: the call dominates, not the loads. |
 | Specialising library functions on constant arguments | `sliding(8)` 8% | A constant width leaves the slice and copy loop; the rest needs the window built as a literal. |
 | Unwind pads only in functions reachable from an async boundary | Upper bound 0-8%, size under 1% | Measured as `LIN_UNWIND_PADS=1` against none; a wrong reachability fact would leak silently. |
+| Dropping `byteAt`'s bounds check where the program has already tested `0 <= i < lengthBytes(s)` | Not built: at most about 5% of the GTFS load (estimate, about 3 instructions a byte) | The planner's scan is recursive with the index and length as parameters, so the fact has to be proved across its call sites; only a loop holding its own length is local. |
+| Keep a `BigInt` that fits `Int64` inline, without the number's own heap storage (open idea, not built) | Estimated 30% on a `BigInt` invoice program; not measured | Each value takes three heap blocks today. Needs checked `i64` operations that promote on overflow. Helps only programs that use `BigInt`. |
 | Cleanup blocks that branch into shorter ones instead of repeating their releases | Not built | A block still calls one release for each value held, so they grow with the square of the values; sharing tails means releasing newest first, and the order during a fault stays as it is. |
 | Emitting `icmp` on the pointer for a null test, not `ptrtoint` and `icmp` on the integer | Not built: about 3% of the IR handed to LLVM | The first cheap passes rewrite it. |
 | Cutting the time in LLVM's passes another way (port programs, 1.5 to 2.5 s of 3.3 to 5.4 s) | Not built. InstCombine 21-22% of pass time, SimplifyCFG, Inliner, GVN and JumpThreading 5-8% each; inline retain and release 27-37% of the IR, conversion helpers 16-18% | No function dominates (the 20 costliest are about 40%); once-run initialisers are about 1% of the IR; IRCE, SLP and constraint elimination each change the generated code and are about 2-3% each; an out-of-line retain or release on the normal path costs run-time instructions; of the 16-25% of the IR that the first cheap passes delete, emitting it directly saves only those passes. |
@@ -1211,6 +1215,20 @@ The template program compares `std/template` with a JavaScript template literal.
 
 ---
 
+### Open: build time (2026-12-25)
+
+A cold build of the two large journey planners takes 3.8 to 4.7 s, most of it the LLVM passes (43% of instructions) and object emission (34%). Before the passes they hold 570 to 620 functions in 81k to 86k lines of IR, of which:
+
+| Part | Share | Idea | Estimate, not measured |
+|---|---|---|---|
+| Record converters (`__lin_convert_N`, about 50, 250 to 290 lines each) | 16-17% | one step shared between converters | build -5 to -10%, more risk to speed |
+| `$dps` pairs (about 30): the smaller of each pair | 6-9% | one of each pair calls the other | build -5 to -7% |
+| Specialisations | 13-14% | | |
+| Retain and release helpers | 5-6% | | |
+| Identical function bodies | 3% | | too little to merge them for |
+
+Each needs the benchmarks run on the built programs before it is taken.
+
 ## 4. Current standing
 
 ### Lin, 2026-12-25
@@ -1263,6 +1281,11 @@ the other on the same machine with nothing else running (1-minute load 1 to 6). 
 | csvparse | 935 | 1155 | 0.81 |
 | hashjoin | 1100 | 1168 | 0.94 |
 | lists | 570 | 619 | 0.92 |
+| sudoku | 958 | 978 | 0.98 |
+
+`sudoku` was added on 2026-12-25 and measured apart from the rest: the min of 15 runs of each, interleaved and pinned to
+one core, both built for the native CPU, at a 1-minute load of 24 to 50 (medians 970 and 989). It is in none of the means
+below.
 
 Rust's time divided by Lin's, geometric mean: 1.12 over the 13 workloads the table below uses for its first mean, 1.12 with
 `lists`, 1.25 with `lists` and `dijkstra`. `pipeline` (42 against 3567) and `recursion` (68 against 1203) are left out for the reason given below.

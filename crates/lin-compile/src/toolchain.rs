@@ -115,6 +115,9 @@ impl BundledToolchain {
             .arg("--build-id")
             // See the long comment on `--gc-sections` in `link()`: same rationale.
             .arg("--gc-sections")
+            // A program is too little work to share: lld's default of a thread per core costs more
+            // CPU than the link and no less time. The output is the same bytes either way.
+            .arg("--threads=1")
             .arg("-o")
             .arg(output);
         cmd.arg(self.sysroot_file("crt1.o"))

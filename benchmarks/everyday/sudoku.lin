@@ -1,0 +1,67 @@
+import { print } from "std/io"
+import { range, for, while, map, reduce } from "std/iter"
+import { push, length } from "std/array"
+import { split, join, indexOf } from "std/string"
+import { toString } from "std/string"
+
+val puzzles = [
+  "53..7....6..195....98....6.8...6...34..8.3..17...2...6.6....28....419..5....8..79",
+  "..9748...7.........2.1.9.....7...24..64.1.59..98...3.....8.3.2.........6...2759..",
+  "1..92....524.1...........7..5...81.2.........4.27...9..6...........3.945....71..6"
+]
+
+val parse = (s: String): Int32[] =>
+  s.split("").map(c => "123456789".indexOf(c) + 1)
+
+val allowed = (grid: Int32[], cell: Int32, digit: Int32): Boolean =>
+  val row = cell / 9
+  val col = cell % 9
+  var i = 0
+  var ok = true
+  while(() =>
+    if !(ok && i < 9) then return false
+    val box = (row / 3 * 3 + i / 3) * 9 + col / 3 * 3 + i % 3
+    if grid[row * 9 + i] == digit || grid[i * 9 + col] == digit || grid[box] == digit then
+      ok = false
+    i = i + 1
+    return true
+  )
+  return ok
+
+val solve = (grid: Int32[], from: Int32): Boolean =>
+  var cell = from
+  while(() =>
+    if !(cell < 81 && grid[cell] != 0) then return false
+    cell = cell + 1
+    return true
+  )
+  if cell == 81 then return true
+  var digit = 1
+  var solved = false
+  while(() =>
+    if solved || digit > 9 then return false
+    if allowed(grid, cell, digit) then
+      grid[cell] = digit
+      if solve(grid, cell + 1) then
+        solved = true
+      else
+        grid[cell] = 0
+    digit = digit + 1
+    return true
+  )
+  return solved
+
+var checksum = 0
+range(0, 50).for(r =>
+  puzzles.for(p =>
+    val grid = parse(p)
+    if solve(grid, 0) then
+      checksum = (checksum * 31 + grid.reduce(0, (a, d, i) => (a + d * (i + 1)) % 100003)) % 100003
+  )
+)
+print("${checksum}")
+val last = parse(puzzles[0])
+solve(last, 0)
+print(
+  range(0, 9).map(r => range(0, 9).map(c => toString(last[r * 9 + c])).join("")).join("\n")
+)
