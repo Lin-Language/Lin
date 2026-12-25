@@ -3981,9 +3981,8 @@ fn find_csv_special(hay: &[u8], delim: u8) -> usize {
 
 impl CsvAssembler {
     fn new(delim: u8) -> CsvAssembler {
-        let d = if delim == 0 { b',' } else { delim };
         CsvAssembler {
-            delim: d,
+            delim,
             buf: Vec::new(),
             pos: 0,
             record_start: 0,
@@ -4247,6 +4246,26 @@ impl CsvAssembler {
         Some(start..end)
     }
 
+    /// Strip the spaces and tabs from both ends of each field of `record` which was not quoted.
+    #[inline(never)]
+    fn trim(&mut self, record: std::ops::Range<usize>) {
+        let buf = &self.buf;
+        let blank = |i: usize| matches!(buf[i], b' ' | b'\t');
+        for (start, end) in &mut self.fields[record] {
+            // Before a quoted field is its opening quote, and before any other a delimiter or the
+            // end of a line.
+            if *start > 0 && buf[*start - 1] == b'"' {
+                continue;
+            }
+            while start < end && blank(*start) {
+                *start += 1;
+            }
+            while end > start && blank(*end - 1) {
+                *end -= 1;
+            }
+        }
+    }
+
     #[inline]
     fn field(&self, i: usize) -> &[u8] {
         let (start, end) = self.fields[i];
@@ -4289,6 +4308,7 @@ struct CsvRowsSource {
     flushed: bool,
     /// The delimiter was refused, and the `Error` saying so has not been handed out yet.
     refused: bool,
+    trim: bool,
 }
 
 /// `delim` as the byte to split at, if it can be one: a field cut at a byte which is not ASCII could
@@ -4298,15 +4318,23 @@ fn csv_delimiter(delim: i32) -> Option<u8> {
 }
 
 impl CsvRowsSource {
-    unsafe fn over(s: *const u8, delim: i32) -> CsvRowsSource {
+    unsafe fn over(s: *const u8, delim: i32, trim: bool) -> CsvRowsSource {
         let delimiter = csv_delimiter(delim);
         CsvRowsSource {
             up: own_upstream(s),
             asm: CsvAssembler::new(delimiter.unwrap_or(b',')),
+            trim,
             upstream_done: false,
             flushed: false,
             refused: delimiter.is_none(),
         }
+    }
+
+    fn record(&mut self, record: std::ops::Range<usize>) -> RawRecord {
+        if self.trim {
+            self.asm.trim(record.clone());
+        }
+        RawRecord::Item(record)
     }
 
     /// Pull one record from the assembler, threading EOF/Err. The record stays readable until the
@@ -4321,7 +4349,7 @@ impl CsvRowsSource {
         }
         loop {
             if let Some(rec) = self.asm.next_record() {
-                return RawRecord::Item(rec);
+                return self.record(rec);
             }
             if self.asm.not_text || (self.upstream_done && !self.asm.held.is_empty()) {
                 self.asm.not_text = false;
@@ -4343,7 +4371,7 @@ impl CsvRowsSource {
                 }
                 self.asm.finish();
                 return match self.asm.next_record() {
-                    Some(rec) => RawRecord::Item(rec),
+                    Some(rec) => self.record(rec),
                     None => RawRecord::Eof,
                 };
             }
@@ -4695,14 +4723,14 @@ impl StreamSource for CsvRecordsSource {
 
 /// `rows(s, delim)` → a `Stream<String[]>` of parsed CSV rows over the byte stream `s`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_csv_rows(s: *const u8, delim: i32) -> *mut u8 {
-    StreamBox::new_boxed(Box::new(CsvRowsSource::over(s, delim)))
+pub unsafe extern "C" fn lin_stream_csv_rows(s: *const u8, delim: i32, trim: bool) -> *mut u8 {
+    StreamBox::new_boxed(Box::new(CsvRowsSource::over(s, delim, trim)))
 }
 
 /// `recordRows(s, delim)` → a `Stream<{ String: String }>` keyed by the first (header) record.
 #[no_mangle]
-pub unsafe extern "C" fn lin_stream_csv_records(s: *const u8, delim: i32) -> *mut u8 {
-    let inner = CsvRowsSource::over(s, delim);
+pub unsafe extern "C" fn lin_stream_csv_records(s: *const u8, delim: i32, trim: bool) -> *mut u8 {
+    let inner = CsvRowsSource::over(s, delim, trim);
     StreamBox::new_boxed(Box::new(CsvRecordsSource {
         inner,
         has_header: false,
@@ -4721,7 +4749,7 @@ pub unsafe extern "C" fn lin_stream_csv_records(s: *const u8, delim: i32) -> *mu
 /// `cols` is borrowed (caller retains ownership); pass NULL for no projection (all columns).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_stream_csv_records_projected(
-    s: *const u8, delim: i32, cols: *const u8,
+    s: *const u8, delim: i32, trim: bool, cols: *const u8,
 ) -> *mut u8 {
     // Decode the `cols` String[] argument into a Vec<Vec<u8>> of wanted column names.
     // We read from the boxed array but do NOT free it (caller owns it).
@@ -4758,7 +4786,7 @@ pub unsafe extern "C-unwind" fn lin_stream_csv_records_projected(
             }
         }
     };
-    let inner = CsvRowsSource::over(s, delim);
+    let inner = CsvRowsSource::over(s, delim, trim);
     StreamBox::new_boxed(Box::new(CsvRecordsSource {
         inner,
         has_header: false,
@@ -6410,7 +6438,7 @@ mod tests {
 
         // Build a byte-stream source backed by the slice.
         let src = make(vec![csv_bytes.to_vec()], Arc::new(AtomicUsize::new(0)), None);
-        let stream = lin_stream_csv_records(src as *const u8, b',' as i32);
+        let stream = lin_stream_csv_records(src as *const u8, b',' as i32, false);
         crate::tagged::lin_tagged_release(src);
 
         // Peek at the header by peeking the first row's keys — we need the header to extract
@@ -6601,7 +6629,6 @@ mod tests {
     }
 
     fn csv_model(text: &[u8], delim: u8, chunk: usize) -> CsvOutcome {
-        let delim = if delim == 0 { b',' } else { delim };
         let mut model = CsvModel::default();
         let mut records = Vec::new();
         for piece in text.chunks(chunk) {

@@ -45,11 +45,14 @@ pub unsafe extern "C" fn lin_env_unset(name: *const LinString) {
     }
 }
 
-/// Return all environment variables as a raw `LinMap*` (+1; key→string value), the representation of
-/// the typed `{ String: String }` return std/env declares (no box, no decode).
+/// Return the environment variables as a raw `LinMap*` (+1; key→string value), the representation of
+/// the typed `{ String: String }` return std/env declares (no box, no decode). A variable whose name
+/// or value is not UTF-8 is left out.
 #[no_mangle]
 pub unsafe extern "C" fn lin_env_environ() -> *mut u8 {
-    let vars: Vec<(String, String)> = std::env::vars().collect();
+    let vars: Vec<(String, String)> = std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .collect();
     let cap = (vars.len().max(4)) as u32;
     let map = lin_map_alloc(cap, 0);
     for (key, val) in &vars {

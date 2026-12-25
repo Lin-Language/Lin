@@ -3546,7 +3546,7 @@ Import:
 import { parse, parseWithHeader, stringify, stringifyRecords, rows, recordRows } from "std/csv"
 ```
 
-RFC 4180 CSV parse and stringify — eager (`parse`/`parseWithHeader`/`stringify`/`stringifyRecords`) and streaming (`rows`/`recordRows`).
+RFC 4180 CSV parse and stringify — eager (`parse`/`parseWithHeader`/`stringify`/`stringifyRecords`) and streaming (`rows`/`recordRows`). Fields are read the same way by both: text after a closing quote is part of the field.
 
 The streaming forms read bytes: a record with a field which is not valid UTF-8 is an in-band `Error`, as a failed read is. So is a delimiter which `parse` would refuse.
 
@@ -5473,7 +5473,7 @@ import { getEnv, environ } from "std/env"
 val environ: () -> Environ   // Environ = { String: String }
 ```
 
-Returns every environment variable as a `{ String: String }` map from name to value. Reading a missing name gives `null`.
+Returns every environment variable as a `{ String: String }` map from name to value, leaving out any whose name or value is not valid UTF-8. Reading a missing name gives `null`.
 
 ```txt
 val env = environ()
