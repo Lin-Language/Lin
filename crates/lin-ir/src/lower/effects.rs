@@ -4,7 +4,9 @@
 //! Two steps may run interleaved only when [`Effects::conflicts`] is false. Everything not understood
 //! is taken to do everything.
 
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
 use lin_check::typed_ir::*;
 use lin_check::types::Type;
@@ -127,6 +129,7 @@ fn kinds(ty: &Type, deep: bool, depth: u8) -> u8 {
 }
 
 /// The bindings of one module that a call or a read may name.
+#[derive(Default)]
 struct Module {
     intrinsics: HashMap<usize, String>,
     spec_origins: HashMap<usize, String>,
@@ -265,7 +268,7 @@ impl Locals {
 
 /// Effects of one body, and the bindings it calls whose effects are to be added.
 struct Walk<'m> {
-    modules: &'m [Module],
+    modules: &'m [Rc<Module>],
     paths: &'m HashMap<String, usize>,
     module: usize,
     locals: Locals,
@@ -481,57 +484,70 @@ impl Walk<'_> {
     }
 }
 
-/// The effects of the functions of the module being lowered and of the modules it imports.
+/// What is known of the user modules a program imports, the same whichever module is being lowered:
+/// their bindings only ever name one another.
 #[derive(Default)]
-pub(crate) struct EffectIndex {
-    /// The module being lowered, then each imported user module.
-    modules: Vec<Module>,
+struct Imported {
+    /// An empty place for the module being lowered, then each imported user module.
+    modules: Vec<Rc<Module>>,
     paths: HashMap<String, usize>,
     functions: HashMap<Var, Effects>,
-    /// Slots of containers the lowering makes and fills itself.
-    hidden: HashSet<usize>,
     /// The function parameters nothing reached through is kept or written.
     read_only: HashSet<super::read_only::Param>,
     /// The list parameters whose function keeps no hold of the list itself.
     list_only: HashSet<super::read_only::Param>,
-    /// The slots of maps nothing else refers to ([`super::private_maps`]).
-    private_maps: HashSet<usize>,
+    /// Per function that can return a new map, the functions that must return one for it to.
+    new_maps: HashMap<Var, Vec<usize>>,
+}
+
+/// The functions that must all return a new map for this function body to return one, or `None`
+/// where it may return something else whatever they do.
+fn new_map_needs(body: &TypedExpr) -> Option<Vec<usize>> {
+    fn value(e: &TypedExpr, calls: &mut Vec<usize>) -> bool {
+        match e {
+            TypedExpr::MakeObject { .. } => true,
+            TypedExpr::Coerce { expr, .. } => value(expr, calls),
+            TypedExpr::Block { expr, .. } => value(expr, calls),
+            TypedExpr::Return { value: returned, .. } => value(returned, calls),
+            TypedExpr::If { then_br, else_br, .. } => value(then_br, calls) && value(else_br, calls),
+            TypedExpr::Call { func, partial: false, .. } => match func.as_ref() {
+                TypedExpr::LocalGet { slot, .. } => {
+                    calls.push(*slot);
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    let TypedExpr::Function { body, .. } = body else { return None };
+    let mut calls = Vec::new();
+    let mut all = value(body, &mut calls);
+    returns_of(body, &mut |returned| all &= value(returned, &mut calls));
+    all.then_some(calls)
 }
 
 struct MapNames<'a> {
     index: &'a EffectIndex,
-    bodies: &'a [HashMap<usize, &'a TypedExpr>],
+    /// The bodies of the module being lowered.
+    bodies: HashMap<usize, &'a TypedExpr>,
 }
 
 impl MapNames<'_> {
     fn new_map_from(&self, module: usize, slot: usize, depth: u8) -> bool {
-        let targets = callees(&self.index.modules, &self.index.paths, module, slot);
+        let targets = callees(&self.index.modules, &self.index.imported.paths, module, slot);
         depth < 4
             && !targets.is_empty()
-            && targets.iter().all(|(m, s)| match self.bodies[*m].get(s) {
-                Some(TypedExpr::Function { body, .. }) => {
-                    let mut all = self.is_new_map(*m, body, depth);
-                    returns_of(body, &mut |value| all &= self.is_new_map(*m, value, depth));
-                    all
-                }
-                _ => false,
+            && targets.iter().all(|(m, s)| {
+                let own;
+                let needs = if *m == 0 {
+                    own = self.bodies.get(s).and_then(|body| new_map_needs(body));
+                    own.as_ref()
+                } else {
+                    self.index.imported.new_maps.get(&(*m, *s))
+                };
+                needs.is_some_and(|calls| calls.iter().all(|call| self.new_map_from(*m, *call, depth + 1)))
             })
-    }
-
-    fn is_new_map(&self, module: usize, e: &TypedExpr, depth: u8) -> bool {
-        match e {
-            TypedExpr::MakeObject { .. } => true,
-            TypedExpr::Coerce { expr, .. } => self.is_new_map(module, expr, depth),
-            TypedExpr::Block { expr, .. } => self.is_new_map(module, expr, depth),
-            TypedExpr::Return { value, .. } => self.is_new_map(module, value, depth),
-            TypedExpr::If { then_br, else_br, .. } => {
-                self.is_new_map(module, then_br, depth) && self.is_new_map(module, else_br, depth)
-            }
-            TypedExpr::Call { func, partial: false, .. } => {
-                matches!(func.as_ref(), TypedExpr::LocalGet { slot, .. } if self.new_map_from(module, *slot, depth + 1))
-            }
-            _ => false,
-        }
     }
 }
 
@@ -566,9 +582,30 @@ impl super::private_maps::Names for MapNames<'_> {
     }
 }
 
+/// The analysis of a program's imports, made by the first module lowered and reused by the rest.
+/// Every use has to be given the same imports.
+#[derive(Default)]
+pub struct SharedEffects(OnceCell<Rc<Imported>>);
+
+/// The effects of the functions of the module being lowered and of the modules it imports.
+#[derive(Default)]
+pub(crate) struct EffectIndex {
+    /// The module being lowered, then each imported user module.
+    modules: Vec<Rc<Module>>,
+    imported: Rc<Imported>,
+    /// The functions of the module being lowered.
+    functions: HashMap<Var, Effects>,
+    /// Slots of containers the lowering makes and fills itself.
+    hidden: HashSet<usize>,
+    read_only: HashSet<super::read_only::Param>,
+    list_only: HashSet<super::read_only::Param>,
+    /// The slots of maps nothing else refers to ([`super::private_maps`]).
+    private_maps: HashSet<usize>,
+}
+
 /// The effects of one body in module `module`, without those of the functions it calls, and those calls.
 fn walk_body(
-    modules: &[Module],
+    modules: &[Rc<Module>],
     paths: &HashMap<String, usize>,
     module: usize,
     params: &[TypedParam],
@@ -584,7 +621,7 @@ fn walk_body(
 }
 
 /// The user functions a call of `slot` in `module` runs; none where that is not known.
-fn callees(modules: &[Module], paths: &HashMap<String, usize>, module: usize, slot: usize) -> Vec<Var> {
+fn callees(modules: &[Rc<Module>], paths: &HashMap<String, usize>, module: usize, slot: usize) -> Vec<Var> {
     let m = &modules[module];
     if let Some((path, name)) = m.imports.get(&slot) {
         let found = paths.get(path).and_then(|&i| modules[i].exports.get(name).map(|slots| (i, slots)));
@@ -600,7 +637,7 @@ fn callees(modules: &[Module], paths: &HashMap<String, usize>, module: usize, sl
 }
 
 /// What a call of `slot` in `module` does with a list given to it.
-fn takes(modules: &[Module], paths: &HashMap<String, usize>, module: usize, slot: usize) -> super::read_only::Takes {
+fn takes(modules: &[Rc<Module>], paths: &HashMap<String, usize>, module: usize, slot: usize) -> super::read_only::Takes {
     use super::read_only::Takes;
     let m = &modules[module];
     let std = |path: &str| matches!(path, "std/array" | "std/iter" | "std/string");
@@ -620,51 +657,81 @@ fn takes(modules: &[Module], paths: &HashMap<String, usize>, module: usize, slot
     if functions.is_empty() { Takes::Unknown } else { Takes::Functions(functions) }
 }
 
-impl EffectIndex {
-    pub(crate) fn new(module: &TypedModule, imports: &std::collections::BTreeMap<String, TypedModule>) -> EffectIndex {
-        let (entry, entry_bodies) = Module::new(module);
-        let mut modules = vec![entry];
-        let mut bodies = vec![entry_bodies];
+/// The effects of the `bodies` of some modules, each with those of everything it calls. `settled` has
+/// the finished effects of the functions they call elsewhere.
+fn solve(
+    modules: &[Rc<Module>],
+    paths: &HashMap<String, usize>,
+    bodies: &[(Var, &TypedExpr)],
+    settled: &HashMap<Var, Effects>,
+) -> HashMap<Var, Effects> {
+    // A function's effects are those of its body; a `val`'s, those of computing it.
+    let mut nodes: HashMap<Var, (Effects, Vec<Var>)> = HashMap::new();
+    for ((module, slot), body) in bodies {
+        nodes.insert((*module, *slot), walk_body(modules, paths, *module, &[], body, &HashSet::new()));
+    }
+    let mut callers: HashMap<Var, Vec<Var>> = HashMap::new();
+    for (key, (_, calls)) in &nodes {
+        for callee in calls {
+            callers.entry(*callee).or_default().push(*key);
+        }
+    }
+    let mut functions: HashMap<Var, Effects> = nodes.into_iter().map(|(key, (effects, _))| (key, effects)).collect();
+    let mut pending: Vec<Var> = callers.keys().copied().collect();
+    while let Some(callee) = pending.pop() {
+        let effects = functions.get(&callee).or_else(|| settled.get(&callee)).cloned().unwrap_or_else(Effects::everything);
+        for caller in callers.get(&callee).into_iter().flatten() {
+            let current = functions.get_mut(caller).expect("a caller has a body");
+            let before = current.clone();
+            current.union(&effects);
+            if *current != before {
+                pending.push(*caller);
+            }
+        }
+    }
+    functions
+}
+
+impl Imported {
+    fn new(imports: &std::collections::BTreeMap<String, TypedModule>) -> Imported {
+        let mut modules = vec![Rc::new(Module::default())];
+        let mut bodies = Vec::new();
         let mut paths = HashMap::new();
         for (path, imported) in imports {
             if !path.starts_with("std/") {
-                paths.insert(path.clone(), modules.len());
+                let index = modules.len();
+                paths.insert(path.clone(), index);
                 let (module, its_bodies) = Module::new(imported);
-                modules.push(module);
-                bodies.push(its_bodies);
+                modules.push(Rc::new(module));
+                bodies.extend(its_bodies.into_iter().map(|(slot, body)| ((index, slot), body)));
             }
         }
-        // A function's effects are those of its body; a `val`'s, those of computing it.
-        let mut nodes: HashMap<Var, (Effects, Vec<Var>)> = HashMap::new();
-        for (i, bodies) in bodies.iter().enumerate() {
-            for (slot, body) in bodies {
-                nodes.insert((i, *slot), walk_body(&modules, &paths, i, &[], body, &HashSet::new()));
-            }
-        }
-        let mut callers: HashMap<Var, Vec<Var>> = HashMap::new();
-        for (key, (_, calls)) in &nodes {
-            for callee in calls {
-                callers.entry(*callee).or_default().push(*key);
-            }
-        }
-        let mut functions: HashMap<Var, Effects> = nodes.into_iter().map(|(key, (effects, _))| (key, effects)).collect();
-        let mut pending: Vec<Var> = callers.keys().copied().collect();
-        while let Some(callee) = pending.pop() {
-            let effects = functions.get(&callee).cloned().unwrap_or_else(Effects::everything);
-            for caller in callers.get(&callee).into_iter().flatten() {
-                let current = functions.get_mut(caller).expect("a caller has a body");
-                let before = current.clone();
-                current.union(&effects);
-                if *current != before {
-                    pending.push(*caller);
-                }
-            }
-        }
-        let defined: Vec<(Var, &TypedExpr)> = bodies.iter().enumerate().flat_map(|(i, b)| b.iter().map(move |(slot, body)| ((i, *slot), *body))).collect();
-        let read_only = super::read_only::read_only_params(&defined, &|module, slot| callees(&modules, &paths, module, slot));
-        let list_only = super::read_only::list_only_params(&defined, &|module, slot| takes(&modules, &paths, module, slot));
-        let mut index = EffectIndex { modules, paths, functions, hidden: HashSet::new(), read_only, list_only, private_maps: HashSet::new() };
-        let names = MapNames { index: &index, bodies: &bodies };
+        let functions = solve(&modules, &paths, &bodies, &HashMap::new());
+        let none = HashSet::new();
+        let read_only = super::read_only::read_only_params(&bodies, &|module, slot| callees(&modules, &paths, module, slot), &none);
+        let list_only = super::read_only::list_only_params(&bodies, &|module, slot| takes(&modules, &paths, module, slot), &none);
+        let new_maps = bodies.iter().filter_map(|(var, body)| Some((*var, new_map_needs(body)?))).collect();
+        Imported { modules, paths, functions, read_only, list_only, new_maps }
+    }
+}
+
+impl EffectIndex {
+    pub(crate) fn new(
+        module: &TypedModule,
+        imports: &std::collections::BTreeMap<String, TypedModule>,
+        shared: &SharedEffects,
+    ) -> EffectIndex {
+        let imported = shared.0.get_or_init(|| Rc::new(Imported::new(imports))).clone();
+        let (entry, entry_bodies) = Module::new(module);
+        let mut modules = imported.modules.clone();
+        modules[0] = Rc::new(entry);
+        let bodies: Vec<(Var, &TypedExpr)> = entry_bodies.into_iter().map(|(slot, body)| ((0, slot), body)).collect();
+        let paths = &imported.paths;
+        let functions = solve(&modules, paths, &bodies, &imported.functions);
+        let read_only = super::read_only::read_only_params(&bodies, &|module, slot| callees(&modules, paths, module, slot), &imported.read_only);
+        let list_only = super::read_only::list_only_params(&bodies, &|module, slot| takes(&modules, paths, module, slot), &imported.list_only);
+        let mut index = EffectIndex { modules, imported, functions, hidden: HashSet::new(), read_only, list_only, private_maps: HashSet::new() };
+        let names = MapNames { index: &index, bodies: bodies.into_iter().map(|((_, slot), body)| (slot, body)).collect() };
         index.private_maps = super::private_maps::private_maps(module, &names);
         index
     }
@@ -694,8 +761,8 @@ impl EffectIndex {
         if self.modules.is_empty() {
             return false;
         }
-        let targets = callees(&self.modules, &self.paths, 0, *slot);
-        !targets.is_empty() && targets.iter().all(|(m, s)| self.read_only.contains(&(*m, *s, index)))
+        let targets = callees(&self.modules, &self.imported.paths, 0, *slot);
+        !targets.is_empty() && targets.iter().all(|(m, s)| self.read_only.contains(&(*m, *s, index)) || self.imported.read_only.contains(&(*m, *s, index)))
     }
 
     /// Whether every function `func` can name keeps no hold of the list it is given as argument
@@ -705,8 +772,8 @@ impl EffectIndex {
         if self.modules.is_empty() {
             return false;
         }
-        let targets = callees(&self.modules, &self.paths, 0, *slot);
-        !targets.is_empty() && targets.iter().all(|(m, s)| self.list_only.contains(&(*m, *s, index)))
+        let targets = callees(&self.modules, &self.imported.paths, 0, *slot);
+        !targets.is_empty() && targets.iter().all(|(m, s)| self.list_only.contains(&(*m, *s, index)) || self.imported.list_only.contains(&(*m, *s, index)))
     }
 
     /// Leave reads and writes of the container in `slot`, which nothing else can reach, out of the
@@ -724,9 +791,9 @@ impl EffectIndex {
         if self.modules.is_empty() {
             return Effects::everything();
         }
-        let (mut effects, calls) = walk_body(&self.modules, &self.paths, 0, params, body, &self.hidden);
+        let (mut effects, calls) = walk_body(&self.modules, &self.imported.paths, 0, params, body, &self.hidden);
         for callee in calls {
-            match self.functions.get(&callee) {
+            match self.functions.get(&callee).or_else(|| self.imported.functions.get(&callee)) {
                 Some(other) => effects.union(other),
                 None => effects.union(&Effects::everything()),
             }
