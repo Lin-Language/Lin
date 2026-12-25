@@ -7126,3 +7126,49 @@ print("${scaled(2)(3)}")
 "#);
     assert!(!ir.contains("call ptr @lin_tagged_arith"), "{ir}");
 }
+
+#[test]
+fn test_a_declaration_inside_a_callback_is_checked() {
+    let shapes = [
+        "range(0, 2).map(i =>\n  val r: R = { \"f\": (x) => x }\n  return r\n)",
+        "range(0, 2).for(i =>\n  val fs: F[] = [(x) => x]\n  print(fs[0](i))\n)",
+        "range(0, 2).for(i =>\n  val m: { String: F } = { \"a\": (x) => x }\n  print(\"${m[\"a\"] == null}\")\n)",
+        "range(0, 2).for(i =>\n  var f: F = (x) => \"a\"\n  f = (x) => x\n  print(f(i))\n)",
+        "range(0, 2).map(i => (k: Int32): F => (x) => x + k)",
+    ];
+    for shape in shapes {
+        let program = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ range, map, for }} from \"std/iter\"\ntype F = (Int32) => String\ntype R = {{ \"f\": F }}\n{shape}\n"
+        );
+        let err = run_expect_err(&program);
+        assert!(err.contains("declared return type is String"), "{program}\n{err}");
+    }
+}
+
+#[test]
+fn test_a_lambda_with_a_null_result_discards_its_value() {
+    let shapes = [
+        "val mk = (): N => (x) => x + 1\nmk()(1)",
+        "val mk = (c: Boolean): N => if c then ((x) => x + 1) else ((x) => x)\nmk(true)(1)",
+        "val mk = (): { \"f\": N } => { \"f\": (x) => x + 1 }\nmk()[\"f\"](1)",
+        "val mk = (): N[] => [(x) => x + 1]\nmk()[0](1)",
+        "val mk = (): N | Null => (x) => x + 1\nmk()",
+        "val mk = (): (Int32) => N => (a) => (x) => x + a\nmk()(1)(2)",
+        "val f: N = if true then ((x) => x + 1) else ((x) => x)\nf(1)",
+        "val f: () => N = () => (x) => x + 1\nf()(1)",
+        "var f: N = (x) => null\nf = (x) => x + 1\nf(1)",
+    ];
+    for shape in shapes {
+        let program = format!("import {{ print }} from \"std/io\"\ntype N = (Int32) => Null\n{shape}\nprint(\"ok\")\n");
+        assert_eq!(run(&program), vec!["ok"], "{program}");
+    }
+}
+
+#[test]
+fn test_an_empty_list_arm_of_a_lambda_body_takes_the_declared_element_type() {
+    let out = run(r#"import { print } from "std/io"
+val lists = (n: Int32): (Int32) => Int32[] => (x) => if x > n then [] else [x, n]
+print("${lists(1)(2)} ${lists(3)(2)}")
+"#);
+    assert_eq!(out, vec!["[] [2, 3]"]);
+}

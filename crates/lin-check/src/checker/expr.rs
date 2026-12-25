@@ -367,10 +367,38 @@ impl Checker {
         }
     }
 
+    /// Check `expr` against a type the program declares, not one guessed for a call's type parameter.
+    pub(crate) fn check_declared(&mut self, expr: &Expr, declared: &Type) -> Result<TypedExpr, Diagnostic> {
+        let outer = std::mem::replace(&mut self.guessed_expectation, false);
+        let typed = self.check_expr(expr, declared);
+        self.guessed_expectation = outer;
+        typed
+    }
+
+    /// A function literal written where the result type is fixed must produce that result.
+    pub(crate) fn require_lambda_result(&mut self, typed: &TypedExpr, expected_ret: &Type, span: Span) -> Result<(), Diagnostic> {
+        let TypedExpr::Function { ret_type, .. } = typed else { return Ok(()) };
+        if self.guessed_expectation
+            || matches!(expected_ret, Type::Null | Type::Never)
+            || crate::compat::contains_free_type_var(expected_ret)
+            || self.types_compatible(ret_type, expected_ret)
+        {
+            return Ok(());
+        }
+        let mut msg = format!("Function body has type {}, declared return type is {}", ret_type, expected_ret);
+        if let Some(breakdown) = self.explain_mismatch(ret_type, expected_ret) {
+            msg.push_str(&breakdown);
+        }
+        Err(self.with_rigid_type_param_help(Diagnostic::error(span, msg), ret_type, expected_ret))
+    }
+
     pub(crate) fn check_expr(&mut self, expr: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         let in_fn_ctx = self.function_typed_context || type_mentions_function(expected);
         let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, in_fn_ctx);
+        // A declared return type inside clears the mark, and an error may leave it cleared.
+        let guessed = self.guessed_expectation;
         let r = self.check_expr_in_context(expr, expected);
+        self.guessed_expectation = guessed;
         self.function_typed_context = prev_fn_ctx;
         r
     }
@@ -1349,6 +1377,10 @@ impl Checker {
             let typed = self.infer_function_with_hints(type_params, params, return_type, body, *span, None, expected_params, expected_ret)?;
             let Err(mismatch) = self.require_lambda_result(&typed, expected_ret, *span) else { return Ok(typed) };
             // A body that only fits once the result type reaches it, such as an empty list under a union.
+            // A nested function literal has had its own retry.
+            if matches!(Self::body_tail_expr(body), Some(Expr::Function { .. })) || matches!(body.as_ref(), Expr::Function { .. }) {
+                return Err(mismatch);
+            }
             self.restore_checker_state(snap);
             let outer = std::mem::replace(&mut self.check_callback_body, true);
             let typed = self.infer_function_with_hints(type_params, params, return_type, body, *span, None, expected_params, expected_ret);
@@ -6030,7 +6062,7 @@ impl Checker {
                 }
             }
         }
-        let typed_value = self.check_expr(value, &expected_ty)?;
+        let typed_value = self.check_declared(value, &expected_ty)?;
         self.span_type_map.push((span, expected_ty.to_string(), def_span));
         // The narrowing survives only when the stored value has the narrowed type's own
         // representation; otherwise the variable is back to its declared type from here on.
@@ -6479,7 +6511,20 @@ pub(crate) fn lambda_for_function(expected: &Type, expr: &lin_parse::ast::Expr) 
             _ => false,
         }
     }
-    type_mentions_function(expected) && leads(expr)
+    type_mentions_function(expected) && !mentions_discarding_function(expected) && leads(expr)
+}
+
+/// Whether `ty` holds a function type with a `Null` result. A function written for one may produce
+/// anything, so the type is not pushed into it from outside.
+fn mentions_discarding_function(ty: &Type) -> bool {
+    match ty {
+        Type::Function { ret, .. } => matches!(**ret, Type::Null) || mentions_discarding_function(ret),
+        Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => mentions_discarding_function(t),
+        Type::Map { value, .. } => mentions_discarding_function(value),
+        Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(mentions_discarding_function),
+        Type::Object { fields, .. } => fields.values().any(mentions_discarding_function),
+        _ => false,
+    }
 }
 
 /// For an expected `Array` type, pushing it into `if`/`match` branches is only sound when every
