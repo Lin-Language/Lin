@@ -53,7 +53,7 @@ fn field_path(name: &str, fields: &[String]) -> PlacePath {
 }
 
 impl Checker {
-    fn resolved(&self, t: &Type) -> Type {
+    pub(crate) fn resolved(&self, t: &Type) -> Type {
         self.resolve_named_body(t).unwrap_or_else(|| t.clone())
     }
 

@@ -236,7 +236,7 @@ impl Checker {
 
     /// The test a read under an unsure narrowing makes: fault unless `held`, a read of the place at
     /// its declared type, is still of the `narrowed` type. `None` where the two admit the same values.
-    pub(crate) fn still_narrowed(&self, held: &TypedExpr, narrowed: &Type, place: &str, span: Span) -> Option<TypedExpr> {
+    pub(crate) fn still_narrowed(&self, held: &TypedExpr, narrowed: &Type, place: &str, cause: &str, span: Span) -> Option<TypedExpr> {
         let declared = held.ty();
         let kept = self.flat_union_members(narrowed);
         let members = self.flat_union_members(&declared);
@@ -253,7 +253,7 @@ impl Checker {
             });
         let fault = TypedExpr::Fault {
             message: format!(
-                "Runtime error: `{place}` was tested, then changed by a later part of the same condition, and no longer holds {narrowed}; bind it to a `val` and test that"
+                "Runtime error: `{place}` was tested, then changed {cause}, and no longer holds {narrowed}; bind it to a `val` and test that"
             ),
             span,
         };
@@ -278,8 +278,8 @@ impl Checker {
     }
 
     /// `read`, after the test of `still_narrowed`.
-    pub(crate) fn checked_read(&self, held: &TypedExpr, narrowed: &Type, place: &str, read: TypedExpr, span: Span) -> TypedExpr {
-        match self.still_narrowed(held, narrowed, place, span) {
+    pub(crate) fn checked_read(&self, held: &TypedExpr, narrowed: &Type, place: &str, cause: &str, read: TypedExpr, span: Span) -> TypedExpr {
+        match self.still_narrowed(held, narrowed, place, cause, span) {
             Some(test) => TypedExpr::Block { ty: read.ty(), stmts: vec![TypedStmt::Expr(test)], expr: Box::new(read), span },
             None => read,
         }
