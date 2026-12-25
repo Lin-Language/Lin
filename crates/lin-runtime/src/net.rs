@@ -30,7 +30,7 @@ use std::sync::Mutex;
 
 use crate::array::{lin_array_length, LinArray};
 use crate::fs::{make_error_tagged, resolve_lin_str};
-use crate::tagged::{lin_box_int32, TaggedVal, TAG_ARRAY};
+use crate::tagged::lin_box_int32;
 
 enum SocketKind {
     Udp(UdpSocket),
@@ -90,12 +90,7 @@ unsafe fn buf_parts(buf: *const u8) -> Option<(*mut u8, usize)> {
     if buf.is_null() {
         return None;
     }
-    let tag = *buf;
-    let lin_arr = if tag == TAG_ARRAY {
-        (*(buf as *const TaggedVal)).payload as *const LinArray
-    } else {
-        buf as *const LinArray
-    };
+    let lin_arr = crate::tagged::list_arg(buf);
     if lin_arr.is_null() {
         return None;
     }

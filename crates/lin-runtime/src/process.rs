@@ -33,7 +33,7 @@ use std::sync::Mutex;
 use crate::array::{lin_array_length, LinArray};
 use crate::fs::{make_error_tagged, make_string};
 use crate::string::LinString;
-use crate::tagged::{lin_box_int32, lin_box_int64, TaggedVal, TAG_ARRAY};
+use crate::tagged::{lin_box_int32, lin_box_int64};
 
 struct ProcEntry {
     child: Child,
@@ -61,12 +61,7 @@ unsafe fn buf_parts(buf: *const u8) -> Option<(*mut u8, usize)> {
     if buf.is_null() {
         return None;
     }
-    let tag = *buf;
-    let lin_arr = if tag == TAG_ARRAY {
-        (*(buf as *const TaggedVal)).payload as *const LinArray
-    } else {
-        buf as *const LinArray
-    };
+    let lin_arr = crate::tagged::list_arg(buf);
     if lin_arr.is_null() {
         return None;
     }
@@ -82,12 +77,7 @@ unsafe fn read_string_array(arr: *const u8) -> Option<Vec<String>> {
     if arr.is_null() {
         return None;
     }
-    let tag = *arr;
-    let lin_arr = if tag == TAG_ARRAY {
-        (*(arr as *const TaggedVal)).payload as *const LinArray
-    } else {
-        arr as *const LinArray
-    };
+    let lin_arr = crate::tagged::list_arg(arr);
     if lin_arr.is_null() {
         return None;
     }

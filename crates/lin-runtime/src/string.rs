@@ -3361,13 +3361,7 @@ pub unsafe extern "C-unwind" fn lin_string_from_utf8(arr: *const u8) -> *mut u8 
     if arr.is_null() {
         return make_error_tagged("fromUtf8: null byte array");
     }
-    // arr may be a TaggedVal*(Array) or a raw LinArray* (see resolve patterns in fs.rs).
-    let head = (arr as *const u64).read_unaligned();
-    let lin_arr = if head == TAG_ARRAY as u64 {
-        (*(arr as *const TaggedVal)).payload as *const LinArray
-    } else {
-        arr as *const LinArray
-    };
+    let lin_arr = crate::tagged::list_arg(arr);
     if lin_arr.is_null() {
         return make_error_tagged("fromUtf8: null byte array");
     }
@@ -3433,12 +3427,7 @@ pub unsafe extern "C-unwind" fn lin_string_from_code_points(arr: *const u8) -> *
         return lin_string_from_bytes(b"".as_ptr(), 0);
     }
     // `arr` may arrive as a TaggedVal*(Array) or a raw LinArray* (same resolution as fromUtf8).
-    let head = (arr as *const u64).read_unaligned();
-    let lin_arr = if head == TAG_ARRAY as u64 {
-        (*(arr as *const TaggedVal)).payload as *const LinArray
-    } else {
-        arr as *const LinArray
-    };
+    let lin_arr = crate::tagged::list_arg(arr);
     if lin_arr.is_null() {
         return lin_string_from_bytes(b"".as_ptr(), 0);
     }
