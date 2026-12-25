@@ -371,7 +371,7 @@ export val stringifyRecords = (records: { String: String }[], opts: CsvOptions =
 // chunks rather than splitting on line boundaries. An unterminated quote at end of input surfaces
 // as an Error at the terminal; the in-flight buffer is capped at 64 MiB.
 import foreign "lin-runtime"
-  val lin_stream_csv_rows: (Stream, Int32) => Stream
+  val lin_stream_csv_rows: (Stream, Int32, Boolean) => Stream
 
 // Lazily parse a byte stream into a stream of CSV rows (`String[]` per row), quote-aware so a
 // quoted field may span newlines without splitting the row. Memory is bounded; a malformed input
@@ -382,13 +382,13 @@ import foreign "lin-runtime"
 //              `parse`.
 // @returns a `Stream<String[]>` of rows.
 export val rows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<String[]> =>
-  lin_stream_csv_rows(src, streamDelimByte(opts))
+  lin_stream_csv_rows(src, streamDelimByte(opts), optTrim(opts))
 
 import foreign "lin-runtime"
-  val lin_stream_csv_records: (Stream, Int32) => Stream<{ String: String }>
+  val lin_stream_csv_records: (Stream, Int32, Boolean) => Stream<{ String: String }>
 
 import foreign "lin-runtime"
-  val lin_stream_csv_records_projected: (Stream, Int32, String[]) => Stream<{ String: String }>
+  val lin_stream_csv_records_projected: (Stream, Int32, Boolean, String[]) => Stream<{ String: String }>
 
 // Lazily parse a byte stream into a stream of keyed records, using the first row as the header.
 // Each subsequent row becomes a record keyed by the header columns. The header is consumed on the
@@ -402,6 +402,6 @@ import foreign "lin-runtime"
 export val recordRows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<{ String: String }> =>
   val cols = opts["columns"]
   return if cols != null && length(cols) > 0 then
-    lin_stream_csv_records_projected(src, streamDelimByte(opts), cols)
+    lin_stream_csv_records_projected(src, streamDelimByte(opts), optTrim(opts), cols)
   else
-    lin_stream_csv_records(src, streamDelimByte(opts))
+    lin_stream_csv_records(src, streamDelimByte(opts), optTrim(opts))

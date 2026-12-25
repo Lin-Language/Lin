@@ -6386,3 +6386,85 @@ show("\n")
     let bad = "csv: delimiter must be a single character that is not '\"', CR, or LF";
     assert_eq!(out, vec![bad; 24]);
 }
+
+#[test]
+fn test_csv_streams_read_what_parse_reads() {
+    const DELIMITERS: [(char, &str); 5] = [(',', ","), (';', ";"), ('\t', "\\t"), (' ', " "), ('\0', "\\u{0}")];
+    const PLAIN: [&str; 10] = ["", "a", "abcdefghijklmnopqrstu", "\u{e9}\u{20ac}", " ", "\t", "  b  ", "\t c d \t", "\0", ";"];
+    const QUOTED: [&str; 5] = ["\"\"", "\" a \"", "\"q,\r\n q\"\"q\t\"", "\" \"", "\"; \t\""];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_string();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut cases = Vec::new();
+    for file in 0..150 {
+        let (delimiter, written) = DELIMITERS[file % DELIMITERS.len()];
+        let mut text = String::new();
+        for _ in 0..below(16) {
+            // A quote after a space is in an unquoted field, which `parse` refuses.
+            match below(8) {
+                0 => text.push_str(QUOTED[below(QUOTED.len())]),
+                1 if file % 7 == 0 => text.push_str(" \"a\""),
+                _ => text.push_str(&PLAIN[below(PLAIN.len())].replace(delimiter, "")),
+            }
+            match below(5) {
+                0 => text.push('\n'),
+                1 => text.push_str("\r\n"),
+                _ => text.push(delimiter),
+            }
+        }
+        if below(2) == 0 {
+            text.pop();
+        }
+        std::fs::write(dir.path().join(format!("{file}.csv")), text).unwrap();
+        cases.push(format!("\"{written}\""));
+    }
+    std::fs::write(dir.path().join("header.csv"), " k ,\tv\t,\" w \"\n 1 , 2 ,\" 3 \"\n").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readFile }} from "std/fs"
+import {{ readStream, chunks }} from "std/stream"
+import {{ parse, parseWithHeader, rows, recordRows, CsvOptions }} from "std/csv"
+import {{ toString }} from "std/string"
+import {{ for }} from "std/iter"
+import {{ push }} from "std/array"
+val check = (file: Int32, delimiter: String, trim: Boolean, size: Int32) =>
+  val path = "{root}/${{file}}.csv"
+  val text = readFile(path)
+  val opts: CsvOptions = {{ "delimiter": delimiter, "trim": trim }}
+  if text is Error then print(text["message"]) else
+    val streamed: String[][] = []
+    val end = readStream(path).chunks(size).rows(opts).for(row => push(streamed, row))
+    val parsed = parse(text, opts)
+    val eager = if parsed is Error then "error" else toString(parsed)
+    val lazy = if end is Error then "error" else toString(streamed)
+    if eager != lazy then print("rows ${{file}} ${{trim}} ${{size}}: ${{eager}} ${{lazy}}")
+    val records: {{ String: String }}[] = []
+    val recordsEnd = readStream(path).chunks(size).recordRows(opts).for(row => push(records, row))
+    val keyed = parseWithHeader(text, opts)
+    val eagerKeyed = if keyed is Error then "error" else toString(keyed)
+    val lazyKeyed = if recordsEnd is Error then "error" else toString(records)
+    if eagerKeyed != lazyKeyed then print("records ${{file}} ${{trim}} ${{size}}: ${{eagerKeyed}} ${{lazyKeyed}}")
+var file = 0
+[{delimiters}].for(delimiter =>
+  [false, true].for(trim =>
+    [1, 3, 16, 4096].for(size => check(file, delimiter, trim, size)))
+  file = file + 1
+)
+val header = (trim: Boolean) =>
+  val _ = readStream("{root}/header.csv").recordRows({{ "trim": trim, "columns": ["k", "v", " w "] }}).for(row => print(toString(row)))
+header(true)
+header(false)
+"#,
+        delimiters = cases.join(", ")
+    ));
+    assert_eq!(
+        out,
+        vec![r#"{"k": "1", "v": "2", " w ": " 3 "}"#, r#"{" w ": " 3 "}"#]
+    );
+}
