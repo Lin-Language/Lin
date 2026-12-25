@@ -5,13 +5,13 @@
 //! out. Whatever asks whether two types are one type, to convert a value between them or to describe
 //! it, asks here.
 
-use crate::types::Type;
+use crate::types::{memoised_identity, Type};
 
 impl Type {
     /// A hash that two types share only when they hold the same values, or 0 when it cannot be told.
     /// A recursive type hashes the same wherever its expansion starts.
     pub fn identity(&self) -> u64 {
-        TypeGraph::default().hash_of(self)
+        memoised_identity(self, || TypeGraph::default().hash_of(self))
     }
 
     /// Whether `self` and `other` are known to be one type.
@@ -24,7 +24,8 @@ impl Type {
 #[derive(Default)]
 pub(crate) struct TypeGraph {
     nodes: Vec<(String, Vec<usize>)>,
-    index: std::collections::HashMap<String, usize>,
+    /// Nodes by the fingerprint of the type they were built for.
+    index: std::collections::HashMap<u128, usize>,
 }
 
 /// The label of a union node, whose hash is its sole member's when it has one.
@@ -35,30 +36,45 @@ const IDENTITY_DEPTH: usize = 32;
 
 impl TypeGraph {
     fn hash_of(&mut self, ty: &Type) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let hash = |value: &(&str, &[u64])| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            value.hash(&mut hasher);
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let Some(root) = self.node(ty) else { return 0 };
+        // Each node's hasher with its label already in it.
+        let labelled: Vec<DefaultHasher> = self
+            .nodes
+            .iter()
+            .map(|(label, _)| {
+                let mut hasher = DefaultHasher::new();
+                label.as_str().hash(&mut hasher);
+                hasher
+            })
+            .collect();
+        let finish = |node: usize, below: &[u64]| {
+            let mut hasher = labelled[node].clone();
+            below.hash(&mut hasher);
             hasher.finish()
         };
-        let Some(root) = self.node(ty) else { return 0 };
-        let mut hashes: Vec<u64> = self.nodes.iter().map(|(label, _)| hash(&(label, &[]))).collect();
+        let mut hashes: Vec<u64> = (0..self.nodes.len()).map(|node| finish(node, &[])).collect();
+        let mut next = hashes.clone();
+        let mut below: Vec<u64> = Vec::new();
         for _ in 0..IDENTITY_DEPTH {
-            hashes = self
-                .nodes
-                .iter()
-                .map(|(label, children)| {
-                    let mut below: Vec<u64> = children.iter().map(|&c| hashes[c]).collect();
-                    if label == UNION_LABEL {
-                        below.sort_unstable();
-                        below.dedup();
-                        if let [only] = below[..] {
-                            return only;
-                        }
+            for (node, (label, children)) in self.nodes.iter().enumerate() {
+                // A node with nothing below it holds the value it started with.
+                if children.is_empty() && label != UNION_LABEL {
+                    continue;
+                }
+                below.clear();
+                below.extend(children.iter().map(|&c| hashes[c]));
+                if label == UNION_LABEL {
+                    below.sort_unstable();
+                    below.dedup();
+                    if let [only] = below[..] {
+                        next[node] = only;
+                        continue;
                     }
-                    hash(&(label, &below))
-                })
-                .collect();
+                }
+                next[node] = finish(node, &below);
+            }
+            std::mem::swap(&mut hashes, &mut next);
         }
         hashes[root].max(1)
     }
@@ -75,7 +91,7 @@ impl TypeGraph {
                 return self.node(&base);
             }
         }
-        let key = format!("{ty:?}");
+        let key = ty.fingerprint();
         if let Some(&at) = self.index.get(&key) {
             return Some(at);
         }

@@ -1007,6 +1007,7 @@ impl Type {
     /// although the record `D` is only a name.
     fn slot_form_unknown(&self) -> bool {
         match self {
+            _ if !self.mentions_generic_or_named() => false,
             _ if self.is_boxed_record_union() => false,
             Type::Array(_) | Type::Map { .. } => !self.holds_records_by_name(),
             Type::Union(members) => members.iter().any(Type::slot_form_unknown),
@@ -1037,10 +1038,12 @@ impl Type {
             return false;
         }
         let mut count = 0;
-        records(self, &mut count)
-            && count > 1
-            && !Type::sum_type_or_null(&self.with_literal_union_fields_widened())
-            && !self.spells_a_declared_sum()
+        if !records(self, &mut count) || count < 2 {
+            return false;
+        }
+        memoised(&BOXED_RECORD_UNION_MEMO, self.fingerprint(), || {
+            !Type::sum_type_or_null(&self.with_literal_union_fields_widened()) && !self.spells_a_declared_sum()
+        })
     }
 
     /// Whether these are the records of a declared sum. A sum written out can fail the sum test its
@@ -1049,20 +1052,29 @@ impl Type {
         let (mut records, mut null) = (Vec::new(), false);
         self.union_records(&mut Vec::new(), &mut records, &mut null);
         let written = Type::Union(records).identity();
-        let declared: Vec<(String, Type)> = SUM_ALIASES.with(|m| {
-            m.borrow().iter().flat_map(|(name, layouts)| layouts.iter().map(move |(_, body)| (name.clone(), body.clone()))).collect()
+        if written == 0 {
+            return false;
+        }
+        let declared = memoised_while(&DECLARATION_GENERATION, &DECLARED_SUMS_MEMO, (), || {
+            let aliases: Vec<(String, Type)> = SUM_ALIASES.with(|m| {
+                m.borrow().iter().flat_map(|(name, layouts)| layouts.iter().map(move |(_, body)| (name.clone(), body.clone()))).collect()
+            });
+            let mut declared: std::collections::HashMap<u64, Vec<(String, Type)>> = Default::default();
+            for (name, body) in aliases {
+                declared.entry(body.identity()).or_default().push((name, body));
+            }
+            std::rc::Rc::new(declared)
         });
-        written != 0
-            && declared.iter().filter(|(_, body)| body.identity() == written).any(|(name, body)| {
-                // Asking whether a declared body is a sum asks about its fields, which may name it again.
-                if RU_VISITING.with(|v| !v.borrow_mut().insert(name.clone())) {
-                    NR_GUARD_HITS.with(|h| h.set(h.get() + 1));
-                    return true;
-                }
-                let sum = Type::sum_type_or_null(&body.with_literal_union_fields_widened());
-                RU_VISITING.with(|v| v.borrow_mut().remove(name));
-                sum
-            })
+        declared.get(&written).into_iter().flatten().any(|(name, body)| {
+            // Asking whether a declared body is a sum asks about its fields, which may name it again.
+            if RU_VISITING.with(|v| !v.borrow_mut().insert(name.clone())) {
+                NR_GUARD_HITS.with(|h| h.set(h.get() + 1));
+                return true;
+            }
+            let sum = Type::sum_type_or_null(&body.with_literal_union_fields_widened());
+            RU_VISITING.with(|v| v.borrow_mut().remove(name));
+            sum
+        })
     }
 
     /// A record's field type with a record union written out in it, or in a list or map in it, spelled
@@ -1098,11 +1110,14 @@ impl Type {
 
     /// The first declared record union, by name, that holds the records `written` does.
     fn record_union_named(written: &Type) -> Option<String> {
-        let mut names: Vec<String> = UNION_ALIASES.with(|m| m.borrow().keys().cloned().collect());
-        names.sort_unstable();
-        let id = written.identity();
-        names.into_iter().find(|name| {
-            id != 0 && Type::is_record_union_name(name) && Type::Named(name.clone()).identity() == id
+        memoised(&RECORD_UNION_NAMED_MEMO, written.fingerprint(), || {
+            let id = written.identity();
+            if id == 0 {
+                return None;
+            }
+            let mut names: Vec<String> = UNION_ALIASES.with(|m| m.borrow().keys().cloned().collect());
+            names.sort_unstable();
+            names.into_iter().find(|name| Type::Named(name.clone()).identity() == id && Type::is_record_union_name(name))
         })
     }
 
@@ -1125,6 +1140,11 @@ impl Type {
 
     /// Whether `name` is a declared recursive union of records that is not held as a sum.
     fn is_record_union_name(name: &str) -> bool {
+        let key = (name.to_string(), MAP_RULES.with(|r| r.get()));
+        memoised(&RECORD_UNION_NAME_MEMO, key, || Type::is_record_union_name_uncached(name))
+    }
+
+    fn is_record_union_name_uncached(name: &str) -> bool {
         let records_only = Type::is_sum_alias_name(name)
             && UNION_ALIASES.with(|m| {
                 m.borrow().get(name).is_some_and(|layouts| {
@@ -1552,10 +1572,13 @@ impl Type {
     /// union makes it one only when the record is itself a member of such a union: any other record
     /// holding the union is a map, as the union's own records were.
     pub fn sealable_record_fields(fields: &IndexMap<String, Type>) -> bool {
-        fields.values().all(Type::is_sealed_field)
-            && (MAP_RULES.with(|r| r.get())
-                || Type::by_map_layout_rules(|| fields.values().all(Type::is_sealed_field))
-                || Type::is_record_union_member(fields))
+        let key = (Type::fields_fingerprint(fields), MAP_RULES.with(|r| r.get()));
+        memoised(&SEALABLE_FIELDS_MEMO, key, || {
+            fields.values().all(Type::is_sealed_field)
+                && (MAP_RULES.with(|r| r.get())
+                    || Type::by_map_layout_rules(|| fields.values().all(Type::is_sealed_field))
+                    || Type::is_record_union_member(fields))
+        })
     }
 
     /// Whether a value of `ty` is a record only because it belongs to a recursive union: any other
@@ -1565,19 +1588,39 @@ impl Type {
     }
 
     pub(crate) fn is_record_union_member(fields: &IndexMap<String, Type>) -> bool {
+        if MEMBER_UNIONS.with(|m| m.borrow().is_empty()) {
+            return false;
+        }
+        fn names(fields: &IndexMap<String, Type>) -> Vec<String> {
+            let mut names: Vec<String> = fields.keys().cloned().collect();
+            names.sort_unstable();
+            names
+        }
         fn identity(fields: &IndexMap<String, Type>) -> u64 {
             Type::object(fields.clone()).with_literal_union_fields_widened().identity()
         }
-        let id = identity(fields);
-        let unions: Vec<(String, Type)> =
-            MEMBER_UNIONS.with(|m| m.borrow().iter().map(|(n, u)| (n.clone(), u.clone())).collect());
-        id != 0
-            && unions.iter().any(|(name, union)| {
+        // Each record of a member union, by its field names: its identity and its union's name.
+        let members = memoised_while(&DECLARATION_GENERATION, &MEMBER_RECORDS_MEMO, (), || {
+            let unions: Vec<(String, Type)> =
+                MEMBER_UNIONS.with(|m| m.borrow().iter().map(|(n, u)| (n.clone(), u.clone())).collect());
+            let mut members: std::collections::HashMap<Vec<String>, Vec<(u64, String)>> = Default::default();
+            for (name, union) in unions {
                 let (mut records, mut null) = (Vec::new(), false);
                 union.union_records(&mut Vec::new(), &mut records, &mut null);
-                records.iter().any(|r| matches!(r, Type::Object { fields, .. } if identity(fields) == id))
-                    && (!Type::is_sum_alias_name(name) || Type::is_record_union_name(name))
-            })
+                for record in &records {
+                    if let Type::Object { fields, .. } = record {
+                        members.entry(names(fields)).or_default().push((identity(fields), name.clone()));
+                    }
+                }
+            }
+            std::rc::Rc::new(members)
+        });
+        let Some(candidates) = members.get(&names(fields)) else { return false };
+        let id = identity(fields);
+        id != 0
+            && candidates
+                .iter()
+                .any(|(other, name)| *other == id && (!Type::is_sum_alias_name(name) || Type::is_record_union_name(name)))
     }
 
     /// Record the recursive union of records declared as `name`, before any record is asked whether it
@@ -1588,6 +1631,7 @@ impl Type {
             return false;
         }
         bump_alias_generation();
+        DECLARATION_GENERATION.with(|g| g.set(g.get() + 1));
         MEMBER_UNIONS.with(|m| m.borrow_mut().insert(name.to_string(), ty.clone()));
         true
     }
@@ -1706,9 +1750,20 @@ impl Type {
     }
 
     /// A 128-bit key for this exact form, including what `PartialEq` ignores.
-    fn fingerprint(&self) -> u128 {
+    pub(crate) fn fingerprint(&self) -> u128 {
         let mut f = Fingerprint(0, 1);
         f.ty(self);
+        (u128::from(f.0) << 64) | u128::from(f.1)
+    }
+
+    /// [`Self::fingerprint`] for the fields of a record.
+    fn fields_fingerprint(fields: &IndexMap<String, Type>) -> u128 {
+        let mut f = Fingerprint(0, 1);
+        f.word(fields.len() as u64);
+        for (name, ty) in fields {
+            f.text(name);
+            f.ty(ty);
+        }
         (u128::from(f.0) << 64) | u128::from(f.1)
     }
 
@@ -1739,25 +1794,7 @@ impl Type {
     }
 
     fn sum_type_discriminant_memoised(ty: &Type) -> Option<String> {
-        let guard_hits = NR_GUARD_HITS.with(|h| h.get());
-        let key = ty.fingerprint();
-        let generation = ALIAS_GENERATION.with(|g| g.get());
-        let hit = SUM_DISCRIMINANT_MEMO.with(|m| {
-            let mut m = m.borrow_mut();
-            if m.0 != generation {
-                m.0 = generation;
-                m.1.clear();
-            }
-            m.1.get(&key).cloned()
-        });
-        if let Some(r) = hit {
-            return r;
-        }
-        let r = Type::sum_type_discriminant_uncached(ty);
-        if ALIAS_GENERATION.with(|g| g.get()) == generation && NR_GUARD_HITS.with(|h| h.get()) == guard_hits {
-            SUM_DISCRIMINANT_MEMO.with(|m| m.borrow_mut().1.insert(key, r.clone()));
-        }
-        r
+        memoised(&SUM_DISCRIMINANT_MEMO, ty.fingerprint(), || Type::sum_type_discriminant_uncached(ty))
     }
 
     fn sum_type_discriminant_uncached(ty: &Type) -> Option<String> {
@@ -2127,6 +2164,7 @@ impl Type {
                 // Comparing layouts reads the registries, so none is held while it runs.
                 let mut kept = SUM_ALIASES.with(|m| m.borrow().get(name).cloned().unwrap_or_default());
                 kept.retain(|(t, u)| !(*t == tags && Type::same_sum_layout(u, ty)));
+                DECLARATION_GENERATION.with(|g| g.set(g.get() + 1));
                 SUM_ALIASES.with(|m| m.borrow_mut().insert(name.to_string(), kept));
             }
             return false;
@@ -2271,7 +2309,11 @@ impl Type {
 
     /// Record that the declaration `name` is of a record type, sealable or not.
     pub fn register_record_name(name: &str) -> bool {
-        RECORD_NAMES.with(|m| m.borrow_mut().insert(name.to_string()))
+        let added = RECORD_NAMES.with(|m| m.borrow_mut().insert(name.to_string()));
+        if added {
+            bump_alias_generation();
+        }
+        added
     }
 
     fn is_record_name(name: &str) -> bool {
@@ -2366,19 +2408,28 @@ impl Type {
     /// Record an expansion of the recursive alias `name`, so that `Named(name)` can be unfolded.
     pub fn register_alias_body(name: &str, ty: &Type) {
         ALIAS_BODIES.with(|m| {
-            m.borrow_mut().entry(name.to_string()).or_insert_with(|| ty.clone());
+            m.borrow_mut().entry(name.to_string()).or_insert_with(|| {
+                bump_alias_generation();
+                DECLARATION_GENERATION.with(|g| g.set(g.get() + 1));
+                ty.clone()
+            });
         });
     }
 
     /// An expansion of the recursive alias `name`.
     pub fn alias_body(name: &str) -> Option<Type> {
-        ALIAS_BODIES.with(|m| m.borrow().get(name).cloned())
+        let body = ALIAS_BODIES.with(|m| m.borrow().get(name).cloned());
+        if body.is_none() {
+            MISSED_BODIES.with(|c| c.set(c.get() + 1));
+        }
+        body
     }
 
     fn insert_sum_alias(name: &str, tags: Vec<String>, ty: Type) {
         bump_alias_generation();
         let known = SUM_ALIASES.with(|m| m.borrow().get(name).cloned().unwrap_or_default());
         if !known.iter().any(|(t, u)| *t == tags && Type::same_sum_layout(u, &ty)) {
+            DECLARATION_GENERATION.with(|g| g.set(g.get() + 1));
             SUM_ALIASES.with(|m| m.borrow_mut().entry(name.to_string()).or_default().push((tags, ty)));
         }
     }
@@ -2642,6 +2693,8 @@ impl Type {
     /// Forget every registered sum alias (a new compilation starts).
     pub fn clear_sum_aliases() {
         bump_alias_generation();
+        DECLARATION_GENERATION.with(|g| g.set(g.get() + 1));
+        IDENTITIES.with(|m| m.borrow_mut().clear());
         SUM_ALIASES.with(|m| m.borrow_mut().clear());
         UNION_ALIASES.with(|m| m.borrow_mut().clear());
         ALIAS_BODIES.with(|m| m.borrow_mut().clear());
@@ -2745,9 +2798,21 @@ thread_local! {
     /// Bumped whenever an alias registry changes, so a memoised sum-eligibility answer is only reused
     /// against the registries it was computed under.
     static ALIAS_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// `sum_type_discriminant` answers by the fingerprint of the type's exact form (the generation they are valid for, then the map).
-    /// An answer that relied on the recursion guard is not recorded.
-    static SUM_DISCRIMINANT_MEMO: RefCell<(u64, std::collections::HashMap<u128, Option<String>>)> = RefCell::new((0, std::collections::HashMap::new()));
+    /// Bumped when an alias body, a member union or a sum alias changes, and when the registries are cleared.
+    static DECLARATION_GENERATION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Times `alias_body` found no body: an answer computed while this moved may change with the next one added.
+    static MISSED_BODIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Identities by fingerprint, since the registries were last cleared: where a body was missing, the
+    /// declaration generation the identity holds for, and the identity.
+    static IDENTITIES: RefCell<std::collections::HashMap<u128, (Option<u64>, u64)>> = Default::default();
+    /// `sum_type_discriminant` answers by the fingerprint of the type's exact form.
+    static SUM_DISCRIMINANT_MEMO: Memo<u128, Option<String>> = Default::default();
+    static SEALABLE_FIELDS_MEMO: Memo<(u128, bool), bool> = Default::default();
+    static BOXED_RECORD_UNION_MEMO: Memo<u128, bool> = Default::default();
+    static RECORD_UNION_NAMED_MEMO: Memo<u128, Option<String>> = Default::default();
+    static RECORD_UNION_NAME_MEMO: Memo<(String, bool), bool> = Default::default();
+    static DECLARED_SUMS_MEMO: Memo<(), std::rc::Rc<std::collections::HashMap<u64, Vec<(String, Type)>>>> = Default::default();
+    static MEMBER_RECORDS_MEMO: Memo<(), std::rc::Rc<std::collections::HashMap<Vec<String>, Vec<(u64, String)>>>> = Default::default();
     /// Declared opaque type ids grouped by source name (see `Type::register_opaque_id`).
     static OPAQUE_IDS: RefCell<std::collections::HashMap<String, std::collections::HashSet<String>>> =
         RefCell::new(std::collections::HashMap::new());
@@ -3217,6 +3282,65 @@ impl Fingerprint {
             }
         }
     }
+}
+
+/// Answers that hold for as long as the alias registries they were computed from: the generation
+/// they are valid for, then the answers.
+type Memo<K, V> = RefCell<(u64, std::collections::HashMap<K, V>)>;
+
+/// `compute()`, remembered in `memo` until an alias registry changes. An answer that relied on a
+/// recursion guard depends on who asked, and is not recorded.
+fn memoised<K: std::hash::Hash + Eq, V: Clone>(
+    memo: &'static std::thread::LocalKey<Memo<K, V>>,
+    key: K,
+    compute: impl FnOnce() -> V,
+) -> V {
+    memoised_while(&ALIAS_GENERATION, memo, key, compute)
+}
+
+/// [`memoised`], for an answer that holds until `generations` moves.
+fn memoised_while<K: std::hash::Hash + Eq, V: Clone>(
+    generations: &'static std::thread::LocalKey<std::cell::Cell<u64>>,
+    memo: &'static std::thread::LocalKey<Memo<K, V>>,
+    key: K,
+    compute: impl FnOnce() -> V,
+) -> V {
+    let guard_hits = NR_GUARD_HITS.with(|h| h.get());
+    let generation = generations.with(|g| g.get());
+    let hit = memo.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.0 != generation {
+            m.0 = generation;
+            m.1.clear();
+        }
+        m.1.get(&key).cloned()
+    });
+    if let Some(answer) = hit {
+        return answer;
+    }
+    let answer = compute();
+    if generations.with(|g| g.get()) == generation && NR_GUARD_HITS.with(|h| h.get()) == guard_hits {
+        memo.with(|m| m.borrow_mut().1.insert(key, answer.clone()));
+    }
+    answer
+}
+
+/// The identity of `ty`, computed by `compute` once for as long as it holds: a body is never replaced,
+/// so one that found every body it asked for holds until the registries are cleared.
+pub(crate) fn memoised_identity(ty: &Type, compute: impl FnOnce() -> u64) -> u64 {
+    let key = ty.fingerprint();
+    let declarations = DECLARATION_GENERATION.with(|g| g.get());
+    let hit = IDENTITIES.with(|m| m.borrow().get(&key).copied());
+    if let Some((held_for, identity)) = hit {
+        if held_for.is_none_or(|g| g == declarations) {
+            return identity;
+        }
+    }
+    let missed = MISSED_BODIES.with(|c| c.get());
+    let identity = compute();
+    let held_for = (MISSED_BODIES.with(|c| c.get()) != missed).then_some(declarations);
+    IDENTITIES.with(|m| m.borrow_mut().insert(key, (held_for, identity)));
+    identity
 }
 
 fn bump_alias_generation() {
