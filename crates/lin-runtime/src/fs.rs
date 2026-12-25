@@ -615,6 +615,10 @@ pub unsafe extern "C-unwind" fn lin_fs_glob(pattern: *const u8) -> *mut u8 {
 pub unsafe extern "C" fn lin_fs_temp_file(prefix: *const u8, suffix: *const u8) -> *mut u8 {
     let prefix_str = resolve_lin_str(prefix).unwrap_or_default();
     let suffix_str = resolve_lin_str(suffix).unwrap_or_default();
+    // The name is joined to the temp folder, so a separator in either part would lead out of it.
+    if [&prefix_str, &suffix_str].iter().any(|part| part.chars().any(std::path::is_separator)) {
+        return make_error_tagged("a temp file prefix or suffix cannot contain a path separator");
+    }
     let mut builder = tempfile::Builder::new();
     builder.prefix(&prefix_str).suffix(&suffix_str);
     let named = match builder.tempfile() {

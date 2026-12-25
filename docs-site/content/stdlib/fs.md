@@ -350,7 +350,8 @@ val tempFile = (opts: TempFileOpts | Null): String | Error
 Create a unique, empty 0600 temp file and return its absolute path. Performs no cleanup (delete
 it with `rm`); prefer withTempFile unless the file must outlive a single lexical scope.
 - **`opts`** — accepts `{ prefix, suffix }` to shape the generated name (e.g. a `.ext` suffix).
-- **Returns** the new file's absolute path, or an Error if it cannot be created.
+- **Returns** the new file's absolute path, or an Error if it cannot be created or if the prefix or
+  suffix contains a path separator.
 
 #### `tempDir`
 

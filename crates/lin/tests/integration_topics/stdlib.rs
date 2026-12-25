@@ -5855,3 +5855,85 @@ show(mv("{root}/soft", "{root}/elsewhere"))
     assert_eq!(std::fs::read_link(format!("{root}/elsewhere")).unwrap().to_str(), Some("x"));
     assert_eq!(std::fs::read_to_string(format!("{root}/x")).unwrap(), "data");
 }
+
+#[cfg(unix)]
+#[test]
+fn test_a_stream_does_not_write_over_a_file_it_reads() {
+    let (_dir, root) = fs_sandbox();
+    let file = format!("{root}/x");
+    std::fs::write(&file, "a\nb\n").unwrap();
+    std::fs::write(format!("{root}/y"), "c\n").unwrap();
+    std::os::unix::fs::symlink(&file, format!("{root}/soft")).unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, lines, writeStream, writeLines, drain }} from "std/stream"
+import {{ gzip, gunzip }} from "std/compress"
+import {{ map, filter, take, concat }} from "std/iter"
+val show = (r: Null | Error): Null => print(if r is Error then "error" else "ok")
+show(readStream("{root}/x").writeStream("{root}/x").drain())
+show(readStream("{root}/x").writeStream("{root}/soft").drain())
+show(readStream("{root}/x").lines().writeLines("{root}/x").drain())
+show(readStream("{root}/x").lines().map(l => l).filter(_ => true).take(1).writeLines("{root}/x").drain())
+show(readStream("{root}/y").lines().concat(readStream("{root}/x").lines()).take(3).writeLines("{root}/x").drain())
+show(readStream("{root}/x").gzip().gunzip().writeStream("{root}/x").drain())
+show(readStream("{root}/y").writeStream("{root}/copy").drain())
+"#
+    ));
+    assert_eq!(out, vec!["error", "error", "error", "error", "error", "error", "ok"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "a\nb\n");
+    assert_eq!(std::fs::read_to_string(format!("{root}/copy")).unwrap(), "c\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_a_stream_still_writes_to_devices_and_pipes() {
+    let (_dir, root) = fs_sandbox();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, writeStream, drain }} from "std/stream"
+val show = (r: Null | Error): Null => print(if r is Error then r["message"] else "ok")
+show(readStream("/dev/null").writeStream("/dev/null").drain())
+show(readStream("{root}/target/keep").writeStream("/dev/null").drain())
+"#
+    ));
+    assert_eq!(out, vec!["ok", "ok"]);
+}
+
+#[test]
+fn test_a_temp_name_with_a_separator_is_an_error() {
+    let out = run(r#"import { print } from "std/io"
+import { tempFile, rm } from "std/fs"
+val show = (r: String | Error): Null =>
+  if r is Error then print("error")
+  else
+    val _ = rm(r, {})
+    print("made")
+show(tempFile({ "prefix": "../../x-" }))
+show(tempFile({ "prefix": "a/b" }))
+show(tempFile({ "suffix": "/../x" }))
+show(tempFile({ "prefix": "lin-", "suffix": ".tmp" }))
+"#);
+    assert_eq!(out, vec!["error", "error", "error", "made"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_a_bounded_stream_can_append_to_the_file_it_reads() {
+    let (_dir, root) = fs_sandbox();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, lines }} from "std/stream"
+import {{ for, take, takeWhile }} from "std/iter"
+import {{ writeFile, appendFile, readFile }} from "std/fs"
+val x = "{root}/x"
+val add = (line: String) =>
+  val _ = appendFile(x, "${{line}}\n")
+val _a = writeFile(x, "a\nb\nc\nd\n")
+val _b = readStream(x).lines().take(2).for(add)
+val _c = readStream(x).lines().takeWhile(line => line != "c").for(add)
+val text = readFile(x)
+if text is String then print(text)
+"#
+    ));
+    assert_eq!(out.join("\n").trim_end(), "a\nb\nc\nd\na\nb\na\nb");
+}
