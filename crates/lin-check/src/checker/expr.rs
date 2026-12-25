@@ -6441,6 +6441,10 @@ impl Checker {
                         Expr::Ident(name, _) => self.value_for_copied_member(name, &typed_key, value, typed_value, field_ty, span)?,
                         _ => (typed_value, field_ty.clone()),
                     };
+                    // The assignment's value takes this type, and a sum spelt by its alias alone
+                    // would be read as a boxed value.
+                    let expanded = self.expand_named_aliases(&field_ty);
+                    let field_ty = if matches!(field_ty, Type::Named(_)) && Type::sum_type_or_null(&expanded) { expanded } else { field_ty };
                     if typed_value.ty() != field_ty {
                         let from = typed_value.ty();
                         TypedExpr::Coerce { expr: Box::new(typed_value), from, to: field_ty, span }
