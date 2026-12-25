@@ -41,6 +41,7 @@ pub fn run(args: &RunArgs) {
         debug: args.debug,
         pgo: lin_compile::PgoMode::None,
         reuse: true,
+        split_objects: true,
     };
 
     let path = args.file.display().to_string();

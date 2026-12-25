@@ -41,6 +41,9 @@ pub struct CompileOptions {
     pub pgo: PgoMode,
     /// Take the binary an earlier build of the same program kept, and keep this one (COMPILER.md § Build cache).
     pub reuse: bool,
+    /// Emit a large module as several objects on several threads (COMPILER.md § Parallel object emission).
+    /// Off where the caller already builds a program per core.
+    pub split_objects: bool,
 }
 
 #[derive(Debug)]
@@ -797,8 +800,27 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         beside(&opts.output_path, &format!(".{}.{}.o", std::process::id(), seq))
     };
-    let object = TempFile(obj_path.clone());
-    cg.emit_object_file(&obj_path).map_err(CompileError::Codegen)?;
+    // A large module is emitted as several objects, on several threads. Debug, sanitised and instrumented
+    // builds keep one, and so do hosts whose object format this has not been tried on.
+    let split = cfg!(target_os = "linux")
+        && opts.split_objects
+        && !opts.debug
+        && !opts.coverage
+        && !sanitize_address
+        && matches!(opts.pgo, PgoMode::None)
+        && std::env::var_os("LIN_BC_RUNTIME").is_none();
+    let parts = if split { cg.object_parts(codegen_parts_limit()) } else { 1 };
+    let objects: Vec<TempFile> = if parts == 1 {
+        vec![TempFile(obj_path)]
+    } else {
+        (0..parts).map(|i| TempFile(beside(&obj_path, &format!(".{i}.o")))).collect()
+    };
+    let obj_paths: Vec<PathBuf> = objects.iter().map(|o| o.0.clone()).collect();
+    if parts == 1 {
+        cg.emit_object_file(&obj_paths[0]).map_err(CompileError::Codegen)?;
+    } else {
+        cg.emit_split_objects(&obj_paths).map_err(CompileError::Codegen)?;
+    }
 
     // 7. Collect foreign library paths and validate they exist
     let foreign_libs = cg.foreign_lib_paths.clone();
@@ -813,17 +835,27 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
     }
 
     // 8. Link with runtime and any foreign libraries
-    link(&obj_path, &opts.output_path, &foreign_libs, opts.coverage, &opts.pgo, opts.debug, spawns_threads)?;
+    link(&obj_paths, &opts.output_path, &foreign_libs, opts.coverage, &opts.pgo, opts.debug, spawns_threads)?;
 
     // The .o file is kept for debug builds: on Linux lldb reads DWARF from the linked binary, but on macOS
     // the debug map points lldb at the individual .o, so removing it breaks source-line debugging there.
     if opts.debug {
-        std::mem::forget(object);
+        std::mem::forget(objects);
     }
 
     // A foreign library is found and linked by the system toolchain, from files no key here names.
     keep &= foreign_libs.is_empty();
     Ok(Built { sources, keep })
+}
+
+/// `LIN_CODEGEN_PARTS=<n>`: the most objects a module is emitted as; `1` emits it whole, on one thread.
+fn codegen_parts_limit() -> Option<usize> {
+    let value = std::env::var("LIN_CODEGEN_PARTS").ok()?;
+    let limit = value.trim().parse().ok();
+    if limit.is_none() {
+        eprintln!("warning: LIN_CODEGEN_PARTS ignored: expected a number of objects");
+    }
+    limit
 }
 
 /// `output` with `suffix` added to its whole name: `x.a` and `x.b` share no file.
@@ -1327,7 +1359,7 @@ fn resolve_foreign_path(decl_dir: &Path, path: &str) -> String {
     }
 }
 
-fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: bool, pgo: &PgoMode, debug: bool, shared_runtime: bool) -> Result<(), CompileError> {
+fn link(obj_paths: &[PathBuf], output_path: &Path, foreign_libs: &[String], coverage: bool, pgo: &PgoMode, debug: bool, shared_runtime: bool) -> Result<(), CompileError> {
     let pgo_gen = matches!(pgo, PgoMode::Generate);
 
     // Pick the link path (COMPILER.md § Bundled linker): the embedded lld + bundled static-musl sysroot when installed
@@ -1356,7 +1388,7 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     let choice = toolchain::choose_linker(pref, cfg!(target_os = "linux"), system_reason, status)
         .map_err(CompileError::Link)?;
     let bundled_problem = match choice {
-        toolchain::LinkerChoice::Bundled(tc) => return link_bundled(&tc, obj_path, output_path, shared_runtime),
+        toolchain::LinkerChoice::Bundled(tc) => return link_bundled(&tc, obj_paths, output_path, shared_runtime),
         toolchain::LinkerChoice::System { bundled_problem } => bundled_problem,
     };
     if let Some(problem) = &bundled_problem {
@@ -1376,7 +1408,7 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
     let driver = if coverage || pgo_gen || sanitize { coverage_link_driver() } else { "cc".to_string() };
 
     let mut cmd = Command::new(&driver);
-    cmd.arg(obj_path)
+    cmd.args(obj_paths)
         .arg("-o")
         .arg(output_path);
 
@@ -1564,8 +1596,8 @@ fn link(obj_path: &Path, output_path: &Path, foreign_libs: &[String], coverage: 
 /// executable; needs no system C compiler. The runtime archive is the toolchain's own musl build
 /// (`<toolchain>/sysroot/liblin_runtime.a`) — `LIN_RUNTIME_LIB` / `find_runtime_lib()` locate the
 /// HOST (glibc) runtime for the system-`cc` path and are deliberately not consulted here.
-fn link_bundled(tc: &toolchain::BundledToolchain, obj_path: &Path, output_path: &Path, shared_runtime: bool) -> Result<(), CompileError> {
-    let mut cmd = tc.link_command(obj_path, output_path, shared_runtime);
+fn link_bundled(tc: &toolchain::BundledToolchain, obj_paths: &[PathBuf], output_path: &Path, shared_runtime: bool) -> Result<(), CompileError> {
+    let mut cmd = tc.link_command(obj_paths, output_path, shared_runtime);
     log_link_command(&cmd);
     let output = cmd.output().map_err(|e| {
         CompileError::Link(format!(
