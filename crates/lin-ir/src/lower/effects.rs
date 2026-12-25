@@ -868,12 +868,22 @@ impl EffectIndex {
     }
 }
 
-fn mentions(e: &TypedExpr, slot: usize) -> bool {
+pub(crate) fn mentions(e: &TypedExpr, slot: usize) -> bool {
     if matches!(e, TypedExpr::LocalGet { slot: s, .. } if *s == slot) {
         return true;
     }
     let mut found = false;
     crate::monomorphize::for_each_child(e, &mut |child| found |= mentions(child, slot));
+    found
+}
+
+/// Whether a function literal in `e`, which a loop may call again and again, reads `slot`.
+pub(crate) fn read_in_function(e: &TypedExpr, slot: usize) -> bool {
+    if let TypedExpr::Function { body, .. } = e {
+        return mentions(body, slot);
+    }
+    let mut found = false;
+    crate::monomorphize::for_each_child(e, &mut |child| found |= read_in_function(child, slot));
     found
 }
 

@@ -1319,6 +1319,8 @@ pub(crate) struct LowerCtx {
     /// the inline combinator fast paths over a `is_sealed_scalar_array` receiver, and cleared when
     /// the inlined body's scope exits.
     packed_elem_slots: HashMap<usize, (Temp, Temp, Type)>,
+    /// The `SealedElemBase` of a view in `packed_elem_slots`.
+    elem_bases: HashMap<usize, Temp>,
     /// #298: top-level `val`/`var` slots of an entry module that a dependency imports back, each
     /// mapped to the symbol of its once-guarded init function. A read/write of such a global from
     /// anywhere (an entry function, an importer's `__val` wrapper) first calls that function, so
@@ -1451,6 +1453,7 @@ impl LowerCtx {
             thread_bound_imports: Default::default(),
             pending_group: None,
             packed_elem_slots: HashMap::new(),
+            elem_bases: HashMap::new(),
             entry_lazy: HashMap::new(),
             entry_stmt_init: HashMap::new(),
             import_val_borrowed: std::collections::HashSet::new(),

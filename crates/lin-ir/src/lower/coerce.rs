@@ -911,6 +911,7 @@ pub(crate) fn try_lower_sealed_array_field(
     // pointer). If result_ty differs (e.g. a coercion target), we coerce after the read.
     let raw = builder.alloc_temp(concrete_field_ty.clone());
     builder.emit(Instruction::SealedArrayFieldGet {
+        base: None,
         dst: raw,
         array: array_temp,
         index: index_temp,
@@ -971,6 +972,7 @@ pub(crate) fn try_lower_packed_elem_field(
     let arr_ty = Type::Array(Box::new(elem_ty));
     let raw = builder.alloc_temp(concrete_field_ty.clone());
     builder.emit(Instruction::SealedArrayFieldGet {
+        base: ctx.elem_bases.get(slot).copied(),
         dst: raw,
         array,
         index,
