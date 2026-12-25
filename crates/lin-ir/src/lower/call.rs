@@ -282,6 +282,9 @@ pub(crate) fn lower_call(
         if let Some(length) = lower_map_list_length(func, args, result_type, builder, ctx) {
             return length;
         }
+        if let Some(rewritten) = crate::lower::inline_spec::rewrite_inlined_spec(func, args, result_type, span, builder, ctx) {
+            return lower_expr(&rewritten, builder, ctx);
+        }
         if let Some(rewritten) = rewrite_zip_chain(func, args, result_type, span, builder, ctx) {
             return lower_expr(&rewritten, builder, ctx);
         }
@@ -295,6 +298,9 @@ pub(crate) fn lower_call(
             return map;
         }
         mark_map_walk(func, args, builder, ctx);
+        if let Some(search) = mark_reversed_walk(func, args, builder, ctx) {
+            return lower_intrinsic_call(search, args, result_type, builder, ctx);
+        }
         if let Some(list) = lower_union_map_values(func, args, result_type, builder, ctx) {
             return list;
         }
@@ -1343,6 +1349,13 @@ fn lower_map_omit(
         return None;
     }
     let map = lower_expr(map, builder, ctx);
+    // A list written out with one key is not built: the key itself is passed.
+    let keys = match keys {
+        TypedExpr::MakeArray { elements, spreads, .. } if spreads.is_empty() && matches!(elements.as_slice(), [key] if key.ty() == Type::Str) => {
+            &elements[0]
+        }
+        _ => keys,
+    };
     let keys = lower_expr(keys, builder, ctx);
     let dst = builder.alloc_temp(result_type.clone());
     let args = vec![map, keys];

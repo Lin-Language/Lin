@@ -409,6 +409,61 @@ pub(crate) fn mark_map_walk(func: &TypedExpr, args: &[TypedExpr], builder: &Func
     }
 }
 
+/// The list `e` reverses, when `e` is a call of `std/array`'s `reverse` on one.
+pub(crate) fn reversed_list<'a>(e: &'a TypedExpr, ctx: &LowerCtx) -> Option<&'a TypedExpr> {
+    let TypedExpr::Call { func, args, partial: false, .. } = e else { return None };
+    let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return None };
+    let is_reverse = ctx.reverse_spec_slots.contains(slot)
+        || ctx.import_fn_slots.get(slot).is_some_and(|(sym, _)| {
+            sym.split('$').next() == Some("std_array_reverse") && !ctx.replaced_syms.contains(sym)
+        });
+    let [list] = args.as_slice() else { return None };
+    (is_reverse && matches!(list.ty(), Type::Array(_))).then_some(list)
+}
+
+/// Let a walk that may stop early read `reverse(list)` out of `list`, when what it runs writes no list.
+/// For a search, the intrinsic that walks it is returned: called through the library function, the
+/// list would be bound first, and so built.
+pub(crate) fn mark_reversed_walk(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    builder: &FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<&'static str> {
+    let name = callee(func, builder, ctx)?;
+    let [source, callback] = args else { return None };
+    if !matches!(name.as_str(), "some" | "every" | "find" | "while")
+        || !matches!(callback, TypedExpr::Function { .. })
+        || reversed_list(source, ctx).is_none()
+        // A search of a number list skips whole blocks of a list in order, which is worth the copy.
+        || (name != "while" && matches!(source.ty(), Type::Array(elem) if FlatElemKind::from_type(&elem).is_some()))
+        || terminal_effects(callback, &[], builder, ctx).writes_lists()
+    {
+        return None;
+    }
+    ctx.reversed_walks.insert(source.span());
+    match name.as_str() {
+        "find" => Some("lin_find"),
+        "some" => Some("lin_some"),
+        "every" => Some("lin_every"),
+        _ => None,
+    }
+}
+
+/// What `run` finds while the loop over `map` runs: writes to private maps other than `map` itself
+/// cannot change what the walk reads.
+fn apart_from_private_maps<T>(map: &TypedExpr, ctx: &mut LowerCtx, run: impl FnOnce(&mut LowerCtx) -> T) -> T {
+    let mut walked = map;
+    while let TypedExpr::Coerce { expr, .. } = walked {
+        walked = expr;
+    }
+    let walked = match walked {
+        TypedExpr::LocalGet { slot, .. } => Some(*slot),
+        _ => None,
+    };
+    EffectIndex::apart_from_private_maps(ctx, walked, run)
+}
+
 /// [`mark_map_walk`] for the list a loop walks, `callbacks` being what that loop runs itself.
 pub(crate) fn mark_map_walk_chain<'a>(
     list: &'a TypedExpr,
@@ -421,12 +476,12 @@ pub(crate) fn mark_map_walk_chain<'a>(
         callbacks.push(&found.args[1]);
         cur = peel_combinator_coerce(&found.args[0], builder, ctx);
     }
-    if map_walk_source(cur, ctx).is_none() {
-        return;
-    }
-    let writes = callbacks.into_iter().any(|arg| match arg.ty() {
-        Type::Function { .. } => terminal_effects(arg, &[], builder, ctx).writes_maps(),
-        _ => ctx.effects.of_body(&[], arg).writes_maps(),
+    let Some((map, _)) = map_walk_source(cur, ctx) else { return };
+    let writes = apart_from_private_maps(map, ctx, |ctx| {
+        callbacks.into_iter().any(|arg| match arg.ty() {
+            Type::Function { .. } => terminal_effects(arg, &[], builder, ctx).writes_maps(),
+            _ => ctx.effects.of_body(&[], arg).writes_maps(),
+        })
     });
     if writes {
         ctx.map_walks.remove(&cur.span());
@@ -556,20 +611,24 @@ pub(crate) fn rewrite_zip_chain(
         return None;
     }
     let pair_links = first_map.map_or(links.len(), |k| k + 1);
-    for l in &links {
-        if written(terminal_effects(&l.args[1], &[], builder, ctx)) {
-            return None;
+    let any_written = |ctx: &mut LowerCtx| {
+        if links.iter().any(|l| written(terminal_effects(&l.args[1], &[], builder, ctx))) {
+            return true;
         }
-    }
-    // The pairs are built before the ending's other arguments are evaluated.
-    for arg in args.iter().skip(1).filter(|_| ending) {
-        let effects = match arg.ty() {
-            Type::Function { .. } => terminal_effects(arg, &[], builder, ctx),
-            _ => ctx.effects.of_body(&[], arg),
-        };
-        if written(effects) {
-            return None;
-        }
+        // The pairs are built before the ending's other arguments are evaluated.
+        args.iter().skip(1).filter(|_| ending).any(|arg| {
+            written(match arg.ty() {
+                Type::Function { .. } => terminal_effects(arg, &[], builder, ctx),
+                _ => ctx.effects.of_body(&[], arg),
+            })
+        })
+    };
+    let refused = match source {
+        Source::Lists(..) => any_written(ctx),
+        Source::Entries(map) => apart_from_private_maps(map, ctx, any_written),
+    };
+    if refused {
+        return None;
     }
     let zipped = match source {
         Source::Lists(a, b) => {
@@ -624,7 +683,7 @@ fn rewrite_entries_each(
     let Type::Function { params, .. } = f.ty() else { return None };
     let [Type::FixedArray(components)] = params.as_slice() else { return None };
     let elems = <[Type; 2]>::try_from(components.clone()).ok()?;
-    if terminal_effects(f, &[], builder, ctx).writes_maps() {
+    if apart_from_private_maps(map, ctx, |ctx| terminal_effects(f, &[], builder, ctx).writes_maps()) {
         return None;
     }
     let zipped = Zipped::entries(map, elems, span, ctx);

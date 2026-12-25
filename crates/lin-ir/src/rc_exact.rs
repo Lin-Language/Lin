@@ -68,6 +68,10 @@ pub enum ExactKind {
     /// A box that codegen keeps in the frame gets a second name the stack decision does not track,
     /// so it may be released or kept as if it were on the heap.
     StackBoxAliased,
+    /// A `var` cell is freed a second time on a path that has not made it again.
+    CellFreedTwice,
+    /// A box read out of a cell is used after the cell is freed, which frees the box.
+    ReadAfterCellFree,
 }
 
 impl ExactKind {
@@ -81,6 +85,8 @@ impl ExactKind {
             ExactKind::ViewClobbered => "exact-view-clobbered",
             ExactKind::CellAsValue => "exact-cell-as-value",
             ExactKind::StackBoxAliased => "exact-stack-box-aliased",
+            ExactKind::CellFreedTwice => "exact-cell-freed-twice",
+            ExactKind::ReadAfterCellFree => "exact-read-after-cell-free",
         }
     }
 }
@@ -166,6 +172,7 @@ pub fn verify_module_with_coverage(module: &LinModule) -> (Vec<ExactViolation>, 
     for func in &module.functions {
         verify_fn(func, &writes, &stores, &mut out, &mut cov);
         verify_cells(func, &mut out);
+        verify_cell_lifetimes(func, &mut out);
         verify_stack_boxes(func, &mut out);
     }
     (out, cov)
@@ -233,6 +240,105 @@ fn verify_cells(func: &LinFunction, out: &mut Vec<ExactViolation>) {
                 kind: ExactKind::CellAsValue,
                 detail: format!("t{} is a `var` cell used as a value: {i:?}", temp.0),
             });
+        }
+    }
+}
+
+/// What may be gone at a point: the cells freed, and the boxes read out of one of them before it was.
+#[derive(Clone, Default, PartialEq)]
+struct Freed {
+    cells: HashSet<Temp>,
+    reads: HashSet<Temp>,
+}
+
+/// No cell is freed twice, and no box read out of a cell is used once the cell is. A boxed `CellGet` is a view of the
+/// cell's own box, which the counting model holds no reference of and so cannot see die.
+fn verify_cell_lifetimes(func: &LinFunction, out: &mut Vec<ExactViolation>) {
+    let is_box = |t: Temp| is_tracked_temp(func, t) && func.temp_types.get(&t).is_some_and(|ty| !counted_rc_ty(ty));
+    // the boxes read out of each cell, under every name a rename gives them
+    let mut read_from: HashMap<Temp, Temp> = HashMap::new();
+    loop {
+        let before = read_from.len();
+        for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            match i {
+                Instruction::CellGet { dst, cell, .. } if is_box(*dst) => {
+                    read_from.insert(*dst, *cell);
+                }
+                Instruction::Copy { dst, src, .. } | Instruction::Bind { dst, src, .. } => {
+                    if let Some(cell) = read_from.get(src).copied() {
+                        read_from.insert(*dst, cell);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if read_from.len() == before {
+            break;
+        }
+    }
+    let at: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    // Run one block from `state`, reporting into `found` when there is one.
+    let run = |block: &BasicBlock, mut state: Freed, mut found: Option<&mut Vec<ExactViolation>>| {
+        let report = |kind, temp: Temp, detail: String, found: &mut Option<&mut Vec<ExactViolation>>| {
+            if let Some(found) = found {
+                found.push(ExactViolation { func: fname(func), block: block.id.0, temp, kind, detail });
+            }
+        };
+        for i in &block.instructions {
+            // (a phi reads on its edges, below; a debug declaration reads nothing)
+            if !matches!(i, Instruction::Phi { .. } | Instruction::DebugDeclare { .. }) {
+                for t in instr_use_def(i).0.into_iter().filter(|t| state.reads.contains(t)) {
+                    report(ExactKind::ReadAfterCellFree, t, format!("t{} was read out of a cell since freed: {i:?}", t.0), &mut found);
+                }
+            }
+            if let Instruction::FreeCell { cell, .. } = i {
+                if !state.cells.insert(*cell) {
+                    report(ExactKind::CellFreedTwice, *cell, format!("t{} is already freed: {i:?}", cell.0), &mut found);
+                }
+                state.reads.extend(read_from.iter().filter(|(_, from)| *from == cell).map(|(t, _)| *t));
+            }
+            for t in instr_use_def(i).1 {
+                state.reads.remove(&t);
+                if matches!(i, Instruction::MakeCell { .. }) {
+                    state.cells.remove(&t);
+                }
+            }
+        }
+        for t in crate::liveness::terminator_uses(&block.terminator).into_iter().filter(|t| state.reads.contains(t)) {
+            report(ExactKind::ReadAfterCellFree, t, format!("t{} was read out of a cell since freed: {:?}", t.0, block.terminator), &mut found);
+        }
+        for next in successors(&block.terminator) {
+            for i in &func.blocks[at[&next]].instructions {
+                let Instruction::Phi { incomings, .. } = i else { continue };
+                for (t, _) in incomings.iter().filter(|(t, from)| *from == block.id && state.reads.contains(t)) {
+                    report(ExactKind::ReadAfterCellFree, *t, format!("t{} was read out of a cell since freed: {i:?}", t.0), &mut found);
+                }
+            }
+        }
+        state
+    };
+    let mut entry: Vec<Option<Freed>> = vec![None; func.blocks.len()];
+    let mut todo: Vec<usize> = Vec::new();
+    if let Some(first) = entry.first_mut() {
+        *first = Some(Freed::default());
+        todo.push(0);
+    }
+    while let Some(b) = todo.pop() {
+        let exit = run(&func.blocks[b], entry[b].clone().unwrap_or_default(), None);
+        for next in successors(&func.blocks[b].terminator) {
+            let next = at[&next];
+            let mut joined = entry[next].clone().unwrap_or_default();
+            joined.cells.extend(exit.cells.iter().copied());
+            joined.reads.extend(exit.reads.iter().copied());
+            if entry[next].as_ref() != Some(&joined) {
+                entry[next] = Some(joined);
+                todo.push(next);
+            }
+        }
+    }
+    for (block, state) in func.blocks.iter().zip(entry) {
+        if let Some(state) = state {
+            run(block, state, Some(out));
         }
     }
 }
@@ -2273,6 +2379,44 @@ pub(crate) mod tests {
 
     pub(crate) fn blk(id: u32, instrs: Vec<Instruction>, term: Terminator) -> BasicBlock {
         BasicBlock { id: BlockId(id), label: None, instructions: instrs, terminator: term, span: None, instr_spans: Vec::new() }
+    }
+
+    fn lifetimes(instrs: Vec<Instruction>) -> Vec<ExactKind> {
+        let any = Type::TypeVar(u32::MAX);
+        let f = func(
+            vec![blk(0, instrs, Terminator::Return(None))],
+            vec![],
+            vec![(Temp(0), any.clone()), (Temp(1), Type::Int64), (Temp(2), any.clone()), (Temp(3), any)],
+            Type::Null,
+        );
+        let mut out = Vec::new();
+        verify_cell_lifetimes(&f, &mut out);
+        out.iter().map(|v| v.kind).collect()
+    }
+
+    fn cell(free: bool) -> Instruction {
+        let ty = Type::TypeVar(u32::MAX);
+        if free {
+            Instruction::FreeCell { cell: Temp(1), ty, stack: false }
+        } else {
+            Instruction::MakeCell { dst: Temp(1), init: Temp(0), ty, stack: false }
+        }
+    }
+
+    #[test]
+    fn a_cell_freed_twice_is_rejected_unless_it_is_made_again() {
+        assert_eq!(lifetimes(vec![cell(false), cell(true), cell(true)]), [ExactKind::CellFreedTwice]);
+        assert_eq!(lifetimes(vec![cell(false), cell(true), cell(false), cell(true)]), []);
+    }
+
+    #[test]
+    fn a_box_read_out_of_a_cell_is_rejected_after_the_cell_is_freed() {
+        let ty = Type::TypeVar(u32::MAX);
+        let read = Instruction::CellGet { dst: Temp(2), cell: Temp(1), ty: ty.clone() };
+        let used = Instruction::Copy { dst: Temp(3), src: Temp(2) };
+        let clone = Instruction::CloneBox { dst: Temp(3), src: Temp(2), ty };
+        assert_eq!(lifetimes(vec![cell(false), read.clone(), cell(true), used]), [ExactKind::ReadAfterCellFree]);
+        assert_eq!(lifetimes(vec![cell(false), read, clone, cell(true)]), []);
     }
 
     fn run(f: &LinFunction) -> Vec<ExactViolation> {
