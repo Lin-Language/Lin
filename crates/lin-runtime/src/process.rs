@@ -99,6 +99,9 @@ unsafe fn read_string_array(arr: *const u8) -> Option<Vec<String>> {
 /// sealed `ExecResult` layout, boxed as `TAG_RECORD`.
 unsafe fn make_exec_result(status: i32, stdout: &str, stderr: &str, named_desc: *const u8, heap_desc: *const u8) -> *mut u8 {
     use crate::sealed::fv;
+    if [stdout, stderr].iter().any(|output| crate::string::string_len(output.len()).is_none()) {
+        return make_error_tagged("the output is larger than 4 GB, the most a String can hold");
+    }
     let fields = [("status", fv::int32(status)), ("stdout", fv::str(stdout)), ("stderr", fv::str(stderr))];
     crate::sealed::boxed_record_from_fields(&fields, named_desc, heap_desc)
 }

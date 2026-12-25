@@ -79,7 +79,8 @@ export val chunks = (s: Stream<UInt8[]>, n: Int32): Stream<UInt8[]> =>
 // for newline-delimited output.
 // @param s     the upstream stream to write.
 // @param path  the destination file path.
-// @returns a sink `Stream` node; nothing is written until a terminal driver runs it.
+// @returns a sink `Stream` node; nothing is written until a terminal driver runs it. Running one whose
+//   `path` is a file the pipeline reads is an Error, and the file is left unchanged.
 // @example val sink = bytes.gzip().writeStream("data.gz")   // then drain(sink) to run it
 export val writeStream = (s: Stream, path: String): Stream =>
   lin_stream_write(s, path)
@@ -88,7 +89,8 @@ export val writeStream = (s: Stream, path: String): Stream =>
 // output (CSV rows, log lines); use `writeStream` for raw verbatim bytes. Lazy.
 // @param s     the upstream stream to write.
 // @param path  the destination file path.
-// @returns a sink `Stream` node; nothing is written until a terminal driver runs it.
+// @returns a sink `Stream` node; nothing is written until a terminal driver runs it. Running one whose
+//   `path` is a file the pipeline reads is an Error, and the file is left unchanged.
 // @example val sink = rows.writeLines("out.csv")   // rows: a Stream<String> of lines to write
 export val writeLines = (s: Stream, path: String): Stream =>
   lin_stream_write_lines(s, path)
@@ -123,7 +125,8 @@ export val collect = <T>(s: Stream<T>): T[] | Error =>
 
 // Terminal: pull all bytes into a single UTF-8 string.
 // @param s  the byte pipeline to drive.
-// @returns a `String` of the decoded bytes, or an `Error` if a read/transform faulted.
+// @returns a `String` of the decoded bytes, or an `Error` if a read/transform faulted or the text is
+//   larger than 4 GB.
 export val readText = (s: Stream): String | Error =>
   lin_stream_read_text(s)
 

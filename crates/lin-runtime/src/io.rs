@@ -1,4 +1,4 @@
-use crate::string::{LinString, lin_string_from_bytes};
+use crate::string::{LinString, string_of};
 use std::ffi::{c_char, CStr};
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use crate::tagged::{TaggedVal, alloc_tagged, TAG_STR};
@@ -7,14 +7,14 @@ use std::io::{BufRead, Read, Write};
 /// Read one line from stdin. Returns TaggedVal*(Str) or null if EOF.
 /// Return type in Lin is Union(Str, Null), so we return a tagged pointer.
 #[no_mangle]
-pub unsafe extern "C" fn lin_io_read_line() -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_io_read_line() -> *mut u8 {
     let stdin = std::io::stdin();
     let mut line = String::new();
     match stdin.lock().read_line(&mut line) {
         Ok(0) => std::ptr::null_mut(),
         Ok(_) => {
             if line.ends_with('\n') { line.pop(); if line.ends_with('\r') { line.pop(); } }
-            let s = lin_string_from_bytes(line.as_ptr(), line.len() as u32);
+            let s = string_of(line.as_bytes());
             alloc_tagged(TAG_STR, s as u64)
         }
         Err(_) => std::ptr::null_mut(),
@@ -23,10 +23,10 @@ pub unsafe extern "C" fn lin_io_read_line() -> *mut u8 {
 
 /// Read all of stdin as a string. Returns bare LinString* (result type is Str).
 #[no_mangle]
-pub unsafe extern "C" fn lin_io_read_all() -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_io_read_all() -> *mut LinString {
     let mut buf = String::new();
     let _ = std::io::stdin().lock().read_to_string(&mut buf);
-    lin_string_from_bytes(buf.as_ptr(), buf.len() as u32)
+    string_of(buf.as_bytes())
 }
 
 /// Read all stdin lines into a LinArray of TaggedVal*(Str). Returns bare LinArray*.
@@ -43,7 +43,7 @@ pub unsafe extern "C-unwind" fn lin_io_lines() -> *mut u8 {
     }
     let arr = crate::array::lin_array_alloc(lines.len().max(4) as u64);
     for line in &lines {
-        let s = lin_string_from_bytes(line.as_ptr(), line.len() as u32);
+        let s = string_of(line.as_bytes());
         let mut tv: TaggedVal = std::mem::zeroed();
         tv.tag = TAG_STR;
         tv.payload = s as u64;
@@ -106,7 +106,7 @@ pub unsafe extern "C-unwind" fn lin_io_args() -> *mut u8 {
     let args: Vec<String> = process_args().into_iter().skip(1).collect();
     let arr = crate::array::lin_array_alloc(args.len().max(4) as u64);
     for arg in &args {
-        let s = crate::string::lin_string_from_bytes(arg.as_ptr(), arg.len() as u32);
+        let s = crate::string::lin_string_from_bytes(arg.as_ptr(), arg.len());
         let mut tv: crate::tagged::TaggedVal = std::mem::zeroed();
         tv.tag = crate::tagged::TAG_STR;
         tv.payload = s as u64;

@@ -63,10 +63,14 @@ fn read_body(reader: impl std::io::Read, limit: u64) -> Result<String, String> {
     if bytes.len() as u64 > limit {
         return Err(format!("response body is larger than {limit} bytes"));
     }
-    Ok(match String::from_utf8(bytes) {
+    let text = match String::from_utf8(bytes) {
         Ok(text) => text,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-    })
+    };
+    if crate::string::string_len(text.len()).is_none() {
+        return Err("response body is larger than 4 GB, the most a String can hold".to_string());
+    }
+    Ok(text)
 }
 
 /// An `HttpResponse | Error` success value (PERFORMANCE.md § Runtime-built records): `{ status, headers, body }` in the caller's
@@ -277,7 +281,7 @@ pub unsafe extern "C-unwind" fn lin_http_fetch_with(
                 boxed
             }
             crate::tagged::TAG_SUMNODE => {
-                let key = crate::string::lin_string_from_bytes(key_bytes.as_ptr(), key_bytes.len() as u32);
+                let key = crate::string::lin_string_from_bytes(key_bytes.as_ptr(), key_bytes.len());
                 let boxed = crate::sumnode::lin_sumnode_get_field((*tv).payload as *mut u8, key);
                 crate::string::lin_string_release(key);
                 if boxed.is_null() { return std::ptr::null_mut(); }

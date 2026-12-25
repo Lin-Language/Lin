@@ -599,7 +599,8 @@ where `byteAt` walks a `String`'s UTF-8 bytes, `fromUtf8` reassembles a byte buf
 multi-byte sequences), this validates and decodes genuine UTF-8 — use it for bytes that came
 from a file, socket, or a base64/percent decode.
 - **`bytes`** — the UTF-8 byte buffer to decode.
-- **Returns** the decoded string, or an `Error` if `bytes` are not well-formed UTF-8.
+- **Returns** the decoded string, or an `Error` if `bytes` are not well-formed UTF-8 or are more than
+  4 GB.
 
 #### `toString`
 

@@ -1,4 +1,4 @@
-use crate::string::{LinString, lin_string_from_bytes, lin_string_release};
+use crate::string::{LinString, lin_string_from_bytes, lin_string_release, string_len};
 
 use crate::map::{LinMap, lin_map_alloc, map_store};
 use crate::array::{lin_array_alloc, LinArray, lin_array_length, lin_array_get_tagged,
@@ -6,7 +6,7 @@ use crate::array::{lin_array_alloc, LinArray, lin_array_length, lin_array_get_ta
 use crate::tagged::{TaggedVal, TAG_STR, TAG_MAP, TAG_ARRAY, alloc_tagged, lin_unbox_ptr};
 
 pub unsafe fn make_string(s: &str) -> *mut LinString {
-    lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+    lin_string_from_bytes(s.as_ptr(), s.len())
 }
 
 pub unsafe fn make_error_tagged(msg: &str) -> *mut u8 {
@@ -91,7 +91,14 @@ pub unsafe extern "C" fn lin_fs_read_file(path: *const u8) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),
     };
+    let too_long = || make_error_tagged("file is larger than 4 GB, the most a String can hold");
+    // Before the file is read, so that no memory is reserved for one which cannot be returned.
+    let size = std::fs::metadata(&path_str).map_or(0, |m| m.len());
+    if usize::try_from(size).ok().and_then(string_len).is_none() {
+        return too_long();
+    }
     match std::fs::read_to_string(&path_str) {
+        Ok(content) if string_len(content.len()).is_none() => too_long(),
         Ok(content) => alloc_tagged(TAG_STR, make_string(&content) as u64),
         Err(e) => make_error_tagged(&e.to_string()),
     }
@@ -334,6 +341,9 @@ pub unsafe extern "C-unwind" fn lin_fs_read_lines(path: *const u8) -> *mut u8 {
         Err(e) => return make_error_tagged(&e.to_string()),
     };
     let lines: Vec<&str> = content.lines().collect();
+    if lines.iter().any(|line| string_len(line.len()).is_none()) {
+        return make_error_tagged("a line is larger than 4 GB, the most a String can hold");
+    }
     let arr = lin_array_alloc(lines.len().max(4) as u64);
     for line in &lines {
         let s = make_string(line);
@@ -615,6 +625,10 @@ pub unsafe extern "C-unwind" fn lin_fs_glob(pattern: *const u8) -> *mut u8 {
 pub unsafe extern "C" fn lin_fs_temp_file(prefix: *const u8, suffix: *const u8) -> *mut u8 {
     let prefix_str = resolve_lin_str(prefix).unwrap_or_default();
     let suffix_str = resolve_lin_str(suffix).unwrap_or_default();
+    // The name is joined to the temp folder, so a separator in either part would lead out of it.
+    if [&prefix_str, &suffix_str].iter().any(|part| part.chars().any(std::path::is_separator)) {
+        return make_error_tagged("a temp file prefix or suffix cannot contain a path separator");
+    }
     let mut builder = tempfile::Builder::new();
     builder.prefix(&prefix_str).suffix(&suffix_str);
     let named = match builder.tempfile() {
@@ -802,7 +816,7 @@ mod write_lines_tests {
             // Build a tagged String[] = ["foo", "bar", "baz"].
             let arr = lin_array_alloc(4);
             for word in ["foo", "bar", "baz"] {
-                let s = lin_string_from_bytes(word.as_ptr(), word.len() as u32);
+                let s = lin_string_from_bytes(word.as_ptr(), word.len());
                 let payload = s as u64;
                 lin_array_push(arr, &payload as *const u64 as *const u8, TAG_STR);
             }
@@ -810,7 +824,7 @@ mod write_lines_tests {
 
             // Path string as a TaggedVal*(Str), matching how Lin passes a String arg.
             let path = "/tmp/lin_write_lines_unit_test.txt";
-            let path_str = lin_string_from_bytes(path.as_ptr(), path.len() as u32);
+            let path_str = lin_string_from_bytes(path.as_ptr(), path.len());
             let path_tagged = alloc_tagged(TAG_STR, path_str as u64);
 
             let res = lin_fs_write_lines(path_tagged as *const u8, arr_tagged as *const u8);

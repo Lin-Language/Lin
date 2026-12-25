@@ -84,6 +84,9 @@ pub trait StreamSource: Send {
         false
     }
 
+    /// Whether this source, or one it pulls from, reads the file `(device, inode)` names.
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool;
+
     /// Drive this source to completion on the calling thread → `Null | Error` (the `.drain()`
     /// terminal). The default pulls-and-discards every item (forcing a non-sink pipeline for
     /// effects); `WriteSink` overrides this to run its file-write loop. `_self_box` is the
@@ -323,6 +326,10 @@ struct FileSource {
 }
 
 impl StreamSource for FileSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.file.as_ref().is_some_and(|f| f.metadata().is_ok_and(|m| crate::fs::file_id(&m) == file))
+    }
+
     unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
         use std::os::unix::fs::MetadataExt;
         let regular = |m: std::fs::Metadata| m.is_file() && (m.dev(), m.ino()) != other_than;
@@ -365,6 +372,11 @@ struct TcpSource {
     open: bool,
 }
 impl StreamSource for TcpSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        let _ = file;
+        false
+    }
+
     fn is_transferable(&self) -> bool {
         true
     }
@@ -389,6 +401,11 @@ struct ProcessSource {
     handle: i64,
 }
 impl StreamSource for ProcessSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        let _ = file;
+        false
+    }
+
     fn is_transferable(&self) -> bool {
         true
     }
@@ -403,6 +420,11 @@ struct StdinSource {
     done: bool,
 }
 impl StreamSource for StdinSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        let _ = file;
+        false
+    }
+
     fn is_transferable(&self) -> bool {
         true
     }
@@ -631,6 +653,13 @@ impl Upstream {
         let guard = (*self.boxptr).state.lock().unwrap();
         guard.source.as_ref().is_none_or(|s| s.reads_only_files_and_memory(other_than))
     }
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        if self.boxptr.is_null() {
+            return false;
+        }
+        let guard = (*self.boxptr).state.lock().unwrap();
+        guard.source.as_ref().is_some_and(|s| s.reads_file(file))
+    }
     /// Pull the next item from upstream, surfacing a latched source error first (once).
     unsafe fn pull(&mut self) -> TaggedOutcome {
         if let Some(m) = self.pending_err.take() {
@@ -658,6 +687,10 @@ struct MapSource {
     idx: i64,
 }
 impl StreamSource for MapSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread() || self.f.stays_on_thread()
     }
@@ -694,6 +727,10 @@ struct FilterSource {
     idx: i64,
 }
 impl StreamSource for FilterSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread() || self.p.stays_on_thread()
     }
@@ -736,6 +773,10 @@ struct TakeSource {
     remaining: i64,
 }
 impl StreamSource for TakeSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
         self.up.reads_only_files_and_memory(other_than)
     }
@@ -815,6 +856,10 @@ impl LinesSource {
     }
 }
 impl StreamSource for LinesSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
         self.up.reads_only_files_and_memory(other_than)
     }
@@ -877,6 +922,10 @@ struct ChunksSource {
     upstream_done: bool,
 }
 impl StreamSource for ChunksSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
         self.up.reads_only_files_and_memory(other_than)
     }
@@ -944,6 +993,10 @@ struct DropSource {
     remaining: i64,
 }
 impl StreamSource for DropSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
         self.up.reads_only_files_and_memory(other_than)
     }
@@ -983,6 +1036,10 @@ struct TakeWhileSource {
     idx: i64,
 }
 impl StreamSource for TakeWhileSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread() || self.p.stays_on_thread()
     }
@@ -1036,6 +1093,10 @@ struct DropWhileSource {
     idx: i64,
 }
 impl StreamSource for DropWhileSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread() || self.p.stays_on_thread()
     }
@@ -1128,6 +1189,11 @@ struct ListSource {
     cursor: InnerCursor,
 }
 impl StreamSource for ListSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        let _ = file;
+        false
+    }
+
     unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
         let _ = other_than;
         true
@@ -1154,6 +1220,10 @@ struct FlatMapSource {
     idx: i64,
 }
 impl StreamSource for FlatMapSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread() || self.f.stays_on_thread()
     }
@@ -1206,6 +1276,10 @@ struct FlattenSource {
     current: Option<InnerCursor>,
 }
 impl StreamSource for FlattenSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -1248,6 +1322,10 @@ struct ConcatSource {
     on_b: bool,
 }
 impl StreamSource for ConcatSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.a.reads_file(file) || self.b.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.a.stays_on_thread() || self.b.stays_on_thread()
     }
@@ -1312,6 +1390,10 @@ struct SlidingSource {
 }
 unsafe impl Send for SlidingSource {}
 impl StreamSource for SlidingSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -1357,6 +1439,10 @@ struct PairwiseSource {
 }
 unsafe impl Send for PairwiseSource {}
 impl StreamSource for PairwiseSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -1408,6 +1494,10 @@ struct IntersperseSource {
 }
 unsafe impl Send for IntersperseSource {}
 impl StreamSource for IntersperseSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -1455,6 +1545,10 @@ struct DedupSource {
 }
 unsafe impl Send for DedupSource {}
 impl StreamSource for DedupSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -1507,6 +1601,10 @@ struct ZipWithSource {
 }
 unsafe impl Send for ZipWithSource {}
 impl StreamSource for ZipWithSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread() || self.f.stays_on_thread()
     }
@@ -1552,6 +1650,11 @@ struct CountSource {
 }
 unsafe impl Send for CountSource {}
 impl StreamSource for CountSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        let _ = file;
+        false
+    }
+
     fn is_transferable(&self) -> bool {
         true
     }
@@ -1573,6 +1676,11 @@ struct RepeatSource {
 }
 unsafe impl Send for RepeatSource {}
 impl StreamSource for RepeatSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        let _ = file;
+        false
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if !self.infinite {
             if self.remaining <= 0 {
@@ -1601,6 +1709,11 @@ struct CycleSource {
 }
 unsafe impl Send for CycleSource {}
 impl StreamSource for CycleSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        let _ = file;
+        false
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if self.len <= 0 {
             return TaggedOutcome::Eof;
@@ -1771,6 +1884,10 @@ struct CodecSource {
 unsafe impl Send for CodecSource {}
 
 impl StreamSource for CodecSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     unsafe fn reads_only_files_and_memory(&self, other_than: (u64, u64)) -> bool {
         self.up.reads_only_files_and_memory(other_than)
     }
@@ -1895,6 +2012,23 @@ impl ByteQueue {
     }
 }
 
+const TEXT_TOO_LONG: &str = "the text is larger than 4 GB, the most a String can hold";
+
+/// Whether `held` bytes and `more` still make one `String`.
+fn fits_in_string(held: usize, more: usize) -> bool {
+    held.checked_add(more).and_then(crate::string::string_len).is_some()
+}
+
+/// [`string_to_tagged`], with an `Error` for text too long: replacing bytes which are not UTF-8
+/// lengthens it.
+unsafe fn text_to_tagged(bytes: &[u8]) -> *mut u8 {
+    let text = String::from_utf8_lossy(bytes);
+    match fits_in_string(text.len(), 0) {
+        true => string_to_tagged(text.as_bytes()),
+        false => crate::fs::make_error_tagged(TEXT_TOO_LONG),
+    }
+}
+
 /// Box a byte slice as a `String` tagged value (lossy UTF-8). Lines/text are UTF-8 strings.
 unsafe fn string_to_tagged(bytes: &[u8]) -> *mut u8 {
     use crate::tagged::{alloc_tagged, TAG_STR};
@@ -1927,6 +2061,10 @@ struct WriteSink {
     line_mode: bool,
 }
 impl StreamSource for WriteSink {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -2020,6 +2158,12 @@ impl Drop for Buffering {
 /// blocks of whole items.
 unsafe fn drive_sink(sink: &mut WriteSink) -> *mut u8 {
     use std::os::unix::fs::MetadataExt;
+    // Creating the file empties it, which would lose what the chain has yet to read.
+    let read_here = std::fs::metadata(&sink.path)
+        .is_ok_and(|m| m.is_file() && sink.up.reads_file(crate::fs::file_id(&m)));
+    if read_here {
+        return crate::fs::make_error_tagged("cannot write a stream over a file it reads");
+    }
     let file = match std::fs::File::create(&sink.path) {
         Ok(f) => f,
         Err(e) => return crate::fs::make_error_tagged(&e.to_string()),
@@ -2759,11 +2903,14 @@ pub unsafe extern "C-unwind" fn lin_stream_read_text(s: *const u8) -> *mut u8 {
     let mut bytes: Vec<u8> = Vec::new();
     let result = loop {
         match pull_tagged(b) {
-            TaggedOutcome::Eof => break string_to_tagged(&bytes),
+            TaggedOutcome::Eof => break text_to_tagged(&bytes),
             TaggedOutcome::Err(m) => break crate::fs::make_error_tagged(&m),
             TaggedOutcome::Item(item) => {
                 let line = item_to_line_bytes(item);
                 crate::tagged::lin_tagged_release(item);
+                if !fits_in_string(bytes.len(), line.len()) {
+                    break crate::fs::make_error_tagged(TEXT_TOO_LONG);
+                }
                 bytes.extend_from_slice(&line);
             }
         }
@@ -3034,6 +3181,11 @@ struct BoundedSource {
 }
 unsafe impl Send for BoundedSource {}
 impl StreamSource for BoundedSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        // Held only while an entry is being read, which is not where a sink starts.
+        self.state.try_lock().is_ok_and(|st| st.up.reads_file(file))
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let mut st = self.state.lock().unwrap();
         if st.current_entry_remaining == 0 {
@@ -3162,6 +3314,10 @@ impl ManifestSource {
     }
 }
 impl StreamSource for ManifestSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -3230,6 +3386,10 @@ impl FilesSource {
     }
 }
 impl StreamSource for FilesSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -3450,6 +3610,11 @@ struct TarBodySource {
 unsafe impl Send for TarBodySource {}
 
 impl StreamSource for TarBodySource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        // Held only while an entry is being read, which is not where a sink starts.
+        self.state.try_lock().is_ok_and(|st| st.up.reads_file(file))
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let mut st = self.state.lock().unwrap();
         // Generation check: if the archive has advanced, this body is expired.
@@ -3481,6 +3646,11 @@ struct ErrorOnceSource {
     done: bool,
 }
 impl StreamSource for ErrorOnceSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        let _ = file;
+        false
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if self.done {
             return TaggedOutcome::Eof;
@@ -3500,6 +3670,11 @@ struct TarEntriesSource {
 unsafe impl Send for TarEntriesSource {}
 
 impl StreamSource for TarEntriesSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        // Held only while an entry is being read, which is not where a sink starts.
+        self.state.try_lock().is_ok_and(|st| st.up.reads_file(file))
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         let mut st = self.state.lock().unwrap();
         // Skip any unread bytes of the previous entry's body + tar padding.
@@ -4117,6 +4292,10 @@ impl CsvRowsSource {
 }
 
 impl StreamSource for CsvRowsSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.up.reads_file(file)
+    }
+
     fn stays_on_thread(&self) -> bool {
         self.up.stays_on_thread()
     }
@@ -4393,6 +4572,10 @@ impl Drop for CsvRecordsSource {
 unsafe impl Send for CsvRecordsSource {}
 
 impl StreamSource for CsvRecordsSource {
+    unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+        self.inner.reads_file(file)
+    }
+
     unsafe fn read_tagged(&mut self) -> TaggedOutcome {
         if !self.header_done {
             self.header_done = true;
@@ -4411,7 +4594,7 @@ impl StreamSource for CsvRecordsSource {
                             Some(names) => names.iter().any(|n| n.as_slice() == **name),
                         })
                         .map(|(i, name)| {
-                            (i, crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32))
+                            (i, crate::string::lin_string_from_bytes(name.as_ptr(), name.len()))
                         })
                         .collect();
                     self.sharing = Sharing::new(self.columns.len());
@@ -4598,6 +4781,11 @@ mod tests {
     }
 
     impl StreamSource for CountingSource {
+        unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+            let _ = file;
+            false
+        }
+
         fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
             if let Some(n) = self.fail_after {
                 if self.idx == n {
@@ -4633,6 +4821,11 @@ mod tests {
         transferable: bool,
     }
     impl StreamSource for FlagSource {
+        unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+            let _ = file;
+            false
+        }
+
         fn read(&mut self) -> Result<Option<Vec<u8>>, String> {
             Ok(None)
         }
@@ -4792,7 +4985,7 @@ mod tests {
         unsafe {
             let path = "/tmp/lin_stream_file_source_test.bin";
             std::fs::write(path, b"hello stream").unwrap();
-            let path_str = crate::string::lin_string_from_bytes(path.as_ptr(), path.len() as u32);
+            let path_str = crate::string::lin_string_from_bytes(path.as_ptr(), path.len());
             let path_tagged = crate::tagged::alloc_tagged(crate::tagged::TAG_STR, path_str as u64);
 
             let s = lin_fs_open(path_tagged as *const u8);
@@ -4817,7 +5010,7 @@ mod tests {
         unsafe {
             let path = "/tmp/lin_stream_definitely_missing_file_xyz.bin";
             let _ = std::fs::remove_file(path);
-            let path_str = crate::string::lin_string_from_bytes(path.as_ptr(), path.len() as u32);
+            let path_str = crate::string::lin_string_from_bytes(path.as_ptr(), path.len());
             let path_tagged = crate::tagged::alloc_tagged(crate::tagged::TAG_STR, path_str as u64);
             let r = lin_fs_open(path_tagged as *const u8);
             // An open failure is an Error map (TAG_MAP), NOT a stream.
@@ -5148,6 +5341,11 @@ mod tests {
             struct ArrSource { items: Vec<*mut u8>, idx: usize, close_count: Arc<AtomicUsize> }
             unsafe impl Send for ArrSource {}
             impl StreamSource for ArrSource {
+                unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
+                    let _ = file;
+                    false
+                }
+
                 unsafe fn read_tagged(&mut self) -> TaggedOutcome {
                     if self.idx >= self.items.len() { return TaggedOutcome::Eof; }
                     let it = self.items[self.idx];
@@ -5495,7 +5693,7 @@ mod tests {
 
     /// Build a boxed `path` String tagged value for the sink entry points.
     unsafe fn path_tagged(path: &str) -> *mut u8 {
-        let s = crate::string::lin_string_from_bytes(path.as_ptr(), path.len() as u32);
+        let s = crate::string::lin_string_from_bytes(path.as_ptr(), path.len());
         crate::tagged::alloc_tagged(crate::tagged::TAG_STR, s as u64)
     }
 

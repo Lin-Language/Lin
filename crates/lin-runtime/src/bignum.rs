@@ -220,7 +220,7 @@ pub unsafe fn bignum_render(payload: *const u8) -> *mut LinString {
         return lin_string_from_bytes(b"0".as_ptr(), 1);
     }
     let s = (*b).val.to_decimal_string();
-    lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+    crate::string::string_of(s.as_bytes())
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -389,11 +389,11 @@ pub unsafe extern "C" fn lin_bignum_sign(a: *const u8) -> i32 {
 /// `toString(a)` — base-10 with a leading `-` if negative. Returns a bare `LinString*` (the
 /// `=> String` foreign ABI: NOT a boxed TaggedVal).
 #[no_mangle]
-pub unsafe extern "C" fn lin_bignum_to_string(a: *const u8) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_bignum_to_string(a: *const u8) -> *mut LinString {
     match borrow(a) {
         Some(x) => {
             let s = x.to_decimal_string();
-            lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+            crate::string::string_of(s.as_bytes())
         }
         None => lin_string_from_bytes(b"0".as_ptr(), 1),
     }

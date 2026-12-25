@@ -4628,7 +4628,7 @@ mod free_layout_tests {
         unsafe {
             // Build the growing-accumulator pattern that the pure-Lin/concat path mishandles:
             // acc = append(acc, freshString) in a loop, releasing the previous acc each round.
-            let mk = |s: &str| crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+            let mk = |s: &str| crate::string::lin_string_from_bytes(s.as_ptr(), s.len());
             let mut acc = lin_array_alloc(4); // empty tagged
             (*acc).len = 0;
             for i in 0..200 {

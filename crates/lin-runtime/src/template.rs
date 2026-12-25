@@ -173,7 +173,7 @@ unsafe fn compound_value(tv: *const TaggedVal, shapes: &mut Shapes) -> Value {
 }
 
 unsafe fn ok_string(out: &str) -> *mut u8 {
-    let ls = lin_string_from_bytes(out.as_ptr(), out.len() as u32);
+    let ls = crate::string::string_of(out.as_bytes());
     alloc_tagged(TAG_STR, ls as u64)
 }
 

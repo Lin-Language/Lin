@@ -3,7 +3,7 @@ use crate::map::{lin_map_alloc, map_store};
 use crate::tagged::{TaggedVal, TAG_STR, alloc_tagged};
 
 unsafe fn make_lin_string(s: &str) -> *mut LinString {
-    lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+    lin_string_from_bytes(s.as_ptr(), s.len())
 }
 
 /// Get an environment variable by name.

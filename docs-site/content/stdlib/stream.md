@@ -119,7 +119,8 @@ writes its UTF-8 bytes, a `UInt8[]` its raw bytes). The raw sink is what lets bi
 for newline-delimited output.
 - **`s`** — the upstream stream to write.
 - **`path`** — the destination file path.
-- **Returns** a sink `Stream` node; nothing is written until a terminal driver runs it.
+- **Returns** a sink `Stream` node; nothing is written until a terminal driver runs it. Running one whose
+  `path` is a file the pipeline reads is an Error, and the file is left unchanged.
 
 **Example:**
 
@@ -137,7 +138,8 @@ Sink: write each item to `path` followed by a newline (one item per line). For t
 output (CSV rows, log lines); use `writeStream` for raw verbatim bytes. Lazy.
 - **`s`** — the upstream stream to write.
 - **`path`** — the destination file path.
-- **Returns** a sink `Stream` node; nothing is written until a terminal driver runs it.
+- **Returns** a sink `Stream` node; nothing is written until a terminal driver runs it. Running one whose
+  `path` is a file the pipeline reads is an Error, and the file is left unchanged.
 
 **Example:**
 
@@ -199,7 +201,8 @@ val readText = (s: Stream): String | Error
 
 Terminal: pull all bytes into a single UTF-8 string.
 - **`s`** — the byte pipeline to drive.
-- **Returns** a `String` of the decoded bytes, or an `Error` if a read/transform faulted.
+- **Returns** a `String` of the decoded bytes, or an `Error` if a read/transform faulted or the text is
+  larger than 4 GB.
 
 #### `close`
 

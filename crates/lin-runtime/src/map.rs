@@ -2036,7 +2036,7 @@ pub(crate) unsafe fn map_store_bytes(map: *mut LinMap, key_ptr: *const u8, key_l
         let c = *ctrl_byte;
         if c == CTRL_EMPTY {
             // New key: materialise the LinString and insert.
-            let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
+            let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len as usize);
             // Store the cached hash so subsequent lin_map_get_into fast-paths can reuse it.
             LinString::store_hash(key_str, khash);
             #[cfg(feature = "shared-rc")]
@@ -2070,7 +2070,7 @@ pub(crate) unsafe fn map_store_bytes(map: *mut LinMap, key_ptr: *const u8, key_l
         idx = (idx + 1) & mask;
     }
     // Table is full (should be unreachable after ensure_capacity), fall back to inserting.
-    let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
+    let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len as usize);
     LinString::store_hash(key_str, khash);
     let key_lin = key_str as *mut LinString;
     lin_map_set(map, key_lin, val_ref);
@@ -2125,7 +2125,7 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
         let c = *ctrl_byte;
         if c == CTRL_EMPTY {
             // New key: materialise the LinString, insert the slot.
-            let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len);
+            let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len as usize);
             LinString::store_hash(key_str, khash);
             #[cfg(feature = "shared-rc")]
             if (*map).refcount >= crate::string::IMMORTAL_RC {
@@ -2469,7 +2469,7 @@ unsafe fn stringify_int_key_slot(dst: *mut crate::array::LinArrayElem) {
         } else {
             ((*dst).payload as i64).to_string()
         };
-        let ls = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+        let ls = crate::string::lin_string_from_bytes(s.as_ptr(), s.len());
         (*dst).tag = crate::tagged::TAG_STR;
         (*dst).payload = ls as u64;
     }
@@ -2507,7 +2507,7 @@ pub unsafe extern "C" fn lin_keys_any(p: *const u8) -> *mut crate::array::LinArr
             (*arr).len = field_count;
             let mut i = 0usize;
             crate::sealed::record_walk_fields(named_desc, |name_bytes, _offset, _nkind, _nested| {
-                let ls = crate::string::lin_string_from_bytes(name_bytes.as_ptr(), name_bytes.len() as u32);
+                let ls = crate::string::lin_string_from_bytes(name_bytes.as_ptr(), name_bytes.len());
                 let dst = (*arr).data.add(i) as *mut TaggedVal;
                 (*dst).tag = crate::tagged::TAG_STR;
                 (*dst).payload = ls as u64;
@@ -2621,7 +2621,7 @@ pub unsafe extern "C-unwind" fn lin_map_key_at(map: *const LinMap, i: i64) -> *m
     let key = order_key(map, i as usize);
     if map_is_int_keyed(map) {
         let text = fmt_int_map_key(map, key);
-        return crate::string::lin_string_from_bytes(text.as_ptr(), text.len() as u32);
+        return crate::string::lin_string_from_bytes(text.as_ptr(), text.len());
     }
     lin_string_inc_ref(key as *mut LinString);
     key as *mut LinString
@@ -3015,7 +3015,7 @@ unsafe fn copy_map_entry(dst: *mut LinMap, src: *const LinMap, key: u64) {
             lin_map_set_int(dst, key as i64, &v);
         } else {
             let s = fmt_int_map_key(src, key);
-            let ks = crate::string::lin_string_from_bytes(s.as_ptr(), s.len() as u32);
+            let ks = crate::string::lin_string_from_bytes(s.as_ptr(), s.len());
             lin_map_set(dst, ks, &v);
             crate::string::lin_string_release(ks);
         }
@@ -3083,7 +3083,7 @@ pub(crate) unsafe fn dynamic_to_map(tv: *const TaggedVal) -> *mut LinMap {
             let m = lin_map_alloc(field_count, KEY_KIND_STRING);
             crate::sealed::record_walk_fields(named_desc, |name_bytes, offset, nkind, nested| {
                 // RC: lin_string_from_bytes → rc=1 (ours). lin_map_set inc_refs key → map owns +1.
-                let key_str = crate::string::lin_string_from_bytes(name_bytes.as_ptr(), name_bytes.len() as u32);
+                let key_str = crate::string::lin_string_from_bytes(name_bytes.as_ptr(), name_bytes.len());
                 // RC: box_field_value → OWNED +1 TaggedVal*. lin_map_set retains payload → +2.
                 // lin_tagged_release → releases payload -1 + frees box shell → map owns +1.
                 let boxed = crate::sealed::box_field_value(sealed, offset, nkind, nested);
@@ -3255,7 +3255,7 @@ mod tests {
 
     unsafe fn str_key(s: &str) -> *mut LinString {
         let bytes = s.as_bytes();
-        let ptr = lin_string_alloc(bytes.len() as u32);
+        let ptr = lin_string_alloc(bytes.len());
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*ptr).data.as_mut_ptr(), bytes.len());
         ptr
     }
