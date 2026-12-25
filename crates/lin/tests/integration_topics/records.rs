@@ -18454,3 +18454,333 @@ run()
     expected.extend(["5", "6", "2 2", "3 3"]);
     assert_eq!(run_rc_strict(source), expected);
 }
+
+const RECORD_UNION_PRELUDE: &str = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { for } from "std/iter"
+type Leaf = { "type": "leaf", "n": Int32 }
+type Node = { "type": "node", "op": "+" | "-", "tag": String | Int32, "seen": Int32[], "by": { String: Int32 }, "opt": String | Null, "left": Tree, "right": Tree | Null }
+type Tree = Leaf | Node
+val leaf = (n: Int32): Tree => { "type": "leaf", "n": n }
+val node = (): Tree => { "type": "node", "op": "+", "tag": "a", "seen": [1], "by": { "k": 1 }, "opt": null, "left": leaf(1), "right": leaf(2) }
+"##;
+
+/// The records of a union that refers to itself are held by pointer wherever they are, so a write to
+/// one narrowed to its record type is seen through every holder.
+#[test]
+fn test_a_typed_write_to_a_record_of_a_recursive_union_is_seen_by_the_original() {
+    let source = format!("{RECORD_UNION_PRELUDE}{}", r##"
+val set = (n: Node): Null => n["op"] = "-"
+val inline = (n: { "op": "+" | "-", "right": Tree | Null }): Null => n["right"] = null
+val t = node()
+val list: Tree[] = [t]
+val map: { String: Tree | Null } = { "k": t }
+type Box = { "in": Tree }
+val box: Box = { "in": t }
+if t is Node then
+  set(t)
+  val m: Node[] = []
+  m.push(t)
+  val held = m[0]
+  held["tag"] = 7
+val first = list[0]
+if first is Node then
+  [1].for(_ => first["opt"] = "set")
+val found = map["k"]
+if found is Node then
+  val typed: Node = found
+  typed["seen"] = [2, 3]
+val inner = box["in"]
+if inner is Node then
+  inline(inner)
+  inner["by"] = { "j": 2 }
+print(t)
+"##);
+    assert_eq!(
+        run_rc_strict(&source),
+        [r#"{"type": "node", "op": "-", "tag": 7, "seen": [2, 3], "by": {"j": 2}, "opt": "set", "left": {"type": "leaf", "n": 1}, "right": null}"#]
+    );
+}
+
+/// A field read before the record is written keeps the value it read, whatever the field's type.
+#[test]
+fn test_a_field_read_from_a_record_of_a_recursive_union_outlives_a_write_to_it() {
+    let source = format!("{RECORD_UNION_PRELUDE}{}", r##"
+val churn = (): Null =>
+  [1, 2, 3].for(i => print(leaf(i)))
+val use = (t: Tree): Null =>
+  if t is Node then
+    val op = t["op"]
+    val tag = t["tag"]
+    val seen = t["seen"]
+    val by = t["by"]
+    val opt = t["opt"]
+    val left = t["left"]
+    val right = t["right"]
+    t["op"] = "-"
+    t["tag"] = "new ${1 + 1}"
+    t["seen"] = [9]
+    t["by"] = { "z": 9 }
+    t["opt"] = "later ${1 + 1}"
+    t["left"] = leaf(8)
+    t["right"] = null
+    churn()
+    print("${op} ${tag} ${seen} ${by} ${opt} ${left} ${right}")
+    print(t)
+val t = node()
+if t is Node then
+  t["tag"] = "old ${1 + 1}"
+  t["opt"] = "there ${1 + 1}"
+use(t)
+"##);
+    let out = run_rc_strict(&source);
+    assert_eq!(out[3], r#"+ old 2 [1] {"k": 1} there 2 {"type": "leaf", "n": 1} {"type": "leaf", "n": 2}"#);
+    assert_eq!(
+        out[4],
+        r#"{"type": "node", "op": "-", "tag": "new 2", "seen": [9], "by": {"z": 9}, "opt": "later 2", "left": {"type": "leaf", "n": 8}, "right": null}"#
+    );
+}
+
+/// Printing keeps the order a value was written in, and equality, JSON and clones are as for any
+/// value of those keys.
+#[test]
+fn test_records_of_a_recursive_union_print_compare_and_clone_as_written() {
+    let source = format!("{RECORD_UNION_PRELUDE}{}", r##"import { toJson, fromJson } from "std/json"
+import { deepClone } from "std/object"
+val swapped: Tree = { "n": 4, "type": "leaf" }
+print(swapped)
+print(swapped == leaf(4))
+val t = node()
+val copy = deepClone(t)
+print(copy == t)
+if copy is Node then
+  copy["op"] = "-"
+print(copy == t)
+val parsed = Tree.fromJson(t)
+print(parsed == t)
+"##);
+    assert_eq!(run_rc_strict(&source), [r#"{"n": 4, "type": "leaf"}"#, "true", "true", "false", "true"]);
+}
+
+/// A record holding a record of a recursive union is one object whether it was written with a
+/// declared type or as a literal whose type is inferred.
+#[test]
+fn test_an_inferred_record_holding_a_recursive_union_is_shared_with_the_declared_record() {
+    let src = r#"import { print } from "std/io"
+
+type A = { "k": "a", "n": Int32, "in": S | Null, "o": S | Int32 }
+type S = A | { "k": "b" }
+type H = { "g": S, "v": Int32 }
+type Nested = { "g": { "w": S }, "v": Int32 }
+type OrNull = { "g": H | Null, "v": Int32 }
+
+val bump = (h: H): Null =>
+  h["v"] = h["v"] + 1
+  null
+val bumpNested = (h: Nested): Null =>
+  h["v"] = h["v"] + 1
+  null
+val bumpOrNull = (h: OrNull): Null =>
+  h["v"] = h["v"] + 1
+  null
+
+val run = () =>
+  val s: S = { "k": "a", "n": 1, "in": null, "o": 0 }
+  val h: H = { "g": s, "v": 1 }
+  val literal = { "g": s, "v": 1 }
+  bump(literal)
+  print(literal["v"])
+  val spread = { ...h, "v": 10 }
+  bump(spread)
+  print(spread["v"])
+  val nested = { "g": { "w": s }, "v": 20 }
+  bumpNested(nested)
+  print(nested["v"])
+  val orNull: H | Null = h
+  val holder = { "g": orNull, "v": 30 }
+  bumpOrNull(holder)
+  print(holder["v"])
+run()
+"#;
+    assert_eq!(run_rc_strict(src), ["2", "11", "21", "31"]);
+}
+
+/// A record holding a record of a recursive union, or one of the union's records, stays the map it
+/// was, and a field of it holds the very record stored in it.
+#[test]
+fn test_a_record_holding_a_recursive_union_keeps_the_record_written_to_its_field() {
+    let src = r#"import { print } from "std/io"
+import { push } from "std/array"
+import { keys } from "std/object"
+
+type R = { "type": "r", "u": 1 | 2, "next": T | Null }
+type L = { "type": "l", "n": Int32 }
+type T = L | R
+type Box = { "r": R }
+
+val put = (b: Box, r: R): Null =>
+  b["r"] = r
+  null
+
+val run = () =>
+  val g: R = { "type": "r", "u": 1, "next": null }
+  val first: R = { "type": "r", "u": 1, "next": null }
+  val b: Box = { "r": first }
+  b["r"] = g
+  b["r"]["u"] = 2
+  print(g["u"])
+  put(b, g)
+  g["u"] = 1
+  print(b["r"]["u"])
+  val bs: Box[] = []
+  bs.push({ "r": first })
+  bs[0]["r"] = g
+  g["u"] = 2
+  print(bs[0]["r"]["u"])
+  val dynamic: AnyVal = b
+  dynamic["more"] = 1
+  print(keys(b))
+run()
+"#;
+    assert_eq!(run_rc_strict(src), ["2", "1", "2", r#"["r", "more"]"#]);
+}
+
+/// A recursive union whose variants are records held as records (`A`), with a value `s` of it and a holder `h`.
+const RECURSIVE_RECORD_UNION: &str = r#"import { print } from "std/io"
+import { frozen } from "std/async"
+type A = { "k": "a", "n": Int32, "in": S | Null, "o": S | Int32 }
+type S = A | { "k": "b" }
+type H = { "g": S, "v": Int32 }
+val s: S = { "k": "a", "n": 1, "in": null, "o": 0 }
+val h: H = { "g": { "k": "b" }, "v": 1 }
+"#;
+
+#[test]
+fn test_a_map_taken_from_a_recursive_union_value_is_a_read_only_copy() {
+    let read = r#"val w: AnyVal = s
+if w is { String: AnyVal } then
+  val m: { String: AnyVal } = w
+  if s is A then s["n"] = 7
+  print("${m["n"]}")
+  if s is A then print(s["n"])
+"#;
+    assert_eq!(run(&format!("{RECURSIVE_RECORD_UNION}{read}")), ["1", "7"]);
+    let writes = [
+        r#"val w: AnyVal = s
+if w is { String: AnyVal } then
+  val m: { String: AnyVal } = w
+  m["n"] = 7
+"#,
+        r#"val w: AnyVal = s
+if w is { String: AnyVal } then
+  val m: { String: AnyVal } = w
+  m["zz"] = 7
+"#,
+    ];
+    for write in writes {
+        let stderr = run_failing_binary(&format!("{RECURSIVE_RECORD_UNION}{write}"));
+        assert!(stderr.contains("this value is a record, copied to be read as a map"), "{write}: {stderr}");
+    }
+    let narrowed = r#"val v: S | String = s
+match v
+  is String => print("s")
+  is { String: AnyVal } =>
+    val m: { String: AnyVal } = v
+    m["n"] = 7
+  else => print("o")
+"#;
+    let stderr = run_failing_binary(&format!("{RECURSIVE_RECORD_UNION}{narrowed}"));
+    assert!(stderr.contains("cannot write to this copy"), "{stderr}");
+}
+
+#[test]
+fn test_a_write_a_recursive_union_value_cannot_take_faults_as_on_a_record() {
+    let cases = [
+        ("val w: AnyVal = s\nw[\"zz\"] = 1\n", "cannot add the field `zz` to a record"),
+        ("val w: AnyVal = s\nw[\"n\"] = \"x\"\n", "the value written to the record field `n` is not of the field's type"),
+        ("val w: AnyVal = s\nw[\"k\"] = \"b\"\n", "the value written to the record field `k` is not of the field's type"),
+        ("val x = frozen(s)\nif s is A then s[\"n\"] = 7\n", "cannot assign a field of a frozen value"),
+        ("val x = frozen(s)\nval w: AnyVal = s\nw[\"n\"] = 7\n", "cannot assign a field of a frozen value"),
+    ];
+    for (write, message) in cases {
+        let stderr = run_failing_binary(&format!("{RECURSIVE_RECORD_UNION}{write}"));
+        assert!(stderr.contains(message), "{write}: {stderr}");
+    }
+}
+
+/// A record that holds a recursive union, without being a member of one, is still a map: it takes a new key through
+/// `AnyVal`, and a map taken from it is the value itself.
+#[test]
+fn test_a_holder_of_a_recursive_union_keeps_its_identity_as_a_map() {
+    let source = r#"val w: AnyVal = h
+w["zz"] = 1
+if w is { String: AnyVal } then
+  val m: { String: AnyVal } = w
+  m["v"] = 7
+  print(h["v"])
+  h["v"] = 9
+  print("${m["v"]} ${m["zz"]}")
+val narrower = ((p: { "v": Int32 }) => p)(h)
+narrower["v"] = 11
+print(h["v"])
+"#;
+    assert_eq!(run_rc_strict(&format!("{RECURSIVE_RECORD_UNION}{source}")), ["7", "9 1", "11"]);
+}
+
+/// The variants of a union that is not recursive are not made records by being written at the union.
+#[test]
+fn test_a_union_of_records_that_is_not_recursive_is_still_built_as_a_map() {
+    let source = r#"import { print } from "std/io"
+type A = { "k": "a", "n": Int32, "x": AnyVal }
+type S = A | { "m": Int32 }
+val s: S = { "k": "a", "n": 1, "x": 1 }
+val w: AnyVal = s
+w["zz"] = 2
+if w is { String: AnyVal } then
+  val m: { String: AnyVal } = w
+  m["n"] = 7
+  print("${m["zz"]}")
+if s is A then print(s["n"])
+"#;
+    assert_eq!(run_rc_strict(source), ["2", "7"]);
+}
+
+#[test]
+fn test_variants_of_one_layout_in_a_recursive_union_are_told_apart() {
+    let source = r#"import { print } from "std/io"
+import { for, map } from "std/iter"
+type All = { "type": "all", "rules": Rule[] }
+type Any = { "type": "any", "rules": Rule[] }
+type Not = { "type": "not", "rule": Rule }
+type Leaf = { "type": "leaf", "n": Int32 }
+type Rule = All | Any | Not | Leaf
+val leaf = (n: Int32): Rule => { "type": "leaf", "n": n }
+val show = (r: Rule): String =>
+  match r
+    is All => "all(${r["rules"].map(show)})"
+    is Any => "any(${r["rules"].map(show)})"
+    is Not => "not(${show(r["rule"])})"
+    is Leaf => "${r["n"]}"
+val shape = (r: Rule): String =>
+  match r
+    has { "type": "all" } => "all"
+    has { "type": "any" } => "any"
+    else => "other"
+val built: Rule[] = [
+  { "type": "all", "rules": [leaf(1)] },
+  { "type": "any", "rules": [leaf(2)] },
+  { "type": "not", "rule": leaf(3) },
+  leaf(4)
+]
+built.for(r => print("${show(r)} ${shape(r)}"))
+val text: AnyVal = [{ "type": "any", "rules": [{ "type": "all", "rules": [] }] }]
+val decoded = Rule[].fromJson(text)
+match decoded
+  is Error => print("error")
+  else => decoded.for(r => print("${show(r)} ${shape(r)}"))
+"#;
+    assert_eq!(
+        run_rc_strict(source),
+        [r#"all(["1"]) all"#, r#"any(["2"]) any"#, "not(3) other", "4 other", r#"any(["all([])"]) any"#]
+    );
+}

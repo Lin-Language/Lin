@@ -98,7 +98,10 @@ impl<'ctx> Codegen<'ctx> {
         let tagged = if Self::field_slot(fty).is_tagged() {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            format!("{}", fty.by_name()).hash(&mut h);
+            match Self::union_identity(fty) {
+                Some(id) => id.hash(&mut h),
+                None => format!("{}", fty.by_name()).hash(&mut h),
+            }
             format!("~{:x}", h.finish())
         } else {
             String::new()
@@ -200,13 +203,16 @@ impl<'ctx> Codegen<'ctx> {
                 // and `{ "in": { "x", "y" } }` must not share one descriptor (the second type would
                 // silently inherit the first's nested layout).
                 // A list, map or union row carries the field's shape, so its type is part of the key.
-                let nested = if Self::is_literal_slot(fty) || (matches!(fty, Type::Union(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
+                let nested = if Self::is_literal_slot(fty) || (matches!(fty, Type::Union(_) | Type::Named(_)) && Self::field_slot(fty).is_tagged()) || !Self::field_slot(fty).is_tagged()
                     && (matches!(fty, Type::Object { .. } | Type::Array(_) | Type::FixedArray(_) | Type::Map { .. }) || Self::field_slot(fty) == FieldSlot::Ptr(PtrSlot::SumNode))
                     || Self::nullable_sealed_record_type(fty).is_some()
                 {
                     use std::hash::{Hash, Hasher};
                     let mut h = std::collections::hash_map::DefaultHasher::new();
-                    format!("{:?}", fty.by_name()).hash(&mut h);
+                    match Self::union_identity(fty) {
+                        Some(id) => id.hash(&mut h),
+                        None => format!("{:?}", fty.by_name()).hash(&mut h),
+                    }
                     format!("~{:x}", h.finish())
                 } else if let Some(n) = Self::other_named_record(all_fields, fty) {
                     format!("~{}", n.0)
@@ -264,7 +270,7 @@ impl<'ctx> Codegen<'ctx> {
             }
             let shape = match fty {
                 Type::Array(_) | Type::FixedArray(_) | Type::Map { .. } => self.shape_of(fty),
-                Type::Union(_) if Self::field_slot(fty).is_tagged() => self.shape_of(fty),
+                Type::Union(_) | Type::Named(_) if Self::field_slot(fty).is_tagged() => self.shape_of(fty),
                 _ if Self::is_literal_slot(fty) => self.shape_of(fty),
                 _ => None,
             };
@@ -2015,13 +2021,8 @@ impl<'ctx> Codegen<'ctx> {
                 // SOURCE type, then converted.
                 let src_fty = src_fields.get(k).cloned().unwrap_or_else(|| fty.clone());
                 if let Some(graph) = lin_ir::map_copy::map_record_copy(&src_fty, fty) {
-                    let ptr_ty = self.context.ptr_type(AddressSpace::default());
                     let value = self.sealed_field_get(*obj, k, src_fields, &src_fty);
-                    let node = self.map_copy_nodes(&graph);
-                    let name = if Self::is_union_type(&src_fty) { "lin_record_copy_boxed" } else { "lin_record_copy_map" };
-                    let copy = self.get_or_declare_fn(name, ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                    let copied = self.builder.call(copy, &[value.into(), node.into()], "sproj_copy")
-                        .try_as_basic_value().unwrap_basic();
+                    let copied = self.compile_map_copy(value, &src_fty, fty, &graph);
                     return (copied, fty.clone(), true);
                 }
                 if src_fty.is_numeric() && fty.is_numeric() && src_fty != *fty {

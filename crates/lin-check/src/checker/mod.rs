@@ -1225,11 +1225,31 @@ impl Checker {
                 matches!(expanded, Type::Object { .. }).then_some((id, expanded))
             })
             .collect();
+        for stmt in &module.statements {
+            let Stmt::TypeDecl { name, params, .. } = stmt else { continue };
+            if !params.is_empty() {
+                continue;
+            }
+            let id = Type::decl_id(name, &self.module_tag);
+            let Some(decl) = self.env.lookup_type(name) else { continue };
+            let mut visiting = std::collections::HashSet::new();
+            visiting.insert(name.clone());
+            visiting.insert(id.clone());
+            let Ok(expanded) = crate::resolve::expand_declaration(&decl.body.clone(), &self.env, &mut visiting) else { continue };
+            if Type::register_member_union(&id, &expanded) {
+                let key = format!("{}{}", crate::types::MEMBER_UNION_PREFIX, id);
+                self.own_sum_aliases.push((key, expanded));
+            }
+        }
         for (id, expanded) in &records {
             if Type::register_record_name(id) {
                 let key = format!("{}{}", crate::types::RECORD_NAME_PREFIX, id);
                 self.own_sum_aliases.push((key, expanded.clone()));
             }
+        }
+        for (id, expanded) in Type::register_boxed_records_by_map_rules(&records) {
+            let key = format!("{}{}", crate::types::MAP_BOXED_RECORD_PREFIX, id);
+            self.own_sum_aliases.push((key, expanded));
         }
         let mut changed = true;
         while changed {

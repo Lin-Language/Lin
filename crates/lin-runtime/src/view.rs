@@ -512,6 +512,13 @@ struct CopyField {
     convert: Option<unsafe extern "C-unwind" fn(*mut u8) -> *mut u8>,
 }
 
+/// The record `value` holds, as a map of the copy's own, which takes writes of any field type.
+unsafe fn map_of_record(value: &TaggedVal) -> *mut LinMap {
+    let map = crate::map::dynamic_to_map(value);
+    (*map).read_only = 0;
+    map
+}
+
 /// A copy still to be filled: it holds the source's own values until then.
 enum Unfilled {
     Record(*mut LinMap, *const CopyNode),
@@ -634,6 +641,7 @@ impl RecordCopier {
     unsafe fn replacement(&mut self, value: TaggedVal, node: *const CopyNode) -> Option<TaggedVal> {
         let graph = match value.tag {
             TAG_SUMNODE => true,
+            TAG_RECORD => !node.is_null(),
             TAG_MAP => !crate::string::rc_is_frozen(crate::string::rc_peek(&(*(value.payload as *const LinMap)).refcount)),
             TAG_ARRAY => {
                 let arr = value.payload as *const LinArray;
@@ -649,7 +657,7 @@ impl RecordCopier {
             crate::shape::clear_shapes(&deep, 0);
             return Some(deep);
         }
-        let node = if value.tag == TAG_MAP { node } else { std::ptr::null() };
+        let node = if matches!(value.tag, TAG_MAP | TAG_RECORD) { node } else { std::ptr::null() };
         let (root, root_node, root_copy) = self.root;
         // The root stands for itself wherever it is reached again, also where its type is not stated.
         let found = if value.payload == root && (node == root_node || node.is_null()) {
@@ -676,7 +684,7 @@ impl RecordCopier {
             self.unfilled.push(Unfilled::List(copy));
             copy as u64
         } else {
-            let copy = shallow_map(value.payload as *mut LinMap);
+            let copy = if value.tag == TAG_RECORD { map_of_record(&value) } else { shallow_map(value.payload as *mut LinMap) };
             self.unfilled.push(if node.is_null() { Unfilled::Map(copy) } else { Unfilled::Record(copy, node) });
             copy as u64
         };
@@ -739,10 +747,11 @@ impl RecordCopier {
     }
 }
 
-unsafe fn record_copy(map: *mut LinMap, node: *const CopyNode) -> *mut LinMap {
-    let copy = Unfinished(shallow_map(map));
+/// Fill `copy`, a map of its own of the fields of the record at `source`, by `node`.
+unsafe fn record_copy(source: u64, copy: *mut LinMap, node: *const CopyNode) -> *mut LinMap {
+    let copy = Unfinished(copy);
     let mut copier = RecordCopier {
-        root: (map as u64, node, copy.0 as u64),
+        root: (source, node, copy.0 as u64),
         unfilled: Vec::new(),
     };
     crate::copy_memo::lin_copy_begin();
@@ -760,7 +769,7 @@ pub unsafe extern "C-unwind" fn lin_record_copy_map(map: *mut LinMap, node: *con
     if map.is_null() {
         return map;
     }
-    record_copy(map, node)
+    record_copy(map as u64, shallow_map(map), node)
 }
 
 /// A new list of the records of `arr`, each held as a map copied by `node`. `arr` is borrowed.
@@ -775,7 +784,7 @@ pub unsafe extern "C-unwind" fn lin_record_copy_list(arr: *mut LinArray, node: *
     for i in 0..(*copy).len as usize {
         let slot = (*copy).data.add(i) as *mut TaggedVal;
         let value = std::ptr::read(slot);
-        if value.tag == TAG_MAP {
+        if matches!(value.tag, TAG_MAP | TAG_RECORD) {
             if let Some(new) = copier.replacement(value, node) {
                 std::ptr::write(slot, new);
                 release_tagged_payload_pub(&value);
@@ -817,10 +826,12 @@ pub unsafe extern "C-unwind" fn lin_sum_copy_list(
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_record_copy_boxed(value: *const u8, node: *const CopyNode) -> *mut u8 {
     let held = value as *const TaggedVal;
-    if held.is_null() || (*held).tag != TAG_MAP || (*held).payload == 0 {
+    if held.is_null() || !matches!((*held).tag, TAG_MAP | TAG_RECORD) || (*held).payload == 0 {
         return lin_tagged_clone(value);
     }
-    let copy = record_copy((*held).payload as *mut LinMap, node);
+    let source = (*held).payload;
+    let map = if (*held).tag == TAG_RECORD { map_of_record(&*held) } else { shallow_map(source as *mut LinMap) };
+    let copy = record_copy(source, map, node);
     alloc_tagged(TAG_MAP, copy as u64)
 }
 
