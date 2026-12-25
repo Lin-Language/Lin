@@ -1026,7 +1026,7 @@ fn unique_tmp_path(cache_dir: &Path, key: &str, ext: &str) -> PathBuf {
 
 /// Save a `TypedModule` to `.lin-cache/` keyed by `key`.
 /// Uses write-to-temp-then-rename for atomic, concurrent-safe cache writes.
-fn save_cache(key: &str, module: &TypedModule, base_dir: &Path) {
+fn save_cache(key: &str, module: &impl serde::Serialize, base_dir: &Path) {
     let cache_dir = entry_dir(base_dir);
     if !cache_dir::prepare(&cache_dir) {
         return;
@@ -1708,9 +1708,8 @@ fn pre_resolve_imports_from_ast(
 
 /// The cache key for `m`: its own source folded together with the resolved-signature content
 /// hashes of every module it imports (looked up from `dep_hashes`, which holds every dependency
-/// by the reverse-topological ordering invariant). A dependency we somehow have no recorded hash
-/// for (should not happen for an acyclic module, but is possible for a self/peer reference inside
-/// an SCC) contributes nothing, which is sound: SCC members are never read from the `.typed` cache.
+/// by the reverse-topological ordering invariant). An import cycle has its own key
+/// (`scc_cache_key`).
 fn module_cache_key(m: &LoadedModule, dep_hashes: &HashMap<String, String>) -> String {
     let import_hashes: Vec<String> = m
         .deps
@@ -1722,6 +1721,76 @@ fn module_cache_key(m: &LoadedModule, dep_hashes: &HashMap<String, String>) -> S
     let src_dir = m.source_dir().filter(|_| m.src_text.contains("sourceDir"));
     let located = src_dir.map(|d| format!("{}\0dir\0{}", m.src_text, d.display()));
     compute_cache_key(located.as_deref().unwrap_or(&m.src_text), &m.tag, &import_hashes)
+}
+
+/// The cache key of an import cycle. A member's types depend on its peers, so the cycle is one
+/// entry: every member's source, identity tag and import path, in the order they are checked, and
+/// the signature of every module outside the cycle that any member imports, directly or not.
+/// `None` when one of those has no signature to compare, which means the cycle is checked afresh.
+fn scc_cache_key(
+    scc: &[String],
+    members: &[&LoadedModule],
+    graph: &ImportGraph,
+    scc_bases: &std::collections::HashSet<u32>,
+    dep_hashes: &HashMap<String, String>,
+) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    let mut field = |bytes: &[u8]| {
+        hasher.update((bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    };
+    field(b"cycle");
+    field(cache_key_salt().as_bytes());
+    for name in ["LIN_ALLOW_INTRINSICS", "LIN_NO_SUM_TAGGED"] {
+        field(&[u8::from(std::env::var_os(name).is_some_and(|v| !v.is_empty()))]);
+    }
+    for m in members {
+        field(m.key.as_bytes());
+        field(module_cache_key(m, &HashMap::new()).as_bytes());
+    }
+    let mut seen: std::collections::HashSet<&str> = scc.iter().map(String::as_str).collect();
+    let mut stack: Vec<&str> = scc.iter().map(String::as_str).collect();
+    let mut outside: Vec<(&str, &str)> = Vec::new();
+    while let Some(id) = stack.pop() {
+        for dep in &graph.modules.get(id)?.deps {
+            if seen.insert(dep) {
+                stack.push(dep);
+                outside.push((&graph.modules.get(dep)?.key, dep_hashes.get(dep)?));
+            }
+        }
+    }
+    outside.sort_unstable();
+    for (path, hash) in outside {
+        field(path.as_bytes());
+        field(hash.as_bytes());
+    }
+    let mut bases: Vec<u32> = scc_bases.iter().copied().collect();
+    bases.sort_unstable();
+    for base in bases {
+        field(&base.to_le_bytes());
+    }
+    Some(format!("{:x}", hasher.finalize()))
+}
+
+/// The members of an import cycle as cached under `key`, in one file so that they always come from
+/// the same check.
+fn load_scc_cache(key: &str, base_dir: &Path) -> Option<Vec<TypedModule>> {
+    let cache_path = entry_dir(base_dir).join(format!("{}.typed", key));
+    let bytes = cache_dir::read(&cache_path)?;
+    bincode::deserialize(verify_stamp(&bytes)?).ok()
+}
+
+/// Re-register what a fresh check of a cached module would have, and return its signature.
+fn restore_cached(cached: &TypedModule) -> ModuleSignature {
+    // PERFORMANCE.md § Nullable sum children.
+    lin_check::types::Type::restore_sum_aliases(&cached.sum_aliases);
+    lin_check::compat::restore_record_bounds(&cached.record_bounds);
+    lin_check::compat::restore_widened_params(&cached.any_widened);
+    let sig = ModuleSignature::from_module(cached);
+    // A cached module never re-resolves its `type Name = opaque` declarations (#466).
+    sig.register_opaque_ids();
+    sig
 }
 
 /// Resolve one acyclic module: consult the `.lin-cache`, else type-check it against the already
@@ -1847,8 +1916,7 @@ fn emit_ownership_shadow_report(module: &lin_ir::LinModule, source: &str) {
 ///   3. Phase 2 — re-check every member with ALL provisional peer signatures seeded into
 ///      `import_types`. Cross-module calls now resolve to concrete (provisional) types, so an
 ///      unannotated mutually-recursive function infers correctly.
-/// The Phase 2 `TypedModule`s are the ones registered. (Cyclic members are not consulted from the
-/// `.lin-cache` — their types depend on peers, so they are always freshly checked.)
+/// The Phase 2 `TypedModule`s are the ones registered, and cached together (`scc_cache_key`).
 fn check_scc(
     scc: &[String],
     graph: &ImportGraph,
@@ -1864,6 +1932,17 @@ fn check_scc(
     // The ranges the cycle's modules must avoid: those of everything the cycle imports.
     let scc_ids: Vec<&str> = scc.iter().map(|s| s.as_str()).collect();
     let scc_bases = transitive_import_bases(&scc_ids, graph, cache);
+
+    let key = scc_cache_key(scc, &members, graph, &scc_bases, dep_hashes);
+    if let Some(cached) = key.as_deref().and_then(|key| load_scc_cache(key, &members[0].base_dir)) {
+        if cached.len() == members.len() {
+            for ((identity, m), typed) in scc.iter().zip(&members).zip(cached) {
+                dep_hashes.insert(identity.clone(), restore_cached(&typed).content_hash());
+                register_resolved(m, typed, cache, order, import_sources);
+            }
+            return Ok(());
+        }
+    }
 
     // (1a) Phase 1, sweep A: extract every member's exported TYPE aliases. Functions/values flow
     // through `provisional` (import_types) below; exported `type T = ...` aliases must flow
@@ -2054,17 +2133,12 @@ fn check_scc(
         let (typed, _w) =
             check_module_with_seeded_imports(&m.ast, cache, &provisional, &provisional_types, &provisional_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases, m.source_dir())
                 .map_err(|diags| CompileError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
-        let sig = ModuleSignature::from_module(&typed);
-        // Cyclic members are always freshly checked (their type depends on peers), so their `.typed`
-        // is never read back from the cache. We still persist the signature — under the same
-        // import-signature-aware key scheme — so dependents OUTSIDE the SCC can fold this member's
-        // content hash into their own keys and use the `.sig`/`.typed` fast path. Peer hashes within
-        // the SCC are not yet recorded; `module_cache_key` skips them (sound, since SCC `.typed`
-        // entries are never consulted).
-        let key = module_cache_key(m, dep_hashes);
-        save_signature(&key, &sig, &m.base_dir);
-        dep_hashes.insert(identity.clone(), sig.content_hash());
+        dep_hashes.insert(identity.clone(), ModuleSignature::from_module(&typed).content_hash());
         register_resolved(m, typed, cache, order, import_sources);
+    }
+    if let Some(key) = key {
+        let checked: Vec<&TypedModule> = members.iter().filter_map(|m| cache.get(&m.key)).collect();
+        save_cache(&key, &checked, &members[0].base_dir);
     }
     Ok(())
 }
