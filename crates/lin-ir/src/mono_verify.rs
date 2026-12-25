@@ -66,6 +66,26 @@ impl Verifier<'_> {
         }
     }
 
+    /// A literal written where a type parameter's type is expected has to fit the type it is
+    /// instantiated at, as in the concrete program.
+    fn literal_out_of_range(&mut self, e: &TypedExpr, target: &Type) {
+        match e {
+            TypedExpr::IntLit(v, _, span) => {
+                let by_parameter = self.generic_sites.contains(&(span.file_id, span.start, span.end));
+                if by_parameter && target.is_integer() && !int_literal_fits(*v, target) {
+                    self.fail(*span, format!("literal {v} is out of range for type {target}"));
+                }
+            }
+            TypedExpr::Block { expr, .. } => self.literal_out_of_range(expr, target),
+            TypedExpr::If { then_br, else_br, .. } => {
+                self.literal_out_of_range(then_br, target);
+                self.literal_out_of_range(else_br, target);
+            }
+            TypedExpr::Match { arms, .. } => arms.iter().for_each(|a| self.literal_out_of_range(&a.body, target)),
+            _ => {}
+        }
+    }
+
     fn flows(&mut self, value: &Type, target: &Type, span: Span, what: &str) {
         self.flows_from(None, value, target, span, what)
     }
@@ -75,6 +95,9 @@ impl Verifier<'_> {
     fn flows_from(&mut self, e: Option<&TypedExpr>, value: &Type, target: &Type, span: Span, what: &str) {
         if self.found.is_some() || !concrete(value) || !concrete(target) {
             return;
+        }
+        if let Some(e) = e {
+            self.literal_out_of_range(e, target);
         }
         // A block's value is its tail: look through it, so a literal returned from a block body is
         // checked entry by entry like a bare one.
