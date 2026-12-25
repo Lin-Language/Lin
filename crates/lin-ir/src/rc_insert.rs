@@ -566,12 +566,12 @@ fn is_unconditional_shell_free(func: &LinFunction, cx: &Cx, ins: &Instruction) -
 /// boxed accumulator, each arm a clone, guarded against the box of `acc`) and `minBy` / `maxBy` over a heap element
 /// type (the `for` body's `Int32 | Null` result, a merge of a boxed key and the null box, guarded against the box of
 /// the element). Computed once per function.
-fn fresh_box_merges(func: &LinFunction) -> HashMap<Temp, Vec<Temp>> {
+fn fresh_box_merges(func: &LinFunction, plans: &Plans) -> HashMap<Temp, Vec<Temp>> {
     /// A `Coerce` that puts a payload with no reference count into a box of its own: `lin_box_int32` & co. or the null
     /// box for a scalar-class source (into a boxed union, or into a `Scalar | Null` held boxed), the box of a FLAT
     /// `Scalar | Null` (a boxed one is carried as the same box).
-    fn fresh_scalar_box(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
-        match conv::plan(from_ty, to_ty) {
+    fn fresh_scalar_box(func: &LinFunction, src: Temp, from_ty: &Type, plan: Option<conv::ConvKind>) -> bool {
+        match plan {
             Some(conv::ConvKind::Box | conv::ConvKind::FlatUnionUnbox) => matches!(lin_check::classify::classify(from_ty), lin_check::classify::TypeClass::Scalar),
             Some(conv::ConvKind::FlatUnionBox) => func.repr_of(src).is_flat_nullable(),
             _ => false,
@@ -588,7 +588,7 @@ fn fresh_box_merges(func: &LinFunction) -> HashMap<Temp, Vec<Temp>> {
                 Some(*dst)
             }
             Instruction::Coerce { dst, src, from_ty, to_ty }
-                if fresh_scalar_box(func, *src, from_ty, to_ty) && is_union(func, *dst) && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_)) =>
+                if fresh_scalar_box(func, *src, from_ty, plans.kind(dst, from_ty, to_ty)) && is_union(func, *dst) && matches!(func.repr_of(*dst), crate::repr::Repr::Boxed(_)) =>
             {
                 Some(*dst)
             }
@@ -687,9 +687,13 @@ fn is_value_ty(ty: &Type) -> bool {
 /// A `Coerce` whose result is the same managed pointer as its source. A boxed nullable record narrowed into its record is
 /// not one, even though the type table calls it the identity: codegen projects a fresh +1 (`nullable_record_projection_is_fresh`).
 pub(crate) fn is_alias_coerce(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+    alias_coerce(conv::convert(from_ty, to_ty), func, src, from_ty, to_ty)
+}
+
+fn alias_coerce(plan: Option<conv::ConvPlan>, func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
     #[cfg(test)]
     ALIAS_COERCE_QUESTIONS.with(|c| c.set(c.get() + 1));
-    conv::aliases_source(from_ty, to_ty)
+    conv::plan_aliases_source(plan)
         && managed_ty(from_ty)
         && managed_ty(to_ty)
         && !conv::nullable_record_projection_is_fresh(&func.repr_of(src), from_ty, to_ty)
@@ -698,6 +702,42 @@ pub(crate) fn is_alias_coerce(func: &LinFunction, src: Temp, from_ty: &Type, to_
 #[cfg(test)]
 thread_local! {
     pub(crate) static ALIAS_COERCE_QUESTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The conversion of each `Coerce` of a function, worked out once: the tables ask for it many times over, and for a
+/// record it walks the whole type. Keyed by the destination, so a temp two `Coerce`s define is left out.
+#[derive(Default, Clone)]
+pub(crate) struct Plans(HashMap<Temp, Option<conv::ConvPlan>>);
+
+impl Plans {
+    fn of(func: &LinFunction) -> Self {
+        let mut plans = HashMap::new();
+        let mut shared = Vec::new();
+        for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
+            if let Instruction::Coerce { dst, from_ty, to_ty, .. } = i {
+                if plans.insert(*dst, conv::convert(from_ty, to_ty)).is_some() {
+                    shared.push(*dst);
+                }
+            }
+        }
+        for dst in shared {
+            plans.remove(&dst);
+        }
+        Plans(plans)
+    }
+
+    /// `conv::convert` of the `Coerce` that defines `dst`.
+    fn convert(&self, dst: &Temp, from_ty: &Type, to_ty: &Type) -> Option<conv::ConvPlan> {
+        self.0.get(dst).copied().unwrap_or_else(|| conv::convert(from_ty, to_ty))
+    }
+
+    fn kind(&self, dst: &Temp, from_ty: &Type, to_ty: &Type) -> Option<conv::ConvKind> {
+        self.convert(dst, from_ty, to_ty).map(|p| p.kind)
+    }
+
+    fn is_alias_coerce(&self, func: &LinFunction, dst: &Temp, src: Temp, from_ty: &Type, to_ty: &Type) -> bool {
+        alias_coerce(self.convert(dst, from_ty, to_ty), func, src, from_ty, to_ty)
+    }
 }
 
 /// Module-wide facts the tables need besides the instruction itself.
@@ -719,6 +759,7 @@ const RUNTIME_FRESH_UNION_RESULT: &[&str] = &[];
 /// Per-function facts the tables need besides the instruction itself.
 pub(crate) struct Cx<'a> {
     arity: &'a Env,
+    plans: Plans,
     /// Boxes of a managed, alias-boxed payload (a string / array / map: `lin_box_str` etc. take NO
     /// reference) whose every use is a borrow: `box temp -> the payload temp`. The shell is freed by
     /// the lowerer's `FreeBoxShell*`; the payload's count is the pass's, and it must stay alive until the
@@ -757,7 +798,7 @@ impl Cx<'_> {
     /// the pass supplies the payload's reference at the box (a consume of the payload) and the lowerer's full
     /// release (or a move to a return / container) of the box balances it. Decided by [`owner_boxes`].
     fn owning_box(&self, dst: &Temp, from_ty: &Type, to_ty: &Type) -> bool {
-        alias_boxed(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) && self.owner_boxes.contains(dst)
+        alias_boxed(from_ty) && matches!(self.plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Box)) && self.owner_boxes.contains(dst)
     }
 
     /// Is the shell of `t`, or of any alias of it, freed on its own?
@@ -807,7 +848,7 @@ fn null_temps(func: &LinFunction, defs: &HashMap<Temp, usize>) -> HashSet<Temp> 
 /// * `SealedArrayBox` builds a new array (`Fresh`: a retained keep-packed buffer, a rebuild or a tagged copy) except
 ///   for a packed sealed array handed to an `AnyVal[]`, which is the SAME array (`conv::aliases_source`, an alias like
 ///   an identity coerce, so it never reaches this table).
-fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool, src_is_union: bool, from: &Type, to: &Type) -> Option<Def> {
+fn conv_def(cx: &Cx, dst: &Temp, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool, src_is_union: bool, from: &Type, to: &Type) -> Option<Def> {
     use conv::{ConvKind::*, Ownership::*};
     // `Null` into a managed slot (a nullable record / sum) is the null pointer: nothing to count.
     if matches!(from, Type::Null) && managed_ty(to) {
@@ -821,7 +862,7 @@ fn conv_def(cx: &Cx, src: Temp, src_repr: &crate::repr::Repr, src_is_class: bool
     if conv::nullable_record_projection_is_fresh(src_repr, from, to) {
         return Some(Def::Owned);
     }
-    let p = conv::convert(from, to)?;
+    let p = cx.plans.convert(dst, from, to)?;
     if matches!(p.kind, MapCopy | FunctionCopy) {
         return Some(Def::Owned);
     }
@@ -910,14 +951,14 @@ fn is_retain_clone(func: &LinFunction, dst: Temp, src: Temp) -> bool {
 }
 
 /// A `Box` of a packed sealed record into a union: `lin_box_record`, which retains the record (the box owns its own reference).
-fn sealed_record_box(from: &Type, to: &Type) -> bool {
-    matches!(from, Type::Object { .. }) && crate::lower::is_sealed_scalar_repr(from) && matches!(conv::plan(from, to), Some(conv::ConvKind::Box))
+fn sealed_record_box(plan: Option<conv::ConvPlan>, from: &Type) -> bool {
+    matches!(from, Type::Object { .. }) && crate::lower::is_sealed_scalar_repr(from) && matches!(plan, Some(conv::ConvPlan { kind: conv::ConvKind::Box, .. }))
 }
 
 /// A `*SumNode` re-projected into a boxed union / `AnyVal` / generic: codegen (`conv_sumnode_source`) materialises the node
 /// into a new map and boxes it (`box_map_of`), a fresh +1 box; the node is only read.
-fn sum_materialised_box(func: &LinFunction, src: Temp, from: &Type, to: &Type) -> bool {
-    matches!(conv::convert(from, to), Some(conv::ConvPlan { kind: conv::ConvKind::SumReproject, result: conv::Ownership::Fresh }))
+fn sum_materialised_box(plan: Option<conv::ConvPlan>, func: &LinFunction, src: Temp, to: &Type) -> bool {
+    matches!(plan, Some(conv::ConvPlan { kind: conv::ConvKind::SumReproject, result: conv::Ownership::Fresh }))
         && func.repr_of(src).sumnode_sum_ty().is_some()
         && (lin_check::classify::classify(to).is_boxed_union())
 }
@@ -942,19 +983,19 @@ fn alias_boxed(ty: &Type) -> bool {
 /// result is shell-freed (the callee may hand the box straight back, and the free would take our box with
 /// it). A read-only box with no ending, a transient borrow (`box_parent`), and anything unclear stay with the
 /// lowerer.
-fn owner_boxes(func: &LinFunction, box_parent: &HashMap<Temp, Temp>) -> HashSet<Temp> {
+fn owner_boxes(func: &LinFunction, box_parent: &HashMap<Temp, Temp>, plans: &Plans) -> HashSet<Temp> {
     let mut boxes: Vec<Temp> = Vec::new();
     let mut uf = Uf { parent: HashMap::new() };
     for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         match i {
-            Instruction::Coerce { dst, from_ty, to_ty, .. } if alias_boxed(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) => {
+            Instruction::Coerce { dst, from_ty, to_ty, .. } if alias_boxed(from_ty) && matches!(plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Box)) => {
                 boxes.push(*dst);
             }
             _ => {}
         }
         match i {
             Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
-            Instruction::Coerce { dst, src, from_ty, to_ty } if conv::aliases_source(from_ty, to_ty) => uf.union(*dst, *src),
+            Instruction::Coerce { dst, src, from_ty, to_ty } if conv::plan_aliases_source(plans.convert(dst, from_ty, to_ty)) => uf.union(*dst, *src),
             Instruction::Phi { dst, incomings, .. } => {
                 for (t, _) in incomings {
                     uf.union(*dst, *t);
@@ -1212,7 +1253,7 @@ pub(crate) fn may_change_container(facts: &Facts, writes: &crate::rc_elide::Writ
 /// that read with `null` (`a["b"]` of a nullable `a`), and the phi itself is only read. What runs
 /// between the join and a read may not release a reference or write anything but scalars: tests,
 /// arithmetic, other field reads, box clones and calls that leave the heap alone.
-fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes) -> Vec<(Temp, Temp)> {
+fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes, plans: &Plans) -> Vec<(Temp, Temp)> {
     let mut out = Vec::new();
     for block in &func.blocks {
         for i in &block.instructions {
@@ -1224,9 +1265,9 @@ fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes) ->
                     match i {
                         Instruction::Const { .. } | Instruction::DebugDeclare { .. } => {}
                         Instruction::CloneBox { dst, src, .. } if *dst == wanted => wanted = *src,
-                        Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && is_alias_coerce(func, *src, from_ty, to_ty) => wanted = *src,
+                        Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && plans.is_alias_coerce(func, dst, *src, from_ty, to_ty) => wanted = *src,
                         // (boxing a string, list or map takes no reference to it)
-                        Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && borrowing_box(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) => wanted = *src,
+                        Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && borrowing_box(from_ty) && matches!(plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Box)) => wanted = *src,
                         Instruction::FieldGet { dst, .. } => return (*dst == wanted).then_some(*t),
                         _ => return None,
                     }
@@ -1234,7 +1275,7 @@ fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes) ->
                 None
             });
             let Some(read) = read else { continue };
-            if only_passed_through(func, writes, block, *dst) {
+            if only_passed_through(func, writes, plans, block, *dst) {
                 out.push((*dst, read));
             }
         }
@@ -1257,11 +1298,11 @@ fn chain_incomings(func: &LinFunction, phi: Temp) -> Option<Vec<Temp>> {
 /// Whether every use of `value`, defined by a phi of `block`, keeps nothing of it (a test, a
 /// comparison, a copy of its scalar, a measurement, a field read) and every path from the phi to that
 /// use runs only instructions that release nothing and write nothing but scalars.
-fn only_passed_through(func: &LinFunction, writes: &crate::rc_elide::Writes, block: &BasicBlock, value: Temp) -> bool {
+fn only_passed_through(func: &LinFunction, writes: &crate::rc_elide::Writes, plans: &Plans, block: &BasicBlock, value: Temp) -> bool {
     let instructions = || func.blocks.iter().flat_map(|b| b.instructions.iter());
     // the same pointer under another type: nothing is allocated, retained or released to get it
-    let renames = |src: Temp, from_ty: &Type, to_ty: &Type| {
-        is_alias_coerce(func, src, from_ty, to_ty) || (matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox)) && borrowing_box(to_ty))
+    let renames = |dst: &Temp, src: Temp, from_ty: &Type, to_ty: &Type| {
+        plans.is_alias_coerce(func, dst, src, from_ty, to_ty) || (matches!(plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Unbox)) && borrowing_box(to_ty))
     };
     // the value and the other names it is read under
     let mut names = vec![value];
@@ -1270,7 +1311,7 @@ fn only_passed_through(func: &LinFunction, writes: &crate::rc_elide::Writes, blo
         for i in instructions() {
             let (dst, src) = match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => (dst, src),
-                Instruction::Coerce { dst, src, from_ty, to_ty } if renames(*src, from_ty, to_ty) => (dst, src),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if renames(dst, *src, from_ty, to_ty) => (dst, src),
                 _ => continue,
             };
             if names.contains(src) && !names.contains(dst) {
@@ -1317,7 +1358,7 @@ fn only_passed_through(func: &LinFunction, writes: &crate::rc_elide::Writes, blo
         Instruction::Call { .. } => writes.call_leaves_heap(&func.temp_types, i),
         Instruction::FieldGet { .. } | Instruction::CloneBox { .. } => true,
         Instruction::GlobalValSet { ty, .. } | Instruction::CellSet { ty, .. } => is_value_ty(ty),
-        Instruction::Coerce { src, from_ty, to_ty, .. } => is_value_ty(to_ty) || renames(*src, from_ty, to_ty),
+        Instruction::Coerce { dst, src, from_ty, to_ty } => is_value_ty(to_ty) || renames(dst, *src, from_ty, to_ty),
         _ => field_of(i),
     };
     // For each block the value reaches: whether something else may have run since the phi.
@@ -1470,7 +1511,8 @@ impl<'f> UseSites<'f> {
 }
 
 pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::rc_elide::Writes) -> Cx<'a> {
-    let fresh_merges = fresh_box_merges(func);
+    let plans = Plans::of(func);
+    let fresh_merges = fresh_box_merges(func, &plans);
     let mut shelled = HashSet::new();
     let mut candidates: Vec<(Temp, Temp)> = Vec::new();
     let mut read_candidates: Vec<(Temp, Temp)> = Vec::new();
@@ -1480,7 +1522,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
                 Instruction::FreeBoxShell { val } | Instruction::FreeBoxShellIfDistinct { val, .. } => {
                     shelled.insert(*val);
                 }
-                Instruction::Coerce { dst, src, from_ty, to_ty } if alias_boxed(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) => {
+                Instruction::Coerce { dst, src, from_ty, to_ty } if alias_boxed(from_ty) && matches!(plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Box)) => {
                     candidates.push((*dst, *src));
                 }
                 // a borrowed read whose result is a pointer the pass does not manage (a boxed union
@@ -1522,7 +1564,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
         for i in &b.instructions {
             match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
-                Instruction::Coerce { dst, src, from_ty, to_ty } if conv::aliases_source(from_ty, to_ty) => uf.union(*dst, *src),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if conv::plan_aliases_source(plans.convert(dst, from_ty, to_ty)) => uf.union(*dst, *src),
                 _ => {}
             }
         }
@@ -1530,7 +1572,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
     let temps: Vec<Temp> = uf.parent.keys().copied().collect();
     let alias_root: HashMap<Temp, Temp> = temps.into_iter().map(|t| (t, uf.find(t))).collect();
     let null_consts = null_temps(func, &def_count);
-    let cx0 = Cx { arity, box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone(), null_consts: null_consts.clone() };
+    let cx0 = Cx { arity, plans: plans.clone(), box_parent: HashMap::new(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: HashMap::new(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone(), null_consts: null_consts.clone() };
     // Union boxes of a string / array / map that are classes of their own: every use is in the union use table
     // (borrowing calls, a payload store, a return, a phi, ...), none is a guarded or unaudited one.
     let mut ubox_payload: HashMap<Temp, Temp> = HashMap::new();
@@ -1538,7 +1580,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
     for b in &func.blocks {
         for i in &b.instructions {
             if let Instruction::Coerce { dst, src, from_ty, to_ty } = i {
-                if borrowing_box(from_ty) && !alias_boxed(from_ty) && matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Box)) {
+                if borrowing_box(from_ty) && !alias_boxed(from_ty) && matches!(plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Box)) {
                     ubox_candidates.push((*dst, *src));
                 }
             }
@@ -1642,9 +1684,9 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
                     // conversion the table cannot model, is an alias the lowerer frees on its own schedule: the
                     // container could then be released before the alias's last use.
                     Instruction::Unbox { result_ty, .. } => is_value_ty(result_ty),
-                    Instruction::Coerce { src, from_ty, to_ty, .. } => {
-                        matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox))
-                            && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()))
+                    Instruction::Coerce { dst: unboxed, src, from_ty, to_ty } => {
+                        matches!(plans.kind(unboxed, from_ty, to_ty), Some(conv::ConvKind::Unbox))
+                            && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, unboxed, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()))
                     }
                     Instruction::MakeArray { spreads, .. } => spreads.is_empty(),
                     Instruction::IndexSet { value, key, object, .. } => *value == dst && *key != dst && *object != dst,
@@ -1713,12 +1755,12 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
     for (c, p) in clones {
         box_parent.entry(c).or_insert(p);
     }
-    let mut owner_boxes = owner_boxes(func, &box_parent);
+    let mut owner_boxes = owner_boxes(func, &box_parent, &plans);
     owner_boxes.retain(|b| !ubox_payload.contains_key(b));
     // clones of a modelled read that are only borrowed
     let mut clone_views: HashMap<Temp, Temp> = HashMap::new();
-    let cx1 = Cx { arity, box_parent: box_parent.clone(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: ubox_payload.clone(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone(), null_consts: null_consts.clone() };
-    let chained: HashSet<Temp> = borrowed_chain_links(func, writes).into_iter().map(|(_, read)| read).collect();
+    let cx1 = Cx { arity, plans: plans.clone(), box_parent: box_parent.clone(), shelled: shelled.clone(), alias_root: alias_root.clone(), owner_boxes: HashSet::new(), ubox_payload: ubox_payload.clone(), clone_views: HashMap::new(), quiet_reads: HashSet::new(), fresh_merges: fresh_merges.clone(), null_consts: null_consts.clone() };
+    let chained: HashSet<Temp> = borrowed_chain_links(func, writes, &plans).into_iter().map(|(_, read)| read).collect();
     'cv: for i in func.blocks.iter().flat_map(|b| b.instructions.iter()) {
         let Instruction::CloneBox { dst, src, .. } = i else { continue };
         let (Some(container), true) = (box_parent.get(dst).copied(), is_union(func, *dst) && is_union(func, *src) && box_parent.contains_key(src)) else { continue };
@@ -1744,7 +1786,7 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
         }
         clone_views.insert(*dst, container);
     }
-    Cx { arity, box_parent, shelled, alias_root, owner_boxes, ubox_payload, clone_views, quiet_reads, fresh_merges, null_consts }
+    Cx { arity, plans, box_parent, shelled, alias_root, owner_boxes, ubox_payload, clone_views, quiet_reads, fresh_merges, null_consts }
 }
 
 /// What the definition of a boxed-union temp gives the function.
@@ -1758,7 +1800,7 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
         CloneBox { dst, .. } if pair(dst) => Def::Owned,
         Copy { .. } | Bind { .. } => Def::Alias,
         Phi { .. } => Def::Phi,
-        Coerce { dst, src, from_ty, to_ty } => match conv::plan(from_ty, to_ty) {
+        Coerce { dst, src, from_ty, to_ty } => match cx.plans.kind(dst, from_ty, to_ty) {
             None if is_union(func, *src) => Def::Alias,
             Some(conv::ConvKind::MapCopy | conv::ConvKind::FunctionCopy) => Def::Owned,
             // a boxed `Scalar | Null` into a wider boxed union is the same box; a flat one is boxed into a new box (or a
@@ -1772,14 +1814,14 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
                     Def::AliasBox
                 } else if borrowing_box(from_ty) {
                     Def::Unknown("alias box with an unaudited use")
-                } else if matches!(lin_check::classify::classify(from_ty), lin_check::classify::TypeClass::Scalar) || sealed_record_box(from_ty, to_ty) {
+                } else if matches!(lin_check::classify::classify(from_ty), lin_check::classify::TypeClass::Scalar) || sealed_record_box(cx.plans.convert(dst, from_ty, to_ty), from_ty) {
                     // a scalar box has no payload to release; `lin_box_record` retains its sealed record
                     Def::Owned
                 } else {
                     Def::Unknown("box of a heap value")
                 }
             }
-            _ if sum_materialised_box(func, *src, from_ty, to_ty) => Def::Owned,
+            _ if sum_materialised_box(cx.plans.convert(dst, from_ty, to_ty), func, *src, to_ty) => Def::Owned,
             // a raw nullable record / sum node boxed into a new box of its own (`conv::repr_box_is_fresh`)
             _ if conv::repr_box_is_fresh(&func.repr_of(*src), from_ty, to_ty) => Def::Owned,
             // the null literal crosses into the null box (see `Cx::null_consts`)
@@ -1890,12 +1932,12 @@ pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
         Phi { dst, .. } => one(*dst, Def::Phi),
         Unary { .. } | Binary { .. } => vec![],
         Coerce { dst, src, from_ty, to_ty } => {
-            if is_alias_coerce(func, *src, from_ty, to_ty) {
+            if cx.plans.is_alias_coerce(func, dst, *src, from_ty, to_ty) {
                 one(*dst, Def::Alias)
             } else if cx.box_parent.contains_key(dst) {
                 // the box is an unmanaged temp whose payload is kept alive through `box_parent`
                 vec![]
-            } else if let Some(d) = conv_def(cx, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty) {
+            } else if let Some(d) = conv_def(cx, dst, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty) {
                 one(*dst, d)
             } else {
                 if why_on() && is_class_temp(func, *dst) {
@@ -2186,7 +2228,7 @@ fn union_use(func: &LinFunction, instr: &Instruction, t: Temp, base: Use, cx: &C
             FreeBoxShell { val } if *val == t => return Use::Borrow,
             FreeBoxShellIfDistinct { .. } if is_unconditional_shell_free(func, cx, instr) == Some(t) => return Use::Borrow,
             Coerce { dst, src, from_ty, to_ty } if *src == t => {
-                return match conv::convert(from_ty, to_ty) {
+                return match cx.plans.convert(dst, from_ty, to_ty) {
                     Some(p) if p.result == conv::Ownership::Value => Use::Borrow,
                     // an identity between two spellings of a boxed union: the same box, one class (see the class union-find)
                     None if is_union(func, *dst) => Use::Borrow,
@@ -2260,13 +2302,13 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             v.push((*rhs, Use::Borrow));
         }
         Coerce { dst, src, from_ty, to_ty } => {
-            if !is_alias_coerce(func, *src, from_ty, to_ty) {
+            if !cx.plans.is_alias_coerce(func, dst, *src, from_ty, to_ty) {
                 let modelled = cx.box_parent.contains_key(dst)
-                    || matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::MapCopy | conv::ConvKind::FunctionCopy))
+                    || matches!(cx.plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::MapCopy | conv::ConvKind::FunctionCopy))
                     || cx.ubox_payload.contains_key(dst)
-                    || conv_def(cx, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()
+                    || conv_def(cx, dst, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()
                     // `lin_box_record` retains the sealed record it boxes (the box is an owner, `union_def`): the record is only read
-                    || (is_union(func, *dst) && (sealed_record_box(from_ty, to_ty) || sum_materialised_box(func, *src, from_ty, to_ty)))
+                    || (is_union(func, *dst) && (sealed_record_box(cx.plans.convert(dst, from_ty, to_ty), from_ty) || sum_materialised_box(cx.plans.convert(dst, from_ty, to_ty), func, *src, to_ty)))
                     // the new box of a raw nullable record / sum node takes its own reference: the source is only read
                     || (is_union(func, *dst) && conv::repr_box_is_fresh(&func.repr_of(*src), from_ty, to_ty))
                     // a crossing into `Null` produces the null constant, and a `Null` source is the null constant: the source
@@ -2810,8 +2852,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => uf.union(*dst, *src),
                 Instruction::CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => uf.union(*dst, *src),
                 Instruction::Coerce { dst, src, from_ty, to_ty }
-                    if is_alias_coerce(func, *src, from_ty, to_ty)
-                        || (conv::plan(from_ty, to_ty).is_none() && is_union(func, *dst) && is_union(func, *src))
+                    if cx.plans.is_alias_coerce(func, dst, *src, from_ty, to_ty)
+                        || (cx.plans.kind(dst, from_ty, to_ty).is_none() && is_union(func, *dst) && is_union(func, *src))
                         || crate::rc_exact::boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
                 {
                     uf.union(*dst, *src)
@@ -3086,7 +3128,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         }
     }
     // What a chain of field reads joins with `null` is a view, like the field it is read from.
-    for (dst, parent) in borrowed_chain_links(func, writes) {
+    for (dst, parent) in borrowed_chain_links(func, writes, &cx.plans) {
         let (Some(c), Some(incomings)) = (cls(dst), chain_incomings(func, dst)) else { continue };
         let mut of = BTreeSet::new();
         let viewed = incomings.iter().all(|t| match (cls(*t), t == &parent) {
@@ -3170,7 +3212,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
         for b in &func.blocks {
             for i in &b.instructions {
                 if let Instruction::Coerce { dst, src, from_ty, to_ty } = i {
-                    if matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox)) && managed_ty(to_ty) {
+                    if matches!(cx.plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Unbox)) && managed_ty(to_ty) {
                         if let (Some(dc), Some(pc)) = (cls(*dst), cx.box_parent.get(src).and_then(|p| cls(*p))) {
                             if classes[dc].bad.is_some() && classes[pc].bad.is_none() {
                                 classes[pc].bad = Some("unbox alias of a read is not taken");
@@ -4170,21 +4212,21 @@ mod tests {
     fn a_chain_value_that_is_returned_is_not_a_view() {
         let mut f = chain(None);
         f.blocks[5].terminator = Terminator::Return(Some(Temp(4)));
-        assert_eq!(borrowed_chain_links(&f, &Default::default()), vec![]);
+        assert_eq!(borrowed_chain_links(&f, &Default::default(), &Default::default()), vec![]);
     }
 
     #[test]
     fn a_chain_link_has_nothing_run_between_it_and_the_next_read() {
-        assert_eq!(borrowed_chain_links(&chain(None), &Default::default()), vec![(Temp(4), Temp(6))]);
+        assert_eq!(borrowed_chain_links(&chain(None), &Default::default(), &Default::default()), vec![(Temp(4), Temp(6))]);
         let release = Instruction::Release { val: Temp(0), ty: Type::Null };
-        assert_eq!(borrowed_chain_links(&chain(Some(release)), &Default::default()), vec![]);
+        assert_eq!(borrowed_chain_links(&chain(Some(release)), &Default::default(), &Default::default()), vec![]);
     }
 
     #[test]
     fn a_chain_value_stays_a_view_past_what_releases_nothing() {
         let other_read = Instruction::FieldGet { dst: Temp(10), object: Temp(0), field: "e".into(), obj_ty: Type::Null, result_ty: Type::Null };
-        assert_eq!(borrowed_chain_links(&chain(Some(other_read)), &Default::default()), vec![(Temp(4), Temp(6))]);
+        assert_eq!(borrowed_chain_links(&chain(Some(other_read)), &Default::default(), &Default::default()), vec![(Temp(4), Temp(6))]);
         let unknown = Instruction::Call { dst: Temp(10), callee: CallTarget::Indirect(Temp(0)), args: vec![], ret_ty: Type::Null };
-        assert_eq!(borrowed_chain_links(&chain(Some(unknown)), &Default::default()), vec![]);
+        assert_eq!(borrowed_chain_links(&chain(Some(unknown)), &Default::default(), &Default::default()), vec![]);
     }
 }
