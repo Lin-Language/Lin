@@ -1822,6 +1822,8 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
             }
             !local || passed(args)
         }
+        // The runtime writes a value out as text by reading it: it calls nothing the value holds.
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::ToString | Intrinsic::ToJson, .. } => false,
         Instruction::CallIntrinsic { intrinsic, args, .. } => {
             // An intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed; it changes anything else only by
             // running code it is handed as a callable (`rc_insert::intrinsic_arg_runs_code`: a closure, stream, iterator,

@@ -1,5 +1,5 @@
 import { expect, toBe, test, suite, run } from "std/test"
-import { bigInt, parseBigInt, add, sub, mul, pow, modPow, cmp, eq, toString, toInt64, sign } from "std/bignum"
+import { bigInt, parseBigInt, add, sub, mul, div, mod, neg, abs, pow, modPow, cmp, eq, toString, toInt64, sign } from "std/bignum"
 import { range, reduce } from "std/iter"
 
 // std/bignum: arbitrary-precision integers over an opaque refcounted handle. Arithmetic is
@@ -83,6 +83,45 @@ val s = suite("std/bignum", [
           expect(ok).toBe(123),
           expect(over is Error).toBe(true)
         ]
+  ),
+
+  test("arithmetic crosses the Int64 range in both directions", () =>
+    val max = bigInt(9223372036854775807)
+    val min = sub(neg(max), bigInt(1))
+    val over = add(max, bigInt(1))
+    return [
+      expect(toString(over)).toBe("9223372036854775808"),
+      expect(toString(sub(over, bigInt(1)))).toBe("9223372036854775807"),
+      expect(toInt64(sub(over, bigInt(1)))).toBe(9223372036854775807),
+      expect(toString(sub(min, bigInt(1)))).toBe("-9223372036854775809"),
+      expect(toString(neg(min))).toBe("9223372036854775808"),
+      expect(toString(abs(min))).toBe("9223372036854775808"),
+      expect(toString(neg(neg(min)))).toBe("-9223372036854775808"),
+      expect(toString(mul(min, min))).toBe("85070591730234615865843651857942052864"),
+      expect(cmp(over, max)).toBe(1),
+      expect(cmp(sub(min, bigInt(1)), min)).toBe(-1),
+      expect(sign(sub(min, bigInt(1)))).toBe(-1),
+      expect(eq(sub(over, bigInt(1)), max)).toBe(true)
+    ]
+  ),
+
+  test("div truncates towards zero and mod takes the dividend's sign", () =>
+    val text = (v: BigInt | Error): String => if v is Error then v["message"] else toString(v)
+    val max = bigInt(9223372036854775807)
+    val min = sub(neg(max), bigInt(1))
+    return [
+      expect(text(div(bigInt(-7), bigInt(2)))).toBe("-3"),
+      expect(text(mod(bigInt(-7), bigInt(2)))).toBe("-1"),
+      expect(text(div(bigInt(7), bigInt(-2)))).toBe("-3"),
+      expect(text(mod(bigInt(7), bigInt(-2)))).toBe("1"),
+      expect(text(div(min, bigInt(-1)))).toBe("9223372036854775808"),
+      expect(text(mod(min, bigInt(-1)))).toBe("0"),
+      expect(text(div(add(max, bigInt(1)), bigInt(-1)))).toBe("-9223372036854775808"),
+      expect(text(div(max, add(max, bigInt(1))))).toBe("0"),
+      expect(text(mod(max, add(max, bigInt(1))))).toBe("9223372036854775807"),
+      expect(text(div(bigInt(1), bigInt(0)))).toBe("div: division by zero"),
+      expect(text(mod(max, bigInt(0)))).toBe("mod: division by zero")
+    ]
   )
 ])
 

@@ -5750,3 +5750,86 @@ range(0, 40).for(i =>
 "#);
     assert_eq!(out, vec!["x1"; 40]);
 }
+
+// BigInts that cross the Int64 range in both directions, held in maps and lists, shared with threads and frozen.
+#[test]
+fn test_bigint_values_across_the_int64_range() {
+    let src = r##"import { print } from "std/io"
+import { bigInt, add, sub, mul, div, mod, neg, cmp, toString, toInt64, toFloat64, zero, parseBigInt } from "std/bignum"
+import { range, for, map, reduce } from "std/iter"
+import { async, await, shared, withLock, get, frozen } from "std/async"
+
+val text = (v: BigInt | Error): String => if v is Error then v["message"] else v.toString()
+
+val walk = (seed: BigInt, n: Int32): String =>
+  var x = seed
+  var sum = zero
+  var kept: { String: BigInt } = {}
+  range(0, n).for(i =>
+    x = x.mul(bigInt(1000003)).add(bigInt(i))
+    if x.cmp(bigInt(1000000000000000000)) > 0 then x = bigInt(i + 1) else null
+    sum = sum.add(x).sub(bigInt(i)).neg().neg()
+    kept["k${i % 3}"] = (kept["k${i % 3}"] ?? zero).add(x.mul(x))
+  )
+  val q = sum.div(bigInt(-7))
+  val r = sum.mod(bigInt(-7))
+  return "${sum.toString()} ${text(q)} ${text(r)} ${kept["k0"]} ${kept["k1"]} ${kept["k2"]} ${sum.toFloat64()}"
+
+val big = frozen([zero, bigInt(9223372036854775807), bigInt(9223372036854775807).add(bigInt(1))])
+val cell = shared(bigInt(9223372036854775800))
+
+val main = () =>
+  print(walk(bigInt(7), 200))
+  val results = range(0, 4).map(t => async(() =>
+    range(0, 100).for(i => cell.withLock(v => v.add(bigInt(1))))
+    return walk(big[1], 50 + t)
+  )).map(p => p.await())
+  results.for(r => print("${r}"))
+  print(cell.get().toString())
+  print(big.reduce(zero, (a, b) => a.add(b)).toString())
+  print(text(parseBigInt("-9223372036854775808")))
+  print(text(parseBigInt("9223372036854775808")))
+  val back = parseBigInt("170141183460469231731687303715884105728")
+  if back is Error then print("error")
+  else
+    print("${back.toInt64()}")
+    print(text(back.div(back)))
+
+main()
+"##;
+    let expected = [
+        r#"6640053113099645 -948579016157092 1 882245057820115465 882250351300180261656785266561 882189 6640053113099645"#,
+        r#"376003057005804 -53714722429400 4 14297 14297114376228752 11896166544892954170338020216 376003057005804.0"#,
+        r#"425003400006392 -60714771429484 4 14297 14297114376228752 14297200159073127608006427260 425003400006392.0"#,
+        r#"425003400006393 -60714771429484 5 17001 14297114376228752 14297200159073127608006427260 425003400006393.0"#,
+        r#"425003452006549 -60714778858078 3 17001 17001136008272016 14297200159073127608006427260 425003452006549.0"#,
+        r#"9223372036854775800"#,
+        r#"18446744073709551615"#,
+        r#"-9223372036854775808"#,
+        r#"9223372036854775808"#,
+        r#"{"type": "error", "message": "toInt64: value out of Int64 range"}"#,
+        r#"1"#,
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+// A map value read into one part of an interpolation is still borrowed while a later part is written out, and
+// writing a value out as text changes no map.
+#[test]
+fn test_a_bigint_read_from_a_map_is_borrowed_across_to_string() {
+    let src = r##"import { print } from "std/io"
+import { bigInt, add, zero, toFloat64 } from "std/bignum"
+import { range, for } from "std/iter"
+
+val show = (n: Int32): String =>
+  var kept: { String: BigInt } = {}
+  range(0, n).for(i => kept["a"] = (kept["a"] ?? zero).add(bigInt(i)))
+  return "${kept["a"]} ${zero.toFloat64()}"
+
+print(show(3))
+"##;
+    assert_eq!(run_rc_exact(src), vec!["3 0.0"]);
+}
