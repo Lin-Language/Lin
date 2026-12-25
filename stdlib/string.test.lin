@@ -533,9 +533,9 @@ val s = suite("std/string", [
     ]
   ),
 
-  test("stripIndent counts indentation in characters, whatever the space", () =>
+  test("stripIndent counts indentation in characters, whatever the space", () => [
     expect("　　é\n　　　x".stripIndent()).toBe("é\nx")
-  ),
+  ]),
 
   test("stripIndent handles the content-on-first-line style", () =>
     [
