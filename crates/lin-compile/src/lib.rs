@@ -696,6 +696,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
     }
 
     // DWARF (--debug): finalise all debug metadata before any IR/object emission. No-op otherwise.
+    cg.finalize_conversion_helpers();
     cg.finalize_debug_info();
 
     // LIN_SANITIZE=address: instrument the generated code for AddressSanitizer (see `link`).
