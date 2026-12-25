@@ -259,7 +259,8 @@ val rm = (path: String, opts: RmOpts | Null): Null | Error
 Remove the file or directory at `path`.
 - **`path`** — the path to remove.
 - **`opts`** — accepts `{ recursive }`; when true, removes a directory and its contents (a
-  non-recursive call on a non-empty directory is an Error).
+  non-recursive call on a non-empty directory is an Error). A symlink is removed by itself,
+  never what it names, even when the path ends in `/` or `/.`.
 - **Returns** Null on success, or an Error.
 
 **Example:**
@@ -283,7 +284,8 @@ val cp = (src: String, dst: String): Null | Error
 Copy a file from `src` to `dst`, overwriting `dst` if it exists.
 - **`src`** — the source file.
 - **`dst`** — the destination path.
-- **Returns** Null on success, or an Error.
+- **Returns** Null on success, or an Error. Copying a file onto itself, by any path, symlink or hard
+  link, is an Error and leaves it unchanged.
 
 #### `mv`
 
@@ -294,7 +296,7 @@ val mv = (src: String, dst: String): Null | Error
 Move (rename) a file or directory from `src` to `dst`.
 - **`src`** — the source path.
 - **`dst`** — the destination path.
-- **Returns** Null on success, or an Error.
+- **Returns** Null on success, or an Error. Moving a symlink onto the file it names is an Error.
 
 #### `readFileBytes`
 

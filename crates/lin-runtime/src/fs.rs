@@ -313,6 +313,9 @@ pub unsafe extern "C" fn lin_fs_rename(from: *const u8, to: *const u8) -> *mut u
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 destination path"),
     };
+    if is_link_to(&from_str, &to_str) {
+        return make_error_tagged("source is a link to the destination");
+    }
     match std::fs::rename(&from_str, &to_str) {
         Ok(_) => std::ptr::null_mut(),
         Err(e) => make_error_tagged(&e.to_string()),
@@ -342,6 +345,51 @@ pub unsafe extern "C-unwind" fn lin_fs_read_lines(path: *const u8) -> *mut u8 {
     alloc_tagged(TAG_ARRAY, arr as u64)
 }
 
+/// The device and inode of the file a path names, following links.
+#[cfg(unix)]
+pub(crate) fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+/// Whether two paths name one file, following links.
+#[cfg(unix)]
+fn is_same_file(a: &str, b: &str) -> bool {
+    matches!((std::fs::metadata(a), std::fs::metadata(b)), (Ok(a), Ok(b)) if file_id(&a) == file_id(&b))
+}
+
+/// Without inode numbers a hard link is not recognised.
+#[cfg(not(unix))]
+fn is_same_file(a: &str, b: &str) -> bool {
+    matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether `from` is a symbolic link naming the file `to`: renaming it over `to` would replace the
+/// file with a link to itself.
+fn is_link_to(from: &str, to: &str) -> bool {
+    let link = |path: &str| std::fs::symlink_metadata(path).map(|m| m.file_type().is_symlink());
+    matches!((link(from), link(to)), (Ok(true), Ok(false))) && is_same_file(from, to)
+}
+
+/// `path` without trailing separators or `.` components. A path ending in either resolves a link
+/// before it, so what is removed is decided by this one.
+fn without_trailing(path: &std::path::Path) -> std::path::PathBuf {
+    path.components().collect()
+}
+
+fn remove(path: &std::path::Path, recursive: bool) -> std::io::Result<()> {
+    let plain = without_trailing(path);
+    match std::fs::symlink_metadata(&plain) {
+        // A link goes by itself, whatever it names. Windows removes a directory link as a directory.
+        Ok(meta) if meta.file_type().is_symlink() => {
+            std::fs::remove_file(&plain).or_else(|e| std::fs::remove_dir(&plain).map_err(|_| e))
+        }
+        Ok(meta) if meta.is_dir() && recursive => std::fs::remove_dir_all(&plain),
+        // As written, so that `file/` stays an error.
+        _ => std::fs::remove_file(path),
+    }
+}
+
 /// Copy a file from src to dst. Returns null on success, TaggedVal*(Object error) on failure.
 #[no_mangle]
 pub unsafe extern "C" fn lin_fs_cp(src: *const u8, dst: *const u8) -> *mut u8 {
@@ -353,6 +401,10 @@ pub unsafe extern "C" fn lin_fs_cp(src: *const u8, dst: *const u8) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 destination path"),
     };
+    // `copy` empties the destination before it reads the source.
+    if is_same_file(&src_str, &dst_str) {
+        return make_error_tagged("source and destination are the same file");
+    }
     match std::fs::copy(&src_str, &dst_str) {
         Ok(_) => std::ptr::null_mut(),
         Err(e) => make_error_tagged(&e.to_string()),
@@ -367,16 +419,7 @@ pub unsafe extern "C" fn lin_fs_rm(path: *const u8, recursive: i32) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),
     };
-    let p = std::path::Path::new(&path_str);
-    let result = if recursive != 0 {
-        if p.is_dir() {
-            std::fs::remove_dir_all(p)
-        } else {
-            std::fs::remove_file(p)
-        }
-    } else {
-        std::fs::remove_file(p)
-    };
+    let result = remove(std::path::Path::new(&path_str), recursive != 0);
     match result {
         Ok(_) => std::ptr::null_mut(),
         Err(e) => make_error_tagged(&e.to_string()),
@@ -724,6 +767,19 @@ pub unsafe extern "C" fn lin_fs_realpath(path: *const u8) -> *mut u8 {
             alloc_tagged(TAG_STR, s as u64)
         }
         Err(e) => make_error_tagged(&e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::without_trailing;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn trailing_separators_and_dots_go_and_nothing_becomes_empty() {
+        for (path, plain) in [("a/link/", "a/link"), ("a/link/.", "a/link"), ("link//", "link"), ("./", "."), (".", "."), ("/", "/"), ("//", "/"), ("a/..", "a/..")] {
+            assert_eq!(without_trailing(Path::new(path)), PathBuf::from(plain), "{path}");
+        }
     }
 }
 
