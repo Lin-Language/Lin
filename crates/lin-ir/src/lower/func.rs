@@ -457,6 +457,7 @@ pub(crate) fn lower_function_expr_with_id(
         }),
         group_calls: HashMap::new(),
         nonneg_range_ivs: std::collections::HashSet::new(),
+        store_results: Vec::new(),
         local_fn_exprs: HashMap::new(),
         splice_candidates: Default::default(),
         spliced: Default::default(),

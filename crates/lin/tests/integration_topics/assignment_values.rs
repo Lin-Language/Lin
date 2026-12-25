@@ -234,3 +234,125 @@ print(cell(d, { "a": 9, "b": "e" }))
         }
     }
 }
+
+/// A store into a sum node's field of a value that is already a node of that sum stores the node
+/// itself, without a conversion.
+#[test]
+fn test_a_store_of_a_node_into_a_field_of_a_node() {
+    let program = r#"
+import { print } from "std/io"
+type A = { "k": "add", "n": Int32, "l": E }
+type E = { "k": "n", "v": Int32 } | A
+val x: E = { "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }
+val y: E = { "k": "add", "n": 2, "l": x }
+if y is A then y["l"] = x
+if x is A then x["l"] = x
+print("stored")
+"#;
+    check(program, &["stored"].map(String::from));
+}
+
+/// Every kind of value stored into every kind of slot, with the assignment's value not used, read, and
+/// written through. A value read from somewhere is the assignment's value itself, so the write shows
+/// in it.
+fn store_matrix(node: bool, slot: &str, initial: &str, place: &str) {
+    let (ty, wide, literal, field) = if node {
+        ("A", "E", r#"{ "k": "add", "n": 1, "l": { "k": "n", "v": 5 } }"#, "n")
+    } else {
+        ("C", "C | T", r#"{ "a": 8, "b": "d" }"#, "a")
+    };
+    let shown = |n: &str| {
+        if node {
+            format!(r#"{{"k": "add", "n": {n}, "l": {{"k": "n", "v": 5}}}}"#)
+        } else {
+            format!(r#"{{"a": {n}, "b": "d"}}"#)
+        }
+    };
+    let (first, written) = (if node { "1" } else { "8" }, "99");
+
+    // (setup, narrowing test, stored expression, whether it is read from somewhere and can be written)
+    let sources: [(String, Option<String>, &str, bool); 8] = [
+        (format!("val s: {ty} = {literal}"), None, "s", true),
+        (String::new(), None, "w", true),
+        (String::new(), None, "mk()", true),
+        (format!(r#"val h: {{ "g": {ty} }} = {{ "g": {literal} }}"#), None, r#"h["g"]"#, true),
+        (format!("val xs: ({ty})[] = [{literal}]"), None, "xs[0]", true),
+        (String::new(), None, literal, false),
+        (format!("val u: {wide} = {literal}"), Some(format!("u is {ty}")), "u", !node),
+        ("val an: AnyVal = w".to_string(), Some(format!("an is {ty}")), "an", !node),
+    ];
+
+    let mut program = format!(
+        r#"
+import {{ print }} from "std/io"
+type C = {{ "a": Int32, "b": String }}
+type T = {{ "x": Int32, "y": Int32 }}
+type A = {{ "k": "add", "n": Int32, "l": E }}
+type E = {{ "k": "n", "v": Int32 }} | A
+val mk = (): {ty} => {literal}
+"#
+    );
+    let mut expected: Vec<String> = Vec::new();
+    for (i, (setup, narrowing, value, writable)) in sources.iter().enumerate() {
+        for used in 0..3 {
+            if used == 2 && !writable {
+                continue;
+            }
+            let store = format!("{place} = {value}");
+            let mut body = Vec::new();
+            match used {
+                0 => {
+                    body.push(store);
+                    body.push(r#"print("stored")"#.to_string());
+                    expected.push("stored".to_string());
+                }
+                1 => {
+                    body.push(format!("val r = ({store})"));
+                    body.push("print(r)".to_string());
+                    expected.push(shown(first));
+                }
+                _ => {
+                    body.push(format!("val r = ({store})"));
+                    body.push(format!(r#"r["{field}"] = {written}"#));
+                    body.push(format!("print({})", if *value == "mk()" { "r" } else { value }));
+                    expected.push(shown(written));
+                }
+            }
+            program.push_str(&format!("val case_{i}_{used} = (d: {slot}, w: {ty}): Null =>\n"));
+            if !setup.is_empty() {
+                program.push_str(&format!("  {setup}\n"));
+            }
+            let indent = match narrowing {
+                Some(test) => {
+                    program.push_str(&format!("  if {test} then\n"));
+                    "    "
+                }
+                None => "  ",
+            };
+            for line in body {
+                program.push_str(&format!("{indent}{line}\n"));
+            }
+            program.push_str(&format!("  return null\ncase_{i}_{used}({initial}, {literal})\n"));
+        }
+    }
+    check(&program, &expected);
+}
+
+#[test]
+fn test_stores_of_records_from_every_source_into_every_slot() {
+    let other = r#"{ "x": 1, "y": 2 }"#;
+    store_matrix(false, r#"{ "f": C | T }"#, &format!(r#"{{ "f": {other} }}"#), r#"d["f"]"#);
+    store_matrix(false, "(C | T)[]", &format!("[{other}]"), "d[0]");
+    store_matrix(false, "{ String: C | T }", "{}", r#"d["k"]"#);
+    store_matrix(false, "AnyVal[]", "[1]", "d[0]");
+}
+
+#[test]
+fn test_stores_of_sum_variants_from_every_source_into_every_slot() {
+    let leaf = r#"{ "k": "n", "v": 0 }"#;
+    store_matrix(true, r#"{ "f": E }"#, &format!(r#"{{ "f": {leaf} }}"#), r#"d["f"]"#);
+    store_matrix(true, "E[]", &format!("[{leaf}]"), "d[0]");
+    store_matrix(true, "{ String: E }", "{}", r#"d["k"]"#);
+    store_matrix(true, "AnyVal[]", "[1]", "d[0]");
+    store_matrix(true, "A", &format!(r#"{{ "k": "add", "n": 0, "l": {leaf} }}"#), r#"d["l"]"#);
+}
