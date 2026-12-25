@@ -18355,3 +18355,24 @@ literal(rows, 2)
     assert_eq!(out, expected);
     assert!(run_failing_binary(program).contains("array index 3 out of bounds (len 3)"));
 }
+
+/// An inline record parameter whose fields are declared as unions of literals takes the caller's
+/// record itself, so a write through it is seen by the caller.
+#[test]
+fn test_a_write_through_an_inline_param_with_a_literal_union_field_reaches_the_caller() {
+    let source = r##"import { print } from "std/io"
+type Q = { "a": Int32 } | { "b": String }
+type P = { "u": 1 | 2, "s": Q | Null }
+type N = { "u": 1 | 2 }
+val set = (r: { "u": 1 | 2, "s": Q | Null }): Null => r["u"] = 2
+val bump = (r: { "u": 1 | 2 }): Null => r["u"] = 2
+val h: P[] = [{ "u": 1, "s": null }]
+val g = h[0]
+set(g)
+print(g)
+val n: N = { "u": 1 }
+bump(n)
+print(n)
+"##;
+    assert_eq!(run(source), [r#"{"u": 2, "s": null}"#, r#"{"u": 2}"#]);
+}

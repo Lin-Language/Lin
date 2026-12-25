@@ -337,6 +337,7 @@ fn expr(e: &mut TypedExpr) {
 /// before monomorphization and lowering, on the entry module and every import alike, so that both
 /// sides of a cross-module call agree on the representation.
 pub fn erase_int_lit_unions(module: &mut TypedModule) {
+    lin_check::compat::map_record_bounds(erase_type);
     for s in module.statements.iter_mut() {
         match s {
             TypedStmt::Val { value, ty, .. } | TypedStmt::Var { value, ty, .. } => {
