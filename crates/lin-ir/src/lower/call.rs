@@ -582,7 +582,7 @@ pub(crate) fn lower_call(
             // path (which jumps to the current function's entry expecting all parameters). `is_tail`
             // is decided by the callee's name, which an overload or another specialisation of a
             // generic shares, so the jump also needs the callee to be this function.
-            if is_tail && !is_default_fill && callee_fid == builder.id {
+            if is_tail && !builder.in_inlined_body() && !is_default_fill && callee_fid == builder.id {
                 // A tail call has no "after" block in which to free arg-box shells; the box is
                 // consumed by the jump and BECOMES the next iteration's param-slot value. `rc_insert`
                 // owns the RC on both sides of the back-edge (`box_shell` for a caller-owned shell).
@@ -636,7 +636,7 @@ pub(crate) fn lower_call(
     if let TypedExpr::LocalGet { slot, .. } = func {
         if let Some(sc) = builder.self_call.clone() {
             if sc.slot == *slot && !partial && !builder.slots.contains_key(slot) {
-                if !is_tail && args.len() == sc.params.len() {
+                if (!is_tail || builder.in_inlined_body()) && args.len() == sc.params.len() {
                     return lower_self_call(&sc, args, result_type, builder, ctx);
                 }
                 if let Some(&adapter) = ctx.default_adapters.get(&(sc.fid, args.len())) {
@@ -663,8 +663,10 @@ fn lower_value_call(
     // As above: only a function's call of itself is a jump.
     let own = matches!(func, TypedExpr::LocalGet { slot, .. }
         if builder.self_call.as_ref().is_some_and(|sc| sc.slot == *slot) && !builder.slots.contains_key(slot));
-    // A jump has no callee to evaluate.
-    let fn_temp = (!(is_tail && own)).then(|| lower_expr(func, builder, ctx));
+    // A jump has no callee to evaluate. A call in the tail of a lambda spliced into this function is
+    // not in this function's tail.
+    let jumps = is_tail && own && !builder.in_inlined_body();
+    let fn_temp = (!jumps).then(|| lower_expr(func, builder, ctx));
     // Box concrete args to AnyVal/union params (a Function-typed argument is only borrowed), matching the
     // closure's declared parameter types — exactly as the named/imported call paths above.
     // Without this, e.g. an Array passed to an `AnyVal` closure param reaches the callee as a
@@ -740,7 +742,7 @@ fn lower_value_call(
         })
         .collect();
 
-    if is_tail && own {
+    if jumps {
         // `rc_insert` releases the per-iteration temps on the live block before the jump; an
         // owned arg's +1 moves into the param slot.
         let fresh = Vec::new();

@@ -1584,6 +1584,11 @@ pub(crate) struct FnGroup {
 }
 
 impl FuncBuilder {
+    /// Whether what is being lowered is a lambda body spliced into this function.
+    pub(crate) fn in_inlined_body(&self) -> bool {
+        self.ret_exits.len() > 1
+    }
+
     fn new(
         id: FuncId,
         name: Option<String>,
