@@ -2319,6 +2319,12 @@ pub unsafe extern "C" fn lin_string_is_blank(s: *const LinString) -> bool {
     (*s).as_str().chars().all(|c| c.is_whitespace())
 }
 
+/// The number of characters `lin_string_trim_start` would remove.
+#[no_mangle]
+pub unsafe extern "C" fn lin_string_leading_blank(s: *const LinString) -> i32 {
+    (*s).as_str().chars().take_while(|c| c.is_whitespace()).count() as i32
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_contains(s: *const LinString, needle: *const LinString) -> bool {
     let st = (*s).as_str();
