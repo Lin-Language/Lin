@@ -1,12 +1,14 @@
 //! An `Int32` index is tested as `zext(i) <u umin(len, 2^31)` (`Codegen::index_bound`). For any length below
 //! 2^63 that is the same test as `sext(i) <u len`: a negative index is at least 2^31 zero-extended and at
-//! least 2^63 sign-extended. The first form is free where the optimiser computes the clamp once, outside the
-//! loop around the compare; where the clamp is computed again on every turn, this pass over the optimised
-//! module puts the second in its place. An index that passes is non-negative, so the zero-extension the
-//! element address takes has the same value.
+//! least 2^63 sign-extended. The first form shares one clamp between its compares, the second pays an
+//! extension in each, and this pass over the optimised module picks the cheaper for each clamp: it keeps a
+//! clamp that a loop reuses or that serves more compares than it costs instructions, and otherwise removes
+//! it. An index that passes is non-negative, so the zero-extension the element address takes has the same
+//! value.
 
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
+use indexmap::IndexMap;
 use inkwell::context::ContextRef;
 use inkwell::module::Module;
 use inkwell::values::{AsValueRef, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue};
@@ -14,25 +16,42 @@ use inkwell::IntPredicate;
 use std::collections::HashSet;
 
 const CLAMP: u64 = 1 << 31;
+/// Instructions that computing a clamp takes (the limit, the compare, the conditional move); it holds a
+/// register besides.
+const CLAMP_COST: usize = 3;
 
 pub(crate) fn rewrite(context: ContextRef<'_>, module: &Module<'_>) {
     let builder = context.create_builder();
     for function in module.get_functions() {
-        let mut found = Vec::new();
+        let mut clamps: IndexMap<_, Vec<_>> = IndexMap::new();
         for block in function.get_basic_blocks() {
             for compare in block.get_instructions() {
-                if compare.get_opcode() == InstructionOpcode::ICmp {
-                    found.extend(clamped_test(compare).map(|test| (block, compare, test)));
+                if compare.get_opcode() != InstructionOpcode::ICmp {
+                    continue;
+                }
+                if let Some(test) = clamped_test(compare) {
+                    clamps.entry(test.bound.as_value_ref()).or_default().push((block, compare, test));
                 }
             }
         }
-        for (block, compare, test) in found {
-            if !test.non_negative && computed_once(block, test.bound_block) {
-                continue;
+        for tests in clamps.into_values() {
+            let remove = worth_removing(&tests);
+            for (_, compare, test) in tests {
+                if test.non_negative || remove {
+                    replace(&builder, compare, &test);
+                }
             }
-            replace(&builder, compare, &test);
         }
     }
+}
+
+/// Whether one clamp's compares are cheaper without it. Only an index that may be negative needs an
+/// extension, and the clamp goes only if nothing else uses it.
+fn worth_removing<'ctx>(tests: &[(BasicBlock<'ctx>, InstructionValue<'ctx>, ClampedTest<'ctx>)]) -> bool {
+    let bound = tests[0].2.bound;
+    let uses = std::iter::successors(bound.get_first_use(), |one| one.get_next_use()).count();
+    let extensions = tests.iter().filter(|(_, _, test)| !test.non_negative).count();
+    uses == tests.len() && extensions <= CLAMP_COST && !tests.iter().any(|(block, _, test)| computed_once(*block, test.bound_block))
 }
 
 struct ClampedTest<'ctx> {
@@ -40,6 +59,7 @@ struct ClampedTest<'ctx> {
     index: IntValue<'ctx>,
     extension: InstructionValue<'ctx>,
     len: IntValue<'ctx>,
+    bound: InstructionValue<'ctx>,
     bound_block: BasicBlock<'ctx>,
     /// The optimiser proved the index non-negative, so it compares with the length as it is.
     non_negative: bool,
@@ -77,7 +97,7 @@ fn clamped_test<'ctx>(compare: InstructionValue<'ctx>) -> Option<ClampedTest<'ct
             InstructionOpcode::And if int_operand(extension, 1).is_some_and(|mask| is_const(mask, u32::MAX as u64)) => false,
             _ => return None,
         };
-        Some(ClampedTest { index, extension, len, bound_block: bound.get_parent()?, non_negative, index_first, predicate })
+        Some(ClampedTest { index, extension, len, bound, bound_block: bound.get_parent()?, non_negative, index_first, predicate })
     })
 }
 

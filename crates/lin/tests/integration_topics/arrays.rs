@@ -14027,6 +14027,60 @@ print(toString(walk({ "stops": [1, 2, 3], "seen": [] }, [2, 0, 1])))
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "6");
 }
 
+/// An unrolled loop leaves many compares sharing one clamp and no loop to compute it again, which is cheaper
+/// than an extension in each.
+#[test]
+fn test_clamp_shared_by_an_unrolled_loop_is_kept() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_idx_shared_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_idx_shared_{id}"));
+    let ll_path = ws.join(format!("target/lin_test_idx_shared_{id}.ll"));
+    fs::write(
+        &src,
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { while, range, map } from "std/iter"
+
+val allowed = (grid: Int32[], cell: Int32, digit: Int32): Boolean =>
+  val row = cell / 9
+  val col = cell % 9
+  var i = 0
+  var ok = true
+  while(() =>
+    if !(ok && i < 9) then return false
+    val box = (row / 3 * 3 + i / 3) * 9 + col / 3 * 3 + i % 3
+    if grid[row * 9 + i] == digit || grid[i * 9 + col] == digit || grid[box] == digit then ok = false
+    i = i + 1
+    return true
+  )
+  return ok
+
+val count = (grid: Int32[], cell: Int32): Int32 =>
+  if cell >= 81 then return 0
+  val here = if allowed(grid, cell, cell % 9 + 1) then 1 else 0
+  return here + count(grid, cell + 1)
+
+print(toString(count(range(0, 81).map(i => i % 9), 0)))
+"#,
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let ll = fs::read_to_string(&ll_path).unwrap_or_default();
+    let ran = Command::new(&bin).output().expect("failed to run");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(&ll_path);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ll.contains("@llvm.umin.i64") && !ll.contains("%idx_in_len"), "the shared clamp was rewritten:\n{ll}");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "9");
+}
+
 #[test]
 fn test_index_edges_fault_with_the_index_as_written() {
     for (index, len, list) in [
