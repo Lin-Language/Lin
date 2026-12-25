@@ -17926,3 +17926,98 @@ f(x, true)
         }
     }
 }
+
+/// A record stored into a map slot holds the slot's layout, so a write to what is read from it stays
+/// (#1413).
+#[test]
+fn test_a_write_to_a_record_read_from_a_map_is_kept_when_fields_were_omitted() {
+    let source = r##"import { print } from "std/io"
+type O = { "host": String | Null, "port": Int32 | Null }
+type M = { String: O }
+val m: M = {}
+val p = { "port": 1 }
+val q = { "host": "q" }
+m["literal"] = { "port": 1 }
+m["variable"] = p
+m["spread"] = { ...p }
+m["either"] = if p["port"] == 1 then p else q
+val key = "computed"
+val lit: M = { "entry": { "port": 1 }, "named": p, "spread": { ...p }, [key]: p }
+val nested: { String: M } = {}
+nested["a"] = {}
+nested["a"]["b"] = p
+val inner: { String: M } = { "a": { "b": p } }
+val maybe: { String: O | Null } = {}
+maybe["a"] = p
+val change = (into: M, k: String): Null =>
+  val o = into[k]
+  if o != null then o["host"] = "set"
+  print("${k} ${into[k]}")
+change(m, "literal")
+change(m, "variable")
+change(m, "spread")
+change(m, "either")
+change(lit, "entry")
+change(lit, "named")
+change(lit, "spread")
+change(lit, "computed")
+val a = nested["a"]
+if a != null then change(a, "b")
+val b = inner["a"]
+if b != null then change(b, "b")
+val o = maybe["a"]
+if o != null then
+  o["host"] = "set"
+  print("maybe ${maybe["a"]}")
+print("${p}")
+"##;
+    let want: Vec<String> = ["literal", "variable", "spread", "either", "entry", "named", "spread", "computed", "b", "b", "maybe"]
+        .iter()
+        .map(|k| format!(r#"{k} {{"host": "set", "port": 1}}"#))
+        .chain([r#"{"port": 1}"#.to_string()])
+        .collect();
+    assert_eq!(run(source), want);
+    assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), want);
+}
+
+/// A literal that leaves out a nullable field holds it as `null` in map values and union slots, as in
+/// lists and fields.
+#[test]
+fn test_an_omitted_nullable_field_is_null_in_map_and_union_slots() {
+    let source = r##"import { print } from "std/io"
+import { keys } from "std/object"
+import { toJson } from "std/json"
+import { push } from "std/array"
+type O = { "host": String | Null, "port": Int32 | Null }
+val set: { String: O } = {}
+set["a"] = { "port": 1 }
+val lit: { String: O } = { "a": { "port": 1 } }
+val union: O | String = { "port": 1 }
+val unions: { String: O | String } = { "a": { "port": 1 } }
+val items: (O | String)[] = []
+items.push({ "port": 1 })
+val full: { String: O } = { "a": { "host": null, "port": 1 } }
+print("${set} ${toJson(set)}")
+print("${lit} ${toJson(lit)}")
+print("${union} ${toJson(union)}")
+print("${unions}")
+print("${items}")
+print("${set == full} ${lit == full}")
+val a = set["a"]
+if a != null then print("${a.keys()} ${a has { "host" }}")
+"##;
+    let record = r#"{"host": null, "port": 1}"#;
+    let json = r#"{"host":null,"port":1}"#;
+    assert_eq!(
+        run(source),
+        vec![
+            format!(r#"{{"a": {record}}} {{"a":{json}}}"#),
+            format!(r#"{{"a": {record}}} {{"a":{json}}}"#),
+            format!("{record} {json}"),
+            format!(r#"{{"a": {record}}}"#),
+            format!("[{record}]"),
+            "true true".to_string(),
+            r#"["host", "port"] true"#.to_string(),
+        ]
+    );
+}

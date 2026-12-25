@@ -5877,6 +5877,19 @@ impl Checker {
             }
         }
         self.in_tail_position = saved_tail;
+        if sealed
+            && expected_fields.values().all(|t| t.is_sealed_field() && !self.mentions_shape_var(t))
+            && obj_type.keys().all(|k| expected_fields.contains_key(k.as_str()))
+        {
+            for (key, ft) in expected_fields {
+                if !obj_type.contains_key(key.as_str()) && crate::compat::is_compatible(&Type::Null, ft) {
+                    let null = TypedExpr::NullLit(span);
+                    let value = TypedExpr::Coerce { expr: Box::new(null), from: Type::Null, to: ft.clone(), span };
+                    obj_type.insert(key.clone(), ft.clone());
+                    typed_fields.push((key.clone(), value));
+                }
+            }
+        }
         // Carry the EXPECTED type's seal flag onto the refined literal's own type (Path-9C) — but
         // ONLY when every field is sealed-eligible. This is the producer/consumer SEAL SYMMETRY fix:
         // recording the literal SEALED makes the PRODUCER build the same packed representation the
