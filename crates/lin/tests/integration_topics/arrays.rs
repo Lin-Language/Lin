@@ -4097,6 +4097,103 @@ print(toString(a[i]))
     assert!(ll.contains("= zext i32"), "the index is not zero-extended");
 }
 
+/// Where the optimiser cannot take the clamp out of the loop (the list may change between two accesses),
+/// the test is of the sign-extended index against the length itself (`reloaded_bounds`).
+#[test]
+fn test_reloaded_length_is_compared_with_a_sign_extended_index() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_idx_reload_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_idx_reload_{id}"));
+    let ll_path = ws.join(format!("target/lin_test_idx_reload_{id}.ll"));
+    fs::write(
+        &src,
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for } from "std/iter"
+import { push } from "std/array"
+
+type Net = { "stops": Int32[], "seen": Int32[] }
+
+val walk = (net: Net, order: Int32[]): Int32 =>
+  var total = 0
+  order.for(i =>
+    net["seen"].push(i)
+    total = total + net["stops"][order[i]]
+  )
+  return total
+
+print(toString(walk({ "stops": [1, 2, 3], "seen": [] }, [2, 0, 1])))
+"#,
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let ll = fs::read_to_string(&ll_path).unwrap_or_default();
+    let ran = Command::new(&bin).output().expect("failed to run");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(&ll_path);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ll.contains("%idx_in_len"), "no bound was rewritten:\n{ll}");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "6");
+}
+
+#[test]
+fn test_index_edges_fault_with_the_index_as_written() {
+    for (index, len, list) in [
+        ("-1", 3, "[1, 2, 3]"),
+        ("-2147483647 - 1", 3, "[1, 2, 3]"),
+        ("3", 3, "[1, 2, 3]"),
+        ("0", 0, "[]"),
+        ("-1", 0, "[]"),
+    ] {
+        for (kind, value) in [("Int32[]", "7"), ("String[]", "\"s\"")] {
+            let list = if kind == "String[]" { list.replace('1', "\"a\"").replace('2', "\"b\"").replace('3', "\"c\"") } else { list.to_string() };
+            let read = format!(
+                "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nval at = (): Int32 => {index}\nval xs: {kind} = {list}\nprint(\"${{xs[at()]}}\")\n"
+            );
+            let write = format!(
+                "val at = (): Int32 => {index}\nvar xs: {kind} = {list}\nxs[at()] = {value}\n"
+            );
+            let shown = if index.contains("2147483647") { "-2147483648" } else { index };
+            let message = format!("array index {shown} out of bounds (len {len})");
+            for src in [read, write] {
+                let err = run_failing_binary(&src);
+                assert!(err.contains(&message), "{src}\n{err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_index_of_the_last_element_and_of_unsigned_types() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { range, map, for } from "std/iter"
+val xs = range(0, 300).map(i => i * 2)
+var ys = range(0, 300).map(i => i)
+val last = (): Int32 => length(xs) - 1
+val byte = (): UInt8 => 200u8
+val small = (): Int8 => 100i8
+val wide = (): UInt32 => 299u32
+ys[last()] = 1
+ys[byte()] = 2
+ys[wide()] = ys[wide()] + 10
+print(toString(xs[last()]))
+print(toString(xs[byte()] + xs[small()] + xs[wide()]))
+print(toString(ys[last()] + ys[byte()]))
+"#,
+    );
+    assert_eq!(out, vec!["598", "1198", "13"]);
+}
+
 #[test]
 fn test_unique_over_record_arrays_uses_structural_equality() {
     let src = r#"import { print } from "std/io"
@@ -13647,4 +13744,25 @@ fn test_pop_of_scalar_lists() {
     assert_eq!(run(POP_SCALARS), vec![r#"3 2 1 | 0 null"#, r#"| 0 null"#, r#"8 6 4 2 0 | 0 null"#, r#"2.5 [1.5]"#, r#"201 [200]"#, r#"10000000000 [] null"#, r#"false [true]"#, r#"6 [4, 5]"#, r#"3 [1, 2]"#, r#"[1] [1]"#, r#"9 [1]"#, r#"[8]"#]);
     let ir = build_ir(POP_SCALARS);
     assert!(ir.contains("pop_store"), "no pop was inlined");
+}
+
+#[test]
+fn test_negative_index_faults_where_the_length_is_reloaded() {
+    for index in ["0 - 1", "0 - 2147483647 - 1", "3"] {
+        let src = format!(
+            r#"import {{ for }} from "std/iter"
+import {{ push }} from "std/array"
+type Net = {{ "stops": Int32[], "seen": Int32[] }}
+val walk = (net: Net, order: Int32[]) =>
+  order.for(i =>
+    net["seen"].push(i)
+    net["stops"][i] = net["stops"][i] + 1
+  )
+val bad = (): Int32 => {index}
+walk({{ "stops": [1, 2, 3], "seen": [] }}, [0, 1, 2, bad()])
+"#
+        );
+        let err = run_failing_binary(&src);
+        assert!(err.contains(" out of bounds (len 3)"), "{index}: {err}");
+    }
 }

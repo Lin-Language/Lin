@@ -26,6 +26,7 @@ use builder_ext::BuilderExt;
 mod builder_ext;
 mod conversion;
 mod string_index;
+mod reloaded_bounds;
 mod runtime;
 mod types;
 mod flat_box;
@@ -1085,7 +1086,9 @@ impl<'ctx> Codegen<'ctx> {
                 return Err(errors.join("\n"));
             }
         }
-        result
+        result?;
+        reloaded_bounds::rewrite(self.module.get_context(), &self.module);
+        Ok(())
     }
 
     pub fn emit_object_file(&self, output_path: &Path) -> Result<(), String> {
