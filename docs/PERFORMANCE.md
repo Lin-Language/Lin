@@ -849,6 +849,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Dates without temporaries.** `std/time` `toIso`/`format`/`parse`/`fromIso` write digits straight into the result and split by iterator | runtime `time.rs` | | toIso 172 to 57 ns, format 188 to 72, fromIso 91 to 48, parse 100 to 53 |
 | **Canonical `parseIso`.** `YYYY-MM-DDTHH:MM:SS[.mmm][Z]` is read by byte position; other text takes the splitting parser | stdlib `datetime.lin` | | 255 to 150 ns; the rest is the record in `DateTime \| Error` being built as a map |
 | **Tooling.** `lin test` compiles test files in parallel; the language server keeps checked imports and analyses cached across edits; the checker skips speculative re-checks of context-independent map spreads | `lin`, `lin-lsp`, `lin-check` | `2731d407`, `7c4a3923`, `1cf43bbc`, #54 | |
+| **`std/math` as machine operations.** `min`, `max`, `round` and `trunc` are LLVM operations like `floor` and `sqrt`, with the runtime's answers for NaN, signed zeros and halves; loops over them vectorise. `toFixed` scales the binary value exactly in integers (up to 20 places, below 2^64). | `codegen/math.rs`, `lin-runtime/src/math.rs` | 2026-12 | `toFixed` 110-140 to 14-16 ns; `round` 2 to 0.6 ns an element |
 
 #### Which CSV columns are interned
 
@@ -1406,6 +1407,35 @@ Sidebars (not in the table; measured 2026-12-19 on the same machine, load 1.5 to
   unchanged; that row then measures a differently compiled program and the cause was not inspected.
 
 ---
+
+### The standard library, function by function, 2026-12-25
+
+Single `std` functions over 10 to 100,000 elements, against a hand-written loop and Go, on one core
+(`benchmarks/stdlib-survey/survey.sh`). Only the outliers are listed, in Lin nanoseconds an element
+(a key for `merge`, a call for dates). "After" is blank where nothing has changed yet.
+
+| Function | Before | After | Go |
+|---|---:|---:|---:|
+| `merge` into a `reduce` accumulator, 32,000 steps (total) | 23,400 ms | 5 ms | 4 ms (spread) |
+| `merge`, one call over maps | 47-59 | 7-12 | 11-17 |
+| `math.min`, `math.max` | 1.1-1.2 | 0.5-0.6 | 0.4 |
+| `math.round` | 1.9-2.1 | 0.6-0.7 | 1.0 |
+| `math.trunc` | 1.5-1.6 | 0.5-0.6 | 0.5-0.6 |
+| `math.toFixed` | 110-140 | 14-16 | 24-30 |
+| `iterOf` or `iter` into `reduce` | 20 | | 0.25 |
+| `for`, `reduce` over String elements | 2.9 | | 0.5-0.9 |
+| `set` on a String list | 7 | | 0.5-0.7 |
+| `pop` then `push`, String list | 10x Go (records 4x) | | |
+| `isEmpty` on a map | 8 | | 0.4 |
+| `date` | 17 | | 8 |
+| `dateTime` | 58 | | 7 |
+| `pairwise` | 14.8 | | 1.7 |
+| `toIsoOffsetDateTime` | 170 | | 35 |
+| `parseIsoOffsetDateTime` | 145 | | 25 |
+| `fromCharCode` | 3x Go | | |
+| `stripIndent`, `stripMargin` | 2-3x Go | | |
+| `findMap`, `findLast` over records | 2-3x Go | | |
+| `lines` | 1.5-2x Go | | |
 
 ## 5. Writing fast Lin
 
