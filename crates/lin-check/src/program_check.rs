@@ -1004,7 +1004,8 @@ impl<'p, 'a> Analysis<'p, 'a> {
             | "lin_exit" | "lin_array_allocate" | "lin_array_allocate_filled" | "lin_range" | "lin_async"
             | "lin_await" | "lin_parallel" | "lin_race" | "lin_timeout" | "lin_retry" | "lin_thread_pool"
             | "lin_pool_async" | "lin_worker" | "lin_serve" | "lin_request" | "lin_message" | "lin_close"
-            | "lin_shared" | "lin_shared_get" | "lin_shared_set" | "lin_shared_with_lock" => Lvl::None,
+            | "lin_shared" | "lin_shared_get" | "lin_shared_set" | "lin_shared_with_lock" | "lin_deep_clone"
+            | "lin_shallow_clone" => Lvl::None,
             _ => {
                 if lv.iter().any(|l| *l > Lvl::None) {
                     self.violate(m, &format!("it is handed to `{name}`, which the analysis has no model for"));

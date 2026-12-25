@@ -222,6 +222,8 @@ combinators (`map`/`filter`/`reduce`/`for`/`take`/…) and iterator constructors
 | [`isEmpty`](#isEmpty) | `(AnyVal) -> Boolean` | True if object, array, or string is empty |
 | [`keys`](#keys) | `<K, V>({ K: V }) -> K[]` | Array of object keys in their native key type (tag-aware: object or typed map) |
 | [`mapValues`](#mapValues) | `<V,W>({ String: V }, (V) -> W) -> { String: W }` | Transform all values, keeping keys |
+| [`shallowClone`](#shallowClone) | `<T>(T) -> T` | A new record, map or list holding the same values |
+| [`deepClone`](#deepClone) | `<T>(T) -> T` | A copy sharing nothing that can change |
 | [`merge`](#merge) | `<T>({ String: T }, { String: T }) -> { String: T }` | Shallow-merge two typed maps (right wins on conflict) |
 | [`omit`](#omit) | `<T>({ String: T }, String[]) -> { String: T }` | Return typed map without specified keys |
 | [`pick`](#pick) | `<T>({ String: T }, String[]) -> { String: T }` | Return typed map with only specified keys |
@@ -2753,7 +2755,7 @@ trunc(3.0)    // 3.0
 Import:
 
 ```txt
-import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty, isError, isOk, isNull, unwrapOr } from "std/object"
+import { keys, values, entries, fromEntries, invert, get, merge, pick, omit, mapValues, isEmpty, shallowClone, deepClone, isError, isOk, isNull, unwrapOr } from "std/object"
 ```
 
 > **Typed maps (`{ String: T }`).** Two groups of `std/object` ops relate to the typed
@@ -2920,6 +2922,37 @@ m.mapValues(v => "v${v}")        // { "a": "v1", "b": "v2" } : { String: String 
 ```
 
 ---
+
+### shallowClone
+
+`<T>(value: T) -> T`
+
+A new record, map or list holding the same values, the same as `{ ...value }` or `[...value]`. A nested list, map or record is shared with the original. A number, flag or string is returned as it is.
+
+```lin
+val original = { "name": "a", "tags": ["t"] }
+val copy = original.shallowClone()
+copy["name"] = "b"          // original["name"] is "a"
+copy["tags"].push("u")      // original["tags"] is ["t", "u"]
+```
+
+### deepClone
+
+`<T>(value: T) -> T`
+
+A copy that shares nothing that can change with the original, at any depth.
+
+```lin
+val original = { "name": "a", "tags": ["t"] }
+val copy = original.deepClone()
+copy["tags"].push("u")      // original["tags"] is ["t"]
+```
+
+- The copy of a `frozen` value can be changed.
+- A list, map or record reached twice within the value becomes two copies.
+- A `Shared` handle stays the same handle.
+- A value whose type holds a function, iterator, stream or promise is a compile error. An `AnyVal` that holds one is treated as a value crossing to another thread is.
+- A value that contains itself stops the program.
 
 ### merge
 

@@ -1277,7 +1277,7 @@ mod tests {
             }
             assert_eq!((*global).refcount, SHARED_FLAG | 1, "concurrent retain/release balance");
 
-            let copy = crate::transfer::clone_array(global);
+            let copy = crate::transfer::clone_array::<false>(global);
             assert_ne!(copy, global, "a shared array is writable, so transfer deep-copies it");
             assert_eq!((*global).refcount, SHARED_FLAG | 1, "the copy does not touch the shared count");
             lin_array_release(copy);
@@ -1299,7 +1299,7 @@ mod tests {
             let frozen = lin_array_alloc(4);
             freeze_array(frozen);
             assert_eq!((*frozen).refcount, IMMORTAL_RC);
-            assert_eq!(crate::transfer::clone_array(frozen), frozen, "frozen arrays are shared");
+            assert_eq!(crate::transfer::clone_array::<false>(frozen), frozen, "frozen arrays are shared");
             let fresh2 = lin_array_alloc(4);
             assert_eq!(lin_array_adopt_contents(frozen, fresh2), fresh2);
         }

@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { toString } from "std/string"
-import { keys, values, entries, fromEntries, invert, merge, pick, omit, mapValues, isEmpty, get } from "std/object"
-import { length } from "std/array"
+import { keys, values, entries, fromEntries, invert, merge, pick, omit, mapValues, isEmpty, get, shallowClone, deepClone } from "std/object"
+import { length, push } from "std/array"
 import { range, for } from "std/iter"
 import { error, isOk, isError, isNull, unwrapOr } from "std/object"
 import { filter, map } from "std/iter"
@@ -949,6 +949,34 @@ val resultSuite = suite("std/object", [
       expect(results.filter(isOk).length()).toBe(2),
       expect(results.filter(isError).length()).toBe(1),
       expect(maybe.map(isNull).toString()).toBe("[false, true, false, true]")
+    ]
+  ),
+
+  test("shallowClone copies the outer value and shares what it holds", () =>
+    val inner = ["t"]
+    val original = { "name": "a", "tags": inner }
+    val copy = original.shallowClone()
+    copy["name"] = "b"
+    copy["tags"].push("u")
+    return [
+      expect(original["name"]).toBe("a"),
+      expect(inner.length()).toBe(2),
+      expect([1, 2].shallowClone().toString()).toBe("[1, 2]"),
+      expect(5.shallowClone()).toBe(5)
+    ]
+  ),
+
+  test("deepClone shares nothing that can change", () =>
+    var original: { String: Int32[] } = {}
+    original["a"] = [1]
+    val copy = original.deepClone()
+    copy["b"] = [2]
+    val list = copy["a"]
+    if list != null then list.push(3)
+    return [
+      expect(original.keys().length()).toBe(1),
+      expect(original["a"].toString()).toBe("[1]"),
+      expect(copy["a"].toString()).toBe("[1, 3]")
     ]
   )
 ])

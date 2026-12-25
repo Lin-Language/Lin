@@ -293,6 +293,8 @@ impl Checker {
         //   set:      <T>(Shared<T>, T) => Null    (copy-in)
         //   withLock: <T, R>(Shared<T>, (T) => R) => R
         let shared_t = || Type::TypeVar(9130);
+        self.define_intrinsic("lin_deep_clone", Type::func(vec![Type::TypeVar(9150)], Type::TypeVar(9150)));
+        self.define_intrinsic("lin_shallow_clone", Type::func(vec![Type::TypeVar(9151)], Type::TypeVar(9151)));
         self.define_intrinsic("lin_shared",
             Type::func(vec![shared_t()], Type::Shared(Box::new(shared_t()))));
         self.define_intrinsic("lin_shared_get",

@@ -277,7 +277,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         Serve => IntrinsicConv::new(vec![Borrow, Own], Own),
         // shared(v) → lin_shared_new(v): DEEP-CLONES v into a private box (`lin_transfer_clone`) — v
         // borrowed; ret = fresh boxed Shared (Own). CONFIDENT (shared.rs:61).
-        SharedNew => IntrinsicConv::new(vec![Borrow], Own),
+        DeepClone | ShallowClone | SharedNew => IntrinsicConv::new(vec![Borrow], Own),
         // get(s) → lin_shared_get(s): reads the Shared handle under a read-lock and DEEP-CLONES a
         // snapshot OUT — handle borrowed; ret = fresh snapshot (Own). CONFIDENT (shared.rs:73).
         SharedGet => IntrinsicConv::new(vec![Borrow], Own),
