@@ -13927,3 +13927,56 @@ fn test_read_only_list_element_takes_no_reference() {
     let _ = std::fs::remove_file(&src);
     let _ = std::fs::remove_file(&bin);
 }
+
+/// Whether `function` of `source` retains anything in its final IR.
+fn function_retains(source: &str, function: &str) -> bool {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_retains_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_retains_{}", id));
+    std::fs::write(&src, source).unwrap();
+    let out = lin_cmd()
+        .env("LIN_DUMP_FINAL_IR", function)
+        .env("LIN_BUILD_CACHE", "0")
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && ir.contains("Index {"), "no element read in {function}: {ir}");
+    ir.contains("Retain {")
+}
+
+// With threads about, an element is borrowed past a push only while no list anywhere loses one.
+#[test]
+fn test_threads_and_a_list_that_loses_elements() {
+    let program = |other: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ range, map, for }} from "std/iter"
+import {{ push, pop, length, removeAt, set }} from "std/array"
+import {{ async, await }} from "std/async"
+
+val choose = (xs: String[]): Int32 =>
+  val out: String[] = []
+  xs.for(x => if x == "s1" then out.push(x))
+  return out.length()
+
+val other = (ys: String[]): Null =>
+  {other}
+  return null
+
+val ys = range(0, 3).map(i => "y${{i}}")
+other(ys)
+val task = async(() => choose(range(0, 10).map(i => "s${{i}}")))
+print(await(task))
+"#
+        )
+    };
+    assert!(!function_retains(&program(r#"ys.push("more")"#), "choose"), "a push alone should keep the borrow");
+    for lose in ["ys.pop()", "ys.removeAt(0)", r#"ys.set(0, "z")"#, r#"ys[0] = "z""#] {
+        assert!(function_retains(&program(lose), "choose"), "`{lose}` should keep the retain");
+    }
+}

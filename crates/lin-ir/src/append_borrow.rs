@@ -7,19 +7,70 @@ use lin_check::types::Type;
 
 use crate::ir::*;
 use crate::liveness::{instr_use_def, terminator_uses};
+use crate::ownership_verify::intrinsic_conventions;
 use crate::rc_elide::Writes;
+
+/// The runtime calls that take a list and leave every element in it: they read, build a new value, append
+/// or reorder. A call of any other that no module defines may remove or overwrite an element.
+const KEEPING_CALLS: &[&str] = &[
+    "lin_array_at",
+    "lin_array_at_borrow",
+    "lin_array_at_value",
+    "lin_array_borrow_value",
+    "lin_array_concat_dyn",
+    "lin_array_eq",
+    "lin_array_fix_length",
+    "lin_array_get",
+    "lin_array_get_tagged",
+    "lin_array_get_value",
+    "lin_array_holds_record_pointers",
+    "lin_array_length",
+    "lin_array_push",
+    "lin_array_push_sumnode_owned",
+    "lin_array_push_tagged",
+    "lin_array_slice_as",
+    "lin_array_slice_dyn",
+    "lin_array_to_string",
+    "lin_array_unique",
+    "lin_immortalize",
+    "lin_iterable_length",
+    "lin_list_copy",
+    "lin_list_insert_index",
+    "lin_list_move_last",
+    "lin_list_reversed",
+    "lin_list_swap",
+    "lin_mark_thread_visible",
+    "lin_narrow_settle",
+    "lin_sealed_ptr_array_push",
+    "lin_sealed_ptr_array_push_owned",
+];
+
+/// Whether a value of type `ty` may be, or hold, a list.
+fn may_be_list(ty: Option<&Type>) -> bool {
+    ty.is_none_or(|t| !(t.is_numeric() || matches!(t, Type::Bool | Type::Null | Type::Str | Type::StrLit(_))))
+}
 
 /// Whether no instruction of `modules` overwrites or removes an element of a list some other code may hold.
 /// A thread that reads such a program's lists can rely on an element it borrowed staying in its list.
 pub fn elements_kept(modules: &[&LinModule]) -> bool {
+    let defined: HashSet<&str> = modules.iter().flat_map(|m| m.functions.iter().filter_map(|f| f.name.as_deref())).collect();
     modules.iter().all(|m| {
         let writes = Writes::build(m);
         m.functions.iter().all(|f| {
-            let private = Containers::of(f, &writes);
+            let containers = Containers::of(f, &writes);
+            let lists_private = |args: &[Temp]| args.iter().filter(|a| may_be_list(f.temp_types.get(a))).all(|a| containers.never_shared(*a));
             f.blocks.iter().flat_map(|b| &b.instructions).all(|i| match i {
-                Instruction::IndexSet { object, obj_ty, .. } => matches!(obj_ty, Type::Map { .. } | Type::Object { .. }) || private.never_shared(*object),
-                Instruction::CallIntrinsic { intrinsic: Intrinsic::ArraySetDyn | Intrinsic::ListRemoveAt, args, .. } => args.first().is_some_and(|a| private.never_shared(*a)),
-                Instruction::Call { callee: CallTarget::Named(n), .. } => !(n.starts_with("lin_") && n.contains("array") && n.contains("_set")),
+                Instruction::IndexSet { object, obj_ty, .. } => matches!(obj_ty, Type::Map { .. } | Type::Object { .. }) || containers.never_shared(*object),
+                Instruction::CallIntrinsic { intrinsic, args, .. } => match intrinsic {
+                    Intrinsic::Push | Intrinsic::ArrayPush | Intrinsic::FlatArrayPush(_) | Intrinsic::ListMoveLast | Intrinsic::Freeze | Intrinsic::ObjectSet | Intrinsic::ObjectSetDyn => true,
+                    // `Inout` is how an intrinsic is declared to change what it is handed
+                    _ => intrinsic_conventions(intrinsic).is_some_and(|c| {
+                        args.iter().enumerate().all(|(k, a)| c.params.get(k).copied().or(c.vararg) != Some(Convention::Inout) || lists_private(std::slice::from_ref(a)))
+                    }),
+                },
+                Instruction::Call { callee: CallTarget::Named(n), args, .. } => defined.contains(n.as_str()) || KEEPING_CALLS.contains(&n.as_str()) || lists_private(args),
+                // (a foreign function taken as a value is called without its name)
+                Instruction::MakeNamedClosure { sym, ty: Type::Function { params, .. }, .. } => defined.contains(sym.as_str()) || KEEPING_CALLS.contains(&sym.as_str()) || !params.iter().any(|p| may_be_list(Some(p))),
                 _ => true,
             })
         })
