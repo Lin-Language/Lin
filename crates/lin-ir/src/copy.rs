@@ -132,7 +132,7 @@ impl<'a> Eligible<'a> {
                 !fields.is_empty()
                     && fields.len() <= self.max
                     && fields.values().all(is_scalar)
-                    && self.facts.immutable_value(&Type::Object { fields: fields.clone(), sealed: true, name: None })
+                    && self.facts.immutable_value(&Type::Object { fields: fields.clone().into(), sealed: true, name: None })
             }
             Layout::SumNode { sum_ty } => sum_all_scalar(sum_ty, self.max) && self.facts.immutable_value(sum_ty),
             _ => false,

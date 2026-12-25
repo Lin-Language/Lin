@@ -2,6 +2,9 @@ use indexmap::IndexMap;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::fmt;
+use std::ops::{Deref, DerefMut};
+use std::sync::Arc;
+use serde::{Deserialize, Serialize};
 
 /// The set of syntactic lambda identities that can inhabit a `Type::Function` (Path-11 Leg 2,
 /// "lambda-set specialization", PLDI'23 / the Roc model). This is **inert metadata**: it rides
@@ -112,7 +115,7 @@ pub enum Type {
     /// and to the monomorphization key (erased by `erase_lambda_sets`). Renders as the bare name
     /// in `Display`. `#[serde(default)]` so old caches decode as `None`.
     Object {
-        fields: IndexMap<String, Type>,
+        fields: Fields,
         sealed: bool,
         /// DISPLAY-ONLY inert alias name. See variant docs above.
         #[serde(default)]
@@ -203,6 +206,90 @@ pub enum Type {
     Named(String),
 }
 
+/// The fields of an object type, shared between the copies of the type: cloning is a reference
+/// count, and writing through `DerefMut` first takes an unshared copy.
+#[derive(Clone, Default)]
+pub struct Fields(Arc<IndexMap<String, Type>>);
+
+impl Deref for Fields {
+    type Target = IndexMap<String, Type>;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl DerefMut for Fields {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        Arc::make_mut(&mut self.0)
+    }
+}
+
+impl From<IndexMap<String, Type>> for Fields {
+    fn from(fields: IndexMap<String, Type>) -> Self {
+        Fields(Arc::new(fields))
+    }
+}
+
+impl From<Fields> for IndexMap<String, Type> {
+    fn from(fields: Fields) -> Self {
+        Arc::unwrap_or_clone(fields.0)
+    }
+}
+
+impl FromIterator<(String, Type)> for Fields {
+    fn from_iter<I: IntoIterator<Item = (String, Type)>>(iter: I) -> Self {
+        IndexMap::from_iter(iter).into()
+    }
+}
+
+impl IntoIterator for Fields {
+    type Item = (String, Type);
+    type IntoIter = indexmap::map::IntoIter<String, Type>;
+    fn into_iter(self) -> Self::IntoIter {
+        IndexMap::from(self).into_iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a Fields {
+    type Item = (&'a String, &'a Type);
+    type IntoIter = indexmap::map::Iter<'a, String, Type>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.0.iter()
+    }
+}
+
+impl<'a> IntoIterator for &'a mut Fields {
+    type Item = (&'a String, &'a mut Type);
+    type IntoIter = indexmap::map::IterMut<'a, String, Type>;
+    fn into_iter(self) -> Self::IntoIter {
+        Arc::make_mut(&mut self.0).iter_mut()
+    }
+}
+
+impl PartialEq for Fields {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+    }
+}
+
+impl std::fmt::Debug for Fields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl Serialize for Fields {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Fields {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        IndexMap::deserialize(deserializer).map(Self::from)
+    }
+}
+
 /// Manual `PartialEq` for `Type`. Identical to the previous `#[derive(PartialEq)]` in EVERY
 /// arm EXCEPT `Object`, where the `sealed` representation marker is deliberately ignored:
 /// `Object { fields, sealed: true } == Object { fields, sealed: false }`. This guarantees that
@@ -269,7 +356,7 @@ impl Type {
     /// Construct an UNSEALED structural object type (the default: anonymous literals, inferred
     /// shapes, built-in aliases). See the `Object` variant docs for the `sealed` semantics.
     pub fn object(fields: IndexMap<String, Type>) -> Type {
-        Type::Object { fields, sealed: false, name: None }
+        Type::Object { fields: fields.into(), sealed: false, name: None }
     }
 
     /// An anonymous record type (an inline `{ "f": T }` annotation or an inferred literal type):
@@ -294,7 +381,7 @@ impl Type {
     /// though every other anonymous record type is packed. Named records are untouched.
     pub fn open_param(self) -> Type {
         match self {
-            Type::Object { fields, sealed: true, name: None } => Type::Object { fields, sealed: false, name: None },
+            Type::Object { fields, sealed: true, name: None } => Type::Object { fields: fields.into(), sealed: false, name: None },
             other => other,
         }
     }
@@ -302,7 +389,7 @@ impl Type {
     /// Construct a SEALED (packed) object type: the unfolding of a named record-type declaration in
     /// `resolve.rs`, and (via `object_sealing`) an anonymous record type.
     pub fn sealed_object(fields: IndexMap<String, Type>) -> Type {
-        Type::Object { fields, sealed: true, name: None }
+        Type::Object { fields: fields.into(), sealed: true, name: None }
     }
 
     /// Attach a DISPLAY-ONLY alias name to an object type (no-op on non-Object). Used by
@@ -1599,7 +1686,7 @@ impl Type {
             let mut m = m.borrow_mut();
             let v = m.entry(name.to_string()).or_default();
             if !v.iter().any(|f| Type::same_record_fields(f, fields)) {
-                v.push(fields.clone());
+                v.push(fields.clone().into());
             }
         });
     }
@@ -2558,7 +2645,7 @@ mod layout_tests {
         for (k, t) in fields {
             m.insert(k.to_string(), t.clone());
         }
-        Type::Object { fields: m, sealed, name: None }
+        Type::Object { fields: m.into(), sealed, name: None }
     }
 
     #[test]
@@ -2607,7 +2694,7 @@ mod layout_tests {
             fields
         };
         let written = |v: Type, n: Type| {
-            Type::sealed_object(fields_of(v, n)).with_type_name("Link@test")
+            Type::sealed_object(fields_of(v, n).into()).with_type_name("Link@test")
         };
         let named = Type::Named("Link@test".to_string());
         assert!(Type::register_record_alias("Link@test", &written(Type::Int32, next(named.clone()))));

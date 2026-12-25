@@ -229,7 +229,7 @@ impl Checker {
             }
         }
         if holds_record {
-            *ty = Type::object_sealing(out);
+            *ty = Type::object_sealing(out.into());
         }
         holds_record
     }
@@ -1680,7 +1680,7 @@ impl Checker {
                             // A generic record parameter binds its type parameters from the fields.
                             if let Some(Type::Object { fields, .. }) = crate::compat::record_bound_of(orig_param_ty) {
                                 if fields.values().any(super::expr::type_mentions_generic_tv) {
-                                    let bound = Type::object(fields);
+                                    let bound = Type::object(fields.into());
                                     let actual = self.expand_named_aliases(&typed.ty());
                                     self.collect_and_save_subs_no_clobber(&bound, &actual, &mut subs);
                                 }
@@ -2074,12 +2074,12 @@ impl Checker {
                                 None => false,
                                 Some(t) => {
                                     let cand = self.expand_named_aliases(t);
-                                    let r = crate::compat::record_instance(bf.clone(), &cand, Some(&self.env), !matches!(p, Type::TypeVar(_)));
+                                    let r = crate::compat::record_instance(bf.clone().into(), &cand, Some(&self.env), !matches!(p, Type::TypeVar(_)));
                                     !matches!(&r, Type::Object { fields, .. } if *fields == bf) || matches!(cand, Type::Object { ref fields, sealed: true, .. } if *fields == bf)
                                 }
                             };
                             if !ok {
-                                subs.insert(*id, Type::object_sealing(bf));
+                                subs.insert(*id, Type::object_sealing(bf.into()));
                             }
                         }
                     }
@@ -2097,7 +2097,7 @@ impl Checker {
                                     if let Some(Type::Object { fields: bf, .. }) = crate::compat::record_bound(*q) {
                                         let want = self.expand_named_aliases(&apply_type_subs(ppj, &subs));
                                         let ok = matches!(&want, Type::Object { fields: af, sealed: true, .. } if bf.iter().all(|(k, t)| af.get(k).is_some_and(|u| format!("{:?}", u.erase_lambda_sets()) == format!("{:?}", t.erase_lambda_sets()))));
-                                        qmap.entry(*q).or_insert(if ok { apply_type_subs(ppj, &subs) } else { Type::object_sealing(bf) });
+                                        qmap.entry(*q).or_insert(if ok { apply_type_subs(ppj, &subs) } else { Type::object_sealing(bf.into()) });
                                     }
                                 }
                             }

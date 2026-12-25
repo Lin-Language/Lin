@@ -183,7 +183,7 @@ impl Checker {
                     continue;
                 }
                 let Some(Type::Object { fields, .. }) = crate::compat::record_bound(*id) else { continue };
-                declared.get_or_insert_with(|| Type::object_sealing(fields));
+                declared.get_or_insert_with(|| Type::object_sealing(fields.into()));
                 if !members.contains(t) {
                     members.push(t.clone());
                 }
@@ -219,7 +219,7 @@ impl Checker {
                     return None;
                 }
                 let Some(Type::Object { fields, .. }) = crate::compat::record_bound(*id) else { return None };
-                let declared = Type::object_sealing(fields);
+                let declared = Type::object_sealing(fields.into());
                 let mut members: Vec<Type> = Vec::new();
                 for e in mix {
                     self.mix_members(e, *id, &declared, &mut members);

@@ -1646,7 +1646,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Object { fields, name, .. } => {
                 if let Some(n) = name {
                     if Self::sealed_fields(ty).is_some() && !self.named_records.contains_key(n) {
-                        self.named_records.insert(n.clone(), fields.clone());
+                        self.named_records.insert(n.clone(), fields.clone().into());
                     }
                 }
                 for f in fields.values() {
@@ -2071,7 +2071,7 @@ impl<'ctx> Codegen<'ctx> {
                     if inner_fields != target_fields {
                         let (inner_fields, target_fields) = (inner_fields.clone(), target_fields.clone());
                         let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
-                        let inner = Type::Object { fields: inner_fields, sealed: true, name: None };
+                        let inner = Type::Object { fields: inner_fields.into(), sealed: true, name: None };
                         let v = self.sealed_project_from(raw, &inner, &target_fields);
                         return (v, fty.clone(), true);
                     }
@@ -3753,7 +3753,7 @@ impl<'ctx> Codegen<'ctx> {
             if let Type::Object { fields, .. } = v {
                 if let Some(Type::StrLit(s)) = fields.get(&disc_key) {
                     variant_info.push((s.clone(), Self::sumnode_variant_payload_fields(fields, &disc_key)));
-                    variant_full.push(fields.clone());
+                    variant_full.push(fields.clone().into());
                 }
             }
         }

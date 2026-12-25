@@ -794,7 +794,7 @@ fn pattern_has_object_rest(p: &TypedPattern) -> bool {
 fn nr_target_is_inner(scrut_ty: &Type, target: &Type, named_defs: &[(String, Type)]) -> bool {
     if let Some(inner) = crate::repr::nullable_sealed_record(scrut_ty) {
         return match target {
-            Type::Object { fields, .. } => fields == inner,
+            Type::Object { fields, .. } => **fields == *inner,
             Type::Named(_) => resolve_object_fields(target, named_defs).is_some_and(|f| f == inner),
             _ => false,
         };
@@ -805,7 +805,7 @@ fn nr_target_is_inner(scrut_ty: &Type, target: &Type, named_defs: &[(String, Typ
         return match target {
             Type::Named(m) => m == n,
             Type::Object { fields, .. } => resolve_object_fields(&Type::Named(n.clone()), named_defs)
-                .is_some_and(|f| f == fields),
+                .is_some_and(|f| *f == **fields),
             _ => false,
         };
     }
@@ -816,7 +816,7 @@ fn nr_target_is_inner(scrut_ty: &Type, target: &Type, named_defs: &[(String, Typ
 /// a sealed record, `R | Null`, or the self-recursive `Named | Null`.
 fn raw_record_fields(ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
     match ty {
-        Type::Object { fields, sealed: true, .. } => Some(fields.clone()),
+        Type::Object { fields, sealed: true, .. } => Some(fields.clone().into()),
         _ if is_nullable_sealed_record(ty) || crate::repr::is_named_nullable_union(ty) => Type::nullable_record_fields(ty),
         _ => None,
     }
@@ -836,7 +836,7 @@ pub(crate) fn nr_simple_object_pattern(tp: &TypedPattern, scrut_ty: &Type) -> Op
     if !fields.iter().all(served) {
         return None;
     }
-    Some(Type::Object { fields: record, sealed: true, name: None })
+    Some(Type::Object { fields: record.into(), sealed: true, name: None })
 }
 
 fn native_eq_field(field_ty: &Type, lit: &TypedExpr) -> bool {

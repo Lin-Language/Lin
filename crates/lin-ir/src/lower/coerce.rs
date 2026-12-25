@@ -423,7 +423,7 @@ pub(crate) fn lower_coerce_arg(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>
                 // Unsealed object whose fields are all sealed-eligible: project it into the
                 // named type's packed sealed struct layout so the callee's constant field-slot
                 // reads don't misread a boxed LinObject.
-                let sealed_ty = Type::sealed_object(fields.clone());
+                let sealed_ty = Type::sealed_object(fields.clone().into());
                 let dst = builder.alloc_temp(sealed_ty.clone());
                 builder.emit(Instruction::Coerce {
                     dst,
@@ -1595,7 +1595,7 @@ fn retag_literal(expr: &TypedExpr, dynamic: bool) -> Option<TypedExpr> {
                 computed_fields: vec![],
                 order: order.clone(),
                 spread_shadows: spread_shadows.clone(),
-                ty: Type::object(tys),
+                ty: Type::object(tys.into()),
                 span: *span,
             })
         }
