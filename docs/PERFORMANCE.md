@@ -1422,8 +1422,8 @@ Single `std` functions over 10 to 100,000 elements, against a hand-written loop 
 | `math.round` | 1.9-2.1 | 0.6-0.7 | 1.0 |
 | `math.trunc` | 1.5-1.6 | 0.5-0.6 | 0.5-0.6 |
 | `math.toFixed` | 110-140 | 14-16 | 24-30 |
-| `iterOf` into `reduce`, `for` | 20 | 0.25 or less | 0.25 |
-| `iter` into `reduce` | 20 | | 0.25 |
+| `iterOf` into `reduce`, `for` (each pass fed by the one before) | 17 | 0.65 | 0.25 (plain sum) |
+| `iter` into `reduce`. Not fused: nothing in `std`, the examples or the benchmarks calls `iter`, and splicing its producers needs a second loop form | 20 | | 0.25 |
 | `for`, `reduce` over String elements | 2.9 | | 0.5-0.9 |
 | `set` on a String list | 7 | | 0.5-0.7 |
 | `pop` then `push`, String list | 10x Go (records 4x) | | |
