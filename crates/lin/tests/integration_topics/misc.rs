@@ -4206,3 +4206,29 @@ fn test_a_missing_foreign_symbol_is_reported_as_the_system_linker_reports_it() {
     assert_eq!(report("auto"), system);
     let _ = fs::remove_dir_all(dir);
 }
+
+/// `lin` turns huge pages off for its own allocator (`src/alloc.rs`); what it runs must not inherit that.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_program_run_by_lin_keeps_the_huge_page_setting() {
+    let own = |status: &str| status.lines().find(|l| l.starts_with("THP_enabled")).map(str::to_string);
+    let Some(expected) = own(&std::fs::read_to_string("/proc/self/status").unwrap()) else {
+        return;
+    };
+    let source = r#"import { print } from "std/io"
+import { readFile } from "std/fs"
+import { split, startsWith } from "std/string"
+import { filter, for } from "std/iter"
+val status = readFile("/proc/self/status")
+if status is Error then
+  print(status["message"])
+else
+  status.split("\n").filter(l => l.startsWith("THP_enabled")).for(l => print(l))
+"#;
+    let dir = std::env::temp_dir().join(format!("lin_huge_page_setting_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.lin"), source).unwrap();
+    let out = lin_cmd().current_dir(&dir).args(["run", "main.lin"]).output().expect("run lin");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "{}", String::from_utf8_lossy(&out.stderr));
+}

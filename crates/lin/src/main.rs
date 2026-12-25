@@ -1,3 +1,5 @@
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod alloc;
 mod cmd;
 
 use clap::{Parser, Subcommand};
@@ -39,6 +41,8 @@ enum Commands {
 const COMPILER_STACK_BYTES: usize = 1 << 30;
 
 fn main() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    alloc::restore_process_huge_pages();
     let worker = std::thread::Builder::new().stack_size(COMPILER_STACK_BYTES).spawn(real_main);
     match worker.map(|h| h.join()) {
         Ok(Ok(())) => {}
