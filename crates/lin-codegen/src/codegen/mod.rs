@@ -266,6 +266,11 @@ pub struct Codegen<'ctx> {
     /// releases are of this.
     record_owners: std::collections::HashMap<lin_ir::ir::Temp, BasicValueEnum<'ctx>>,
     extra_unwind_pads: Vec<UnwindPad<'ctx>>,
+    /// Set while the cleanup blocks are filled: a release there is one call, not the inline sequence.
+    outline_releases: bool,
+    /// The function a cleanup block calls to release a value of each type and representation; `None` when
+    /// there is nothing to release.
+    pad_releases: std::collections::HashMap<String, Option<FunctionValue<'ctx>>>,
     /// The lowered function whose instructions are being emitted: the only one cleanup blocks are filled for.
     unwind_owner: Option<FunctionValue<'ctx>>,
     /// The program can run Lin code on other threads, so every top-level `val` it defines is sealed
@@ -465,6 +470,8 @@ impl<'ctx> Codegen<'ctx> {
             record_owner: None,
             record_owners: Default::default(),
             extra_unwind_pads: Vec::new(),
+            outline_releases: false,
+            pad_releases: std::collections::HashMap::new(),
             unwind_owner: None,
             seal_globals: false,
             coverage: if coverage_enabled {

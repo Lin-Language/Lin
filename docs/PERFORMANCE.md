@@ -643,7 +643,8 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Monomorphisation** of generics (incl. `Number`, ADR-008), and specialisation of imported generics in the importer (§ Cross-module generic specialisation) | `lin-ir/src/monomorphize.rs` | | native code per type |
 | **Typed closure entries.** A closure carries a second entry taking its arguments as a direct call does, matched by a signature id over their representations: scalars, `String`, `Null`, boxed unions, closures, arrays, maps, open objects and packed-record parameters, and any of these (or nothing) as the result. Sum, nullable-record and record results, and sum and nullable-record arguments, stay boxed: the lowering converts them at the call | codegen `call.rs` | #683, #925 | 2 → 0 allocations per call for `(Int64) => Int64` |
 | **Boxed path out of line.** Where a call has a typed entry, the boxed call it falls back to (boxing the arguments, unboxing the result) is a cold function of its own, so it takes no registers from the typed call. Not in programs with unwind cleanup, `--debug` or coverage builds | codegen `call.rs` | | `closures` 8.71 to 7.41 billion instructions, about 1% of time |
-| **Raw closure returns.** Anonymous closures return raw scalars or owned strings instead of a box; a local function that captures returns a raw scalar too, where only its closure value reaches it (not one that calls itself or its siblings by name) | `lin-ir/src/unbox_closure_ret.rs` | #733, #825 | a bytecode interpreter whose stack helper is such a function: 12.2G instructions to 8.7G |
+| **Raw closure returns.** Anonymous closures return raw scalars or owned strings instead of a box; a local function that captures returns a raw scalar too: one declared to return a scalar is compiled that way, so it can call itself and its siblings by name, and one that only its closure value reaches is rewritten after lowering | `lin-ir/src/unbox_closure_ret.rs`, `lower/func.rs` | #733, #825 | a bytecode interpreter whose stack helper is such a function: 12.2G instructions to 8.7G; a recursive tree walk adding to a captured `var`: 852M to 426M |
+| **Callbacks that name their function.** Inside a local recursive function, a callback that calls it or a sibling of its group is inlined like any other, so the locals it writes stay on the stack; its calls are ordinary calls, never the function's own tail jump | lower `capture_resolvable`, `call.rs` | | backtracking with a captured board: 29.8M instructions to 14.5M, the same function at top level |
 | **Callback devirtualisation.** A named no-capture callback to any generic higher-order function is substituted into a specialisation; non-generic higher-order functions are cloned per known callback; capture-free lambdas passed to repeatedly called callbacks are lifted; specs are shared by lambda identity and capped in size | monomorphizer | `8eba5dc6`, `1adae2e4`, #627 | `find`/`some` 2.5x |
 | **Literal lambdas inline** at combinator call sites, capturing ones included; bare named callbacks are eta-expanded so they take the same path; stored capturing lambdas inline too | lowering `combinator.rs` | `991859b5`, `1a69b175`, `79cb0bbd`, `4a06cab0` | |
 | **Combinator fusion.** `range().map().filter().reduce()` and record-array sources fuse into one counted loop with no intermediates; `flatMap` fuses as a nested loop. Only where step-by-step order cannot be told apart (ADR-051, `lower/effects.rs`): a chain splits between two steps with side effects, a step that reads what another writes, or a last step that may write the list being read | lowering `combinator.rs` | `e4f020e8`, `e3c7cebd`, `a261568b`, `599dfe20` | `array_pipeline` ~10x; `pipeline` 43 ms vs Rust 3.5 s |
@@ -775,6 +776,8 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Updating a record in place.** `{ ...acc, n: acc["n"] + 1 }` writes into `acc` when `acc` is dropped by the same step (a `reduce` accumulator, a `var`, a record field or list element being overwritten) and its count at run time is exactly the references about to go, its layout is the literal's and it is a heap record that may be written. Every old value is taken before the first write and released after the last; fields given the value they already hold are not touched. Otherwise a new record is built as before. A function passed to `reduce` by name is spliced into the loop when it returns the record type it takes first and does not call itself, so its spreads are covered too. Not covered: nested and nullable records, map entries, a parameter of a function that is not inlined (a direct call, a reducer from another module) | codegen `spread_reuse.rs` | | Loop doing only the spread: 227M to 113M instructions, 0.09s to 0.04s at 20M steps. A reducer passed by name with several branches: 316M to 156M. particles, nbody, lists, records, interp and the planner unchanged |
 | **Removing keys from a map in place.** `m = m.omit(ks)` removes the keys from `m` itself when `m` is dropped by the same step (as above) and nothing else holds it; otherwise it copies. The hash table has no tombstones (entries probing past the freed slot move back), and removing the first or last key moves nothing in the insertion order; a key in the middle moves the shorter side of the order list, 8 bytes a key. The key is found in the order list by testing 16 at a time (AVX2 where the CPU has it), and a list of one key written out, `omit([k])`, is not built. `keys(m)[i]` reads the key from the map without building the list | runtime `lin_map_omit`, codegen `spread_reuse.rs` | | An LRU evicting the oldest of 1000: 3.2s to 0.02s (Node 0.03s); one that finds the oldest by a stamp: 0.93s to 0.13s (Node 0.11s). knucleotide, hashjoin, analytics and lists unchanged |
 | **Compression by zlib-rs at level 7**, in place of miniz_oxide at level 6: output of the same size, in other bytes than before | runtime `stream.rs` `COMPRESSION_LEVEL` | | compressing 78MB 2070 to 1550 ms; `gzip` then `gunzip` of 21MB 310 to 200 ms |
+| **Short strings hashed when first scanned.** Up to 256 bytes, the first scan long enough to need the ASCII state computes and keeps it; only longer strings count their scans first | runtime `string.rs` `ascii_known` | | `indexOf`, `length` and `substring` on each line of a stream: 2.02G to 1.68G instructions, 98 to 80 ms |
+| **`split` without a two-way searcher per call.** A delimiter longer than one byte is searched as `indexOf` searches; `lastIndexOf` scans a short string in place | runtime `string.rs` `each_match` | | counting 1.5M log lines 4.00G to 3.64G instructions, 200 to 167 ms |
 | **Spreading a record builds the record.** `{ ...p, "x": v }` over records writes each field of the result directly, reading a spread's fields where the spread is written; only a spread whose fields are known at run time (a map, `AnyVal`, an open parameter) still merges through a map | lowering `spread_as_fields` | | 1M updates of a 5-field record 450 to 10 ms; of a 24-field record 710 to 10 ms; 3M list elements 1.13 to 0.02 s |
 | **Padding in one allocation.** `padStart`/`padEnd` call one runtime function instead of building the fill with `repeat` and `substring` and interpolating it | runtime `string.rs`, `std/string` | | a padded short string 45 to 18 ns; `micro_string_pad` |
 | **Integers formatted in place**, two digits at a time, into the new string. `std/string` `toString` of a number, boolean or string compiles like `"${n}"`, also as a callback, so nothing is boxed (`xs.map(toString).join(",")` over a million integers 29 to 15 ms) | runtime `string.rs` | | |
@@ -810,6 +813,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | Technique | Where | Introduced | Effect |
 |---|---|---|---|
 | **Internal linkage** for user functions; `nounwind` unless the program spawns threads | codegen | `0370efdb`, `d7b63895` | |
+| **One call a release in unwind cleanup blocks.** A cleanup block calls the runtime, or a `noinline` `cold` function holding the inline sequence, so only the code a fault runs changes; release order is as before | codegen `rc.rs` `call_pad_release` | | `transfer-patterns`: IR handed to LLVM −6% (98,958 to 92,595), object code −3.5%, build 5.58 to 5.12 s |
 | **Memory-effect attributes** on runtime declarations; module-local inlinable bodies for `lin_get_tag`/`lin_unbox_*` | codegen `runtime.rs` | `4f81326f`, #363 | |
 | **`alwaysinline` small leaf user functions** (never on recursion cycles) and box/dispatch shims; mid-body allocas hoisted to the entry block | codegen | `cb68de94`, `fc9eba70` | |
 | **Immutable top-level `val` globals** are interned constants GlobalOpt can fold | codegen | `b0977c6d` | |
@@ -1041,6 +1045,8 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Full region / arena inference | Not built; borrow prototype gave wrong values | High use-after-free risk; `frozen()` covers program-lifetime data. |
 | Pointer-tagged small integers (SMI) | Fired zero times on the real workload; guard bugs on every consumer | Typed code never boxes those integers; scattered consumer guards are fragile by construction. Inline small-string optimisation is deferred for the same reason. |
 | Tagged-box pool | 3–4% slower | The allocator was not the cost. |
+| `lines()` refilling the string it last gave out, when the reader dropped it | 6% fewer instructions and 5% less time (252 to 239 ms) on 9M piped lines; most of the per-line cost is the box and the dispatch, not the string | Not worth the aliasing rules |
+| Templates rendered straight into the Lin string | Peak 145 to 138MB on a 20MB output, 2% slower: the unused part of the render buffer was never resident | Not worth it |
 | Perceus reuse (FBIP) | Ceiling under 1.5x on the target shapes | Not worth the complexity. That was measured when records were boxed objects and the shell was 30% of heap traffic; a record is now one flat block, so reusing it removes the whole allocation (§ *Updating a record in place*, built for that one case). |
 | Frozen-borrow reads | +8–13% | |
 | Stack records keeping no-op RC calls | 12% slower | Calls across the runtime boundary cost more than the allocation; shipped later once escape analysis deleted the RC instructions (§2.2). |
@@ -1067,6 +1073,9 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | `!invariant.load` on a closure's environment, signature and entry loads | 0% | 24.6 against 25.3 ms on an indirect-call loop: the call dominates, not the loads. |
 | Specialising library functions on constant arguments | `sliding(8)` 8% | A constant width leaves the slice and copy loop; the rest needs the window built as a literal. |
 | Unwind pads only in functions reachable from an async boundary | Upper bound 0-8%, size under 1% | Measured as `LIN_UNWIND_PADS=1` against none; a wrong reachability fact would leak silently. |
+| Cleanup blocks that branch into shorter ones instead of repeating their releases | Not built | A block still calls one release for each value held, so they grow with the square of the values; sharing tails means releasing newest first, and the order during a fault stays as it is. |
+| Emitting `icmp` on the pointer for a null test, not `ptrtoint` and `icmp` on the integer | Not built: about 3% of the IR handed to LLVM | The first cheap passes rewrite it. |
+| Cutting the time in LLVM's passes another way (port programs, 1.5 to 2.5 s of 3.3 to 5.4 s) | Not built. InstCombine 21-22% of pass time, SimplifyCFG, Inliner, GVN and JumpThreading 5-8% each; inline retain and release 27-37% of the IR, conversion helpers 16-18% | No function dominates (the 20 costliest are about 40%); once-run initialisers are about 1% of the IR; IRCE, SLP and constraint elimination each change the generated code and are about 2-3% each; an out-of-line retain or release on the normal path costs run-time instructions; of the 16-25% of the IR that the first cheap passes delete, emitting it directly saves only those passes. |
 | Fusing two walks of one tree | Not built | Needs effect and alias analysis over shared mutable trees; no multi-pass walk in the corpus. |
 | Not building fields a program never reads (`fromJson`) | Not built: ceiling 1.25x | Two unread string fields of six cost 10 ms of 52 ms; it needs a whole-program field-read analysis. |
 | Keeping each map entry's slot index beside its key in the insertion-order list, so walks skip the hash lookup | Not built: walks gain (for over a map, `Int32` keys, 74 to 9 instructions an entry) but inserts pay: 4 to 18% more instructions while growing, 7 to 9% more for an integer-key update, and 4 more bytes an entry | Growth has to rewrite the indexes in insertion order. A compact layout (entries dense, the table holding indices) was reasoned about and not measured: every lookup would gain a dependent load. |
@@ -1149,22 +1158,24 @@ At or below 1.5: `split`, `join`, `trim`, `replace`, `startsWith`, interpolation
 
 Whole-process wall time in ms and peak memory in MB, best of 7, Node 26.15.1, master `16516129f`, load 22 to 32. The same work and the same output on both sides.
 
-| Program | Lin ms / MB | Node ms / MB |
-|---|---:|---:|
-| Count and group the lines of a 78MB log | 200 / 8 | 520 / 61 |
-| JSON Lines in, filter and map, JSON Lines out (300k lines) | 170 / 6 | 150 / 59 |
-| CSV report from 1.5M updates to a file | 100 / 50 | 240 / 134 |
-| Write and read back 10k small files | 150 / 6 | 190 / 51 |
-| Glob and stat a tree of 20k files, 6 passes | 150 / 8 | 440 / 107 |
-| `gzip` to a file, then `gunzip` and count lines (21MB) | 310 / 29, since 200 | 250 / 65 |
-| Read a `.tar.gz` of 2000 entries, 148MB unpacked | 140 / 32 | 370 / 62 |
-| Stream `map`/`filter`/`take` with an early stop, 200 times | 90 / 7 | 210 / 115 |
-| 60k `appendFile` calls | 120 / 8 | 180 / 56 |
-| 10k HTTP requests in turn to a local server | 120 / 7 | 700 / 169 |
-| 32k HTTP requests, 32 at a time | 320 / 38 | 1390 / 188 |
-| Sum 9M lines piped from `seq` | 250 / 9 | 420 / 70 |
-| Render 300k rows with a template to a file | 190 / 301, since 170 / 140 | 160 / 276 |
-| Start-up of a program that prints one line | 1.7 / 6 | 20 / 43 |
+| Program | Lin | Node | Lin, in the Go run | Go | Go, 4 procs |
+|---|---:|---:|---:|---:|---:|
+| Count and group the lines of a 78MB log | 200 / 8 | 520 / 61 | 201 / 8, since 167 | 230 / 10 | 178 / 6 |
+| JSON Lines in, filter and map, JSON Lines out (300k lines) | 170 / 6 | 150 / 59 | 183 / 6 | 193 / 7 | 181 / 7 |
+| CSV report from 1.5M updates to a file | 100 / 50 | 240 / 134 | 114 / 50 | 189 / 17 | 195 / 15 |
+| Write and read back 10k small files | 150 / 6 | 190 / 51 | 163 / 6 | 194 / 6 | 184 / 4 |
+| Glob and stat a tree of 20k files, 6 passes | 150 / 8 | 440 / 107 | 137 / 8 | 158 / 8 | 143 / 5 |
+| `gzip` to a file, then `gunzip` and count lines (21MB) | 310 / 29, since 200 | 250 / 65 | 205 / 31 | 99 / 4 | 98 / 2 |
+| Read a `.tar.gz` of 2000 entries, 148MB unpacked | 140 / 32 | 370 / 62 | 123 / 24 | 341 / 9 | 266 / 8 |
+| Stream `map`/`filter`/`take` with an early stop, 200 times | 90 / 7 | 210 / 115 | 99 / 8, since 80 | 65 / 7 | 48 / 6 |
+| 60k `appendFile` calls | 120 / 8 | 180 / 56 | 128 / 8 | 180 / 7 | 173 / 6 |
+| 10k HTTP requests in turn to a local server | 120 / 7 | 700 / 169 | 125 / 7 | 368 / 11 | 210 / 10 |
+| 32k HTTP requests, 32 at a time | 320 / 38 | 1390 / 188 | 330 / 38 | 499 / 10 | 336 / 12 |
+| Sum 9M lines piped from `seq` | 250 / 9 | 420 / 70 | 256 / 9 | 161 / 3 | 158 / 1 |
+| Render 300k rows with a template to a file | 190 / 301, since 170 / 140 | 160 / 276 | 183 / 141 | 399 / 36 | 388 / 35 |
+| Start-up of a program that prints one line | 1.7 / 6 | 20 / 43 | 2.2 / 6 | 2.9 / 3 | 2.1 / 1 |
+
+The Go columns are a later run (Go 1.27.5, median of 7, load 14 to 20) with Lin at `cb0444dc1`; the last one sets `GOMAXPROCS=4`. The programs use `bufio`, `encoding/json`, `encoding/csv`, `compress/gzip`, `archive/tar`, `net/http`, `filepath.WalkDir`, `os/exec` and `text/template`. Go's default gzip level writes 2.23MB where Lin writes 1.81MB; at level 8 (1.84MB) Go takes 180 ms for that row.
 
 The template program compares `std/template` with a JavaScript template literal. JSON Lines is left as it is: three quarters of its instructions are the typed parse.
 
@@ -1289,6 +1300,26 @@ Fourteen small programs doing the same work, Go written as a Go programmer would
 | text search | 222 | 638 | 563 | 0.39 | 10 | 10 |
 | hash join and aggregate | 211 | 688 | 703 | 0.31 | 20 | 21 |
 | sales report | 174 | 1501 | 1476 | 0.12 | 18 | 38 |
+
+#### Where Go is still ahead: LRU cache, event emitter, records from recursion (2026-12-25)
+
+Master after batch 35 (`ea8f57d91`), median of 7, same machine. `recret` is a binary recursion over 4,096 values that returns a record of four `Int32` from each node; an operation is one node. Instructions and allocations are per operation. None of the three has a general fix that helps many programs, and none is built.
+
+| Program | Lin / Go ms | Instructions, Lin / Go | Allocations, Lin / Go |
+|---|--:|--:|--:|
+| LRU cache | 187 / 157 | 1250 / 1086 | 1.58 / 1.00 |
+| event emitter | 199 / 151 | 655 / 519 | 1.00 / 0.00 |
+| `recret` | 293 / 242 | 45 / about 38 | 0 / 0 |
+
+- **LRU cache.** Removing a key from the insertion-ordered map costs about 500 instructions (0.57 removals per operation), some 180 per operation more than Go: that is the entry numbering, settled in § 3. Building the key (about 350) is level with Go. The program's own code is 335 against about 200: each `c["entries"][i]["f"] = v` retains the element, stores, and releases it through its drop path, besides a retain and release of `c["entries"]` and the branch on the list's layout.
+- **Event emitter.** The event record is one heap allocation per emit, where Go passes it by value. It escapes into a closure that may keep it; reusing one record in the source gives 201 to 185 ms (−8%), which the compiler could only get by recycling a block it finds unshared (§ 3, Perceus reuse). Dispatch is about 33 instructions per handler against 20: the retain and release of each closure around its call, and the signature check. Map access is cheaper than Go's.
+- **`recret`.** Nothing is allocated: the record is built in the caller's frame and the result written there by `summarise$copy` (§ 2.11). The difference is that the four fields go through memory, where Go returns them in registers.
+
+| Possible fix | Programs it helps | Ceiling |
+|---|---|---|
+| Field read or write through a list element borrowed in place, where nothing between can free it | LRU cache, `micro_sum_field_array`, `micro_map_record_update` | about 5% of the LRU cache's instructions (estimate from the IR) |
+| No per-element retain and release in a loop calling a list of closures that cannot drop them | event emitter, `examples/raspberry-controller` | about 13% of the event emitter's instructions (estimate) |
+| An all-scalar record of at most 16 bytes returned in registers by `$copy` | `recret`, `micro_copy_return`, `micro_copy_width` (no other program built has such a function) | −9% wall on `recret`, measured on a C model of both calling shapes |
 
 ### All seven languages, 2026-12-23
 

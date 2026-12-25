@@ -69,8 +69,8 @@ def is_user_function(name):
 _TAG = re.compile(r"([A-Za-z0-9_])@[0-9a-f]{12}")
 _HASH = re.compile(r"_[0-9a-f]{14,16}(?![0-9a-z])")
 _SPEC = re.compile(r"__g[0-9]+(?![0-9A-Za-z])")
-# Conversion helpers are numbered in the order their layouts are first converted to.
-_CONVERT = re.compile(r"(__lin_convert)_[0-9]+")
+# Conversion and cleanup-block release helpers are numbered in the order they are first needed.
+_CONVERT = re.compile(r"(__lin_convert|__lin_unwind_release)_[0-9]+")
 _QUOTED = re.compile(r'@"([A-Za-z0-9_.$]+)"')
 
 

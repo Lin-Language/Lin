@@ -412,6 +412,39 @@ print(if await(p) is Error then "error" else "ok")
 }
 
 #[test]
+fn test_a_cleanup_block_releases_each_value_with_one_call() {
+    let src = r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { length } from "std/array"
+import { keys } from "std/object"
+
+type P = { "name": String, "tags": String[] }
+
+val f = (xs: Int32[], n: Int32): Int32 =>
+  val text = "a${n}"
+  val list = [text, "b"]
+  val map: { String: Int32 } = { "k": n }
+  val record: P = { "name": text, "tags": list }
+  val shift = (x: Int32): Int32 => x + length(list)
+  val item = xs[n]
+  return shift(item) + length(record["tags"]) + length(keys(map)) + length(text)
+val p = async((): Int32 => f([1, 2], 5))
+print(if await(p) is Error then "error" else "ok")
+"#;
+    let ir = build_ir(src);
+    let pads: Vec<&str> = ir.split("= landingpad ").skip(1).map(|rest| rest.split("  resume ").next().unwrap()).collect();
+    assert!(!pads.is_empty());
+    for pad in pads {
+        for line in pad.lines().skip(1).map(str::trim).filter(|l| !l.is_empty()) {
+            assert!(line == "cleanup" || line.contains("call void @"), "a cleanup block holds more than calls:\n{pad}");
+        }
+    }
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, vec!["error"]);
+    }
+}
+
+#[test]
 fn test_async_fault_releases_a_scalar_box_that_is_returned_or_stored() {
     // A boxed scalar with no `Release` in the function: it is returned, stored into a module `var`, pushed into an
     // array or stored into an object. The model owns it until one of those takes it, so a

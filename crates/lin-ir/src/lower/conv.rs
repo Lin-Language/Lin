@@ -181,7 +181,12 @@ pub fn convert(from: &Type, to: &Type) -> Option<ConvPlan> {
 /// an `AnyVal[]`, which codegen passes through as the same array with no new reference. The ownership passes treat the
 /// two as one class.
 pub fn aliases_source(from: &Type, to: &Type) -> bool {
-    match convert(from, to) {
+    plan_aliases_source(convert(from, to))
+}
+
+/// [`aliases_source`] of a crossing already resolved.
+pub fn plan_aliases_source(plan: Option<ConvPlan>) -> bool {
+    match plan {
         None => true,
         Some(p) => p.kind == ConvKind::SealedArrayBox && p.result == Ownership::Borrowed,
     }

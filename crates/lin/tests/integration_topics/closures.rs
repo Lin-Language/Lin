@@ -7315,3 +7315,373 @@ print("${sum(3)}")
     assert!(body.contains("ret i32"), "{body}");
     assert!(!body.contains("lin_box_int32"), "{body}");
 }
+
+const RECURSIVE_CLOSURE_SHAPES: &str = r#"
+import { print } from "std/io"
+import { range, map, for } from "std/iter"
+import { async, await } from "std/async"
+import { push } from "std/array"
+
+type Fn = (Int32) => Int32
+
+val apply = (f: Fn, x: Int32): Int32 => f(x)
+
+val shapes = (step: Int32): Null =>
+  val seen: Int32[] = []
+  val count = (n: Int32): Int32 =>
+    if n <= 0 then return 0
+    seen.push(n)
+    return count(n - 1) + step
+  print("${count(4)} ${seen}")
+
+  val alias = count
+  print("${alias(3)} ${apply(count, 2)} ${[1, 2, 3].map(count)}")
+
+  val self = (n: Int32): Int32 =>
+    if n <= 0 then return step
+    val me = self
+    return apply(me, n - 1) + [n - 1].map(self)[0]
+  print("${self(3)}")
+
+  val even = (n: Int32): Boolean =>
+    if n == 0 then return step > 0
+    return odd(n - 1)
+  val odd = (n: Int32): Boolean =>
+    if n == 0 then return step <= 0
+    return even(n - 1)
+  print("${even(10)} ${odd(10)} ${even(100001)}")
+
+  val ping = (n: Int32): Int32 =>
+    if n <= 0 then return step
+    return pong(n - 1) + 1
+  val pong = (n: Int32): Int32 =>
+    if n <= 0 then return -step
+    val back = ping
+    return apply(back, n - 1) * 2
+  print("${ping(9)} ${apply(pong, 6)}")
+
+  val sum = (n: Int32, acc: Int32 = step): Int32 =>
+    if n <= 0 then return acc
+    return sum(n - 1, acc + n)
+  val deep = (n: Int32, by: Int32 = step): Int32 =>
+    if n <= 0 then return 0
+    return deep(n - 1) + by
+  print("${sum(5)} ${sum(5, 100)} ${deep(5)} ${deep(5, 10)} ${[1, 2].map(deep)}")
+
+  val base: Float32 = 1.5
+  val one: Float32 = 1.0
+  val half = (n: Int32): Float32 =>
+    if n <= 0 then return base
+    return half(n - 1) + one
+  val wide = (n: Int32): Int64 =>
+    if n <= 0 then return step
+    return wide(n - 1) * 100
+  val small = (n: Int32): UInt8 =>
+    if n <= 0 then return 200
+    return small(n - 1)
+  print("${half(3)} ${wide(6)} ${small(3)}")
+
+  val maybe = (n: Int32): Int32 | Null =>
+    if n <= 0 then return null
+    if n == 1 then return step
+    return maybe(n - 2)
+  val either = (n: Int32): Int32 | String =>
+    if n <= 0 then return "zero ${step}"
+    if n == 1 then return step
+    return either(n - 2)
+  print("${maybe(4)} ${maybe(5)} ${either(4)} ${either(5)}")
+
+  val inAsync = async(() =>
+    val down = (n: Int32): Int32 =>
+      if n <= 0 then return step
+      return down(n - 1) + 1
+    return down(50) + apply(down, 1)
+  )
+  print("${await(inAsync)}")
+
+  val far = (n: Int32): Int32 =>
+    if n == 0 then return step
+    return (far(n - 1) + 1) % 1000003
+  print("${far(100000)}")
+
+shapes(2)
+shapes(7)
+"#;
+
+#[test]
+fn test_recursive_local_closure_scalar_returns() {
+    assert_eq!(run(RECURSIVE_CLOSURE_SHAPES), vec![r#"8 [4, 3, 2, 1]"#, r#"6 4 [2, 4, 6]"#, r#"16"#, r#"true false false"#, r#"-1 -2"#, r#"17 115 10 18 [0, 3]"#, r#"4.5 2000000000000 200"#, r#"null 2 zero 2 2"#, r#"55"#, r#"100002"#, r#"28 [4, 3, 2, 1]"#, r#"21 14 [7, 14, 21]"#, r#"56"#, r#"true false false"#, r#"-81 -42"#, r#"22 115 35 38 [0, 8]"#, r#"4.5 7000000000000 200"#, r#"null 7 zero 7 7"#, r#"65"#, r#"100007"#]);
+}
+
+#[test]
+fn test_recursive_local_closure_scalar_returns_are_not_boxed() {
+    let ir = build_ir(RECURSIVE_CLOSURE_SHAPES);
+    for (name, ret) in [("count", "i32"), ("even", "i1"), ("odd", "i1"), ("ping", "i32"), ("sum", "i32"), ("wide", "i64"), ("far", "i32")] {
+        let body = ir_function(&ir, name);
+        assert!(body.contains(&format!("ret {ret}")), "{body}");
+        assert!(!body.contains("lin_box_"), "{body}");
+    }
+}
+
+#[test]
+fn test_recursive_local_closure_fault_in_a_scalar_return() {
+    let source = r#"
+import { print } from "std/io"
+
+val read = (xs: Int32[]): Int32 =>
+  val at = (i: Int32): Int32 =>
+    if i > 4 then return xs[i]
+    return at(i + 1) + 1
+  return at(0)
+
+print("${read([1, 2])}")
+"#;
+    assert!(run_expecting_fault(source).contains("array index 5 out of bounds (len 2)"));
+}
+
+const RECURSIVE_CALLBACK_SHAPES: &str = r#"
+import { print } from "std/io"
+import { range, for, map, filter, reduce, while, some, every, find } from "std/iter"
+import { push, length } from "std/array"
+import { async, await } from "std/async"
+
+type Fn = (Int32) => Int32
+
+val apply = (f: Fn, x: Int32): Int32 => f(x)
+
+val positions = (step: Int32): Null =>
+  val log: Int32[] = []
+  val last = (n: Int32): Null =>
+    log.push(n)
+    range(0, n).for(i => last(i))
+  last(3)
+  print("${log}")
+
+  val arms = (n: Int32): Int32 =>
+    var t = step
+    range(0, n).for(i =>
+      if i % 2 == 0 then
+        t = t + arms(i)
+      else
+        match i
+          is 1 => t = t + arms(1 - 1)
+          else => t = t + arms(i - 1)
+    )
+    return t
+  print("${arms(6)}")
+
+  val others = (n: Int32): Int32 =>
+    val doubled = range(0, n).map(i => others(i))
+    val kept = range(0, n).filter(i => others(i) > 0)
+    val total = range(0, n).reduce(0, (a: Int32, i: Int32) => a + others(i))
+    val any = range(0, n).some(i => others(i) > 100)
+    val all = range(0, n).every(i => others(i) > 0)
+    val first = doubled.find(v => v == others(0))
+    return total + kept.reduce(0, (a: Int32, i: Int32) => a + i) + (if any then 1 else 0) + (if all then 1 else 0) + (first ?? step)
+  print("${others(5)}")
+
+  val condition = (n: Int32): Int32 =>
+    var i = 0
+    var t = 1
+    while(() =>
+      if i >= n || condition(i) > 1000000 then return false
+      i = i + 1
+      t = t + condition(i - 1)
+      return true
+    )
+    return t % 1000 + step
+  print("${condition(5)}")
+
+  val early = (n: Int32): Int32 =>
+    var t = 0
+    range(0, n).for(i =>
+      if i > 2 then return null
+      t = t + early(i)
+    )
+    val m = range(0, n).map((i: Int32): Int32 =>
+      if i == 0 then return early(0)
+      return early(i - 1)
+    )
+    return t + m.reduce(1, (a: Int32, b: Int32) => a + b)
+  print("${early(4)}")
+
+val locals = (step: Int32): Null =>
+  val own = (n: Int32): Int32 =>
+    var mine = n * 10
+    var seen = 0
+    range(0, n).for(i =>
+      val below = own(i)
+      seen = seen + 1
+      mine = mine + below + seen
+    )
+    val read = () => mine + seen
+    return read() + step
+  print("${own(5)}")
+
+  val held: (() => Int32)[] = []
+  val kept = (n: Int32): Int32 =>
+    var v = n
+    range(0, n).for(i =>
+      v = v + kept(i)
+    )
+    held.push(() => v)
+    return v
+  print("${kept(4)} ${held.map(f => f())}")
+
+  val waits = (n: Int32): Int32 =>
+    var v = n
+    range(0, n).for(i =>
+      v = v + waits(i)
+    )
+    val got = v
+    val r = await(async(() => got + step))
+    return if r is Int32 then r else 0
+  print("${waits(4)}")
+
+val values = (step: Int32): Null =>
+  val self = (n: Int32): Int32 =>
+    var t = step
+    val stored: Fn[] = []
+    range(0, n).for(i =>
+      val me = self
+      stored.push(me)
+      t = t + apply(self, i) + stored[i](i) + [i].map(self)[0]
+    )
+    return t
+  print("${self(3)}")
+
+  val given = (n: Int32): Fn =>
+    var out: Fn = (x) => x + step
+    range(0, n).for(i =>
+      val inner = given(i)
+      val before = out
+      out = (x) => inner(before(x))
+    )
+    return out
+  print("${given(3)(1)}")
+
+  val shadow = (n: Int32): Int32 =>
+    var t = 0
+    range(0, n).for(i =>
+      val shadow = (x: Int32): Int32 => x + step
+      t = t + shadow(i)
+    )
+    range(0, n).map(shadow => shadow * 2).for(v => t = t + v)
+    return if n == 0 then t else t + shadow(n - 1)
+  print("${shadow(4)}")
+
+  val dflt = (n: Int32, acc: Int32 = step): Int32 =>
+    var t = acc
+    range(0, n).for(i =>
+      t = t + dflt(i) + dflt(i, 1)
+    )
+    return t
+  print("${dflt(4)} ${dflt(3, 100)}")
+
+  val even = (n: Int32): Boolean =>
+    var r = true
+    range(0, n).for(i =>
+      r = !odd(i)
+    )
+    return r
+  val odd = (n: Int32): Boolean =>
+    var r = false
+    range(0, n).for(i =>
+      val e = even
+      r = !e(i)
+    )
+    return r
+  print("${even(4)} ${odd(5)} ${even(step)}")
+
+val count = <T>(xs: T[], depth: Int32): Int32 =>
+  val go = (n: Int32): Int32 =>
+    var t = xs.length()
+    range(0, n).for(i => t = t + go(i))
+    return t
+  return go(depth)
+
+val deep = (step: Int32): Null =>
+  val down = (n: Int32): Int32 =>
+    var t = 0
+    var i = 0
+    while(() =>
+      if i == 1 then return false
+      if n > 0 then
+        t = down(n - 1) + step
+      i = i + 1
+      return true
+    )
+    return t % 1000003
+  print("${down(100000)}")
+
+positions(2)
+positions(5)
+locals(1)
+locals(3)
+values(1)
+values(4)
+print("${count([1, 2], 4)} ${count(["a"], 5)}")
+deep(3)
+"#;
+
+#[test]
+fn test_recursive_local_function_named_in_its_callbacks() {
+    assert_eq!(run(RECURSIVE_CALLBACK_SHAPES), vec![r#"[3, 0, 1, 0, 2, 0, 1, 0]"#, r#"54"#, r#"138"#, r#"96"#, r#"24"#, r#"[3, 0, 1, 0, 2, 0, 1, 0]"#, r#"135"#, r#"235"#, r#"192"#, r#"24"#, r#"430"#, r#"15 [0, 0, 1, 0, 0, 1, 3, 0, 0, 1, 0, 0, 1, 3, 7, 15]"#, r#"31"#, r#"494"#, r#"15 [0, 0, 1, 0, 0, 1, 3, 0, 0, 1, 0, 0, 1, 3, 7, 15]"#, r#"63"#, r#"64"#, r#"9"#, r#"40"#, r#"81 126"#, r#"true false true"#, r#"256"#, r#"33"#, r#"70"#, r#"204 165"#, r#"true false true"#, r#"32 32"#, r#"300000"#]);
+}
+
+#[test]
+fn test_recursive_local_function_callbacks_are_inlined() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { while } from "std/iter"
+
+val solve = (n: Int32): Int32 =>
+  val place = (row: Int32): Int32 =>
+    if row == n then return 1
+    var found = 0
+    var col = 0
+    while(() =>
+      if col == n then return false
+      found = found + place(row + 1)
+      col = col + 1
+      return true
+    )
+    return found
+  return place(0)
+
+print("${solve(3)}")
+"#,
+    );
+    let body = ir_function(&ir, "place");
+    assert!(body.contains("call i32 @place("), "{body}");
+    assert!(!body.contains("lin_cell_alloc") && !body.contains("lin_alloc"), "{body}");
+}
+
+#[test]
+fn test_recursive_local_function_fault_in_a_callback() {
+    let source = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { async, await } from "std/async"
+import { push, length } from "std/array"
+
+val run = (step: Int32): Int32 =>
+  val walk = (n: Int32): Int32 =>
+    var seen: String[] = []
+    var total = 0
+    range(0, 2).for(i =>
+      seen.push("held ${n} ${i}")
+      if n > 0 then
+        total = total + walk(n - 1)
+      else
+        total = seen[step].length()
+    )
+    return total
+  return walk(3)
+
+print("${await(async(() => run(9)))}")
+print("${run(9)}")
+"#;
+    assert!(run_expecting_fault(source).contains("array index 9 out of bounds"));
+}
