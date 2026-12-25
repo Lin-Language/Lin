@@ -77,6 +77,8 @@ pub enum Intrinsic {
     JsonUnhold,
     /// `append(list, item)`: a new list, or `list` extended (`codegen/spread_reuse.rs`).
     ArrayAppend,
+    /// `prepend(list, item)`, with the ownership of `ArrayAppend`.
+    ArrayPrepend,
     /// `concat(a, b)` of two lists, boxed: a new list, or `a` extended.
     ArrayConcat,
     StringConcat,

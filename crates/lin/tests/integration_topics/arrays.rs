@@ -13336,3 +13336,130 @@ fn test_long_literals_in_two_modules() {
     let ran = Command::new(&out).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), r#"[{"id": 699, "ok": true}, {"id": 1699, "ok": true}]"#);
 }
+
+/// `[x, ...xs]` and `prepend` on a list that dies write in front of its elements. Everything here
+/// prints what copying the list would: aliases, parts that read the list, records and boxed
+/// elements, a cut applied before the store, and folds.
+#[test]
+fn test_front_spread_and_prepend_keep_what_others_can_see() {
+    let src = r#"import { print } from "std/io"
+import { range, for, reduce, take, drop } from "std/iter"
+import { length, push, prepend, append, slice } from "std/array"
+
+type R = { "n": Int32 }
+
+var h: Int32[] = []
+range(0, 10).for(i => h = [i, ...h].take(4))
+print("${h}")
+var ws: String[] = []
+range(0, 3).for(i => ws = ["a${i}", "b${i}", ...ws])
+print("${ws}")
+var rs: R[] = []
+range(0, 4).for(i => rs = [{ "n": i }, ...rs])
+val kept = rs
+rs = [{ "n": 9 }, ...rs]
+print("${rs} ${kept}")
+var self: Int32[] = [1, 2, 3]
+self = [self[2], length(self), ...self]
+self = [self.reduce(0, (a, x) => a + x), ...self]
+print("${self}")
+var nested: AnyVal[] = [1, "x"]
+nested = [nested, ...nested]
+nested = nested.prepend(nested)
+print("${nested}")
+var q: Int32[] = [1, 2, 3, 4, 5]
+q = q.drop(2)
+q = [7, ...q]
+q = [8, ...q]
+q = q.prepend(9)
+print("${q}")
+val path = range(0, 4).reduce([], (p: String[], i) => ["n${i}", ...p])
+val path2 = range(0, 4).reduce([], (p: String[], i) => p.prepend("m${i}"))
+print("${path} ${path2}")
+val walk = (p: Int32[], i: Int32): Int32[] =>
+  if i == 0 then return p
+  return walk([i, ...p], i - 1)
+val start: Int32[] = [100]
+print("${walk(start, 3)} ${start}")
+
+val outer = (): Null =>
+  var xs: Int32[] = [1, 2]
+  val see = (): Int32[] => xs
+  val before = xs
+  xs = [0, ...xs]
+  print("${xs} ${before} ${see()}")
+  val again = xs
+  xs = xs.prepend(-1)
+  print("${xs} ${again}")
+  var ys: AnyVal[] = [1, "a"]
+  ys = [null, ...ys]
+  ys = [2.5, ...ys]
+  print("${ys}")
+  var records: R[] = []
+  range(0, 3).for(i => records = prepend(records, { "n": i }))
+  val last = records[0]
+  records = records.prepend(records[0])
+  last["n"] = 9
+  print("${records}")
+outer()
+
+var cut: Int32[] = [1, 2, 3]
+cut = [0, ...cut].take(cut.length())
+print("${cut}")
+cut = [...cut, 9].drop(cut[1])
+print("${cut}")
+cut = [...cut, 5, 6].slice(cut.length() - 1)
+print("${cut}")
+var words: String[] = []
+range(0, 6).for(i => words = [...words, "w${i}"].drop(1).append("x${i}").take(3))
+print("${words}")
+"#;
+    let expected = [
+        "[9, 8, 7, 6]",
+        r#"["a2", "b2", "a1", "b1", "a0", "b0"]"#,
+        r#"[{"n": 9}, {"n": 3}, {"n": 2}, {"n": 1}, {"n": 0}] [{"n": 3}, {"n": 2}, {"n": 1}, {"n": 0}]"#,
+        "[12, 3, 3, 1, 2, 3]",
+        r#"[[[1, "x"], 1, "x"], [1, "x"], 1, "x"]"#,
+        "[9, 8, 7, 3, 4, 5]",
+        r#"["n3", "n2", "n1", "n0"] ["m3", "m2", "m1", "m0"]"#,
+        "[1, 2, 3, 100] [100]",
+        "[0, 1, 2] [1, 2] [0, 1, 2]",
+        "[-1, 0, 1, 2] [0, 1, 2]",
+        r#"[2.5, null, 1, "a"]"#,
+        r#"[{"n": 9}, {"n": 9}, {"n": 1}, {"n": 0}]"#,
+        "[0, 1, 2]",
+        "[1, 2, 9]",
+        "[9, 5, 6]",
+        r#"["w3", "w4", "w5"]"#,
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// A list built at its front, one item at a time, is not copied at each step.
+#[test]
+fn test_front_spread_and_prepend_of_a_dying_list_allocate_no_list() {
+    let src = r#"import { print } from "std/io"
+import { range, for, take } from "std/iter"
+import { length, prepend } from "std/array"
+
+var a: Int32[] = []
+var b: Int32[] = []
+var last: Int32[] = []
+range(0, 2000).for(i =>
+  a = [i, ...a]
+  b = b.prepend(i)
+  last = [i, ...last].take(10))
+print("${a[0]} ${b[0]} ${length(a)} ${length(b)} ${last}")
+"#;
+    let expected = "1999 1999 2000 2000 [1999, 1998, 1997, 1996, 1995, 1994, 1993, 1992, 1991, 1990]";
+    assert_eq!(run(src), vec![expected]);
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(src, "front_spread", &[]) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    assert!(total < 200, "a list per step: {total} allocations");
+    assert!(live < 20, "{live} allocations live");
+}
