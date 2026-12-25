@@ -7004,3 +7004,92 @@ print("${last(3)} ${last(2)}")
         assert_eq!(out, expected);
     }
 }
+
+const INLINED_SEARCHES: &str = r#"import { print } from "std/io"
+import { toString, join } from "std/string"
+import { range, for, map, findMap, tryMap } from "std/iter"
+import { findLast, push, length } from "std/array"
+import { fromJson } from "std/json"
+
+type Leg = { "from": String, "minutes": Int32 }
+type Missing = { "type": "error", "message": String }
+
+val legs: Leg[] = [{ "from": "a", "minutes": 3 }, { "from": "b", "minutes": 5 }, { "from": "c", "minutes": 7 }]
+val names: String[] = ["a", "b", "c"]
+
+val departure = (walk: Leg[]): Int32 | Null =>
+  var walked = 0
+  return walk.findMap(leg =>
+    walked = walked + leg["minutes"]
+    if walked < 8 then return null
+    return walked
+  )
+
+print("${departure(legs)} ${departure([])}")
+
+val label = (n: Int32): String | Int32 =>
+  return range(0, n).map(i => i).findMap((i, at) =>
+    if i < 2 then return null
+    return if at > 2 then "late" else i
+  ) ?? "none"
+
+print("${label(2)} ${label(3)}")
+
+var seen: String[] = []
+val last = legs.findLast((leg, i) =>
+  seen.push("${leg["from"]}${i}")
+  return leg["minutes"] < 6
+)
+print("${if last != null then last["from"] else "none"} ${seen.join(",")}")
+print(toString(names.findLast(n => n == "z")))
+
+var calls = 0
+val doubled = legs.tryMap(leg =>
+  calls = calls + 1
+  return leg["minutes"] * 2
+)
+print("${doubled} ${calls}")
+
+val checked = (limit: Int32): Int32[] | Missing =>
+  var tried = 0
+  val out = legs.tryMap(leg =>
+    tried = tried + 1
+    if leg["minutes"] > limit then return { "type": "error", "message": "${leg["from"]} after ${tried}" }
+    return leg["minutes"]
+  )
+  return out
+
+print("${checked(4)} ${checked(9)}")
+
+val nested = names.findMap(outer =>
+  var tries = 0
+  return names.findMap(inner =>
+    tries = tries + 1
+    return if "${outer}${inner}" == "bc" then "${outer}${inner}${tries}" else null
+  )
+)
+print("${nested}")
+
+val raw: AnyVal = [{ "from": "x", "minutes": 1 }, { "from": "y", "minutes": 2 }]
+val tagged = Leg[].fromJson(raw)
+if tagged is Leg[] then
+  print("${tagged.findMap(l => if l["minutes"] > 1 then l["from"] else null)} ${tagged.findLast(l => true)}")
+"#;
+
+#[test]
+fn test_searches_with_a_lambda_at_the_call_behave_as_the_library_functions() {
+    let expected = vec![
+        "8 null",
+        "none 2",
+        "b a0,b1,c2",
+        "null",
+        "[6, 10, 14] 3",
+        r#"{"type": "error", "message": "b after 2"} [3, 5, 7]"#,
+        "bc3",
+        r#"y {"from": "y", "minutes": 2}"#,
+    ];
+    assert_eq!(run(INLINED_SEARCHES), expected);
+    if let Some(out) = run_asan_case(INLINED_SEARCHES, true, true) {
+        assert_eq!(out, expected);
+    }
+}

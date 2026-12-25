@@ -4509,7 +4509,8 @@ fn spec_drops_callback_param(callee: &str, origin: Option<&str>) -> bool {
     let base = callee.split('$').next().unwrap_or(callee);
     let base = base.rsplit('_').next().unwrap_or(base);
     let redirected = base == "flatMap"
-        || (origin == Some("std/iter") && matches!(base, "find" | "some" | "every" | "zipWith"))
+        || (origin == Some("std/iter") && matches!(base, "find" | "some" | "every" | "zipWith" | "findMap" | "tryMap"))
+        || (origin == Some("std/array") && base == "findLast")
         || (origin == Some("std/array") && matches!(base, "minBy" | "maxBy"));
     !redirected
 }
@@ -4561,6 +4562,7 @@ fn lowerer_inlines_literal_callback(name: &str, origin: Option<&str>) -> bool {
         && matches!(
             name,
             "map" | "filter" | "reduce" | "for" | "while" | "find" | "some" | "every" | "flatMap" | "sort" | "findIndex" | "findLastIndex"
+                | "findMap" | "tryMap" | "findLast"
         )
 }
 
