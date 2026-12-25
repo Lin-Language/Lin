@@ -1,7 +1,10 @@
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
+
 use crate::string::{LinString, lin_string_from_bytes, lin_string_release, string_len};
 
 use crate::map::{LinMap, lin_map_alloc, map_store};
-use crate::array::{lin_array_alloc, LinArray, lin_array_length, lin_array_get_tagged,
+use crate::array::{lin_array_alloc, lin_array_release, LinArray, lin_array_length, lin_array_get_tagged,
                    lin_flat_array_alloc_u8, lin_flat_array_push_u8};
 use crate::tagged::{TaggedVal, TAG_STR, TAG_MAP, TAG_ARRAY, alloc_tagged, lin_unbox_ptr};
 
@@ -150,7 +153,7 @@ pub unsafe extern "C" fn lin_fs_exists(path: *const u8) -> u8 {
         Some(s) => s,
         None => return 0,
     };
-    std::path::Path::new(&path_str).exists() as u8
+    Path::new(&path_str).exists() as u8
 }
 
 /// Check if path is a regular file. Returns u8 bool.
@@ -160,7 +163,7 @@ pub unsafe extern "C" fn lin_fs_is_file(path: *const u8) -> u8 {
         Some(s) => s,
         None => return 0,
     };
-    std::path::Path::new(&path_str).is_file() as u8
+    Path::new(&path_str).is_file() as u8
 }
 
 /// Check if path is a directory. Returns u8 bool.
@@ -170,7 +173,7 @@ pub unsafe extern "C" fn lin_fs_is_dir(path: *const u8) -> u8 {
         Some(s) => s,
         None => return 0,
     };
-    std::path::Path::new(&path_str).is_dir() as u8
+    Path::new(&path_str).is_dir() as u8
 }
 
 /// A `FileStat | Error` success value (PERFORMANCE.md § Runtime-built records): the sealed `FileStat` in the caller's layout,
@@ -253,21 +256,56 @@ pub unsafe extern "C-unwind" fn lin_fs_list_dir(path: *const u8) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),
     };
-    match std::fs::read_dir(&path_str) {
-        Err(e) => make_error_tagged(&e.to_string()),
-        Ok(entries) => {
-            let arr = lin_array_alloc(8);
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                let s = make_string(&name);
-                let mut tv: crate::tagged::TaggedVal = std::mem::zeroed();
-                tv.tag = TAG_STR;
-                tv.payload = s as u64;
-                crate::array::lin_array_push_tagged(arr, &tv as *const crate::tagged::TaggedVal as *const u8);
+    let folder = Path::new(&path_str);
+    let entries = match read_folder(folder) {
+        Ok(entries) => entries,
+        Err(e) => return make_error_tagged(&path_error(folder, e)),
+    };
+    let arr = lin_array_alloc(8);
+    for (name, _) in &entries {
+        match name_in(folder, name) {
+            Ok(name) => push_name(arr, name),
+            Err(e) => {
+                lin_array_release(arr);
+                return make_error_tagged(&e);
             }
-            alloc_tagged(TAG_ARRAY, arr as u64)
         }
     }
+    alloc_tagged(TAG_ARRAY, arr as u64)
+}
+
+/// `error` with the path it happened at.
+fn path_error(path: &Path, error: std::io::Error) -> String {
+    format!("{}: {error}", path.display())
+}
+
+/// The name of an entry of `folder`. One which is not UTF-8 cannot be a `String` that opens it again.
+fn name_in<'a>(folder: &Path, name: &'a OsStr) -> Result<&'a str, String> {
+    name.to_str()
+        .ok_or_else(|| format!("{}: the name {} is not valid UTF-8", folder.display(), name.to_string_lossy()))
+}
+
+/// The entries of `folder`, each with whether it is itself a folder, in the order the system gives
+/// them. The folder is closed on return.
+fn read_folder(folder: &Path) -> std::io::Result<Vec<(OsString, bool)>> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let entry = entry?;
+        match entry.file_type() {
+            Ok(kind) => found.push((entry.file_name(), kind.is_dir())),
+            // Removed since it was listed.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(found)
+}
+
+unsafe fn push_name(arr: *mut LinArray, name: &str) {
+    let mut tv: TaggedVal = std::mem::zeroed();
+    tv.tag = TAG_STR;
+    tv.payload = make_string(name) as u64;
+    crate::array::lin_array_push_tagged(arr, &tv as *const TaggedVal as *const u8);
 }
 
 /// Create a single directory. Returns null on success, TaggedVal*(Object error) on failure.
@@ -383,11 +421,11 @@ fn is_link_to(from: &str, to: &str) -> bool {
 
 /// `path` without trailing separators or `.` components. A path ending in either resolves a link
 /// before it, so what is removed is decided by this one.
-fn without_trailing(path: &std::path::Path) -> std::path::PathBuf {
+fn without_trailing(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-fn remove(path: &std::path::Path, recursive: bool) -> std::io::Result<()> {
+fn remove(path: &Path, recursive: bool) -> std::io::Result<()> {
     let plain = without_trailing(path);
     match std::fs::symlink_metadata(&plain) {
         // A link goes by itself, whatever it names. Windows removes a directory link as a directory.
@@ -398,6 +436,37 @@ fn remove(path: &std::path::Path, recursive: bool) -> std::io::Result<()> {
         // As written, so that `file/` stays an error.
         _ => std::fs::remove_file(path),
     }
+}
+
+/// What to name when removing the tree at `root` has failed, which `remove_dir_all` does not say: the
+/// first folder left which cannot be listed, or entry of one which cannot be changed, else `root`.
+#[cfg(unix)]
+fn blocking(root: &Path) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let changeable = |folder: &Path| {
+        std::ffi::CString::new(folder.as_os_str().as_bytes())
+            // SAFETY: `path` is NUL-terminated.
+            .is_ok_and(|path| unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) } == 0)
+    };
+    if !std::fs::symlink_metadata(root).is_ok_and(|m| m.is_dir()) {
+        return root.to_path_buf();
+    }
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        let Ok(entries) = read_folder(&folder) else { return folder };
+        if let Some((name, _)) = entries.first() {
+            if !changeable(&folder) {
+                return folder.join(name);
+            }
+        }
+        folders.extend(entries.iter().filter(|(_, is_dir)| *is_dir).map(|(name, _)| folder.join(name)));
+    }
+    root.to_path_buf()
+}
+
+#[cfg(not(unix))]
+fn blocking(root: &Path) -> PathBuf {
+    root.to_path_buf()
 }
 
 /// Copy a file from src to dst. Returns null on success, TaggedVal*(Object error) on failure.
@@ -429,10 +498,11 @@ pub unsafe extern "C" fn lin_fs_rm(path: *const u8, recursive: i32) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 path"),
     };
-    let result = remove(std::path::Path::new(&path_str), recursive != 0);
-    match result {
+    let path = Path::new(&path_str);
+    match remove(path, recursive != 0) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) if recursive != 0 => make_error_tagged(&path_error(&blocking(path), e)),
+        Err(e) => make_error_tagged(&path_error(path, e)),
     }
 }
 
@@ -445,38 +515,53 @@ pub unsafe extern "C-unwind" fn lin_fs_list_dir_all(path: *const u8) -> *mut u8 
         None => return make_error_tagged("invalid UTF-8 path"),
     };
     let arr = lin_array_alloc(8);
-    match collect_dir_recursive(&path_str, "", arr) {
-        Ok(_) => alloc_tagged(TAG_ARRAY, arr as u64),
+    match walk_tree(Path::new(&path_str), read_folder, |name| push_name(arr, name)) {
+        Ok(()) => alloc_tagged(TAG_ARRAY, arr as u64),
         Err(e) => {
-            // arr will leak but this is an error path
+            lin_array_release(arr);
             make_error_tagged(&e)
         }
     }
 }
 
-unsafe fn collect_dir_recursive(base: &str, prefix: &str, arr: *mut LinArray) -> Result<(), String> {
-    let read_path = if prefix.is_empty() {
-        base.to_string()
-    } else {
-        format!("{}/{}", base, prefix)
-    };
-    let entries = std::fs::read_dir(&read_path)
-        .map_err(|e| e.to_string())?;
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let rel = if prefix.is_empty() {
-            name.clone()
-        } else {
-            format!("{}/{}", prefix, name)
+/// Give `found` every path below `root`, relative to it, each folder before what it holds. One folder
+/// is open at a time, and depth costs no stack.
+fn walk_tree(
+    root: &Path,
+    read: impl Fn(&Path) -> std::io::Result<Vec<(OsString, bool)>>,
+    mut found: impl FnMut(&str),
+) -> Result<(), String> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    let mut path = String::new();
+    // The folders being listed, outermost first: how much of `path` names each, and what is left of it.
+    let mut open = vec![(0, read(root).map_err(|e| path_error(root, e))?.into_iter())];
+    while let Some((folder, entries)) = open.last_mut() {
+        path.truncate(*folder);
+        let Some((name, is_dir)) = entries.next() else {
+            open.pop();
+            continue;
         };
-        let s = make_string(&rel);
-        let mut tv: TaggedVal = std::mem::zeroed();
-        tv.tag = TAG_STR;
-        tv.payload = s as u64;
-        crate::array::lin_array_push_tagged(arr, &tv as *const TaggedVal as *const u8);
-        let ft = entry.file_type().map_err(|e| e.to_string())?;
-        if ft.is_dir() {
-            collect_dir_recursive(base, &rel, arr)?;
+        let name = match name.to_str() {
+            Some(name) => name,
+            None => return name_in(&root.join(&path), &name).map(drop),
+        };
+        if !path.is_empty() {
+            path.push('/');
+        }
+        path.push_str(name);
+        if !is_dir {
+            found(&path);
+            continue;
+        }
+        let below = root.join(&path);
+        match read(&below) {
+            Ok(children) => {
+                found(&path);
+                open.push((path.len(), children.into_iter()));
+            }
+            // Gone since it was listed, so it is not part of the listing.
+            Err(e) if matches!(e.kind(), NotFound | NotADirectory) => {}
+            Err(e) => return Err(path_error(&below, e)),
         }
     }
     Ok(())
@@ -626,6 +711,9 @@ pub unsafe extern "C" fn lin_fs_temp_file(prefix: *const u8, suffix: *const u8) 
     if [&prefix_str, &suffix_str].iter().any(|part| part.chars().any(std::path::is_separator)) {
         return make_error_tagged("a temp file prefix or suffix cannot contain a path separator");
     }
+    if let Some(error) = unnameable_temp_folder() {
+        return error;
+    }
     let mut builder = tempfile::Builder::new();
     builder.prefix(&prefix_str).suffix(&suffix_str);
     let named = match builder.tempfile() {
@@ -647,6 +735,9 @@ pub unsafe extern "C" fn lin_fs_temp_file(prefix: *const u8, suffix: *const u8) 
 /// side owns the lifecycle (caller deletes with `rm(dir, { recursive: true })`).
 #[no_mangle]
 pub unsafe extern "C" fn lin_fs_temp_dir() -> *mut u8 {
+    if let Some(error) = unnameable_temp_folder() {
+        return error;
+    }
     let dir = match tempfile::TempDir::new() {
         Ok(d) => d,
         Err(e) => return make_error_tagged(&e.to_string()),
@@ -708,6 +799,22 @@ pub unsafe extern "C" fn lin_fs_symlink(target: *const u8, link_path: *const u8)
     }
 }
 
+/// `found` as a tagged `String`, or an `Error` naming `from` if it is not UTF-8.
+unsafe fn path_string(from: &str, what: &str, found: &Path) -> *mut u8 {
+    match found.to_str() {
+        Some(found) => alloc_tagged(TAG_STR, make_string(found) as u64),
+        None => make_error_tagged(&format!("{from}: {what} {} is not valid UTF-8", found.display())),
+    }
+}
+
+/// The `Error` for a temp folder whose own name is not UTF-8, so that nothing is made in it.
+unsafe fn unnameable_temp_folder() -> Option<*mut u8> {
+    let folder = std::env::temp_dir();
+    folder.to_str().is_none().then(|| {
+        make_error_tagged(&format!("the temp folder {} is not valid UTF-8", folder.display()))
+    })
+}
+
 /// Read the target string stored in the symbolic link at `path` (verbatim, not resolved).
 /// Returns a TaggedVal*(Str), or Error if `path` is not a symlink or does not exist.
 #[no_mangle]
@@ -717,10 +824,7 @@ pub unsafe extern "C" fn lin_fs_readlink(path: *const u8) -> *mut u8 {
         None => return make_error_tagged("invalid UTF-8 path"),
     };
     match std::fs::read_link(&path_str) {
-        Ok(target) => {
-            let s = make_string(&target.to_string_lossy());
-            alloc_tagged(TAG_STR, s as u64)
-        }
+        Ok(target) => path_string(&path_str, "the link target", &target),
         Err(e) => make_error_tagged(&e.to_string()),
     }
 }
@@ -773,11 +877,41 @@ pub unsafe extern "C" fn lin_fs_realpath(path: *const u8) -> *mut u8 {
         None => return make_error_tagged("invalid UTF-8 path"),
     };
     match std::fs::canonicalize(&path_str) {
-        Ok(canon) => {
-            let s = make_string(&canon.to_string_lossy());
-            alloc_tagged(TAG_STR, s as u64)
-        }
+        Ok(canon) => path_string(&path_str, "the resolved path", &canon),
         Err(e) => make_error_tagged(&e.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod walk_tests {
+    use super::walk_tree;
+    use std::io::{Error, ErrorKind};
+    use std::path::Path;
+
+    fn walked(gone: ErrorKind) -> (Result<(), String>, Vec<String>) {
+        let mut found = Vec::new();
+        let read = |folder: &Path| match folder.to_str().unwrap() {
+            "r" => Ok(vec![("a".into(), true), ("lost".into(), true), ("z".into(), false)]),
+            "r/a" => Ok(vec![("f".into(), false)]),
+            _ => Err(Error::from(gone)),
+        };
+        let result = walk_tree(Path::new("r"), read, |path| found.push(path.to_string()));
+        (result, found)
+    }
+
+    #[test]
+    fn a_folder_gone_before_it_is_read_is_left_out() {
+        for gone in [ErrorKind::NotFound, ErrorKind::NotADirectory] {
+            let (result, found) = walked(gone);
+            assert_eq!(result, Ok(()));
+            assert_eq!(found, ["a", "a/f", "z"]);
+        }
+    }
+
+    #[test]
+    fn a_folder_which_cannot_be_read_is_named() {
+        let (result, _) = walked(ErrorKind::PermissionDenied);
+        assert!(result.unwrap_err().starts_with("r/lost: "));
     }
 }
 

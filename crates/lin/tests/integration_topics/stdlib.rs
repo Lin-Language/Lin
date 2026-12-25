@@ -6063,3 +6063,87 @@ show(glob("{d}/l1/*.lin"))
     );
     assert_eq!(out.trim_end(), format!("{d}/x.lin\n{d}/l1/x.lin"));
 }
+
+#[cfg(unix)]
+fn set_mode(path: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+const SHOW_PATHS: &str = r#"import { print } from "std/io"
+import { ls, rm, readlink, realpath } from "std/fs"
+import { join } from "std/string"
+import { length } from "std/array"
+val show = (found: String[] | Error) =>
+  if found is Error then print(found["message"]) else print("${found.length()}")
+val done = (r: Null | Error) =>
+  if r is Error then print(r["message"]) else print("ok")
+val one = (found: String | Error) =>
+  if found is Error then print(found["message"]) else print(found)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn test_ls_and_rm_name_the_folder_which_cannot_be_read() {
+    let (_dir, root) = fs_sandbox();
+    std::fs::create_dir_all(format!("{root}/t/a/locked/below")).unwrap();
+    set_mode(&format!("{root}/t/a/locked"), 0);
+    let out = run(&format!(
+        r#"{SHOW_PATHS}
+show(ls("{root}/t", {{ "recursive": true }}))
+show(ls("{root}/t/a/locked", {{}}))
+done(rm("{root}/t", {{ "recursive": true }}))
+done(rm("{root}/absent", {{}}))
+"#
+    ));
+    set_mode(&format!("{root}/t/a/locked"), 0o755);
+    let locked = format!("{root}/t/a/locked: Permission denied");
+    for line in &out[..3] {
+        assert!(line.starts_with(&locked), "{out:?}");
+    }
+    assert!(out[3].starts_with(&format!("{root}/absent: ")), "{out:?}");
+}
+
+/// Deeper than the number of files the process may have open.
+#[cfg(unix)]
+#[test]
+fn test_ls_lists_a_tree_deeper_than_the_open_file_limit() {
+    let (_dir, root) = fs_sandbox();
+    std::fs::create_dir_all(format!("{root}/deep{}", "/a".repeat(300))).unwrap();
+    let bin = compiled_ok(
+        lin_cmd(),
+        &format!("{SHOW_PATHS}\nshow(ls(\"{root}/deep\", {{ \"recursive\": true }}))\n"),
+    );
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$0\""])
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "300");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_name_which_is_not_utf8_is_an_error_not_altered() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_dir, root) = fs_sandbox();
+    let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
+    std::fs::create_dir_all(format!("{root}/t/sub")).unwrap();
+    std::fs::write(std::path::Path::new(&format!("{root}/t/sub")).join(bad), "").unwrap();
+    std::os::unix::fs::symlink(bad, format!("{root}/link")).unwrap();
+    std::os::unix::fs::symlink(std::path::Path::new("t/sub").join(bad), format!("{root}/to_bad")).unwrap();
+    let out = run(&format!(
+        r#"{SHOW_PATHS}
+show(ls("{root}/t/sub", {{}}))
+show(ls("{root}/t", {{ "recursive": true }}))
+one(readlink("{root}/link"))
+one(realpath("{root}/to_bad"))
+"#
+    ));
+    let named = format!("{root}/t/sub: the name bad\u{fffd} is not valid UTF-8");
+    assert_eq!(out[0], named);
+    assert_eq!(out[1], named);
+    assert!(out[2].ends_with("the link target bad\u{fffd} is not valid UTF-8"), "{out:?}");
+    assert!(out[3].ends_with("/t/sub/bad\u{fffd} is not valid UTF-8"), "{out:?}");
+}

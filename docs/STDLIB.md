@@ -3679,7 +3679,7 @@ isFile("missing")    // false
 val ls: (path: String, opts: AnyVal) -> String[] | Error
 ```
 
-Returns an array of entry names in the directory at `path`. Pass `{ "recursive": true }` to walk subdirectories recursively (returns relative paths). Returns an `Error` if `path` does not exist or is not a directory.
+Returns an array of entry names in the directory at `path`. Pass `{ "recursive": true }` to walk subdirectories recursively (returns relative paths, each folder before what it holds). Returns an `Error` naming the path if it does not exist or is not a directory, if a folder cannot be read, or if a name is not valid UTF-8 (it could not be opened again as a `String`). A folder removed while the tree is being walked is left out.
 
 ```txt
 val entries = ls("src", {})
