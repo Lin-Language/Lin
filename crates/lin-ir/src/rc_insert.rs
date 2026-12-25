@@ -1268,7 +1268,7 @@ fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes, pl
                         Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && plans.is_alias_coerce(func, dst, *src, from_ty, to_ty) => wanted = *src,
                         // (boxing a string, list or map takes no reference to it)
                         Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && borrowing_box(from_ty) && matches!(plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Box)) => wanted = *src,
-                        Instruction::FieldGet { dst, .. } => return (*dst == wanted).then_some(*t),
+                        Instruction::FieldGet { dst, object, .. } => return (*dst == wanted && on_every_path(func, plans, *object, block.id)).then_some(*t),
                         _ => return None,
                     }
                 }
@@ -1281,6 +1281,33 @@ fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes, pl
         }
     }
     out
+}
+
+/// Whether the value `t` renames is defined on every path to `join`: a view of its field there
+/// keeps it live into `join`, so a record converted inside one arm cannot be its owner.
+fn on_every_path(func: &LinFunction, plans: &Plans, t: Temp, join: BlockId) -> bool {
+    let def = func.blocks.iter().find_map(|b| b.instructions.iter().find(|i| crate::liveness::instr_use_def(i).1.contains(&t)).map(|i| (b.id, i)));
+    let Some((at, i)) = def else { return true };
+    match i {
+        Instruction::Copy { src, .. } | Instruction::Bind { src, .. } => return on_every_path(func, plans, *src, join),
+        Instruction::Coerce { dst, src, from_ty, to_ty }
+            if plans.is_alias_coerce(func, dst, *src, from_ty, to_ty) || (matches!(plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Unbox)) && borrowing_box(to_ty)) =>
+        {
+            return on_every_path(func, plans, *src, join)
+        }
+        _ => {}
+    }
+    let (mut seen, mut work) = (HashSet::new(), vec![func.blocks[0].id]);
+    while let Some(id) = work.pop() {
+        if id == at || !seen.insert(id) {
+            continue;
+        }
+        if id == join {
+            return false;
+        }
+        work.extend(func.block(id).into_iter().flat_map(|b| successors(&b.terminator)));
+    }
+    true
 }
 
 fn boxed_null(func: &LinFunction, t: Temp) -> bool {

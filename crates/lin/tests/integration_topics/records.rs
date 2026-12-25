@@ -17602,3 +17602,39 @@ print(last)
         assert_eq!(out, expected);
     }
 }
+
+/// A field read of a record converted inside one arm is not a view of it past the join.
+#[test]
+fn test_field_of_a_record_converted_in_one_arm_outlives_it() {
+    let src = r#"import { print } from "std/io"
+
+type P = { "k": String }
+type U = P | Int32
+
+val f = (x: U): Null =>
+  val seen = if x is P then x["k"] else "not P"
+  print(seen == "a")
+  print("${seen}")
+
+val g = (): Null =>
+  val v: P = { "k": "a" }
+  val xs: U[] = [v, 1]
+  val u = xs[0]
+  v["k"] = "zz"
+  val seen = if u is P then u["k"] else "not P"
+  print("got ${seen}")
+  val w = xs[1]
+  val other = if w is P then w["k"] else "not P"
+  print(other == "not P")
+
+val u: U = { "k": "a" }
+f(u)
+f(2)
+g()
+"#;
+    let want = vec!["true", "a", "false", "not P", "got zz", "true"];
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(got) = run_asan_case(src, true, true) {
+        assert_eq!(got, want);
+    }
+}
