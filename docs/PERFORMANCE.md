@@ -452,6 +452,7 @@ dominate the function's exits (a loop or branch body) is never freed by its crea
 | Technique | Where | Introduced | Effect |
 |---|---|---|---|
 | **mimalloc** is the default allocator; ≤ 8-byte-aligned layouts call `mi_malloc`/`mi_zalloc` directly | `lin-runtime` | `8baa04ca`, #361 | RAPTOR LOAD −42% |
+| **`filter` reserves for a large source**: from 262,144 elements the result is given room for the whole source and, if less than half was used, shrunk after the loop, so keeping most never copies a doubling buffer. Not for a counted `range`, which takes no memory to begin with; a refused allocation leaves the result to grow | `lin-ir` `combinator.rs`, `lin-runtime` | | Peak, 1M `Int32` kept: 24 to 14 MB and 9% less CPU; 400k Strings 45 to 31 MB, 12% less. Keeping little costs about the same instructions |
 | **LLVM-visible raw allocator.** Records and sum nodes are allocated by `lin_obj_alloc` (an LLVM allocation family) with the header written inline, so LLVM forwards the count store and deletes dead constructions | codegen, runtime `sealed.rs` | #734 | binarytrees −17.5% Ir |
 | **No zeroing.** Construction writes every byte itself; map slot tables and slice storage are not zeroed; runtime-built blocks use `alloc_zeroed` | codegen, runtime | #734, `2da467fb`, `73dcc5ca`, #364 | |
 | **Closure and environment in one block** | codegen `call.rs` | `fd9a96c9` | |
