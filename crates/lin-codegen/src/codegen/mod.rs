@@ -1667,7 +1667,12 @@ impl<'ctx> Codegen<'ctx> {
             };
             // PERF: mark small leaf user helpers `alwaysinline` so the O2 inliner cannot veto them
             // (sound only for leaves — see `maybe_mark_alwaysinline`).
-            self.maybe_mark_alwaysinline(func, llvm_fn);
+            // Inlined, the parts of a long literal would be one long function again.
+            if name.contains(lin_ir::split_literals::PART_PREFIX) {
+                self.add_fn_attrs(llvm_fn, &["noinline", "optnone"]);
+            } else {
+                self.maybe_mark_alwaysinline(func, llvm_fn);
+            }
             if self.unroll_hint.contains(&func.id)
                 || self.unrolled.contains(&func.id)
                 || self.range_loops.inline.contains(&func.id)

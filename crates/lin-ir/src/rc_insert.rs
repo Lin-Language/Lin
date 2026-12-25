@@ -1548,24 +1548,24 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
         if def_count.get(&dst) != Some(&1) || !is_union(func, dst) || !is_rc(func, src) {
             continue;
         }
-            for &i in sites.instructions(dst) {
-                if matches!(i, Instruction::Phi { .. }) {
-                    continue;
-                }
-                if let Some((_, Use::Unknown(why))) = uses_of(func, i, &cx0).iter().find(|(t, u)| *t == dst && matches!(u, Use::Unknown(_))) {
-                    if why_on() {
-                        let d = format!("{i:?}");
-                        let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
-                        let extra = match i {
-                            Instruction::Call { callee: CallTarget::Named(n), .. } => format!(" {n}"),
-                            Instruction::CallIntrinsic { intrinsic, .. } => format!(" {intrinsic:?}"),
-                            _ => String::new(),
-                        };
-                        eprintln!("[rc-why] alias-box blocked by {why} :: {head}{extra} in {}", func.name.as_deref().unwrap_or("?"));
-                    }
-                    continue 'ubox;
-                }
+        for &i in sites.instructions(dst) {
+            if matches!(i, Instruction::Phi { .. }) {
+                continue;
             }
+            if let Some((_, Use::Unknown(why))) = uses_of(func, i, &cx0).iter().find(|(t, u)| *t == dst && matches!(u, Use::Unknown(_))) {
+                if why_on() {
+                    let d = format!("{i:?}");
+                    let head: String = d.chars().take_while(|c| c.is_alphanumeric()).collect();
+                    let extra = match i {
+                        Instruction::Call { callee: CallTarget::Named(n), .. } => format!(" {n}"),
+                        Instruction::CallIntrinsic { intrinsic, .. } => format!(" {intrinsic:?}"),
+                        _ => String::new(),
+                    };
+                    eprintln!("[rc-why] alias-box blocked by {why} :: {head}{extra} in {}", func.name.as_deref().unwrap_or("?"));
+                }
+                continue 'ubox;
+            }
+        }
         for t in sites.terminators(dst) {
             if matches!(t, Terminator::CondJump { .. } | Terminator::Switch { .. }) {
                 continue 'ubox;
@@ -1580,28 +1580,28 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
         if def_count.get(&dst) != Some(&1) {
             continue;
         }
-            for &i in sites.instructions(dst) {
-                let ok = match i {
-                    // a call to a Lin function (never a runtime symbol, whose result may alias its
-                    // argument) that is not a partial application; the callee only borrows the box
-                    Instruction::Call { callee, ret_ty, args, .. } => {
-                        !matches!(ret_ty, Type::Function { .. })
-                            && match callee {
-                                CallTarget::Direct(_) => true,
-                                CallTarget::Named(n) => !n.starts_with("lin_"),
-                                CallTarget::Indirect(_) => false,
-                            }
-                            && args.contains(&dst)
-                    }
-                    Instruction::Binary { .. } => true,
-                    Instruction::FreeBoxShell { val } => *val == dst,
-                    Instruction::FreeBoxShellIfDistinct { val, other } => *val == dst && *other != dst,
-                    _ => false,
-                };
-                if !ok {
-                    continue 'cand;
+        for &i in sites.instructions(dst) {
+            let ok = match i {
+                // a call to a Lin function (never a runtime symbol, whose result may alias its
+                // argument) that is not a partial application; the callee only borrows the box
+                Instruction::Call { callee, ret_ty, args, .. } => {
+                    !matches!(ret_ty, Type::Function { .. })
+                        && match callee {
+                            CallTarget::Direct(_) => true,
+                            CallTarget::Named(n) => !n.starts_with("lin_"),
+                            CallTarget::Indirect(_) => false,
+                        }
+                        && args.contains(&dst)
                 }
+                Instruction::Binary { .. } => true,
+                Instruction::FreeBoxShell { val } => *val == dst,
+                Instruction::FreeBoxShellIfDistinct { val, other } => *val == dst && *other != dst,
+                _ => false,
+            };
+            if !ok {
+                continue 'cand;
             }
+        }
         if !sites.terminators(dst).is_empty() {
             continue 'cand;
         }
@@ -1631,48 +1631,48 @@ pub(crate) fn build_cx<'a>(func: &LinFunction, arity: &'a Env, writes: &crate::r
             if def_count.get(&dst) != Some(&1) {
                 continue 'read;
             }
-                for &i in sites.instructions(dst) {
-                    let ok = match i {
-                        Instruction::Copy { dst: d, .. } | Instruction::Bind { dst: d, .. } => group.contains(d),
-                        Instruction::CloneBox { src, .. } => *src == dst,
-                        Instruction::Retain { val, .. } | Instruction::Release { val, .. } => *val == dst,
-                        Instruction::Binary { .. } | Instruction::IsType { .. } | Instruction::SumTagEq { .. } | Instruction::HasPattern { .. } | Instruction::MatchesSchema { .. } => true,
-                        // An unbox hands back either a copy of a scalar, or a managed value the pass models (an
-                        // owned +1, or its own pin of the payload). A bare `Unbox` of a managed payload, or a
-                        // conversion the table cannot model, is an alias the lowerer frees on its own schedule: the
-                        // container could then be released before the alias's last use.
-                        Instruction::Unbox { result_ty, .. } => is_value_ty(result_ty),
-                        Instruction::Coerce { src, from_ty, to_ty, .. } => {
-                            matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox))
-                                && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()))
-                        }
-                        Instruction::MakeArray { spreads, .. } => spreads.is_empty(),
-                        Instruction::IndexSet { value, key, object, .. } => *value == dst && *key != dst && *object != dst,
-                        Instruction::Call { callee, ret_ty, args, .. } => {
-                            !matches!(ret_ty, Type::Function { .. })
-                                && match callee {
-                                    CallTarget::Direct(_) => true,
-                                    CallTarget::Named(n) => !n.starts_with("lin_"),
-                                    CallTarget::Indirect(_) => false,
-                                }
-                                && args.contains(&dst)
-                        }
-                        Instruction::CallIntrinsic { intrinsic, args, ret_ty, .. } => {
-                            intrinsic_conventions(intrinsic).is_some_and(|c| {
-                                // a borrowed result that is not a value the pass manages may alias the argument
-                                (managed_ty(ret_ty) || is_value_ty(ret_ty) || c.ret == Convention::Own)
-                                    && args.iter().enumerate().all(|(k, a)| *a != dst || c.params.get(k).copied().or(c.vararg) == Some(Convention::Borrow))
-                            })
-                        }
-                        _ => false,
-                    };
-                    if !ok {
-                        continue 'read;
+            for &i in sites.instructions(dst) {
+                let ok = match i {
+                    Instruction::Copy { dst: d, .. } | Instruction::Bind { dst: d, .. } => group.contains(d),
+                    Instruction::CloneBox { src, .. } => *src == dst,
+                    Instruction::Retain { val, .. } | Instruction::Release { val, .. } => *val == dst,
+                    Instruction::Binary { .. } | Instruction::IsType { .. } | Instruction::SumTagEq { .. } | Instruction::HasPattern { .. } | Instruction::MatchesSchema { .. } => true,
+                    // An unbox hands back either a copy of a scalar, or a managed value the pass models (an
+                    // owned +1, or its own pin of the payload). A bare `Unbox` of a managed payload, or a
+                    // conversion the table cannot model, is an alias the lowerer frees on its own schedule: the
+                    // container could then be released before the alias's last use.
+                    Instruction::Unbox { result_ty, .. } => is_value_ty(result_ty),
+                    Instruction::Coerce { src, from_ty, to_ty, .. } => {
+                        matches!(conv::plan(from_ty, to_ty), Some(conv::ConvKind::Unbox))
+                            && (is_value_ty(to_ty) || (managed_ty(to_ty) && conv_def(&cx0, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()))
                     }
-                }
-                if !sites.terminators(dst).is_empty() {
+                    Instruction::MakeArray { spreads, .. } => spreads.is_empty(),
+                    Instruction::IndexSet { value, key, object, .. } => *value == dst && *key != dst && *object != dst,
+                    Instruction::Call { callee, ret_ty, args, .. } => {
+                        !matches!(ret_ty, Type::Function { .. })
+                            && match callee {
+                                CallTarget::Direct(_) => true,
+                                CallTarget::Named(n) => !n.starts_with("lin_"),
+                                CallTarget::Indirect(_) => false,
+                            }
+                            && args.contains(&dst)
+                    }
+                    Instruction::CallIntrinsic { intrinsic, args, ret_ty, .. } => {
+                        intrinsic_conventions(intrinsic).is_some_and(|c| {
+                            // a borrowed result that is not a value the pass manages may alias the argument
+                            (managed_ty(ret_ty) || is_value_ty(ret_ty) || c.ret == Convention::Own)
+                                && args.iter().enumerate().all(|(k, a)| *a != dst || c.params.get(k).copied().or(c.vararg) == Some(Convention::Borrow))
+                        })
+                    }
+                    _ => false,
+                };
+                if !ok {
                     continue 'read;
                 }
+            }
+            if !sites.terminators(dst).is_empty() {
+                continue 'read;
+            }
             // a phi operand
             let phi_use = func.blocks.iter().flat_map(|b| b.instructions.iter()).any(|i| matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| *t == dst)));
             if phi_use {

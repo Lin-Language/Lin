@@ -13214,3 +13214,125 @@ f()
     );
     assert_eq!(run(&source).join("|"), "[[1, 2], [1, 2], [0, 3]]|[[1, 2], [1, 2], [0, 3]]");
 }
+
+#[test]
+fn test_long_literals_of_records_are_built_in_parts_and_stay_fresh() {
+    let records = literal_of(700, |i| format!("{{ \"id\": {i}, \"tags\": [\"t{i}\"] }}"));
+    let source = format!(
+        r#"{STATIC_LIST_HEAD}val f = (n: Int32): Null =>
+  val rows = {records}
+  rows[0]["id"] = n
+  rows[699]["tags"].push("more")
+  rows.push(rows[1])
+  rows[1]["id"] = -n
+  print(toString([rows[0], rows[699], rows[700]]))
+  print(toString(rows.length()))
+f(7)
+f(8)
+"#
+    );
+    assert!(build_ir(&source).contains("__literal_part"), "not split");
+    assert_eq!(
+        run(&source),
+        vec![
+            r#"[{"id": 7, "tags": ["t0"]}, {"id": 699, "tags": ["t699", "more"]}, {"id": -7, "tags": ["t1"]}]"#,
+            "701",
+            r#"[{"id": 8, "tags": ["t0"]}, {"id": 699, "tags": ["t699", "more"]}, {"id": -8, "tags": ["t1"]}]"#,
+            "701",
+        ]
+    );
+}
+
+#[test]
+fn test_values_computed_inside_a_long_literal_run_once_in_order() {
+    let rows = literal_of(600, |i| {
+        if i % 100 == 0 {
+            format!("[tick({i}), {i}, if seen.length() > 3 then \"late\" else \"early\"]")
+        } else {
+            format!("[{i}, {i}, \"c{i}\"]")
+        }
+    });
+    let source = format!(
+        r#"{STATIC_LIST_HEAD}val seen: Int32[] = []
+val tick = (i: Int32): Int32 =>
+  seen.push(i)
+  return seen.length()
+val rows = {rows}
+print(toString(seen))
+print(toString([rows[0], rows[1], rows[500], rows[599]]))
+print(toString(rows.length()))
+"#
+    );
+    assert!(build_ir(&source).contains("__literal_part"), "not split");
+    assert_eq!(
+        run(&source),
+        vec![
+            "[0, 100, 200, 300, 400, 500]",
+            r#"[[1, 0, "early"], [1, 1, "c1"], [6, 500, "late"], [599, 599, "c599"]]"#,
+            "600",
+        ]
+    );
+}
+
+#[test]
+fn test_long_literals_of_mixed_map_and_union_values_keep_their_form() {
+    let mixed = literal_of(800, |i| format!("[\"a{i}\", {i}, null]"));
+    let maps = literal_of(600, |i| format!("{{ \"id\": {i}, \"by\": {{ \"k{i}\": {i}, \"z\": 1 }} }}"));
+    let shapes = literal_of(700, |i| {
+        if i % 2 == 1 {
+            format!("{{ \"kind\": \"c\", \"r\": {i} }}")
+        } else {
+            format!("{{ \"kind\": \"s\", \"side\": {i}, \"tag\": \"t{i}\" }}")
+        }
+    });
+    let wide = literal_of(2500, |i| i.to_string());
+    let source = format!(
+        r#"{STATIC_LIST_HEAD}type Shape = {{ "kind": "c", "r": Int32 }} | {{ "kind": "s", "side": Int32, "tag": String }}
+type Row = {{ "id": Int32, "by": {{ String: Int32 }} }}
+val mixed = {mixed}
+val maps: Row[] = {maps}
+val shapes: Shape[] = {shapes}
+val nested = [[1], {wide}, [2], {wide}]
+val loose: AnyVal = [nested, [true, false]]
+val pick = (s: Shape): Int32 => match s
+  is {{ "kind": "c" }} => s["r"] ?? -1
+  else => s["side"] ?? -1
+maps[5]["by"]["new"] = 2
+mixed[799].push(1)
+print(toString([mixed[0], mixed[799]]))
+print(toString([maps[5], maps[599]]))
+print(toString([pick(shapes[1]), pick(shapes[698])]))
+print(toString(shapes[699]))
+print(toString([nested[0], nested[2], [nested[1][2499], nested[3].length()]]))
+"#
+    );
+    assert!(build_ir(&source).contains("__literal_part"), "not split");
+    assert_eq!(
+        run(&source),
+        vec![
+            r#"[["a0", 0, null], ["a799", 799, null, 1]]"#,
+            r#"[{"id": 5, "by": {"k5": 5, "z": 1, "new": 2}}, {"id": 599, "by": {"k599": 599, "z": 1}}]"#,
+            "[1, 698]",
+            r#"{"kind": "c", "r": 699}"#,
+            "[[1], [2], [2499, 2500]]",
+        ]
+    );
+}
+
+#[test]
+fn test_long_literals_in_two_modules() {
+    let rows = |from: usize| literal_of(700, |i| format!("{{ \"id\": {}, \"ok\": true }}", i + from));
+    let dir = scratch("long_literal_modules");
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("other.lin"), format!("export val table = {}\n", rows(1000))).unwrap();
+    let main = format!(
+        "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\nimport {{ table }} from \"other\"\nval rows = {}\nprint(toString([rows[699], table[699]]))\n",
+        rows(0)
+    );
+    std::fs::write(dir.join("main.lin"), main).unwrap();
+    let out = dir.join("main");
+    let build = lin_cmd().arg("build").arg(dir.join("main.lin")).arg("-o").arg(&out).output().unwrap();
+    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    let ran = Command::new(&out).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), r#"[{"id": 699, "ok": true}, {"id": 1699, "ok": true}]"#);
+}
