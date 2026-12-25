@@ -70,6 +70,12 @@ impl Owned {
     }
 }
 
+impl std::borrow::Borrow<TaggedVal> for Owned {
+    fn borrow(&self) -> &TaggedVal {
+        &self.0
+    }
+}
+
 impl Drop for Owned {
     fn drop(&mut self) {
         unsafe { release_tagged_payload_pub(&self.0) }
@@ -293,17 +299,17 @@ impl Value<'_> {
                 Ok(out)
             }
             Shape::NumberList(elem) => {
-                let out = Owned::new(TAG_ARRAY, crate::array::lin_array_alloc(4) as u64);
+                let tag = l.extra as u8;
+                let out = Owned::new(TAG_ARRAY, crate::array::number_list_alloc(tag) as u64);
                 let arr = out.0.payload as *mut LinArray;
                 while let Some(value) = seq.next_element_seed(parser.value(elem, std::ptr::null(), self.in_map))? {
                     // A float in an integer list is `fromJson`'s to convert.
-                    if matches!(value.0.tag, TAG_FLOAT64) && !matches!(l.extra as u8, TAG_FLOAT32 | TAG_FLOAT64) {
-                        return Err(A::Error::custom("a float in an integer list"));
+                    if !crate::array::number_list_push(arr, value.0.tag, value.0.payload) {
+                        return Err(A::Error::custom("not a number of this list"));
                     }
-                    crate::array::lin_push_dyn(arr, value.ptr());
                 }
-                let flat = crate::array::lin_array_as_flat(arr, l.extra as u8);
-                Ok(Owned::new(TAG_ARRAY, flat as u64))
+                crate::array::number_list_fit(arr);
+                Ok(out)
             }
             Shape::List(elem) => {
                 let element = layout_children(self.layout)[0].layout;
@@ -388,12 +394,38 @@ impl<'de> Visitor<'de> for Value<'_> {
 struct Shared<'p>(Value<'p>);
 
 impl Shared<'_> {
+    /// Whether the scalar `value` is already what `fromJson` returns for this node: its kind, and in
+    /// range. Such a value needs no decode.
+    fn is_exact(&self, value: &Owned) -> bool {
+        let Value { parser, node, layout, in_map, .. } = self.0;
+        if !layout.is_null() {
+            return false;
+        }
+        let desc = &parser.desc;
+        unsafe {
+            match (desc.u8_at(node), value.0.tag) {
+                (KIND_BOOL, TAG_BOOL) | (KIND_STRING, TAG_STR) => true,
+                // Under a map a narrower float is converted.
+                (KIND_FLOAT, TAG_FLOAT64) => !in_map || desc.u8_at(node + 1) == 8,
+                (KIND_INT, TAG_INT32 | TAG_INT64) => {
+                    // A literal type (marked in the sign byte) is `fromJson`'s to check.
+                    let signed = desc.u8_at(node + 2);
+                    signed < 2 && fits(value.0.payload as i64, desc.u8_at(node + 1), signed != 0)
+                }
+                _ => false,
+            }
+        }
+    }
+
     fn tree_of_map<'de, A: MapAccess<'de>>(self, map: A) -> Result<Owned, A::Error> {
         let value = Dynamic.visit_map(map)?;
         unsafe { self.0.tree(value) }
     }
 
     fn scalar<E: serde::de::Error>(self, value: Owned) -> Result<Owned, E> {
+        if self.is_exact(&value) {
+            return Ok(value);
+        }
         unsafe { self.0.parser.finish(value, self.0.node, self.0.layout, self.0.in_map) }
     }
 }
@@ -471,6 +503,16 @@ impl<'de> Visitor<'de> for Shared<'_> {
     }
 }
 
+/// Whether an integer target of `width` bytes holds `v`.
+fn fits(v: i64, width: u8, signed: bool) -> bool {
+    let spare = 64 - 8 * width as u32;
+    match (signed, spare) {
+        (true, _) => (v << spare) >> spare == v,
+        (false, 0) => v >= 0,
+        (false, _) => v >> (64 - spare) == 0,
+    }
+}
+
 /// A value as `readJson` builds it.
 struct Dynamic;
 
@@ -518,17 +560,16 @@ impl<'de> Visitor<'de> for Dynamic {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Owned, A::Error> {
-        let mut entries: Vec<(Cow<'de, str>, Owned)> = Vec::new();
+        let mut entries: Vec<(Cow<'de, str>, Owned)> = Vec::with_capacity(8);
         while let Some(key) = map.next_key_seed(Key)? {
             entries.push((key, map.next_value_seed(Dynamic)?));
         }
         keep_first_positions(&mut entries);
+        let (tag, payload) = unsafe { crate::json::object_from_entries(&entries) };
         // The record takes over each value's reference.
-        let fields: Vec<(Cow<str>, TaggedVal)> = entries
-            .into_iter()
-            .map(|(key, value)| (key, unsafe { std::ptr::read(&std::mem::ManuallyDrop::new(value).0) }))
-            .collect();
-        let (tag, payload) = unsafe { crate::json::object_from_entries(&fields) };
+        for (_, value) in entries {
+            std::mem::forget(value);
+        }
         Ok(Owned::new(tag, payload))
     }
 

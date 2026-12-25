@@ -4650,6 +4650,91 @@ mod slice_as_tests {
     }
 }
 
+/// A tagged number as an integer or a float, and which of the two it is. `None` for any other value.
+#[inline]
+fn flat_number(vtag: u8, payload: u64) -> Option<(i128, f64, bool)> {
+    use crate::tagged::*;
+    Some(match vtag {
+        TAG_INT8 => ((payload as i8) as i128, 0.0, false),
+        TAG_INT16 => ((payload as i16) as i128, 0.0, false),
+        TAG_INT32 => ((payload as i32) as i128, 0.0, false),
+        TAG_INT64 => ((payload as i64) as i128, 0.0, false),
+        TAG_UINT8 => ((payload as u8) as i128, 0.0, false),
+        TAG_UINT16 => ((payload as u16) as i128, 0.0, false),
+        TAG_UINT32 => ((payload as u32) as i128, 0.0, false),
+        TAG_UINT64 => (payload as i128, 0.0, false),
+        TAG_FLOAT32 => (0, f32::from_bits(payload as u32) as f64, true),
+        TAG_FLOAT64 => (0, f64::from_bits(payload), true),
+        _ => return None,
+    })
+}
+
+/// Write element `o` of the flat buffer `d`, of element kind `elem_tag`.
+#[inline]
+unsafe fn store_flat_number(d: *mut u8, o: usize, elem_tag: u8, (iv, fv, is_f): (i128, f64, bool)) {
+    use crate::tagged::*;
+    match elem_tag {
+        TAG_INT32 => *(d as *mut i32).add(o) = iv as i32,
+        TAG_UINT32 => *(d as *mut u32).add(o) = iv as u32,
+        TAG_INT64 => *(d as *mut i64).add(o) = iv as i64,
+        TAG_UINT64 => *(d as *mut u64).add(o) = iv as u64,
+        TAG_INT8 => *(d as *mut i8).add(o) = iv as i8,
+        TAG_UINT8 => *d.add(o) = iv as u8,
+        TAG_INT16 => *(d as *mut i16).add(o) = iv as i16,
+        TAG_UINT16 => *(d as *mut u16).add(o) = iv as u16,
+        TAG_FLOAT32 => *(d as *mut f32).add(o) = if is_f { fv as f32 } else { iv as f32 },
+        TAG_FLOAT64 => *(d as *mut f64).add(o) = if is_f { fv } else { iv as f64 },
+        _ => {}
+    }
+}
+
+/// An empty flat number array, to be filled with [`number_list_push`].
+pub(crate) unsafe fn number_list_alloc(elem_tag: u8) -> *mut LinArray {
+    let (esize, ealign) = flat_elem_size_align(elem_tag);
+    let out = alloc_header();
+    (*out).refcount = 1;
+    (*out).elem_tag = elem_tag;
+    (*out)._pad3 = [0; 3];
+    (*out).len = 0;
+    (*out).cap = 4;
+    (*out).data = alloc(Layout::from_size_align_unchecked(esize * 4, ealign)) as *mut LinArrayElem;
+    out
+}
+
+/// Append a number to an array from [`number_list_alloc`]. False, and nothing appended, for a value
+/// that is not a number or is a float the list's integers would have to take.
+#[inline]
+pub(crate) unsafe fn number_list_push(arr: *mut LinArray, vtag: u8, payload: u64) -> bool {
+    use crate::tagged::*;
+    let elem_tag = (*arr).elem_tag;
+    let Some(number) = flat_number(vtag, payload) else { return false };
+    if number.2 && !matches!(elem_tag, TAG_FLOAT32 | TAG_FLOAT64) {
+        return false;
+    }
+    let len = (*arr).len;
+    if len == (*arr).cap {
+        resize_number_list(arr, len * 2);
+    }
+    store_flat_number((*arr).data as *mut u8, len as usize, elem_tag, number);
+    (*arr).len = len + 1;
+    true
+}
+
+/// Give back the room a filled array does not use.
+pub(crate) unsafe fn number_list_fit(arr: *mut LinArray) {
+    let cap = (*arr).len.max(4);
+    if cap != (*arr).cap {
+        resize_number_list(arr, cap);
+    }
+}
+
+unsafe fn resize_number_list(arr: *mut LinArray, cap: u64) {
+    let (esize, ealign) = flat_elem_size_align((*arr).elem_tag);
+    let old = Layout::from_size_align_unchecked(esize * (*arr).cap as usize, ealign);
+    (*arr).data = realloc((*arr).data as *mut u8, old, esize * cap as usize) as *mut LinArrayElem;
+    (*arr).cap = cap;
+}
+
 /// (#154) View an array reached through `AnyVal` as a FLAT scalar array of element kind
 /// `elem_tag` (the target `Int32[]`/`Float64[]`/`UInt8[]`/... of a `val xs: Int32[] = anyVal`
 /// coercion). Always returns a +1-owned array:
@@ -4682,44 +4767,19 @@ pub unsafe extern "C-unwind" fn lin_array_as_flat(arr: *mut LinArray, elem_tag: 
     for i in 0..len as i64 {
         let b = lin_array_get_tagged(arr, i);
         let (vtag, payload) = if b.is_null() { (TAG_NULL, 0u64) } else { ((*b).tag, (*b).payload) };
-        let (iv, fv, is_f): (i128, f64, bool) = match vtag {
-            TAG_INT8 => ((payload as i8) as i128, 0.0, false),
-            TAG_INT16 => ((payload as i16) as i128, 0.0, false),
-            TAG_INT32 => ((payload as i32) as i128, 0.0, false),
-            TAG_INT64 => ((payload as i64) as i128, 0.0, false),
-            TAG_UINT8 => ((payload as u8) as i128, 0.0, false),
-            TAG_UINT16 => ((payload as u16) as i128, 0.0, false),
-            TAG_UINT32 => ((payload as u32) as i128, 0.0, false),
-            TAG_UINT64 => (payload as i128, 0.0, false),
-            TAG_FLOAT32 => (0, f32::from_bits(payload as u32) as f64, true),
-            TAG_FLOAT64 => (0, f64::from_bits(payload), true),
-            _ => (0, 0.0, false),
-        };
-        let is_num = matches!(vtag, TAG_INT8 | TAG_INT16 | TAG_INT32 | TAG_INT64 | TAG_UINT8 | TAG_UINT16 | TAG_UINT32 | TAG_UINT64 | TAG_FLOAT32 | TAG_FLOAT64);
+        let number = flat_number(vtag, payload);
         if !b.is_null() {
             lin_tagged_release(b as *mut u8);
         }
-        if !is_num || (is_f && !is_float_target) {
+        if !number.is_some_and(|(_, _, is_f)| !is_f || is_float_target) {
             lin_array_free(out);
             crate::fault::runtime_fault(&format!(
                 "Runtime error: cannot convert a {} element to a flat {} array",
                 flat_set_value_name(vtag), flat_set_value_name(elem_tag)
             ));
         }
-        let d = (*out).data as *mut u8;
-        let o = i as usize;
-        match elem_tag {
-            TAG_INT32 => *(d as *mut i32).add(o) = iv as i32,
-            TAG_UINT32 => *(d as *mut u32).add(o) = iv as u32,
-            TAG_INT64 => *(d as *mut i64).add(o) = iv as i64,
-            TAG_UINT64 => *(d as *mut u64).add(o) = iv as u64,
-            TAG_INT8 => *(d as *mut i8).add(o) = iv as i8,
-            TAG_UINT8 => *d.add(o) = iv as u8,
-            TAG_INT16 => *(d as *mut i16).add(o) = iv as i16,
-            TAG_UINT16 => *(d as *mut u16).add(o) = iv as u16,
-            TAG_FLOAT32 => *(d as *mut f32).add(o) = if is_f { fv as f32 } else { iv as f32 },
-            TAG_FLOAT64 => *(d as *mut f64).add(o) = if is_f { fv } else { iv as f64 },
-            _ => {}
+        if let Some(number) = number {
+            store_flat_number((*out).data as *mut u8, i as usize, elem_tag, number);
         }
         (*out).len = (i + 1) as u64;
     }

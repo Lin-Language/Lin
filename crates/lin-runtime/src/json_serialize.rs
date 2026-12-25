@@ -1,17 +1,16 @@
-//! `serde` serialisation straight from Lin values, for `writeJson`: no intermediate
-//! `serde_json::Value` tree. Object keys are written in byte order.
+//! JSON text written straight from Lin values, for `writeJson`: no intermediate
+//! `serde_json::Value` tree. Object keys are written in byte order. The text is what `serde_json`
+//! writes for the same value.
 
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
-
 use crate::array::{LinArray, SEALED_ARRAY_TAG, SEALED_PTR_ARRAY_TAG};
 use crate::map::LinMap;
 use crate::sealed::{NKind, SEALED_HEADER};
-use crate::string::LinString;
+use crate::string::{json_escape_at, push_json_short, LinString, SHORT_STRING};
 use crate::tagged::*;
 
 #[derive(Clone, Copy)]
@@ -76,153 +75,286 @@ pub(crate) unsafe fn map_entries<'a>(map: *const LinMap) -> Vec<(Cow<'a, str>, T
         .collect()
 }
 
-#[derive(Clone, Copy)]
-enum Node {
-    Value(*const TaggedVal),
-    Array(*const LinArray),
-    Map(*const LinMap),
-    /// A record, addressed as if it had a header, and its named descriptor.
-    Record(*const u8, *const u8),
-    SumNode(*mut u8),
-    Slot(*const u8, Field),
+struct Writer {
+    out: String,
+    pretty: bool,
+    depth: usize,
+    shapes: Shapes,
 }
 
-struct Json<'s> {
-    node: Node,
-    shapes: &'s Shapes,
+/// What `serde_json` writes for a float: `null` when it is not finite.
+fn push_float(out: &mut String, f: f64) {
+    // SAFETY: `serde_json` writes ASCII for a number.
+    let bytes = unsafe { out.as_mut_vec() };
+    let _ = serde_json::to_writer(bytes, &f);
 }
 
-impl Json<'_> {
-    fn child(&self, node: Node) -> Json<'_> {
-        Json { node, shapes: self.shapes }
+/// `st` quoted and escaped as `serde_json` does it.
+fn push_string(out: &mut String, st: &str) {
+    out.reserve(st.len() + 2);
+    if st.len() <= SHORT_STRING && push_json_short(out, st.as_bytes()) {
+        return;
     }
-}
-
-unsafe fn record_node(record: *const u8) -> Node {
-    Node::Record(record, *((record.add(16)) as *const *const u8))
-}
-
-impl Serialize for Json<'_> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        unsafe {
-            match self.node {
-                Node::Value(tv) => {
-                    if tv.is_null() {
-                        return s.serialize_unit();
-                    }
-                    let payload = (*tv).payload;
-                    match (*tv).tag {
-                        TAG_BOOL => s.serialize_bool(payload != 0),
-                        TAG_INT32 => s.serialize_i64(i64::from(payload as i32)),
-                        TAG_INT64 => s.serialize_i64(payload as i64),
-                        TAG_UINT64 => s.serialize_u64(payload),
-                        TAG_FLOAT64 => s.serialize_f64(f64::from_bits(payload)),
-                        TAG_FLOAT32 => s.serialize_f64(crate::string::f32_display_f64(f32::from_bits(payload as u32))),
-                        TAG_STR => s.serialize_str((*(payload as *const LinString)).as_str()),
-                        TAG_ARRAY => self.child(Node::Array(payload as *const LinArray)).serialize(s),
-                        TAG_MAP => self.child(Node::Map(payload as *const LinMap)).serialize(s),
-                        TAG_RECORD if payload != 0 => self.child(record_node(payload as *const u8)).serialize(s),
-                        TAG_SUMNODE => self.child(Node::SumNode(payload as *mut u8)).serialize(s),
-                        _ => s.serialize_unit(),
-                    }
-                }
-                Node::Array(arr) => {
-                    let len = (*arr).len as usize;
-                    let mut seq = s.serialize_seq(Some(len))?;
-                    for i in 0..len {
-                        match (*arr).elem_tag {
-                            0xFF => {
-                                let elem = (*arr).data.add(i) as *const TaggedVal;
-                                seq.serialize_element(&self.child(Node::Value(elem)))?;
-                            }
-                            SEALED_ARRAY_TAG => {
-                                let payload = ((*arr).data as *const u8).add(i * (*arr).elem_stride as usize);
-                                let record = Node::Record(payload.sub(SEALED_HEADER), (*arr).elem_named_desc);
-                                seq.serialize_element(&self.child(record))?;
-                            }
-                            SEALED_PTR_ARRAY_TAG => {
-                                let record = *(((*arr).data as *const *const u8).add(i));
-                                let node = if record.is_null() { Node::Value(std::ptr::null()) } else { record_node(record) };
-                                seq.serialize_element(&self.child(node))?;
-                            }
-                            _ => {
-                                let elem = crate::array::lin_array_get_tagged(arr, i as i64);
-                                let done = seq.serialize_element(&self.child(Node::Value(elem)));
-                                if !elem.is_null() {
-                                    lin_tagged_release(elem as *mut u8);
-                                }
-                                done?;
-                            }
-                        }
-                    }
-                    seq.end()
-                }
-                Node::Map(map) => {
-                    let mut entries = map_entries(map);
-                    entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-                    let mut object = s.serialize_map(Some(entries.len()))?;
-                    for (key, value) in &entries {
-                        object.serialize_entry(key.as_ref(), &self.child(Node::Value(value)))?;
-                    }
-                    object.end()
-                }
-                Node::Record(record, named_desc) => {
-                    let fields = if named_desc.is_null() { Rc::from([]) } else { self.shapes.fields(named_desc) };
-                    let mut object = s.serialize_map(Some(fields.len()))?;
-                    for field in fields.iter() {
-                        object.serialize_entry(field.name, &self.child(Node::Slot(record, *field)))?;
-                    }
-                    object.end()
-                }
-                Node::SumNode(node) => {
-                    let map = crate::sumnode::lin_sumnode_materialize(node) as *mut LinMap;
-                    if map.is_null() {
-                        return s.serialize_unit();
-                    }
-                    let done = self.child(Node::Map(map)).serialize(s);
-                    crate::map::lin_map_release(map);
-                    done
-                }
-                Node::Slot(record, field) => {
-                    let slot = record.add(field.offset as usize);
-                    let pointer = || *(slot as *const *const u8);
-                    let nested = |node: fn(*const u8) -> Node| {
-                        let p = pointer();
-                        if p.is_null() { Node::Value(std::ptr::null()) } else { node(p) }
-                    };
-                    match NKind::from_u32(field.nkind) {
-                        Some(NKind::Int32) => s.serialize_i64(i64::from(*(slot as *const i32))),
-                        Some(NKind::Int16) => s.serialize_i64(i64::from(*(slot as *const i16))),
-                        Some(NKind::Int8) => s.serialize_i64(i64::from(*(slot as *const i8))),
-                        Some(NKind::Int64) => s.serialize_i64(*(slot as *const i64)),
-                        Some(NKind::UInt32) => s.serialize_u64(u64::from(*(slot as *const u32))),
-                        Some(NKind::UInt16) => s.serialize_u64(u64::from(*(slot as *const u16))),
-                        Some(NKind::UInt8) => s.serialize_u64(u64::from(*slot)),
-                        Some(NKind::UInt64) => s.serialize_u64(*(slot as *const u64)),
-                        Some(NKind::Float64) => s.serialize_f64(*(slot as *const f64)),
-                        Some(NKind::Float32) => s.serialize_f64(crate::string::f32_display_f64(*(slot as *const f32))),
-                        Some(NKind::Bool) => s.serialize_bool(*slot != 0),
-                        Some(NKind::Str) => match (pointer() as *const LinString).as_ref() {
-                            Some(string) => s.serialize_str(string.as_str()),
-                            None => s.serialize_unit(),
-                        },
-                        Some(NKind::Array) => self.child(nested(|p| Node::Array(p.cast()))).serialize(s),
-                        Some(NKind::Map) => self.child(nested(|p| Node::Map(p.cast()))).serialize(s),
-                        Some(NKind::Sealed) => self.child(nested(|p| record_node(p))).serialize(s),
-                        Some(NKind::SumNode) => self.child(nested(|p| Node::SumNode(p.cast_mut()))).serialize(s),
-                        Some(NKind::Tagged) => self.child(Node::Value(slot.cast())).serialize(s),
-                        None => s.serialize_unit(),
-                    }
-                }
+    out.push('"');
+    let bytes = st.as_bytes();
+    let mut plain = 0;
+    while let Some(at) = json_escape_at(&bytes[plain..]) {
+        let at = plain + at;
+        out.push_str(&st[plain..at]);
+        match bytes[at] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x08 => out.push_str("\\b"),
+            0x0c => out.push_str("\\f"),
+            b => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.push_str("\\u00");
+                out.push(HEX[usize::from(b >> 4)] as char);
+                out.push(HEX[usize::from(b & 15)] as char);
             }
+        }
+        plain = at + 1;
+    }
+    out.push_str(&st[plain..]);
+    out.push('"');
+}
+
+impl Writer {
+    fn emit_int(&mut self, n: impl itoa::Integer) {
+        self.out.push_str(itoa::Buffer::new().format(n));
+    }
+
+    fn emit_null(&mut self) {
+        self.out.push_str("null");
+    }
+
+    fn emit_boolean(&mut self, b: bool) {
+        self.out.push_str(if b { "true" } else { "false" });
+    }
+
+    fn emit_open(&mut self, bracket: char) {
+        self.out.push(bracket);
+        self.depth += 1;
+    }
+
+    fn emit_line(&mut self) {
+        if self.pretty {
+            self.out.push('\n');
+            for _ in 0..self.depth {
+                self.out.push_str("  ");
+            }
+        }
+    }
+
+    /// Before entry `i` of an array or object.
+    fn emit_entry(&mut self, i: usize) {
+        if i > 0 {
+            self.out.push(',');
+        }
+        self.emit_line();
+    }
+
+    fn emit_key(&mut self, i: usize, name: &str) {
+        self.emit_entry(i);
+        push_string(&mut self.out, name);
+        self.out.push_str(if self.pretty { ": " } else { ":" });
+    }
+
+    fn emit_close(&mut self, bracket: char, entries: usize) {
+        self.depth -= 1;
+        if entries > 0 {
+            self.emit_line();
+        }
+        self.out.push(bracket);
+    }
+
+    unsafe fn emit_value(&mut self, tv: *const TaggedVal) {
+        if tv.is_null() {
+            return self.emit_null();
+        }
+        let payload = (*tv).payload;
+        match (*tv).tag {
+            TAG_BOOL => self.emit_boolean(payload != 0),
+            TAG_INT32 => self.emit_int(payload as i32),
+            TAG_INT64 => self.emit_int(payload as i64),
+            TAG_UINT64 => self.emit_int(payload),
+            TAG_FLOAT64 => push_float(&mut self.out, f64::from_bits(payload)),
+            TAG_FLOAT32 => push_float(&mut self.out, crate::string::f32_display_f64(f32::from_bits(payload as u32))),
+            TAG_STR => push_string(&mut self.out, (*(payload as *const LinString)).as_str()),
+            TAG_ARRAY => self.emit_array(payload as *const LinArray),
+            TAG_MAP => self.emit_map(payload as *const LinMap),
+            TAG_RECORD if payload != 0 => self.emit_record_at(payload as *const u8),
+            TAG_SUMNODE => self.emit_sum_node(payload as *mut u8),
+            _ => self.emit_null(),
+        }
+    }
+
+    unsafe fn emit_elements(&mut self, len: usize, mut element: impl FnMut(&mut Self, usize)) {
+        self.emit_open('[');
+        for i in 0..len {
+            self.emit_entry(i);
+            element(self, i);
+        }
+        self.emit_close(']', len);
+    }
+
+    unsafe fn emit_array(&mut self, arr: *const LinArray) {
+        let len = (*arr).len as usize;
+        let data = (*arr).data;
+        macro_rules! numbers {
+            ($t:ty) => {
+                self.emit_elements(len, |w, i| w.emit_int(*(data as *const $t).add(i)))
+            };
+        }
+        match (*arr).elem_tag {
+            0xFF => self.emit_elements(len, |w, i| w.emit_value(data.add(i) as *const TaggedVal)),
+            SEALED_ARRAY_TAG => self.emit_elements(len, |w, i| {
+                let payload = (data as *const u8).add(i * (*arr).elem_stride as usize);
+                w.emit_record(payload.sub(SEALED_HEADER), (*arr).elem_named_desc)
+            }),
+            SEALED_PTR_ARRAY_TAG => self.emit_elements(len, |w, i| {
+                let record = *(data as *const *const u8).add(i);
+                if record.is_null() {
+                    w.emit_null()
+                } else {
+                    w.emit_record_at(record)
+                }
+            }),
+            TAG_INT8 => numbers!(i8),
+            TAG_INT16 => numbers!(i16),
+            TAG_INT32 => numbers!(i32),
+            TAG_INT64 => numbers!(i64),
+            TAG_UINT8 => numbers!(u8),
+            TAG_UINT16 => numbers!(u16),
+            TAG_UINT32 => numbers!(u32),
+            TAG_UINT64 => numbers!(u64),
+            TAG_FLOAT64 => self.emit_elements(len, |w, i| push_float(&mut w.out, *(data as *const f64).add(i))),
+            TAG_FLOAT32 => self.emit_elements(len, |w, i| {
+                push_float(&mut w.out, crate::string::f32_display_f64(*(data as *const f32).add(i)))
+            }),
+            _ => self.emit_elements(len, |w, i| {
+                let elem = crate::array::lin_array_get_tagged(arr, i as i64);
+                w.emit_value(elem);
+                if !elem.is_null() {
+                    lin_tagged_release(elem as *mut u8);
+                }
+            }),
+        }
+    }
+
+    unsafe fn emit_map(&mut self, map: *const LinMap) {
+        let mut entries = map_entries(map);
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        self.emit_open('{');
+        for (i, (key, value)) in entries.iter().enumerate() {
+            self.emit_key(i, key);
+            self.emit_value(value);
+        }
+        self.emit_close('}', entries.len());
+    }
+
+    /// A record with a header, which names its own descriptor.
+    unsafe fn emit_record_at(&mut self, record: *const u8) {
+        self.emit_record(record, *(record.add(16) as *const *const u8))
+    }
+
+    /// A record addressed as if it had a header.
+    unsafe fn emit_record(&mut self, record: *const u8, named_desc: *const u8) {
+        let fields = if named_desc.is_null() { Rc::from([]) } else { self.shapes.fields(named_desc) };
+        self.emit_open('{');
+        for (i, field) in fields.iter().enumerate() {
+            self.emit_key(i, field.name);
+            self.emit_slot(record, *field);
+        }
+        self.emit_close('}', fields.len());
+    }
+
+    unsafe fn emit_sum_node(&mut self, node: *mut u8) {
+        let map = crate::sumnode::lin_sumnode_materialize(node) as *mut LinMap;
+        if map.is_null() {
+            return self.emit_null();
+        }
+        self.emit_map(map);
+        crate::map::lin_map_release(map);
+    }
+
+    unsafe fn emit_slot(&mut self, record: *const u8, field: Field) {
+        let slot = record.add(field.offset as usize);
+        let pointer = || *(slot as *const *const u8);
+        match NKind::from_u32(field.nkind) {
+            Some(NKind::Int32) => self.emit_int(*(slot as *const i32)),
+            Some(NKind::Int16) => self.emit_int(*(slot as *const i16)),
+            Some(NKind::Int8) => self.emit_int(*(slot as *const i8)),
+            Some(NKind::Int64) => self.emit_int(*(slot as *const i64)),
+            Some(NKind::UInt32) => self.emit_int(*(slot as *const u32)),
+            Some(NKind::UInt16) => self.emit_int(*(slot as *const u16)),
+            Some(NKind::UInt8) => self.emit_int(*slot),
+            Some(NKind::UInt64) => self.emit_int(*(slot as *const u64)),
+            Some(NKind::Float64) => push_float(&mut self.out, *(slot as *const f64)),
+            Some(NKind::Float32) => push_float(&mut self.out, crate::string::f32_display_f64(*(slot as *const f32))),
+            Some(NKind::Bool) => self.emit_boolean(*slot != 0),
+            Some(NKind::Str) => match (pointer() as *const LinString).as_ref() {
+                Some(string) => push_string(&mut self.out, string.as_str()),
+                None => self.emit_null(),
+            },
+            Some(NKind::Tagged) => self.emit_value(slot.cast()),
+            Some(NKind::Array | NKind::Map | NKind::Sealed | NKind::SumNode) if pointer().is_null() => self.emit_null(),
+            Some(NKind::Array) => self.emit_array(pointer().cast()),
+            Some(NKind::Map) => self.emit_map(pointer().cast()),
+            Some(NKind::Sealed) => self.emit_record_at(pointer()),
+            Some(NKind::SumNode) => self.emit_sum_node(pointer().cast_mut()),
+            None => self.emit_null(),
         }
     }
 }
 
 /// `value` as JSON text, indented when `pretty`.
 pub(crate) unsafe fn to_bytes(value: *const u8, pretty: bool) -> Vec<u8> {
-    let shapes = Shapes::default();
-    let json = Json { node: Node::Value(value as *const TaggedVal), shapes: &shapes };
-    let done = if pretty { serde_json::to_vec_pretty(&json) } else { serde_json::to_vec(&json) };
-    done.unwrap_or_default()
+    let mut writer = Writer { out: String::with_capacity(128), pretty, depth: 0, shapes: Shapes::default() };
+    writer.emit_value(value as *const TaggedVal);
+    writer.out.into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strings_and_floats_are_written_as_serde_writes_them() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet: Vec<char> = (0u8..0x80).map(char::from).chain(['é', '\u{2028}', '\u{fffd}', '😀']).collect();
+        for round in 0..20_000 {
+            let len = round % 50;
+            let special = next() % 4 == 0;
+            let text: String = (0..len)
+                .map(|_| {
+                    if special || next() % 16 == 0 {
+                        alphabet[next() as usize % alphabet.len()]
+                    } else {
+                        'a'
+                    }
+                })
+                .collect();
+            let mut out = String::new();
+            push_string(&mut out, &text);
+            assert_eq!(out, serde_json::to_string(&text).unwrap(), "{text:?}");
+        }
+        for f in [0.0, -0.0, 1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, f64::MAX, f64::MIN_POSITIVE, 5e-324, 1e21, 1e-7]
+            .into_iter()
+            .chain((0..5000).map(|_| f64::from_bits(next())))
+        {
+            let mut out = String::new();
+            push_float(&mut out, f);
+            assert_eq!(out, serde_json::to_string(&f).unwrap());
+        }
+    }
 }

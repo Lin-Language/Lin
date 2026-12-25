@@ -9,6 +9,17 @@ type C = { "host": String, "port": UInt16 }
 type O = { "a": Int32 | Null, "b": { "x": Int32, "y": Int32 } | Null }
 type U = { "v": Int32 | String, "m": { String: Int32 }, "t": [Int32, String], "j": AnyVal }
 type Tree = { "v": Int32, "kids": Tree[] }
+type Int8s = { "one": Int8, "all": Int8[], "by": { String: Int8 } }
+type UInt8s = { "one": UInt8, "all": UInt8[], "by": { String: UInt8 } }
+type Int16s = { "one": Int16, "all": Int16[], "by": { String: Int16 } }
+type UInt16s = { "one": UInt16, "all": UInt16[], "by": { String: UInt16 } }
+type Int32s = { "one": Int32, "all": Int32[], "by": { String: Int32 } }
+type UInt32s = { "one": UInt32, "all": UInt32[], "by": { String: UInt32 } }
+type Int64s = { "one": Int64, "all": Int64[], "by": { String: Int64 } }
+type UInt64s = { "one": UInt64, "all": UInt64[], "by": { String: UInt64 } }
+type Float32s = { "one": Float32, "all": Float32[], "by": { String: Float32 } }
+type Float64s = { "one": Float64, "all": Float64[], "by": { String: Float64 } }
+type Booleans = { "one": Boolean, "all": Boolean[], "by": { String: Boolean } }
 type E = { "type": String, "host": String | Null }
 type V = { "ver": 1, "tag": "a" | "b", "kind": "k" }
 "#;
@@ -89,6 +100,46 @@ fn documents() -> Vec<(&'static str, Option<String>)> {
         ("String[][]", "[[\"a\",1]]"),
     ] {
         docs.push((t, Some(d.into())));
+    }
+    // Each scalar target at the ends of its range, and past them.
+    for (t, fits, past) in [
+        ("Int8", "[-128,127,0,-0]", vec!["128", "-129", "1.0", "1e1"]),
+        ("UInt8", "[0,255]", vec!["256", "-1", "-0.0"]),
+        ("Int16", "[-32768,32767]", vec!["32768", "-32769"]),
+        ("UInt16", "[65535]", vec!["65536", "-1"]),
+        ("Int32", "[-2147483648,2147483647]", vec!["2147483648", "-2147483649", "1e3", "true", "null"]),
+        ("UInt32", "[4294967295]", vec!["4294967296", "-1"]),
+        ("Int64", "[-9223372036854775808,9223372036854775807]", vec!["9223372036854775808", "1e19", "-9223372036854775809"]),
+        ("UInt64", "[0,9223372036854775807,9223372036854775808,18446744073709549568]", vec!["18446744073709551616", "-1"]),
+        ("Float32", "[1,-0,-0.0,0.1,1e39,1e-50,16777217]", vec!["\"1\"", "null"]),
+        ("Float64", "[1,-0,-0.0,0.1,1e308,9007199254740993,18446744073709551615]", vec!["true", "[]"]),
+        ("Boolean", "[true,false]", vec!["0"]),
+    ] {
+        let (list, record) = match t {
+            "Int8" => ("Int8[]", "Int8s"),
+            "UInt8" => ("UInt8[]", "UInt8s"),
+            "Int16" => ("Int16[]", "Int16s"),
+            "UInt16" => ("UInt16[]", "UInt16s"),
+            "Int32" => ("Int32[]", "Int32s"),
+            "UInt32" => ("UInt32[]", "UInt32s"),
+            "Int64" => ("Int64[]", "Int64s"),
+            "UInt64" => ("UInt64[]", "UInt64s"),
+            "Float32" => ("Float32[]", "Float32s"),
+            "Float64" => ("Float64[]", "Float64s"),
+            _ => ("Boolean[]", "Booleans"),
+        };
+        let values: Vec<&str> = fits.trim_matches(['[', ']']).split(',').collect();
+        docs.push((list, Some(fits.into())));
+        for v in &values {
+            docs.push((record, Some(format!("{{\"one\":{v},\"all\":[{v}],\"by\":{{\"k\":{v}}}}}"))));
+        }
+        let many = values[0].to_string() + &format!(",{}", values[0]).repeat(300);
+        docs.push((list, Some(format!("[{many}]"))));
+        for v in past {
+            docs.push((list, Some(format!("[{many},{v}]"))));
+            docs.push((record, Some(format!("{{\"one\":{v},\"all\":[],\"by\":{{}}}}"))));
+            docs.push((record, Some(format!("{{\"one\":{},\"all\":[],\"by\":{{\"k\":{v}}}}}", values[0]))));
+        }
     }
     for d in [r#"{"type":"error","message":"m"}"#, r#"{"type":"x","host":"h"}"#, r#"{"type":"error","message":1}"#, "{\"type\":"] {
         docs.push(("E", Some(d.into())));

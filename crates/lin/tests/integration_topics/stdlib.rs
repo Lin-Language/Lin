@@ -5481,3 +5481,33 @@ else
         assert_eq!(sanitised, vec!["0"]);
     }
 }
+
+#[test]
+fn test_write_json_of_number_lists_escapes_and_empty_containers() {
+    let dir = TempDirGuard::new("lin_write_json_text");
+    let path = dir.0.join("out.json");
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readFile, writeJson }} from "std/fs"
+
+val f32s: Float32[] = [1.5, 0.1]
+val u64s: UInt64[] = [0, 18446744073709551615]
+val i8s: Int8[] = [-128, 127]
+val u32s: UInt32[] = [4294967295]
+val bools: Boolean[] = [true, false]
+val zero = 0.0
+val floats: Float64[] = [zero / zero, 1.0 / zero, 1e21, 0.0000001]
+val written = writeJson("{p}", [f32s, u64s, i8s, u32s, bools, floats, {{ "b\u{{0008}}\u{{000c}}\u{{001f}}\u{{007f}}": [], "a\n\t\r\"\\é": {{}} }}], {{ "compact": true }})
+print(readFile("{p}"))
+val pretty = writeJson("{p}", {{ "a": i8s, "e": {{}}, "l": [] }}, null)
+print(readFile("{p}"))
+"#,
+        p = path.display()
+    ));
+    assert_eq!(
+        out.join("\n"),
+        "[[1.5,0.1],[0,18446744073709551615],[-128,127],[4294967295],[true,false],[null,null,1e+21,1e-7],\
+         {\"a\\n\\t\\r\\\"\\\\é\":{},\"b\\b\\f\\u001f\u{7f}\":[]}]\n\
+         {\n  \"a\": [\n    -128,\n    127\n  ],\n  \"e\": {},\n  \"l\": []\n}"
+    );
+}
