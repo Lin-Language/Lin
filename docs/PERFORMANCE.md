@@ -1321,6 +1321,37 @@ Master after batch 35 (`ea8f57d91`), median of 7, same machine. `recret` is a bi
 | No per-element retain and release in a loop calling a list of closures that cannot drop them | event emitter, `examples/raspberry-controller` | about 13% of the event emitter's instructions (estimate) |
 | An all-scalar record of at most 16 bytes returned in registers by `$copy` | `recret`, `micro_copy_return`, `micro_copy_width` (no other program built has such a function) | −9% wall on `recret`, measured on a C model of both calling shapes |
 
+### Everyday programs against Go, second set, 2026-12-25
+
+Fourteen programs in the same algorithm on both sides, master `fa089329f`, median of 7, ms, identical output. `closures`
+is shown with its lambda parameters typed, as a declared function type now types them (240 ms before).
+
+| Program | Lin | Go | Go, `GOMAXPROCS=4` | Lin / best Go | Lin MB | Go MB |
+|---|---:|---:|---:|---:|---:|---:|
+| `containers` (generic stack, queue, heap) | 240 | 150 | 120 | 2.0 | 6 | 6 |
+| `dp` (two rows) | 210 | 120 | 110 | 1.9 | 6 | 6 |
+| `visitor` (records of functions) | 390 | 240 | 240 | 1.6 | 6 | 3 |
+| `mapkeys` | 100 | 100 | 80 | 1.25 | 8 | 7 |
+| `recret` (records returned) | 290 | 240 | 240 | 1.21 | 5 | 3 |
+| `pipeline` | 150 | 190 | 130 | 1.15 | 8 | 8 |
+| `parser` | 190 | 190 | 190 | 1.00 | 6 | 3 |
+| `closures` (factories returning lambdas) | 40 | 60 | 40 | 1.00 | 6 | 7 |
+| `grid2d` | 190 | 290 | 220 | 0.86 | 6 | 7 |
+| `prefix` | 180 | 250 | 230 | 0.78 | 14 | 10 |
+| `strbuild` | 150 | 260 | 220 | 0.68 | 5 | 7 |
+| `sets` | 100 | 280 | 200 | 0.50 | 8 | 10 |
+| `bitops` | 140 | 440 | 430 | 0.33 | 5 | 3 |
+| `sorting` | 80 | 260 | 260 | 0.31 | 8 | 7 |
+
+Since then `dp` runs 33% fewer instructions (no count around a store into a captured list) and `visitor` 35% fewer and
+300 ms (no call to release a function that captures nothing). Two causes are open:
+
+- `containers`: the heap calls `less` through a record field, so both elements are retained and released around each
+  call. Borrowing them needs proof that no body the value can hold writes to the list. Ceiling about 15% of
+  instructions.
+- `mapkeys`: a `"x,y"` string is built and hashed per lookup (33% of instructions in `lin_string_build_parts`), where Go
+  uses a struct key. Ceiling: the 1.25 ratio.
+
 ### All seven languages, 2026-12-23
 
 Cross-language suite, `benchmarks/compare/compare.sh`, 2026-12-23, `RUNS=5`, on master `459ad6f0` (after 2.0.3,
