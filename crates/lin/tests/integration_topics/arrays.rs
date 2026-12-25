@@ -15532,3 +15532,133 @@ export val reads = (xs: Int32[]): Int32 => range(0, 2).reduce(0, (t, i) => t + x
     );
     assert_eq!(out, "1\n62\n[1, 2]\n1\n[60, 2, 3, 4, 9]\n");
 }
+
+/// Reads of a list field held in a `val` while fields of its record are written under one name or another.
+const HELD_LIST_FIELD: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type S = { "at": Int32, "runs": Int32[], "note": Int32 | String }
+val make = (): S => { "at": 0, "runs": [11, 22, 33], "note": "n" }
+val counting = (s: S): Int32 =>
+  val runs = s["runs"]
+  var total = 0
+  range(0, 3).for(i =>
+    s["at"] = i
+    total = total + runs[i]
+  )
+  return total + s["at"]
+val alias = (s: S, t: S, other: Int32[]): Int32 =>
+  val runs = s["runs"]
+  t["at"] = 5
+  t["runs"] = other
+  return runs[2] + s["at"]
+val element = (s: S, all: S[], other: Int32[]): Int32 =>
+  val runs = s["runs"]
+  all[0]["at"] = 6
+  all[0]["runs"] = other
+  return runs[2] + s["at"]
+val anyval = (s: S, v: AnyVal): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 7
+  if v is S then v["runs"] = [1]
+  return runs[2]
+val replace = (t: S): Null =>
+  t["at"] = 8
+  t["runs"] = [1]
+val called = (s: S, t: S): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 1
+  replace(t)
+  return runs[2] + s["at"]
+val closed = (s: S, f: () => Null): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 2
+  f()
+  return runs[2]
+val viewed = (s: S, v: AnyVal): Null =>
+  val x = v["at"]
+  s["at"] = 9
+  print(toString(x))
+val early = (s: S, stop: Boolean): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 3
+  if stop then return runs[1]
+  return runs[2]
+val a = make()
+print(toString(counting(a)))
+val b = make()
+print(toString(alias(b, b, [1])))
+val c = make()
+print(toString(element(c, [c], [1])))
+val d = make()
+print(toString(anyval(d, d)))
+val e = make()
+print(toString(called(e, e)))
+val g = make()
+print(toString(closed(g, () => replace(g))))
+val h = make()
+viewed(h, h)
+print(toString(early(make(), true)))
+print(toString(early(make(), false)))
+print(toString([a, b, c, d, e, g, h]))
+"#;
+
+#[test]
+fn test_a_list_field_held_in_a_val_survives_every_write_of_it_under_asan() {
+    let expected = [
+        "68",
+        "38",
+        "39",
+        "33",
+        "41",
+        "33",
+        "0",
+        "22",
+        "33",
+        r#"[{"at": 2, "runs": [11, 22, 33], "note": "n"}, {"at": 5, "runs": [1], "note": "n"}, {"at": 6, "runs": [1], "note": "n"}, {"at": 7, "runs": [1], "note": "n"}, {"at": 8, "runs": [1], "note": "n"}, {"at": 8, "runs": [1], "note": "n"}, {"at": 9, "runs": [11, 22, 33], "note": "n"}]"#,
+    ];
+    if let Some(lines) = run_asan_case(HELD_LIST_FIELD, true, true) {
+        assert_eq!(lines, expected);
+    }
+}
+
+#[test]
+fn test_a_list_field_is_held_without_a_count_past_writes_of_number_fields() {
+    let source = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { while } from "std/iter"
+type S = { "at": Int32, "runs": UInt8[], "base": Int32 }
+val earliest = (s: S, time: Int32): Int32 =>
+  val runs = s["runs"]
+  var i = s["at"]
+  var found = -1
+  while(() =>
+    if i < time then return false
+    if runs[s["base"] + (i >> 3)] != 0 then found = i
+    s["at"] = i
+    i = i - 1
+    return true
+  )
+  return found
+print(toString(earliest({ "at": 20, "runs": [1u8, 2u8, 4u8], "base": 0 }, 3)))
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_held_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_held_{id}"));
+    fs::write(&src, source).unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_DUMP_FINAL_IR", "earliest")
+        .env("LIN_BUILD_CACHE", "0")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let ran = Command::new(&bin).output().expect("failed to run");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let dump = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{dump}");
+    assert!(dump.contains("field: \"runs\"") && !dump.contains("Retain {") && !dump.contains("Release {"), "{dump}");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "3");
+}
