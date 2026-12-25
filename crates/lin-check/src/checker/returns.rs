@@ -220,6 +220,7 @@ impl Checker {
             return Err(Diagnostic::error(span, "`return` is not valid here"));
         };
         let discards = matches!(frame.declared, Some(Type::Null));
+        let frame_declared = frame.declared.clone();
         let tail = self.in_discarding_tail() || (self.in_tail_position && !frame.block_body);
         // Outside the function's tail the expectation belongs to the enclosing initialiser or
         // operand, not to the value this `return` hands to the function.
@@ -236,6 +237,8 @@ impl Checker {
         // A target that is only the caller's hint (no written return type) is advisory: a value
         // that does not fit it is inferred bottom-up, as a lambda's tail is.
         let advisory = expected.is_none() && !discards && self.ret_frames.last().is_some_and(|f| f.declared.is_none());
+        let outer_guess = self.guessed_expectation;
+        self.guessed_expectation &= expected.is_some() || frame_declared.is_none();
         let typed = match (value, &target) {
             (None, Some(t)) => self.check_expr(&Expr::NullLit(span), t),
             (None, None) => Ok(TypedExpr::NullLit(span)),
@@ -252,6 +255,7 @@ impl Checker {
             (Some(v), Some(t)) => self.check_expr(v, t),
             (Some(v), None) => self.infer_expr(v),
         };
+        self.guessed_expectation = outer_guess;
         self.in_tail_position = saved_tail;
         self.discard_tail = saved_discard;
         let mut typed = typed?;

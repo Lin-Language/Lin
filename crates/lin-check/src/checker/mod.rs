@@ -409,6 +409,9 @@ pub struct Checker {
     /// Set while a callback is typed again to find why its result does not fit: its body is then
     /// checked against the expected return.
     check_callback_body: bool,
+    /// Set while a call's arguments are typed: an expected type there may be a guess at a type
+    /// parameter rather than a declaration.
+    guessed_expectation: bool,
     /// The type a callback's literal-bound result was widened to, by the callback's span, so a
     /// call typed again (inside an enclosing callback) does not rediscover it at every level.
     widened_literal_callbacks: std::collections::HashMap<(u32, u32), Type>,
@@ -674,6 +677,7 @@ impl Checker {
             failed_narrowed_retry: None,
             seed_hint_only: false,
             check_callback_body: false,
+            guessed_expectation: false,
             widened_literal_callbacks: Default::default(),
             call_shapes: Default::default(),
             shape_vars: Default::default(),
