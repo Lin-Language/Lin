@@ -257,6 +257,14 @@ pub struct Codegen<'ctx> {
     scratch_borrowed: std::collections::HashSet<lin_ir::ir::Temp>,
     /// Set while emitting the read of one of them.
     borrow_read: bool,
+    /// The current function's record reads that need no reference (`borrowed_record_reads`).
+    borrowed_records: std::collections::HashSet<lin_ir::ir::Temp>,
+    /// Set while emitting the read of one of them; the read answers with what it owns after all.
+    borrow_record: bool,
+    record_owner: Option<BasicValueEnum<'ctx>>,
+    /// What each such read owns: the record when the read built it, null when the list still holds it. Its
+    /// releases are of this.
+    record_owners: std::collections::HashMap<lin_ir::ir::Temp, BasicValueEnum<'ctx>>,
     extra_unwind_pads: Vec<UnwindPad<'ctx>>,
     /// The lowered function whose instructions are being emitted: the only one cleanup blocks are filled for.
     unwind_owner: Option<FunctionValue<'ctx>>,
@@ -452,6 +460,10 @@ impl<'ctx> Codegen<'ctx> {
             scratch_request: false,
             scratch_borrowed: Default::default(),
             borrow_read: false,
+            borrowed_records: Default::default(),
+            borrow_record: false,
+            record_owner: None,
+            record_owners: Default::default(),
             extra_unwind_pads: Vec::new(),
             unwind_owner: None,
             seal_globals: false,
@@ -2066,6 +2078,13 @@ impl<'ctx> Codegen<'ctx> {
                 let effects = heap_effects.get_or_init(|| lin_ir::elem_scratch::HeapEffects::of(module));
                 lin_ir::elem_scratch::borrowed_elem_temps(func, &self.scratch_candidates, effects)
             };
+            self.record_owners.clear();
+            self.borrowed_records = if func.blocks.iter().any(|b| b.instructions.iter().any(|i| matches!(i, Instruction::Index { obj_ty: Type::Array(_), result_ty: Type::Object { .. }, .. }))) {
+                let effects = heap_effects.get_or_init(|| lin_ir::elem_scratch::HeapEffects::of(module));
+                lin_ir::elem_scratch::borrowed_record_reads(func, effects)
+            } else {
+                Default::default()
+            };
             // A join's values are stack-held or not as a whole, known before any of them is emitted.
             self.scratch_temps = lin_ir::elem_scratch::join_scratch_temps(func);
             self.scratch_candidates.extend(self.scratch_temps.iter().copied());
@@ -2147,7 +2166,7 @@ impl<'ctx> Codegen<'ctx> {
                         let items: Vec<UnwindItem<'ctx>> = releases
                             .iter()
                             .filter_map(|r| {
-                                let v = *temp_map.get(&r.temp)?;
+                                let v = *self.record_owners.get(&r.temp).or_else(|| temp_map.get(&r.temp))?;
                                 let repr = func.repr_of(r.temp).clone();
                                 let owned = v.is_pointer_value()
                                     && !v.into_pointer_value().is_const()
@@ -2560,6 +2579,9 @@ impl<'ctx> Codegen<'ctx> {
                             // Substring-key fusion: the fused temp was never heap-allocated,
                             // so there is no string to release. Skip entirely.
                             if slice_byte_map.contains_key(val) { /* no-op */ }
+                            else if let Some(&owned) = self.record_owners.get(val) {
+                                self.emit_release_repr(owned, ty, &func.repr_of(*val));
+                            }
                             else if self.scratch_temps.contains(val) {
                                 let slot = temp_map[val].into_pointer_value();
                                 if self.scratch_borrowed.contains(val) {
@@ -4439,6 +4461,7 @@ impl<'ctx> Codegen<'ctx> {
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
                                     self.scratch_request = self.scratch_candidates.contains(dst);
                                     self.borrow_read = self.scratch_borrowed.contains(dst);
+                                    self.borrow_record = self.borrowed_records.contains(dst);
                                     let field = str_consts.get(key).filter(|_| obj_v.is_pointer_value() && obj_repr.nullable_sumnode_sum_ty().is_none());
                                     let by_layout = field.and_then(|k| Some((k, self.union_field_layouts(obj_ty, k, result_ty)?)));
                                     result = Some(if func.borrows_record(*object, key_ty, result_ty) {
@@ -4450,6 +4473,10 @@ impl<'ctx> Codegen<'ctx> {
                                     } else {
                                         self.compile_ir_index(obj_v, key_v, obj_ty, key_ty, result_ty, &obj_repr, *proven_inbounds)
                                     });
+                                    self.borrow_record = false;
+                                    if let Some(owned) = self.record_owner.take() {
+                                        self.record_owners.insert(*dst, owned);
+                                    }
                                     // A request still pending was not taken: that read owns a box.
                                     if !std::mem::take(&mut self.scratch_request) && self.scratch_candidates.contains(dst) {
                                         self.scratch_temps.insert(*dst);
