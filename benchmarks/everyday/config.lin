@@ -1,0 +1,67 @@
+import { print } from "std/io"
+import { range, for, map, reduce } from "std/iter"
+import { keys, entries } from "std/object"
+import { push, length, sort } from "std/array"
+
+type Service = { "host": String, "port": Int32, "timeout": Int32, "retries": Int32, "tls": Boolean, "tags": String[] }
+type Override = { "host": String | Null, "port": Int32 | Null, "timeout": Int32 | Null, "retries": Int32 | Null, "tls": Boolean | Null, "tags": String[] | Null }
+
+val defaults: Service = {
+  "host": "localhost",
+  "port": 80,
+  "timeout": 30,
+  "retries": 3,
+  "tls": false,
+  "tags": ["base"]
+}
+
+val apply = (base: Service, o: Override): Service => {
+  "host": o["host"] ?? base["host"],
+  "port": o["port"] ?? base["port"],
+  "timeout": o["timeout"] ?? base["timeout"],
+  "retries": o["retries"] ?? base["retries"],
+  "tls": o["tls"] ?? base["tls"],
+  "tags": o["tags"] ?? base["tags"]
+}
+
+val environment = (i: Int32): { String: Override } =>
+  val layer: { String: Override } = {}
+  range(0, 40).for(s =>
+    val k = (i * 31 + s * 17) % 23
+    if k < 5 then
+      layer["svc${s}"] = { "port": 8000 + k }
+    else if k < 9 then
+      layer["svc${s}"] = { "host": "h${k}.internal", "tls": true }
+    else if k < 11 then
+      layer["svc${s}"] = {
+        "timeout": k * 10,
+        "retries": k - 8,
+        "tags": ["env", "e${k}"]
+      }
+  )
+  return layer
+
+val merge = (services: { String: Service }, layer: { String: Override }): Null =>
+  layer.entries(([name, o]) =>
+    services[name] = apply(services[name] ?? defaults, o)
+  )
+
+val layers = range(0, 30).map(environment)
+var total = 0
+var shown = ""
+range(0, 1200).for(round =>
+  val services: { String: Service } = {}
+  layers.for(layer => merge(services, layer))
+  val names = services.keys()
+  total = (total + names.reduce(round, (acc, n) =>
+    val s = services[n]
+    if s == null then return acc
+    return acc + s["port"] + s["timeout"] * s["retries"] + (if s["tls"] then 1 else 0) + s["tags"].length() + s["host"].length()
+  )) % 1000003
+  if round == 0 then
+    val first = services["svc0"]
+    val second = services["svc7"]
+    shown = "${names.length()} ${first} ${second}"
+)
+print("${total}")
+print(shown)

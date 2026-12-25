@@ -1,0 +1,69 @@
+import { print } from "std/io"
+import { range, for, map, filter, reduce } from "std/iter"
+import { split, toString, join } from "std/string"
+import { length, sort, slice } from "std/array"
+import { parseInt32 } from "std/number"
+
+type Version = { "major": Int32, "minor": Int32, "patch": Int32, "pre": String }
+
+val text = (i: Int32): String =>
+  val major = (i * 7) % 5
+  val minor = (i * 13) % 23
+  val patch = (i * 31) % 41
+  val base = "${major}.${minor}.${patch}"
+  if i % 9 == 0 then
+    return "${base}-rc.${i % 4}"
+  else
+    return base
+
+val parse = (s: String): Version =>
+  val halves = s.split("-")
+  val nums = halves[0].split(".").map(p => parseInt32(p))
+  return {
+    "major": nums[0],
+    "minor": nums[1],
+    "patch": nums[2],
+    "pre": if halves.length() > 1 then halves[1] else ""
+  }
+
+val compare = (a: Version, b: Version): Int32 =>
+  if a["major"] != b["major"] then return a["major"] - b["major"]
+  if a["minor"] != b["minor"] then return a["minor"] - b["minor"]
+  if a["patch"] != b["patch"] then return a["patch"] - b["patch"]
+  if a["pre"] == b["pre"] then return 0
+  if a["pre"] == "" then return 1
+  if b["pre"] == "" then return -1
+  return if a["pre"] < b["pre"] then -1 else 1
+
+val format = (v: Version): String =>
+  val base = "${v["major"]}.${v["minor"]}.${v["patch"]}"
+  if v["pre"] == "" then
+    return base
+  else
+    return "${base}-${v["pre"]}"
+
+val compatible = (v: Version, want: Version): Boolean =>
+  v["major"] == want["major"] && v["pre"] == "" && compare(v, want) >= 0
+
+val names = range(0, 40000).map(i => text(i))
+var checksum = 0
+range(0, 8).for(round =>
+  val sorted = names.map(s => parse(s)).sort((a, b) => compare(a, b))
+  checksum = checksum + sorted.slice(0, 100).reduce(0, (t, v) => t + v["patch"])
+  range(0, 40).for(q =>
+    val want: Version = {
+      "major": q % 5,
+      "minor": q % 23,
+      "patch": q % 7,
+      "pre": ""
+    }
+    val found = sorted.filter(v => compatible(v, want))
+    checksum = checksum + found.length() % 1000
+  )
+  print("first ${format(sorted[0])} last ${format(sorted[sorted.length() - 1])}")
+  print(sorted
+    .slice(20000, 20005)
+    .map(v => format(v))
+    .join(" "))
+)
+print("checksum ${checksum}")

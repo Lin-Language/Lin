@@ -1,0 +1,50 @@
+import { print } from "std/io"
+import { range, for, map, reduce } from "std/iter"
+import { length } from "std/array"
+import { join, replaceAll, toString } from "std/string"
+
+type Comment = { "author": String, "body": String, "likes": Int32, "tags": String[] }
+
+val comment = (i: Int32): Comment => {
+  "author": if i % 5 == 0 then "O'Brien <${i}>" else "user${i}",
+  "body": if i % 3 == 0 then
+    "a < b && c > \"d\" in post ${i}"
+  else
+    "plain comment number ${i} with nothing to escape at all",
+  "likes": (i * 37) % 101,
+  "tags": ["news", "t${i % 7}"]
+}
+
+val escape = (s: String): String =>
+  s
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("\"", "&#34;")
+    .replaceAll("'", "&#39;")
+
+val element = (tag: String, cls: String, body: String): String =>
+  "<${tag} class=\"${escape(cls)}\">${body}</${tag}>"
+
+val article = (c: Comment): String =>
+  val tags = c["tags"].map(t => element("li", "tag", escape(t))).join("")
+  val author = element("h2", "author", escape(c["author"]))
+  val body = element("p", "body", escape(c["body"]))
+  val likes = element("span", "likes", toString(c["likes"]))
+  val list = element("ul", "tags", tags)
+  return element(
+    "article",
+    if c["likes"] > 50 then "hot" else "cold",
+    "${author}${body}${likes}${list}"
+  )
+
+val comments = range(0, 2000).map(i => comment(i))
+var bytes = 0
+var last = ""
+range(0, 60).for(_ =>
+  val page = element("main", "page", comments.map(c => article(c)).join("\n"))
+  bytes = bytes + page.length()
+  last = article(comments[0])
+)
+print("bytes ${bytes}")
+print(last)

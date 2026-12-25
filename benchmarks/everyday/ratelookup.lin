@@ -1,0 +1,42 @@
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { length, searchBy, sortBy, upperBound } from "std/array"
+import { toString, padStart } from "std/string"
+
+type Band = { "from": Int32, "rate": Int32, "name": String }
+type Table = { "currency": String, "bands": Band[] }
+
+val currencies = ["GBP", "EUR", "USD", "JPY"]
+
+val table = (c: Int32): Table => {
+  "currency": currencies[c],
+  "bands": range(0, 500)
+    .map(i => {
+      "from": i * (1000 + c),
+      "rate": 100 + (i * 37 + c * 11) % 900,
+      "name": "band-${i}"
+    })
+    .sortBy(b => b["from"])
+}
+
+val lookup = (bands: Band[], amount: Int32): Band =>
+  val at = bands.upperBound({ "from": amount, "rate": 0, "name": "" }, (a, b) => a["from"] - b["from"])
+  return bands[at - 1]
+
+val tables: { String: Table } = {}
+range(0, 4).for(c => tables[currencies[c]] = table(c))
+
+var total: Int64 = 0
+val used: { String: Int32 } = {}
+range(0, 5000000).for(i =>
+  val t = tables[currencies[i % 4]]
+  if t != null then
+    val amount = (i * 397) % 500000
+    val band = lookup(t["bands"], amount)
+    total = total + amount * band["rate"] / 10000
+    if i % 100 == 0 then used[band["name"]] = (used[band["name"]] ?? 0) + 1
+)
+print("total ${total}")
+print(
+  "band-0 ${used["band-0"] ?? 0} band-100 ${used["band-100"] ?? 0} band-499 ${used["band-499"] ?? 0}"
+)

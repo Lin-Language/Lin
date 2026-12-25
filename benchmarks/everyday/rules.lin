@@ -1,0 +1,84 @@
+import { print } from "std/io"
+import { range, for, map, filter, some, every } from "std/iter"
+import { push, length } from "std/array"
+
+type Compare = { "type": "compare", "field": String, "op": "<" | ">" | "==", "value": Int32 }
+type All = { "type": "all", "rules": Rule[] }
+type Any = { "type": "any", "rules": Rule[] }
+type Not = { "type": "not", "rule": Rule }
+type Rule = Compare | All | Any | Not
+type Policy = { "name": String, "when": Rule, "points": Int32 }
+type Facts = { String: Int32 }
+
+val fields = ["age", "income", "score", "visits"]
+
+val compareRule = (i: Int32): Rule =>
+  val op: "<" | ">" | "==" = if i % 3 == 0 then "<" else if i % 3 == 1 then ">" else "=="
+  return {
+    "type": "compare",
+    "field": fields[i % 4],
+    "op": op,
+    "value": (i * 17) % 100
+  }
+
+val rule = (i: Int32, depth: Int32): Rule =>
+  if depth == 0 then return compareRule(i)
+  val k = i % 4
+  if k == 0 then
+    return {
+      "type": "all",
+      "rules": [
+        rule(i * 3 + 1, depth - 1),
+        rule(i * 5 + 2, depth - 1)
+      ]
+    }
+  if k == 1 then
+    return {
+      "type": "any",
+      "rules": [
+        rule(i * 7 + 1, depth - 1),
+        rule(i + 3, depth - 1),
+        rule(i + 9, depth - 1)
+      ]
+    }
+  if k == 2 then return { "type": "not", "rule": rule(i + 1, depth - 1) }
+  return compareRule(i)
+
+val holds = (r: Rule, facts: Facts): Boolean =>
+  match r
+    is Compare =>
+      val v = facts[r["field"]] ?? 0
+      if r["op"] == "<" then
+        v < r["value"]
+      else if r["op"] == ">" then
+        v > r["value"]
+      else
+        v % 10 == r["value"] % 10
+    is All => r["rules"].every(c => holds(c, facts))
+    is Any => r["rules"].some(c => holds(c, facts))
+    is Not => !holds(r["rule"], facts)
+
+val applicant = (i: Int32): Facts => {
+  "age": (i * 7) % 90,
+  "income": (i * 7919) % 100,
+  "score": (i * 31) % 100,
+  "visits": i % 13
+}
+
+val policies = range(0, 40).map(i => { "name": "p${i}", "when": rule(i + 1, 4), "points": i % 9 + 1 })
+val applicants = range(0, 1500).map(applicant)
+
+var total = 0
+var shown = ""
+range(0, 10).for(round =>
+  applicants.for((facts, a) =>
+    val matched = policies.filter(p => holds(p["when"], facts))
+    matched.for(p => total = (total + p["points"] + round) % 1000003)
+    if round == 0 && a < 3 then
+      shown = "${shown}${matched.length()}:${matched.map(p => p["name"])} "
+  )
+)
+print("${total}")
+print(shown)
+// y
+// z

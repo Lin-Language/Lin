@@ -1,0 +1,60 @@
+import { print } from "std/io"
+import { range, for, map, filter } from "std/iter"
+import { push, length, sortBy } from "std/array"
+import { join } from "std/string"
+
+type Product = { "sku": String, "title": String, "price": Int32, "stock": Int32 }
+type Change = { "sku": String, "fields": String[] }
+type Diff = { "added": Product[], "removed": Product[], "changed": Change[] }
+
+val catalogue = (version: Int32): Product[] =>
+  return range(0, 3000)
+    .filter(i => (i + version * 13) % 17 != 0)
+    .map(i => {
+      "sku": "sku-${(i * 7919) % 100003}",
+      "title": "item ${i}",
+      "price": 100 + (i * 37) % 900 + (if (i + version) % 11 == 0 then version else 0),
+      "stock": (i * 3 + (if (i + version) % 7 == 0 then version else 0)) % 50
+    })
+
+val index = (items: Product[]): { String: Product } =>
+  val out: { String: Product } = {}
+  items.for(p => out[p["sku"]] = p)
+  return out
+
+val changes = (a: Product, b: Product): String[] =>
+  val fields: String[] = []
+  if a["title"] != b["title"] then fields.push("title")
+  if a["price"] != b["price"] then fields.push("price")
+  if a["stock"] != b["stock"] then fields.push("stock")
+  return fields
+
+val diff = (before: Product[], after: Product[]): Diff =>
+  val old = index(before)
+  val new = index(after)
+  val changed: Change[] = []
+  after.for(p =>
+    val was = old[p["sku"]]
+    if was != null && was != p then
+      changed.push({ "sku": p["sku"], "fields": changes(was, p) })
+  )
+  return {
+    "added": after.filter(p => old[p["sku"]] == null),
+    "removed": before.filter(p => new[p["sku"]] == null),
+    "changed": changed.sortBy(c => c["sku"])
+  }
+
+val versions = range(0, 6).map(catalogue)
+var total = 0
+var shown = ""
+range(0, 80).for(round =>
+  range(1, 6).for(v =>
+    val d = diff(versions[v - 1], versions[v])
+    total = (total + d["added"].length() * 3 + d["removed"].length() * 5 + d["changed"].length() + round) % 1000003
+    if round == 0 && v == 1 then
+      val c = d["changed"][0]
+      shown = "${d["added"].length()} ${d["removed"].length()} ${d["changed"].length()} ${c["sku"]} ${c["fields"].join("+")}"
+  )
+)
+print("${total}")
+print(shown)
