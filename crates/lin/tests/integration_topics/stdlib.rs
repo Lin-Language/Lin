@@ -5833,3 +5833,108 @@ print(show(3))
 "##;
     assert_eq!(run_rc_exact(src), vec!["3 0.0"]);
 }
+
+/// A folder of the test's own, with `target/keep` in it, for the tests that delete or truncate.
+#[cfg(unix)]
+fn fs_sandbox() -> (tempfile::TempDir, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_string();
+    assert!(dir.path().is_absolute() && !root.contains('"') && !root.contains('$'));
+    std::fs::create_dir(format!("{root}/target")).unwrap();
+    std::fs::write(format!("{root}/target/keep"), "kept").unwrap();
+    (dir, root)
+}
+
+#[cfg(unix)]
+#[test]
+fn test_cp_onto_the_source_is_an_error_and_keeps_it() {
+    let (_dir, root) = fs_sandbox();
+    let file = format!("{root}/x");
+    std::fs::write(&file, "data").unwrap();
+    std::os::unix::fs::symlink(&file, format!("{root}/soft")).unwrap();
+    std::fs::hard_link(&file, format!("{root}/hard")).unwrap();
+    std::fs::write(format!("{root}/other"), "old").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ cp }} from "std/fs"
+val show = (r: Null | Error): Null => print(if r is Error then "error" else "ok")
+show(cp("{root}/x", "{root}/x"))
+show(cp("{root}/x", "{root}/soft"))
+show(cp("{root}/x", "{root}/hard"))
+show(cp("{root}/soft", "{root}/x"))
+show(cp("{root}/x", "{root}/./target/../x"))
+show(cp("{root}/missing", "{root}/other"))
+show(cp("{root}/x", "{root}/other"))
+show(cp("{root}/x", "{root}/new"))
+"#
+    ));
+    assert_eq!(out, vec!["error", "error", "error", "error", "error", "error", "ok", "ok"]);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "data");
+    assert_eq!(std::fs::read_to_string(format!("{root}/other")).unwrap(), "data");
+    assert_eq!(std::fs::read_to_string(format!("{root}/new")).unwrap(), "data");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rm_of_a_link_to_a_directory_with_a_trailing_slash_removes_only_the_link() {
+    for (suffix, opts) in ["", "/", "//", "/.", "/./"].iter().flat_map(|s| [(s, r#"{ "recursive": true }"#), (s, "{}")]) {
+        let (_dir, root) = fs_sandbox();
+        std::os::unix::fs::symlink(format!("{root}/target"), format!("{root}/link")).unwrap();
+        let out = run(&format!(
+            r#"import {{ print }} from "std/io"
+import {{ rm }} from "std/fs"
+val r = rm("{root}/link{suffix}", {opts})
+print(if r is Error then r["message"] else "ok")
+"#
+        ));
+        assert_eq!(out, vec!["ok"], "{suffix} {opts}");
+        assert!(std::fs::symlink_metadata(format!("{root}/link")).is_err(), "{suffix} {opts}: the link is left");
+        assert_eq!(std::fs::read_to_string(format!("{root}/target/keep")).unwrap(), "kept", "{suffix} {opts}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rm_removes_a_tree_without_following_the_links_in_it() {
+    let (_dir, root) = fs_sandbox();
+    std::fs::create_dir_all(format!("{root}/tree/sub")).unwrap();
+    std::fs::write(format!("{root}/file"), "f").unwrap();
+    std::os::unix::fs::symlink(format!("{root}/target"), format!("{root}/tree/sub/link")).unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ rm, withTempDir, symlink }} from "std/fs"
+val show = (r: Null | Error): Null => print(if r is Error then "error" else "ok")
+show(rm("{root}/file/", {{}}))
+show(rm("{root}/tree/", {{}}))
+show(rm("{root}/tree/", {{ "recursive": true }}))
+val _ = withTempDir(dir => symlink("{root}/target", "${{dir}}/link"))
+"#
+    ));
+    assert_eq!(out, vec!["error", "error", "ok"]);
+    assert!(std::fs::metadata(format!("{root}/tree")).is_err());
+    assert!(std::fs::metadata(format!("{root}/file")).is_ok());
+    assert_eq!(std::fs::read_to_string(format!("{root}/target/keep")).unwrap(), "kept");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_mv_of_a_link_onto_the_file_it_names_is_an_error() {
+    let (_dir, root) = fs_sandbox();
+    std::fs::write(format!("{root}/x"), "data").unwrap();
+    std::os::unix::fs::symlink("x", format!("{root}/soft")).unwrap();
+    std::fs::hard_link(format!("{root}/x"), format!("{root}/hard")).unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ mv }} from "std/fs"
+val show = (r: Null | Error): Null => print(if r is Error then "error" else "ok")
+show(mv("{root}/soft", "{root}/x"))
+show(mv("{root}/x", "{root}/x"))
+show(mv("{root}/hard", "{root}/x"))
+show(mv("{root}/soft", "{root}/elsewhere"))
+"#
+    ));
+    assert_eq!(out, vec!["error", "ok", "ok", "ok"]);
+    assert_eq!(std::fs::read_to_string(format!("{root}/hard")).unwrap(), "data");
+    assert_eq!(std::fs::read_link(format!("{root}/elsewhere")).unwrap().to_str(), Some("x"));
+    assert_eq!(std::fs::read_to_string(format!("{root}/x")).unwrap(), "data");
+}
