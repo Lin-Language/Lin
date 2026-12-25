@@ -411,6 +411,23 @@ impl Coverage<'_> {
             (Type::FixedArray(want), Type::FixedArray(held)) => {
                 want.len() == held.len() && want.iter().zip(held).all(|(w, h)| self.covers(w, h))
             }
+            (
+                Type::Function { params: wp, ret: wr, required: wq, .. },
+                Type::Function { params: hp, ret: hr, required: hq, .. },
+            ) if self.exact => {
+                wq == hq
+                    && wp.len() == hp.len()
+                    && wp.iter().zip(hp).all(|(w, h)| self.covers(w, h) && self.covers(h, w))
+                    && self.covers(wr, hr)
+            }
+            (Type::Iterator(want), Type::Iterator(held))
+            | (Type::Stream(want), Type::Stream(held))
+            | (Type::Shared(want), Type::Shared(held))
+            | (Type::Promise(want), Type::Promise(held))
+                if self.exact =>
+            {
+                self.covers(want, held)
+            }
             _ => false,
         }
     }

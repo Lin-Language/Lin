@@ -3016,7 +3016,7 @@ impl Checker {
         let a = elem_of(&args[0], typed_args[0].ty())?;
         let b = elem_of(&args[1], typed_args[1].ty())?;
         let elem = match (a, b) {
-            (Some(a), Some(b)) if a == b => a,
+            (Some(a), Some(b)) if self.same_spelled_out(&a, &b) => a,
             (Some(a), None) => a,
             (None, Some(b)) => b,
             _ => return None,
@@ -3026,7 +3026,7 @@ impl Checker {
         }
         let list = Type::Array(Box::new(elem));
         match expected_list {
-            Some(want) if want != list && matches!(expected, Some(Type::Array(_))) => None,
+            Some(want) if !self.same_spelled_out(&want, &list) && matches!(expected, Some(Type::Array(_))) => None,
             _ => Some(list),
         }
     }
