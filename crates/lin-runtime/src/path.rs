@@ -1,46 +1,55 @@
-use crate::string::{LinString, lin_string_from_bytes};
+use crate::string::{LinString, lin_string_alloc, lin_string_from_bytes};
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
+
+/// The bytes of a part of a path that came from a `String`, so they are UTF-8.
+unsafe fn part_string(part: &[u8]) -> *mut LinString {
+    lin_string_from_bytes(part.as_ptr(), part.len() as u32)
+}
+
+unsafe fn os_part_string(part: Option<&OsStr>) -> *mut LinString {
+    part_string(part.map_or(&[], OsStr::as_encoded_bytes))
+}
+
+/// One new string holding `parts` in order.
+unsafe fn joined_string(parts: [&str; 3]) -> *mut LinString {
+    let len: usize = parts.iter().map(|part| part.len()).sum();
+    let result = lin_string_alloc(len as u32);
+    let mut at = (*result).data.as_mut_ptr();
+    for part in parts {
+        std::ptr::copy_nonoverlapping(part.as_ptr(), at, part.len());
+        at = at.add(part.len());
+    }
+    result
+}
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_path_basename(p: *const LinString) -> *mut LinString {
-    let st = (*p).as_str();
-    let result = Path::new(st)
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    lin_string_from_bytes(result.as_ptr(), result.len() as u32)
+    os_part_string(Path::new((*p).as_str()).file_name())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_path_dirname(p: *const LinString) -> *mut LinString {
-    let st = (*p).as_str();
-    let result = Path::new(st)
-        .parent()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| ".".to_string());
+    let parent = Path::new((*p).as_str()).parent().map_or(&[][..], |parent| parent.as_os_str().as_encoded_bytes());
     // Empty parent (e.g. "file.txt" has parent "") should be "."
-    let result = if result.is_empty() { ".".to_string() } else { result };
-    lin_string_from_bytes(result.as_ptr(), result.len() as u32)
+    part_string(if parent.is_empty() { b"." } else { parent })
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_path_extname(p: *const LinString) -> *mut LinString {
-    let st = (*p).as_str();
-    let result = Path::new(st)
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    lin_string_from_bytes(result.as_ptr(), result.len() as u32)
+    match Path::new((*p).as_str()).extension() {
+        // An extension is a slice of the path, just after its dot.
+        Some(extension) => {
+            let extension = extension.as_encoded_bytes();
+            part_string(std::slice::from_raw_parts(extension.as_ptr().sub(1), extension.len() + 1))
+        }
+        None => part_string(b""),
+    }
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_path_stem(p: *const LinString) -> *mut LinString {
-    let st = (*p).as_str();
-    let result = Path::new(st)
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    lin_string_from_bytes(result.as_ptr(), result.len() as u32)
+    os_part_string(Path::new((*p).as_str()).file_stem())
 }
 
 #[no_mangle]
@@ -64,13 +73,20 @@ pub unsafe extern "C" fn lin_path_normalize(p: *const LinString) -> *mut LinStri
             other => components.push(other),
         }
     }
-    let result = if is_absolute {
-        format!("/{}", components.join("/"))
-    } else {
-        let joined = components.join("/");
-        if joined.is_empty() { ".".to_string() } else { joined }
-    };
-    lin_string_from_bytes(result.as_ptr(), result.len() as u32)
+    if !is_absolute && components.is_empty() {
+        return part_string(b".");
+    }
+    let mut result = String::with_capacity(st.len() + 1);
+    for (i, component) in components.iter().enumerate() {
+        if i > 0 || is_absolute {
+            result.push('/');
+        }
+        result.push_str(component);
+    }
+    if result.is_empty() {
+        result.push('/');
+    }
+    part_string(result.as_bytes())
 }
 
 /// Join two path segments, normalising redundant slashes.
@@ -78,16 +94,19 @@ pub unsafe extern "C" fn lin_path_normalize(p: *const LinString) -> *mut LinStri
 pub unsafe extern "C" fn lin_path_join2(a: *const LinString, b: *const LinString) -> *mut LinString {
     let a_str = (*a).as_str();
     let b_str = (*b).as_str();
-    let joined = if a_str.is_empty() {
-        b_str.to_string()
+    joined_string(if a_str.is_empty() {
+        [b_str, "", ""]
     } else if b_str.is_empty() {
-        a_str.to_string()
+        [a_str, "", ""]
     } else if a_str.ends_with('/') || b_str.starts_with('/') {
-        format!("{}{}", a_str.trim_end_matches('/'), b_str)
+        [a_str.trim_end_matches('/'), b_str, ""]
     } else {
-        format!("{}/{}", a_str, b_str)
-    };
-    lin_string_from_bytes(joined.as_ptr(), joined.len() as u32)
+        [a_str, "/", b_str]
+    })
+}
+
+fn into_text(text: OsString) -> String {
+    text.into_string().unwrap_or_else(|text| text.to_string_lossy().into_owned())
 }
 
 /// Resolve a path to an absolute path using the real filesystem (canonicalise if possible,
@@ -95,17 +114,13 @@ pub unsafe extern "C" fn lin_path_join2(a: *const LinString, b: *const LinString
 #[no_mangle]
 pub unsafe extern "C" fn lin_path_resolve(p: *const LinString) -> *mut LinString {
     let st = (*p).as_str();
-    let result = std::fs::canonicalize(st)
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| {
-            let cwd = std::env::current_dir()
-                .map(|p| p.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if Path::new(st).is_absolute() {
-                st.to_string()
-            } else {
-                format!("{}/{}", cwd, st)
-            }
-        });
-    lin_string_from_bytes(result.as_ptr(), result.len() as u32)
+    let result = std::fs::canonicalize(st).map(|p| into_text(p.into_os_string())).unwrap_or_else(|_| {
+        let cwd = std::env::current_dir().map(|p| into_text(p.into_os_string())).unwrap_or_default();
+        if Path::new(st).is_absolute() {
+            st.to_string()
+        } else {
+            format!("{}/{}", cwd, st)
+        }
+    });
+    part_string(result.as_bytes())
 }

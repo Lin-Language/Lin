@@ -841,6 +841,18 @@ impl Type {
     //   - `lin_ir::monomorphize` and `lin_ir::escape` already call
     //     `Type::is_sealed_array_field_packable` (which lives here).
 
+    /// Whether a field of this type, read as `result`, can be loaded from a boxed record or map with
+    /// no conversion that allocates: a number, a boolean or a string. The value read belongs to
+    /// whatever held it. A list is not one: a conversion can build one that only the copy holds.
+    pub fn is_read_from_boxed_record(&self, result: &Type) -> bool {
+        match self {
+            Type::Str | Type::StrLit(_) => matches!(result, Type::Str | Type::StrLit(_)),
+            Type::Bool => self == result,
+            t if t.is_numeric() => self == result,
+            _ => false,
+        }
+    }
+
     /// True when `self` is a pure integer-literal union: a `Union` whose every member is an
     /// `IntLit`. Examples: `DayOfWeek = 0 | 1 | 2 | 3 | 4 | 5 | 6`. At runtime, stored as a
     /// 32-bit scalar (i32) — the same physical representation as `Int32` / `IntLit`. This is the

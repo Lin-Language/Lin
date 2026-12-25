@@ -4542,6 +4542,11 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::FieldGet { dst, object, field, obj_ty, result_ty } => {
                             if let Some(&obj_v) = temp_map.get(object) {
                                 let obj_repr = func.repr_of(*object);
+                                let obj_v = if obj_repr.is_flat_box() && obj_v.is_struct_value() {
+                                    self.fb_view(obj_v.into_struct_value()).into()
+                                } else {
+                                    obj_v
+                                };
                                 let result = self.compile_ir_field_get(obj_v, field, obj_ty, result_ty, &obj_repr);
                                 temp_map.insert(*dst, result);
                             }

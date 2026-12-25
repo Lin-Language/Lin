@@ -317,6 +317,7 @@ so a tree very deep along a non-tail field can still exhaust the stack). The top
 | Technique | Where | Introduced | Effect |
 |---|---|---|---|
 | **Keep-packed boxes.** A record or sum node in a union or `AnyVal` slot is boxed by pointer (`TAG_RECORD`, `TAG_SUMNODE`) instead of materialised as a map; readers dispatch on the tag. A union does this for a record laid out as one of its record members when no other member can see it as a map (not a string-keyed map, nor an open record the record could be taken for): a call returning `R \| Error` went from about 120 to 22 ns | codegen `boxing.rs`, `Type::union_keeps_record_packed` | `81052a96`, `9b722eb1` | removed a whole-record materialisation per iteration in RAPTOR's hottest loop |
+| **Reads of a boxed union in place.** A variant of a union that is not a sum node (one with a list of the union in it, say) is held as a map. A field read through the narrowed name converted the whole map to a record to read one field, and the tag test copied the tag into a box; a number, boolean or string is now read from the map or record itself, and the tag is compared where it is. A record going into a map slot of its own type is no longer boxed on the heap for the store, and a `match` whose value is discarded boxes nothing | `lin-ir` `narrowed_read.rs`, `lower/match_.rs` `emit_discriminator`, `lower/stmt.rs` `discarded_union_branches`; codegen `data/index.rs` `boxed_record_field`, `record_slot_view` | | a rule interpreter 322 → 155 ms; event replay over a map of records 198 → 153 ms |
 | **Same-layout records alias.** A boxed record whose named descriptor is the target's is retained, not projected; across the closure ABI and in partial application too. Records that differ only in a tagged field's type are copied, never aliased (`named_desc_same` never proves two tagged rows equal) | codegen `sealed_project_from_hint` | #628, `a5bee534` | |
 | **Tagged slots.** Fields of any union, `AnyVal`, function or handle type are 16-byte inline `TaggedVal`s (not pointers to boxes, so payload copies stay bitwise and a write allocates nothing), so every named record packs; concrete scalars, strings, arrays and maps are stored into them inline | codegen `store_field_slot` | #622, ADR-025 | `record_nullable_fields` −41%, dijkstra −17% |
 | **Integer-literal unions as `i32` slots** (`DayOfWeek`), and direct GEP indexing of `{ IntLitUnion: V }` records | codegen `types.rs` | `43eec071`, `7edf9d5e` | RAPTOR GROUP −12% |
@@ -699,11 +700,13 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Inline tagged-array reads.** The slot of a `String` (or other tagged) list is addressed inline after the same bounds check | codegen `tagged_array_slot` | | |
 | **Inline flat-array push and set**, guarded on a non-null array of the exact width | codegen `data/array.rs` | `bf31df1f`, #623 | |
 | **Inline record stores.** `xs[i] = record` on an `R[]` retains, stores and releases in place; an immortal, shared or read-only list goes to the runtime | codegen `sealed_ptr_array_set` | | a binary heap of records (2M pops and pushes) 248 to 180 ms |
+| **Inline tagged-list stores.** `xs[i] = v` with `v` a string, a list or a boxed value writes the slot and releases what it held in place; a list with an element shape, an immortal or read-only one, packed storage and a bad index go to `lin_array_set` | codegen `tagged_array_set` | | 50M stores into a `String[]` 332 to 169 ms; GTFS feed load -16% with the row below |
 | **Open-coded array length** as a TBAA-tagged header load | codegen | #616 | |
 | **Bounds-check elision.** A forward dataflow proves `0 <= i < len` (also for `arrayAllocateFilled` lengths and range-for reads, with IRCE) and emits a plain load; this lets LLVM vectorise flat loops | `lin-ir/src/bounds_elide.rs` | `7bc94d4e`, `7dd2883f`, `bb36459b`, `ef1ce4ac` | nbody −10% |
 | **Cold out-of-bounds paths** are `noreturn` and TBAA-tagged so LICM hoists around them | codegen | `ede1f22a` | |
 | **Prefetch in record-list walks.** A `R[]` holds pointers to records, so a list in another order than allocation (after `sortBy`, a shuffle, churn) takes a miss per element. Where an element is read at a counter stepping by one (combinator loops, `range` index loops, `while`) and the loop holds one list, the record 16 elements ahead is prefetched, from 128K records up. Below that the hint only costs time, and where the list is re-read each iteration (`rows[i]` of a top-level binding) its checks cannot leave the loop | `lin-ir/src/record_prefetch.rs`, codegen `compile_ir_prefetch_elem` | | sorted list of 1M records: 16.8 to 11.4 ns per element, with `String` fields 52 to 29; `particles` shuffled (1M) frame loop halved; 2 to 4 more instructions per element on walks of shorter lists |
 | **Positive-only indexing.** A negative index is out of bounds for reads and writes (`arr[-1]` faults; `.at(-1)` counts from the end), so a check is one unsigned compare | codegen, runtime | `65d951ec`, #909 | |
+| **A reloaded length compared with a sign-extended index.** An `Int32` index is compared zero-extended with the length clamped to 2^31, free where the clamp is computed once outside the loop. Where it is computed again inside (a list reached through a record field), a pass over the optimised module compares the sign-extended index with the length instead, the same test two instructions shorter. Sign-extending everywhere cost `compare/bytecode` 3% of wall time, a `movslq` per index | codegen `reloaded_bounds.rs` | | instructions: raptor port -9%, connection scan -9%; connection scan queries -6% wall |
 | **Unchecked sum-array reads** where the array provably holds only packed nodes (literals, `map`/`push` builds, locals, module literals read by index, arrays handed only to read-only callees) | `lin-ir/src/array_form.rs` | #918 | bytecode 35 → 25 ms |
 | **Keep-packed sum arrays.** Sum array elements are stored as packed nodes, read zero-copy and inline, retained inline; assigning a node into a sum array keeps it packed | codegen, runtime | #680, #849, #832, #823 | `Shape[]` read+match 380 → 41 ms |
 | **Box-free sum-array stores.** Pushing, index-assigning or building a literal of a sum node into a `Sum[]` stores `{TAG_SUMNODE, node}` directly and moves the caller's reference into the slot (a retain first when the pass kept the operand), instead of boxing the node, calling `lin_push_dyn`, retaining and freeing the box. Inline when the array is a plain tagged array with room; growth, other element tags, immortal arrays and null go to `lin_array_push_sumnode_owned` / `lin_array_set_sumnode_owned` | codegen `data/array.rs` `sum_array_push_owned_inline`, `data/index.rs`, runtime `array.rs` | #1015 | interp (union tokens) −25% Ir |
@@ -1115,6 +1118,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Faster list growth (4x instead of 2x, or a capacity hint) | Not built. The class counter's `memcpy` is 14% of instructions but not time: 48 ms now, 47 with 4x, 49 with a hint (Rust 30). Only one very large list gains: 10M pushes 15 to 11 ms (4x) or 8 (hint), peak memory 119 to 72 or 47 MB | 10M pushes spread over lists of 1k or 100k do not change (18 to 19 ms, 10 ms). mimalloc's `realloc` never grew a buffer in place (every one of 80,000, 1,500, 22 and 48,000 growths moved, up to 64 MB), so each growth is a copy. If memory matters, use 4x only above a few MB. |
 | A closure that can release something holds itself while it runs, so a caller borrows a closure read from a field or list element instead of retaining it around the call | Not built: about 2% of time on `closures` (retain and release are 11 of the 34 instructions of a handler in `applyAll`; removing them by patching the binary took 700 to 688 ms) | An ownership change that every way of making a closure has to follow, or it is a use after free. |
 | Borrowing a record and the closures in its fields across calls of those closures (`rule["test"](i)` in a `reduce` over rules) | Not built: ceiling 1.4x (about 85M of 122M instructions; each element is retained once and each closure read out of a field once, about 32 of 59 instructions a rule). Deleting the pair by hand in `compare/closures` saves 3% of wall time (693 to 671 ms, median of 9) | The called closures are unknown, so proving that they write neither the list nor the record needs a whole-program effect summary over closures. |
+| Hoisting record-field chains (`net["stops"][i]`) out of loops | Not built. Done by hand in the journey planners: connection scan -4% instructions, raptor +8% | The extra live pointers cost more in spills than the reloads they save. |
 | Closing the rest of `compare/closures` and `compare/records` against Rust | Nothing to build. Hand-edited IR of the `closures` fold: without the closure signature test 0.3%, without the list layout tests and prefetch 0%. The `records` step loop is Rust's, instruction for instruction (91 and 92 a step; 1621 against 1646 ms) | With the boxed path of a closure call out of line, `closures` is 698 against 667 ms, and the count pair in the row above is most of the difference. |
 | Handing an argument's reference to a function that keeps it on every path (the callee stops retaining, the caller's last use stops releasing) | Not built: at most about 2% of instructions | Of 240 benchmarks, stdlib tests and examples, 136 have such a call whose argument is in its last use (1,063 call sites, 657 of them in the test helpers `expect` and `failCompare`). At about 10 to 15 instructions a pair: `interp` 2% (a push per token), RAPTOR load 0.2% (a push per row); `lists`, `records`, `binarytrees`, `hashjoin`, `analytics` and `closures` have at most one such call per run. Calls through function values and into the runtime were not counted. |
 | A fast path in `lin_list_remove_at` for popping a scalar list | `pop` sections of `compare/lists` 6 to 17% fewer instructions, the sections that remove by index or from the front 1 to 9% more; no net gain | The general path is already short, and the extra test is paid by every other removal. |
@@ -1328,6 +1332,48 @@ Master after batch 35 (`ea8f57d91`), median of 7, same machine. `recret` is a bi
 | No per-element retain and release in a loop calling a list of closures that cannot drop them | event emitter, `examples/raspberry-controller` | about 13% of the event emitter's instructions (estimate) |
 | An all-scalar record of at most 16 bytes returned in registers by `$copy` | `recret`, `micro_copy_return`, `micro_copy_width` (no other program built has such a function) | −9% wall on `recret`, measured on a C model of both calling shapes |
 
+### Journey planners: where the time goes (2026-12-25)
+
+The `raptor`, connection scan and transfer pattern planners over a full GTFS feed, master at `bfd9bb32a`, `callgrind` and median wall time. Reference counting, maps and hashing are small in the query loops; the time is in indexing lists reached through record fields.
+
+| phase | wall | G instr | RC | alloc | map | bounds check | hashing | main cost |
+|---|--:|--:|--:|--:|--:|--:|--:|---|
+| feed load (all four) | 920 ms | 18.6 | 6% | 4% | 5% | small | 1% | CSV scan 35%, `String[]` stores 21%, `fromUtf8` 11%, substrings 8% |
+| raptor `createNetwork` | about 0.4 s | about 2.8 | | | | | | |
+| raptor queries | 3.2 s | 37.9 | 5% | 1% | 0% | 18% | 0% | `planFrom` 89% |
+| connection scan queries, 10 rounds | 1.45 s | 1.84 a round | 0% | 0% | 0% | 29% | 1% | `run` 88% |
+| pattern generation, 8 workers | 4.1 s | 29.4 (2 stations) | 7% | 2% | 3% | 13% | 0% | `plan` 66% |
+| pattern queries: load | about 1.7 s | 27.1 | 8% | 4% | 17% | | 0% | `toGtfsData` 10%, integer map lookups 10% |
+| pattern queries, filtered / unfiltered | 110 / 91 ms | 1.0 / 1.4 | 16% / 42% | 15% / 20% | 4% / 3% | | 2% / 1% | the filter closure 15% / freeing the journeys 60% |
+
+Inside the hot functions, the bounds check and clamp were 20% to 33% of instructions and reloading each list's length and data 14% to 23%. The sign-extended compare (§ 2.5), inline stores into tagged lists (§ 2.5) and validating `fromUtf8` in place came out of this.
+
+### Everyday programs against Go and Node, a further ten (2026-12-25)
+
+Release compiler, median of 7, whole process, the same output from all three. Go's figure with `GOMAXPROCS=4` is
+in brackets.
+
+| program | Lin | Go | Node |
+|---|---|---|---|
+| text table layout | 94 ms | 365 ms (270) | 179 ms |
+| configuration merged over defaults | 65 ms | 41 ms (35) | 62 ms |
+| date-range scheduling | 76 ms | 327 ms (208) | 313 ms |
+| CSV to grouped JSON | 200 ms | 438 ms (256) | 484 ms |
+| matrix and statistics | 162 ms | 172 ms (148) | 472 ms |
+| event sourcing with replay | 153 ms | 143 ms (139) | 147 ms |
+| permission checks over nested roles | 180 ms | 458 ms (372) | 294 ms |
+| diff of two record lists | 167 ms | 432 ms (391) | 355 ms |
+| filter, sort, paginate | 57 ms | 226 ms (193) | 163 ms |
+| rule interpreter | 155 ms | 56 ms (40) | 76 ms |
+
+What is left where Lin is behind:
+
+- **A tagged union with a list of itself** (`All = { "rules": Rule[] }`) is not a sum node: only a direct
+  self-reference is. Its variants are maps, every field read is a lookup by name and every `is` test a runtime
+  call. Making `Self[]` and `{ String: Self }` children eligible for sum nodes is the change that closes it.
+- **A record with fields its literal leaves out** (`{ "port": 8000 }` for a record of nullable fields) is held as
+  a map, and each read of it at the record type converts it.
+
 ### JSON against Go and Node (2026-12-25)
 
 Six programs, each reading a document (`r`) and writing it back (`rw`), against Go 1.27.5 `encoding/json` and Node 26. Median of 7, wall time and peak memory; 7 to 22 MB of JSON each. The programs' output agrees.
@@ -1512,7 +1558,7 @@ Single `std` functions over 10 to 100,000 elements, against a hand-written loop 
 | `iterOf` into `reduce`, `for` (each pass fed by the one before) | 17 | 0.65 | 0.25 (plain sum) |
 | `iter` into `reduce`. Not fused: nothing in `std`, the examples or the benchmarks calls `iter`, and splicing its producers needs a second loop form | 20 | | 0.25 |
 | `for`, `reduce` over String elements | 2.9 | | 0.5-0.9 |
-| `set` on a String list | 7 | | 0.5-0.7 |
+| `set` on a String list | 7 | 3.4 | 0.5-0.7 |
 | `pop` then `push`, String list | 10x Go (records 4x) | | |
 | `isEmpty` on a map | 8 | 0.4 or less | 0.4 |
 | `date` | 17 | | 8 |
@@ -1526,6 +1572,30 @@ Single `std` functions over 10 to 100,000 elements, against a hand-written loop 
 | `findMap` over records and Strings: within 1.7x of `for`, no change | 0.6, 0.45 | | |
 | `findLast` over records and Strings: the loop counts every element although it keeps only matches | 1.1 | | |
 | `lines`: one String an element, no change | 1.5-2x Go | | |
+
+The other modules, ns a call, against Go (`benchmarks/stdlib-survey/more.py`):
+
+| Function | Before | After | Go |
+|---|---:|---:|---:|
+| `path.basename`, `stem`, `dirname` | 32-40 | 20 | 7-67 |
+| `path.extname` | 44 | 20 | 1.7 (Go slices) |
+| `path.normalize` | 86 | 61 | 92 |
+| `path.join` (3 parts) | 125 | 54 | 43 |
+| `toHex`, `sha256Hex` (20 bytes) | 32, 102 | 22, 80 | 57, 125 |
+| `constantTimeEqual` | 21 | 6 | |
+| `base64Encode`, `base64Decode` | 68, 68 | 27, 49 | 29, 23 |
+| `hexDecode` | 60 | 39 | 36 |
+| `urlEncode`, `urlDecode` | 78, 82 | 42, 67 | 34, 53 |
+| `base64EncodeString`, `base64DecodeString` | 78, 115 | 35, 80 | 33, 31 |
+| `buildQuery` | 280 | 205 | 190 |
+| `shuffle` of 100 | 960 | 420 | 375 |
+| `sample` 5 of 100 | 132 | 100 | 52 |
+| `random.choice`: its result has a union field under a generic record alias, and is built as a map | 66 | | 2.6 |
+| `bignum.cmp`, `toInt64` over a list: the cost is reading a handle out of the list, which boxes it | 15-17 | | 1-2 |
+| `jqFirst`: the value goes through JSON text on the way in and out (the filter is cached) | 1070 | | |
+
+Number parsing at every width, `datetime` arithmetic, `toJson`/`fromJson`, CSV, regex matching and
+`std/test` (0.8 us a test) are within 2x of Go or faster.
 
 ## 5. Writing fast Lin
 

@@ -371,13 +371,13 @@ impl<'ctx> RuntimeFns<'ctx> {
     /// | lin_sealed_free / lin_sumnode_free | ObjFree | free member of the `lin_obj` family |
     /// | lin_sumnode_release     | RC             | dec refcount + field walk + free — sumnode.rs:242 |
     /// | lin_map_alloc           | AllocatorNoRead| alloc map header, no meaningful arg ptr read — map.rs:631 |
-    /// | lin_map_set             | Writer         | mutates map slots, keys, order array — map.rs:655 |
+    /// | lin_map_set             | Opaque         | counts and releases values reached through its arguments |
     /// | lin_map_get_into        | Opaque         | writes the caller's `out` TaggedVal on homogeneous maps |
     /// | lin_map_release         | RC             | dec refcount + key/value release + free — map.rs:900 |
     /// | lin_union_force_to_map  | Opaque         | may allocate new LinMap, touches multiple arg types |
     /// | lin_map_eq              | Opaque         | walks both maps |
     /// | lin_map_get_int_into    | Opaque         | writes the caller's `out` TaggedVal on homogeneous maps |
-    /// | lin_map_set_int         | Writer         | mutates map slots — map.rs:710 |
+    /// | lin_map_set_int         | Opaque         | counts and releases values reached through its arguments |
     /// | lin_sealed_drop_at_zero | RC             | field walk + free (called from inline dec-to-zero path) — sealed.rs:275 |
     pub(crate) fn new(context: &'ctx Context, module: &Module<'ctx>) -> Self {
         let string_ptr_type = context.ptr_type(AddressSpace::default());
@@ -575,10 +575,9 @@ impl<'ctx> RuntimeFns<'ctx> {
         // lin_map_alloc(hint: i32, key_kind: i32) -> *LinMap — allocs header + order array
         let map_alloc = decl("lin_map_alloc", MemClass::AllocatorNoRead, module.add_function(
             "lin_map_alloc", ptr_type.fn_type(&[i32_type.into(), i32_type.into()], false), None));
-        // lin_map_set: mutates map slots/ctrl/order (argmem write) + may alloc (inaccessible) → Writer
-        // Note: Writer (argmem: readwrite) is correct; the alloc is a minor omission in the
-        // strictest sense but Writer is the dominant effect and more useful for optimization.
-        let map_set = decl("lin_map_set", MemClass::Writer, module.add_function(
+        // lin_map_set and the other map stores count what the stored value points at, and release what
+        // the slot held: memory no argument points to, so no memory attribute describes them.
+        let map_set = decl("lin_map_set", MemClass::Opaque, module.add_function(
             "lin_map_set", void_type.fn_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false), None));
         // lin_map_get_into(map, key, out): rebuilds a homogeneous value into `out` → Opaque
         let map_get_into = module.add_function(
@@ -595,7 +594,7 @@ impl<'ctx> RuntimeFns<'ctx> {
         // lin_map_get_int_into(map, key, out): rebuilds a homogeneous value into `out` → Opaque
         let map_get_int_into = module.add_function(
             "lin_map_get_int_into", ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), ptr_type.into()], false), None);
-        let map_set_int = decl("lin_map_set_int", MemClass::Writer, module.add_function(
+        let map_set_int = decl("lin_map_set_int", MemClass::Opaque, module.add_function(
             "lin_map_set_int", void_type.fn_type(&[ptr_type.into(), i64_type.into(), ptr_type.into()], false), None));
         // lin_map_get_bytes_into / lin_map_set_bytes: byte-slice keyed variants for substring-fusion.
         // get_bytes: writes the caller's `out` → Opaque.
@@ -603,19 +602,19 @@ impl<'ctx> RuntimeFns<'ctx> {
             "lin_map_get_bytes_into",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into(), ptr_type.into()], false), None);
         // set_bytes: Writer (mutates map slots; may alloc new LinString on insert).
-        let map_set_bytes = decl("lin_map_set_bytes", MemClass::Writer, module.add_function(
+        let map_set_bytes = decl("lin_map_set_bytes", MemClass::Opaque, module.add_function(
             "lin_map_set_bytes",
             void_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into(), ptr_type.into()], false), None));
         // upsert_slot_bytes: get-or-insert slot, return raw slot pointer (key@+0, value@+8).
         // Writer: mutates map slots (may alloc new LinString + grow table on first insert).
         // Signature: (map: ptr, key_ptr: ptr, key_len: i32, value_tag: i8, is_new_out: ptr) -> ptr
-        let map_upsert_slot_bytes = decl("lin_map_upsert_slot_bytes", MemClass::Writer, module.add_function(
+        let map_upsert_slot_bytes = decl("lin_map_upsert_slot_bytes", MemClass::Opaque, module.add_function(
             "lin_map_upsert_slot_bytes",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i32_type.into(), i8_type.into(), ptr_type.into()], false), None));
-        let map_upsert_slot = decl("lin_map_upsert_slot", MemClass::Writer, module.add_function(
+        let map_upsert_slot = decl("lin_map_upsert_slot", MemClass::Opaque, module.add_function(
             "lin_map_upsert_slot",
             ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i8_type.into(), ptr_type.into()], false), None));
-        let map_upsert_slot_int = decl("lin_map_upsert_slot_int", MemClass::Writer, module.add_function(
+        let map_upsert_slot_int = decl("lin_map_upsert_slot_int", MemClass::Opaque, module.add_function(
             "lin_map_upsert_slot_int",
             ptr_type.fn_type(&[ptr_type.into(), i64_type.into(), i8_type.into(), ptr_type.into()], false), None));
 

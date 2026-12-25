@@ -95,7 +95,7 @@ func b2i(b bool) int {
 }
 '''
 
-SIZES = [10, 100000]
+SIZES = [int(x) for x in os.environ.get('SURV_SIZES', '10,100000').split(',')]
 
 def program(group, imps, top, setup, keep, cases, gotop, gosetup, goimports):
     base = ['import { print } from "std/io"', 'import { startTimer, elapsed } from "std/time"' if group != 'time' else '', 'import { getEnv } from "std/env"']
@@ -200,4 +200,6 @@ program('template', imports('template', 'iter for range map while', 'array lengt
   'ints.length()', TEMPLATE_CASES, [],
   (GLOOP[:1] + ['for i := range ints { ints[i] = int32(i) }', 'data := map[string]any{"name": "Ada", "count": n, "topic": "engines"}', 'loopData := map[string]any{"xs": ints}',
     'gtpl := template.Must(template.New("a").Parse("Hello {{.name}}, you have {{.count}} messages about {{.topic}}."))', 'gloop := template.Must(template.New("b").Parse("{{range .xs}}{{.}},{{end}}"))'], 'len(ints)'), goimp('bytes', 'text/template'))
+import more
+more.register(program, imports, goimp)
 print(len(os.listdir(P)))

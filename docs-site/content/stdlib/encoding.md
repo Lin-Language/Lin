@@ -13,8 +13,6 @@ Structural URL parsing (scheme, host, path, fragment) is out of scope — see st
 
 ## Reference
 
-### shared tables
-
 #### `utf8Bytes`
 
 ```lin
