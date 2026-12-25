@@ -4717,8 +4717,7 @@ Compresses a byte stream into the **gzip container** format (the output a `.gz` 
 val inflate: (Stream<UInt8[]>) -> Stream<UInt8[]>
 ```
 
-Decompresses a **raw DEFLATE** byte stream (no gzip header/CRC). Invalid input surfaces an `Error`
-in-band.
+Decompresses a **raw DEFLATE** byte stream (no gzip header/CRC). Invalid input surfaces an `Error` in-band at the terminal op: a damaged stream, one that stops before its final block (an empty input included), and bytes after that block. A reader that stops early sees no error from the part it did not read.
 
 ### deflate
 

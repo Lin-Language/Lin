@@ -5178,6 +5178,7 @@ fn test_damaged_compressed_input_reports_the_same_errors() {
     let header = "error: invalid gzip header";
     let block = "error: corrupt deflate stream";
     let whole = text.len().to_string();
+    let cut = "error: truncated deflate stream";
     let two = (text.len() + 7).to_string();
     let cases: Vec<(&str, bool, Vec<u8>, &str)> = vec![
         ("ok.gz", false, g.clone(), &whole),
@@ -5194,9 +5195,12 @@ fn test_damaged_compressed_input_reports_the_same_errors() {
         ("trailing.gz", false, [g.clone(), b"junk after the member".to_vec()].concat(), header),
         ("block.gz", false, reserved_block(g.clone(), 10), block),
         ("ok.df", true, raw.clone(), &whole),
-        ("empty.df", true, Vec::new(), "0"),
+        ("empty.df", true, Vec::new(), cut),
+        ("one.df", true, raw[..1].to_vec(), cut),
+        ("half.df", true, raw[..raw.len() / 2].to_vec(), cut),
+        ("short.df", true, raw[..raw.len() - 1].to_vec(), cut),
         ("block.df", true, reserved_block(raw.clone(), 0), block),
-        ("trailing.df", true, [raw.clone(), b"junk after the stream".to_vec()].concat(), "error: failed to write whole buffer"),
+        ("trailing.df", true, [raw.clone(), b"junk after the stream".to_vec()].concat(), "error: trailing bytes after the end of the deflate stream"),
     ];
     let mut src = String::from(
         "import { print } from \"std/io\"\nimport { readStream, collect, chunks, lines } from \"std/stream\"\n\
@@ -5216,6 +5220,11 @@ fn test_damaged_compressed_input_reports_the_same_errors() {
     // A reader that stops early never reaches the damage at the end.
     src.push_str(&format!("readStream(\"{}\").gunzip().lines().take(2).for(l => print(l))\n", dir.0.join("crc.gz").display()));
     want.extend(["line 0 of the input".to_string(), "line 1 of the input".to_string()]);
+    let half = dir.0.join("half.df").display().to_string();
+    src.push_str(&format!("readStream(\"{half}\").inflate().lines().take(2).for(l => print(l))\n"));
+    src.push_str(&format!("readStream(\"{half}\").chunks(7).inflate().lines().take(1).for(l => print(l))\n"));
+    want.extend(["line 0 of the input".to_string(), "line 1 of the input".to_string()]);
+    want.push("line 0 of the input".to_string());
     assert_eq!(run(&src), want);
     if let Some(out) = run_asan_case(&src, true, true) {
         assert_eq!(out, want);

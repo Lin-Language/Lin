@@ -53,7 +53,8 @@ val inflate = (s: Stream<UInt8[]>): Stream<UInt8[]>
 
 Adapter: decompress a raw DEFLATE byte stream (no gzip header/CRC). Lazy.
 - **`s`** — the upstream raw-DEFLATE byte stream.
-- **Returns** a `Stream<UInt8[]>` of decompressed chunks; a decode fault surfaces in-band as `Error`.
+- **Returns** a `Stream<UInt8[]>` of decompressed chunks; damaged input, input that stops before the
+  final block and bytes after it surface in-band as `Error`.
 
 #### `deflate`
 
