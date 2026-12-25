@@ -1260,7 +1260,7 @@ fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes, pl
             let Instruction::Phi { dst, incomings, .. } = i else { continue };
             // the field read, or it under another type, is the last thing its block does before joining
             let mut boxed = false;
-            let read = incomings.iter().find_map(|(t, from)| {
+            let reads = incomings.iter().filter_map(|(t, from)| {
                 let mut wanted = *t;
                 for i in func.block(*from)?.instructions.iter().rev() {
                     match i {
@@ -1278,7 +1278,8 @@ fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes, pl
                 }
                 None
             });
-            let Some(read) = read else { continue };
+            // (every arm is walked: a box on any of them makes the joined value one)
+            let Some(read) = reads.fold(None, |first, t| first.or(Some(t))) else { continue };
             if only_passed_through(func, writes, plans, block, *dst, boxed) {
                 out.push((*dst, read));
             }
@@ -1330,7 +1331,7 @@ fn chain_incomings(func: &LinFunction, phi: Temp) -> Option<Vec<Temp>> {
 /// comparison, a copy of its scalar, a measurement, a field read) and every path from the phi to that
 /// use runs only instructions that release nothing and write nothing but scalars.
 ///
-/// `boxed`: the value is a box made for the join. Codegen keeps it on the stack while it is only
+/// `boxed`: on some arm the value is a box made for the join. Codegen keeps it on the stack while it is only
 /// tested and compared; interpolating or unboxing it puts it on the heap, where it is freed before
 /// the join, so those uses are not allowed.
 fn only_passed_through(func: &LinFunction, writes: &crate::rc_elide::Writes, plans: &Plans, block: &BasicBlock, value: Temp, boxed: bool) -> bool {

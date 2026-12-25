@@ -17647,3 +17647,32 @@ val decoded = Top.fromJson(raw)
         check(got);
     }
 }
+
+#[test]
+fn test_a_join_of_field_reads_where_only_one_arm_is_boxed() {
+    let out = run_rc_exact(
+        r#"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { length } from "std/array"
+type A = { "v": String | Null }
+type B = { "v": String }
+val pad = (): Int32 => range(0, 30).map(i => "p${i}").length()
+val mkA = (i: Int32): A | Null => if i % 3 == 0 then null else { "v": "a${i}" }
+val mkB = (i: Int32): B | Null => if i % 2 == 0 then null else { "v": "b${i}" }
+val one = (a: A | Null, b: B | Null): Null =>
+  print("${if a != null then a["v"] else if b != null then b["v"] else null} ${pad()}")
+  print("${if b != null then b["v"] else if a != null then a["v"] else null} ${pad()}")
+  print("${(if a != null then a["v"] else if b != null then b["v"] else null) ?? "none"} ${pad()}")
+  print("${(if b != null then b["v"] else if a != null then a["v"] else null) ?? "none"} ${pad()}")
+range(0, 4).for(i => one(mkA(i), mkB(i)))
+"#,
+    );
+    let expected: Vec<String> = [
+        "null", "null", "none", "none", "a1", "b1", "a1", "b1", "a2", "a2", "a2", "a2", "b3", "b3", "b3", "b3",
+    ]
+    .iter()
+    .map(|v| format!("{v} 30"))
+    .collect();
+    assert_eq!(out, expected);
+}
