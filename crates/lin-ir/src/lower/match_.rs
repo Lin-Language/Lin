@@ -2001,7 +2001,7 @@ fn object_pattern_parts(
     let by_type = object_pattern_decided_by_type(static_ty, tp, &required_fields, &str_fields);
     let mut cond = builder.alloc_temp(Type::Bool);
     let mut layouts = Vec::new();
-    if str_fields.is_empty() && !required_fields.is_empty() && !by_type {
+    if !required_fields.is_empty() && !by_type {
         let mut members = Vec::new();
         if super::member_test::members(static_ty, &[], 0, &mut members) && (2..=8).contains(&members.len()) {
             layouts = members.into_iter().filter(|m| matches!(m, Type::Object { .. })).collect();

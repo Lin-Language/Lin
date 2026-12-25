@@ -14416,3 +14416,96 @@ print("${over({ "kind": "done" }, "x")}")
     let body = body.split("\n}").next().unwrap();
     assert!(!body.contains("@lin_tagged_") && !body.contains("@lin_unbox_"), "the field is boxed: {body}");
 }
+
+#[test]
+fn test_a_type_test_over_a_union_answers_the_same_however_the_record_was_made() {
+    let source = r##"
+import { print } from "std/io"
+import { map, for } from "std/iter"
+import { async, await, frozen } from "std/async"
+import { parseBody } from "std/http"
+
+type Named = { "name": String }
+type Aged = { "age": Int32 }
+type Person = Named & Aged
+type Fail = { "type": "error", "message": String }
+type Wrap = { "inner": { "k": Int32 }, "tag": "w" }
+type Maybe = { "note": String | Null, "id": Int32 }
+type U = Person | Fail | Wrap | Maybe
+type N = String | Null
+
+val kind = (v: U): String =>
+  return match v
+    is Fail => "fail ${v["message"]}"
+    is { "tag": "w", "inner": { "k": k } } => "wrap ${k}"
+    is { "note": n, "id": i } => "maybe ${n} ${i}"
+    is Person => "person ${v["name"]} ${v["age"]}"
+    else => "other"
+
+val shape = (v: U): String =>
+  return match v
+    has { "type": "error", "message": m } => "fail ${m}"
+    has { "tag": "w" } => "wrap"
+    has { "note": n } when n != null => "note ${n}"
+    has { "name": name } => "name ${name}"
+    else => "other"
+
+val loose = (v: U): String =>
+  return match v
+    is { "type": "error", "message": String } => "E"
+    is { "note": N, "id": Int32 } => "M"
+    is { "name": String, "age": Int32 } => "P"
+    else => "W"
+
+val person: Person = { "name": "a", "age": 3 }
+val extra: Person = { "name": "b", "age": 4, "type": "error", "message": "extra" }
+val fail: Fail = { "type": "error", "message": "boom" }
+val wrap: Wrap = { "inner": { "k": 9 }, "tag": "w" }
+val none: Maybe = { "note": null, "id": 1 }
+val some: Maybe = { "note": "x", "id": 2 }
+val all: U[] = [person, extra, fail, wrap, none, some]
+val show = (v: U): String => "${kind(v)}; ${shape(v)}; ${loose(v)}"
+all.map(show).for(print)
+val cold: U[] = frozen(all)
+cold.map(show).for(print)
+print(async(() => all.map(show)).await())
+all.map(v => async(() => v).await()).map(show).for(print)
+val bodies = ["{\"message\":\"m\",\"type\":\"error\"}", "{\"type\":\"error\"}", "{\"age\":1,\"name\":\"j\"}", "{\"id\":3}", "{\"note\":null,\"id\":3}", "{\"tag\":\"w\",\"inner\":{\"k\":1}}"]
+bodies.for(b =>
+  val parsed = parseBody({ "body": b })
+  if parsed is Fail then print("parsed fail ${parsed["message"]}")
+  else if parsed is Person then print("parsed ${show(parsed)}")
+  else if parsed is Maybe then print("parsed ${show(parsed)}")
+  else if parsed is Wrap then print("parsed ${show(parsed)}")
+  else print("parsed neither")
+)
+"##;
+    let want = [
+        r#"person a 3; name a; P"#,
+        r#"person b 4; name b; P"#,
+        r#"fail boom; fail boom; E"#,
+        r#"wrap 9; wrap; W"#,
+        r#"maybe null 1; other; M"#,
+        r#"maybe x 2; note x; M"#,
+        r#"person a 3; name a; P"#,
+        r#"person b 4; name b; P"#,
+        r#"fail boom; fail boom; E"#,
+        r#"wrap 9; wrap; W"#,
+        r#"maybe null 1; other; M"#,
+        r#"maybe x 2; note x; M"#,
+        r#"["person a 3; name a; P", "person b 4; name b; P", "fail boom; fail boom; E", "wrap 9; wrap; W", "maybe null 1; other; M", "maybe x 2; note x; M"]"#,
+        r#"person a 3; name a; P"#,
+        r#"person b 4; name b; P"#,
+        r#"fail boom; fail boom; E"#,
+        r#"wrap 9; wrap; W"#,
+        r#"maybe null 1; other; M"#,
+        r#"maybe x 2; note x; M"#,
+        r#"parsed fail m"#,
+        r#"parsed neither"#,
+        r#"parsed person j 1; name j; P"#,
+        r#"parsed maybe null 3; other; M"#,
+        r#"parsed maybe null 3; other; M"#,
+        r#"parsed wrap 1; wrap; W"#,
+    ];
+    assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), want);
+}
