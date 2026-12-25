@@ -796,7 +796,7 @@ impl Checker {
                                 *slot = v.ty();
                             }
                         }
-                        Type::object(declared)
+                        Type::object(declared.into())
                     }
                     Type::Map { key, value, .. } if Self::is_plain_data(&value) => {
                         fields = fields.into_iter().map(|(k, v)| (k, widen(as_number(v, &value)))).collect();
@@ -2292,7 +2292,7 @@ impl Checker {
                         if let Type::TypeVar(id) = p {
                             if !crate::compat::is_rigid_type_param(*id) {
                                 if let Some(Type::Object { fields, .. }) = crate::compat::record_bound(*id) {
-                                    d.insert(*id, Type::object_sealing(fields));
+                                    d.insert(*id, Type::object_sealing(fields.into()));
                                 }
                             }
                         }
@@ -4676,7 +4676,7 @@ impl Checker {
             [Type::Object { fields: wanted, .. }] => Some(wanted),
             _ => None,
         };
-        let typed = self.infer_object_with(fields, *span, wanted, spreads)?;
+        let typed = self.infer_object_with(fields, *span, wanted.map(|w| &**w), spreads)?;
         if self.record_expr_types {
             self.expr_type_records.push((expr.span(), expr.full_span(), typed.ty()));
         }
@@ -5461,7 +5461,7 @@ impl Checker {
                 let literal_variants: Vec<&IndexMap<String, Type>> = bodies
                     .iter()
                     .filter_map(|v| match v {
-                        Type::Object { fields: f, .. } if f.values().any(is_literal_tag) => Some(f),
+                        Type::Object { fields: f, .. } if f.values().any(is_literal_tag) => Some(&**f),
                         _ => None,
                     })
                     .collect();
@@ -5518,7 +5518,7 @@ impl Checker {
                         })
                         .collect();
                     // Resolve each variant to its Object form (expanding a Named alias once).
-                    let resolved_variants: Vec<(IndexMap<String, Type>, bool)> = variants
+                    let resolved_variants: Vec<(crate::types::Fields, bool)> = variants
                         .iter()
                         .filter(|v| !matches!(v, Type::Object { fields: f, .. }
                             if f.values().any(is_literal_tag)))
@@ -5538,7 +5538,7 @@ impl Checker {
                             }
                         })
                         .collect();
-                    let structural_candidates: Vec<&(IndexMap<String, Type>, bool)> =
+                    let structural_candidates: Vec<&(crate::types::Fields, bool)> =
                         resolved_variants
                             .iter()
                             .filter(|(f, _)| {
@@ -5624,7 +5624,7 @@ impl Checker {
     fn shared_literal_fields(
         &mut self,
         fields: &[ObjectField],
-        records: &[&(IndexMap<String, Type>, bool)],
+        records: &[&(crate::types::Fields, bool)],
     ) -> Option<IndexMap<String, Type>> {
         let values: Vec<(&String, &Expr)> = fields
             .iter()

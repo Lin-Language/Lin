@@ -1194,7 +1194,7 @@ mod slot_tests {
     #[test]
     fn equal_record_types_place_their_fields_alike() {
         let record = |fields: &[(&str, Type)]| fields.iter().map(|(k, t)| (k.to_string(), t.clone())).collect::<indexmap::IndexMap<_, _>>();
-        let inner = |sealed| Type::Object { fields: record(&[("p", Type::Int32)]), sealed, name: None };
+        let inner = |sealed| Type::Object { fields: record(&[("p", Type::Int32)]).into(), sealed, name: None };
         let a = record(&[("flag", Type::Bool), ("s", Type::Str), ("n", Type::Int32), ("big", Type::Int64), ("in", inner(true)), ("u", Type::UInt8)]);
         let mut b = a.clone();
         b.reverse();

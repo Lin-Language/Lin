@@ -732,7 +732,7 @@ mod tests {
     #[test]
     fn a_record_round_trip_of_a_union_parameter_is_not_an_alias() {
         let u = Type::TypeVar(u32::MAX);
-        let rec = Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("a".into()))]), sealed: true, name: None };
+        let rec = Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("a".into()))]).into(), sealed: true, name: None };
         let coerce = |from: &Type, to: &Type, dst: u32, src: u32| Instruction::Coerce { dst: Temp(dst), src: Temp(src), from_ty: from.clone(), to_ty: to.clone() };
         let f = func(1, "round", vec![(Temp(0), u.clone())], vec![coerce(&u, &rec, 1, 0), coerce(&rec, &u, 2, 1)], Terminator::Return(Some(Temp(2))), u.clone());
         assert_eq!(ret_may_alias_param(&module(vec![f]), &HashMap::new(), true).get(&FuncId(1)), Some(&false));
@@ -748,7 +748,7 @@ mod tests {
     /// the caller owns).
     #[test]
     fn an_identity_conversion_aliases_only_a_boxed_parameter() {
-        let rec = Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("a".into()))]), sealed: true, name: None };
+        let rec = Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("a".into()))]).into(), sealed: true, name: None };
         let nullable = Type::Union(vec![rec.clone(), Type::Null]);
         let mk = |repr: Repr| {
             let mut f = func(
@@ -798,8 +798,8 @@ mod tests {
     fn freeze_is_fresh_only_for_a_boxed_union_argument() {
         let u = Type::TypeVar(u32::MAX);
         let sum = Type::Union(vec![
-            Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("a".into()))]), sealed: true, name: None },
-            Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("b".into()))]), sealed: true, name: None },
+            Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("a".into()))]).into(), sealed: true, name: None },
+            Type::Object { fields: indexmap::IndexMap::from([("k".to_string(), Type::StrLit("b".into()))]).into(), sealed: true, name: None },
         ]);
         let mk = |arg_ty: Type, repr: Repr| {
             let mut f = func(

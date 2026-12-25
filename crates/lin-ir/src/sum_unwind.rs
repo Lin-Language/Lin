@@ -443,7 +443,7 @@ mod tests {
             let mut fields = IndexMap::new();
             fields.insert("k".to_string(), Type::StrLit(tag.to_string()));
             fields.insert(field.0.to_string(), field.1);
-            Type::Object { fields, sealed: true, name: None }
+            Type::Object { fields: fields.into(), sealed: true, name: None }
         };
         Type::Union(vec![variant("a", ("v", Type::Int32)), variant("b", ("s", Type::Str))])
     }

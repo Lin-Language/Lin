@@ -860,7 +860,7 @@ fn substitute(
                 .iter()
                 .map(|(k, v)| substitute(v, params, args, env, visiting).map(|t| (k.clone(), t)))
                 .collect();
-            Ok(Type::Object { fields: substituted?, sealed: *sealed, name: None })
+            Ok(Type::Object { fields: (substituted?).into(), sealed: *sealed, name: None })
         }
         Type::Array(inner) => Ok(Type::Array(Box::new(substitute(inner, params, args, env, visiting)?))),
         Type::FixedArray(types) => {

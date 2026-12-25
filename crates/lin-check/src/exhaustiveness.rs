@@ -545,7 +545,7 @@ fn union_discriminant_key(variants: &[Type]) -> Option<String> {
     let records: Vec<&indexmap::IndexMap<String, Type>> = variants
         .iter()
         .map(|v| match v {
-            Type::Object { fields, .. } => Some(fields),
+            Type::Object { fields, .. } => Some(&**fields),
             _ => None,
         })
         .collect::<Option<Vec<_>>>()?;

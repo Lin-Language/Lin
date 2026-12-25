@@ -2114,7 +2114,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             lowered_spreads_opt[si] = Some(dst);
                         } else if is_sealed_scalar_repr(&sty) {
                             let to = Type::object(match &sty {
-                                Type::Object { fields, .. } => fields.clone(),
+                                Type::Object { fields, .. } => fields.clone().into(),
                                 _ => unreachable!(),
                             });
                             let dst = builder.alloc_temp(to.clone());
@@ -2210,7 +2210,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 // pushing it raw under TAG_RECORD makes the array's release/serialize walk it as
                 // map entries → heap corruption).
                 Type::Array(inner) if is_sealed_scalar_repr(inner) => match inner.as_ref() {
-                    Type::Object { fields, .. } => Type::object(fields.clone()),
+                    Type::Object { fields, .. } => Type::object(fields.clone().into()),
                     _ => unreachable!(),
                 },
                 // KEEP: UNBOXED SUM TYPE (unboxed-sumtype Stage 1): a `Shape[]` is a BOXED `Object[]`
@@ -2468,7 +2468,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // as a map (#714).
             if let Type::Named(n) = &obj_ty {
                 if let Some(fields) = Type::named_record_fields(n) {
-                    let resolved = Type::Object { fields, sealed: true, name: Some(n.clone()) };
+                    let resolved = Type::Object { fields: fields.into(), sealed: true, name: Some(n.clone()) };
                     if is_sealed_scalar_repr(&resolved) {
                         obj_ty = resolved;
                     }
@@ -4111,7 +4111,7 @@ fn record_into_boxed_slot(t: Temp, vty: &Type, by_pointer: bool, builder: &mut F
         return t;
     }
     let Type::Object { fields, .. } = vty else { unreachable!() };
-    let to = if by_pointer { Type::TypeVar(u32::MAX) } else { Type::object(fields.clone()) };
+    let to = if by_pointer { Type::TypeVar(u32::MAX) } else { Type::object(fields.clone().into()) };
     let dst = builder.alloc_temp(to.clone());
     builder.emit(Instruction::Coerce { dst, src: t, from_ty: vty.clone(), to_ty: to });
     dst

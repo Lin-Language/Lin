@@ -175,7 +175,7 @@ pub(crate) fn try_lower_sealed_literal_into_named(
     if !afields.keys().all(|k| fields.iter().any(|(fk, _)| fk == k)) {
         return None;
     }
-    let sealed_ty = Type::sealed_object(afields.clone());
+    let sealed_ty = Type::sealed_object(afields.clone().into());
     try_lower_sealed_literal(a, &sealed_ty, builder, ctx)
 }
 

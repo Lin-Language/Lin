@@ -702,7 +702,7 @@ impl Checker {
                     .map(|(k, t)| (k.clone(), t.clone()))
                     .collect();
                 let holds = left.values().any(holds_function);
-                Some((Type::Object { fields: left, sealed: false, name: None }, holds))
+                Some((Type::Object { fields: left.into(), sealed: false, name: None }, holds))
             }
             map @ Type::Map { value, .. } => Some((map.clone(), holds_function(value))),
             Type::Union(members) => {

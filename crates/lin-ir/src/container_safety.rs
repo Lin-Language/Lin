@@ -738,7 +738,7 @@ impl<'a> Pass<'a> {
         }
         if exact && !choice {
             let Type::Object { fields, .. } = unfolded(ret_type) else { return None };
-            origins.push(Type::object_sealing(fields));
+            origins.push(Type::object_sealing(fields.into()));
         }
         let origin = if origins.len() == 1 { origins.remove(0) } else { Type::Union(origins) };
         Some((ret_type.clone(), origin))
@@ -1690,7 +1690,7 @@ fn close_hidden_params(params: &[TypedParam]) -> Vec<TypedParam> {
     let mut closed = params.to_vec();
     for p in closed.iter_mut() {
         if let Some(Type::Object { fields, .. }) = lin_check::compat::record_bound_of(&p.ty) {
-            p.ty = Type::object_sealing(fields);
+            p.ty = Type::object_sealing(fields.into());
         }
     }
     closed
@@ -1739,7 +1739,7 @@ fn record_difference(from: &Type, to: &Type) -> (Vec<String>, String, bool) {
         .map(|(k, t)| (k.clone(), t.clone()))
         .collect();
     let left_out = kept.len() < to_fields.len();
-    (differs, inline_type(&Type::Object { fields: kept, sealed, name: None }), left_out)
+    (differs, inline_type(&Type::Object { fields: kept.into(), sealed, name: None }), left_out)
 }
 
 fn names_a_type(t: &Type) -> bool {
