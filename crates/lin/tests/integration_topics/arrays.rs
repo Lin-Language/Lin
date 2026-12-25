@@ -13766,3 +13766,62 @@ walk({{ "stops": [1, 2, 3], "seen": [] }}, [0, 1, 2, bad()])
         assert!(err.contains(" out of bounds (len 3)"), "{index}: {err}");
     }
 }
+
+// A store into a tagged list is inline where the list is a plain one (`tagged_array_set`).
+const TAGGED_STORES: &str = r#"import { print } from "std/io"
+import { push, set, length } from "std/array"
+import { range, for } from "std/iter"
+
+val module: String[] = ["m", "n"]
+
+val main = () =>
+  range(0, 200).for(round =>
+    var words: String[] = ["a${round}", "b", "c"]
+    words[0] = words[0]
+    words[1] = words[0]
+    words[2] = "c${round}"
+    words.set(1, "d${round}")
+    var mixed: (String | Int32 | Null)[] = [1, "two${round}", null]
+    mixed[0] = "s${round}"
+    mixed[1] = null
+    mixed[2] = 3
+    mixed[0] = mixed[2]
+    var lists: String[][] = [["x${round}"], []]
+    lists[1] = lists[0]
+    lists[0] = ["y${round}"]
+    var self: AnyVal[] = [0, "s${round}"]
+    self[1] = "t${round}"
+    var seen: String[] = ["p${round}"]
+    val view: AnyVal = seen
+    seen[0] = "q${round}"
+    module[0] = "m${round}"
+    if round == 199 then
+      print("${words} ${mixed} ${lists} ${self} ${seen} ${view} ${module}")
+  )
+
+main()
+"#;
+
+#[test]
+fn test_tagged_list_stores() {
+    let out = run(TAGGED_STORES);
+    assert_eq!(
+        out,
+        vec![r#"["a199", "d199", "c199"] [3, null, 3] [["y199"], ["x199"]] [0, "t199"] ["q199"] ["q199"] ["m199", "n"]"#]
+    );
+    if let Some(live) = live_allocs_with_leak_runtime(TAGGED_STORES, "tagged_stores") {
+        let Some(base) = live_allocs_with_leak_runtime(&TAGGED_STORES.replace("range(0, 200)", "range(199, 200)"), "tagged_stores_once") else { return };
+        assert_eq!(live, base, "a stored or replaced element was not released");
+    }
+}
+
+#[test]
+fn test_tagged_list_store_faults() {
+    for (index, message) in [("1", "array index 1 out of bounds (len 1)"), ("0 - 1", "array index -1 out of bounds (len 1)")] {
+        let src = format!(
+            "val at = (): Int32 => {index}\nval main = () =>\n  var xs: String[] = [\"a\"]\n  xs[at()] = \"z\"\n\nmain()\n"
+        );
+        let err = run_expecting_fault(&src);
+        assert!(err.contains(message), "{src}\n{err}");
+    }
+}
