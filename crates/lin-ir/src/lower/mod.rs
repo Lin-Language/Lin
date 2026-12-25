@@ -27,7 +27,8 @@ mod packed_source;
 mod string_reads;
 mod splice;
 mod conv;
-pub use conv::{aliases_source, named_record_projection_is_fresh, nullable_record_projection_is_fresh, nullable_record_target_is_identity, repr_box_is_fresh, repr_projection_is_fresh, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
+mod swap;
+pub use conv::{aliases_source, plan_aliases_source, named_record_projection_is_fresh, nullable_record_projection_is_fresh, nullable_record_target_is_identity, repr_box_is_fresh, repr_projection_is_fresh, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
 mod match_;
 mod member_test;
 mod narrowed_chain;
@@ -58,6 +59,8 @@ pub(crate) use string_reads::*;
 pub(crate) use match_::*;
 pub(crate) use func::*;
 pub(crate) use effects::*;
+pub use effects::SharedEffects;
+mod private_maps;
 pub(crate) use fused_ends::*;
 pub(crate) use zip::*;
 pub(crate) use block_search::*;
@@ -95,7 +98,7 @@ pub fn lower_module_with_imports(
     imports: &std::collections::BTreeMap<String, TypedModule>,
     replaced: &crate::monomorphize::ReplacedExports,
 ) -> (LinModule, Vec<lin_common::Diagnostic>) {
-    lower_entry_module_with_imports(module, imports, replaced, None, true)
+    lower_entry_module_with_imports(module, imports, replaced, None, true, &SharedEffects::default())
 }
 
 /// Like `lower_module_with_imports`, for an ENTRY module that a dependency imports back (#298).
@@ -113,6 +116,7 @@ pub fn lower_entry_module_with_imports(
     replaced: &crate::monomorphize::ReplacedExports,
     entry_key: Option<&str>,
     inline_named_reducers: bool,
+    effects: &SharedEffects,
 ) -> (LinModule, Vec<lin_common::Diagnostic>) {
     // Monomorphization: materialize concrete copies of generic functions (single-module
     // `identity$Int32` AND cross-module `std_array_map$…`) and route calls to them BEFORE lowering,
@@ -161,7 +165,7 @@ pub fn lower_entry_module_with_imports(
     ctx.replaced_syms = replaced_symbols(replaced);
     // A mocked export is not the body the module declares.
     if replaced.is_empty() {
-        ctx.effects = EffectIndex::new(module, imports);
+        ctx.effects = EffectIndex::new(module, imports, effects);
         ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports, true);
     }
     ctx.intrinsics = module.intrinsics.clone();
@@ -790,7 +794,7 @@ fn register_call_aliases(
 pub fn lower_import_module(module: &TypedModule, module_key: &str) -> LinModule {
     let no_imports: std::collections::BTreeMap<String, TypedModule> = Default::default();
     let no_replaced: std::collections::HashSet<String> = std::collections::HashSet::new();
-    lower_import_module_with_imports(module, module_key, &no_imports, &no_replaced, &HashMap::new(), true)
+    lower_import_module_with_imports(module, module_key, &no_imports, &no_replaced, &HashMap::new(), true, &SharedEffects::default())
 }
 
 /// Like `lower_import_module`, but with the program's already-typed imported modules so an import
@@ -806,6 +810,7 @@ pub fn lower_import_module_with_imports(
     replaced_exports: &std::collections::HashSet<String>,
     all_replaced: &crate::monomorphize::ReplacedExports,
     inline_named_reducers: bool,
+    effects: &SharedEffects,
 ) -> LinModule {
     // Monomorphize this import's generic calls: its OWN single-module sibling calls (e.g. stdlib
     // `sum`/`min` calling the now-generic `reduce`) AND any CROSS-MODULE generic call it makes into
@@ -830,7 +835,7 @@ pub fn lower_import_module_with_imports(
     ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(all_replaced);
     if all_replaced.is_empty() {
-        ctx.effects = EffectIndex::new(module, imports);
+        ctx.effects = EffectIndex::new(module, imports, effects);
         ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports, true);
     }
     ctx.intrinsics = module.intrinsics.clone();

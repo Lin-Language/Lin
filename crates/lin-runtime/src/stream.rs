@@ -1632,9 +1632,12 @@ impl StreamSource for CycleSource {
 // `UInt8[]` box; propagate upstream `Err` straight through; close the upstream in `close()`.
 // -------------------------------------------------------------------------
 
-use flate2::write::{DeflateDecoder, DeflateEncoder, GzEncoder, MultiGzDecoder};
-use flate2::Compression;
+use flate2::write::{DeflateEncoder, GzEncoder, MultiGzDecoder};
+use flate2::{Compression, Decompress, FlushDecompress, Status};
 use std::io::Write;
+
+/// The level every compressor writes at: with zlib-rs, level 7 gives output of the usual size.
+const COMPRESSION_LEVEL: u32 = 7;
 
 // The (de)compression engine behind a `CodecSource`. We use flate2's WRITE-based streaming
 // wrappers, each writing into an owned `Vec<u8>` sink: feeding a chunk via `write_all` runs it
@@ -1642,16 +1645,58 @@ use std::io::Write;
 // INCREMENTAL, one upstream chunk at a time (no whole-buffer convenience fns). After each feed we
 // drain the sink; at upstream EOF we `try_finish()` and drain the tail.
 //
-// (Deviation note: the brief asked for the low-level `Compress`/`Decompress` mem API. With the
-// pure-Rust `miniz_oxide` backend the gzip CONTAINER framing is only reachable through these
-// write wrappers — `Compress::new_gzip`/`Decompress::new_gzip` are gated behind a C-zlib feature
-// we deliberately do not enable. The write wrappers give the same incremental, chunk-at-a-time
-// behaviour, so all four codecs share this one uniform driver.)
+// Raw DEFLATE has no trailer to check, and the write wrapper does not say whether the stream ended,
+// so `inflate` drives the engine itself (`Inflate`).
 enum Codec {
     GzEnc(GzEncoder<Vec<u8>>),
     GzDec(MultiGzDecoder<Vec<u8>>),
     DfEnc(DeflateEncoder<Vec<u8>>),
-    DfDec(DeflateDecoder<Vec<u8>>),
+    DfDec(Inflate),
+}
+
+/// A raw DEFLATE decoder writing into `sink`, which holds the input to ending with its final block.
+struct Inflate {
+    engine: Decompress,
+    sink: Vec<u8>,
+    ended: bool,
+}
+
+impl Inflate {
+    fn new() -> Self {
+        Inflate { engine: Decompress::new(false), sink: Vec::new(), ended: false }
+    }
+
+    fn write_all(&mut self, mut input: &[u8]) -> std::io::Result<()> {
+        let invalid = |message: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, message);
+        loop {
+            if self.ended {
+                return match input {
+                    [] => Ok(()),
+                    _ => Err(invalid("trailing bytes after the end of the deflate stream")),
+                };
+            }
+            self.sink.reserve(32 * 1024);
+            let (read, written) = (self.engine.total_in(), self.engine.total_out());
+            let status = self
+                .engine
+                .decompress_vec(input, &mut self.sink, FlushDecompress::None)
+                .map_err(|_| invalid("corrupt deflate stream"))?;
+            input = &input[(self.engine.total_in() - read) as usize..];
+            self.ended = status == Status::StreamEnd;
+            // A full sink may have left output behind in the engine.
+            let stalled = self.engine.total_in() == read && self.engine.total_out() == written;
+            if !self.ended && (stalled || (input.is_empty() && self.sink.len() < self.sink.capacity())) {
+                return Ok(());
+            }
+        }
+    }
+
+    fn try_finish(&mut self) -> std::io::Result<()> {
+        if self.ended {
+            return Ok(());
+        }
+        Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "truncated deflate stream"))
+    }
 }
 
 impl Codec {
@@ -1679,7 +1724,7 @@ impl Codec {
             Codec::GzEnc(w) => std::mem::take(w.get_mut()),
             Codec::GzDec(w) => std::mem::take(w.get_mut()),
             Codec::DfEnc(w) => std::mem::take(w.get_mut()),
-            Codec::DfDec(w) => std::mem::take(w.get_mut()),
+            Codec::DfDec(w) => std::mem::take(&mut w.sink),
         }
     }
 }
@@ -2290,7 +2335,7 @@ pub unsafe extern "C" fn lin_stream_gzip(s: *const u8) -> *mut u8 {
     let up = own_upstream(s);
     StreamBox::new_boxed(Box::new(CodecSource {
         up,
-        codec: Codec::GzEnc(GzEncoder::new(Vec::new(), Compression::default())),
+        codec: Codec::GzEnc(GzEncoder::new(Vec::new(), Compression::new(COMPRESSION_LEVEL))),
         upstream_done: false,
         finished: false,
     }))
@@ -2302,7 +2347,7 @@ pub unsafe extern "C" fn lin_stream_inflate(s: *const u8) -> *mut u8 {
     let up = own_upstream(s);
     StreamBox::new_boxed(Box::new(CodecSource {
         up,
-        codec: Codec::DfDec(DeflateDecoder::new(Vec::new())),
+        codec: Codec::DfDec(Inflate::new()),
         upstream_done: false,
         finished: false,
     }))
@@ -2314,7 +2359,7 @@ pub unsafe extern "C" fn lin_stream_deflate(s: *const u8) -> *mut u8 {
     let up = own_upstream(s);
     StreamBox::new_boxed(Box::new(CodecSource {
         up,
-        codec: Codec::DfEnc(DeflateEncoder::new(Vec::new(), Compression::default())),
+        codec: Codec::DfEnc(DeflateEncoder::new(Vec::new(), Compression::new(COMPRESSION_LEVEL))),
         upstream_done: false,
         finished: false,
     }))

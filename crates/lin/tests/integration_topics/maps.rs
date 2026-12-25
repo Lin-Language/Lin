@@ -5073,8 +5073,8 @@ print("${m.keys()[0]} ${m.keys()[199]}")
     let big = src.replace("3200", "30200");
     let (live_big, total_big) = leak_counts_with_leak_runtime_env(&big, "omit_front_big", &[]).unwrap();
     assert_eq!(live, live_big, "maps or keys leaked");
-    // A key, and the list of one key handed to `omit`, per step.
-    assert!(total_big < total + 27_000 * 4, "a map per step: {total} -> {total_big}");
+    // A key per step: the list of one key written out for `omit` is not built.
+    assert!(total_big < total + 27_000 * 2, "an allocation besides the key per step: {total} -> {total_big}");
 }
 
 /// The length of `keys(m)`, `values(m)` and `entries(m)` is the map's, and no list is made for it.
@@ -5110,4 +5110,197 @@ print("${total}")
     };
     assert!(total < 200, "a list per length: {total} allocations");
     assert!(live < 40, "{live} allocations live");
+}
+
+const WALK_WHILE_WRITING_ITSELF: &str = r#"
+import { print } from "std/io"
+import { for } from "std/iter"
+import { values, entries } from "std/object"
+import { push } from "std/array"
+
+type M = { String: Int32 }
+type Holder = { "inner": M }
+
+val make = (): M => { "a": 1, "b": 2 }
+val same = (m: M): M => m
+
+val secondName = (): Int32[] =>
+  val out = make()
+  val m = out
+  val seen: Int32[] = []
+  m.values().for(v =>
+    out["b"] = v + 10
+    seen.push(v))
+  return seen
+
+val recordField = (): Int32[] =>
+  val out = make()
+  val holder: Holder = { "inner": out }
+  val seen: Int32[] = []
+  holder["inner"].values().for(v =>
+    out["b"] = v + 10
+    seen.push(v))
+  return seen
+
+val capturedVar = (): Int32[] =>
+  val out = make()
+  var m: M = {}
+  val take = () =>
+    m = out
+    return null
+  take()
+  val seen: Int32[] = []
+  m.values().for(v =>
+    out["b"] = v + 10
+    seen.push(v))
+  return seen
+
+val returnedArgument = (): Int32[] =>
+  val out = make()
+  val m = same(out)
+  val seen: Int32[] = []
+  m.values().for(v =>
+    out["b"] = v + 10
+    seen.push(v))
+  return seen
+
+val walkedItself = (): Int32[] =>
+  val out = make()
+  val seen: Int32[] = []
+  out.values().for(v =>
+    out["b"] = v + 10
+    seen.push(v))
+  return seen
+
+val inAList = (): Int32[] =>
+  val out = make()
+  val all: M[] = [out]
+  val seen: Int32[] = []
+  all[0].values().for(v =>
+    out["b"] = v + 10
+    seen.push(v))
+  return seen
+
+val parameter = (m: M, out: M): Int32[] =>
+  val seen: Int32[] = []
+  m.values().for(v =>
+    out["b"] = v + 10
+    seen.push(v))
+  return seen
+
+val passed = (): Int32[] =>
+  val out = make()
+  return parameter(out, out)
+
+val throughAnyVal = (): Int32[] =>
+  val out = make()
+  val box: AnyVal = out
+  val seen: Int32[] = []
+  if box is M then
+    box.values().for(v =>
+      out["b"] = v + 10
+      seen.push(v))
+  return seen
+
+val entriesOfItself = (): Int32[] =>
+  val out = make()
+  val m = out
+  val seen: Int32[] = []
+  m.entries().for(e =>
+    out["b"] = e[1] + 10
+    seen.push(e[1]))
+  return seen
+
+print("${secondName()}")
+print("${recordField()}")
+print("${capturedVar()}")
+print("${returnedArgument()}")
+print("${walkedItself()}")
+print("${inAList()}")
+print("${passed()}")
+print("${throughAnyVal()}")
+print("${entriesOfItself()}")
+"#;
+
+// A walk over a map that a callback writes, under whatever name, sees what the list made before the
+// loop held.
+#[test]
+fn test_map_walk_is_refused_when_the_written_map_is_the_walked_one() {
+    assert_eq!(run(WALK_WHILE_WRITING_ITSELF), vec!["[1, 2]"; 9]);
+}
+
+#[test]
+fn test_map_walk_while_filling_a_new_map_builds_no_key_list() {
+    let source = r#"
+import { print } from "std/io"
+import { for } from "std/iter"
+import { keys, values, entries } from "std/object"
+import { toString } from "std/string"
+
+type M = { String: String }
+
+val empty = (): M => {}
+
+val literal = (m: M): M =>
+  val out: M = {}
+  m.keys().for(k => out[k] = m[k] ?? "")
+  return out
+
+val returned = (m: M): M =>
+  val out = empty()
+  m.values().for(v => out[v] = v)
+  return out
+
+val reassigned = (m: M): M =>
+  var out: M = {}
+  out = {}
+  m.entries().for(e => out[e[1]] = e[0])
+  return out
+
+val source: M = { "a": "1", "b": "2" }
+print("${literal(source)} ${returned(source)} ${reassigned(source)}")
+"#;
+    assert_eq!(run(source), vec![r#"{"a": "1", "b": "2"} {"1": "1", "2": "2"} {"1": "a", "2": "b"}"#]);
+    let ir = build_ir(source);
+    for name in ["literal", "returned", "reassigned"] {
+        let body = ir_function(&ir, name);
+        for list in ["keys$", "values$", "entries$"] {
+            assert!(!body.contains(list), "`{name}` builds a list with {list}");
+        }
+    }
+}
+
+/// `omit` of a list of one key builds no list, and takes a key that the removal itself frees.
+#[test]
+fn test_omit_of_one_written_key() {
+    let src = r#"import { print } from "std/io"
+import { range, for, length } from "std/iter"
+import { omit, keys } from "std/object"
+
+val make = (): { String: String } =>
+  var m: { String: String } = {}
+  range(0, 100).for(i => m["k${i}"] = "k${i + 1}")
+  return m
+
+var m = make()
+val first = m["k4"]
+m = m.omit([m["k4"] ?? ""])
+m = m.omit(["k0"])
+m = m.omit([first ?? ""])
+m = m.omit(["absent"])
+print("${m.keys().length()} ${first} ${m["k5"]} ${m["k4"]}")
+range(0, 100).for(i =>
+  if i % 3 == 0 then m = m.omit([m["k${i}"] ?? "k${i}"]))
+print("${m.keys()[0]} ${m.keys()[1]} ${m.keys().length()}")
+val kept = make()
+val less = kept.omit(["k0"])
+print("${kept.keys().length()} ${less.keys().length()} ${less.keys()[0]}")
+"#;
+    let expected = ["98 k5 null k5", "k1 k2 66", "100 99 k1"];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+    let ir = build_ir(src);
+    assert!(ir.contains("@lin_map_omit_key("), "a list of one key is built");
 }

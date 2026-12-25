@@ -1250,9 +1250,9 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
         let payload = (*val).payload;
         let vk = (*map).value_kind;
         let khash = LinString::load_hash(key);
-        // A string value into a map already committed to strings is as cheap, bar one reference count, as a scalar.
-        let is_str = tag == crate::tagged::TAG_STR;
-        if vk == tag as u32 && khash != 0 && (is_scalar_tag(tag) || is_str) {
+        // A counted value in a fresh slot of a map committed to its tag is as cheap, bar one reference count, as a scalar.
+        let counted = !is_scalar_tag(tag);
+        if vk == tag as u32 && khash != 0 {
             debug_assert_eq!(slot_stride(vk), HOMO_STRIDE);
             let h2 = h2_of(khash);
             let ctrl = (*map).ctrl;
@@ -1264,7 +1264,7 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
                 if c == CTRL_EMPTY {
                     // A store into an immortal map immortalises the value (`store_into_immortal`): leave that to the slow path.
                     #[cfg(feature = "shared-rc")]
-                    if is_str && (*map).refcount >= crate::string::IMMORTAL_RC {
+                    if counted && (*map).refcount >= crate::string::IMMORTAL_RC {
                         break;
                     }
                     if !over_load((*map).len + 1, (*map).cap) && (*map).len < (*map).cap_order {
@@ -1276,8 +1276,8 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
                             crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
                         }
                         lin_string_inc_ref(key);
-                        if is_str {
-                            lin_string_inc_ref(payload as *mut LinString);
+                        if counted {
+                            crate::tagged::retain_tagged_payload_pub(&*val);
                         }
                         set_slot_key(slot, key as u64);
                         *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
@@ -1289,8 +1289,8 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
                 if c == h2 {
                     let slot = slot_at(base, idx, HOMO_STRIDE);
                     if string_key_eq(slot_key(slot) as *const LinString, key) {
-                        // Overwriting a string releases the old one: slow path.
-                        if is_str {
+                        // Overwriting a counted value releases the old one: slow path.
+                        if counted {
                             break;
                         }
                         *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
@@ -2500,6 +2500,25 @@ pub unsafe extern "C-unwind" fn lin_map_omit(
     out
 }
 
+/// [`lin_map_omit`] for a list of the one key `name`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_map_omit_key(
+    src: *mut LinMap,
+    name: *const LinString,
+    expected: u32,
+    slot: *const *mut LinMap,
+) -> *mut LinMap {
+    // An integer-keyed map read through `AnyVal` is copied to a String-keyed one.
+    let strings = !src.is_null() && (*src).key_kind == KEY_KIND_STRING;
+    if strings && !lin_map_take(src, expected, slot).is_null() {
+        remove_string_key(src, name);
+        return src;
+    }
+    let out = lin_map_alloc(0, KEY_KIND_STRING);
+    lin_map_copy_except(out, src, &name, 1);
+    out
+}
+
 /// Remove `name` and its value from a String-keyed hash table, keeping the order of the rest. The
 /// table has no tombstones: entries probing past the freed slot move back into it.
 unsafe fn remove_string_key(map: *mut LinMap, name: *const LinString) {
@@ -2533,13 +2552,38 @@ unsafe fn remove_string_key(map: *mut LinMap, name: *const LinString) {
     crate::tagged::release_tagged_payload_pub(&value);
 }
 
+/// The index of `key` in `keys`.
+fn position_of(keys: &[u64], key: u64) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { position_of_avx2(keys, key) };
+    }
+    position_by_blocks(keys, key)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn position_of_avx2(keys: &[u64], key: u64) -> Option<usize> {
+    position_by_blocks(keys, key)
+}
+
+/// A block is tested whole, without an exit inside it, so that the comparisons are vectorised.
+#[inline(always)]
+fn position_by_blocks(keys: &[u64], key: u64) -> Option<usize> {
+    const BLOCK: usize = 16;
+    let mut blocks = keys.chunks_exact(BLOCK);
+    let before = blocks.by_ref().position(|block| block.iter().fold(false, |found, &k| found | (k == key)));
+    let start = before.map_or(keys.len() - keys.len() % BLOCK, |b| b * BLOCK);
+    keys[start..].iter().position(|&k| k == key).map(|i| start + i)
+}
+
 /// Take `key` out of `order` by moving the shorter side of the list over it, so that removing from
 /// either end moves nothing.
 unsafe fn remove_from_order(map: *mut LinMap, key: u64) {
     let len = (*map).len as usize;
     let order = (*map).order;
     let keys = std::slice::from_raw_parts(order, len);
-    let Some(at) = keys.iter().position(|&k| k == key) else { return };
+    let Some(at) = position_of(keys, key) else { return };
     if at < len / 2 {
         std::ptr::copy(order, order.add(1), at);
         (*map).order = order.add(1);
@@ -2717,6 +2761,19 @@ pub unsafe extern "C" fn lin_map_or_null(tv: *const u8) -> *mut LinMap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_key_is_found_in_every_place_of_the_order_list() {
+        for len in [0u64, 1, 15, 16, 17, 40, 64] {
+            let keys: Vec<u64> = (0..len).map(|k| (k << 32) | 7).collect();
+            for (at, &key) in keys.iter().enumerate() {
+                assert_eq!(super::position_of(&keys, key), Some(at));
+                assert_eq!(super::position_by_blocks(&keys, key), Some(at));
+            }
+            assert_eq!(super::position_of(&keys, 7 | (len << 32)), None);
+            assert_eq!(super::position_by_blocks(&keys, 7 | (len << 32)), None);
+        }
+    }
+
     use super::*;
 
     /// A lookup into storage of its own, leaked so that the assertions can hold any number.
@@ -2753,6 +2810,34 @@ mod tests {
         let ptr = str_key(s);
         let tv = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: ptr as u64 };
         (ptr, tv)
+    }
+
+    /// A list value into a map committed to lists: a fresh insert takes one reference, an overwrite
+    /// releases the replaced list, and releasing the map releases the rest.
+    #[test]
+    fn counted_values_insert_and_overwrite_balance_their_references() {
+        unsafe {
+            let m = lin_map_alloc(4, KEY_KIND_STRING);
+            let keys: Vec<*mut LinString> = (0..6).map(|i| str_key(&format!("k{i}"))).collect();
+            for &k in &keys {
+                hash_string_key(k);
+            }
+            let lists: Vec<_> = (0..6).map(|_| crate::array::lin_array_alloc(1)).collect();
+            let value = |i: usize| TaggedVal { tag: crate::tagged::TAG_ARRAY, _pad: [0; 7], payload: lists[i] as u64 };
+            for (i, &k) in keys.iter().enumerate() {
+                lin_map_set(m, k, &value(i));
+            }
+            assert_eq!((*m).len, 6);
+            assert!(lists.iter().all(|&a| (*a).refcount == 2));
+            lin_map_set(m, keys[2], &value(3));
+            assert_eq!((*lists[2]).refcount, 1);
+            assert_eq!((*lists[3]).refcount, 3);
+            lin_map_release(m);
+            assert!(lists.iter().all(|&a| (*a).refcount == 1));
+            for &a in &lists {
+                crate::array::lin_array_release(a);
+            }
+        }
     }
 
     /// A string value into a map committed to strings: a fresh insert retains the value once, an overwrite
