@@ -973,6 +973,7 @@ dependencies = [
  "clap",
  "glob",
  "libc",
+ "libmimalloc-sys",
  "lin-check",
  "lin-common",
  "lin-compile",
