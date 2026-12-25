@@ -464,7 +464,10 @@ dominate the function's exits (a loop or branch body) is never freed by its crea
 | **Generated drop functions** per record layout and sum type, and per-layout element-drop loops for record arrays, instead of the runtime's descriptor walk | codegen | #632, #798 | binarytrees −22% Ir |
 | **Bounded-recursion drops.** Children are released recursively to depth 64, deeper subtrees by a cold iterative loop. `drop_rec` must stay `#[inline(never)]` (inlining it cost binarytrees 8%); an always-iterative drop stack cost interp 8%, and a depth-threaded stack was 10–20% slower despite fewer instructions | runtime | #278 | constant stack without the iterative cost on shallow trees |
 | **Map value unboxing.** Homogeneous `LinMap`s store 8-byte payloads; mixed maps keep 16-byte `TaggedVal`s | runtime `map.rs` | `e0f76ff3`, `c4a19fc8` | no value RC for scalar maps |
+| **Narrow `{ Int32: Int32 }` maps.** 8-byte slots and 4-byte order entries (key kind 3). A write the layout cannot hold widens the map in place to the ordinary integer map. Inline code needs no test: only the fused read-modify-write of this type writes a value word, 4 or 8 bytes wide | runtime `map.rs`, `lin_map_upsert_value_i32` | | about 9 bytes an entry, from 20; 250,000 entries: 12.5 MB to 6.5 MB |
 | **Array length preallocation**: `reduce`/`map` over range sources count and preallocate | lowering | #793 | |
+
+**Open campaign, list elements:** a list of strings, lists or maps holds 16-byte tagged slots; 8-byte pointer elements would halve them (estimated on a word-grouping program: 40 MB peak to about 31 MB).
 
 #### Bytes per kept object
 

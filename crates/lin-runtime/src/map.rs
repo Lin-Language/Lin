@@ -61,7 +61,7 @@
 use std::alloc::{alloc, alloc_zeroed, dealloc, Layout};
 use std::sync::atomic::{AtomicU64, Ordering};
 use crate::string::{LinString, lin_string_inc_ref, lin_string_release};
-use crate::tagged::{TaggedVal, TAG_NULL, is_scalar_tag};
+use crate::tagged::{TaggedVal, TAG_INT32, TAG_NULL, is_scalar_tag};
 
 // Key-kind constants.
 pub const KEY_KIND_STRING: u32 = 0;
@@ -73,6 +73,11 @@ pub const KEY_KIND_INT: u32 = 1;
 /// `order` = insertion-order key list (same semantics as KEY_KIND_INT).
 /// Only valid for non-negative keys (UInt8/UInt16/UInt32). Negative keys fall back to SwissTable.
 pub const KEY_KIND_DENSE: u32 = 2;
+/// A `{ Int32: Int32 }` map: the SwissTable of [`KEY_KIND_INT`] with 8-byte slots (`i32` key, `i32`
+/// value) and an `order` array of `i32`. `value_kind` is `TAG_INT32` or uninitialised. A write it
+/// cannot hold (another value tag, a key outside `i32`) widens it in place to [`KEY_KIND_INT`].
+/// Kinds above [`KEY_KIND_INT`] are those whose `slots` and `order` are not the generic ones.
+pub const KEY_KIND_NARROW: u32 = 3;
 
 /// Maximum flat-array capacity a dense map may grow to. A dense map's value array is indexed
 /// directly by key, so a single large/sparse key (e.g. a `UInt32` used as a timestamp/id/hash)
@@ -232,7 +237,17 @@ pub const KEY_FLAG_UNSIGNED: u32 = 0x100;
 /// True for an integer-keyed map (SwissTable `KEY_KIND_INT` or flat `KEY_KIND_DENSE`).
 #[inline]
 pub(crate) unsafe fn map_is_int_keyed(map: *const LinMap) -> bool {
-    !map.is_null() && ((*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE)
+    !map.is_null() && (*map).key_kind != KEY_KIND_STRING
+}
+
+/// The key bits of the `i`th entry in iteration order.
+#[inline(always)]
+pub(crate) unsafe fn order_key(map: *const LinMap, i: usize) -> u64 {
+    if (*map).key_kind == KEY_KIND_NARROW {
+        *((*map).order as *const i32).add(i) as i64 as u64
+    } else {
+        *(*map).order.add(i)
+    }
 }
 
 /// Format an integer map key's raw 64 bits per the map's key signedness.
@@ -306,6 +321,14 @@ pub(crate) unsafe fn map_try_for_each_value<E>(
     if map.is_null() || (*map).ctrl.is_null() || (*map).key_kind == KEY_KIND_DENSE {
         return Ok(());
     }
+    if (*map).key_kind == KEY_KIND_NARROW {
+        for i in 0..(*map).cap as usize {
+            if *(*map).ctrl.add(i) != CTRL_EMPTY {
+                f(&narrow_value((*narrow_slot(map, i)).value))?;
+            }
+        }
+        return Ok(());
+    }
     let cap = (*map).cap as usize;
     let vk = (*map).value_kind;
     let stride = slot_stride(vk);
@@ -350,6 +373,15 @@ pub(crate) unsafe fn map_for_each_slot(map: *const LinMap, mut f: impl FnMut(u64
         return;
     }
     if (*map).ctrl.is_null() {
+        return;
+    }
+    if (*map).key_kind == KEY_KIND_NARROW {
+        for i in 0..(*map).cap as usize {
+            if *(*map).ctrl.add(i) != CTRL_EMPTY {
+                let slot = *narrow_slot(map, i);
+                f(slot.key as i64 as u64, narrow_value(slot.value));
+            }
+        }
         return;
     }
     let cap = (*map).cap as usize;
@@ -668,6 +700,196 @@ unsafe fn dense_spill_to_swiss(map: *mut LinMap) {
 }
 
 // ── END dense helpers ──────────────────────────────────────────────────────────────────────────
+
+// ── Narrow `{ Int32: Int32 }` maps ([`KEY_KIND_NARROW`]) ───────────────────────────────────────
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NarrowSlot {
+    key: i32,
+    value: i32,
+}
+
+#[inline(always)]
+unsafe fn narrow_slot(map: *const LinMap, idx: usize) -> *mut NarrowSlot {
+    ((*map).slots as *mut NarrowSlot).add(idx)
+}
+
+#[inline(always)]
+fn narrow_value(value: i32) -> TaggedVal {
+    TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: value as i64 as u64 }
+}
+
+unsafe fn narrow_slots_layout(cap: u32) -> Layout {
+    Layout::array::<NarrowSlot>(cap as usize).unwrap_unchecked()
+}
+
+unsafe fn narrow_order_layout(cap: u32) -> Layout {
+    Layout::array::<i32>(cap as usize).unwrap_unchecked()
+}
+
+/// The slot holding `key`, or the empty one where it would go. The tables are allocated.
+#[inline(always)]
+unsafe fn narrow_find(map: *const LinMap, key: i32) -> usize {
+    let hash = int_key_hash(key as i64 as u64);
+    let h2 = h2_of(hash);
+    let ctrl = (*map).ctrl;
+    let mask = (*map).cap as usize - 1;
+    let mut idx = hash as usize & mask;
+    loop {
+        let c = *ctrl.add(idx);
+        if c == CTRL_EMPTY || c == h2 && (*narrow_slot(map, idx)).key == key {
+            return idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+/// The value under `key`, or null.
+#[inline]
+unsafe fn narrow_lookup(map: *const LinMap, key: i64) -> *mut i32 {
+    let Ok(key) = i32::try_from(key) else { return std::ptr::null_mut() };
+    if (*map).len == 0 {
+        return std::ptr::null_mut();
+    }
+    let idx = narrow_find(map, key);
+    if *(*map).ctrl.add(idx) == CTRL_EMPTY {
+        std::ptr::null_mut()
+    } else {
+        std::ptr::addr_of_mut!((*narrow_slot(map, idx)).value)
+    }
+}
+
+/// The value word of `key`, inserted as zero when absent.
+#[inline(always)]
+unsafe fn narrow_entry(map: *mut LinMap, key: i32, is_new: &mut bool) -> *mut i32 {
+    *is_new = false;
+    if (*map).ctrl.is_null() {
+        (*map).ctrl = alloc_ctrl((*map).cap);
+        (*map).slots = alloc(narrow_slots_layout((*map).cap));
+    }
+    let mut idx = narrow_find(map, key);
+    if *(*map).ctrl.add(idx) == CTRL_EMPTY {
+        if over_load((*map).len + 1, (*map).cap) {
+            narrow_grow(map);
+            idx = narrow_find(map, key);
+        }
+        if (*map).len >= (*map).cap_order {
+            narrow_order_grow(map);
+        }
+        *((*map).order as *mut i32).add((*map).len as usize) = key;
+        *(*map).ctrl.add(idx) = h2_of(int_key_hash(key as i64 as u64));
+        narrow_slot(map, idx).write(NarrowSlot { key, value: 0 });
+        (*map).value_kind = TAG_INT32 as u32;
+        (*map).len += 1;
+        *is_new = true;
+    }
+    std::ptr::addr_of_mut!((*narrow_slot(map, idx)).value)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn narrow_grow(map: *mut LinMap) {
+    let (old_cap, old_ctrl, old_slots) = ((*map).cap, (*map).ctrl, (*map).slots as *mut NarrowSlot);
+    let cap = old_cap * 2;
+    (*map).cap = cap;
+    (*map).ctrl = alloc_ctrl(cap);
+    (*map).slots = alloc(narrow_slots_layout(cap));
+    for i in 0..old_cap as usize {
+        if *old_ctrl.add(i) != CTRL_EMPTY {
+            let slot = *old_slots.add(i);
+            let idx = narrow_find(map, slot.key);
+            *(*map).ctrl.add(idx) = *old_ctrl.add(i);
+            narrow_slot(map, idx).write(slot);
+        }
+    }
+    dealloc(old_ctrl, ctrl_layout(old_cap));
+    dealloc(old_slots as *mut u8, narrow_slots_layout(old_cap));
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn narrow_order_grow(map: *mut LinMap) {
+    let cap = (*map).cap_order * 2;
+    let order = alloc(narrow_order_layout(cap)) as *mut i32;
+    std::ptr::copy_nonoverlapping((*map).order as *const i32, order, (*map).len as usize);
+    dealloc((*map).order as *mut u8, narrow_order_layout((*map).cap_order));
+    (*map).order = order as *mut u64;
+    (*map).cap_order = cap;
+}
+
+/// Turn a narrow map into the [`KEY_KIND_INT`] map with the same entries. Every entry keeps its
+/// slot, since the hash of a key does not change.
+#[cold]
+#[inline(never)]
+unsafe fn narrow_widen(map: *mut LinMap) {
+    let (cap, ctrl) = ((*map).cap, (*map).ctrl);
+    let order = alloc_order((*map).cap_order);
+    for i in 0..(*map).len as usize {
+        *order.add(i) = order_key(map, i);
+    }
+    dealloc((*map).order as *mut u8, narrow_order_layout((*map).cap_order));
+    (*map).order = order;
+    if !ctrl.is_null() {
+        let slots = alloc_slots(cap, HOMO_STRIDE);
+        for i in 0..cap as usize {
+            if *ctrl.add(i) != CTRL_EMPTY {
+                let narrow = *narrow_slot(map, i);
+                let slot = slot_at(slots, i, HOMO_STRIDE);
+                set_slot_key(slot, narrow.key as i64 as u64);
+                *(slot.add(SLOT_VAL_OFF) as *mut u64) = narrow.value as i64 as u64;
+            }
+        }
+        dealloc((*map).slots, narrow_slots_layout(cap));
+        (*map).slots = slots;
+    }
+    (*map).key_kind = KEY_KIND_INT;
+}
+
+#[inline(never)]
+unsafe fn narrow_store(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    if !val.is_null() && (*val).tag == TAG_INT32 {
+        if let Ok(narrow) = i32::try_from(key) {
+            let mut is_new = false;
+            *narrow_entry(map, narrow, &mut is_new) = (*val).payload as i32;
+            return;
+        }
+    }
+    narrow_widen(map);
+    map_store_int(map, key, val);
+}
+
+unsafe fn narrow_drop(map: *mut LinMap) {
+    if !(*map).ctrl.is_null() {
+        dealloc((*map).ctrl, ctrl_layout((*map).cap));
+        dealloc((*map).slots, narrow_slots_layout((*map).cap));
+    }
+    dealloc((*map).order as *mut u8, narrow_order_layout((*map).cap_order));
+    dealloc(map as *mut u8, map_header_layout());
+}
+
+/// The fused read-modify-write of a map the program types `{ Int32: Int32 }`: the value word of
+/// `key`, inserted as zero when absent. `out[0]` says whether it was; `out[1]` whether the word is
+/// the 4 bytes of a narrow map rather than the 8 of a [`KEY_KIND_INT`] one. Null, changing nothing,
+/// as [`lin_map_upsert_slot_int`] declines.
+#[no_mangle]
+pub unsafe extern "C" fn lin_map_upsert_value_i32(map: *mut LinMap, key: i64, out: *mut [u8; 2]) -> *mut u8 {
+    *out = [0, 0];
+    if map.is_null() {
+        return std::ptr::null_mut();
+    }
+    if upsert_slot_usable(map, KEY_KIND_NARROW, TAG_INT32) {
+        let Ok(key) = i32::try_from(key) else { return std::ptr::null_mut() };
+        let mut is_new = false;
+        let value = narrow_entry(map, key, &mut is_new);
+        *out = [is_new as u8, 1];
+        return value as *mut u8;
+    }
+    let slot = lin_map_upsert_slot_int(map, key, TAG_INT32, out as *mut u8);
+    if slot.is_null() { slot } else { slot.add(SLOT_VAL_OFF) }
+}
+
+// ── END narrow maps ────────────────────────────────────────────────────────────────────────────
 
 unsafe fn map_header_layout() -> Layout {
     Layout::from_size_align_unchecked(
@@ -1138,7 +1360,11 @@ pub unsafe extern "C" fn lin_map_alloc(hint: u32, key_kind: u32) -> *mut LinMap 
     (*ptr).aux = if key_kind & KEY_FLAG_UNSIGNED != 0 { AUX_UNSIGNED } else { 0 };
     (*ptr).slots = std::ptr::null_mut();
     (*ptr).ctrl = std::ptr::null_mut();
-    (*ptr).order = alloc_order(cap);
+    (*ptr).order = if (*ptr).key_kind == KEY_KIND_NARROW {
+        alloc(narrow_order_layout(cap)) as *mut u64
+    } else {
+        alloc_order(cap)
+    };
     (*ptr).cap_order = cap;
     (*ptr).value_kind = VKIND_UNINIT;
     (*ptr).read_only = 0;
@@ -1249,6 +1475,9 @@ unsafe fn replace_counted(map: *const LinMap, slot: *mut u8, val: *const TaggedV
 /// table has room). Everything else takes `map_store_slow`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
+    if !map.is_null() && (*map).key_kind != KEY_KIND_STRING {
+        rekey_or_fault(map, KEY_KIND_STRING);
+    }
     if !map.is_null() && !crate::shape::map_shape(map).is_null() {
         let converted = crate::shape::conform_entry(map, val);
         map_store(map, key, converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal));
@@ -1326,6 +1555,9 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
 #[inline(never)]
 unsafe fn map_store_slow(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if map.is_null() { return; }
+    if (*map).key_kind != KEY_KIND_STRING {
+        rekey_if_empty(map, KEY_KIND_STRING);
+    }
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -1442,6 +1674,9 @@ unsafe fn value_in_slot(map: *const LinMap, idx: usize, out: *mut TaggedVal) -> 
 /// committed to that tag take the RC-free fast path described on `lin_map_set`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    if !map.is_null() && (*map).key_kind == KEY_KIND_STRING {
+        rekey_or_fault(map, KEY_KIND_INT);
+    }
     if !map.is_null() && !crate::shape::map_shape(map).is_null() {
         map_store_int_shaped(map, key, val);
         return;
@@ -1459,10 +1694,12 @@ unsafe fn map_store_int_shaped(map: *mut LinMap, key: i64, val: *const TaggedVal
 /// [`lin_map_set_int`] without the element type check, as [`map_store`].
 #[inline]
 pub(crate) unsafe fn map_store_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
-    if !map.is_null() && !val.is_null()
-        && (*map).key_kind == KEY_KIND_INT
-        && !(*map).ctrl.is_null()
-    {
+    if !map.is_null() && (*map).key_kind != KEY_KIND_INT {
+        if (*map).key_kind == KEY_KIND_NARROW {
+            narrow_store(map, key, val);
+            return;
+        }
+    } else if !map.is_null() && !val.is_null() && !(*map).ctrl.is_null() {
         let tag = (*val).tag;
         let payload = (*val).payload;
         if (*map).value_kind == tag as u32 && is_scalar_tag(tag) {
@@ -1527,6 +1764,9 @@ unsafe fn map_store_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) 
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
+    if (*map).key_kind == KEY_KIND_STRING {
+        rekey_if_empty(map, KEY_KIND_INT);
+    }
     // Dense path: direct flat-array set (O(1), no hashing) — but only for non-negative keys within
     // the dense capacity ceiling. A negative or large/sparse key would force a pathological flat
     // array, so spill to a SwissTable and fall through to the normal int path.
@@ -1570,7 +1810,16 @@ unsafe fn map_store_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) 
 pub unsafe extern "C" fn lin_map_get_int_into(map: *const LinMap, key: i64, out: *mut TaggedVal) -> *const TaggedVal {
     if map.is_null() { return std::ptr::null(); }
     // Dense path: O(1) flat-array lookup (no hash, no probe, no branch-on-ctrl-byte).
-    if (*map).key_kind == KEY_KIND_DENSE {
+    if (*map).key_kind > KEY_KIND_INT {
+        if (*map).key_kind == KEY_KIND_NARROW {
+            let value = narrow_lookup(map, key);
+            if value.is_null() {
+                return std::ptr::null();
+            }
+            (*out).tag = TAG_INT32;
+            (*out).payload = *value as i64 as u64;
+            return out;
+        }
         if key < 0 { return std::ptr::null(); }
         return dense_get(map, key as u64, out);
     }
@@ -1614,11 +1863,40 @@ pub unsafe extern "C" fn lin_map_get_tagged_key_into(
     out: *mut TaggedVal,
 ) -> *const TaggedVal {
     if map.is_null() { return std::ptr::null(); }
-    let is_int_map = (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE;
+    let is_int_map = map_is_int_keyed(map);
     match tagged_map_key(key) {
         Some(Ok(i)) if is_int_map => lin_map_get_int_into(map, i, out),
         Some(Err(s)) if !is_int_map => lin_map_get_into(map, s, out),
         _ => std::ptr::null(),
+    }
+}
+
+/// Make `map`, allocated for the other kind of key, ready for keys of `kind` ([`KEY_KIND_STRING`] or
+/// [`KEY_KIND_INT`]), and say whether it now is. A type-erased `var m: { K: V } = {}` is allocated
+/// String-keyed, and an empty map passes `is { K: V }` whatever it was allocated for, so an empty map
+/// with no storage takes the kind; the tables of the kinds are not compatible, so no other does. A
+/// narrow map is widened in either case, so that the generic stores never write into its layout.
+#[cold]
+unsafe fn rekey_if_empty(map: *mut LinMap, kind: u32) -> bool {
+    if (*map).key_kind == KEY_KIND_NARROW {
+        narrow_widen(map);
+    }
+    let empty = (*map).len == 0 && (*map).ctrl.is_null() && (*map).slots.is_null();
+    if empty {
+        (*map).key_kind = kind;
+    }
+    empty
+}
+
+/// [`rekey_if_empty`] for a store the program asked for: a map that cannot take the key faults.
+#[cold]
+unsafe fn rekey_or_fault(map: *mut LinMap, kind: u32) {
+    if !rekey_if_empty(map, kind) {
+        crate::fault::runtime_fault(if kind == KEY_KIND_STRING {
+            "map key kind mismatch: String key stored into an Int-keyed map"
+        } else {
+            "map key kind mismatch: Int key stored into a String-keyed map"
+        });
     }
 }
 
@@ -1634,31 +1912,17 @@ pub unsafe extern "C-unwind" fn lin_map_set_tagged_key(map: *mut LinMap, key: *c
         crate::view::fault_read_only_map(map);
     }
     if map.is_null() { return; }
-    // Re-committing the kind is only safe before any storage exists: the String / Int SwissTable
-    // and the Dense bitmap use incompatible slot layouts, so require BOTH `len == 0` and no
-    // ctrl/slots storage (checked in release builds too — it is two pointer compares). In the
-    // runtime as it stands, ctrl/slots are allocated lazily on the first insert and there is no
-    // map delete/clear, so an empty map normally has no storage; if some path ever leaves an
-    // empty map WITH storage, a different-kind write faults below rather than reinterpreting it.
-    let recommittable =
-        (*map).len == 0 && (*map).ctrl.is_null() && (*map).slots.is_null();
-    let is_int_map = (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE;
+    let is_int_map = map_is_int_keyed(map);
     match tagged_map_key(key) {
         Some(Ok(i)) => {
             if !is_int_map {
-                if !recommittable {
-                    crate::fault::runtime_fault("map key kind mismatch: Int key stored into a String-keyed map");
-                }
-                (*map).key_kind = KEY_KIND_INT;
+                rekey_or_fault(map, KEY_KIND_INT);
             }
             lin_map_set_int(map, i, val);
         }
         Some(Err(s)) => {
             if is_int_map {
-                if !recommittable {
-                    crate::fault::runtime_fault("map key kind mismatch: String key stored into an Int-keyed map");
-                }
-                (*map).key_kind = KEY_KIND_STRING;
+                rekey_or_fault(map, KEY_KIND_STRING);
             }
             lin_map_set(map, s, val);
         }
@@ -1735,6 +1999,9 @@ pub unsafe extern "C-unwind" fn lin_map_set_bytes(
     val: *const TaggedVal,
 ) {
     if map.is_null() { return; }
+    if (*map).key_kind != KEY_KIND_STRING {
+        rekey_or_fault(map, KEY_KIND_STRING);
+    }
     if crate::shape::map_shape(map).is_null() {
         map_store_bytes(map, key_ptr, key_len, val);
         return;
@@ -1746,6 +2013,9 @@ pub unsafe extern "C-unwind" fn lin_map_set_bytes(
 /// [`lin_map_set_bytes`] without the element type check, as [`map_store`].
 pub(crate) unsafe fn map_store_bytes(map: *mut LinMap, key_ptr: *const u8, key_len: u32, val: *const TaggedVal) {
     if map.is_null() { return; }
+    if (*map).key_kind != KEY_KIND_STRING {
+        rekey_if_empty(map, KEY_KIND_STRING);
+    }
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -2030,9 +2300,9 @@ pub unsafe extern "C" fn lin_map_keys(map: *const LinMap) -> *mut crate::array::
     let len = if map.is_null() { 0 } else { (*map).len };
     let arr = crate::array::lin_array_alloc(len as u64);
     if !map.is_null() && len > 0 && !(*map).order.is_null() {
-        let is_int = (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE;
+        let is_int = map_is_int_keyed(map);
         for i in 0..len as usize {
-            let key = *(*map).order.add(i);
+            let key = order_key(map, i);
             let dst = (*arr).data.add(i);
             if is_int {
                 // An unsigned-keyed map's keys are read back unsigned (`UInt64` ≥ 2^63).
@@ -2056,9 +2326,9 @@ pub unsafe extern "C" fn lin_map_values(map: *const LinMap) -> *mut crate::array
     let len = if map.is_null() { 0 } else { (*map).len };
     let arr = crate::array::lin_array_alloc(len as u64);
     if !map.is_null() && len > 0 && !(*map).order.is_null() {
-        let is_int = (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE;
+        let is_int = map_is_int_keyed(map);
         for i in 0..len as usize {
-            let key = *(*map).order.add(i);
+            let key = order_key(map, i);
             let v = if is_int {
                 map_value_int(map, key as i64).unwrap_or(TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 })
             } else {
@@ -2080,9 +2350,9 @@ pub unsafe extern "C" fn lin_map_entries(map: *const LinMap) -> *mut crate::arra
     let len = if map.is_null() { 0 } else { (*map).len };
     let out = crate::array::lin_array_alloc(len as u64);
     if !map.is_null() && len > 0 && !(*map).order.is_null() {
-        let is_int = (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE;
+        let is_int = map_is_int_keyed(map);
         for i in 0..len as usize {
-            let key = *(*map).order.add(i);
+            let key = order_key(map, i);
             let pair = crate::array::lin_array_alloc(2);
             if is_int {
                 (*(*pair).data.add(0)).tag = if (*map).key_unsigned() { crate::tagged::TAG_UINT64 } else { crate::tagged::TAG_INT64 };
@@ -2140,7 +2410,11 @@ pub(crate) unsafe fn values_are_leaves(map: *const LinMap) -> bool {
 #[inline(always)]
 pub(crate) unsafe fn drop_map(map: *mut LinMap) {
     let cap = (*map).cap;
-    if (*map).key_kind == KEY_KIND_DENSE {
+    if (*map).key_kind > KEY_KIND_INT {
+        if (*map).key_kind == KEY_KIND_NARROW {
+            narrow_drop(map);
+            return;
+        }
         // Dense map: release values via bitmap-guided walk, free flat arrays.
         if cap > 0 {
             dense_release_entries(map);
@@ -2252,6 +2526,10 @@ pub unsafe extern "C" fn lin_keys_flat(map: *const LinMap, elem_tag: u8) -> *mut
     if len == 0 || (*map).order.is_null() {
         return crate::array::lin_flat_array_from_i64_keys(std::ptr::null(), 0, elem_tag);
     }
+    if (*map).key_kind == KEY_KIND_NARROW {
+        let keys = (*map).order as *const i32;
+        return crate::array::flat_array_of_keys(len, elem_tag, |i| *keys.add(i) as i64);
+    }
     crate::array::lin_flat_array_from_i64_keys((*map).order as *const i64, len, elem_tag)
 }
 
@@ -2265,8 +2543,8 @@ pub unsafe extern "C" fn lin_map_raw_key_at(map: *const LinMap, i: i64) -> *mut 
     if map.is_null() || i < 0 || i >= (*map).len as i64 || (*map).order.is_null() {
         return crate::tagged::alloc_tagged(crate::tagged::TAG_NULL, 0);
     }
-    let key = *(*map).order.add(i as usize);
-    if (*map).key_kind == KEY_KIND_INT || (*map).key_kind == KEY_KIND_DENSE {
+    let key = order_key(map, i as usize);
+    if map_is_int_keyed(map) {
         // An unsigned-keyed map's keys are read back unsigned (`UInt64` ≥ 2^63), as in
         // `lin_map_keys` / `lin_map_entries`.
         let tag = if (*map).key_unsigned() { crate::tagged::TAG_UINT64 } else { crate::tagged::TAG_INT64 };
@@ -2321,7 +2599,7 @@ unsafe fn slot_value(map: *const LinMap, i: i64) -> crate::tagged::TaggedVal {
 /// type is known. `i` is below the length read before the walk; a map never shrinks.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_key_i64_at(map: *const LinMap, i: i64) -> i64 {
-    *(*map).order.add(i as usize) as i64
+    order_key(map, i as usize) as i64
 }
 
 /// [`lin_map_key_i64_at`] for a string key, with a reference for the caller.
@@ -2340,7 +2618,7 @@ pub unsafe extern "C-unwind" fn lin_map_key_at(map: *const LinMap, i: i64) -> *m
     if i < 0 || i >= len {
         crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", i, len));
     }
-    let key = *(*map).order.add(i as usize);
+    let key = order_key(map, i as usize);
     if map_is_int_keyed(map) {
         let text = fmt_int_map_key(map, key);
         return crate::string::lin_string_from_bytes(text.as_ptr(), text.len() as u32);
@@ -2364,11 +2642,14 @@ pub unsafe extern "C-unwind" fn lin_map_value_str_borrow(map: *const LinMap, i: 
 /// The value under the `i`th key, borrowed from the map by value: no retain. `i` is below the length.
 #[inline(always)]
 unsafe fn value_at(map: *const LinMap, i: i64) -> TaggedVal {
+    if (*map).key_kind > KEY_KIND_INT {
+        return map_value_int(map, order_key(map, i as usize) as i64).unwrap_unchecked();
+    }
     let key = *(*map).order.add(i as usize);
-    let hash = match (*map).key_kind {
-        KEY_KIND_STRING => hash_string_key(key as *const LinString),
-        KEY_KIND_INT => int_key_hash(key),
-        _ => return map_value_int(map, key as i64).unwrap_unchecked(),
+    let hash = if (*map).key_kind == KEY_KIND_STRING {
+        hash_string_key(key as *const LinString)
+    } else {
+        int_key_hash(key)
     };
     // The key is in the table, and a string key is the very object the slot holds.
     let vk = (*map).value_kind;
@@ -2437,13 +2718,13 @@ pub unsafe extern "C-unwind" fn lin_map_eq(a: *const LinMap, b: *const LinMap) -
         if (*a).len != (*b).len { return 0; }
         if (*a).len > 0 && map_is_int_keyed(a) != map_is_int_keyed(b) { return 0; }
         // Dense path: iterate via order list, check each key in b.
-        if (*a).key_kind == KEY_KIND_DENSE || (*b).key_kind == KEY_KIND_DENSE {
+        if (*a).key_kind > KEY_KIND_INT || (*b).key_kind > KEY_KIND_INT {
             // Walk a's entries, look up in b.
             let len = (*a).len as usize;
             if len == 0 { return 1; }
             if (*a).order.is_null() { return 1; }
             for i in 0..len {
-                let key = *(*a).order.add(i);
+                let key = order_key(a, i);
                 let Some(av) = map_value_int(a, key as i64) else { return 0 };
                 // Get value from b (supports both key_kind).
                 let Some(bv) = map_value_int(b, key as i64) else { return 0 };
@@ -2656,7 +2937,7 @@ pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinM
         return;
     }
     for i in 0..len {
-        copy_map_entry(dst, src, *(*src).order.add(i));
+        copy_map_entry(dst, src, order_key(src, i));
     }
 }
 
@@ -2764,7 +3045,7 @@ pub unsafe extern "C-unwind" fn lin_map_copy_except(
     let src_int = map_is_int_keyed(src);
     check_merge_key_kinds(dst, src);
     'outer: for i in 0..len {
-        let raw = *(*src).order.add(i);
+        let raw = order_key(src, i);
         // An int key is compared by its decimal string — formatted once per entry.
         let int_key_str = if src_int { Some(fmt_int_map_key(src, raw)) } else { None };
         for j in 0..n_excluded {
@@ -2862,6 +3143,96 @@ mod tests {
     }
 
     use super::*;
+
+    unsafe fn int32(n: i32) -> TaggedVal {
+        narrow_value(n)
+    }
+
+    unsafe fn entries_of(map: *const LinMap) -> Vec<(i64, u8, i64)> {
+        (0..(*map).len as i64)
+            .map(|i| {
+                let key = lin_map_key_i64_at(map, i);
+                let value = map_value_int(map, key).unwrap();
+                (key, value.tag, value.payload as i64)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_narrow_map_holds_what_an_int_map_holds() {
+        unsafe {
+            let narrow = lin_map_alloc(0, KEY_KIND_NARROW);
+            let wide = lin_map_alloc(0, KEY_KIND_INT);
+            let keys = [i32::MIN, i32::MAX, -1, 0].into_iter().chain(1..200).chain((1..50).map(|k| k << 16));
+            for (n, key) in keys.enumerate() {
+                for map in [narrow, wide] {
+                    lin_map_set_int(map, key as i64, &int32(n as i32 - 3));
+                    lin_map_set_int(map, i32::MIN as i64, &int32(n as i32));
+                }
+            }
+            assert_eq!((*narrow).key_kind, KEY_KIND_NARROW);
+            assert_eq!(entries_of(narrow), entries_of(wide));
+            assert_eq!(lin_map_eq(narrow, wide), 1);
+            assert_eq!(lin_map_eq(wide, narrow), 1);
+            let mut out = int32(0);
+            for absent in [500, i32::MAX as i64 + 1, i32::MIN as i64 - 1, (1i64 << 32) + 1] {
+                assert!(lin_map_get_int_into(narrow, absent, &mut out).is_null());
+            }
+            let copy = lin_map_alloc_like(narrow);
+            lin_map_merge(copy, narrow);
+            assert_eq!((*copy).key_kind, KEY_KIND_NARROW);
+            assert_eq!(entries_of(copy), entries_of(wide));
+            for map in [narrow, wide, copy] {
+                lin_map_release(map);
+            }
+        }
+    }
+
+    #[test]
+    fn a_narrow_map_widens_for_what_it_cannot_hold() {
+        unsafe {
+            let wide_key = (i32::MAX as i64 + 1, int32(5));
+            let wide_value = (7, TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 });
+            for (key, value) in [wide_key, wide_value] {
+                for filled in [0i32, 3, 40] {
+                    let map = lin_map_alloc(0, KEY_KIND_NARROW);
+                    let same = lin_map_alloc(0, KEY_KIND_INT);
+                    for k in 0..filled {
+                        lin_map_set_int(map, (k - 1) as i64, &int32(-k));
+                        lin_map_set_int(same, (k - 1) as i64, &int32(-k));
+                    }
+                    lin_map_set_int(map, key, &value);
+                    lin_map_set_int(same, key, &value);
+                    assert_eq!((*map).key_kind, KEY_KIND_INT);
+                    assert_eq!(entries_of(map), entries_of(same));
+                    assert_eq!(lin_map_eq(map, same), 1);
+                    lin_map_release(map);
+                    lin_map_release(same);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_value_word_of_an_int32_map_is_as_wide_as_the_map() {
+        unsafe {
+            for (kind, is_narrow) in [(KEY_KIND_NARROW, 1), (KEY_KIND_INT, 0)] {
+                let map = lin_map_alloc(0, kind);
+                let mut out = [9u8; 2];
+                for round in 0..3 {
+                    for key in -20..20 {
+                        let value = lin_map_upsert_value_i32(map, key, &mut out);
+                        assert_eq!(out, [(round == 0) as u8, is_narrow]);
+                        *(value as *mut i32) += key as i32;
+                    }
+                }
+                for key in -20..20 {
+                    assert_eq!(map_value_int(map, key).unwrap().payload as i32, 3 * key as i32);
+                }
+                lin_map_release(map);
+            }
+        }
+    }
 
     /// A lookup into storage of its own, leaked so that the assertions can hold any number.
     unsafe fn slot() -> *mut TaggedVal {

@@ -1537,7 +1537,8 @@ impl<'ctx> Codegen<'ctx> {
     ///
     /// Called at Index-emit time when `dst ∈ func.getset_fuse`; the key is a byte-slice temp or a `LinString*`.
     /// Emits ONE probe that finds-or-inserts the slot and returns the old value as a `TaggedVal*`.
-    /// Stores `(object, key, slot_ptr, is_new_alloca)` in `upsert_slot_map` for the matching IndexSet.
+    /// Records the [`UpsertSlot`] in `upsert_slot_map` for the matching IndexSet. An Int-keyed
+    /// `{ Int32: Int32 }` map, whose values may be 4 or 8 bytes wide, takes `lin_map_upsert_value_i32`.
     ///
     /// The returned value is what `cur = counts[key]` sees:
     ///   - `null` pointer (TAG_NULL sentinel) when the key was absent (new slot).
@@ -1556,8 +1557,7 @@ impl<'ctx> Codegen<'ctx> {
         obj_ty: &lin_check::types::Type,
         result_ty: &lin_check::types::Type,
         key_temp: lin_ir::Temp,
-        upsert_slot_map: &mut std::collections::HashMap<lin_ir::Temp, (lin_ir::Temp, inkwell::values::PointerValue<'ctx>, inkwell::values::PointerValue<'ctx>)>,
-        dst: lin_ir::Temp,
+        upsert_slot_map: &mut std::collections::HashMap<lin_ir::Temp, UpsertSlot<'ctx>>,
         may_fault: bool,
     ) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
@@ -1582,8 +1582,10 @@ impl<'ctx> Codegen<'ctx> {
             map_v
         };
 
-        // Entry-block allocas for is_new and the old TaggedVal reconstruction.
-        let is_new_alloca = self.entry_block_alloca(i8_ty, "gs_isnew");
+        let narrow_values = matches!(key, UpsertKey::Int(_)) && Self::is_int32_map(obj_ty);
+
+        // Entry-block allocas for is_new (and the value width, `is_int32_map`) and the old TaggedVal.
+        let is_new_alloca = self.entry_block_alloca(i8_ty.array_type(2), "gs_isnew");
         // The old_tv alloca holds a `{tag: i8, _pad: [0;7], payload: i64}` = 16 bytes.
         // We use two adjacent stores: tag@+0, payload@+8.
         let old_tv_alloca: inkwell::values::PointerValue<'ctx> = self.entry_block_alloca(
@@ -1618,6 +1620,11 @@ impl<'ctx> Codegen<'ctx> {
                 &[map_ptr.into(), key_ptr.into(), tag_v.into(), is_new_alloca.into()],
                 "gs_slot",
             ),
+            UpsertKey::Int(key_i64) if narrow_values => self.builder.call(
+                self.rt.map_upsert_value_i32,
+                &[map_ptr.into(), key_i64.into(), is_new_alloca.into()],
+                "gs_value",
+            ),
             UpsertKey::Int(key_i64) => self.builder.call(
                 self.rt.map_upsert_slot_int,
                 &[map_ptr.into(), key_i64.into(), tag_v.into(), is_new_alloca.into()],
@@ -1634,7 +1641,7 @@ impl<'ctx> Codegen<'ctx> {
         }
 
         // Store keyed by key_temp: the IndexSet will look up by its own key temp.
-        upsert_slot_map.insert(key_temp, (dst, slot_ptr, is_new_alloca));
+        upsert_slot_map.insert(key_temp, UpsertSlot { ptr: slot_ptr, width_flag: narrow_values.then_some(is_new_alloca) });
 
         // The runtime declines a slot (null) for a map it cannot hold as bare payloads (MIXED layout,
         // another value tag, a null container). The read is then an ordinary get whose result is
@@ -1678,10 +1685,15 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.unconditional_branch(tail_b);
 
         self.builder.position_at_end(fast_b);
-        let slot_val_p = unsafe {
-            self.builder.gep(i8_ty, slot_ptr, &[i64_ty.const_int(8, false)], "gs_slot_vp")
+        let old_payload = if narrow_values {
+            let old = self.builder.load(self.context.i32_type(), slot_ptr, "gs_old_pl").into_int_value();
+            self.builder.int_s_extend_or_bit_cast(old, i64_ty, "gs_old_plx")
+        } else {
+            let slot_val_p = unsafe {
+                self.builder.gep(i8_ty, slot_ptr, &[i64_ty.const_int(8, false)], "gs_slot_vp")
+            };
+            self.builder.load(i64_ty, slot_val_p, "gs_old_pl").into_int_value()
         };
-        let old_payload = self.builder.load(i64_ty, slot_val_p, "gs_old_pl").into_int_value();
         self.builder.store(tv_tag_p, i8_ty.const_int(value_tag as u64, false));
         self.builder.store(tv_pay_p, old_payload);
         self.builder.unconditional_branch(tail_b);
@@ -1705,12 +1717,12 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Get-set fusion: emit the write half of a fused pair at IndexSet time.
     ///
-    /// Uses the `slot_ptr` obtained from the upsert at Index time to write `val_v` directly
+    /// Uses the slot obtained from the upsert at Index time to write `val_v` directly
     /// to the slot's value region, avoiding a second probe. Only valid for flat-scalar value
     /// types (no RC needed).
     pub(crate) fn emit_upsert_index_set(
         &mut self,
-        slot_ptr: inkwell::values::PointerValue<'ctx>,
+        slot: UpsertSlot<'ctx>,
         value: BasicValueEnum<'ctx>,
         obj_ty: &lin_check::types::Type,
         val_ty: &lin_check::types::Type,
@@ -1738,15 +1750,41 @@ impl<'ctx> Codegen<'ctx> {
             self.compile_ir_coerce(value, val_ty, &elem_ty)
         };
 
-        // For flat scalar: the slot's value region is 8 bytes at slot+SLOT_VAL_OFF.
-        // Store the scalar payload directly. `build_tagged_val_alloca` would give us a
-        // TaggedVal*; here we skip boxing entirely and write just the payload word.
-        let slot_val_p = unsafe {
-            self.builder.gep(i8_ty, slot_ptr, &[i64_ty.const_int(8, false)], "gs_setval_p")
-        };
-        // Normalise to i64 payload: sign/zero-extend scalars, reinterpret floats.
+        // The scalar payload as the 8-byte word of a slot: sign/zero-extended, floats reinterpreted.
         let payload = self.scalar_to_slot_payload(coerced, &elem_ty);
-        self.builder.store(slot_val_p, payload);
+        let Some(width_flag) = slot.width_flag else {
+            let slot_val_p = unsafe {
+                self.builder.gep(i8_ty, slot.ptr, &[i64_ty.const_int(8, false)], "gs_setval_p")
+            };
+            self.builder.store(slot_val_p, payload);
+            return;
+        };
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let narrow_b = self.context.append_basic_block(llvm_fn, "gs_set4");
+        let wide_b = self.context.append_basic_block(llvm_fn, "gs_set8");
+        let done_b = self.context.append_basic_block(llvm_fn, "gs_setw_done");
+        let flag_p = unsafe { self.builder.gep(i8_ty, width_flag, &[i64_ty.const_int(1, false)], "gs_width_p") };
+        let flag = self.builder.load(i8_ty, flag_p, "gs_width").into_int_value();
+        let narrow = self.builder.int_compare(IntPredicate::NE, flag, i8_ty.const_zero(), "gs_is4");
+        self.builder.conditional_branch(narrow, narrow_b, wide_b);
+        self.builder.position_at_end(narrow_b);
+        let low = self.builder.int_truncate_or_bit_cast(payload.into_int_value(), self.context.i32_type(), "gs_low");
+        self.builder.store(slot.ptr, low);
+        self.builder.unconditional_branch(done_b);
+        self.builder.position_at_end(wide_b);
+        self.builder.store(slot.ptr, payload);
+        self.builder.unconditional_branch(done_b);
+        self.builder.position_at_end(done_b);
+    }
+
+    /// Whether `obj_ty` is, or is a union holding, `{ Int32: Int32 }`.
+    fn is_int32_map(obj_ty: &lin_check::types::Type) -> bool {
+        use lin_check::types::Type;
+        match obj_ty {
+            Type::Map { key, value, .. } => **key == Type::Int32 && **value == Type::Int32,
+            Type::Union(ms) => ms.iter().any(Self::is_int32_map),
+            _ => false,
+        }
     }
 
     /// Coerce a flat-scalar value to the i64 slot payload representation used by homogeneous maps.
@@ -4027,6 +4065,16 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.call(self.rt.tagged_release, &[val_tagged.into()], "");
         }
     }
+}
+
+/// The entry a fused Index left for its IndexSet.
+#[derive(Clone, Copy)]
+pub(crate) struct UpsertSlot<'ctx> {
+    /// The slot, null when the runtime declined it. With `width_flag`, its value word instead.
+    pub(crate) ptr: inkwell::values::PointerValue<'ctx>,
+    /// For a `{ Int32: Int32 }` map, `lin_map_upsert_value_i32`'s flags: the second byte says the
+    /// value word is 4 bytes.
+    width_flag: Option<inkwell::values::PointerValue<'ctx>>,
 }
 
 /// The key of a fused get-set pair: raw substring bytes, or a `LinString*`.

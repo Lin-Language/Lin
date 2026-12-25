@@ -59,10 +59,10 @@ pub(crate) unsafe fn map_entries<'a>(map: *const LinMap) -> Vec<(Cow<'a, str>, T
     if map.is_null() || (*map).order.is_null() {
         return Vec::new();
     }
-    let is_int = (*map).key_kind == crate::map::KEY_KIND_INT || (*map).key_kind == crate::map::KEY_KIND_DENSE;
+    let is_int = crate::map::map_is_int_keyed(map);
     (0..(*map).len as usize)
         .map(|i| {
-            let raw = *(*map).order.add(i);
+            let raw = crate::map::order_key(map, i);
             if is_int {
                 let key = if (*map).key_unsigned() { raw.to_string() } else { (raw as i64).to_string() };
                 (Cow::Owned(key), crate::map::map_value_int(map, raw as i64).unwrap_unchecked())

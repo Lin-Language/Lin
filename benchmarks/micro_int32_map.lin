@@ -1,0 +1,33 @@
+// Micro: `{ Int32: Int32 }` maps: inserts into many small and a few large maps, hit and miss reads,
+// read-modify-write and iteration.
+import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+import { entries, keys } from "std/object"
+
+val small = (seed: Int32): Int32 =>
+  var m: { Int32: Int32 } = {}
+  range(0, 12).for(i => m[i * 5 + seed % 3] = i)
+  var sum = 0
+  range(0, 64).for(k => sum = sum + (m[k] ?? 1))
+  return sum
+
+val large = (rounds: Int32): Int32 =>
+  var m: { Int32: Int32 } = {}
+  range(0, 200000).for(i => m[i * 7] = i % 1000)
+  var sum = 0
+  range(0, rounds).for(r =>
+    range(0, 200000).for(i =>
+      val k = (i * 31 + r) % 1400000
+      sum = (sum + (m[k] ?? 1)) % 1000000007
+      m[i * 7] = (m[i * 7] ?? 0) % 100000 + 1
+    )
+    entries(m).for(([k, v]) => sum = (sum + k + v) % 1000000007)
+    keys(m).for(k => sum = (sum + k) % 1000000007)
+  )
+  return sum
+
+var total = 0
+range(0, 100000).for(i => total = (total + small(i)) % 1000000007)
+print(toString(total))
+print(toString(large(20)))

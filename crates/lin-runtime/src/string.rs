@@ -2869,13 +2869,13 @@ unsafe fn push_display_map(out: &mut String, map: *const crate::map::LinMap) {
         // field-declaration order, matching the legacy LinObject behaviour. (Was: collect slots + sort
         // alphabetically — a Phase-3 key-order regression for records.)
         let len = (*map).len as usize;
-        let is_int = (*map).key_kind == crate::map::KEY_KIND_INT || (*map).key_kind == crate::map::KEY_KIND_DENSE;
+        let is_int = crate::map::map_is_int_keyed(map);
         out.push('{');
         if !(*map).order.is_null() {
             for i in 0..len {
                 if i > 0 { out.push_str(", "); }
                 out.push('"');
-                let raw = *(*map).order.add(i);
+                let raw = crate::map::order_key(map, i);
                 let value = if is_int {
                     out.push_str(&crate::map::fmt_int_map_key(map, raw));
                     crate::map::map_value_int(map, raw as i64)
@@ -3018,7 +3018,7 @@ unsafe fn container_key_string(tag: u8, payload: u64) -> String {
         TAG_MAP => {
             let map = payload as *const crate::map::LinMap;
             if map.is_null() { return "o:{}".to_string(); }
-            let is_int = !map.is_null() && ((*map).key_kind == crate::map::KEY_KIND_INT || (*map).key_kind == crate::map::KEY_KIND_DENSE);
+            let is_int = crate::map::map_is_int_keyed(map);
             let mut pairs: Vec<(String, String)> = Vec::new();
             crate::map::map_for_each_slot(map, |key_bits, val| {
                 let key_str = if is_int {
@@ -3337,12 +3337,12 @@ unsafe fn push_json_map(out: &mut String, map: *const crate::map::LinMap) {
             return;
         }
         let len = (*map).len as usize;
-        let is_int = (*map).key_kind == crate::map::KEY_KIND_INT || (*map).key_kind == crate::map::KEY_KIND_DENSE;
+        let is_int = crate::map::map_is_int_keyed(map);
         out.push('{');
         if !(*map).order.is_null() {
             for i in 0..len {
                 if i > 0 { out.push(','); }
-                let raw = *(*map).order.add(i);
+                let raw = crate::map::order_key(map, i);
                 let value = if is_int {
                     // Integer keys never need JSON escaping — write the digits directly
                     // into `out` wrapped in quotes, avoiding a per-entry heap allocation.

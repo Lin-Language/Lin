@@ -172,7 +172,7 @@ impl Object {
         if map.is_null() {
             return;
         }
-        let int_keys = matches!((*map).key_kind, crate::map::KEY_KIND_INT | crate::map::KEY_KIND_DENSE);
+        let int_keys = crate::map::map_is_int_keyed(map);
         crate::map::map_for_each_slot(map, |key, value| {
             let name = if int_keys {
                 crate::map::fmt_int_map_key(map, key).into_bytes()
