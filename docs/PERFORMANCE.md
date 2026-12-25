@@ -453,6 +453,21 @@ dominate the function's exits (a loop or branch body) is never freed by its crea
 | **Map value unboxing.** Homogeneous `LinMap`s store 8-byte payloads; mixed maps keep 16-byte `TaggedVal`s | runtime `map.rs` | `e0f76ff3`, `c4a19fc8` | no value RC for scalar maps |
 | **Array length preallocation**: `reduce`/`map` over range sources count and preallocate | lowering | #793 | |
 
+#### Bytes per kept object
+
+Bytes of one object, not counting the slot that holds it (Lin: peak RSS over 1,000,000 objects; Node 26: `heapUsed`).
+
+| Shape | Lin | Node |
+|---|---|---|
+| record of 2 / 4 / 8 `Int32` | 32 / 48 / 64 | 40 / 56 / 88 |
+| list: empty / 1 / 3 / 10 `Int32` | 80 / 80 / 80 / 112 | 32 / 56 / 72 / 128 |
+| short string | 32 | 24 |
+| map of 3 | 260 | 184 |
+| slot in a list, holding a record | 8 | 8 |
+| slot in a list, holding a list, string or map | 16 | 8 |
+
+Ways to shrink them, none built because nothing measured shows a speed gain: a list header of 40-48 bytes instead of 64 (the record-list fields out of line) and exact-size buffers for literals (`[x]` about 56, empty 48); one descriptor pointer in a record header instead of two (16 bytes instead of 24: -8 for 2 fields, -16 for 4 and 8 after size-class rounding); 8-byte typed pointer slots for lists of lists, strings and maps; a small-map form.
+
 ### 2.4 Calls, closures and combinators
 
 #### Tail calls
