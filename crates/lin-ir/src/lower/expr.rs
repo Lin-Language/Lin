@@ -2114,7 +2114,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         };
                         let v = retagged_v.as_ref().unwrap_or(v);
                         let entered = match ty {
-                            Type::Map { value, .. } => entering_slot(v, value),
+                            Type::Map { value, .. } => entering_slot(v, value).or_else(|| record_entering_map_slot(v, value)),
                             Type::Object { fields, .. } => fields.get(k).and_then(|slot| literal_entering_slot(v, slot)),
                             _ => None,
                         };
@@ -2195,7 +2195,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let (key_expr, val_expr) = &computed_fields[ci];
                         let kt = lower_expr(key_expr, builder, ctx);
                         let entered = match ty {
-                            Type::Map { value, .. } => entering_slot(val_expr, value),
+                            Type::Map { value, .. } => entering_slot(val_expr, value).or_else(|| record_entering_map_slot(val_expr, value)),
                             _ => None,
                         };
                         let val_expr = entered.as_ref().unwrap_or(val_expr);
@@ -3299,7 +3299,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             };
             let entered = slot_type(obj_ty, key)
                 .and_then(|slot| entering_slot(value, slot))
-                .or_else(|| record_field.and_then(|slot| literal_entering_slot(value, slot)));
+                .or_else(|| record_field.and_then(|slot| literal_entering_slot(value, slot)))
+                .or_else(|| match obj_ty.without_null().unwrap_or_else(|| obj_ty.clone()) {
+                    Type::Map { value: slot, .. } => record_entering_map_slot(value, &slot),
+                    _ => None,
+                });
             let value: &Box<TypedExpr> = match entered {
                 Some(e) => {
                     entering_box = Box::new(e);
@@ -4135,6 +4139,34 @@ fn entering_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
         to: slot.clone(),
         span: value.span(),
     })
+}
+
+/// A map slot of a record type takes a value of fewer fields, or of narrower ones, as a list slot does:
+/// as a copy in the slot's layout, its omitted nullable fields null. Kept in the value's own shape, every
+/// read of the slot would convert it again, and a write to what was read would be lost. Only a packed
+/// record or a literal is copied: an open record read elsewhere may be shared with its holder.
+fn record_entering_map_slot(value: &TypedExpr, slot: &Type) -> Option<TypedExpr> {
+    let from = value.ty();
+    let from_record = from.without_null().unwrap_or_else(|| from.clone());
+    let target = slot.without_null().unwrap_or_else(|| slot.clone());
+    let slot_fields = crate::repr::sealed_fields(&target)?;
+    let literal = matches!(value, TypedExpr::MakeObject { .. });
+    let narrower = |record: &Type| match record {
+        Type::Object { fields, sealed, .. } if *sealed || literal => {
+            !fields.is_empty()
+                && fields.keys().all(|k| slot_fields.contains_key(k))
+                && slot_fields.iter().all(|(k, t)| fields.contains_key(k) || lin_check::compat::is_compatible(&Type::Null, t))
+                && !slot_takes_record(Some(&target), record)
+        }
+        _ => false,
+    };
+    // A join of several narrower records holds whichever it was given.
+    let fits = match &from_record {
+        Type::Union(members) => members.iter().all(narrower),
+        record => narrower(record),
+    };
+    let to = if from == from_record { target } else { slot.clone() };
+    fits.then(|| TypedExpr::Coerce { expr: Box::new(value.clone()), from, to, span: value.span() })
 }
 
 /// A literal stored into a tagged union slot is built as the union's node, so a read of the slot is that

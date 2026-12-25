@@ -884,7 +884,9 @@ packed struct: there is no map fallback for a record with a nullable, function o
 association-list or hash lookup; the only overhead over an all-scalar record is the
 reference counting of its heap fields. (A field typed with a generic type parameter keeps
 the generic record boxed until the function is specialised.) A packed record has
-exactly its declared fields, and an omitted nullable one reads as `null`. Field order is no
+exactly its declared fields, and an omitted nullable one reads as `null`; a literal that omits one
+holds it as `null` wherever it is stored at that record type, whether in a field, a list element,
+a map value or a union member. Field order is no
 part of a record's type: equality ignores it, and a record keeps the order it was created
 with (a literal written where a type is expected is created in that type's order). It prints
 and serialises in that order, whatever type it is used as, while `keys`, `entries` and a
