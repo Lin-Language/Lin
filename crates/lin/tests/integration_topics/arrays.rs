@@ -14167,18 +14167,11 @@ print(toString(walk({ "stops": [1, 2, 3], "seen": [] }, [2, 0, 1])))
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "6");
 }
 
-/// An unrolled loop leaves many compares sharing one clamp and no loop to compute it again, which is cheaper
-/// than an extension in each.
+/// The unrolled compares of a sudoku check share one clamp. Where no loop computes it again it is kept; in a
+/// loop that computes it on every turn, each compare takes the sign-extended index instead.
 #[test]
-fn test_clamp_shared_by_an_unrolled_loop_is_kept() {
-    let ws = workspace_root();
-    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
-    let src = ws.join(format!("target/lin_test_idx_shared_{id}.lin"));
-    let bin = ws.join(format!("target/lin_test_idx_shared_{id}"));
-    let ll_path = ws.join(format!("target/lin_test_idx_shared_{id}.ll"));
-    fs::write(
-        &src,
-        r#"import { print } from "std/io"
+fn test_shared_clamp_is_rewritten_only_where_a_loop_recomputes_it() {
+    let once = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { while, range, map } from "std/iter"
 
@@ -14202,23 +14195,56 @@ val count = (grid: Int32[], cell: Int32): Int32 =>
   return here + count(grid, cell + 1)
 
 print(toString(count(range(0, 81).map(i => i % 9), 0)))
-"#,
-    )
-    .unwrap();
-    let out = lin_cmd()
-        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
-        .env("LIN_EMIT_IR", "1")
-        .current_dir(&ws)
-        .output()
-        .expect("failed to invoke lin");
-    let ll = fs::read_to_string(&ll_path).unwrap_or_default();
-    let ran = Command::new(&bin).output().expect("failed to run");
-    let _ = fs::remove_file(&src);
-    let _ = fs::remove_file(&bin);
-    let _ = fs::remove_file(&ll_path);
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert!(ll.contains("@llvm.umin.i64") && !ll.contains("%idx_in_len"), "the shared clamp was rewritten:\n{ll}");
-    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "9");
+"#;
+    let every_turn = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, every, some, find } from "std/iter"
+
+val allowed = (grid: Int32[], cell: Int32, digit: Int32): Boolean =>
+  val row = cell / 9
+  val col = cell % 9
+  return range(0, 9).every(i =>
+    val box = (row / 3 * 3 + i / 3) * 9 + col / 3 * 3 + i % 3
+    return grid[row * 9 + i] != digit && grid[i * 9 + col] != digit && grid[box] != digit
+  )
+
+val solve = (grid: Int32[], from: Int32): Boolean =>
+  val cell = range(from, 81).find(i => grid[i] == 0)
+  if cell == null then return true
+  return range(1, 10).some(digit =>
+    if !grid.allowed(cell, digit) then return false
+    grid[cell] = digit
+    if grid.solve(cell + 1) then return true
+    grid[cell] = 0
+    return false
+  )
+
+val grid = range(0, 81).map(i => if i % 7 == 0 then 0 else (i / 9 * 3 + i / 27 + i % 9) % 9 + 1)
+print(toString(solve(grid, 0)))
+"#;
+    let ws = workspace_root();
+    for (program, rewritten, printed) in [(once, false, "9"), (every_turn, true, "true")] {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src = ws.join(format!("target/lin_test_idx_shared_{id}.lin"));
+        let bin = ws.join(format!("target/lin_test_idx_shared_{id}"));
+        let ll_path = ws.join(format!("target/lin_test_idx_shared_{id}.ll"));
+        fs::write(&src, program).unwrap();
+        let out = lin_cmd()
+            .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .env("LIN_EMIT_IR", "1")
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin");
+        let ll = fs::read_to_string(&ll_path).unwrap_or_default();
+        let ran = Command::new(&bin).output().expect("failed to run");
+        let _ = fs::remove_file(&src);
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(&ll_path);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(ll.contains("@llvm.umin.i64"), "no shared clamp:\n{ll}");
+        assert_eq!(ll.contains("%idx_in_len"), rewritten, "{program}\n{ll}");
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), printed);
+    }
 }
 
 #[test]
