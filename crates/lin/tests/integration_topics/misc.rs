@@ -4215,7 +4215,7 @@ fn test_a_program_run_by_lin_keeps_the_huge_page_setting() {
     let Some(expected) = own(&std::fs::read_to_string("/proc/self/status").unwrap()) else {
         return;
     };
-    let output = run(r#"import { print } from "std/io"
+    let source = r#"import { print } from "std/io"
 import { readFile } from "std/fs"
 import { split, startsWith } from "std/string"
 import { filter, for } from "std/iter"
@@ -4224,6 +4224,11 @@ if status is Error then
   print(status["message"])
 else
   status.split("\n").filter(l => l.startsWith("THP_enabled")).for(l => print(l))
-"#);
-    assert_eq!(output, vec![expected]);
+"#;
+    let dir = std::env::temp_dir().join(format!("lin_huge_page_setting_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("main.lin"), source).unwrap();
+    let out = lin_cmd().current_dir(&dir).args(["run", "main.lin"]).output().expect("run lin");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "{}", String::from_utf8_lossy(&out.stderr));
 }
