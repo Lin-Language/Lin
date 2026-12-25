@@ -843,7 +843,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Dead-code stripping** at link (`--gc-sections` / `-dead_strip`); the bundled musl runtime archive is shrunk | `lin-compile` | `3c392575`, #72 | test-suite link 109 s → 22 s |
 | **Profile-guided optimisation**, opt-in (`LIN_PGO_GEN=1`, `LIN_PGO_USE=<profdata>`) | `lin-codegen` | `16a94cf6` | |
 | **Bundled linker on one thread** (`--threads=1`): the same bytes; a thread per core added CPU time and no speed to a link this small | `lin-compile` `toolchain.rs` | | links of 1 to 614 KB of objects, 128 cores: CPU 95-130 to 35-57 ms, wall within 2 ms |
-| **Import cycles cached.** A cycle is one `.lin-cache` entry, keyed by every member and everything they import | `lin-compile` `scc_cache_key` | | warm `lin check` of two journey planners 151 to 77 and 221 to 193 ms |
+| **Import cycles cached.** A cycle is one `.lin-cache` entry, keyed by every member and everything they import | `lin-check` `scc_cache_key` | | warm `lin check` of two journey planners 151 to 77 and 221 to 193 ms |
 | **`lin` allocates from mimalloc**, LLVM included: `malloc` and its family are defined in the `lin` executable, so the runtime library of built programs is untouched. No transparent huge pages: with them small builds were slower than glibc and peak memory doubled. The option is set from `.preinit_array`, and `main` clears the flag it sets on the process, which children would inherit | `lin` `alloc.rs` | | builds: `hello` 0%, `ledger` and `tablereport` -4%, two journey planners -3 to -9%; their warm checks -21 to -26%; peak memory of `lin` +15 to 18 MB on the planners (+11 to 13%) |
 
 ### 2.10 Runtime, stdlib and tooling
