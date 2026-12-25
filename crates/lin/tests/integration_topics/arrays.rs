@@ -13648,3 +13648,953 @@ fn test_pop_of_scalar_lists() {
     let ir = build_ir(POP_SCALARS);
     assert!(ir.contains("pop_store"), "no pop was inlined");
 }
+
+// An element borrowed out of a list takes its own reference only where it is kept, and keeps it from
+// the read wherever something between may drop it from the list.
+const BORROWED_KEPT: &str = r#"
+import { print } from "std/io"
+import { range, for, map, reduce, zipWith, some, while } from "std/iter"
+import { push, pop, set, length, removeAt } from "std/array"
+import { lengthBytes, join } from "std/string"
+
+type R = { "id": Int32, "name": String }
+val strs = (n: Int32): String[] => range(0, n).map(i => "s${i}")
+val recs = (n: Int32): R[] => range(0, n).map(i => { "id": i, "name": "n${i}" })
+
+// the source is overwritten through an alias held in a container the function made
+val viaInner = (): String =>
+  val out: String[][] = []
+  out.push(strs(3))
+  val inner = out[0]
+  var seen = ""
+  inner.for(x =>
+    out[0] = strs(1)
+    seen = "${seen}${x};"
+  )
+  return seen
+
+val viaBox = (): String =>
+  val box: { String: R[] } = {}
+  box["k"] = recs(3)
+  var seen = ""
+  (box["k"] ?? []).for(r =>
+    box["k"] = recs(1)
+    seen = "${seen}${r["name"]};"
+  )
+  return seen
+
+// the list is replaced while its element is in hand
+val viaVar = (): String =>
+  var xs = strs(3)
+  var seen = ""
+  xs.for(x =>
+    xs = strs(1)
+    seen = "${seen}${x};"
+  )
+  return seen
+
+val viaSet = (xs: String[]): String =>
+  var seen = ""
+  xs.for(x =>
+    xs[0] = "z${x}"
+    xs[1] = "w"
+    seen = "${seen}${x};"
+  )
+  return seen
+
+val viaSetRec = (xs: R[]): String =>
+  var seen = ""
+  range(0, xs.length()).for(i =>
+    val r = xs[i]
+    xs[i] = { "id": 0, "name": "gone" }
+    seen = "${seen}${r["name"]};"
+  )
+  return seen
+
+val viaPop = (xs: String[]): String =>
+  var seen = ""
+  range(0, xs.length()).for(i =>
+    if i < xs.length() then
+      val x = xs[i]
+      xs.removeAt(i)
+      seen = "${seen}${x};"
+  )
+  return seen
+
+val appendSelf = (): String =>
+  val xs = strs(2)
+  xs.for(x => if xs.length() < 6 then xs.push(x))
+  return xs.join(",")
+
+val keepers = (xs: String[], rs: R[]): String =>
+  val a: String[] = []
+  val b: R[] = []
+  val by: { String: R } = {}
+  var last = ""
+  var lastR: R = { "id": -1, "name": "" }
+  xs.for(x => if x.lengthBytes() > 1 && x != "s2" then a.push(x))
+  xs.for(x => if x == "s1" then last = x)
+  rs.for(r =>
+    if r["id"] % 2 == 0 then
+      b.push(r)
+      by[r["name"]] = r
+      lastR = r
+  )
+  return "${a.join(",")} ${last} ${b.length()} ${by["n2"]["id"] ?? -1} ${lastR["name"]}"
+
+val wraps = (rs: R[]): Int32 =>
+  val o: { "k": R }[] = []
+  val l: R[][] = []
+  rs.for(r => if r["id"] > 1 then o.push({ "k": r }))
+  rs.for(r => if r["id"] > 1 then l.push([r, r]))
+  return o.length() + l.length()
+
+print(viaInner())
+print(viaBox())
+print(viaVar())
+print(viaSet(strs(3)))
+print(viaSetRec(recs(3)))
+print(viaPop(strs(4)))
+print(appendSelf())
+print(keepers(strs(4), recs(5)))
+print(wraps(recs(4)))
+"#;
+
+#[test]
+fn test_borrowed_element_kept_on_some_paths() {
+    let want = vec!["s0;s1;s2;", "n0;n1;n2;", "s0;s1;s2;", "s0;w;s2;", "n0;n1;n2;", "s0;s2;", "s0,s1,s0,s1", "s0,s1,s3 s1 3 2 n4", "4"];
+    assert_eq!(run_rc_exact(BORROWED_KEPT), want);
+    if let Some(got) = run_asan_case(BORROWED_KEPT, true, true) {
+        assert_eq!(got, want);
+    }
+}
+
+// Threads: a writer replacing a shared list's elements under `withLock` beside readers, then a thunk
+// reading its own copy of a list the parent goes on pushing to.
+const BORROWED_UNDER_LOCK: &str = r#"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { async, await, shared, withLock } from "std/async"
+import { lengthBytes } from "std/string"
+
+val box = shared(range(0, 200).map(i => "item${i}"))
+
+val write = (): Int32 =>
+  range(0, 300).for(round =>
+    box.withLock(items =>
+      range(0, 200).for(i => items[i] = "item${i}")
+      return 0
+    )
+  )
+  return 1
+
+val read = (): Int32 =>
+  var total = 0
+  range(0, 300).for(round =>
+    total = total + box.withLock(items =>
+      var n = 0
+      val kept: String[] = []
+      items.for(it =>
+        n = n + it.lengthBytes()
+        if it == "item7" then kept.push(it)
+      )
+      return n + kept.length()
+    )
+  )
+  return total
+
+val w = async(write)
+val rs = range(0, 3).map(i => async(read))
+rs.for(p => print(await(p)))
+print(await(w))
+
+val mine = range(0, 500).map(i => "m${i}")
+val task = async(() =>
+  var t = 0
+  range(0, 100).for(r => mine.for(x => t = t + x.lengthBytes()))
+  return t
+)
+print(await(task))
+"#;
+
+const BORROWED_SHARED: &str = r#"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { async, await } from "std/async"
+import { lengthBytes } from "std/string"
+
+val items: String[] = range(0, 2000).map(i => "item${i}")
+
+val read = (): Int32 =>
+  var total = 0
+  val kept: String[] = []
+  range(0, 50).for(round =>
+    items.for(it =>
+      total = total + it.lengthBytes()
+      if round == 0 && it == "item7" then kept.push(it)
+    )
+  )
+  return total + kept.length()
+
+val rs = range(0, 4).map(i => async(read))
+rs.for(p => print(await(p)))
+"#;
+
+const BORROWED_CAPTURED_PUSHED: &str = r#"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { async, await } from "std/async"
+import { lengthBytes } from "std/string"
+
+val run = (): Int32 =>
+  val mine = range(0, 500).map(i => "m${i}")
+  val task = async(() =>
+    var t = 0
+    val kept: String[] = []
+    range(0, 100).for(r =>
+      mine.for(x =>
+        t = t + x.lengthBytes()
+        if r == 0 && x == "m7" then kept.push(x)
+      )
+    )
+    return t + kept.length()
+  )
+  range(0, 5000).for(i => mine.push("late${i}"))
+  val got = await(task)
+  print(mine.length())
+  return if got is Error then -1 else got
+
+print(run())
+"#;
+
+#[test]
+fn test_borrowed_element_with_threads() {
+    for (src, want) in [
+        (BORROWED_UNDER_LOCK, vec!["387300", "387300", "387300", "1", "189000"]),
+        (BORROWED_SHARED, vec!["744501", "744501", "744501", "744501"]),
+        (BORROWED_CAPTURED_PUSHED, vec!["5500", "189001"]),
+    ] {
+        assert_eq!(run_rc_exact(src), want);
+        if let Some(got) = run_asan_case(src, true, true) {
+            assert_eq!(got, want);
+        }
+    }
+}
+
+const BORROWED_READ_ONLY: &str = r#"
+import { print } from "std/io"
+import { range, map, for, reduce } from "std/iter"
+import { push, length } from "std/array"
+import { lengthBytes, byteAt } from "std/string"
+
+val total = (xs: String[]): Int32 => xs.reduce(0, (a, x) => a + x.lengthBytes() * 7 + x.byteAt(0))
+
+val pick = (xs: String[]): Int32 =>
+  val out: String[] = []
+  var n = 0
+  xs.for(x =>
+    n = n + x.lengthBytes()
+    if x == "s1" then out.push(x)
+  )
+  return n + out.length()
+
+val xs = range(0, 10).map(i => "s${i}")
+print("${total(xs)} ${pick(xs)}")
+"#;
+
+#[test]
+fn test_read_only_list_element_takes_no_reference() {
+    assert_eq!(run(BORROWED_READ_ONLY), vec!["1290 21"]);
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_borrow_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_borrow_{}", id));
+    std::fs::write(&src, BORROWED_READ_ONLY).unwrap();
+    for name in ["total", "pick"] {
+        let out = lin_cmd()
+            .env("LIN_DUMP_FINAL_IR", name)
+            .env("LIN_BUILD_CACHE", "0")
+            .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(ir.contains("Index {"), "no element read in {name}: {ir}");
+        assert!(!ir.contains("Retain {"), "{name} retains an element it only borrows:\n{ir}");
+    }
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+}
+
+/// Whether `function` of `source` retains anything in its final IR.
+fn function_retains(source: &str, function: &str) -> bool {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_retains_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_retains_{}", id));
+    std::fs::write(&src, source).unwrap();
+    let out = lin_cmd()
+        .env("LIN_DUMP_FINAL_IR", function)
+        .env("LIN_BUILD_CACHE", "0")
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && ir.contains("Index {"), "no element read in {function}: {ir}");
+    ir.contains("Retain {")
+}
+
+// With threads about, an element is borrowed past a push only while no list anywhere loses one.
+#[test]
+fn test_threads_and_a_list_that_loses_elements() {
+    let program = |other: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ range, map, for }} from "std/iter"
+import {{ push, pop, length, removeAt, set }} from "std/array"
+import {{ async, await }} from "std/async"
+
+val choose = (xs: String[]): Int32 =>
+  val out: String[] = []
+  xs.for(x => if x == "s1" then out.push(x))
+  return out.length()
+
+val other = (ys: String[]): Null =>
+  {other}
+  return null
+
+val ys = range(0, 3).map(i => "y${{i}}")
+other(ys)
+val task = async(() => choose(range(0, 10).map(i => "s${{i}}")))
+print(await(task))
+"#
+        )
+    };
+    assert!(!function_retains(&program(r#"ys.push("more")"#), "choose"), "a push alone should keep the borrow");
+    for lose in ["ys.pop()", "ys.removeAt(0)", r#"ys.set(0, "z")"#, r#"ys[0] = "z""#] {
+        assert!(function_retains(&program(lose), "choose"), "`{lose}` should keep the retain");
+    }
+}
+
+/// Where the optimiser cannot take the clamp out of the loop (the list may change between two accesses),
+/// the test is of the sign-extended index against the length itself (`reloaded_bounds`).
+#[test]
+fn test_reloaded_length_is_compared_with_a_sign_extended_index() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_idx_reload_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_idx_reload_{id}"));
+    let ll_path = ws.join(format!("target/lin_test_idx_reload_{id}.ll"));
+    fs::write(
+        &src,
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for } from "std/iter"
+import { push } from "std/array"
+
+type Net = { "stops": Int32[], "seen": Int32[] }
+
+val walk = (net: Net, order: Int32[]): Int32 =>
+  var total = 0
+  order.for(i =>
+    net["seen"].push(i)
+    total = total + net["stops"][order[i]]
+  )
+  return total
+
+print(toString(walk({ "stops": [1, 2, 3], "seen": [] }, [2, 0, 1])))
+"#,
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let ll = fs::read_to_string(&ll_path).unwrap_or_default();
+    let ran = Command::new(&bin).output().expect("failed to run");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let _ = fs::remove_file(&ll_path);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(ll.contains("%idx_in_len"), "no bound was rewritten:\n{ll}");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "6");
+}
+
+#[test]
+fn test_index_edges_fault_with_the_index_as_written() {
+    for (index, len, list) in [
+        ("-1", 3, "[1, 2, 3]"),
+        ("-2147483647 - 1", 3, "[1, 2, 3]"),
+        ("3", 3, "[1, 2, 3]"),
+        ("0", 0, "[]"),
+        ("-1", 0, "[]"),
+    ] {
+        for (kind, value) in [("Int32[]", "7"), ("String[]", "\"s\"")] {
+            let list = if kind == "String[]" { list.replace('1', "\"a\"").replace('2', "\"b\"").replace('3', "\"c\"") } else { list.to_string() };
+            let read = format!(
+                "import {{ print }} from \"std/io\"\nimport {{ push }} from \"std/array\"\nval at = (): Int32 => {index}\nval xs: {kind} = {list}\nprint(\"${{xs[at()]}}\")\n"
+            );
+            let write = format!(
+                "val at = (): Int32 => {index}\nvar xs: {kind} = {list}\nxs[at()] = {value}\n"
+            );
+            let shown = if index.contains("2147483647") { "-2147483648" } else { index };
+            let message = format!("array index {shown} out of bounds (len {len})");
+            for src in [read, write] {
+                let err = run_failing_binary(&src);
+                assert!(err.contains(&message), "{src}\n{err}");
+            }
+        }
+    }
+}
+
+#[test]
+fn test_index_of_the_last_element_and_of_unsigned_types() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { length } from "std/array"
+import { range, map, for } from "std/iter"
+val xs = range(0, 300).map(i => i * 2)
+var ys = range(0, 300).map(i => i)
+val last = (): Int32 => length(xs) - 1
+val byte = (): UInt8 => 200u8
+val small = (): Int8 => 100i8
+val wide = (): UInt32 => 299u32
+ys[last()] = 1
+ys[byte()] = 2
+ys[wide()] = ys[wide()] + 10
+print(toString(xs[last()]))
+print(toString(xs[byte()] + xs[small()] + xs[wide()]))
+print(toString(ys[last()] + ys[byte()]))
+"#,
+    );
+    assert_eq!(out, vec!["598", "1198", "13"]);
+}
+
+
+#[test]
+fn test_negative_index_faults_where_the_length_is_reloaded() {
+    for index in ["0 - 1", "0 - 2147483647 - 1", "3"] {
+        let src = format!(
+            r#"import {{ for }} from "std/iter"
+import {{ push }} from "std/array"
+type Net = {{ "stops": Int32[], "seen": Int32[] }}
+val walk = (net: Net, order: Int32[]) =>
+  order.for(i =>
+    net["seen"].push(i)
+    net["stops"][i] = net["stops"][i] + 1
+  )
+val bad = (): Int32 => {index}
+walk({{ "stops": [1, 2, 3], "seen": [] }}, [0, 1, 2, bad()])
+"#
+        );
+        let err = run_failing_binary(&src);
+        assert!(err.contains(" out of bounds (len 3)"), "{index}: {err}");
+    }
+}
+
+#[test]
+fn test_iter_of_a_list_answers_as_the_copy_it_no_longer_makes() {
+    let source = r##"
+import { print } from "std/io"
+import { iterOf, map, filter, reduce, for, while, find, some, every } from "std/iter"
+import { length, push } from "std/array"
+val named = (x: Int32): Int32 => x * 3
+val src1: (Int32)[] = [1, 2, 3, 4]
+val go1 = (xs: (Int32)[]): Null =>
+  print(xs.iterOf().map(x => x + 10))
+  print(xs.iterOf().filter(x => x > 2))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + x))
+  print(xs.iterOf().find(x => x > 2))
+  print(xs.iterOf().some(x => x > 2))
+  print(xs.iterOf().every(x => x > 2))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x > 2)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go1(src1)
+val src2: (Int32)[] = []
+val go2 = (xs: (Int32)[]): Null =>
+  print(xs.iterOf().map(x => x + 10))
+  print(xs.iterOf().filter(x => x > 2))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + x))
+  print(xs.iterOf().find(x => x > 2))
+  print(xs.iterOf().some(x => x > 2))
+  print(xs.iterOf().every(x => x > 2))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x > 2)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go2(src2)
+val src3: (Float64)[] = [1.5, -0.0, 3.0]
+val go3 = (xs: (Float64)[]): Null =>
+  print(xs.iterOf().map(x => x * 2.0))
+  print(xs.iterOf().filter(x => x > 1.0))
+  print(xs.iterOf().reduce(0.0, (acc, x) => acc + x))
+  print(xs.iterOf().find(x => x > 1.0))
+  print(xs.iterOf().some(x => x > 1.0))
+  print(xs.iterOf().every(x => x > 1.0))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x > 1.0)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go3(src3)
+val src4: (Float64)[] = []
+val go4 = (xs: (Float64)[]): Null =>
+  print(xs.iterOf().map(x => x * 2.0))
+  print(xs.iterOf().filter(x => x > 1.0))
+  print(xs.iterOf().reduce(0.0, (acc, x) => acc + x))
+  print(xs.iterOf().find(x => x > 1.0))
+  print(xs.iterOf().some(x => x > 1.0))
+  print(xs.iterOf().every(x => x > 1.0))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x > 1.0)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go4(src4)
+val src5: (String)[] = ["a", "bb", "cc"]
+val go5 = (xs: (String)[]): Null =>
+  print(xs.iterOf().map(x => "${x}!"))
+  print(xs.iterOf().filter(x => x != "a"))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x != "a"))
+  print(xs.iterOf().some(x => x != "a"))
+  print(xs.iterOf().every(x => x != "a"))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x != "a")
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go5(src5)
+val src6: (String)[] = []
+val go6 = (xs: (String)[]): Null =>
+  print(xs.iterOf().map(x => "${x}!"))
+  print(xs.iterOf().filter(x => x != "a"))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x != "a"))
+  print(xs.iterOf().some(x => x != "a"))
+  print(xs.iterOf().every(x => x != "a"))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x != "a")
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go6(src6)
+val src7: (Boolean)[] = [true, false, true]
+val go7 = (xs: (Boolean)[]): Null =>
+  print(xs.iterOf().map(x => "${x}"))
+  print(xs.iterOf().filter(x => x))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x))
+  print(xs.iterOf().some(x => x))
+  print(xs.iterOf().every(x => x))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go7(src7)
+val src8: (Boolean)[] = []
+val go8 = (xs: (Boolean)[]): Null =>
+  print(xs.iterOf().map(x => "${x}"))
+  print(xs.iterOf().filter(x => x))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x))
+  print(xs.iterOf().some(x => x))
+  print(xs.iterOf().every(x => x))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go8(src8)
+val src9: ({ "n": Int32 })[] = [{ "n": 1 }, { "n": 2 }, { "n": 3 }]
+val go9 = (xs: ({ "n": Int32 })[]): Null =>
+  print(xs.iterOf().map(x => x["n"]))
+  print(xs.iterOf().filter(x => x["n"] > 1))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + x["n"]))
+  print(xs.iterOf().find(x => x["n"] > 1))
+  print(xs.iterOf().some(x => x["n"] > 1))
+  print(xs.iterOf().every(x => x["n"] > 1))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x["n"] > 1)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go9(src9)
+val src10: ({ "n": Int32 })[] = []
+val go10 = (xs: ({ "n": Int32 })[]): Null =>
+  print(xs.iterOf().map(x => x["n"]))
+  print(xs.iterOf().filter(x => x["n"] > 1))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + x["n"]))
+  print(xs.iterOf().find(x => x["n"] > 1))
+  print(xs.iterOf().some(x => x["n"] > 1))
+  print(xs.iterOf().every(x => x["n"] > 1))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x["n"] > 1)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go10(src10)
+val src11: (Int32 | String | Null | { "n": Int32 })[] = [1, "two", null, { "n": 3 }]
+val go11 = (xs: (Int32 | String | Null | { "n": Int32 })[]): Null =>
+  print(xs.iterOf().map(x => "${x}"))
+  print(xs.iterOf().filter(x => x is String))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x is String))
+  print(xs.iterOf().some(x => x is String))
+  print(xs.iterOf().every(x => x is String))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x is String)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go11(src11)
+val src12: (Int32 | String | Null | { "n": Int32 })[] = []
+val go12 = (xs: (Int32 | String | Null | { "n": Int32 })[]): Null =>
+  print(xs.iterOf().map(x => "${x}"))
+  print(xs.iterOf().filter(x => x is String))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x is String))
+  print(xs.iterOf().some(x => x is String))
+  print(xs.iterOf().every(x => x is String))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x is String)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go12(src12)
+val src13: (Int32[])[] = [[1], [2, 3], []]
+val go13 = (xs: (Int32[])[]): Null =>
+  print(xs.iterOf().map(x => length(x)))
+  print(xs.iterOf().filter(x => length(x) > 1))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + length(x)))
+  print(xs.iterOf().find(x => length(x) > 1))
+  print(xs.iterOf().some(x => length(x) > 1))
+  print(xs.iterOf().every(x => length(x) > 1))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(length(x) > 1)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go13(src13)
+val src14: (Int32[])[] = []
+val go14 = (xs: (Int32[])[]): Null =>
+  print(xs.iterOf().map(x => length(x)))
+  print(xs.iterOf().filter(x => length(x) > 1))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + length(x)))
+  print(xs.iterOf().find(x => length(x) > 1))
+  print(xs.iterOf().some(x => length(x) > 1))
+  print(xs.iterOf().every(x => length(x) > 1))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(length(x) > 1)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go14(src14)
+val n = [5, 6, 7]
+print(n.iterOf().map(named))
+var m = [1, 2, 3]
+m.iterOf().for(x =>
+  m = []
+  print(x)
+)
+val grow = [1, 2, 3]
+grow.iterOf().for(x =>
+  push(grow, x)
+  print(x)
+)
+print(grow)
+print(n.iterOf().map(x => x - 1).reduce(0, (a, x) => a + x))
+print(n.iterOf().filter(x => x > 5).map(x => x * 2).reduce(0, (a, x) => a + x))
+print(n.iterOf().map(x => x - 1).filter(x => x > 2))
+print(n.iterOf().filter(x => x > 5).map(x => x * 2).filter(x => x > 2))
+print(n.iterOf().map(x => x - 1).find(x => x > 2))
+print(n.iterOf().filter(x => x > 5).map(x => x * 2).find(x => x > 2))
+print(n.iterOf().map(x => x - 1).some(x => x > 2))
+print(n.iterOf().filter(x => x > 5).map(x => x * 2).some(x => x > 2))
+val walk = [1, 2, 3]
+print(walk.iterOf().map(x => x * 2).reduce(0, (a, x) =>
+  push(walk, x)
+  return a + x
+))
+print(walk)
+val inner = [1, 2, 3]
+print(inner.iterOf().map(x =>
+  push(inner, x)
+  return x
+).filter(x => x > 0))
+print(inner)
+"##;
+    let want = [
+        r#"[11, 12, 13, 14]"#,
+        r#"[3, 4]"#,
+        r#"10"#,
+        r#"3"#,
+        r#"true"#,
+        r#"false"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"4"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"4 [1, 2, 3, 4]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"0"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"[3.0, -0.0, 6.0]"#,
+        r#"[1.5, 3.0]"#,
+        r#"4.5"#,
+        r#"1.5"#,
+        r#"true"#,
+        r#"false"#,
+        r#"1.5"#,
+        r#"-0.0"#,
+        r#"3.0"#,
+        r#"1.5"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3 [1.5, -0.0, 3.0]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"0.0"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"["a!", "bb!", "cc!"]"#,
+        r#"["bb", "cc"]"#,
+        r#"abbcc"#,
+        r#"bb"#,
+        r#"true"#,
+        r#"false"#,
+        r#"a"#,
+        r#"bb"#,
+        r#"cc"#,
+        r#"a"#,
+        r#"bb"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3 ["a", "bb", "cc"]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"["true", "false", "true"]"#,
+        r#"[true, true]"#,
+        r#"truefalsetrue"#,
+        r#"true"#,
+        r#"true"#,
+        r#"false"#,
+        r#"true"#,
+        r#"false"#,
+        r#"true"#,
+        r#"true"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3 [true, false, true]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"[1, 2, 3]"#,
+        r#"[{"n": 2}, {"n": 3}]"#,
+        r#"6"#,
+        r#"{"n": 2}"#,
+        r#"true"#,
+        r#"false"#,
+        r#"{"n": 1}"#,
+        r#"{"n": 2}"#,
+        r#"{"n": 3}"#,
+        r#"{"n": 1}"#,
+        r#"{"n": 2}"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3 [{"n": 1}, {"n": 2}, {"n": 3}]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"0"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"["1", "two", "null", "{"n": 3}"]"#,
+        r#"["two"]"#,
+        r#"1twonull{"n": 3}"#,
+        r#"two"#,
+        r#"true"#,
+        r#"false"#,
+        r#"1"#,
+        r#"two"#,
+        r#"null"#,
+        r#"{"n": 3}"#,
+        r#"1"#,
+        r#"two"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"4 [1, "two", null, {"n": 3}]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"[1, 2, 0]"#,
+        r#"[[2, 3]]"#,
+        r#"3"#,
+        r#"[2, 3]"#,
+        r#"true"#,
+        r#"false"#,
+        r#"[1]"#,
+        r#"[2, 3]"#,
+        r#"[]"#,
+        r#"[1]"#,
+        r#"[2, 3]"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3 [[1], [2, 3], []]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"0"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"[15, 18, 21]"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"[1, 2, 3, 1, 2, 3]"#,
+        r#"15"#,
+        r#"26"#,
+        r#"[4, 5, 6]"#,
+        r#"[12, 14]"#,
+        r#"4"#,
+        r#"12"#,
+        r#"true"#,
+        r#"true"#,
+        r#"12"#,
+        r#"[1, 2, 3, 2, 4, 6]"#,
+        r#"[1, 2, 3]"#,
+        r#"[1, 2, 3, 1, 2, 3]"#,
+    ];
+    assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), want);
+}
+
+#[test]
+fn test_a_store_into_a_captured_var_takes_no_count_on_the_container() {
+    let ir = build_ir(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { arrayAllocateFilled } from "std/array"
+val fill = (n: Int32): Int32 =>
+  var cur: Int32[] = arrayAllocateFilled(n, 0)
+  range(0, n).for(j => cur[j] = j)
+  val r = cur[n - 1]
+  cur = arrayAllocateFilled(1, 0)
+  return r + cur[0]
+print("${fill(10)}")
+"#);
+    assert!(ir.contains("%ir_cellget") && !ir.contains("@lin_array_release(ptr %ir_cellget"), "{ir}");
+}
+
+#[test]
+fn test_a_store_into_a_captured_var_while_it_is_replaced() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+var rows: String[] = ["a", "b"]
+var other: String[] = ["c", "d"]
+var table: { String: String } = {}
+val swap = (): String =>
+  val t = rows
+  rows = other
+  other = t
+  return "s${rows[0]}"
+var local: String[] = ["x", "y"]
+range(0, 4).for(i =>
+  rows[i % 2] = swap()
+  local[i % 2] = "${local[(i + 1) % 2]}${i}"
+  table["k${i % 2}"] = local[i % 2]
+  if i == 2 then local = ["p", "q"]
+  local[0] = local[1]
+)
+print("${rows} ${other} ${local} ${table}")
+"#);
+    assert_eq!(out, vec![r#"["a", "sa"] ["ssc", "d"] ["q3", "q3"] {"k0": "y12", "k1": "q3"}"#]);
+}

@@ -25,6 +25,7 @@ mod runtime_ffi;
 mod combinator;
 mod packed_source;
 mod string_reads;
+mod splice;
 mod conv;
 mod swap;
 pub use conv::{aliases_source, plan_aliases_source, named_record_projection_is_fresh, nullable_record_projection_is_fresh, nullable_record_target_is_identity, repr_box_is_fresh, repr_projection_is_fresh, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
@@ -37,6 +38,7 @@ mod read_only;
 mod fused_ends;
 mod zip;
 mod find_position;
+mod iter_source;
 pub(crate) mod inline_spec;
 mod from_entries;
 mod block_search;
@@ -160,6 +162,7 @@ pub fn lower_entry_module_with_imports(
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
+    ctx.splice_helpers = inline_named_reducers;
     ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(replaced);
     // A mocked export is not the body the module declares.
@@ -225,6 +228,12 @@ pub fn lower_entry_module_with_imports(
                 }
                 if is_std_spec(n, "std/object", "omit", module.spec_origins.get(slot)) {
                     ctx.omit_spec_slots.insert(*slot);
+                }
+                if is_std_spec(n, "std/object", "merge", module.spec_origins.get(slot)) {
+                    ctx.merge_spec_slots.insert(*slot);
+                }
+                if is_std_spec(n, "std/iter", "iterOf", module.spec_origins.get(slot)) {
+                    ctx.iter_of_spec_slots.insert(*slot);
                 }
                 if inline_spec::INLINED_SPECS.iter().any(|(export, origin)| is_std_spec(n, origin, export, module.spec_origins.get(slot))) {
                     ctx.inlined_spec_bodies.insert(*slot, (params.clone(), (**body).clone()));
@@ -831,6 +840,7 @@ pub fn lower_import_module_with_imports(
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
+    ctx.splice_helpers = inline_named_reducers;
     ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(all_replaced);
     if all_replaced.is_empty() {
@@ -914,6 +924,12 @@ pub fn lower_import_module_with_imports(
             }
             if is_std_spec(name, "std/object", "omit", module.spec_origins.get(slot)) {
                 ctx.omit_spec_slots.insert(*slot);
+            }
+            if is_std_spec(name, "std/object", "merge", module.spec_origins.get(slot)) {
+                ctx.merge_spec_slots.insert(*slot);
+            }
+            if is_std_spec(name, "std/iter", "iterOf", module.spec_origins.get(slot)) {
+                ctx.iter_of_spec_slots.insert(*slot);
             }
             if is_std_spec(name, "std/object", "keys", module.spec_origins.get(slot)) {
                 ctx.keys_spec_slots.insert(*slot);
@@ -1245,6 +1261,8 @@ pub(crate) struct LowerCtx {
     values_spec_slots: std::collections::HashSet<usize>,
     keys_spec_slots: std::collections::HashSet<usize>,
     omit_spec_slots: std::collections::HashSet<usize>,
+    merge_spec_slots: std::collections::HashSet<usize>,
+    iter_of_spec_slots: std::collections::HashSet<usize>,
     at_spec_slots: std::collections::HashSet<usize>,
     reverse_spec_slots: std::collections::HashSet<usize>,
     /// The `reverse(list)` calls, by span, that a walk reads backwards out of `list` without making
@@ -1252,6 +1270,8 @@ pub(crate) struct LowerCtx {
     reversed_walks: std::collections::HashSet<lin_common::Span>,
     /// Parameters and body of each specialisation [`inline_spec`] may copy into its callers.
     inlined_spec_bodies: std::collections::HashMap<usize, (Vec<TypedParam>, TypedExpr)>,
+    /// Whether helpers may be spliced into their callers: not in a build that keeps each function's own body.
+    pub(crate) splice_helpers: bool,
     /// The `values(m)` and `keys(m)` calls, by span, whose loop may read `m` itself
     /// ([`mark_map_walk`]).
     map_walks: std::collections::HashSet<lin_common::Span>,
@@ -1413,10 +1433,13 @@ impl LowerCtx {
             values_spec_slots: Default::default(),
             keys_spec_slots: Default::default(),
             omit_spec_slots: Default::default(),
+            merge_spec_slots: Default::default(),
+            iter_of_spec_slots: Default::default(),
             at_spec_slots: Default::default(),
             reverse_spec_slots: Default::default(),
             reversed_walks: Default::default(),
             inlined_spec_bodies: Default::default(),
+            splice_helpers: true,
             map_walks: Default::default(),
             flat_producer_spec_slots: std::collections::HashSet::new(),
             range2_spec_slots: std::collections::HashSet::new(),
@@ -1533,6 +1556,9 @@ pub(crate) struct FuncBuilder {
     /// `LocalGet{slot}` back to the original lambda body, enabling the combinator inline path to
     /// fire even when the callback arrives as a stored value rather than an inline literal.
     pub(crate) local_fn_exprs: HashMap<usize, TypedExpr>,
+    /// Helpers the block being lowered will splice, and those already declared (see `splice`).
+    pub(crate) splice_candidates: std::collections::HashSet<usize>,
+    pub(crate) spliced: HashMap<usize, std::rc::Rc<splice::Spliced>>,
     /// Local function `val`s that capture nothing and have no default parameters, by binding slot: a call through
     /// the slot (from this function or a nested one) is a direct call of the function, not a call through the
     /// closure value and its boxed wrapper. Inherited by nested function builders (lexical scope).
@@ -1650,6 +1676,8 @@ impl FuncBuilder {
             group_calls: HashMap::new(),
             nonneg_range_ivs: std::collections::HashSet::new(),
             local_fn_exprs: HashMap::new(),
+            splice_candidates: Default::default(),
+            spliced: Default::default(),
             local_direct_fns: HashMap::new(),
             self_call: None,
             ret_exits: Vec::new(),

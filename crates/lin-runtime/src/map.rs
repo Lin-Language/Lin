@@ -2610,9 +2610,54 @@ pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinM
     let len = (*src).len as usize;
     if (*src).order.is_null() || len == 0 { return; }
     check_merge_key_kinds(dst, src);
+    if copy_tables(dst, src) {
+        return;
+    }
     for i in 0..len {
         copy_map_entry(dst, src, *(*src).order.add(i));
     }
+}
+
+/// Fill the fresh map `dst` with a copy of the tables of `src`, so that no key is hashed again.
+/// Only for two plain String-keyed maps; the entries and their order are those an insert per key
+/// would give.
+unsafe fn copy_tables(dst: *mut LinMap, src: *const LinMap) -> bool {
+    if (*dst).len != 0
+        || !(*dst).ctrl.is_null()
+        || (*dst).value_kind != VKIND_UNINIT
+        || (*dst).key_kind != KEY_KIND_STRING
+        || (*src).key_kind != KEY_KIND_STRING
+        || (*src).ctrl.is_null()
+        || (*src).read_only != 0
+        || !crate::shape::map_shape(src).is_null()
+        || !crate::shape::map_shape(dst).is_null()
+    {
+        return false;
+    }
+    let (cap, vk) = ((*src).cap, (*src).value_kind);
+    let stride = slot_stride(vk);
+    let ctrl = alloc_ctrl(cap);
+    std::ptr::copy_nonoverlapping((*src).ctrl, ctrl, cap as usize);
+    let slots = alloc_slots(cap, stride);
+    std::ptr::copy_nonoverlapping((*src).slots, slots, stride * cap as usize);
+    let order = alloc_order(cap);
+    std::ptr::copy_nonoverlapping((*src).order, order, (*src).len as usize);
+    dealloc((*dst).order as *mut u8, order_layout((*dst).cap_order));
+    (*dst).order = order;
+    (*dst).cap_order = cap;
+    (*dst).cap = cap;
+    (*dst).ctrl = ctrl;
+    (*dst).slots = slots;
+    (*dst).value_kind = vk;
+    (*dst).len = (*src).len;
+    for i in 0..cap as usize {
+        if *ctrl.add(i) != CTRL_EMPTY {
+            let slot = slot_at(slots, i, stride);
+            lin_string_inc_ref(slot_key(slot) as *mut LinString);
+            crate::tagged::retain_tagged_payload_pub(&slot_value_owned(slot, vk));
+        }
+    }
+    true
 }
 
 /// Fault (before any entry is copied, so `dst` is never left partially filled) when a

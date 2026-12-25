@@ -682,6 +682,14 @@ val s = suite("std/datetime", [
     ]
   ),
 
+  test("parseIsoOffsetDateTime without a fraction, and with an offset out of range", () => [
+    expect(
+      toIsoOffsetDateTime(unwrapOdt(parseIsoOffsetDateTime("2024-01-15T10:30:05-18:00")))
+    ).toBe("2024-01-15T10:30:05.000-18:00"),
+    expect(parseIsoOffsetDateTime("2024-01-15T10:30:05+19:00") is Error).toBe(true),
+    expect(parseIsoOffsetDateTime("2024-02-30T10:30:05Z") is Error).toBe(true)
+  ]),
+
   test("parseIsoOffsetDateTime requires an offset and rejects malformed input", () => [
     expect(parseIsoOffsetDateTime("2024-01-15T10:30:00.000") is Error).toBe(true), // no offset
     expect(parseIsoOffsetDateTime("2024-01-15 10:30:00Z") is Error).toBe(true) // no 'T'

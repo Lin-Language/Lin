@@ -38,6 +38,11 @@ val s = suite("std/math", [
     expect(3.5.round()).toBe(4.0)
   ]),
 
+  test("round takes halves away from zero", () => [
+    expect(-2.5.round()).toBe(-3.0),
+    expect(2.5.round()).toBe(3.0)
+  ]),
+
   test("round rounds down when below 0.5", () => [
     expect(3.4.round()).toBe(3.0)
   ]),

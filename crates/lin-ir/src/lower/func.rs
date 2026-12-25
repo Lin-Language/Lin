@@ -458,6 +458,8 @@ pub(crate) fn lower_function_expr_with_id(
         group_calls: HashMap::new(),
         nonneg_range_ivs: std::collections::HashSet::new(),
         local_fn_exprs: HashMap::new(),
+        splice_candidates: Default::default(),
+        spliced: Default::default(),
         local_direct_fns: builder.local_direct_fns.clone(),
         self_call: None,
         ret_exits: Vec::new(),
@@ -987,6 +989,7 @@ fn build_capture_env(
             .get(&cap.outer_slot)
             .copied()
             .or_else(|| materialize_group_member(cap.outer_slot, builder, ctx))
+            .or_else(|| super::splice::materialize(cap.outer_slot, builder, ctx))
             .unwrap_or_else(|| {
             // A packed-array-element VIEW (`val r = arr[i]`) is VIRTUAL — no materialized slot
             // (reads re-emit a const-offset field load), so the slot lookup above MISSES. Capturing

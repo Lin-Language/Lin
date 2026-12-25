@@ -295,6 +295,9 @@ pub(crate) fn inlinable_local_fn(
 /// representation? See `inlinable_capturing_lambda` for the rationale.
 pub(crate) fn capture_resolvable(cap: &Capture, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
     let slot = cap.outer_slot;
+    if builder.spliced.contains_key(&slot) {
+        return true;
+    }
     // Module-level `var` (global). A captured `var` write becomes a `GlobalValSet` to this slot.
     if ctx.global_var_slots.contains(&slot) {
         // The binding's stored representation (from global_val_slots, else the capture's own ty).

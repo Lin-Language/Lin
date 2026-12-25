@@ -276,6 +276,9 @@ pub(crate) fn lower_call(
         if let Some(rewritten) = crate::lower::from_entries::rewrite_from_entries(func, args, result_type, span, builder, ctx) {
             return lower_expr(&rewritten, builder, ctx);
         }
+        if let Some(rewritten) = crate::lower::iter_source::rewrite_iter_source(func, args, result_type, span, builder, ctx) {
+            return lower_expr(&rewritten, builder, ctx);
+        }
         if let Some(rewritten) = crate::lower::find_position::rewrite_find_position(func, args, result_type, span, builder, ctx) {
             return lower_expr(&rewritten, builder, ctx);
         }
@@ -295,6 +298,9 @@ pub(crate) fn lower_call(
             return value;
         }
         if let Some(map) = lower_map_omit(func, args, result_type, builder, ctx) {
+            return map;
+        }
+        if let Some(map) = lower_map_merge(func, args, result_type, builder, ctx) {
             return map;
         }
         mark_map_walk(func, args, builder, ctx);
@@ -387,6 +393,13 @@ pub(crate) fn lower_call(
             // that matches sealed-scalar arrays, this matches Array/FixedArray/Iterator/Str.)
             if let Some(arr_intr) = array_op_intrinsic_name(&sym, args) {
                 return lower_intrinsic_call(arr_intr, args, result_type, builder, ctx);
+            }
+            if sym == "std_object_isEmpty" && !partial && is_counted_container(args) {
+                let count = lower_intrinsic_call("lin_length", args, &Type::Int32, builder, ctx);
+                let zero = builder.const_temp(Const::Int(0, Type::Int32));
+                let dst = builder.alloc_temp(Type::Bool);
+                builder.emit(Instruction::Binary { dst, op: BinOp::Eq, lhs: count, rhs: zero, operand_ty: Type::Int32, ty: Type::Bool });
+                return dst;
             }
             // FUSED `range(a, b).for(f)` across the module boundary: in the IMPORTING module `for`
             // and `range` are calls to the compiled `std_iter_for` / `std_iter_range` symbols, so the
@@ -603,6 +616,14 @@ pub(crate) fn lower_call(
                 ret_ty: result_type.clone(),
             });
             return dst;
+        }
+    }
+
+    if let TypedExpr::LocalGet { slot, .. } = func {
+        if !partial && !builder.slots.contains_key(slot) {
+            if let Some(value) = super::splice::call(*slot, args, result_type, builder, ctx) {
+                return value;
+            }
         }
     }
 
@@ -1176,32 +1197,29 @@ fn range_shortcircuit_intrinsic_name(
 /// path instead of `lin_length_dyn`.
 ///
 /// Fail-safe: only fires for a receiver whose static type the intrinsic handles WITHOUT the
-/// dynamic fallback (concrete array / string / object / map). An `AnyVal`/union/TypeVar receiver
-/// keeps the Named-call path (no behaviour change). `push` additionally requires a concrete
-/// `Array` receiver (the intrinsic's element-coercion is keyed on the array's element type).
+/// dynamic fallback (`is_counted_container`, or an iterator). An `AnyVal`/union/TypeVar receiver
+/// keeps the Named-call path, and so does a record, whose `lin_length` is not its key count. `push`
+/// additionally requires a concrete `Array` receiver (the intrinsic's element-coercion is keyed on
+/// the array's element type).
 pub(crate) fn array_op_intrinsic_name(sym: &str, args: &[TypedExpr]) -> Option<&'static str> {
     let export = sym.strip_prefix("std_array_")?;
     let recv_ty = args.first().map(|a| a.ty())?;
-    // Concrete (statically-resolved) receiver whose `lin_length` intrinsic branch emits a FAITHFUL
-    // direct op with no box. Arrays/iterators/strings only: `lin_array_length`/`lin_string_length`
-    // read a real length field. `Object`/`Named`/`Map` are DELIBERATELY excluded — a packed sealed
-    // record is NOT a runtime `LinObject`, so the intrinsic's `lin_object_length` would read a
-    // struct byte as the count (`length(rec)` → 32 instead of the key count). Those keep the
-    // dynamic Named-call wrapper, which boxes/materializes correctly. (This is the documented
-    // "specialization machinery has bitten before" hazard — fail safe to the dynamic ABI.)
-    let recv_is_concrete_lengthable = matches!(
-        &recv_ty,
-        Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_)
-            | Type::Str | Type::StrLit(_)
-    );
     match export {
         // `length(x)` — non-generic `(x: AnyVal)` wrapper; the concrete receiver is otherwise boxed.
-        "length" if recv_is_concrete_lengthable => Some("lin_length"),
+        "length" if matches!(recv_ty, Type::Iterator(_)) || is_counted_container(args) => Some("lin_length"),
         // `push(arr, item)` — generic `<T>(arr: T[], item: T)`; redirect only for a concrete array
         // receiver (the Push intrinsic dispatches the element store on the array's element type).
         "push" if matches!(&recv_ty, Type::Array(_)) => Some("lin_push"),
         _ => None,
     }
+}
+
+/// Whether the argument is statically a list, String or map, whose count is read from its header. A
+/// record is not: it may hold more fields than its type names.
+fn is_counted_container(args: &[TypedExpr]) -> bool {
+    args.first().is_some_and(|a| {
+        matches!(a.ty(), Type::Array(_) | Type::FixedArray(_) | Type::Str | Type::StrLit(_) | Type::Map { .. })
+    })
 }
 
 pub(crate) fn safe_combinator_callback_index(name: &str) -> Option<usize> {
@@ -1296,6 +1314,16 @@ mod inline_lowered_tests {
     }
 }
 
+/// A tail call of the function around a lambda is not one once the lambda's body is part of it.
+pub(crate) fn not_tail(e: &mut TypedExpr) {
+    if let TypedExpr::Call { is_tail, .. } = e {
+        *is_tail = false;
+    }
+    if !matches!(e, TypedExpr::Function { .. }) {
+        lin_check::typed_ir::for_each_child_mut(e, &mut not_tail);
+    }
+}
+
 /// `((x) => body)(arg)` as `body` with `x` bound to `arg`: no function value is made or called.
 fn lower_applied_lambda(
     func: &TypedExpr,
@@ -1309,15 +1337,6 @@ fn lower_applied_lambda(
         return None;
     }
     let mut body = body.clone();
-    // A tail call of the function around this one is not one once the lambda's body is part of it.
-    fn not_tail(e: &mut TypedExpr) {
-        if let TypedExpr::Call { is_tail, .. } = e {
-            *is_tail = false;
-        }
-        if !matches!(e, TypedExpr::Function { .. }) {
-            lin_check::typed_ir::for_each_child_mut(e, &mut not_tail);
-        }
-    }
     not_tail(&mut body);
     let args: Vec<(Temp, Type)> = args
         .iter()
@@ -1329,6 +1348,39 @@ fn lower_applied_lambda(
         .collect();
     let (value, ty) = inline_lambda_body(params, &body, &args, builder, ctx);
     Some(coerce_arg_to_param_repr(value, &ty, result_type, builder))
+}
+
+/// `merge(a, b)` as `{ ...a, ...b }`, which extends `a` itself when the call drops the last
+/// reference to it.
+fn lower_map_merge(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let TypedExpr::LocalGet { slot, .. } = func else { return None };
+    let is_merge = ctx.merge_spec_slots.contains(slot)
+        || ctx.import_fn_slots.get(slot).is_some_and(|(sym, _)| {
+            sym.split('$').next() == Some("std_object_merge") && !ctx.replaced_syms.contains(sym)
+        });
+    let [first, second] = args else { return None };
+    let string_map = matches!(result_type, Type::Map { key, .. } if **key == Type::Str);
+    if !is_merge || !string_map || first.ty() != *result_type || second.ty() != *result_type {
+        return None;
+    }
+    let spreads = vec![lower_expr(first, builder, ctx), lower_expr(second, builder, ctx)];
+    let dst = builder.alloc_temp(result_type.clone());
+    builder.emit(Instruction::MakeObject {
+        dst,
+        fields: Vec::new(),
+        spreads,
+        computed_fields: Vec::new(),
+        order: vec![ObjEntry::Spread(0), ObjEntry::Spread(1)],
+        ty: result_type.clone(),
+        stack: false,
+    });
+    Some(dst)
 }
 
 /// `omit(map, keys)`, which removes the keys from the map itself when the call drops the last

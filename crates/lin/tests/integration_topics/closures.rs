@@ -7685,3 +7685,315 @@ print("${run(9)}")
 "#;
     assert!(run_expecting_fault(source).contains("array index 9 out of bounds"));
 }
+
+const SPLICED_HELPER_SHAPES: &str = r#"
+import { print } from "std/io"
+import { range, for, map, filter, reduce, while, some, every, find, flatMap } from "std/iter"
+import { push, pop, length } from "std/array"
+import { async, await } from "std/async"
+
+type Point = { "x": Int32, "name": String }
+type Fn = (Int32) => Int32
+
+val order = (step: Int32): Null =>
+  val log: String[] = []
+  val note = (s: String): String =>
+    log.push(s)
+    return s
+  val join = (a: String, b: String): String => "${a}+${b}"
+  print("${join(note("a${step}"), note("b"))} ${join(join(note("c"), note("d")), note("e"))} ${log}")
+
+val owned = (step: Int32): Null =>
+  var words = "w${step}"
+  var list = ["l${step}"]
+  val swap = (old: String): String =>
+    words = "new${step}"
+    return "${old} ${words}"
+  val replace = (old: String[]): Int32 =>
+    list = ["n1", "n2"]
+    return old.length() * 10 + list.length()
+  val read = (): String => words
+  val keep: String[] = []
+  keep.push(swap(words))
+  keep.push(read())
+  print("${keep} ${replace(list)} ${list}")
+
+val captured = (step: Int32): Null =>
+  val held: (() => Int32)[] = []
+  val hold = (v: Int32): Null =>
+    held.push(() => v + step)
+  range(0, 3).for(i => hold(i))
+  hold(10)
+  print("${held.map(f => f())}")
+
+val returns = (step: Int32): Null =>
+  val xs = [1, 2, 3, 4, 5]
+  val firstOver = (limit: Int32): Int32 =>
+    var found = 0
+    xs.for(x =>
+      if found == 0 && x > limit then
+        found = x
+    )
+    if found > 0 then return found + step
+    return -1
+  val early = (n: Int32): String =>
+    if n > 2 then return "big ${n}"
+    val label = "small ${n}"
+    return label
+  val either = (n: Int32): Int32 | String =>
+    if n == 0 then return "zero"
+    return n * step
+  val maybe = (n: Int32): String | Null =>
+    if n == 0 then return null
+    return "m${n}"
+  val point = (n: Int32): Point =>
+    return { "x": n + step, "name": "p${n}" }
+  val nothing = (n: Int32): Null =>
+    if n > 1 then return null
+    print("low ${n}")
+  val p = point(1)
+  val q = point(2)
+  print("${firstOver(2)} ${firstOver(9)} ${early(1)} ${early(3)} ${either(0)} ${either(4)}")
+  print("${maybe(0)} ${maybe(2)} ${p["x"] + q["x"]} ${p["name"]}${q["name"]}")
+  nothing(1)
+  nothing(2)
+
+val records = (step: Int32): Null =>
+  val p: Point = { "x": step, "name": "r${step}" }
+  val bump = (target: Point, by: Int32): Null =>
+    target["x"] = target["x"] + by
+  val list: Point[] = [{ "x": 1, "name": "one${step}" }, { "x": 2, "name": "two" }]
+  val touch = (i: Int32): String =>
+    val item = list[i]
+    list[i] = { "x": 100, "name": "gone" }
+    return "${item["name"]} ${item["x"]}"
+  bump(p, 2)
+  bump(p, 3)
+  print("${p["x"]} ${touch(0)} ${touch(1)} ${list[0]["name"]}")
+
+val widths = (step: Int32): Null =>
+  val wide = (n: Int64): Int64 => n * 1000000000
+  val frac = (n: Float64): Float64 => n / 4.0
+  val byte: UInt8 = 200
+  val pass = (b: UInt8): UInt8 => b
+  val big: Int64 = 5
+  print("${wide(big)} ${wide(step)} ${frac(step)} ${pass(byte)}")
+
+val nested = (step: Int32): Null =>
+  var total = 0
+  val add = (n: Int32): Null =>
+    total = total + n
+  val twice = (n: Int32): Null =>
+    add(n)
+    add(n * step)
+  val thrice = (n: Int32): Null =>
+    twice(n)
+    add(n)
+  range(0, 5).for(i => thrice(i))
+  twice(100)
+  var i = 0
+  val more = (): Boolean =>
+    i = i + 1
+    return i < 4
+  while(() => more())
+  val positive = (n: Int32): Boolean => n > step
+  print("${total} ${i} ${[1, 5, 9].filter(x => positive(x))} ${[1, 5].some(x => positive(x))} ${[1, 5].every(x => positive(x))} ${[1, 5, 9].find(x => positive(x))} ${range(0, 4).reduce(0, (a: Int32, b: Int32) => a + (if positive(b) then b else 0))}")
+
+val tails = (n: Int32, acc: Int32): Int32 =>
+  if n == 0 then return acc
+  val back = (m: Int32): Int32 => tails(m - 1, acc + m)
+  val loop = (m: Int32): Int32 => back(m)
+  return loop(n)
+
+val notTail = (n: Int32): Int32 =>
+  if n <= 0 then return 0
+  var t = 0
+  val self = (m: Int32): Null =>
+    t = t + notTail(m)
+  self(n - 1)
+  self(n - 2)
+  return t + 1
+
+val valueUses = (step: Int32): Null =>
+  val a = (n: Int32): Int32 => n + step
+  val b = (n: Int32): Int32 => n * step
+  val c = (n: Int32): Int32 => n - step
+  val d = (n: Int32): Int32 => n + 1
+  val alias = a
+  val box = { "f": b }
+  val later = () => c(10)
+  print("${alias(1)} ${a(1)} ${box["f"](3)} ${b(3)} ${later()} ${c(1)} ${await(async(() => d(step)))} ${[1, 2].map(d)}")
+
+val generic = <T>(xs: T[], step: Int32): Null =>
+  val seen: T[] = []
+  val keep = (i: Int32): T =>
+    seen.push(xs[i])
+    return xs[i]
+  val last = keep(1)
+  print("${keep(0)} ${last} ${seen}")
+
+val chains = (step: Int32): Null =>
+  val scale = (x: Int32): Int32 => x * step
+  val keep = (x: Int32): Boolean => x % 2 == 0
+  var seen = 0
+  val see = (x: Int32): Null =>
+    seen = seen + x
+  val list: Point[] = [{ "x": 1, "name": "a" }, { "x": 2, "name": "b" }]
+  val label = (p: Point): String => "${p["name"]}${p["x"] + step}"
+  range(0, 6).map(x => scale(x)).filter(x => keep(x)).for(x => see(x))
+  [1, 2].flatMap(x => [scale(x), x]).for(x => see(x))
+  range(0, 3).for(i =>
+    range(0, i).for(j => see(scale(j)))
+  )
+  var count = 0
+  val tick = (): Int32 =>
+    var local = count
+    val bump = () => local = local + 1
+    bump()
+    bump()
+    count = local
+    return local
+  val ticks = range(0, 3).map(_ => tick())
+  print("${seen} ${list.map(p => label(p))} ${ticks} ${count}")
+
+order(1)
+owned(2)
+captured(3)
+returns(4)
+records(5)
+widths(6)
+nested(3)
+print("${tails(10, 0)} ${notTail(10)}")
+valueUses(7)
+chains(1)
+chains(4)
+generic([1, 2], 1)
+generic(["a${tails(1, 0)}", "b"], 1)
+"#;
+
+#[test]
+fn test_spliced_local_helpers() {
+    assert_eq!(run(SPLICED_HELPER_SHAPES), vec![r#"a1+b c+d+e ["a1", "b", "c", "d", "e"]"#, r#"["w2 new2", "new2"] 12 ["n1", "n2"]"#, r#"[3, 4, 5, 13]"#, r#"7 -1 small 1 big 3 zero 16"#, r#"null m2 11 p1p2"#, r#"low 1"#, r#"10 one5 1 two 2 gone"#, r#"5000000000 6000000000 1.5 200"#, r#"450 4 [5, 9] true false 5 0"#, r#"55 143"#, r#"8 8 21 21 3 -6 8 [2, 3]"#, r#"13 ["a2", "b3"] [2, 4, 6] 6"#, r#"79 ["a5", "b6"] [2, 4, 6] 6"#, r#"1 2 [2, 1]"#, r#"a1 b ["b", "a1"]"#]);
+}
+
+#[test]
+fn test_helper_only_ever_called_is_not_built() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { range, for, while } from "std/iter"
+
+val run = (n: Int32): Int32 =>
+  var total = 0
+  var i = 0
+  val add = (v: Int32): Null =>
+    total = total + v
+  val step = (): Boolean =>
+    i = i + 1
+    return i < n
+  val both = (v: Int32): Null =>
+    add(v)
+    add(v)
+  range(0, n).for(v => both(v))
+  while(() => step())
+  return total + i
+
+print("${run(10)}")
+"#,
+    );
+    let body = ir_function(&ir, "run");
+    assert!(!body.contains("lin_alloc") && !body.contains("lin_cell_alloc") && !body.contains("@add("), "{body}");
+    assert!(!ir.contains("@add(") && !ir.contains("@step(") && !ir.contains("@both("), "{ir}");
+}
+
+#[test]
+fn test_fault_in_a_spliced_helper() {
+    let source = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { async, await } from "std/async"
+import { push } from "std/array"
+
+val run = (limit: Int32): Int32 =>
+  val xs = [1, 2, 3]
+  var held: String[] = []
+  var total = 0
+  val add = (i: Int32): Null =>
+    var label = "item ${i}"
+    held.push(label)
+    total = total + xs[i]
+  range(0, limit).for(i => add(i))
+  return total
+
+print("${await(async(() => run(5)))}")
+print("${run(5)}")
+"#;
+    assert!(run_expecting_fault(source).contains("array index 3 out of bounds (len 3)"));
+}
+
+#[test]
+fn test_unread_nullable_rename_of_a_record_is_not_a_use_of_it() {
+    let out = run(
+        r#"
+import { print } from "std/io"
+
+type P = { "x": Int32, "name": String }
+
+val once = (i: Int32): Int32 =>
+  val v0: P | Null = { "x": i, "name": "q" }
+  val v1: P | Null = v0
+  return i
+
+print(once(2))
+"#,
+    );
+    assert_eq!(out, vec!["2"]);
+}
+
+#[test]
+fn test_debug_build_keeps_a_helper_as_its_own_function() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src = ws.join(format!("target/lin_test_dbg_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_dbg_{}", id));
+    let ll = ws.join(format!("target/lin_test_dbg_{}.ll", id));
+    fs::write(
+        &src,
+        r#"
+import { print } from "std/io"
+
+val run = (n: Int32): Int32 =>
+  var total = 0
+  val bump = (v: Int32): Null =>
+    total = total + v
+  bump(n)
+  return total
+
+print("${run(3)}")
+"#,
+    )
+    .unwrap();
+    let compile = lin_cmd()
+        .args(["build", "--debug", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let ir = fs::read_to_string(&ll);
+    for path in [&src, &bin, &ll] {
+        let _ = fs::remove_file(path);
+    }
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let ir = ir.expect("LLVM IR .ll not emitted");
+    assert!(ir.contains("DISubprogram(name: \"bump\""), "{ir}");
+}
+
+#[test]
+fn test_releasing_a_function_that_captures_nothing_makes_no_call() {
+    let ir = build_ir(r#"import { print } from "std/io"
+type Op = { "run": (Int32) => Int32 }
+val apply = (op: Op, x: Int32): Int32 => op["run"](x)
+print("${apply({ "run": (x) => x + 1 }, 2)}")
+"#);
+    assert!(ir.contains("clsrel_imm"), "{ir}");
+}

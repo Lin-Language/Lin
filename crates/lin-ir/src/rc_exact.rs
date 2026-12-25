@@ -798,6 +798,8 @@ struct Cx<'a> {
     func: &'a LinFunction,
     /// The module's call effects (which calls provably leave the heap alone).
     writes: &'a crate::rc_elide::Writes,
+    /// Built when a view is first found to outlive a write (`append_borrow::Keeps`).
+    keeps: std::cell::OnceCell<crate::append_borrow::Keeps<'a>>,
     stores: &'a Stores,
     /// Each borrowed read out of a container: (the read, its container).
     views: Vec<(Temp, Temp)>,
@@ -1009,6 +1011,7 @@ fn verify_fn_with(
             })
             .collect(),
         unwind_on: std::cell::Cell::new(false),
+        keeps: Default::default(),
         unwind: std::cell::RefCell::new(HashMap::new()),
         unwind_facts: std::cell::OnceCell::new(),
         scalar_boxes: scalar_box_temps(func),
@@ -1859,7 +1862,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
         // the classes the insertion pass took: the lowerer's hand placement of the rest is not held to this rule, and
         // goes once every class is taken.)
         for &(v, c) in &cx.views {
-            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) && container_may_change(cx, c, instr) && !stores_into_view_only(cx, v, instr) {
+            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) && container_may_change(cx, c, instr) && !stores_into_view_only(cx, v, instr) && !cx.keeps.get_or_init(|| crate::append_borrow::Keeps::new(func, cx.writes)).keeps(v, instr) {
                 sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change t{}", v.0, c.0, c.0));
             }
         }
@@ -1885,10 +1888,11 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             | Instruction::Retain { .. } => {}
             // A conversion to `Null` never looks inside its source (the value is the constant null).
             Instruction::Coerce { to_ty: Type::Null, .. } => {}
-            // A `Copy` / `Bind` only names the same pointer again (one class): it touches no memory, and a use of the
-            // new name is checked where it happens. (A dead copy can follow the class's end: `rc_insert` ends a class
-            // after its last real use.)
+            // A rename only names the same pointer again (one class): it touches no memory, and a use of the new name
+            // is checked where it happens. (A dead one can follow the class's end: `rc_insert` ends a class after its
+            // last real use.)
             Instruction::Copy { .. } | Instruction::Bind { .. } => {}
+            Instruction::Coerce { src, from_ty, to_ty, .. } if coerce_is_one_class(cx.func, *src, from_ty, to_ty) => {}
             other => {
                 let (uses, _) = instr_use_def(other);
                 for u in uses {

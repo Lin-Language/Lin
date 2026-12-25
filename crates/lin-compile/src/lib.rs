@@ -643,7 +643,10 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         let immutable = if std::env::var_os("LIN_NO_IMMUT").is_some() {
             None
         } else {
-            Some(std::sync::Arc::new(immutability_facts(&staged, &ir_module, &typed_module, &imported_modules, &import_sources, &opts.source_path, &source)))
+            let mut facts = immutability_facts(&staged, &ir_module, &typed_module, &imported_modules, &import_sources, &opts.source_path, &source);
+            let modules: Vec<&lin_ir::LinModule> = staged.iter().map(|(_, m)| m).chain(std::iter::once(&ir_module)).collect();
+            facts.elements_kept = !modules.iter().any(|m| module_spawns_threads(m)) || lin_ir::append_borrow::elements_kept(&modules);
+            Some(std::sync::Arc::new(facts))
         };
         // `LIN_VERIFY_IMMUT=1`: every field write checks, at run time, that its record's layout is not one of
         // these. `=force` claims every layout immutable (a self-test that the check fires).

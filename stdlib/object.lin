@@ -151,15 +151,7 @@ export val invert = <K>(obj: { K: UInt64 }): { UInt64: K } =>
 // @returns a new `{ String: T }` with the entries of both.
 // @example a.merge(b)   // { "a": 1, "b": 99, "c": 3 }   (right-side values win on conflict)
 export val merge = <T>(a: { String: T }, b: { String: T }): { String: T } =>
-  // Built imperatively because a `{ ...a, ...b }` spread literal infers a fixed record `{ }`, not the
-  // index-signature map type.
-  var result: { String: T } = {}
-  lin_keys_any(a).for(k =>
-    result[k] = a[k]
-  )
-  lin_keys_any(b).for(k =>
-    result[k] = b[k]
-  )
+  val result: { String: T } = { ...a, ...b }
   return result
 
 // Build a new map containing only the named keys that are present in `obj`.

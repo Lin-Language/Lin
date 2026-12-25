@@ -420,6 +420,7 @@ dominate the function's exits (a loop or branch body) is never freed by its crea
 | **A list element is borrowed across calls that write nothing.** An element of a union list held on the stack takes no reference while it is handed to a function the module's write analysis shows cannot change the heap | `elem_scratch::borrowed_elem_temps`, `Writes::call_leaves_heap` | | a loop testing each element of a union list with a function: instructions 263M to 118M; the transfer-pattern planner's queries −3% |
 | **An `AnyVal` read makes no box.** `v[key]` and `v[i]` on an `AnyVal`, when the result is only tested, compared, indexed again, passed on or converted, is held on the stack as a list element is, with a reference of its own; where the function writes nothing while it holds it, with none. A value that is returned, stored or joined with another still gets its box | `elem_scratch`, codegen `any_key_into_stack`, runtime `elem_read.rs` | | a schema validator over parsed JSON: instructions 8.76G to 6.36G (−27%) |
 | **A record read out of a list takes no reference** while it is only read and handed to functions, and nothing is written from the read to its last use (the same test as for a union list element). A record the read has to build (inline storage) is still released | `elem_scratch::borrowed_record_reads` | | a binary heap of records: instructions 2.89G to 2.44G (−15%); the analytics benchmark −3% |
+| **An element kept on only some paths is borrowed.** The read takes no reference and the keep site does. Besides what writes no heap, the borrow lasts past a scalar variable write, a store or push into a container the function allocated that is not, and does not hold, the list (`out.push(x)`), and a local variable write when a parameter, module `val` or allocation holds the list. In a program that spawns threads this also needs that no instruction overwrites or removes a list element (`immut::Facts::elements_kept`); otherwise the retain stays. `lengthBytes`, `byteAt` and `at` on a string are known to write nothing, and `lengthBytes` is an inline load | `append_borrow`, `elem_scratch`, `rc_insert` | | 8 threads keeping 1% of a shared record list: 0.31 s to 0.02 s (Go 0.034 s) |
 | **Two list elements change places in their slots.** `val t = a[i]; a[i] = a[j]; a[j] = t` (and the form with a second temporary), where nothing else uses the temporaries, checks both indices and exchanges the two slots: no element is read, boxed, copied or counted, whatever the list holds | `lin-ir/src/lower/swap.rs`, runtime `lin_list_swap` | | a heap of records (`scheduler`) 2.44G to 1.78G instructions |
 | **Record elements read in place.** An `Index` of a packed record array whose result is only read for its fields becomes one `SealedArrayFieldGet` per field, before ownership insertion: the element takes no reference (an inline element is not copied out), and each field is a view of the array, retained only across something that may change it (a called closure field keeps its own retain) | `lin-ir/src/elem_field_fuse.rs` | | closures 634 → 597 ms |
 | **Union list elements read into the stack.** An `Index` of a list of a union type whose box is only tested, unboxed, passed to a call or cloned, and released on every path, is read as two words, held in an entry-block `TaggedVal` with its own reference, so no box is allocated and a write to the list in between does not matter; a value that is kept is cloned as before. A record element of a union list (`(R \| Null)[]`) is read the same way | `lin-ir/src/elem_scratch.rs`, `lin_array_get_value` | | instructions per element: `(R \| String)[]` 216 → 119, `(Int32 \| String)[]` 183 → 87, `(Float64 \| Null)[]` 221 → 128, `(R \| Null)[]` 420 → 328, `map`/`some`/`reduce` over `(R \| String)[]` ~205 → ~110 |
@@ -645,6 +646,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Boxed path out of line.** Where a call has a typed entry, the boxed call it falls back to (boxing the arguments, unboxing the result) is a cold function of its own, so it takes no registers from the typed call. Not in programs with unwind cleanup, `--debug` or coverage builds | codegen `call.rs` | | `closures` 8.71 to 7.41 billion instructions, about 1% of time |
 | **Raw closure returns.** Anonymous closures return raw scalars or owned strings instead of a box; a local function that captures returns a raw scalar too: one declared to return a scalar is compiled that way, so it can call itself and its siblings by name, and one that only its closure value reaches is rewritten after lowering | `lin-ir/src/unbox_closure_ret.rs`, `lower/func.rs` | #733, #825 | a bytecode interpreter whose stack helper is such a function: 12.2G instructions to 8.7G; a recursive tree walk adding to a captured `var`: 852M to 426M |
 | **Callbacks that name their function.** Inside a local recursive function, a callback that calls it or a sibling of its group is inlined like any other, so the locals it writes stay on the stack; its calls are ordinary calls, never the function's own tail jump | lower `capture_resolvable`, `call.rs` | | backtracking with a captured board: 29.8M instructions to 14.5M, the same function at top level |
+| **Spliced helpers.** A local function `val` that is only ever called (never a value), not recursive and without defaults is not built: each call, in the body or in the callbacks of inlined combinators, is its body with the parameters bound as `val`s. What it captures stays the enclosing function's own variables, so they live in registers. A body called from several places is copied only while small. Not under `--debug` or coverage, which keep each function | `lower/splice.rs` | | loops calling a captured-`var` helper: 0.21 s to 0.00-0.08 s; a bytecode interpreter's stack helper: 5.65G instructions to 5.00G |
 | **Callback devirtualisation.** A named no-capture callback to any generic higher-order function is substituted into a specialisation; non-generic higher-order functions are cloned per known callback; capture-free lambdas passed to repeatedly called callbacks are lifted; specs are shared by lambda identity and capped in size | monomorphizer | `8eba5dc6`, `1adae2e4`, #627 | `find`/`some` 2.5x |
 | **Literal lambdas inline** at combinator call sites, capturing ones included; bare named callbacks are eta-expanded so they take the same path; stored capturing lambdas inline too | lowering `combinator.rs` | `991859b5`, `1a69b175`, `79cb0bbd`, `4a06cab0` | |
 | **Combinator fusion.** `range().map().filter().reduce()` and record-array sources fuse into one counted loop with no intermediates; `flatMap` fuses as a nested loop. Only where step-by-step order cannot be told apart (ADR-051, `lower/effects.rs`): a chain splits between two steps with side effects, a step that reads what another writes, or a last step that may write the list being read | lowering `combinator.rs` | `e4f020e8`, `e3c7cebd`, `a261568b`, `599dfe20` | `array_pipeline` ~10x; `pipeline` 43 ms vs Rust 3.5 s |
@@ -769,7 +771,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **One-pass intrinsics** for `utf8Bytes`, `fromCodePoints`, `tryParseInt32`/`Float64`; O(1) `byteAt`; `split` without a boxed iterator | runtime | `10b2339e`, `bb365056`, `6a506cf5`, `b8be27f1`, `f628bb20` | |
 | **`hexEncode` in the runtime**, and `fromCodePoints` writes ASCII straight into the string | runtime `crypto.rs`, `string.rs` | | 100,000 base64/hex/SHA-256 records 140 to 60 ms |
 | **Appending to a string in place.** An interpolation whose first part is dropped by the same step (a `var`, a `String \| Null` variable, a sealed record field or a map entry being overwritten, a `reduce` accumulator, a tail-call argument) calls `lin_string_append`, which extends the string when its runtime count is exactly the references about to go, growing by half again into the allocator's usable size. Aliased, literal, shared and frozen strings are copied as before. When no part is a float and the result fits the allocator's size class for the current length (a lower bound on its usable size, so no header field is needed; runtime flag `lin_string_room_is_class`), generated code appends itself, calling only the digit writer for an integer part, and drops the old references the same way | codegen `string_append.rs`, runtime `string.rs`, lowering (`String` `reduce` inlined) | #1076 | 160,000 appended lines 1.8 s to under 10 ms; inline path 173 to 61 instructions a one-character append, `"${s}${i}"` 282 to 137; `micro_string_append` |
-| **Growing a list or map in place.** `[...acc, x]`, `{ ...acc, [k]: v }`, `acc.append(x)` and `concat(acc, ys)` whose first part is dropped by the same step (a `reduce` accumulator, a `var` or record field or map entry being overwritten, a tail-call argument) extend that list or map when its runtime count is exactly the references about to go, and build a new one otherwise. `[x, ...acc]` and `acc.prepend(x)` do the same and then move the new items to the front, which still moves every element but copies and retains none. A `take`, `drop` or `slice` applied to the new list before it is stored (`[x, ...h].take(50)`) does not stop this. Later parts that borrow from the old value are retained first, so reading the accumulator stays correct. Not covered: a reducer that is not inlined, an accumulator spread a second time inside a later part, and lists of records built with `concat` | codegen `spread_reuse.rs`, runtime `array.rs`/`map.rs` | | quadratic to linear: 20,000 `reduce` steps into a 5,000-key map 2,258 to 5 ms, into a list 210 to 4 ms; short lists (8 items) 51 to 9 ms; a 50-item history built at the front 58.1M to 25.1M instructions, a 100-item path built with `prepend` 183M to 16M |
+| **Growing a list or map in place.** `[...acc, x]`, `{ ...acc, [k]: v }`, `acc.append(x)`, `concat(acc, ys)` and `merge(acc, m)` whose first part is dropped by the same step (a `reduce` accumulator, a `var` or record field or map entry being overwritten, a tail-call argument) extend that list or map when its runtime count is exactly the references about to go, and build a new one otherwise. `[x, ...acc]` and `acc.prepend(x)` do the same and then move the new items to the front, which still moves every element but copies and retains none. A `take`, `drop` or `slice` applied to the new list before it is stored (`[x, ...h].take(50)`) does not stop this. Later parts that borrow from the old value are retained first, so reading the accumulator stays correct. Not covered: a reducer that is not inlined, an accumulator spread a second time inside a later part, and lists of records built with `concat` | codegen `spread_reuse.rs`, runtime `array.rs`/`map.rs` | | quadratic to linear: 20,000 `reduce` steps into a 5,000-key map 2,258 to 5 ms, into a list 210 to 4 ms; short lists (8 items) 51 to 9 ms; a 50-item history built at the front 58.1M to 25.1M instructions, a 100-item path built with `prepend` 183M to 16M; 32,000 `merge` steps 23,400 to 5 ms. A `merge` or map spread that must copy takes the first map's tables as they are, so no key is hashed again: merging 5 keys into 100,000, 55 to 15ns a key |
 | **Cutting a list in place.** `take`, `drop` and `slice` of a list whose source is dropped by the same step (the variable or field being overwritten, a temporary) release the elements outside the range and hand the same list back, when its runtime count allows. Both ends cost the elements removed: `slice(0, n - 1)` shortens the list, and `drop(1)` advances its start past the freed slots, moving what stays back only once at least as many slots are free as elements remain, so `q = q.drop(1)` is amortised constant and a list pushed and dropped forever stays bounded. A buffer left more than three quarters empty is shrunk | codegen `spread_reuse.rs`, runtime `lin_list_range` | #1139 | a stack pop on 100,000 numbers 12 µs to 0.1 µs; `drop(1)` on 100,000 strings 1.4 ms to 26 µs |
 | **A part of a list nothing else can reach is a view.** A list made where it is bound and only ever read through its own name cannot be written by any function a callback calls, so `take`, `drop` or `slice` of it read by a loop is not copied | lowering `slice_view::note_private_list` | | the transfer-pattern planner's `sorted.drop(i + 1).some(..)`: instructions 5.2G to 2.15G |
 | **A spread literal is allocated at full length.** `[...legs, leg]` sums the lengths of its spread lists before allocating, so appending them never grows the list. Stamping a list's elements passes over records and scalars, which take no shape | codegen `literal_capacity`, runtime `shape.rs` | | spreading a list of 5 to 40 items plus one: instructions down 40 to 80% (numbers) and 24 to 42% (union records); under 4 items unchanged |
@@ -850,6 +852,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Dates without temporaries.** `std/time` `toIso`/`format`/`parse`/`fromIso` write digits straight into the result and split by iterator | runtime `time.rs` | | toIso 172 to 57 ns, format 188 to 72, fromIso 91 to 48, parse 100 to 53 |
 | **Canonical `parseIso`.** `YYYY-MM-DDTHH:MM:SS[.mmm][Z]` is read by byte position; other text takes the splitting parser | stdlib `datetime.lin` | | 255 to 150 ns; the rest is the record in `DateTime \| Error` being built as a map |
 | **Tooling.** `lin test` compiles test files in parallel; the language server keeps checked imports and analyses cached across edits; the checker skips speculative re-checks of context-independent map spreads | `lin`, `lin-lsp`, `lin-check` | `2731d407`, `7c4a3923`, `1cf43bbc`, #54 | |
+| **`std/math` as machine operations.** `min`, `max`, `round` and `trunc` are LLVM operations like `floor` and `sqrt`, with the runtime's answers for NaN, signed zeros and halves; loops over them vectorise. `toFixed` scales the binary value exactly in integers (up to 20 places, below 2^64). | `codegen/math.rs`, `lin-runtime/src/math.rs` | 2026-12 | `toFixed` 110-140 to 14-16 ns; `round` 2 to 0.6 ns an element |
 
 #### Which CSV columns are interned
 
@@ -1030,6 +1033,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 |---|---|---|
 | Spinning before taking the lock of a shared value, a plain `Mutex` in its place, or both (8 threads on one shared counter) | Nothing gained 20% consistently: spinning was 30% better at 16 threads and twice as slow at 4 | Which is best turns on the thread count. |
 | A number per map entry, written at insert, to binary-search the insertion order for a removed key | Not built | No spare bits (a slot's key is a full pointer that compiled code compares, the control byte is in use), so it costs bytes per entry; and the order list is still moved over the gap, which is linear. Testing 16 keys at a time costs no bytes. |
+| Splicing a stdlib function into the call so that a literal callback's captured `var` stays in a register | Not built | Every literal callback given to a stdlib list function is already inlined or called directly (no closure, no indirect call). Left: `takeWhile`, `dropWhile`, `partition`, `minBy`, `maxBy`, `scan`, `dedupBy`, `countBy`, `groupBy`, `sortBy`, `lowerBound` and `binarySearch` call a specialisation, so a `var` the callback writes is one heap cell per call and a load and store per element. Too narrow for another pass. |
 | Tracing GC instead of RC | No speedup: making the whole allocator and RC no-ops (`LIN_NO_RC` ceiling) left RAPTOR unchanged | No workload is allocation-bound; the cost is work per operation. |
 | Flow-sensitive packed-vs-boxed representation | Typed RAPTOR 1.8–3.5x slower; each fix created another boundary bug | Boundary materialisation, not field reads, was the cost. Replaced by type-determined representation (§ Representation is determined by the type). |
 | Value semantics for all records | Premise falsified: records are observably mutable references | Value semantics would be a breaking change; Copy records (§ Copy records) get the benefit only where it is unobservable. |
@@ -1065,7 +1069,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Union-narrow project-once; immortality-gated element drop walk | Flat | The copy itself was the cost, not its release walk. |
 | Frozen value-layout for RAPTOR (`Frozen<T>` type) | +12% | |
 | Service/route split of the RAPTOR timetable | Net loss | |
-| Lazy materialise-at-escape of array elements | Unsound in practice (use-after-free) | Needs records stored inline, not a borrow-across-escape pass. |
+| Lazy materialise-at-escape of array elements | Unsound in practice (use-after-free) | Needs records stored inline, not a borrow-across-escape pass. A `frozen` list of records still builds a record on every visit for the same reason (a shared-list scan: 0.16 s, against 0.02 s for the plain list). |
 | Thread-local string pool | Broke a use-after-free test | The pool mutex is real churn, but a per-thread pool is unsound for strings that cross threads. |
 | One map lookup for get-or-create (`if m[k] == null then ...` then `(m[k] ?? []).push(x)`) | Ceiling 23% of that line; typed-IR rewrites were 2x slower | Keeping the first read in a binding boxes it, which costs more than the second lookup. Needs a borrowed read forwarded through the `if` in the IR. Re-measured with the direct form `if m[k] == null then m[k] = []` then `m[k].push(x)` (#1169): two lookups when present, three when absent; the second is about 65 of the 190 instructions of a hit in a loop that does nothing else (1,000 keys, `String` or `Int32`). |
 | One string test for `while i < s.length()` loops, and for reads at `i - 1` or `i + 1` in a `range` loop | Not built | No program has them in a hot loop: of 531 `.lin` files none reads a string by index in a `while` loop or at `i + 1`, and two exercise solutions read at `i - 1`. The `while` form also needs the bounds proof extended to string lengths and keeps the ASCII test inside the loop. |
@@ -1355,6 +1359,56 @@ Three runtime changes came out of profiling these. Instructions, read and write:
 | numbers rw | 727M | 628M | 627M | 539M |
 | strings rw | 400M | 376M | 376M | 344M |
 
+### Everyday programs, set 8: Lin, Go and Node, 2026-12-25
+
+Master `c91e58744` (batch 36 with the JSON changes), same machine, load 15 to 19, wall time of the whole process, median of 7; outputs identical.
+
+| Program | Lin | Go | Node |
+|---|--:|--:|--:|
+| dates: parse, format, group | 139 ms, 54 MB | 223 ms, 72 MB | 1364 ms |
+| group by, then two-key sort | 124 ms, 20 MB | 359 ms, 41 MB | 330 ms |
+| set union, intersection, difference | 162 ms, 8 MB | 362 ms, 8 MB | 89 ms |
+| `Float32`, `Int64` and `UInt64` loops | 230 ms, 12 MB | 254 ms, 5 MB | |
+| record spread updates in `reduce` | 235 ms, 6 MB | 326 ms, 3 MB | 604 ms |
+| optional chains (`T \| Null`) | 169 ms, 18 MB | 42 ms, 8 MB | 124 ms |
+| pad, replace, trim, case | 127 ms, 20 MB | 209 ms, 30 MB | 518 ms |
+| tagged-union simulation | 86 ms, 18 MB | 89 ms, 8 MB | 299 ms |
+| nested maps | 171 ms, 6 MB | 163 ms, 5 MB | 217 ms |
+| 8 threads over a shared list | 341 ms, 28 MB | 34 ms, 14 MB | |
+| generic functions over records | 100 ms, 20 MB | 255 ms, 14 MB | 589 ms |
+| tokenise by character code | 153 ms, 194 MB | 239 ms, 166 MB | 841 ms |
+
+### Everyday programs against Go, second set, 2026-12-25
+
+Fourteen programs in the same algorithm on both sides, master `fa089329f`, median of 7, ms, identical output. `closures`
+is shown with its lambda parameters typed, as a declared function type now types them (240 ms before).
+
+| Program | Lin | Go | Go, `GOMAXPROCS=4` | Lin / best Go | Lin MB | Go MB |
+|---|---:|---:|---:|---:|---:|---:|
+| `containers` (generic stack, queue, heap) | 240 | 150 | 120 | 2.0 | 6 | 6 |
+| `dp` (two rows) | 210 | 120 | 110 | 1.9 | 6 | 6 |
+| `visitor` (records of functions) | 390 | 240 | 240 | 1.6 | 6 | 3 |
+| `mapkeys` | 100 | 100 | 80 | 1.25 | 8 | 7 |
+| `recret` (records returned) | 290 | 240 | 240 | 1.21 | 5 | 3 |
+| `pipeline` | 150 | 190 | 130 | 1.15 | 8 | 8 |
+| `parser` | 190 | 190 | 190 | 1.00 | 6 | 3 |
+| `closures` (factories returning lambdas) | 40 | 60 | 40 | 1.00 | 6 | 7 |
+| `grid2d` | 190 | 290 | 220 | 0.86 | 6 | 7 |
+| `prefix` | 180 | 250 | 230 | 0.78 | 14 | 10 |
+| `strbuild` | 150 | 260 | 220 | 0.68 | 5 | 7 |
+| `sets` | 100 | 280 | 200 | 0.50 | 8 | 10 |
+| `bitops` | 140 | 440 | 430 | 0.33 | 5 | 3 |
+| `sorting` | 80 | 260 | 260 | 0.31 | 8 | 7 |
+
+Since then `dp` runs 33% fewer instructions (no count around a store into a captured list) and `visitor` 35% fewer and
+300 ms (no call to release a function that captures nothing). Two causes are open:
+
+- `containers`: the heap calls `less` through a record field, so both elements are retained and released around each
+  call. Borrowing them needs proof that no body the value can hold writes to the list. Ceiling about 15% of
+  instructions.
+- `mapkeys`: a `"x,y"` string is built and hashed per lookup (33% of instructions in `lin_string_build_parts`), where Go
+  uses a struct key. Ceiling: the 1.25 ratio.
+
 ### All seven languages, 2026-12-23
 
 Cross-language suite, `benchmarks/compare/compare.sh`, 2026-12-23, `RUNS=5`, on master `459ad6f0` (after 2.0.3,
@@ -1440,6 +1494,38 @@ Sidebars (not in the table; measured 2026-12-19 on the same machine, load 1.5 to
   unchanged; that row then measures a differently compiled program and the cause was not inspected.
 
 ---
+
+### The standard library, function by function, 2026-12-25
+
+Single `std` functions over 10 to 100,000 elements, against a hand-written loop and Go, on one core
+(`benchmarks/stdlib-survey/survey.sh`). Only the outliers are listed, in Lin nanoseconds an element
+(a key for `merge`, a call for dates). "After" is blank where nothing has changed yet.
+
+| Function | Before | After | Go |
+|---|---:|---:|---:|
+| `merge` into a `reduce` accumulator, 32,000 steps (total) | 23,400 ms | 5 ms | 4 ms (spread) |
+| `merge`, one call over maps | 47-59 | 7-12 | 11-17 |
+| `math.min`, `math.max` | 1.1-1.2 | 0.5-0.6 | 0.4 |
+| `math.round` | 1.9-2.1 | 0.6-0.7 | 1.0 |
+| `math.trunc` | 1.5-1.6 | 0.5-0.6 | 0.5-0.6 |
+| `math.toFixed` | 110-140 | 14-16 | 24-30 |
+| `iterOf` into `reduce`, `for` (each pass fed by the one before) | 17 | 0.65 | 0.25 (plain sum) |
+| `iter` into `reduce`. Not fused: nothing in `std`, the examples or the benchmarks calls `iter`, and splicing its producers needs a second loop form | 20 | | 0.25 |
+| `for`, `reduce` over String elements | 2.9 | | 0.5-0.9 |
+| `set` on a String list | 7 | | 0.5-0.7 |
+| `pop` then `push`, String list | 10x Go (records 4x) | | |
+| `isEmpty` on a map | 8 | 0.4 or less | 0.4 |
+| `date` | 17 | | 8 |
+| `dateTime` | 58 | 33 | 7 |
+| `pairwise` | 14.8 | | 1.7 |
+| `toIsoOffsetDateTime` | 180 | 128 | 35 |
+| `parseIsoOffsetDateTime` | 150 | 30 | 25 |
+| `fromCharCode` | 3x Go | | |
+| `stripIndent` (1,000 indented lines, ns a line) | 39 | 31 | |
+| `stripMargin` | 2-3x Go | | |
+| `findMap` over records and Strings: within 1.7x of `for`, no change | 0.6, 0.45 | | |
+| `findLast` over records and Strings: the loop counts every element although it keeps only matches | 1.1 | | |
+| `lines`: one String an element, no change | 1.5-2x Go | | |
 
 ## 5. Writing fast Lin
 
