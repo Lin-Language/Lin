@@ -1220,6 +1220,27 @@ reference, so the `Rc` program is the one that does the same work: 2.6 times, no
 - The rest is each `a[i]` testing the length, the prefetch distance, the list's layout (packed or pointers) and `null`.
   Testing the layout outside the loop would be a larger change.
 
+### Everyday programs, Lin and Go, 2026-12-25
+
+Fourteen small programs doing the same work, Go written as a Go programmer would (`maps.Clone`, `slices.Clone`, `iota` opcodes), no hand tuning. Lin is branch `perf/local-closure-ret` at `00c3007d6` (batch 34, `bebee450a`, with unboxed local closure returns and inline `pop`); Go 1.27.5, default `go build`. AMD Threadripper 9980X (128 threads), Linux 7.0, Debian 12. Wall time of the whole process, median of 7; outputs identical. Go's collector spreads over every processor, so Go is also run with `GOMAXPROCS=4` and the ratio uses the faster of the two. Load was about 30.
+
+| Program | Lin ms | Go ms | Go, 4 procs ms | Lin / best Go | Lin MB | Go MB |
+|---|--:|--:|--:|--:|--:|--:|
+| bytecode interpreter (446 ms before the two changes) | 169 | 77 | 76 | 2.23 | 6 | 3 |
+| task scheduler on a binary heap | 144 | 95 | 88 | 1.63 | 6 | 6 |
+| LRU cache | 229 | 157 | 154 | 1.49 | 6 | 7 |
+| event emitter | 204 | 152 | 151 | 1.35 | 6 | 3 |
+| expression parser and evaluator | 336 | 374 | 353 | 0.95 | 6 | 7 |
+| word wrap and common subsequence | 178 | 401 | 220 | 0.81 | 6 | 6 |
+| deep copy and equality | 166 | 347 | 235 | 0.70 | 6 | 10 |
+| log lines to JSON and back | 108 | 178 | 179 | 0.60 | 38 | 30 |
+| persistent AVL tree | 329 | 578 | 546 | 0.60 | 14 | 12 |
+| Huffman coding | 113 | 218 | 193 | 0.59 | 12 | 7 |
+| heat grid with string keys | 208 | 406 | 356 | 0.58 | 16 | 8 |
+| text search | 222 | 638 | 563 | 0.39 | 10 | 10 |
+| hash join and aggregate | 211 | 688 | 703 | 0.31 | 20 | 21 |
+| sales report | 174 | 1501 | 1476 | 0.12 | 18 | 38 |
+
 ### All seven languages, 2026-12-23
 
 Cross-language suite, `benchmarks/compare/compare.sh`, 2026-12-23, `RUNS=5`, on master `459ad6f0` (after 2.0.3,
