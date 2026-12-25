@@ -1,6 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
-import { length } from "std/array"
-import { substring } from "std/string"
+import { length, slice } from "std/array"
+import { substring, toString } from "std/string"
+import { async, await, frozen } from "std/async"
 import { sha256, sha256Hex, sha512, sha512Hex, sha1, sha1Hex, md5, md5Hex, hashString, hmacSha256, hmacSha256Hex, randomBytes, uuidV4, uuidV7, constantTimeEqual, toBytes, toHex, fromHex, newHasher, update, digest, digestHex } from "std/crypto"
 
 // std/crypto — verified against published known-answer test vectors (NIST FIPS 180,
@@ -283,6 +284,29 @@ val s = suite("std/crypto", [
     val out = if h is Error then "err" else h.update(toBytes("abc")).digestHex()
     return [
       expect(out).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    ]
+  ),
+
+  test("a byte list gives the same digest in every form", () =>
+    val written: UInt8[] = [66, 67, 68]
+    val parsed: AnyVal = [66, 67, 68]
+    val narrowed = match parsed
+      is UInt8[] => parsed
+      else => []
+    val view = slice(toBytes("ABCDE"), 1, 4)
+    val thread = async(() => sha256Hex(written))
+    val want = sha256Hex(toBytes("BCD"))
+    return [
+      expect(sha256Hex(written)).toBe(want),
+      expect(sha256Hex(narrowed)).toBe(want),
+      expect(sha256Hex(view)).toBe(want),
+      expect(sha256Hex(frozen(view))).toBe(want),
+      expect(toString(await(thread))).toBe(want),
+      expect(constantTimeEqual(view, narrowed)).toBe(true),
+      expect(constantTimeEqual(view, written)).toBe(true),
+      expect(constantTimeEqual(view, [66, 67, 69])).toBe(false),
+      expect(constantTimeEqual(view, [66, 67])).toBe(false),
+      expect(constantTimeEqual([], [])).toBe(true)
     ]
   )
 ])
