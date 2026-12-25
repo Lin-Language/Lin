@@ -4164,6 +4164,18 @@ val serve: (handler: (HttpRequest) -> HttpResponse, port: Int32) -> Null
 
 Starts an HTTP server on `port` and calls `handler` for each incoming request **sequentially** — one request at a time. Parses each HTTP/1.1 request into an `HttpRequest`, then writes the returned `HttpResponse` back on the wire. Blocks indefinitely (it only returns — as an `Error` — if the port cannot be bound). A handler that faults yields a `500` response and the server keeps serving.
 
+A connection is kept open for further requests (HTTP/1.1, or HTTP/1.0 with `Connection: keep-alive`) until the client or a response asks to close it, or it is idle for 30 seconds. A response that the client stops taking is abandoned after 30 to 60 seconds. Connections are read and written together on the one thread, so a client that is slow to send or to read delays only itself.
+
+The handler is called only once a whole request has arrived, with a chunked body decoded and `Expect: 100-continue` answered. The server writes `Content-Length`, `Transfer-Encoding` and `Connection` itself. These requests and responses are answered with an error status instead:
+
+- `400`: a request cut short, a repeated or malformed `Content-Length`, both `Content-Length` and `Transfer-Encoding`, a `Transfer-Encoding` on an HTTP/1.0 request, a bare line feed or a folded header;
+- `408`: request line and headers not complete within 30 seconds, or a body with no byte for 30 seconds or arriving at under 1 KiB a second averaged over 30 seconds;
+- `431`: more than 1 MiB of request line and headers;
+- `501`: a `Transfer-Encoding` other than `chunked`;
+- `500`: a response header that holds a line break or NUL, or whose name is not a token, or a status outside 200 to 999.
+
+The size of a request body is not limited, so a server open to the internet should sit behind a proxy that limits it.
+
 The handler is the **first** argument so the dot-call form reads naturally: `router.serve(3000)` is `serve(router, 3000)`.
 
 ```txt

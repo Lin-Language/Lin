@@ -106,6 +106,8 @@ pub mod ffi;
 pub mod frozen;
 pub mod fs;
 pub mod http;
+mod http_request;
+mod http_serve;
 pub mod io;
 pub mod jq;
 pub mod json;

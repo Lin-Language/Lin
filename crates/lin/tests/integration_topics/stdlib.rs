@@ -3881,7 +3881,7 @@ handler.serve({PORT})
 "#;
 
 fn serve_request(path: &str, body: &str) -> String {
-    format!("POST {path} HTTP/1.1\r\nX-Tag: t{path}\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+    format!("POST {path} HTTP/1.1\r\nX-Tag: t{path}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len())
 }
 
 /// Every way a request can end, on one server: a reply, a reply sharing the request's strings and
