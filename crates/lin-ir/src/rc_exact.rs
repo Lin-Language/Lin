@@ -2529,7 +2529,7 @@ pub(crate) mod tests {
         // `Index` path instead, and an ordinary field is a borrow
         let status = Type::Union(vec![Type::IntLit(0), Type::IntLit(1), Type::IntLit(2)]);
         let fields: indexmap::IndexMap<String, Type> = [("name".to_string(), Type::Str), ("status".to_string(), status)].into_iter().collect();
-        let job = Type::Object { fields: fields.clone(), sealed: true, name: None };
+        let job = Type::Object { fields: fields.clone().into(), sealed: true, name: None };
         let boxed = func(vec![blk(0, vec![], Terminator::Return(None))], vec![(Temp(0), job.clone())], vec![], Type::Null);
         assert!(field_get_fresh(&boxed, Temp(0), &job, "status"), "a sealed record held boxed");
         assert!(!field_get_fresh(&boxed, Temp(0), &job, "name"), "a string field is a borrow");

@@ -707,7 +707,7 @@ mod tests {
         for (k, t) in fields {
             m.insert(k.to_string(), t.clone());
         }
-        Type::Object { fields: m, sealed, name: None }
+        Type::Object { fields: m.into(), sealed, name: None }
     }
 
     #[test]

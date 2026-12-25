@@ -17372,3 +17372,49 @@ go()
         assert_eq!(out, expected);
     }
 }
+
+/// Boxed values converted to one record layout in several places share a function: a record of that layout
+/// is still the same record, and a wider one or a map still a copy.
+#[test]
+fn test_a_record_converted_in_several_places() {
+    let src = r#"import { print } from "std/io"
+type Tag = { "label": String }
+type Item = { "id": Int32, "name": String, "tags": Tag[], "note": String | Null }
+type Wide = { "extra": String, "id": Int32, "name": String, "tags": Tag[], "note": String | Null }
+val bump = (i: Item): Int32 =>
+  i["id"] = i["id"] + 100
+  return i["id"]
+val peek = (i: Item): Int32 => i["id"] + 100
+val first = (v: AnyVal): Int32 => if v is Item then peek(v) else -1
+val second = (v: AnyVal): Int32 => if v is Item then peek(v) else -2
+val third = (v: AnyVal): String => if v is Item then "${v["name"]} ${peek(v)} ${v["tags"]} ${v["note"]}" else "-"
+val change = (v: AnyVal): Int32 => if v is Item then bump(v) else -3
+val go = (n: Int32): Null =>
+  val item: Item = { "id": n, "name": "a ${n}", "tags": [{ "label": "t ${n}" }], "note": null }
+  val wide: Wide = { "extra": "x ${n}", "id": n, "name": "w ${n}", "tags": [{ "label": "u ${n}" }], "note": "m ${n}" }
+  val loose: AnyVal = { "id": n, "name": "l ${n}", "tags": [{ "label": "v ${n}" }] }
+  print("${change(item)} ${change(item)} ${item["id"]}")
+  print("${first(wide)} ${second(wide)} ${wide["id"]}")
+  print("${first(loose)} ${second(loose)} ${loose["id"]}")
+  print(third(item))
+  print(third(wide))
+  print(third(loose))
+  print("${first("no")} ${third(null)}")
+go(1)
+"#;
+    let expected = [
+        "101 201 201",
+        "101 101 1",
+        "101 101 1",
+        r#"a 1 301 [{"label": "t 1"}] null"#,
+        r#"w 1 101 [{"label": "u 1"}] m 1"#,
+        r#"l 1 101 [{"label": "v 1"}] null"#,
+        "-1 -",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+    let lost = src.replace("go(1)\n", "val wider: Wide = { \"extra\": \"\", \"id\": 1, \"name\": \"n\", \"tags\": [], \"note\": null }\nprint(change(wider))\n");
+    assert!(run_expect_err(&lost).contains("this record was copied when it was converted"));
+}

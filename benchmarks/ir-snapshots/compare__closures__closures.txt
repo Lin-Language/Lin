@@ -1,5 +1,6 @@
 __dropA_24_6: lin_sealed_release_deep=1
 __drop_24_6: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1 lin_tagged_slot_release=1
+__lin_convert: lin_box_function=1 lin_get_tag=1 lin_map_get_into=2 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_record_get_field=1 lin_record_read_i64=1 lin_tagged_free_box=1 lin_tagged_release=1 lin_tagged_slot_set=2 lin_unbox_int32=1 lin_unbox_ptr=2 lin_union_force_to_map=1
 __lin_fn_10: lin_panic=1
 __lin_fn_12: lin_unbox_ptr=1
 __lin_fn_7: lin_panic=1

@@ -1646,7 +1646,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::Object { fields, name, .. } => {
                 if let Some(n) = name {
                     if Self::sealed_fields(ty).is_some() && !self.named_records.contains_key(n) {
-                        self.named_records.insert(n.clone(), fields.clone());
+                        self.named_records.insert(n.clone(), fields.clone().into());
                     }
                 }
                 for f in fields.values() {
@@ -2071,7 +2071,7 @@ impl<'ctx> Codegen<'ctx> {
                     if inner_fields != target_fields {
                         let (inner_fields, target_fields) = (inner_fields.clone(), target_fields.clone());
                         let raw = self.sealed_field_get(*obj, k, src_fields, &src_fty);
-                        let inner = Type::Object { fields: inner_fields, sealed: true, name: None };
+                        let inner = Type::Object { fields: inner_fields.into(), sealed: true, name: None };
                         let v = self.sealed_project_from(raw, &inner, &target_fields);
                         return (v, fty.clone(), true);
                     }
@@ -2370,107 +2370,212 @@ impl<'ctx> Codegen<'ctx> {
         }
         // Source is a boxed object / AnyVal.
         if Self::is_union_type(src_ty) {
-            // Stage 2: dispatch on the runtime tag of `src` to avoid materialising TAG_RECORD to a
-            // LinMap when the source is already a packed sealed struct. Two arms:
-            //   TAG_RECORD → const-offset field reads (no map alloc).
-            //   TAG_MAP / TAG_SUMNODE / anything else → lin_union_force_to_map + map_get (existing path).
-            let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
-            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
-            let i8t = self.context.i8_type();
-            let src_tag = self.builder.call(self.rt.get_tag, &[src.into()], "sproj_tag")
-                .try_as_basic_value().unwrap_basic().into_int_value();
-            let is_record = self.builder.int_compare(
-                inkwell::IntPredicate::EQ, src_tag,
-                i8t.const_int(lin_common::tags::TAG_RECORD as u64, false), "sproj_is_rec");
-            let rec_bb = self.context.append_basic_block(llvm_fn, "sproj_rec");
-            let map_bb = self.context.append_basic_block(llvm_fn, "sproj_map");
-            let merge_bb = self.context.append_basic_block(llvm_fn, "sproj_merge");
-            self.builder.conditional_branch(is_record, rec_bb, map_bb);
-
-            // TAG_RECORD arm: read fields directly from the packed sealed struct.
-            // When src_fields_hint is available and covers all target fields, use sealed_field_get
-            // (const-offset GEP — zero runtime descriptor walk). Otherwise fall back to the
-            // by-name helper path (lin_record_read_i64 / lin_record_read_ptr_retain).
-            //
-            // RC contract:
-            //   const-offset path: sealed_field_get returns BORROWED; heap fields retained by
-            //     sealed_construct (already_owned=false). Matches the known-sealed fast path above.
-            //   by-name path (fallback): scalar fields — no alloc, already_owned=false;
-            //     heap fields — lin_record_read_ptr_retain returns owned (+1), already_owned=true.
-            self.builder.position_at_end(rec_bb);
-            let sealed_ptr = self.builder.call(self.rt.unbox_ptr, &[src.into()], "sproj_rec_sptr")
-                .try_as_basic_value().unwrap_basic();
-            // #291: a TAG_RECORD whose named descriptor IS the target's is already a value of the
-            // target type — records have reference semantics, so it is ALIASED (retained), not
-            // copied. Only a different layout (width subtyping, a reordered shape, a descriptor
-            // built at run time) is projected into a fresh struct.
-            let i64t = self.context.i64_type();
-            let tgt_named = self.sealed_named_descriptor(target_fields);
-            let src_named_p = unsafe { self.builder.gep(self.context.i8_type(), sealed_ptr.into_pointer_value(), &[i64t.const_int(16, false)], "sproj_nd_p") };
-            let src_named = self.builder.load(ptr_ty, src_named_p, "sproj_nd");
-            let same_layout = self.builder.int_compare(
-                inkwell::IntPredicate::EQ,
-                self.builder.ptr_to_int(src_named.into_pointer_value(), i64t, "sproj_nd_i"),
-                self.builder.ptr_to_int(tgt_named, i64t, "sproj_tnd_i"),
-                "sproj_same");
-            let alias_bb = self.context.append_basic_block(llvm_fn, "sproj_alias");
-            let proj_bb = self.context.append_basic_block(llvm_fn, "sproj_proj");
-            let recm_bb = self.context.append_basic_block(llvm_fn, "sproj_recm");
-            // Different descriptor pointers can still describe the same layout (a record built by another
-            // module or at run time): compare the CONTENTS before projecting, exactly as the runtime's
-            // `named_desc_same` does, so one record is never aliased in one place and copied in another.
-            let cmp_bb = self.context.append_basic_block(llvm_fn, "sproj_cmp");
-            self.builder.conditional_branch(same_layout, alias_bb, cmp_bb);
-            self.builder.position_at_end(cmp_bb);
-            let same_fn = self.get_or_declare_fn("lin_named_desc_same", self.context.i8_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-            let same_c = self.builder.call(same_fn, &[src_named.into(), tgt_named.into()], "sproj_cmp_r")
-                .try_as_basic_value().unwrap_basic().into_int_value();
-            let same_c = self.builder.int_compare(inkwell::IntPredicate::NE, same_c, self.context.i8_type().const_zero(), "sproj_cmp_b");
-            self.builder.conditional_branch(same_c, alias_bb, proj_bb);
-            self.builder.position_at_end(alias_bb);
-            self.emit_rc_retain_inline(sealed_ptr.into_pointer_value());
-            let alias_exit = self.builder.get_insert_block().unwrap();
-            self.builder.unconditional_branch(recm_bb);
-            self.builder.position_at_end(proj_bb);
-            // The caller's hint says what layout the source is EXPECTED to have, but a TAG_RECORD can hold
-            // any record that passed the structural test (`is R` on a wider record): reaching this arm
-            // means the descriptors differ, so const-offset reads would be at the wrong offsets. Read by
-            // name instead.
+            // A TAG_RECORD can hold any record that passed the structural test (`is R` on a wider record),
+            // so a layout the caller expects is no licence for const-offset reads.
             let _ = src_fields_hint;
-            let proj_result = self.project_fields(&FieldSource::ByName { sealed_ptr: sealed_ptr.into_pointer_value() }, target_fields);
-            let proj_exit = self.builder.get_insert_block().unwrap();
-            self.builder.unconditional_branch(recm_bb);
-            self.builder.position_at_end(recm_bb);
-            let rec_phi = self.builder.phi(ptr_ty, "sproj_recphi");
-            rec_phi.add_incoming(&[(&sealed_ptr, alias_exit), (&proj_result, proj_exit)]);
-            let rec_result = rec_phi.as_basic_value();
-            let rec_exit = self.builder.get_insert_block().unwrap();
-            self.builder.unconditional_branch(merge_bb);
-
-            // TAG_MAP / TAG_SUMNODE / anything else: normalise to LinMap* via force_to_map.
-            self.builder.position_at_end(map_bb);
-            let cmap = self.builder.call(self.rt.map_force, &[src.into()], "sproj_cmap")
-                .try_as_basic_value().unwrap_basic();
-            let map_result = self.emit_sealed_proj_loop(cmap, target_fields);
-            self.builder.call(self.rt.map_release, &[cmap.into()], "");
-            let map_exit = self.builder.get_insert_block().unwrap();
-            self.builder.unconditional_branch(merge_bb);
-
-            // Merge: both arms produced a ptr (sealed struct).
-            self.builder.position_at_end(merge_bb);
-            let phi = self.builder.phi(ptr_ty, "sproj_phi");
-            phi.add_incoming(&[(&rec_result, rec_exit), (&map_result, map_exit)]);
+            let shareable = !target_fields.values().any(|t| self.holds_sum(t, &mut Default::default()));
+            let result = if shareable {
+                self.convert_boxed_record_shared(src, target_fields)
+            } else {
+                self.convert_boxed_record(src, target_fields)
+            };
             // A record projected from a read-only copy is one too.
             if !self.copied_records.is_empty() && !self.converting_for_reader {
+                let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
                 let mark = self.get_or_declare_fn("lin_record_inherit_mark",
                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                self.builder.call(mark, &[src.into(), phi.as_basic_value().into()], "");
+                self.builder.call(mark, &[src.into(), result.into()], "");
             }
-            return phi.as_basic_value();
+            return result;
         }
 
         // Non-union source: a concrete raw `LinMap*`. Borrowed per-field reads, no copy, no release.
         self.project_fields(&FieldSource::Map { container: src }, target_fields)
+    }
+
+    /// The record `target_fields` from the boxed value `src`: a TAG_RECORD of that layout is aliased, and
+    /// anything else is copied into a fresh struct. `src` is borrowed and the result is +1.
+    fn convert_boxed_record(
+        &mut self,
+        src: BasicValueEnum<'ctx>,
+        target_fields: &indexmap::IndexMap<String, Type>,
+    ) -> BasicValueEnum<'ctx> {
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i8t = self.context.i8_type();
+        let src_tag = self.builder.call(self.rt.get_tag, &[src.into()], "sproj_tag")
+            .try_as_basic_value().unwrap_basic().into_int_value();
+        let is_record = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, src_tag,
+            i8t.const_int(lin_common::tags::TAG_RECORD as u64, false), "sproj_is_rec");
+        let rec_bb = self.context.append_basic_block(llvm_fn, "sproj_rec");
+        let map_bb = self.context.append_basic_block(llvm_fn, "sproj_map");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "sproj_merge");
+        self.builder.conditional_branch(is_record, rec_bb, map_bb);
+
+        // TAG_RECORD arm. A field read by name is a scalar (nothing to own) or a heap field that
+        // `lin_record_read_ptr_retain` returns owned, so the construct takes it over.
+        self.builder.position_at_end(rec_bb);
+        let sealed_ptr = self.builder.call(self.rt.unbox_ptr, &[src.into()], "sproj_rec_sptr")
+            .try_as_basic_value().unwrap_basic();
+        // #291: a TAG_RECORD whose named descriptor IS the target's is already a value of the
+        // target type — records have reference semantics, so it is ALIASED (retained), not
+        // copied. Only a different layout (width subtyping, a reordered shape, a descriptor
+        // built at run time) is projected into a fresh struct.
+        let i64t = self.context.i64_type();
+        let tgt_named = self.sealed_named_descriptor(target_fields);
+        let src_named_p = unsafe { self.builder.gep(self.context.i8_type(), sealed_ptr.into_pointer_value(), &[i64t.const_int(16, false)], "sproj_nd_p") };
+        let src_named = self.builder.load(ptr_ty, src_named_p, "sproj_nd");
+        let same_layout = self.builder.int_compare(
+            inkwell::IntPredicate::EQ,
+            self.builder.ptr_to_int(src_named.into_pointer_value(), i64t, "sproj_nd_i"),
+            self.builder.ptr_to_int(tgt_named, i64t, "sproj_tnd_i"),
+            "sproj_same");
+        let alias_bb = self.context.append_basic_block(llvm_fn, "sproj_alias");
+        let proj_bb = self.context.append_basic_block(llvm_fn, "sproj_proj");
+        let recm_bb = self.context.append_basic_block(llvm_fn, "sproj_recm");
+        // Different descriptor pointers can still describe the same layout (a record built by another
+        // module or at run time): compare the CONTENTS before projecting, exactly as the runtime's
+        // `named_desc_same` does, so one record is never aliased in one place and copied in another.
+        let cmp_bb = self.context.append_basic_block(llvm_fn, "sproj_cmp");
+        self.builder.conditional_branch(same_layout, alias_bb, cmp_bb);
+        self.builder.position_at_end(cmp_bb);
+        let same_fn = self.get_or_declare_fn("lin_named_desc_same", self.context.i8_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+        let same_c = self.builder.call(same_fn, &[src_named.into(), tgt_named.into()], "sproj_cmp_r")
+            .try_as_basic_value().unwrap_basic().into_int_value();
+        let same_c = self.builder.int_compare(inkwell::IntPredicate::NE, same_c, self.context.i8_type().const_zero(), "sproj_cmp_b");
+        self.builder.conditional_branch(same_c, alias_bb, proj_bb);
+        self.builder.position_at_end(alias_bb);
+        self.emit_rc_retain_inline(sealed_ptr.into_pointer_value());
+        let alias_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(recm_bb);
+        self.builder.position_at_end(proj_bb);
+        let proj_result = self.project_fields(&FieldSource::ByName { sealed_ptr: sealed_ptr.into_pointer_value() }, target_fields);
+        let proj_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(recm_bb);
+        self.builder.position_at_end(recm_bb);
+        let rec_phi = self.builder.phi(ptr_ty, "sproj_recphi");
+        rec_phi.add_incoming(&[(&sealed_ptr, alias_exit), (&proj_result, proj_exit)]);
+        let rec_result = rec_phi.as_basic_value();
+        let rec_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+
+        // TAG_MAP / TAG_SUMNODE / anything else: normalise to LinMap* via force_to_map.
+        self.builder.position_at_end(map_bb);
+        let cmap = self.builder.call(self.rt.map_force, &[src.into()], "sproj_cmap")
+            .try_as_basic_value().unwrap_basic();
+        let map_result = self.emit_sealed_proj_loop(cmap, target_fields);
+        self.builder.call(self.rt.map_release, &[cmap.into()], "");
+        let map_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+
+        // Merge: both arms produced a ptr (sealed struct).
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty, "sproj_phi");
+        phi.add_incoming(&[(&rec_result, rec_exit), (&map_result, map_exit)]);
+        phi.as_basic_value()
+    }
+
+    /// [`Self::convert_boxed_record`] with only the aliasing of a record of the same layout inline, and
+    /// everything else in the one function the program has for this layout. The convention is the same:
+    /// `src` borrowed, result +1. The function owns no value of its caller's, so a fault in it unwinds to
+    /// the caller's cleanup of the converting instruction.
+    fn convert_boxed_record_shared(
+        &mut self,
+        src: BasicValueEnum<'ctx>,
+        target_fields: &indexmap::IndexMap<String, Type>,
+    ) -> BasicValueEnum<'ctx> {
+        let helper = self.conversion_helper(target_fields);
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i8t = self.context.i8_type();
+        let i64t = self.context.i64_type();
+        let tag = self.builder.call(self.rt.get_tag, &[src.into()], "conv_tag")
+            .try_as_basic_value().unwrap_basic().into_int_value();
+        let is_record = self.builder.int_compare(
+            inkwell::IntPredicate::EQ, tag, i8t.const_int(lin_common::tags::TAG_RECORD as u64, false), "conv_is_rec");
+        let rec_bb = self.context.append_basic_block(llvm_fn, "conv_rec");
+        let alias_bb = self.context.append_basic_block(llvm_fn, "conv_alias");
+        let call_bb = self.context.append_basic_block(llvm_fn, "conv_call");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "conv_merge");
+        self.builder.conditional_branch(is_record, rec_bb, call_bb);
+        self.builder.position_at_end(rec_bb);
+        let record = self.builder.call(self.rt.unbox_ptr, &[src.into()], "conv_sptr")
+            .try_as_basic_value().unwrap_basic();
+        let named_p = unsafe { self.builder.gep(i8t, record.into_pointer_value(), &[i64t.const_int(16, false)], "conv_nd_p") };
+        let named = self.builder.load(ptr_ty, named_p, "conv_nd");
+        let target = self.sealed_named_descriptor(target_fields);
+        let same = self.builder.int_compare(
+            inkwell::IntPredicate::EQ,
+            self.builder.ptr_to_int(named.into_pointer_value(), i64t, "conv_nd_i"),
+            self.builder.ptr_to_int(target, i64t, "conv_tnd_i"),
+            "conv_same");
+        self.builder.conditional_branch(same, alias_bb, call_bb);
+        self.builder.position_at_end(alias_bb);
+        self.emit_rc_retain_inline(record.into_pointer_value());
+        let alias_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(call_bb);
+        let converted = self.builder.call(helper, &[src.into()], "conv")
+            .try_as_basic_value().unwrap_basic();
+        let call_exit = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(ptr_ty, "conv_phi");
+        phi.add_incoming(&[(&record, alias_exit), (&converted, call_exit)]);
+        phi.as_basic_value()
+    }
+
+    /// The function `ptr(boxed) -> record` for the layout `target_fields`, keyed by the whole layout and by
+    /// whether what it converts is for a callee that only reads.
+    fn conversion_helper(
+        &mut self,
+        target_fields: &indexmap::IndexMap<String, Type>,
+    ) -> inkwell::values::FunctionValue<'ctx> {
+        let key = (format!("{target_fields:?}"), self.converting_for_reader);
+        if let Some(f) = self.conversion_helpers.get(&key) {
+            return *f;
+        }
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let f = self.module.add_function(
+            &format!("__lin_convert_{}", self.conversion_helpers.len()),
+            ptr_ty.fn_type(&[ptr_ty.into()], false),
+            Some(inkwell::module::Linkage::Internal),
+        );
+        self.conversion_helpers.insert(key, f);
+        self.mark_user_fn_nounwind(f);
+        // LLVM would otherwise inline it back into each caller.
+        self.add_fn_attrs(f, &["noinline"]);
+        let saved_bb = self.builder.get_insert_block().unwrap();
+        let saved_dbg = self.enter_helper_fn_dbg();
+        let entry = self.context.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let arg = f.get_nth_param(0).unwrap();
+        let result = self.convert_boxed_record(arg, target_fields);
+        self.builder.r#return(Some(&result));
+        self.builder.position_at_end(saved_bb);
+        self.leave_helper_fn_dbg(saved_dbg);
+        f
+    }
+
+    /// Whether converting a field of type `ty` can involve a sum: its projector has cleanup of its own,
+    /// which only a Lin function's frame carries.
+    fn holds_sum(&self, ty: &Type, seen: &mut std::collections::HashSet<String>) -> bool {
+        if Self::is_sum_type(ty) || Self::nullable_sum_type(ty).is_some() {
+            return true;
+        }
+        match ty {
+            Type::Object { fields, .. } => fields.values().any(|t| self.holds_sum(t, seen)),
+            Type::Array(e) | Type::Iterator(e) | Type::Shared(e) | Type::Stream(e) => self.holds_sum(e, seen),
+            Type::Map { value, .. } => self.holds_sum(value, seen),
+            Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(|t| self.holds_sum(t, seen)),
+            Type::Named(n) => {
+                seen.insert(n.clone())
+                    && (self.named_records.get(n).is_some_and(|f| f.values().any(|t| self.holds_sum(t, seen)))
+                        || Type::alias_body(n).is_some_and(|t| self.holds_sum(&t, seen)))
+            }
+            _ => false,
+        }
     }
 
     /// Project a WIDER `LinMap*` into a FRESH `LinMap*` with exactly `target_fields`.
@@ -3753,7 +3858,7 @@ impl<'ctx> Codegen<'ctx> {
             if let Type::Object { fields, .. } = v {
                 if let Some(Type::StrLit(s)) = fields.get(&disc_key) {
                     variant_info.push((s.clone(), Self::sumnode_variant_payload_fields(fields, &disc_key)));
-                    variant_full.push(fields.clone());
+                    variant_full.push(fields.clone().into());
                 }
             }
         }

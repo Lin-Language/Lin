@@ -238,7 +238,7 @@ fn is_sum(ty: &Type) -> bool {
 
 fn map_records_of(ty: &Type) -> Vec<IndexMap<String, Type>> {
     match ty {
-        Type::Object { fields, .. } if !fields.is_empty() && Type::sealed_fields(ty).is_none() => vec![fields.clone()],
+        Type::Object { fields, .. } if !fields.is_empty() && Type::sealed_fields(ty).is_none() => vec![fields.clone().into()],
         _ => Vec::new(),
     }
 }

@@ -1612,7 +1612,7 @@ fn variant(tag: &str, payload: (&str, Type)) -> Type {
     let mut fields = indexmap::IndexMap::new();
     fields.insert("k".to_string(), Type::StrLit(tag.into()));
     fields.insert(payload.0.to_string(), payload.1);
-    Type::Object { fields, sealed: true, name: None }
+    Type::Object { fields: fields.into(), sealed: true, name: None }
 }
 
 /// A `CloneBox` of a `*SumNode` is codegen's retain of the same pointer: to the pass an alias of its source. The class is
@@ -1641,8 +1641,8 @@ fn a_retaining_clone_of_a_sum_node_is_an_alias_of_its_source() {
 fn a_sealed_record_materialised_to_a_map_is_owned_and_its_source_only_read() {
     let mut rf = indexmap::IndexMap::new();
     rf.insert("x".to_string(), Type::Int64);
-    let rec = Type::Object { fields: rf, sealed: true, name: None };
-    let map = Type::Object { fields: indexmap::IndexMap::new(), sealed: false, name: None };
+    let rec = Type::Object { fields: rf.into(), sealed: true, name: None };
+    let map = Type::Object { fields: indexmap::IndexMap::new().into(), sealed: false, name: None };
     assert_eq!(crate::lower::convert(&rec, &map).map(|p| p.kind), Some(crate::lower::ConvKind::SealedRecordBox));
     let f = run_one(func(
         vec![blk(
@@ -1707,7 +1707,7 @@ fn rec_of(fields: &[&str]) -> Type {
     for f in fields {
         rf.insert(f.to_string(), Type::Int64);
     }
-    Type::Object { fields: rf, sealed: true, name: None }
+    Type::Object { fields: rf.into(), sealed: true, name: None }
 }
 
 /// A packed record projected into a nullable record (`NullableRecordProject`, `Fresh` by type), run with the source
@@ -1721,7 +1721,7 @@ fn project_packed_record_into_nullable(from: &Type, to: &Type) -> LinFunction {
         vec![(Temp(1), to.clone())],
         to.clone(),
     );
-    f.repr = vec![crate::repr::Repr::Packed(crate::repr::Layout::PackedStruct { fields: fields.clone() }); 2];
+    f.repr = vec![crate::repr::Repr::Packed(crate::repr::Layout::PackedStruct { fields: fields.clone().into() }); 2];
     run_one(f)
 }
 
@@ -1733,7 +1733,7 @@ fn a_same_layout_packed_struct_into_a_nullable_record_is_not_a_fresh_projection(
     use crate::repr::{Layout, Repr};
     let (xy, x) = (rec_of(&["x", "y"]), rec_of(&["x"]));
     let Type::Object { fields, .. } = &xy else { unreachable!() };
-    let packed = Repr::Packed(Layout::PackedStruct { fields: fields.clone() });
+    let packed = Repr::Packed(Layout::PackedStruct { fields: fields.clone().into() });
     let same = Type::Union(vec![xy.clone(), Type::Null]);
     let narrower = Type::Union(vec![x, Type::Null]);
     assert!(crate::lower::nullable_record_target_is_identity(&packed, &same));
@@ -1855,7 +1855,7 @@ fn a_clone_of_a_read_is_kept_across_a_call_that_may_change_the_container() {
 fn a_retained_field_read_live_across_a_call_in_a_loop_keeps_its_pair() {
     let mut fields = indexmap::IndexMap::new();
     fields.insert("items".to_string(), arr());
-    let rec = Type::Object { fields, sealed: true, name: None };
+    let rec = Type::Object { fields: fields.into(), sealed: true, name: None };
     let f = func(
         vec![
             blk(
@@ -1884,7 +1884,7 @@ fn a_retained_field_read_live_across_a_call_in_a_loop_keeps_its_pair() {
 fn rec_x() -> Type {
     let mut rf = indexmap::IndexMap::new();
     rf.insert("x".to_string(), Type::Int64);
-    Type::Object { fields: rf, sealed: true, name: None }
+    Type::Object { fields: rf.into(), sealed: true, name: None }
 }
 
 fn run_stats(mut f: LinFunction) -> (LinFunction, Stats) {
@@ -1970,7 +1970,7 @@ fn sum_node_and_nullable_sum_projections_are_owned() {
     let mut of = indexmap::IndexMap::new();
     of.insert("k".to_string(), Type::StrLit("num".into()));
     of.insert("v".to_string(), Type::Int64);
-    let obj = Type::Object { fields: of, sealed: false, name: None };
+    let obj = Type::Object { fields: of.into(), sealed: false, name: None };
     assert_eq!(crate::lower::convert(&obj, &ns).map(|p| p.kind), Some(crate::lower::ConvKind::NullableSumConv));
     let (f, stats) = run_stats(func(
         vec![blk(
@@ -2143,7 +2143,7 @@ fn a_sum_node_narrowed_to_a_variant_record_is_owned() {
     );
     f.repr = vec![
         crate::repr::Repr::Packed(crate::repr::Layout::SumNode { sum_ty: sum.clone() }),
-        crate::repr::Repr::Packed(crate::repr::Layout::PackedStruct { fields: fields.clone() }),
+        crate::repr::Repr::Packed(crate::repr::Layout::PackedStruct { fields: fields.clone().into() }),
         crate::repr::Repr::FlatScalar(crate::repr::ScalarTy::I64),
     ];
     let (f, stats) = run_stats(f);

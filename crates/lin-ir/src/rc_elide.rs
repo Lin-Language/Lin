@@ -2071,6 +2071,12 @@ fn clonebox_src_invalidates(facts: &Facts, roots: &HashMap<Temp, Temp>, src: Tem
     if slot_read_clobbered(src, instr) {
         return true;
     }
+    // The end of a cell frees the box a read of it points at, and a block's value can be read after that.
+    if let Instruction::FreeCell { cell: freed, .. } = instr {
+        if facts.defs(src).iter().any(|i| matches!(i, Instruction::CellGet { dst, cell, .. } if *dst == src && cell == freed)) {
+            return true;
+        }
+    }
     // A call that may write the heap can store over the slot the read points at (`m["a"] = n` in a callee or a
     // closure), freeing the value the clone would have kept (#519). It is harmless only when the call provably leaves
     // the heap alone, or the container is local to this function and not handed to the call.

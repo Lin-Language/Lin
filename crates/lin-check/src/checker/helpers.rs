@@ -465,7 +465,7 @@ pub(crate) fn apply_type_subs(ty: &Type, subs: &std::collections::HashMap<u32, T
             if !*sealed && name.is_none() && fields.values().any(|f| crate::compat::record_bound_of(f).is_some()) {
                 Type::object_sealing(substituted)
             } else {
-                Type::Object { fields: substituted, sealed: *sealed, name: name.clone() }
+                Type::Object { fields: substituted.into(), sealed: *sealed, name: name.clone() }
             }
         }
         Type::FixedArray(elems) => {

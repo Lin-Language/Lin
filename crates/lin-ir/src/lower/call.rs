@@ -175,7 +175,7 @@ pub(crate) fn try_lower_sealed_literal_into_named(
     if !afields.keys().all(|k| fields.iter().any(|(fk, _)| fk == k)) {
         return None;
     }
-    let sealed_ty = Type::sealed_object(afields.clone());
+    let sealed_ty = Type::sealed_object(afields.clone().into());
     try_lower_sealed_literal(a, &sealed_ty, builder, ctx)
 }
 
@@ -278,6 +278,9 @@ pub(crate) fn lower_call(
         }
         if let Some(rewritten) = crate::lower::find_position::rewrite_find_position(func, args, result_type, span, builder, ctx) {
             return lower_expr(&rewritten, builder, ctx);
+        }
+        if let Some(length) = lower_map_list_length(func, args, result_type, builder, ctx) {
+            return length;
         }
         if let Some(rewritten) = rewrite_zip_chain(func, args, result_type, span, builder, ctx) {
             return lower_expr(&rewritten, builder, ctx);

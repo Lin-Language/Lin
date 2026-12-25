@@ -382,6 +382,7 @@ pub(crate) fn inline_lambda_body(
             .map(|(c, ty, _)| (*c, ty.clone()))
             .collect();
         for (cell, ty) in to_free {
+            builder.created_cells.retain(|(c, _, _)| *c != cell);
             builder.emit(Instruction::FreeCell { cell, ty, stack: false });
         }
     }
