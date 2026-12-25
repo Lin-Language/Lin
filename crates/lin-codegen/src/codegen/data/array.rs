@@ -1492,7 +1492,10 @@ impl<'ctx> Codegen<'ctx> {
         let fd_slot_off = self.builder.int_mul(fd_actual, i64_ty.const_int(8, false), "smat_fd_soff");
         let fd_slot_p = unsafe { self.builder.gep(i8_ty, fd_data, &[fd_slot_off], "smat_fd_sp") };
         let sptr = self.builder.load(ptr_ty, fd_slot_p, "smat_fd_sptr");
-        self.emit_rc_retain_inline(sptr.into_pointer_value());
+        let borrow = std::mem::take(&mut self.borrow_record);
+        if !borrow {
+            self.emit_rc_retain_inline(sptr.into_pointer_value());
+        }
         let fd_exit = self.builder.get_insert_block().unwrap();
         self.builder.unconditional_branch(merge_b);
 
@@ -1510,6 +1513,11 @@ impl<'ctx> Codegen<'ctx> {
         let phi = self.builder.phi(ptr_ty, "smat_phi");
         let fresh_bv: BasicValueEnum<'ctx> = fresh.into();
         phi.add_incoming(&[(&fresh_bv, fe_exit), (&sptr, fd_exit)]);
+        if borrow {
+            let owned = self.builder.phi(ptr_ty, "smat_owned");
+            owned.add_incoming(&[(&fresh_bv, fe_exit), (&ptr_ty.const_null(), fd_exit)]);
+            self.record_owner = Some(owned.as_basic_value());
+        }
         phi.as_basic_value()
     }
 }
