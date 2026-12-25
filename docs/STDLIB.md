@@ -4949,6 +4949,8 @@ val p = async(() => fetchJson("https://api.example.com/data"))
 val result = await(p)
 ```
 
+A thunk is given its own copy of what it captures, made on the calling thread before the thunk starts. For a large input that no thread will change, capture [`frozen`](#frozen)`(input)`, which every thread reads without a copy (and which is never freed).
+
 ---
 
 ### await
