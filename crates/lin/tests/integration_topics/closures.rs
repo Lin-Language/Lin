@@ -7685,3 +7685,13 @@ print("${run(9)}")
 "#;
     assert!(run_expecting_fault(source).contains("array index 9 out of bounds"));
 }
+
+#[test]
+fn test_releasing_a_function_that_captures_nothing_makes_no_call() {
+    let ir = build_ir(r#"import { print } from "std/io"
+type Op = { "run": (Int32) => Int32 }
+val apply = (op: Op, x: Int32): Int32 => op["run"](x)
+print("${apply({ "run": (x) => x + 1 }, 2)}")
+"#);
+    assert!(ir.contains("clsrel_imm"), "{ir}");
+}
