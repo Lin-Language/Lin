@@ -1634,22 +1634,16 @@ impl StreamSource for CycleSource {
 
 use flate2::write::{DeflateDecoder, DeflateEncoder, GzEncoder, MultiGzDecoder};
 use flate2::Compression;
+use std::io::Write;
 
 /// The level every compressor writes at: with zlib-rs, level 7 gives output of the usual size.
 const COMPRESSION_LEVEL: u32 = 7;
-use std::io::Write;
 
 // The (de)compression engine behind a `CodecSource`. We use flate2's WRITE-based streaming
 // wrappers, each writing into an owned `Vec<u8>` sink: feeding a chunk via `write_all` runs it
 // through the engine and appends whatever output bytes were produced to the sink — i.e. genuinely
 // INCREMENTAL, one upstream chunk at a time (no whole-buffer convenience fns). After each feed we
 // drain the sink; at upstream EOF we `try_finish()` and drain the tail.
-//
-// (Deviation note: the brief asked for the low-level `Compress`/`Decompress` mem API. With the
-// pure-Rust `miniz_oxide` backend the gzip CONTAINER framing is only reachable through these
-// write wrappers — `Compress::new_gzip`/`Decompress::new_gzip` are gated behind a C-zlib feature
-// we deliberately do not enable. The write wrappers give the same incremental, chunk-at-a-time
-// behaviour, so all four codecs share this one uniform driver.)
 enum Codec {
     GzEnc(GzEncoder<Vec<u8>>),
     GzDec(MultiGzDecoder<Vec<u8>>),
