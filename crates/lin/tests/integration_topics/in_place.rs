@@ -726,7 +726,7 @@ fn test_accumulating_lists_and_maps_extends_in_place() {
     let head = r##"import { print } from "std/io"
 import { range, for, reduce, map, concat } from "std/iter"
 import { length, push, append } from "std/array"
-import { keys } from "std/object"
+import { keys, merge } from "std/object"
 val none: Int32[] = []
 val noKeys: { String: Int32 } = {}
 type R = { "n": Int32 }
@@ -761,6 +761,18 @@ range(0, 1000).for(i => m = { ...m, ["k${i}"]: i })
 print(length(keys(m)))"##),
         ("tail_argument", r##"val go = (n: Int32, out: Int32[]): Int32[] => if n == 0 then out else go(n - 1, [...out, n])
 print(length(go(1000, none)))"##),
+        ("reduce_merge", r##"val one = (i: Int32) =>
+  val m: { String: Int32 } = {}
+  m["k${i}"] = i
+  return m
+print(length(keys(range(0, 1000).reduce(noKeys, (acc, i) => merge(acc, one(i))))))"##),
+        ("var_merge", r##"var m: { String: Int32 } = {}
+range(0, 1000).for(i =>
+  val one: { String: Int32 } = {}
+  one["k${i}"] = i
+  m = merge(m, one)
+)
+print(length(keys(m)))"##),
         ("map_entry", r##"val groups: { String: Int32[] } = {}
 range(0, 1000).for(i => groups["a"] = [...(groups["a"] ?? []), i])
 print(length(groups["a"] ?? []))"##),
@@ -1583,4 +1595,178 @@ fn test_a_list_with_a_front_gap_is_sent_frozen_written_and_converted() {
     if let Some(out) = run_asan_case(GAP_SRC, true, true) {
         assert_eq!(out, expected);
     }
+}
+
+const MERGES: &str = r#"import { print } from "std/io"
+import { range, for, reduce, map } from "std/iter"
+import { length, push } from "std/array"
+import { keys, merge, omit } from "std/object"
+import { async, await } from "std/async"
+import { toString } from "std/string"
+
+type R = { "n": Int32, "s": String }
+type M = { String: Int32 }
+
+val constA: M = { "z": 1, "a": 2 }
+var sharedMap: M = { "q": 1 }
+
+val one = (k: String, v: Int32): M =>
+  val m: M = {}
+  m[k] = v
+  return m
+
+val once = (): Null =>
+  val a: M = { "x": 1, "y": 2, "w": 3 }
+  val b: M = { "y": 20, "v": 40 }
+  print(merge(a, b))
+  print(merge(b, a))
+  print(a.merge(a))
+  print(a)
+  print(b)
+  val empty: M = {}
+  print(merge(empty, a))
+  print(merge(a, empty))
+  print(merge(empty, empty))
+  print(merge(constA, b))
+  print(constA)
+  print(merge(sharedMap, b))
+  print(sharedMap)
+  val big: M = range(0, 40).reduce(one("k0", 0), (acc, i) => merge(acc, one("k${i}", i)))
+  val cut = big.omit(range(0, 30).map(i => "k${i}"))
+  print(merge(cut, a))
+  print(merge(a, cut))
+  print(length(keys(cut)))
+  val history: M[] = []
+  val last = range(0, 4).reduce(a, (acc, i) =>
+    history.push(acc)
+    return merge(acc, one("h${i}", i))
+  )
+  print(history)
+  print(last)
+  print(a)
+  var cur: M = { "c": 0 }
+  val held = cur
+  range(0, 3).for(i => cur = merge(cur, one("c${i}", i)))
+  print(held)
+  print(cur)
+  var self: M = { "s": 1 }
+  range(0, 3).for(i => self = merge(self, self))
+  print(self)
+  var rev: M = { "r": 1 }
+  range(0, 3).for(i => rev = merge(one("p${i}", i), rev))
+  print(rev)
+  val recs: { String: R } = { "a": { "n": 1, "s": "s${1}" } }
+  val more: { String: R } = { "b": { "n": 2, "s": "s${2}" } }
+  val both = merge(recs, more)
+  print(both)
+  print(recs)
+  print(more)
+  var acc: { String: R } = {}
+  range(0, 3).for(i =>
+    val x: { String: R } = {}
+    x["r${i % 2}"] = { "n": i, "s": "t${i}" }
+    acc = merge(acc, x)
+  )
+  print(acc)
+  val strs: { String: String[] } = { "a": ["p${1}"] }
+  val strs2 = merge(strs, strs)
+  print(strs2)
+  print(strs)
+  val unions: { String: Int32 | String | Null } = { "n": null, "s": "u${1}", "i": 1 }
+  val over: { String: Int32 | String | Null } = { "i": null }
+  print(merge(unions, over))
+  val dyn: { String: AnyVal } = { "l": [1, 2], "o": { "p": 1 } }
+  print(merge(dyn, dyn))
+  val viaValue = [merge(a, b), merge(b, b)]
+  print(viaValue)
+  val f: (M, M) => M = (x, y) => merge(x, y)
+  print(f(a, b))
+  val t = async(() => merge(constA, a))
+  print(toString(t.await()))
+
+range(0, ROUNDS).for(_ => once())
+"#;
+
+const MERGED: &[&str] = &[
+    r#"{"x": 1, "y": 20, "w": 3, "v": 40}"#,
+    r#"{"y": 2, "v": 40, "x": 1, "w": 3}"#,
+    r#"{"x": 1, "y": 2, "w": 3}"#,
+    r#"{"x": 1, "y": 2, "w": 3}"#,
+    r#"{"y": 20, "v": 40}"#,
+    r#"{"x": 1, "y": 2, "w": 3}"#,
+    r#"{"x": 1, "y": 2, "w": 3}"#,
+    r#"{}"#,
+    r#"{"z": 1, "a": 2, "y": 20, "v": 40}"#,
+    r#"{"z": 1, "a": 2}"#,
+    r#"{"q": 1, "y": 20, "v": 40}"#,
+    r#"{"q": 1}"#,
+    r#"{"k30": 30, "k31": 31, "k32": 32, "k33": 33, "k34": 34, "k35": 35, "k36": 36, "k37": 37, "k38": 38, "k39": 39, "x": 1, "y": 2, "w": 3}"#,
+    r#"{"x": 1, "y": 2, "w": 3, "k30": 30, "k31": 31, "k32": 32, "k33": 33, "k34": 34, "k35": 35, "k36": 36, "k37": 37, "k38": 38, "k39": 39}"#,
+    r#"10"#,
+    r#"[{"x": 1, "y": 2, "w": 3}, {"x": 1, "y": 2, "w": 3, "h0": 0}, {"x": 1, "y": 2, "w": 3, "h0": 0, "h1": 1}, {"x": 1, "y": 2, "w": 3, "h0": 0, "h1": 1, "h2": 2}]"#,
+    r#"{"x": 1, "y": 2, "w": 3, "h0": 0, "h1": 1, "h2": 2, "h3": 3}"#,
+    r#"{"x": 1, "y": 2, "w": 3}"#,
+    r#"{"c": 0}"#,
+    r#"{"c": 0, "c0": 0, "c1": 1, "c2": 2}"#,
+    r#"{"s": 1}"#,
+    r#"{"p2": 2, "p1": 1, "p0": 0, "r": 1}"#,
+    r#"{"a": {"n": 1, "s": "s1"}, "b": {"n": 2, "s": "s2"}}"#,
+    r#"{"a": {"n": 1, "s": "s1"}}"#,
+    r#"{"b": {"n": 2, "s": "s2"}}"#,
+    r#"{"r0": {"n": 2, "s": "t2"}, "r1": {"n": 1, "s": "t1"}}"#,
+    r#"{"a": ["p1"]}"#,
+    r#"{"a": ["p1"]}"#,
+    r#"{"n": null, "s": "u1", "i": null}"#,
+    r#"{"l": [1, 2], "o": {"p": 1}}"#,
+    r#"[{"x": 1, "y": 20, "w": 3, "v": 40}, {"y": 20, "v": 40}]"#,
+    r#"{"x": 1, "y": 20, "w": 3, "v": 40}"#,
+    r#"{"z": 1, "a": 2, "x": 1, "y": 2, "w": 3}"#,
+    r#"{"x": 1, "y": 20, "w": 3, "v": 40}"#,
+    r#"{"y": 2, "v": 40, "x": 1, "w": 3}"#,
+    r#"{"x": 1, "y": 2, "w": 3}"#,
+    r#"{"x": 1, "y": 2, "w": 3}"#,
+    r#"{"y": 20, "v": 40}"#,
+    r#"{"x": 1, "y": 2, "w": 3}"#,
+    r#"{"x": 1, "y": 2, "w": 3}"#,
+    r#"{}"#,
+    r#"{"z": 1, "a": 2, "y": 20, "v": 40}"#,
+    r#"{"z": 1, "a": 2}"#,
+    r#"{"q": 1, "y": 20, "v": 40}"#,
+    r#"{"q": 1}"#,
+    r#"{"k30": 30, "k31": 31, "k32": 32, "k33": 33, "k34": 34, "k35": 35, "k36": 36, "k37": 37, "k38": 38, "k39": 39, "x": 1, "y": 2, "w": 3}"#,
+    r#"{"x": 1, "y": 2, "w": 3, "k30": 30, "k31": 31, "k32": 32, "k33": 33, "k34": 34, "k35": 35, "k36": 36, "k37": 37, "k38": 38, "k39": 39}"#,
+    r#"10"#,
+    r#"[{"x": 1, "y": 2, "w": 3}, {"x": 1, "y": 2, "w": 3, "h0": 0}, {"x": 1, "y": 2, "w": 3, "h0": 0, "h1": 1}, {"x": 1, "y": 2, "w": 3, "h0": 0, "h1": 1, "h2": 2}]"#,
+    r#"{"x": 1, "y": 2, "w": 3, "h0": 0, "h1": 1, "h2": 2, "h3": 3}"#,
+    r#"{"x": 1, "y": 2, "w": 3}"#,
+    r#"{"c": 0}"#,
+    r#"{"c": 0, "c0": 0, "c1": 1, "c2": 2}"#,
+    r#"{"s": 1}"#,
+    r#"{"p2": 2, "p1": 1, "p0": 0, "r": 1}"#,
+    r#"{"a": {"n": 1, "s": "s1"}, "b": {"n": 2, "s": "s2"}}"#,
+    r#"{"a": {"n": 1, "s": "s1"}}"#,
+    r#"{"b": {"n": 2, "s": "s2"}}"#,
+    r#"{"r0": {"n": 2, "s": "t2"}, "r1": {"n": 1, "s": "t1"}}"#,
+    r#"{"a": ["p1"]}"#,
+    r#"{"a": ["p1"]}"#,
+    r#"{"n": null, "s": "u1", "i": null}"#,
+    r#"{"l": [1, 2], "o": {"p": 1}}"#,
+    r#"[{"x": 1, "y": 20, "w": 3, "v": 40}, {"y": 20, "v": 40}]"#,
+    r#"{"x": 1, "y": 20, "w": 3, "v": 40}"#,
+    r#"{"z": 1, "a": 2, "x": 1, "y": 2, "w": 3}"#,
+];
+
+fn merges(rounds: u32) -> String {
+    MERGES.replace("ROUNDS", &rounds.to_string())
+}
+
+/// `merge` may extend its first map only when nothing else can see it, and copies the tables of a
+/// map it cannot extend: keys, their order and the winning values are those of an insert per key.
+#[test]
+fn test_merging_keeps_order_and_never_changes_a_map_held_elsewhere() {
+    assert_eq!(run_env(&merges(2), &[("LIN_VERIFY_RC", "exact"), ("LIN_VERIFY_IMMUT", "1")]), MERGED);
+    if let Some(out) = run_asan_case(&merges(2), true, true) {
+        assert_eq!(out, MERGED);
+    }
+    assert_no_per_call_leak(merges, "merges");
 }
