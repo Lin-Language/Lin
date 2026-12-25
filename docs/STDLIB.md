@@ -5473,7 +5473,7 @@ import { getEnv, environ } from "std/env"
 val environ: () -> Environ   // Environ = { String: String }
 ```
 
-Returns every environment variable as a `{ String: String }` map from name to value. Reading a missing name gives `null`.
+Returns every environment variable as a `{ String: String }` map from name to value, leaving out any whose name or value is not valid UTF-8. Reading a missing name gives `null`.
 
 ```txt
 val env = environ()

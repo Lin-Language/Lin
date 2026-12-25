@@ -57,4 +57,5 @@ val environ = (): Environ
 ```
 
 Snapshot all environment variables.
-- **Returns** a map from each variable name to its value.
+- **Returns** a map from each variable name to its value. A variable whose name or value is not valid
+  UTF-8 is left out.

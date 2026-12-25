@@ -6468,3 +6468,28 @@ header(false)
         vec![r#"{"k": "1", "v": "2", " w ": " 3 "}"#, r#"{" w ": " 3 "}"#]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn test_environ_leaves_out_a_variable_which_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
+    let binary = compiled_ok(
+        lin_cmd(),
+        r#"import { print } from "std/io"
+import { environ, getEnv } from "std/env"
+val all = environ()
+print(all["LIN_GOOD"] ?? "unset")
+print(all["LIN_BAD_VALUE"] ?? "unset")
+print(getEnv("LIN_BAD_VALUE") ?? "unset")
+"#,
+    );
+    let out = Command::new(&binary)
+        .env("LIN_GOOD", "yes")
+        .env("LIN_BAD_VALUE", bad)
+        .env(bad, "value")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "yes\nunset\nunset\n");
+}
