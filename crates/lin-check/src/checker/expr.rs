@@ -228,6 +228,11 @@ fn paths_are_disjoint(a: &PlacePath, b: &PlacePath) -> bool {
     false
 }
 
+/// Whether `ty` is `AnyVal`, or a union with an `AnyVal` member.
+fn holds_any_val(ty: &Type) -> bool {
+    ty.is_any_val() || matches!(ty, Type::Union(members) if members.iter().any(Type::is_any_val))
+}
+
 /// The root identifier of a place EXPRESSION (the object of an index-assign target), peeling index
 /// steps. Used to invalidate narrowings rooted at the same identifier after a write through it.
 fn expr_place_root(expr: &Expr) -> Option<&str> {
@@ -932,7 +937,7 @@ impl Checker {
         let own_types = |t: &Type| t.contains_generic_var() && !crate::compat::contains_free_type_var(t);
         let generic_proof = own_types(target) && info.proven.iter().any(own_types);
         if info.proven.is_empty()
-            || !info.ty.is_any_val()
+            || !holds_any_val(&info.ty)
             || (!generic_proof
                 && self.types_compatible(&info.ty, target)
                 && !crate::compat::holds_unconverted_list(target, Some(&self.env))
@@ -3304,7 +3309,19 @@ impl Checker {
         }
         // The complement (union minus the matched member) — also confirms `matched` is an exact
         // member of the union, the precondition for narrowing in either direction.
-        let complement = place_ty.without_variant(&matched)?;
+        let Some(complement) = place_ty.without_variant(&matched) else {
+            // The union's `AnyVal` member takes a value of a type the union does not name.
+            if !(holds_any_val(&place_ty) && then_gets_matched && matches!(place, NarrowPlace::Ident(_)) && matched != Type::Null) {
+                return None;
+            }
+            // A record may hold more fields than the tested type, which stay readable: the test only
+            // proves the type, as it does of a plain `AnyVal`. Anything else is read as tested.
+            let record = self.flat_union_members(&matched).iter().any(|m| {
+                matches!(self.resolve_named_body(m).as_ref().unwrap_or(m), Type::Object { .. })
+            });
+            let (then_ty, proves) = if record { (None, vec![(matched, true)]) } else { (Some(matched), Vec::new()) };
+            return Some(NarrowTest { place, then_ty, else_ty: None, same_record: None, proves });
+        };
         // The matched branch narrows the place to the matched member alone; the other branch to
         // the complement.
         let (then_ty, else_ty) = if then_gets_matched {
