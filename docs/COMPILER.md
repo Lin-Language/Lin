@@ -672,6 +672,8 @@ Measured with a release compiler (2026-12-24), hello world, `examples/report`, t
 
 Emitting machine code from several threads (splitting the optimised module) was estimated at about 30% of RAPTOR's wall time, 20-25% of report's and interp's and nothing for hello world, bounded by the largest functions. Not built: it is much work and would have to be shown to leave the layout and the benchmarks as they are.
 
+Converting a boxed value to a record type has one function per record layout (`__lin_convert_N`). The test for a record already of that layout stays inline; the function reads the value by name or out of its map and builds the record. It borrows the value and returns a +1. A function called in one or two places is inlined again, and a layout holding a sum is converted inline, because the sum projector's unwind cleanup belongs to a Lin function's frame.
+
 ## Runtime flavours: plain and shared-refcount (#673)
 
 `crates/lin-runtime-shared` compiles the same sources as `crates/lin-runtime` (its `[lib] path` points at them) with the `shared-rc` feature, producing `liblin_runtime_shared.a`. The feature adds atomic reference counts for values reachable from module globals (refcount word `0xC000_0000 | count`), the store hooks that promote a value stored into such a container, and the out-of-line `lin_rc_shared_retain` / `lin_sealed_shared_release` / `lin_sumnode_shared_release` / `lin_enable_store_sealing` / `lin_seal_stored` entry points. Without the feature the runtime keeps the original single immortal test in every retain and release.
