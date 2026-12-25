@@ -2139,6 +2139,17 @@ pub fn mentions_hidden_join(ty: &Type) -> bool {
     }
 }
 
+/// Rewrite the fields of every hidden record parameter's bound.
+pub fn map_record_bounds(f: impl Fn(&Type) -> Type) {
+    let mut bounds = RECORD_BOUNDS.with(|b| b.borrow().clone());
+    for fields in bounds.values_mut() {
+        for ty in fields.values_mut() {
+            *ty = f(ty);
+        }
+    }
+    RECORD_BOUNDS.with(|b| *b.borrow_mut() = bounds);
+}
+
 pub fn record_bound_of(ty: &Type) -> Option<Type> {
     match ty { Type::TypeVar(id) => record_bound(*id), _ => None }
 }
