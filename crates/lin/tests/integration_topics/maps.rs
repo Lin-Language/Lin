@@ -5642,3 +5642,398 @@ if second is Error then print("error")
         assert_eq!(out, expected);
     }
 }
+
+#[test]
+fn test_a_looked_up_entry_is_reused_in_every_form_of_grouping() {
+    let src = r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+
+val gm: { String: Int32[] } = {}
+type H = { "idx": { Int32: Int32[] }, "n": Int32 }
+
+val global = (k: String, i: Int32) =>
+  gm[k] = gm[k] ?? []
+  gm[k].push(i)
+
+val field = (h: H, k: Int32, i: Int32) =>
+  h["idx"][k] = h["idx"][k] ?? []
+  h["idx"][k].push(i)
+
+val variable = (n: Int32) =>
+  var m: { Int32: Int32[] } = {}
+  range(0, n).for(i =>
+    val k = i % 3
+    m[k] = m[k] ?? []
+    m[k].push(i)
+  )
+  return "${m}"
+
+val captured = (n: Int32) =>
+  val m: { Int32: Int32[] } = {}
+  val add = (k: Int32, i: Int32) =>
+    m[k] = m[k] ?? []
+    m[k].push(i)
+    return null
+  range(0, n).for(i => add(i % 3, i))
+  return "${m}"
+
+val nested = (n: Int32) =>
+  val m: { String: { String: Int32 } } = {}
+  range(0, n).for(i =>
+    val k = "k${i % 3}"
+    m[k] = m[k] ?? {}
+    m[k]["x${i % 2}"] = i
+  )
+  return "${m}"
+
+val ifNull = (n: Int32) =>
+  val m: { Int32: Int32[] } = {}
+  range(0, n).for(i =>
+    val k = i % 4
+    if m[k] == null then m[k] = []
+    m[k].push(i)
+  )
+  return "${m}"
+
+val bound = (n: Int32) =>
+  val m: { Int32: Int32[] } = {}
+  range(0, n).for(i =>
+    val k = i % 4
+    val xs = m[k] ?? []
+    xs.push(i)
+    m[k] = xs
+  )
+  return "${m}"
+
+val writtenBack = (m: { Int32: Int32[] }, k: Int32) =>
+  val xs = m[k]
+  if xs != null then
+    xs.push(9)
+    m[k] = xs
+  return "${m}"
+
+val twoLevels = (n: Int32) =>
+  val m: { Int32: { Int32: Int32[] } } = {}
+  range(0, n).for(i =>
+    val a = i % 2
+    val b = i % 3
+    m[a][b] = m[a][b] ?? []
+    val xs = m[a][b] ?? []
+    xs.push(i)
+  )
+  return "${m}"
+
+val strings = (n: Int32) =>
+  val m: { UInt32: String } = {}
+  range(0, n).for(i =>
+    val k: UInt32 = 7
+    m[k] = m[k] ?? "-"
+    m[k] = "${m[k] ?? ""}${i}"
+  )
+  return "${m}"
+
+range(0, 7).for(i => global("g${i % 2}", i))
+print("${gm}")
+val h: H = { "idx": {}, "n": 0 }
+range(0, 7).for(i => field(h, i % 2, i))
+print("${h}")
+print(variable(10))
+print(captured(10))
+print(nested(10))
+print(ifNull(10))
+print(bound(10))
+print(writtenBack({ 1: [2] }, 1))
+print(writtenBack({ 1: [2] }, 3))
+print(twoLevels(14))
+print(strings(4))
+"#;
+    let expected = [
+        r#"{"g0": [0, 2, 4, 6], "g1": [1, 3, 5]}"#,
+        r#"{"idx": {"0": [0, 2, 4, 6], "1": [1, 3, 5]}, "n": 0}"#,
+        r#"{"0": [0, 3, 6, 9], "1": [1, 4, 7], "2": [2, 5, 8]}"#,
+        r#"{"0": [0, 3, 6, 9], "1": [1, 4, 7], "2": [2, 5, 8]}"#,
+        r#"{"k0": {"x0": 6, "x1": 9}, "k1": {"x1": 7, "x0": 4}, "k2": {"x0": 8, "x1": 5}}"#,
+        r#"{"0": [0, 4, 8], "1": [1, 5, 9], "2": [2, 6], "3": [3, 7]}"#,
+        r#"{"0": [0, 4, 8], "1": [1, 5, 9], "2": [2, 6], "3": [3, 7]}"#,
+        r#"{"1": [2, 9]}"#,
+        r#"{"1": [2]}"#,
+        r#"{"0": {"0": [0, 6, 12], "2": [2, 8], "1": [4, 10]}, "1": {"1": [1, 7, 13], "0": [3, 9], "2": [5, 11]}}"#,
+        r#"{"7": "-0123"}"#,
+    ];
+    assert_eq!(run(src), expected);
+}
+
+/// Random grouping statements, with writes through other names between the lookup and its use,
+/// against the same statements run on a model.
+mod reuse_model {
+    use std::cell::RefCell;
+    use std::fmt::Write as _;
+    use std::rc::Rc;
+
+    type List = Rc<RefCell<Vec<i32>>>;
+    type Map = Rc<RefCell<Vec<(i32, List)>>>;
+
+    pub const MAPS: [&str; 6] = ["a", "b", "c", "h[\"idx\"]", "g", "v"];
+    const KEYS: [&str; 5] = ["k1", "k2", "0", "1", "kv"];
+
+    pub struct Rng(pub u64);
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            ((self.0 >> 33) % n as u64) as usize
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub enum Between {
+        Nothing,
+        Set(usize, usize),
+        Call(usize, usize),
+        Closure(usize),
+        Rebind,
+        NextKey,
+        Read(usize, usize),
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Stmt {
+        form: usize,
+        map: usize,
+        key: usize,
+        between: Between,
+        sometimes: bool,
+    }
+
+    pub fn statement(rng: &mut Rng) -> Stmt {
+        let (other, key2) = (rng.below(MAPS.len()), rng.below(KEYS.len()));
+        let between = match rng.below(7) {
+            0 => Between::Nothing,
+            1 => Between::Set(other, key2),
+            2 => Between::Call(other, key2),
+            3 => Between::Closure(key2),
+            4 => Between::Rebind,
+            5 => Between::NextKey,
+            _ => Between::Read(other, key2),
+        };
+        let form = rng.below(7);
+        let mut key = rng.below(KEYS.len());
+        // Only a `val` key is narrowed by a write under it.
+        if form == 0 || form == 6 {
+            key %= 2;
+        }
+        Stmt { form, map: rng.below(MAPS.len()), key, between, sometimes: rng.below(2) == 0 }
+    }
+
+    pub fn source(s: &Stmt, n: usize, out: &mut String) {
+        let (m, k) = (MAPS[s.map], KEYS[s.key]);
+        let mut between = match s.between {
+            Between::Nothing => String::new(),
+            Between::Set(m, k) => format!("{}[{}] = [i * 10]", MAPS[m], KEYS[k]),
+            Between::Call(m, k) => format!("put({}, {}, i * 100)", MAPS[m], KEYS[k]),
+            Between::Closure(k) => format!("touch({}, i)", KEYS[k]),
+            Between::Rebind => "v = {}".to_string(),
+            Between::NextKey => "kv = (kv + 1) % 3".to_string(),
+            Between::Read(m, k) => format!("seen.push(length({}[{}] ?? []))", MAPS[m], KEYS[k]),
+        };
+        if !between.is_empty() {
+            let guard = if s.sometimes { "if i % 2 == 0 then " } else { "" };
+            between = format!("    {guard}{between}\n");
+        }
+        let text = match s.form {
+            0 => format!("    {m}[{k}] = {m}[{k}] ?? []\n    {m}[{k}].push(i)\n"),
+            1 => format!("    val x{n} = {m}[{k}] ?? []\n    x{n}.push(i)\n    {m}[{k}] = x{n}\n"),
+            2 => format!("    if {m}[{k}] == null then {m}[{k}] = [i]\n    ({m}[{k}] ?? []).push(i)\n"),
+            3 => format!("    {m}[{k}] = {m}[{k}] ?? []\n{between}    ({m}[{k}] ?? []).push(i)\n"),
+            4 => format!("    val x{n} = {m}[{k}] ?? []\n{between}    x{n}.push(i)\n    {m}[{k}] = x{n}\n"),
+            5 => format!("    val x{n} = {m}[{k}]\n{between}    if x{n} != null then {m}[{k}] = x{n}\n"),
+            _ => format!("    {m}[{k}] = {m}[{k}] ?? []\n    {m}[{k}] = {m}[{k}] ?? []\n    {m}[{k}].push(i)\n"),
+        };
+        out.push_str(&text);
+    }
+
+    struct State {
+        maps: [Map; 6],
+        kv: i32,
+        i: i32,
+        seen: Vec<i32>,
+    }
+
+    impl State {
+        fn key(&self, k: usize) -> i32 {
+            match k {
+                0 => self.i % 3,
+                1 => (self.i + 1) % 3,
+                2 => 0,
+                3 => 1,
+                _ => self.kv,
+            }
+        }
+        fn get(&self, m: usize, k: i32) -> Option<List> {
+            self.maps[m].borrow().iter().find(|e| e.0 == k).map(|e| e.1.clone())
+        }
+        fn set(&self, m: usize, k: i32, list: List) {
+            let mut map = self.maps[m].borrow_mut();
+            match map.iter_mut().find(|e| e.0 == k) {
+                Some(e) => e.1 = list,
+                None => map.push((k, list)),
+            }
+        }
+        fn or_new(&self, m: usize, k: i32) -> List {
+            self.get(m, k).unwrap_or_default()
+        }
+        fn push_new(&self, m: usize, k: i32, x: i32) {
+            self.set(m, k, Rc::new(RefCell::new(vec![x])));
+        }
+        fn between(&mut self, s: &Stmt) {
+            if s.sometimes && self.i % 2 != 0 {
+                return;
+            }
+            match s.between {
+                Between::Nothing => {}
+                Between::Set(m, k) => self.push_new(m, self.key(k), self.i * 10),
+                Between::Call(m, k) => self.push_new(m, self.key(k), self.i * 100),
+                Between::Closure(k) => self.push_new(0, self.key(k), self.i),
+                Between::Rebind => self.maps[5] = Map::default(),
+                Between::NextKey => self.kv = (self.kv + 1) % 3,
+                Between::Read(m, k) => self.seen.push(self.get(m, self.key(k)).map_or(0, |l| l.borrow().len() as i32)),
+            }
+        }
+        fn run(&mut self, s: &Stmt) {
+            let (m, i) = (s.map, self.i);
+            let k = self.key(s.key);
+            match s.form {
+                0 | 6 => {
+                    let list = self.or_new(m, k);
+                    self.set(m, k, list.clone());
+                    list.borrow_mut().push(i);
+                }
+                1 => {
+                    let list = self.or_new(m, k);
+                    list.borrow_mut().push(i);
+                    self.set(m, k, list);
+                }
+                2 => {
+                    if self.get(m, k).is_none() {
+                        self.push_new(m, k, i);
+                    }
+                    self.or_new(m, k).borrow_mut().push(i);
+                }
+                3 => {
+                    let list = self.or_new(m, k);
+                    self.set(m, k, list);
+                    self.between(s);
+                    let k = self.key(s.key);
+                    self.or_new(m, k).borrow_mut().push(i);
+                }
+                4 => {
+                    let list = self.or_new(m, k);
+                    self.between(s);
+                    list.borrow_mut().push(i);
+                    let k = self.key(s.key);
+                    self.set(m, k, list);
+                }
+                _ => {
+                    let list = self.get(m, k);
+                    self.between(s);
+                    if let Some(list) = list {
+                        let k = self.key(s.key);
+                        self.set(m, k, list);
+                    }
+                }
+            }
+        }
+    }
+
+    fn show(map: &Map) -> String {
+        let entries: Vec<String> = map
+            .borrow()
+            .iter()
+            .map(|(k, l)| format!("\"{k}\": {}", list(&l.borrow())))
+            .collect();
+        format!("{{{}}}", entries.join(", "))
+    }
+
+    fn list(items: &[i32]) -> String {
+        let mut out = String::from("[");
+        for (n, x) in items.iter().enumerate() {
+            let _ = write!(out, "{}{x}", if n == 0 { "" } else { ", " });
+        }
+        out.push(']');
+        out
+    }
+
+    /// What the program prints for one case.
+    pub fn expected(stmts: &[Stmt]) -> String {
+        let a = Map::default();
+        let mut state = State {
+            maps: [a.clone(), Map::default(), a, Map::default(), Map::default(), Map::default()],
+            kv: 0,
+            i: 0,
+            seen: Vec::new(),
+        };
+        for i in 0..5 {
+            state.i = i;
+            for s in stmts {
+                state.run(s);
+            }
+        }
+        let [a, b, _, h, g, v] = &state.maps;
+        format!("{} {} {} {} {} {}", show(a), show(b), show(h), show(g), show(v), list(&state.seen))
+    }
+}
+
+#[test]
+fn test_reused_lookups_agree_with_a_model_under_interfering_writes() {
+    let mut src = String::from(
+        r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+
+type H = { "idx": { Int32: Int32[] }, "n": Int32 }
+
+val put = (m: { Int32: Int32[] }, k: Int32, x: Int32) =>
+  m[k] = [x]
+"#,
+    );
+    let mut rng = reuse_model::Rng(0x9e37_79b9_7f4a_7c15);
+    let mut expected = Vec::new();
+    let mut calls = String::new();
+    for case in 0..120 {
+        let stmts: Vec<_> = (0..1 + case % 3).map(|_| reuse_model::statement(&mut rng)).collect();
+        src.push_str(&format!(
+            r#"
+val g{case}: {{ Int32: Int32[] }} = {{}}
+
+val case{case} = () =>
+  val a: {{ Int32: Int32[] }} = {{}}
+  val b: {{ Int32: Int32[] }} = {{}}
+  val c = a
+  val h: H = {{ "idx": {{}}, "n": 0 }}
+  val g = g{case}
+  var v: {{ Int32: Int32[] }} = {{}}
+  var kv = 0
+  val seen: Int32[] = []
+  val touch = (k: Int32, x: Int32) =>
+    a[k] = [x]
+    return null
+  range(0, 5).for(i =>
+    val k1 = i % 3
+    val k2 = (i + 1) % 3
+"#
+        ));
+        for (n, s) in stmts.iter().enumerate() {
+            reuse_model::source(s, n, &mut src);
+        }
+        src.push_str("  )\n  return \"${a} ${b} ${h[\"idx\"]} ${g} ${v} ${seen}\"\n");
+        calls.push_str(&format!("print(case{case}())\n"));
+        expected.push(reuse_model::expected(&stmts));
+    }
+    src.push_str(&calls);
+    assert_eq!(run(&src), expected);
+    let mut unoptimised = lin_cmd();
+    unoptimised.env("LIN_NO_OPT", "1");
+    let out = Command::new(compiled_ok(unoptimised, &src)).output().expect("run the unoptimised build");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), expected);
+}

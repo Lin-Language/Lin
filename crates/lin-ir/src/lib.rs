@@ -58,6 +58,7 @@ pub mod handoff;
 pub mod union_roundtrip;
 pub mod unbox_closure_ret;
 pub mod getset_map_fuse;
+pub mod map_reuse;
 
 pub use ir::*;
 pub use lower::{
