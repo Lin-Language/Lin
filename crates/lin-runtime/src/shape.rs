@@ -510,7 +510,50 @@ pub(crate) unsafe fn copy_map_shape(dst: *mut LinMap, src: *const LinMap) {
 /// when the list needs another representation. The value is borrowed. A packed buffer of numbers is
 /// checked by its own element tag. `at` is the position written, which gives a tuple's type.
 pub(crate) unsafe fn conform_element(arr: *const LinArray, at: Option<i64>, value: *const TaggedVal) -> Option<Owned> {
+    if (*arr).elem_tag == 0xFF && !value.is_null() && taken_as_is(list_shape(arr), &*value) {
+        return None;
+    }
     one_store(|| conform_element_part(arr, at, value))
+}
+
+/// Whether storing `value` in a list whose elements are of `shape` is sure to neither convert it nor fault,
+/// which its tag and a record's descriptor tell without walking it. `false` leaves it to the full check.
+#[inline]
+unsafe fn taken_as_is(shape: *const Shape, value: &TaggedVal) -> bool {
+    let Some(shape) = shape.as_ref() else { return false };
+    if shape.accepts & bits::RECURSIVE != 0 || is_tuple(shape) {
+        return false;
+    }
+    let kind = match value.tag {
+        TAG_NULL => bits::NULL,
+        TAG_BOOL => bits::BOOL,
+        TAG_STR => bits::STRING,
+        // (no shape converts or looks into a sum value)
+        TAG_SUMNODE => return shape.accepts & bits::OBJECT != 0,
+        TAG_RECORD => return value.payload != 0 && takes_layout(shape, *((value.payload as *const u8).add(16) as *const *const u8)),
+        tag => return tag as u32 == shape.number && shape.accepts & bits::LITERAL == 0,
+    };
+    shape.accepts & kind != 0 && shape.accepts & bits::LITERAL == 0
+}
+
+/// Whether every record described by `desc` is of the type of `shape`.
+unsafe fn takes_layout(shape: &Shape, desc: *const u8) -> bool {
+    if desc.is_null() {
+        return false;
+    }
+    if shape.schema.is_null() {
+        // A shape that states no record, map or field takes any record as it is.
+        let states_none = shape.record.is_null() && shape.map.is_null() && shape.slots.is_null();
+        return desc == shape.record || (states_none && shape.accepts & bits::OBJECT != 0);
+    }
+    let mut at = shape.members;
+    while !at.is_null() && !(*at).is_null() {
+        if *at == desc {
+            return true;
+        }
+        at = at.add(1);
+    }
+    false
 }
 
 unsafe fn conform_element_part(arr: *const LinArray, at: Option<i64>, value: *const TaggedVal) -> Option<Owned> {
@@ -1010,6 +1053,7 @@ pub(crate) unsafe fn conform_row(desc: *const u8, name: &[u8], nkind: u32, neste
             slots: std::ptr::null(),
             schema: std::ptr::null(),
             own: std::ptr::null(),
+            members: std::ptr::null(),
         };
         return Err(describe(Misfit::Value(None), &record, value));
     }
@@ -1028,6 +1072,7 @@ pub(crate) unsafe fn conform_field(nkind: u32, nested: *const u8, value: &Tagged
         slots: std::ptr::null(),
         schema: std::ptr::null(),
         own: std::ptr::null(),
+        members: std::ptr::null(),
     };
     // A row of a scalar or string kind carries a shape when its type is a literal one.
     if !nested.is_null() && !matches!(nkind, NKIND_ARRAY | NKIND_MAP | NKIND_SEALED | NKIND_TAGGED | NKIND_SUMNODE) {
@@ -1294,6 +1339,7 @@ mod tests {
         slots: std::ptr::null(),
         schema: std::ptr::null(),
         own: std::ptr::null(),
+        members: std::ptr::null(),
     };
     const STRINGS: Shape = Shape { accepts: bits::LIST, list: &STRING, ..STRING };
     const STRING_MAP: Shape = Shape { accepts: bits::OBJECT, map: &STRING, ..STRING };

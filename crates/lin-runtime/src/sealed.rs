@@ -2877,6 +2877,7 @@ mod repr_invariant_tests {
             slots: std::ptr::null(),
             schema: std::ptr::null(),
             own: std::ptr::null(),
+            members: std::ptr::null(),
         };
         let (one, same, other, untold, untold_too) = (shape(7), shape(7), shape(8), shape(0), shape(0));
         let desc = |shape: &lin_common::shape::Shape| {

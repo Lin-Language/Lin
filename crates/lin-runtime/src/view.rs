@@ -1025,6 +1025,7 @@ fn narrow_field(value: *const TaggedVal, to: FieldNarrowing, depth: u32) -> Opti
                     slots: std::ptr::null(),
                     schema: std::ptr::null(),
                     own: std::ptr::null(),
+                    members: std::ptr::null(),
                 };
                 narrow_containers(value, &shape, depth)
             }

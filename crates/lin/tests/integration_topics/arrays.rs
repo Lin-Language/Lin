@@ -15662,3 +15662,131 @@ print(toString(earliest({ "at": 20, "runs": [1u8, 2u8, 4u8], "base": 0 }, 3)))
     assert!(dump.contains("field: \"runs\"") && !dump.contains("Retain {") && !dump.contains("Release {"), "{dump}");
     assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "3");
 }
+
+/// Stores into lists of unions of values a store takes as they are, and of ones it has to look into.
+const UNION_STORES: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Conn = { "route": Int32, "trip": Int32 }
+type Walk = { "to": Int32, "name": String, "open": Boolean }
+type Opt = { "a": Int32, "b": Int32 | Null }
+type Deep = { "xs": Int32[] }
+type Leg = { "s": "leg", "n": Int32 }
+val put = (xs: (Conn | Int32 | Null)[], c: Conn): Null =>
+  xs[0] = c
+  xs[1] = 7
+  xs[2] = null
+  xs.push(c)
+val two = (xs: (Conn | Walk | Int32 | Null)[], c: Conn, w: Walk): Null =>
+  xs[0] = c
+  xs[1] = w
+  xs[2] = 3
+  xs[3] = null
+val opt = (xs: (Opt | Deep | Null)[], o: Opt, d: Deep): Null =>
+  xs[0] = o
+  xs[1] = d
+  xs[0] = { "a": 1 }
+  xs.push({ "a": 2, "b": 3 })
+val lit = (xs: (Leg | Null)[], l: Leg): Null =>
+  xs[0] = l
+val scalars = (xs: (Boolean | String | Float64 | Null)[]): Null =>
+  xs[0] = true
+  xs[1] = "s"
+  xs[2] = 1.5
+  xs[3] = null
+  xs[0] = 2.0
+val strs = (xs: ("a" | "b" | Null)[]): Null =>
+  xs[0] = "b"
+  xs[1] = null
+val a: (Conn | Int32 | Null)[] = [null, null, null]
+put(a, { "route": 1, "trip": 2 })
+print(toString(a))
+val b: (Conn | Walk | Int32 | Null)[] = [null, null, null, null]
+two(b, { "route": 1, "trip": 2 }, { "to": 4, "name": "w", "open": true })
+print(toString(b))
+val c: (Opt | Deep | Null)[] = [null, null]
+opt(c, { "a": 9, "b": null }, { "xs": [1] })
+print(toString(c))
+val d: (Leg | Null)[] = [null]
+lit(d, { "s": "leg", "n": 1 })
+print(toString(d))
+val e: (Boolean | String | Float64 | Null)[] = [null, null, null, null]
+scalars(e)
+print(toString(e))
+val f: ("a" | "b" | Null)[] = [null, null]
+strs(f)
+print(toString(f))
+val dyn = (v: AnyVal, x: AnyVal): Null =>
+  if v is AnyVal[] then v[0] = x
+dyn(a, { "route": 3, "trip": 4, "extra": 5 })
+print(toString(a))
+dyn(b, { "route": 3, "trip": 4 })
+dyn(b, 9)
+print(toString(b))
+"#;
+
+#[test]
+fn test_stores_into_a_list_of_a_union_hold_what_was_stored_under_asan() {
+    let expected = [
+        r#"[{"route": 1, "trip": 2}, 7, null, {"route": 1, "trip": 2}]"#,
+        r#"[{"route": 1, "trip": 2}, {"to": 4, "name": "w", "open": true}, 3, null]"#,
+        r#"[{"a": 1, "b": null}, {"xs": [1]}, {"a": 2, "b": 3}]"#,
+        r#"[{"s": "leg", "n": 1}]"#,
+        r#"[2.0, "s", 1.5, null]"#,
+        r#"["b", null]"#,
+        r#"[{"route": 3, "trip": 4}, 7, null, {"route": 1, "trip": 2}]"#,
+        r#"[9, {"to": 4, "name": "w", "open": true}, 3, null]"#,
+    ];
+    if let Some(lines) = run_asan_case(UNION_STORES, true, true) {
+        assert_eq!(lines, expected);
+    }
+}
+
+#[test]
+fn test_a_list_of_a_union_of_records_names_the_layouts_a_store_takes_as_they_are() {
+    let ir = build_ir(UNION_STORES);
+    assert!(ir.contains("@__members"), "no table of member layouts:\n{ir}");
+}
+
+#[test]
+fn test_a_store_no_member_of_a_union_list_takes_still_faults() {
+    for (name, source) in [
+        (
+            "narrower_list",
+            r#"import { print } from "std/io"
+import { toString } from "std/string"
+val dyn = (v: AnyVal, x: AnyVal): Null =>
+  if v is AnyVal[] then v[0] = x
+val n: (Int32 | Null)[] = [1]
+dyn(n, 2)
+print(toString(n))
+dyn(n, "no")
+print(toString(n))
+"#,
+        ),
+        (
+            "other_record",
+            r#"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "a": Int32 }
+type B = { "b": String }
+type C = { "a": String }
+val dyn = (v: AnyVal, x: AnyVal): Null =>
+  if v is AnyVal[] then v[0] = x
+val n: (A | B | Null)[] = [null]
+val x: A = { "a": 1 }
+dyn(n, x)
+print(toString(n))
+val y: B = { "b": "q" }
+dyn(n, y)
+print(toString(n))
+val z: C = { "a": "q" }
+dyn(n, z)
+print(toString(n))
+"#,
+        ),
+    ] {
+        let err = run_expecting_fault(source);
+        assert!(err.contains("is not of the list's element type"), "{name}: {err}");
+    }
+}
