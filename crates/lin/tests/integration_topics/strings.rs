@@ -2749,3 +2749,25 @@ if made is Error then print(made["message"]) else print("made")
 "#);
     assert_eq!(out, vec!["string overflow: combined length exceeds 4 GB"]);
 }
+
+#[test]
+fn test_indexing_short_non_ascii_strings() {
+    let output = run(r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { at, charCode, substring, indexOf, padStart } from "std/string"
+
+val show = (s: String): Null =>
+  var codes = ""
+  range(0, s.length()).for(i => codes = "${codes}${s.charCode(i)},")
+  print(codes)
+  print("${s.at(1)}|${s.at(-1)}|${s.at(9)}|${s.charCode(-2)}|${s.charCode(-10)}|${s.charCode(9)}")
+  print("${s.substring(1, 4)}|${s.substring(-3)}|${s.substring(3, 1)}|${s.indexOf("b")}|${s.indexOf("b", 4)}|${s.padStart(9, "é€")}")
+
+show("£a€b😀b")
+"#);
+    assert_eq!(
+        output,
+        vec!["163,97,8364,98,128512,98,", "a|b||128512|-1|-1", "a€b|b😀b||3|5|é€é£a€b😀b"]
+    );
+}
