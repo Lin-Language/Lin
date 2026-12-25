@@ -44,6 +44,10 @@ val optDelimInvalid = (opts: CsvOptions): Boolean =>
     val b0 = byteAt(d, 0)
     n != 1 || b0 == QUOTE || b0 == CR || b0 == LF
 
+// The delimiter byte the streaming parser is given: -1, which it refuses, for an invalid option.
+val streamDelimByte = (opts: CsvOptions): Int32 =>
+  return if optDelimInvalid(opts) then -1 else optDelimByte(opts)
+
 val optTrim = (opts: CsvOptions): Boolean =>
   opts["trim"] == true
 
@@ -371,12 +375,14 @@ import foreign "lin-runtime"
 
 // Lazily parse a byte stream into a stream of CSV rows (`String[]` per row), quote-aware so a
 // quoted field may span newlines without splitting the row. Memory is bounded; a malformed input
-// (such as an unterminated quote) surfaces as an `Error` at the terminal.
+// (an unterminated quote, or a field which is not valid UTF-8) surfaces as an `Error` at the
+// terminal, as does an invalid delimiter.
 // @param src  the source byte stream (e.g. from `readStream`).
-// @param opts  accepts `{ delimiter, trim }`; the delimiter defaults to ",".
+// @param opts  accepts `{ delimiter, trim }`; the delimiter defaults to "," and is restricted as for
+//              `parse`.
 // @returns a `Stream<String[]>` of rows.
 export val rows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<String[]> =>
-  lin_stream_csv_rows(src, optDelimByte(opts))
+  lin_stream_csv_rows(src, streamDelimByte(opts))
 
 import foreign "lin-runtime"
   val lin_stream_csv_records: (Stream, Int32) => Stream<{ String: String }>
@@ -386,7 +392,8 @@ import foreign "lin-runtime"
 
 // Lazily parse a byte stream into a stream of keyed records, using the first row as the header.
 // Each subsequent row becomes a record keyed by the header columns. The header is consumed on the
-// first pull and held for the life of the pipeline.
+// first pull and held for the life of the pipeline. A record with a field which is not valid UTF-8
+// surfaces as an `Error` at the terminal, as for `rows`.
 // @param src   the source byte stream.
 // @param opts  accepts `{ delimiter, trim, columns }`; the delimiter defaults to ",". When
 //              `columns` is provided, only those header columns are materialized per row (others
@@ -395,6 +402,6 @@ import foreign "lin-runtime"
 export val recordRows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<{ String: String }> =>
   val cols = opts["columns"]
   return if cols != null && length(cols) > 0 then
-    lin_stream_csv_records_projected(src, optDelimByte(opts), cols)
+    lin_stream_csv_records_projected(src, streamDelimByte(opts), cols)
   else
-    lin_stream_csv_records(src, optDelimByte(opts))
+    lin_stream_csv_records(src, streamDelimByte(opts))

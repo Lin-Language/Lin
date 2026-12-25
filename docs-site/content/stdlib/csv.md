@@ -101,9 +101,11 @@ val rows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<String[]>
 
 Lazily parse a byte stream into a stream of CSV rows (`String[]` per row), quote-aware so a
 quoted field may span newlines without splitting the row. Memory is bounded; a malformed input
-(such as an unterminated quote) surfaces as an `Error` at the terminal.
+(an unterminated quote, or a field which is not valid UTF-8) surfaces as an `Error` at the
+terminal, as does an invalid delimiter.
 - **`src`** — the source byte stream (e.g. from `readStream`).
-- **`opts`** — accepts `{ delimiter, trim }`; the delimiter defaults to ",".
+- **`opts`** — accepts `{ delimiter, trim }`; the delimiter defaults to "," and is restricted as for
+             `parse`.
 - **Returns** a `Stream<String[]>` of rows.
 
 #### `recordRows`
@@ -114,7 +116,8 @@ val recordRows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<{ String:
 
 Lazily parse a byte stream into a stream of keyed records, using the first row as the header.
 Each subsequent row becomes a record keyed by the header columns. The header is consumed on the
-first pull and held for the life of the pipeline.
+first pull and held for the life of the pipeline. A record with a field which is not valid UTF-8
+surfaces as an `Error` at the terminal, as for `rows`.
 - **`src`** — the source byte stream.
 - **`opts`** — accepts `{ delimiter, trim, columns }`; the delimiter defaults to ",". When
              `columns` is provided, only those header columns are materialized per row (others

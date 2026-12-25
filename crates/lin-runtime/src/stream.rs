@@ -855,6 +855,29 @@ impl LinesSource {
         ))
     }
 }
+const NOT_UTF8: &str = "stream did not contain valid UTF-8";
+
+/// A line as a `String`, or a failure to read it: bytes which are not UTF-8 are not replaced, as
+/// `readFile` does not replace them.
+unsafe fn line_outcome(bytes: &[u8]) -> TaggedOutcome {
+    use crate::tagged::{alloc_tagged, TAG_STR};
+    match utf8_text(bytes) {
+        Some(text) => TaggedOutcome::Item(alloc_tagged(TAG_STR, crate::fs::make_string(text) as u64)),
+        None => TaggedOutcome::Err(NOT_UTF8.to_string()),
+    }
+}
+
+/// `bytes` as text, if they are UTF-8.
+fn utf8_text(bytes: &[u8]) -> Option<&str> {
+    // Both UTF-8 checks walk short text a byte at a time; the ASCII one reads it a word at a time.
+    if bytes.is_ascii() {
+        // SAFETY: ASCII is UTF-8.
+        Some(unsafe { std::str::from_utf8_unchecked(bytes) })
+    } else {
+        std::str::from_utf8(bytes).ok()
+    }
+}
+
 impl StreamSource for LinesSource {
     unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
         self.up.reads_file(file)
@@ -877,9 +900,9 @@ impl StreamSource for LinesSource {
                 if len > self.max_line_bytes {
                     return self.too_long();
                 }
-                let line = string_to_tagged(&self.buf.as_slice()[..len]);
+                let line = line_outcome(&self.buf.as_slice()[..len]);
                 self.buf.consume(taken);
-                return TaggedOutcome::Item(line);
+                return line;
             }
             if self.upstream_done {
                 // Flush a final unterminated line, if any.
@@ -889,10 +912,10 @@ impl StreamSource for LinesSource {
                 if self.buf.len() > self.max_line_bytes {
                     return self.too_long();
                 }
-                let line = string_to_tagged(self.buf.as_slice());
+                let line = line_outcome(self.buf.as_slice());
                 self.buf.clear();
                 self.scanned = 0;
-                return TaggedOutcome::Item(line);
+                return line;
             }
             // What is buffered is the start of one line, ending perhaps in a `\r` held back.
             if self.buf.len() - usize::from(self.buf.as_slice().ends_with(b"\r")) > self.max_line_bytes {
@@ -2019,26 +2042,14 @@ fn fits_in_string(held: usize, more: usize) -> bool {
     held.checked_add(more).and_then(crate::string::string_len).is_some()
 }
 
-/// [`string_to_tagged`], with an `Error` for text too long: replacing bytes which are not UTF-8
-/// lengthens it.
+/// The whole of a stream's bytes as a `String`, or an `Error` if they cannot be one.
 unsafe fn text_to_tagged(bytes: &[u8]) -> *mut u8 {
-    let text = String::from_utf8_lossy(bytes);
-    match fits_in_string(text.len(), 0) {
-        true => string_to_tagged(text.as_bytes()),
-        false => crate::fs::make_error_tagged(TEXT_TOO_LONG),
-    }
-}
-
-/// Box a byte slice as a `String` tagged value (lossy UTF-8). Lines/text are UTF-8 strings.
-unsafe fn string_to_tagged(bytes: &[u8]) -> *mut u8 {
     use crate::tagged::{alloc_tagged, TAG_STR};
-    // Both UTF-8 checks walk short text a byte at a time; the ASCII one reads it a word at a time.
-    let lin = if bytes.is_ascii() {
-        crate::fs::make_string(std::str::from_utf8_unchecked(bytes))
-    } else {
-        crate::fs::make_string(&String::from_utf8_lossy(bytes))
-    };
-    alloc_tagged(TAG_STR, lin as u64)
+    match utf8_text(bytes) {
+        None => crate::fs::make_error_tagged(NOT_UTF8),
+        Some(text) if !fits_in_string(text.len(), 0) => crate::fs::make_error_tagged(TEXT_TOO_LONG),
+        Some(text) => alloc_tagged(TAG_STR, crate::fs::make_string(text) as u64),
+    }
 }
 
 // -------------------------------------------------------------------------
@@ -3876,6 +3887,12 @@ struct CsvAssembler {
     skip_next_lf: bool,
     /// Field bytes of the in-flight record, for the cap check.
     buffered: usize,
+    /// The first bytes of a character which the input so far stops part way through, held back
+    /// from `buf`.
+    held: Vec<u8>,
+    /// True once the input is known not to be UTF-8. What came before the first bad byte is in
+    /// `buf`, and nothing after it.
+    not_text: bool,
 }
 
 /// The high bit of each byte of `word` that is a delimiter, quote, CR or LF. `delim` is the
@@ -3981,6 +3998,28 @@ impl CsvAssembler {
             record_started: false,
             skip_next_lf: false,
             buffered: 0,
+            held: Vec::new(),
+            not_text: false,
+        }
+    }
+
+    /// Append a chunk of input to `buf`, as far as it is UTF-8. A field is cut from the input at
+    /// ASCII bytes only, so every field of a record in `buf` can be a `String`.
+    fn append_text(&mut self, item: *mut u8) {
+        let kept = self.buf.len();
+        self.buf.append(&mut self.held);
+        unsafe { append_u8_array_to(&mut self.buf, item) };
+        let new = &self.buf[kept..];
+        if new.is_ascii() {
+            return;
+        }
+        if let Err(error) = std::str::from_utf8(new) {
+            let end = kept + error.valid_up_to();
+            match error.error_len() {
+                None => self.held.extend_from_slice(&self.buf[end..]),
+                Some(_) => self.not_text = true,
+            }
+            self.buf.truncate(end);
         }
     }
 
@@ -4248,15 +4287,48 @@ struct CsvRowsSource {
     upstream_done: bool,
     /// True once the final EOF flush has run.
     flushed: bool,
+    /// The delimiter was refused, and the `Error` saying so has not been handed out yet.
+    refused: bool,
+}
+
+/// `delim` as the byte to split at, if it can be one: a field cut at a byte which is not ASCII could
+/// end part way through a character.
+fn csv_delimiter(delim: i32) -> Option<u8> {
+    u8::try_from(delim).ok().filter(|byte| byte.is_ascii() && !matches!(byte, b'"' | b'\r' | b'\n'))
 }
 
 impl CsvRowsSource {
+    unsafe fn over(s: *const u8, delim: i32) -> CsvRowsSource {
+        let delimiter = csv_delimiter(delim);
+        CsvRowsSource {
+            up: own_upstream(s),
+            asm: CsvAssembler::new(delimiter.unwrap_or(b',')),
+            upstream_done: false,
+            flushed: false,
+            refused: delimiter.is_none(),
+        }
+    }
+
     /// Pull one record from the assembler, threading EOF/Err. The record stays readable until the
     /// next call.
     unsafe fn next_raw(&mut self) -> RawRecord {
+        if std::mem::take(&mut self.refused) {
+            self.upstream_done = true;
+            self.flushed = true;
+            return RawRecord::Err(
+                "csv: delimiter must be a single character that is not '\"', CR, or LF".to_string(),
+            );
+        }
         loop {
             if let Some(rec) = self.asm.next_record() {
                 return RawRecord::Item(rec);
+            }
+            if self.asm.not_text || (self.upstream_done && !self.asm.held.is_empty()) {
+                self.asm.not_text = false;
+                self.asm.held.clear();
+                self.upstream_done = true;
+                self.flushed = true;
+                return RawRecord::Err(NOT_UTF8.to_string());
             }
             if self.upstream_done {
                 if self.flushed {
@@ -4280,7 +4352,7 @@ impl CsvRowsSource {
                 TaggedOutcome::Err(m) => return RawRecord::Err(m),
                 TaggedOutcome::Item(item) => {
                     self.asm.compact();
-                    append_u8_array_to(&mut self.asm.buf, item);
+                    self.asm.append_text(item);
                     crate::tagged::lin_tagged_release(item);
                     if let Err(m) = self.asm.scan() {
                         return RawRecord::Err(m);
@@ -4624,25 +4696,13 @@ impl StreamSource for CsvRecordsSource {
 /// `rows(s, delim)` → a `Stream<String[]>` of parsed CSV rows over the byte stream `s`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_stream_csv_rows(s: *const u8, delim: i32) -> *mut u8 {
-    let up = own_upstream(s);
-    StreamBox::new_boxed(Box::new(CsvRowsSource {
-        up,
-        asm: CsvAssembler::new(delim as u8),
-        upstream_done: false,
-        flushed: false,
-    }))
+    StreamBox::new_boxed(Box::new(CsvRowsSource::over(s, delim)))
 }
 
 /// `recordRows(s, delim)` → a `Stream<{ String: String }>` keyed by the first (header) record.
 #[no_mangle]
 pub unsafe extern "C" fn lin_stream_csv_records(s: *const u8, delim: i32) -> *mut u8 {
-    let up = own_upstream(s);
-    let inner = CsvRowsSource {
-        up,
-        asm: CsvAssembler::new(delim as u8),
-        upstream_done: false,
-        flushed: false,
-    };
+    let inner = CsvRowsSource::over(s, delim);
     StreamBox::new_boxed(Box::new(CsvRecordsSource {
         inner,
         has_header: false,
@@ -4698,13 +4758,7 @@ pub unsafe extern "C-unwind" fn lin_stream_csv_records_projected(
             }
         }
     };
-    let up = own_upstream(s);
-    let inner = CsvRowsSource {
-        up,
-        asm: CsvAssembler::new(delim as u8),
-        upstream_done: false,
-        flushed: false,
-    };
+    let inner = CsvRowsSource::over(s, delim);
     StreamBox::new_boxed(Box::new(CsvRecordsSource {
         inner,
         has_header: false,
