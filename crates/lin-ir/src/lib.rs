@@ -1,6 +1,7 @@
 pub mod split_fields;
 pub mod anon_safety;
 pub mod container_safety;
+pub mod append_borrow;
 pub mod elem_scratch;
 pub mod stdlib_effects;
 pub mod array_form;

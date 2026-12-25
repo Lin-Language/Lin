@@ -420,6 +420,7 @@ dominate the function's exits (a loop or branch body) is never freed by its crea
 | **A list element is borrowed across calls that write nothing.** An element of a union list held on the stack takes no reference while it is handed to a function the module's write analysis shows cannot change the heap | `elem_scratch::borrowed_elem_temps`, `Writes::call_leaves_heap` | | a loop testing each element of a union list with a function: instructions 263M to 118M; the transfer-pattern planner's queries −3% |
 | **An `AnyVal` read makes no box.** `v[key]` and `v[i]` on an `AnyVal`, when the result is only tested, compared, indexed again, passed on or converted, is held on the stack as a list element is, with a reference of its own; where the function writes nothing while it holds it, with none. A value that is returned, stored or joined with another still gets its box | `elem_scratch`, codegen `any_key_into_stack`, runtime `elem_read.rs` | | a schema validator over parsed JSON: instructions 8.76G to 6.36G (−27%) |
 | **A record read out of a list takes no reference** while it is only read and handed to functions, and nothing is written from the read to its last use (the same test as for a union list element). A record the read has to build (inline storage) is still released | `elem_scratch::borrowed_record_reads` | | a binary heap of records: instructions 2.89G to 2.44G (−15%); the analytics benchmark −3% |
+| **An element kept on only some paths is borrowed.** The read takes no reference and the keep site does. Besides what writes no heap, the borrow lasts past a scalar variable write, a store or push into a container the function allocated that is not, and does not hold, the list (`out.push(x)`), and a local variable write when a parameter, module `val` or allocation holds the list. In a program that spawns threads this also needs that no instruction overwrites or removes a list element (`immut::Facts::elements_kept`); otherwise the retain stays. `lengthBytes`, `byteAt` and `at` on a string are known to write nothing, and `lengthBytes` is an inline load | `append_borrow`, `elem_scratch`, `rc_insert` | | 8 threads keeping 1% of a shared record list: 0.31 s to 0.02 s (Go 0.034 s) |
 | **Two list elements change places in their slots.** `val t = a[i]; a[i] = a[j]; a[j] = t` (and the form with a second temporary), where nothing else uses the temporaries, checks both indices and exchanges the two slots: no element is read, boxed, copied or counted, whatever the list holds | `lin-ir/src/lower/swap.rs`, runtime `lin_list_swap` | | a heap of records (`scheduler`) 2.44G to 1.78G instructions |
 | **Record elements read in place.** An `Index` of a packed record array whose result is only read for its fields becomes one `SealedArrayFieldGet` per field, before ownership insertion: the element takes no reference (an inline element is not copied out), and each field is a view of the array, retained only across something that may change it (a called closure field keeps its own retain) | `lin-ir/src/elem_field_fuse.rs` | | closures 634 → 597 ms |
 | **Union list elements read into the stack.** An `Index` of a list of a union type whose box is only tested, unboxed, passed to a call or cloned, and released on every path, is read as two words, held in an entry-block `TaggedVal` with its own reference, so no box is allocated and a write to the list in between does not matter; a value that is kept is cloned as before. A record element of a union list (`(R \| Null)[]`) is read the same way | `lin-ir/src/elem_scratch.rs`, `lin_array_get_value` | | instructions per element: `(R \| String)[]` 216 → 119, `(Int32 \| String)[]` 183 → 87, `(Float64 \| Null)[]` 221 → 128, `(R \| Null)[]` 420 → 328, `map`/`some`/`reduce` over `(R \| String)[]` ~205 → ~110 |
@@ -1067,7 +1068,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Union-narrow project-once; immortality-gated element drop walk | Flat | The copy itself was the cost, not its release walk. |
 | Frozen value-layout for RAPTOR (`Frozen<T>` type) | +12% | |
 | Service/route split of the RAPTOR timetable | Net loss | |
-| Lazy materialise-at-escape of array elements | Unsound in practice (use-after-free) | Needs records stored inline, not a borrow-across-escape pass. |
+| Lazy materialise-at-escape of array elements | Unsound in practice (use-after-free) | Needs records stored inline, not a borrow-across-escape pass. A `frozen` list of records still builds a record on every visit for the same reason (a shared-list scan: 0.16 s, against 0.02 s for the plain list). |
 | Thread-local string pool | Broke a use-after-free test | The pool mutex is real churn, but a per-thread pool is unsound for strings that cross threads. |
 | One map lookup for get-or-create (`if m[k] == null then ...` then `(m[k] ?? []).push(x)`) | Ceiling 23% of that line; typed-IR rewrites were 2x slower | Keeping the first read in a binding boxes it, which costs more than the second lookup. Needs a borrowed read forwarded through the `if` in the IR. Re-measured with the direct form `if m[k] == null then m[k] = []` then `m[k].push(x)` (#1169): two lookups when present, three when absent; the second is about 65 of the 190 instructions of a hit in a loop that does nothing else (1,000 keys, `String` or `Int32`). |
 | One string test for `while i < s.length()` loops, and for reads at `i - 1` or `i + 1` in a `range` loop | Not built | No program has them in a hot loop: of 531 `.lin` files none reads a string by index in a `while` loop or at `i + 1`, and two exercise solutions read at `i - 1`. The `while` form also needs the bounds proof extended to string lengths and keeps the ASCII test inside the loop. |
@@ -1356,6 +1357,26 @@ Three runtime changes came out of profiling these. Instructions, read and write:
 | nested rw | 889M | 854M | 854M | 809M |
 | numbers rw | 727M | 628M | 627M | 539M |
 | strings rw | 400M | 376M | 376M | 344M |
+
+### Everyday programs, set 8: Lin, Go and Node, 2026-12-25
+
+Master `c91e58744` (batch 36 with the JSON changes), same machine, load 15 to 19, wall time of the whole process, median of 7; outputs identical.
+
+| Program | Lin | Go | Node |
+|---|--:|--:|--:|
+| dates: parse, format, group | 139 ms, 54 MB | 223 ms, 72 MB | 1364 ms |
+| group by, then two-key sort | 124 ms, 20 MB | 359 ms, 41 MB | 330 ms |
+| set union, intersection, difference | 162 ms, 8 MB | 362 ms, 8 MB | 89 ms |
+| `Float32`, `Int64` and `UInt64` loops | 230 ms, 12 MB | 254 ms, 5 MB | |
+| record spread updates in `reduce` | 235 ms, 6 MB | 326 ms, 3 MB | 604 ms |
+| optional chains (`T \| Null`) | 169 ms, 18 MB | 42 ms, 8 MB | 124 ms |
+| pad, replace, trim, case | 127 ms, 20 MB | 209 ms, 30 MB | 518 ms |
+| tagged-union simulation | 86 ms, 18 MB | 89 ms, 8 MB | 299 ms |
+| nested maps | 171 ms, 6 MB | 163 ms, 5 MB | 217 ms |
+| 8 threads over a shared list | 341 ms, 28 MB | 34 ms, 14 MB | |
+| generic functions over records | 100 ms, 20 MB | 255 ms, 14 MB | 589 ms |
+| tokenise by character code | 153 ms, 194 MB | 239 ms, 166 MB | 841 ms |
+
 
 ### All seven languages, 2026-12-23
 
