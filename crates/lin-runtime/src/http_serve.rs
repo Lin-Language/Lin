@@ -559,6 +559,7 @@ mod tests {
         let mut unread = Client::to(address);
         unread.send("GET /big HTTP/1.1\r\n\r\n");
         let _silent = Client::to(address);
+        unread.0.peek(&mut [0]).unwrap();
         let begun = Instant::now();
         Client::to(address).send("GET /b HTTP/1.1\r\n\r\n").expect(&ok("GET /b []"));
         assert!(begun.elapsed() < Duration::from_millis(300));
