@@ -481,6 +481,18 @@ fn compat_inner(
             if *vo || *to {
                 return true;
             }
+            // A function whose parameters have no written type is, against each function type it is used
+            // as, the function of that type's parameters: `(x) => x` returns what it is given.
+            let instantiated = instantiate_params(vp, tp).map(|subs| {
+                let params: Vec<Type> = vp.iter().map(|p| crate::zonk::zonk_type(p, &subs)).collect();
+                // A function type with a `Null` result discards whatever is returned.
+                let ret = if matches!(**tr, Type::Null) { (**vr).clone() } else { crate::zonk::zonk_type(vr, &subs) };
+                (params, ret)
+            });
+            let (vp, vr) = match &instantiated {
+                Some((params, ret)) => (params, ret),
+                None => (vp, &**vr),
+            };
             // Dynamic (AnyVal / generic-variable) signatures: a function whose params and return
             // are all type variables is compatible with any function type of the SAME arity (the
             // variables unify with whatever concrete types the other side has; `AnyVal` is the
@@ -1253,6 +1265,16 @@ fn explain_walk(
         }
     }
 
+    if let (Type::Function { params: vp, ret: vr, .. }, Type::Function { params: tp, ret: tr, .. }) = (value, target) {
+        if let Some(subs) = instantiate_params(vp, tp) {
+            let returns = crate::zonk::zonk_type(vr, &subs);
+            if !matches!(**tr, Type::Null) && !is_compatible_env(&returns, tr, env, lenient_json, &mut 0) {
+                out.push(format!("given those parameters the function returns `{returns}`, not `{tr}`"));
+                return;
+            }
+        }
+    }
+
     match (value, target) {
         // Value is a union: find the first variant that is NOT compatible with the target.
         (Type::Union(vs), target) => {
@@ -1884,6 +1906,44 @@ impl ParamRegistries {
 /// Re-register the widened parameters a cached module recorded (`TypedModule.any_widened`).
 pub fn restore_widened_params(ids: &[u32]) {
     ANY_WIDENED.with(|w| w.borrow_mut().extend(ids.iter().copied()));
+}
+
+thread_local! {
+    static INSTANTIATED: std::cell::RefCell<std::collections::BTreeSet<u32>> = const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// The type variables `instantiate_params` has bound since the last call.
+pub(crate) fn take_instantiated_params() -> std::collections::BTreeSet<u32> {
+    INSTANTIATED.with(|i| std::mem::take(&mut *i.borrow_mut()))
+}
+
+/// What each type variable in a function value's parameters stands for when the value is used with the
+/// parameters `target`. A type parameter of the enclosing function, and `AnyVal`, stand for
+/// themselves; a parameter type that is still open says nothing.
+fn instantiate_params(value: &[Type], target: &[Type]) -> Option<std::collections::HashMap<u32, Type>> {
+    fn bind(value: &Type, target: &Type, out: &mut std::collections::HashMap<u32, Type>) {
+        match (value, target) {
+            (Type::TypeVar(id), _) if *id != u32::MAX && !is_rigid_type_param(*id) => {
+                out.entry(*id).or_insert_with(|| target.clone());
+            }
+            (Type::Array(v), Type::Array(t))
+            | (Type::Iterator(v), Type::Iterator(t))
+            | (Type::Map { value: v, .. }, Type::Map { value: t, .. }) => bind(v, t, out),
+            (Type::FixedArray(v), Type::FixedArray(t)) => v.iter().zip(t).for_each(|(v, t)| bind(v, t, out)),
+            (Type::Object { fields: v, .. }, Type::Object { fields: t, .. }) => {
+                v.iter().for_each(|(k, v)| if let Some(t) = t.get(k) { bind(v, t, out) })
+            }
+            (Type::Function { params: v, ret: vr, .. }, Type::Function { params: t, ret: tr, .. }) => {
+                v.iter().zip(t).for_each(|(v, t)| bind(v, t, out));
+                bind(vr, tr, out);
+            }
+            _ => {}
+        }
+    }
+    let mut out = std::collections::HashMap::new();
+    value.iter().zip(target).filter(|(_, t)| !t.contains_generic_var()).for_each(|(v, t)| bind(v, t, &mut out));
+    INSTANTIATED.with(|i| i.borrow_mut().extend(out.keys().copied()));
+    (!out.is_empty()).then_some(out)
 }
 
 /// True when `ty` is, or structurally contains, a function type (through records, arrays, maps,

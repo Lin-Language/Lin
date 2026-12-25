@@ -1586,6 +1586,14 @@ impl Checker {
                                 }
                             }
                         } else if matches!(arg, Expr::If { .. } | Expr::Match { .. } | Expr::Block(..))
+                            && !super::expr::type_mentions_generic_tv(&substituted_param)
+                            && super::expr::lambda_for_function(&substituted_param, arg)
+                        {
+                            // A function literal chosen by the argument takes its parameters' types
+                            // from the parameter, as one written there does. Joined first, a branch
+                            // that returns what it is given would take its sibling's result type.
+                            self.check_expr(arg, &substituted_param)?
+                        } else if matches!(arg, Expr::If { .. } | Expr::Match { .. } | Expr::Block(..))
                             && !substituted_param.contains_type_var()
                         {
                             // ADR-009: an `if` / `match` / block argument whose branch is a literal
@@ -2302,6 +2310,7 @@ impl Checker {
                     }
                 }
                 self.solve_passed_functions(args, &mut typed_args, &concrete_params);
+                self.check_passed_open_functions(args, &typed_args, params, &subs)?;
                 // Literals accepted only because they are fresh, to be rebuilt at the parameter's type.
                 let mut proven_args = Vec::new();
                 let mut narrow_literals: Vec<(usize, Type)> = Vec::new();

@@ -7215,3 +7215,58 @@ fn test_many_recursive_record_unions_check_in_bounded_time() {
     };
     assert!(status.success());
 }
+
+// #1398: a parameter with no written type takes the type the function is used at, result included.
+#[test]
+fn test_function_without_parameter_types_is_refused_where_its_result_does_not_fit() {
+    let id = "val id = (x) => x\n";
+    let run_s = "val run = (g: (Int32) => String): String => g(3)\n";
+    for body in [
+        "val s: (Int32) => String = id\n",
+        "val h: { \"f\": (Int32) => String } = { \"f\": id }\n",
+        "val fs: ((Int32) => String)[] = [id]\n",
+        "val s: (Int32) => { \"a\": String } = (x) => return { \"a\": x }\nval w = (x) => { \"a\": x }\nval t: (Int32) => { \"a\": String } = w\n",
+        "val wrap = (x) => [x]\nval s: (Int32) => String[] = wrap\n",
+        "val gid = <T>(x: T): T => x\nval s: (Int32) => String = gid\n",
+        "val mk = (): (Int32) => (Int32) => String => (a) => return (x) => x\n",
+        "val a = run(if true then ((x) => x) else ((x) => \"a\"))\n",
+        "val a = run(id)\n",
+        "val both = <T>(g: (T) => String, v: T): String => g(v)\nval a = both(id, 3)\n",
+        "val both = <T>(v: T, g: (T) => String): String => g(v)\nval a = both(3, id)\n",
+        "val both = <T>(g: (T) => Int32, v: T): Int32 => g(v)\nval a = both(id, \"q\")\n",
+        // Accepted before a later use gives the parameter another type.
+        "val s: (Int32) => Int32 = id\nval a = id(\"abc\")\n",
+        "val s: (Int32 | String) => Int32 | String = id\nval a = id(3)\n",
+    ] {
+        let src = format!("{id}{run_s}{body}");
+        let (ok, msg) = check_source(&src);
+        assert!(!ok && (msg.contains("Expected type") || msg.contains("expected") || msg.contains("declared return type")), "{src}{msg}");
+    }
+}
+
+#[test]
+fn test_function_without_parameter_types_is_used_at_several_types() {
+    assert_union_case(
+        r##"import { print } from "std/io"
+val id = (x) => x
+val one = (x) => "a"
+val other = (x) => x
+val gid = <T>(x: T): T => x
+val num: (Int32) => Int32 = id
+val text: (String) => String = id
+val any: (Int32) => AnyVal = id
+val h: { "f": (Int32) => Int32, "g": (String) => String } = { "f": id, "g": id }
+val ns: (Int32) => String = one
+val gn: (Int32) => Int32 = gid
+val gs: (String) => String = gid
+val run = (g: (Int32) => Int32): Int32 => g(3)
+val both = <T, U>(g: (T) => U, v: T): U => g(v)
+val same = <T>(g: (T) => T, v: T): T => g(v)
+val mk = (): (Int32) => (Int32) => Int32 => (a) => return (x) => x
+print("${num(1)} ${text("t")} ${any(2)} ${h["f"](3)} ${h["g"]("z")} ${ns(0)} ${gn(4)} ${gs("s")}")
+print("${run(other)} ${run(if true then ((x) => x) else ((x) => 2))} ${mk()(1)(5)}")
+print("${both(id, 6)} ${both(id, "b")} ${same(id, 7)}")
+"##,
+        &["1 t 2 3 z a 4 s", "3 3 5", "6 b 7"],
+    );
+}
