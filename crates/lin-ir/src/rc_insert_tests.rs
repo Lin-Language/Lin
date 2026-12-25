@@ -24,6 +24,7 @@ fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Ty
         params,
         is_closure: false,
         ret_ty: ret,
+        boxed_return: false,
         param_conventions: Vec::new(),
         ret_convention: Convention::Own,
         blocks,

@@ -1991,6 +1991,7 @@ impl FuncBuilder {
             params: self.params,
             is_closure: self.is_closure,
             ret_ty: self.ret_ty,
+            boxed_return: false,
             // Conventions are inferred by a dedicated pass (`infer_conventions`) AFTER the whole
             // module is lowered (it needs the finished blocks + liveness). Default to the
             // conservative `Own` everywhere here — byte-for-byte today's behaviour.

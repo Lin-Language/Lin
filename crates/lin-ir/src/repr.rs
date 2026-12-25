@@ -130,8 +130,9 @@ pub enum Repr {
     /// boxed `TaggedVal*`. Only assigned by [`mark_flat_nullable`], which proves every definition
     /// can produce the aggregate and every use can consume it.
     FlatNullable { scalar: Type },
-    /// A `Scalar | Object` temp held as the `{ i8 tag, i64 payload }` pair (see `flat_box`).
-    FlatBox { scalar: Type },
+    /// A union temp held as the `{ i8 tag, i64 payload }` pair (see `flat_box`); `scalar` is the scalar member
+    /// of a `Scalar | Object`, `None` for a union of heap types.
+    FlatBox { scalar: Option<Type> },
     /// An immutable all-scalar record (`Layout::PackedStruct`) or sum (`Layout::SumNode`) held by value
     /// (see `copy`): the temp names storage private to the function that holds the object's bytes. It
     /// has no reference count and no identity; reads go through the same offsets as the packed form.
@@ -1909,6 +1910,7 @@ mod tests {
             params,
             is_closure: false,
             ret_ty: Type::Null,
+            boxed_return: false,
             param_conventions: Vec::new(),
             ret_convention: Convention::Own,
             blocks: vec![BasicBlock {

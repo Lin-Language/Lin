@@ -542,6 +542,7 @@ mod tests {
             params,
             is_closure: false,
             ret_ty: ret,
+            boxed_return: false,
             param_conventions: Vec::new(),
             ret_convention: Convention::Own,
             blocks: vec![BasicBlock { id: BlockId(0), label: None, instructions: instrs, terminator: term, span: None, instr_spans: vec![None; len] }],

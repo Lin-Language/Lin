@@ -257,6 +257,8 @@ pub struct Codegen<'ctx> {
     exclusive_shells: std::collections::HashSet<lin_ir::ir::Temp>,
     /// Set while emitting the `Index` of a candidate, taken by the union element read.
     scratch_request: bool,
+    /// The symbols of the functions that return a union of heap types as a box (`LinFunction::boxed_return`).
+    pub boxed_returns: std::collections::HashSet<String>,
     /// The candidates that need no reference of their own (`borrowed_elem_temps`).
     scratch_borrowed: std::collections::HashSet<lin_ir::ir::Temp>,
     /// The current function's element reads asked only for their tag (`tag_only_elem_temps`).
@@ -477,6 +479,7 @@ impl<'ctx> Codegen<'ctx> {
             scratch_temps: Default::default(),
             exclusive_shells: Default::default(),
             scratch_request: false,
+            boxed_returns: Default::default(),
             scratch_borrowed: Default::default(),
             tag_only_reads: Default::default(),
             tag_only_request: false,
@@ -874,7 +877,6 @@ impl<'ctx> Codegen<'ctx> {
         lin_ir::repr::run(&mut ir_module);
         // representation before ownership: the flat `Scalar | Null` temps are fixed here (see the main module)
         lin_ir::repr::mark_flat_nullable(&mut ir_module);
-        lin_ir::flat_box::mark_flat_box(&mut ir_module);
         ir_module
     }
 
@@ -1650,7 +1652,7 @@ impl<'ctx> Codegen<'ctx> {
                     }
                     f
                 }
-            } else if Self::flat_box_scalar_type(ret_ty).is_some() {
+            } else if Self::returns_pair(ret_ty) && !func.boxed_return {
                 let fn_ty = self.fb_struct_type().fn_type(&param_types, false);
                 if let Some(existing) = self.module.get_function(&name) { existing }
                 else {
@@ -2567,7 +2569,7 @@ impl<'ctx> Codegen<'ctx> {
                             if slice_byte_map.contains_key(val) { continue; }
                             if let Some(&v) = temp_map.get(val) {
                                 if let (lin_ir::repr::Repr::FlatBox { scalar }, true) = (func.repr_of(*val), v.is_struct_value()) {
-                                    self.fb_retain(v.into_struct_value(), &scalar);
+                                    self.fb_retain(v.into_struct_value(), scalar.as_ref());
                                     continue;
                                 }
                                 // VA.1 CPR: a flat-union struct `{ i1, i64 }` has no heap allocation — no-op.
@@ -2631,17 +2633,17 @@ impl<'ctx> Codegen<'ctx> {
                                 if let lin_ir::repr::Repr::FlatBox { scalar } = func.repr_of(*dst) {
                                     let pair = if v.is_struct_value() {
                                         let p = v.into_struct_value();
-                                        self.fb_retain(p, &scalar);
+                                        self.fb_retain(p, scalar.as_ref());
                                         p
                                     } else {
-                                        self.fb_from_box_clone(v.into_pointer_value(), &scalar)
+                                        self.fb_from_box_clone(v.into_pointer_value(), scalar.as_ref())
                                     };
                                     temp_map.insert(*dst, pair.into());
                                     continue;
                                 }
                                 if let (lin_ir::repr::Repr::FlatBox { scalar }, true) = (func.repr_of(*src), v.is_struct_value()) {
                                     let p = v.into_struct_value();
-                                    self.fb_retain(p, &scalar);
+                                    self.fb_retain(p, scalar.as_ref());
                                     temp_map.insert(*dst, self.fb_to_box(p).into());
                                     continue;
                                 }
@@ -3191,7 +3193,10 @@ impl<'ctx> Codegen<'ctx> {
                                             // which return a union as a boxed `ptr`.
                                             let fn_ty = if matches!(ret_ty, Type::Null | Type::Never) {
                                                 void_ty.fn_type(&param_types, false)
-                                            } else if Self::flat_box_scalar_type(ret_ty).is_some() && lin_ir::repr::has_pair_abi(name) {
+                                            } else if Self::returns_pair(ret_ty)
+                                                && lin_ir::repr::has_pair_abi(name)
+                                                && !self.boxed_returns.contains(name)
+                                            {
                                                 self.fb_struct_type().fn_type(&param_types, false)
                                             } else if Self::flat_union_scalar_type(ret_ty).is_some()
                                                 && lin_ir::repr::has_pair_abi(name)
@@ -3405,10 +3410,10 @@ impl<'ctx> Codegen<'ctx> {
                             }
                             let result = match func.repr_of(*dst) {
                                 lin_ir::repr::Repr::FlatBox { scalar } if result.is_pointer_value() => {
-                                    self.fb_from_box_consume(result.into_pointer_value(), Some(&scalar)).into()
+                                    self.fb_from_box_consume(result.into_pointer_value(), scalar.as_ref()).into()
                                 }
                                 lin_ir::repr::Repr::FlatBox { .. } => result,
-                                _ if result.is_struct_value() && Self::flat_box_scalar_type(ret_ty).is_some() => {
+                                _ if result.is_struct_value() && Self::returns_pair(ret_ty) => {
                                     self.fb_to_box(result.into_struct_value()).into()
                                 }
                                 lin_ir::repr::Repr::FlatNullable { scalar } if result.is_pointer_value() => {
@@ -5075,14 +5080,18 @@ impl<'ctx> Codegen<'ctx> {
                                         sv
                                     } else if lin_ir::flat_box::record_enters_pair_directly(func, *src, from_ty, to_ty) {
                                         self.fb_from_record(sv.into_pointer_value()).into()
+                                    } else if lin_ir::flat_box::record_enters_pair_as_map(func, *src, from_ty, to_ty) {
+                                        self.fb_from_record_as_map(from_ty, sv.into_pointer_value()).into()
+                                    } else if lin_ir::flat_box::heap_enters_pair_directly(from_ty, to_ty) {
+                                        self.fb_from_heap(from_ty, sv).into()
                                     } else {
-                                        self.fb_from_scalar(sv, &scalar).into()
+                                        self.fb_from_scalar(sv, &scalar.expect("only a scalar enters a pair by value")).into()
                                     };
                                     temp_map.insert(*dst, out);
                                     continue;
                                 }
                                 if let (lin_ir::repr::Repr::FlatBox { scalar }, true) = (func.repr_of(*src), sv.is_struct_value()) {
-                                    if *to_ty == scalar {
+                                    if let Some(scalar) = scalar.filter(|s| s == to_ty) {
                                         let r = self.fb_scalar_value(sv.into_struct_value(), &scalar);
                                         temp_map.insert(*dst, r);
                                         continue;
@@ -5353,7 +5362,7 @@ impl<'ctx> Codegen<'ctx> {
                                     self.build_ptr_to_flat_union(v.into_pointer_value(), &scalar_ty, llvm_fn)
                                 } else { v }
                             } else { v };
-                            let return_val = if Self::flat_box_scalar_type(&func.ret_ty).is_some() && return_val.is_pointer_value() {
+                            let return_val = if Self::returns_pair(&func.ret_ty) && !func.boxed_return && return_val.is_pointer_value() {
                                 self.fb_from_box_consume(return_val.into_pointer_value(), Self::flat_box_scalar_type(&func.ret_ty).as_ref()).into()
                             } else {
                                 return_val

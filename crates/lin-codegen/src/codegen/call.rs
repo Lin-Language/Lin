@@ -1138,8 +1138,13 @@ impl<'ctx> Codegen<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let mut body_tys: Vec<BasicMetadataTypeEnum<'ctx>> = if has_env { vec![ptr_ty.into()] } else { vec![] };
         body_tys.extend(params.iter().map(|t| self.llvm_param_type(t)));
+        let body_returns_pair = !body_returns_boxed
+            && lin_ir::flat_box::is_heap_union(ret)
+            && body_fn.get_type().get_return_type() == Some(self.fb_struct_type().into());
         let body_ty = if body_returns_boxed {
             ptr_ty.fn_type(&body_tys, false)
+        } else if body_returns_pair {
+            self.fb_struct_type().fn_type(&body_tys, false)
         } else if Self::closure_sig_void(ret) {
             self.context.void_type().fn_type(&body_tys, false)
         } else {
@@ -1148,7 +1153,7 @@ impl<'ctx> Codegen<'ctx> {
         if body_fn.get_type() != body_ty {
             return None;
         }
-        if has_env && !body_returns_boxed {
+        if has_env && !body_returns_boxed && !body_returns_pair {
             return Some((id, body_fn.as_global_value().as_pointer_value()));
         }
         let prefix = if body_returns_boxed { "__cls_typedu_" } else { "__cls_typed_" };
@@ -1179,6 +1184,10 @@ impl<'ctx> Codegen<'ctx> {
                 let out = self.unbox_tagged_val_to_type(rv, ret);
                 self.free_indirect_ret_shell(rv, ret);
                 self.builder.r#return(Some(&out));
+            }
+            Some(rv) if body_returns_pair => {
+                let boxed = self.fb_to_box(rv.into_struct_value());
+                self.builder.r#return(Some(&boxed));
             }
             Some(rv) => {
                 self.builder.r#return(Some(&rv));

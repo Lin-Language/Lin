@@ -551,6 +551,7 @@ mod tests {
             params: vec![(M, counts()), (K, Type::Str), (OTHER, counts())],
             is_closure: false,
             ret_ty: Type::Null,
+            boxed_return: false,
             param_conventions: Vec::new(),
             ret_convention: Convention::Own,
             blocks: blocks
