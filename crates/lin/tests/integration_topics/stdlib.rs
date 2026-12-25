@@ -5272,3 +5272,156 @@ if records is Error then print(records["message"]) else show(renderWith(page, re
         assert_eq!(sanitised, out);
     }
 }
+
+/// Every way of reading a number gives the double nearest to its text.
+#[test]
+fn test_json_numbers_are_read_as_the_nearest_double() {
+    let dir = TempDirGuard::new("lin_json_floats");
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    // Each text with the value `str::parse` gives it, which is the nearest one.
+    let mut texts: Vec<String> = [
+        "422.25734186758876", "0.0", "-0.0", "5e-324", "-5e-324", "2.2250738585072009e-308",
+        "2.2250738585072011e-308", "2.2250738585072014e-308", "1.7976931348623157e308",
+        "-1.7976931348623157e308", "9007199254740993.0", "9007199254740995.0",
+        "1.00000000000000011102230246251565404236316680908203125",
+        "1.00000000000000011102230246251565404236316680908203126",
+        "0.1000000000000000055511151231257827021181583404541015625", "7.2057594037927933e16",
+        "123456789012345678901234567890.5", "4.4501477170144023e-308",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    while texts.len() < 1500 {
+        let any = f64::from_bits(next());
+        let unit = (next() >> 11) as f64 / (1u64 << 53) as f64;
+        for v in [any, unit * 1000.0] {
+            if v.is_finite() {
+                texts.push(format!("{v:?}"));
+            }
+        }
+        texts.push(format!("{}.{:017}", next() % 1000, next() % 100_000_000_000_000_000));
+    }
+    let want: Vec<u64> = texts.iter().map(|t| t.parse::<f64>().unwrap().to_bits()).collect();
+    let path = |name: &str| dir.0.join(name).display().to_string();
+    std::fs::write(path("list.json"), format!("[{}]", texts.join(","))).unwrap();
+    std::fs::write(path("record.json"), format!("{{\"xs\":[{}]}}", texts.join(","))).unwrap();
+    std::fs::write(path("lines.jsonl"), texts.iter().map(|t| format!("{{\"x\":{t}}}\n")).collect::<String>()).unwrap();
+    std::fs::write(path("list.csv"), texts.join("\n")).unwrap();
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ readFile, readJson, writeJson }} from "std/fs"
+import {{ fromJson, toJson }} from "std/json"
+import {{ parseBody }} from "std/http"
+import {{ readStream, lines, collect }} from "std/stream"
+import {{ parse as parseYaml, stringify as toYaml }} from "std/yaml"
+import {{ parse as parseCsv }} from "std/csv"
+import {{ jq }} from "std/jq"
+import {{ parseFloat64 }} from "std/number"
+import {{ join, substring }} from "std/string"
+import {{ length }} from "std/array"
+import {{ map, for, range }} from "std/iter"
+import {{ toString }} from "std/string"
+import {{ parallel }} from "std/async"
+
+type List = Float64[]
+type Box = {{ "xs": Float64[] }}
+type Line = {{ "x": Float64 }}
+
+val show = (name: String, xs: Float64[]): Null =>
+  print("${{name}} ${{xs.map(x => toString(x)).join(" ")}}")
+
+val showAny = (name: String, v: AnyVal | Error): Null =>
+  val xs = List.fromJson(v)
+  return if xs is Error then print("${{name}} ${{xs["message"]}}") else show(name, xs)
+
+val text = readFile("{list}")
+if text is Error then print(text["message"])
+else
+  showAny("readJson", readJson("{list}"))
+  val typed = List.fromJson(readJson("{list}"))
+  if !(typed is Error) then show("typed", typed)
+  val box = Box.fromJson(readJson("{record}"))
+  if !(box is Error) then show("record", box["xs"])
+  showAny("parseBody", parseBody({{ "body": text }}))
+  val body = List.fromJson(parseBody({{ "body": text }}))
+  if !(body is Error) then show("typedBody", body)
+  val rows = readStream("{lines}").lines().collect()
+  if !(rows is Error) then
+    show("jsonLines", rows.map(row =>
+      val line = Line.fromJson(parseBody({{ "body": row }}))
+      return if line is Error then 0.5 else line["x"]
+    ))
+  val cells = parseCsv(text.substring(1, text.length() - 1))
+  if !(cells is Error) then show("csv", cells[0].map(c => parseFloat64(c)))
+  if !(typed is Error) then
+    showAny("yaml", parseYaml(toYaml(typed)))
+    showAny("jq", jq(typed, ".[]"))
+    showAny("written", parseBody({{ "body": toJson(typed) }}))
+    writeJson("{back}", {{ "xs": typed }}, {{ "compact": true }})
+    val again = Box.fromJson(readJson("{back}"))
+    if !(again is Error) then show("file", again["xs"])
+  parallel([() => toString(readJson("{list}") == readJson("{list}")), () => toJson(readJson("{list}"))]).for(r =>
+    if r is Error then print(r["message"])
+    else if r != "true" then showAny("worker", parseBody({{ "body": r }}))
+  )
+"#,
+        list = path("list.json"),
+        record = path("record.json"),
+        lines = path("lines.jsonl"),
+        back = path("back.json"),
+    );
+    let out = run(&src);
+    let names = [
+        "readJson", "typed", "record", "parseBody", "typedBody", "jsonLines", "csv", "yaml", "jq", "written",
+        "file", "worker",
+    ];
+    assert_eq!(out.len(), names.len(), "{:.2000}", out.join("\n"));
+    for (line, name) in out.iter().zip(names) {
+        let mut parts = line.split(' ');
+        assert_eq!(parts.next(), Some(name), "{:.500}", line);
+        let got: Vec<u64> = parts.map(|p| p.parse::<f64>().map_or(u64::MAX, f64::to_bits)).collect();
+        assert_eq!(got.len(), want.len(), "{name}: {:.500}", line);
+        let wrong: Vec<_> = (0..want.len()).filter(|&i| got[i] != want[i]).map(|i| (&texts[i], f64::from_bits(got[i]))).collect();
+        assert!(wrong.is_empty(), "{name}: {} wrong, such as {:?}", wrong.len(), &wrong[..wrong.len().min(5)]);
+    }
+}
+
+/// A record written and read again is the record it was, `Float32` fields included.
+#[test]
+fn test_json_float_records_survive_a_file_round_trip() {
+    let dir = TempDirGuard::new("lin_json_float_records");
+    let file = dir.0.join("rows.json").display().to_string();
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ readJson, writeJson }} from "std/fs"
+import {{ fromJson }} from "std/json"
+import {{ range, map, for, reduce }} from "std/iter"
+import {{ sin, exp }} from "std/math"
+import {{ toFloat32 }} from "std/number"
+
+type Row = {{ "a": Float64, "b": Float32, "c": Float64[], "d": Float32[] }}
+type Rows = Row[]
+
+val rows: Rows = range(0, 3000).map(i =>
+  val x = sin(i * 1.0) * exp((i % 600 - 300) * 1.0)
+  val y = toFloat32(sin(i * 2.0) * exp((i % 160 - 80) * 1.0))
+  return {{ "a": x, "b": y, "c": [x * 3.0, x / 7.0, 1.0 / (i + 1)], "d": [y, y * 3.0f32] }}
+)
+writeJson("{file}", rows, {{ "compact": true }})
+val back = Rows.fromJson(readJson("{file}"))
+if back is Error then print(back["message"])
+else
+  print("${{range(0, 3000).reduce(0, (n, i) => if back[i] == rows[i] then n else n + 1)}}")
+"#
+    );
+    assert_eq!(run(&src), vec!["0"]);
+    if let Some(sanitised) = run_asan_case(&src, true, true) {
+        assert_eq!(sanitised, vec!["0"]);
+    }
+}
