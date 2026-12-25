@@ -1,5 +1,4 @@
 use std::alloc::{alloc_zeroed, dealloc, Layout};
-use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use crate::tagged::{TaggedVal, TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLOAT64, TAG_STR, TAG_FLOAT32, TAG_ARRAY, TAG_MAP};
@@ -2231,60 +2230,58 @@ fn each_match(haystack: &str, needle: &str, mut found: impl FnMut(usize) -> bool
     }
 }
 
-/// `haystack.replace(needle, with)`, borrowing `haystack` when there is nothing to replace.
-fn replaced<'a>(haystack: &'a str, needle: &str, with: &str) -> Cow<'a, str> {
-    if needle.is_empty() {
-        return Cow::Owned(haystack.replace(needle, with));
-    }
-    if haystack.len() <= SHORT_REPLACE && (needle.len() > 1 || haystack.len() <= SHORT_HAYSTACK_ONE_BYTE) {
-        return replaced_short(haystack, needle, with);
-    }
-    let Some(first) = find_bytes(haystack, needle) else {
-        return Cow::Borrowed(haystack);
-    };
-    let mut out = String::with_capacity(haystack.len());
-    let mut from = 0;
-    let mut replace_at = |at: usize| {
-        out.push_str(&haystack[from..at]);
-        out.push_str(with);
-        from = at + needle.len();
-    };
-    let rest = &haystack.as_bytes()[first..];
-    match needle.as_bytes() {
-        [byte] => memchr::memchr_iter(*byte, rest).for_each(|at| replace_at(first + at)),
-        bytes => memchr::memmem::find_iter(rest, bytes).for_each(|at| replace_at(first + at)),
-    }
-    out.push_str(&haystack[from..]);
-    Cow::Owned(out)
-}
+/// How many match positions [`replace_matches`] keeps before it searches a second time.
+const MATCHES_KEPT: usize = 16;
 
-/// The longest haystack [`replaced`] searches in place. It bounds the cost of a plain search, which
+/// The longest haystack [`rfind_bytes`] searches in place. It bounds the cost of a plain search, which
 /// is quadratic on repeated near-matches.
 const SHORT_REPLACE: usize = 64;
 
-/// [`replaced`] for a short haystack and a non-empty needle, without setting up a searcher.
-fn replaced_short<'a>(haystack: &'a str, needle: &str, with: &str) -> Cow<'a, str> {
-    let (h, n) = (haystack.as_bytes(), needle.as_bytes());
-    let mut out = String::new();
-    let (mut copied, mut at) = (0, 0);
-    while at + n.len() <= h.len() {
-        if h[at] == n[0] && h[at..at + n.len()] == *n {
-            if copied == 0 {
-                out.reserve(h.len());
-            }
-            out.push_str(&haystack[copied..at]);
-            out.push_str(with);
-            at += n.len();
-            copied = at;
-        } else {
-            at += 1;
+/// `s` with every occurrence of the non-empty `needle` replaced by `with`, as an owned string built
+/// in one allocation: `s` itself when `needle` does not occur.
+unsafe fn replace_matches(s: *const LinString, needle: &str, with: &str) -> *mut LinString {
+    let haystack = (*s).as_str();
+    let Some(first) = find_bytes(haystack, needle) else {
+        return share_string(s);
+    };
+    let rest = &haystack[first + needle.len()..];
+    let mut kept = [0u32; MATCHES_KEPT];
+    let mut count = 0;
+    each_match(rest, needle, |at| {
+        if count < MATCHES_KEPT {
+            kept[count] = at as u32;
         }
+        count += 1;
+        true
+    });
+    let len = (count + 1)
+        .checked_mul(with.len())
+        .and_then(|added| added.checked_add(haystack.len() - (count + 1) * needle.len()))
+        .and_then(|len| u32::try_from(len).ok())
+        .unwrap_or_else(|| crate::fault::runtime_fault("string replace overflow: result exceeds 4 GB"));
+    let made = string_alloc_uninit(len);
+    let mut out = (*made).data.as_mut_ptr();
+    let mut copied = 0;
+    let mut replace_at = |at: usize| {
+        let before = &haystack.as_bytes()[copied..at];
+        std::ptr::copy_nonoverlapping(before.as_ptr(), out, before.len());
+        out = out.add(before.len());
+        std::ptr::copy_nonoverlapping(with.as_ptr(), out, with.len());
+        out = out.add(with.len());
+        copied = at + needle.len();
+    };
+    replace_at(first);
+    let base = first + needle.len();
+    if count <= MATCHES_KEPT {
+        kept[..count].iter().for_each(|&at| replace_at(base + at as usize));
+    } else {
+        each_match(rest, needle, |at| {
+            replace_at(base + at);
+            true
+        });
     }
-    if copied == 0 {
-        return Cow::Borrowed(haystack);
-    }
-    out.push_str(&haystack[copied..]);
-    Cow::Owned(out)
+    std::ptr::copy_nonoverlapping(haystack.as_ptr().add(copied), out, haystack.len() - copied);
+    made
 }
 
 /// The longest string whose length computes and caches its ASCII state.
@@ -2366,14 +2363,13 @@ pub unsafe extern "C" fn lin_string_ends_with(s: *const LinString, suffix: *cons
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_replace(s: *const LinString, pattern: *const LinString, replacement: *const LinString) -> *mut LinString {
-    let st = (*s).as_str();
+pub unsafe extern "C-unwind" fn lin_string_replace(s: *const LinString, pattern: *const LinString, replacement: *const LinString) -> *mut LinString {
     let pat = (*pattern).as_str();
     let rep = (*replacement).as_str();
-    match replaced(st, pat, rep) {
-        Cow::Borrowed(_) => share_string(s),
-        Cow::Owned(made) => lin_string_from_bytes(made.as_ptr(), made.len() as u32),
+    if pat.is_empty() {
+        return owned_change(s, &(*s).as_str().replace(pat, rep));
     }
+    replace_matches(s, pat, rep)
 }
 
 #[no_mangle]
@@ -3105,21 +3101,16 @@ pub unsafe extern "C-unwind" fn lin_string_join_arr(arr: *const crate::array::Li
 
 /// Replace all occurrences of `pattern` in `s` with `replacement` in a single allocation.
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_replace_all(
+pub unsafe extern "C-unwind" fn lin_string_replace_all(
     s: *const LinString,
     pattern: *const LinString,
     replacement: *const LinString,
 ) -> *mut LinString {
-    let src = (*s).as_str();
     let pat = (*pattern).as_str();
-    let rep = (*replacement).as_str();
     if pat.is_empty() {
         return share_string(s);
     }
-    match replaced(src, pat, rep) {
-        Cow::Borrowed(_) => share_string(s),
-        Cow::Owned(made) => lin_string_from_bytes(made.as_ptr(), made.len() as u32),
-    }
+    replace_matches(s, pat, (*replacement).as_str())
 }
 
 /// Convert a TaggedVal* to a string, dispatching on the runtime tag.
@@ -3588,7 +3579,20 @@ pub unsafe extern "C" fn lin_strbuf_push_bool(buf: *mut LinStrBuf, b: bool) {
 
 #[cfg(test)]
 mod replace_tests {
-    use super::{replaced, rfind_bytes, split_parts};
+    use super::{rfind_bytes, split_parts};
+
+    /// `lin_string_replace` over Rust strings.
+    fn replaced(haystack: &str, needle: &str, with: &str) -> String {
+        unsafe {
+            let parts = [haystack, needle, with].map(|t| super::lin_string_from_bytes(t.as_ptr(), t.len() as u32));
+            let made = super::lin_string_replace(parts[0], parts[1], parts[2]);
+            let out = (*made).as_str().to_string();
+            for s in parts.into_iter().chain([made]) {
+                super::lin_string_release(s);
+            }
+            out
+        }
+    }
 
     /// Either side of the length up to which the search is done in place, with near-matches, matches
     /// at both ends and text outside ASCII.
@@ -4157,7 +4161,20 @@ mod json_escape_tests {
 
 #[cfg(test)]
 mod search_tests {
-    use super::{find_bytes, replaced, rfind_bytes};
+    use super::{find_bytes, rfind_bytes};
+
+    /// `lin_string_replace` over Rust strings.
+    fn replaced(haystack: &str, needle: &str, with: &str) -> String {
+        unsafe {
+            let parts = [haystack, needle, with].map(|t| super::lin_string_from_bytes(t.as_ptr(), t.len() as u32));
+            let made = super::lin_string_replace(parts[0], parts[1], parts[2]);
+            let out = (*made).as_str().to_string();
+            for s in parts.into_iter().chain([made]) {
+                super::lin_string_release(s);
+            }
+            out
+        }
+    }
 
     #[test]
     fn searches_agree_with_std() {

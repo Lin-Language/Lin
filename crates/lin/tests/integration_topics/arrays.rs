@@ -15034,3 +15034,143 @@ print(toString(await(async(() => filter(numbers, x => x < {len} - 1 || none[x] =
         assert_eq!(large, small);
     }
 }
+#[test]
+fn test_a_field_read_through_a_list_keeps_its_value_past_a_write_of_the_element() {
+    let source = r#"import { print } from "std/io"
+import { for, range, map } from "std/iter"
+import { length, push } from "std/array"
+import { toString } from "std/string"
+
+type Cfg = { "n": Int32, "tag": String | Null }
+type Named = { "tag": String | Null }
+type Box = { "one": Cfg, "many": Cfg[] }
+
+val make = (i: Int32): Cfg => {
+  "n": i,
+  "tag": "t${toString(i)}"
+}
+
+val size = (s: String | Null): Int32 =>
+  if s is String then
+    return length(s)
+  return 0
+
+val fresh = (): String => "a-much-longer-string-${toString(7)}"
+
+val elem = (xs: Cfg[]): Int32 =>
+  val before = xs[0]["tag"]
+  val alias = xs[0]
+  alias["tag"] = fresh()
+  return size(before)
+
+val twoStep = (xs: Cfg[]): Int32 =>
+  val e = xs[0]
+  val before = e["tag"]
+  val alias = xs[0]
+  alias["tag"] = fresh()
+  return size(before)
+
+val narrow = (xs: Cfg[]): Int32 =>
+  val e = xs[0]
+  val before = e["tag"]
+  val alias: Named = xs[0]
+  alias["tag"] = fresh()
+  return size(before)
+
+val narrowRec = (c: Cfg, d: Cfg): Int32 =>
+  val before = c["tag"]
+  val alias: Named = d
+  alias["tag"] = fresh()
+  return size(before)
+
+val nested = (b: Box): Int32 =>
+  val before = b["one"]["tag"]
+  val alias = b["one"]
+  alias["tag"] = fresh()
+  return size(before)
+
+val nestedElem = (b: Box): Int32 =>
+  val before = b["many"][0]["tag"]
+  val alias = b["many"][0]
+  alias["tag"] = fresh()
+  return size(before)
+
+val replaced = (xs: Cfg[]): Int32 =>
+  val before = xs[0]["tag"]
+  xs[0] = make(100)
+  return size(before)
+
+val local = (c: Cfg): Int32 =>
+  val xs: Cfg[] = []
+  xs.push(c)
+  val before = xs[0]["tag"]
+  c["tag"] = fresh()
+  return size(before)
+
+val outer = (b: Box): Int32 =>
+  val before = b["one"]["tag"]
+  b["one"] = make(1000)
+  return size(before)
+
+val loop = (xs: Cfg[]): Int32 =>
+  var total = 0
+  range(0, xs.length()).for(i =>
+    val before = xs[i]["tag"]
+    xs.for(o =>
+      o["tag"] = fresh()
+    )
+    total = total + size(before)
+  )
+  return total
+
+val write = (c: Cfg): Null =>
+  c["tag"] = fresh()
+
+val literal = (c: Cfg): Int32 =>
+  val xs: Cfg[] = [c]
+  val before = xs[0]["tag"]
+  c["tag"] = fresh()
+  return size(before)
+
+val literalCall = (c: Cfg): Int32 =>
+  val xs: Cfg[] = [c]
+  val before = xs[0]["tag"]
+  write(c)
+  return size(before)
+
+val byKey = (m: { String: Cfg }, c: Cfg): Int32 =>
+  val before = m["k"]["tag"]
+  c["tag"] = fresh()
+  return size(before)
+
+val reread = (xs: Cfg[]): String =>
+  val before = xs[0]["tag"]
+  val alias = xs[0]
+  alias["tag"] = fresh()
+  val after = xs[0]["tag"]
+  return "${toString(size(before))} ${toString(size(after))}"
+
+val list = (): Cfg[] => range(0, 3).map(make)
+print("elem ${toString(elem(list()))}")
+print("twoStep ${toString(twoStep(list()))}")
+print("narrow ${toString(narrow(list()))}")
+val c = make(0)
+print("narrowRec ${toString(narrowRec(c, c))}")
+print("nested ${toString(nested({ "one": make(0), "many": list() }))}")
+print("nestedElem ${toString(nestedElem({ "one": make(0), "many": list() }))}")
+print("replaced ${toString(replaced(list()))}")
+print("local ${toString(local(make(0)))}")
+print("outer ${toString(outer({ "one": make(0), "many": list() }))}")
+print("loop ${toString(loop(list()))}")
+print("literal ${toString(literal(make(0)))}")
+print("literalCall ${toString(literalCall(make(0)))}")
+val c = make(0)
+print("byKey ${toString(byKey({ "k": c }, c))}")
+print("reread ${reread(range(0, 3).map(make))}")"#;
+    let want = ["elem 2", "twoStep 2", "narrow 2", "narrowRec 2", "nested 2", "nestedElem 2", "replaced 2", "local 2", "outer 2", "loop 46", "literal 2", "literalCall 2", "byKey 2", "reread 2 22"];
+    assert_eq!(run(source), want);
+    if let Some(out) = run_asan_case(source, true, true) {
+        assert_eq!(out, want);
+    }
+}
+

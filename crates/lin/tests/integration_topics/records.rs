@@ -18053,3 +18053,161 @@ f([a, a])
         assert_eq!(run_rc_exact(&program), vec!["3 2 2 3 4 4"], "{ty}");
     }
 }
+
+/// A field held in a tagged slot (a union, a `Decimal`) is passed by the slot's address only to a
+/// callee that cannot write the heap; whatever could leave that address stale takes a copy.
+#[test]
+fn test_a_field_passed_from_its_slot_survives_whatever_overwrites_it() {
+    let out = run_rc_strict(
+        r##"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { fromInt, add, mul, lt, toString } from "std/decimal"
+import { async, await } from "std/async"
+
+type R = { "d": Decimal, "u": String | Int32, "xs": String | Int32[] }
+
+val make = (n: Int32): R => { "d": fromInt(n), "u": "u${n}", "xs": [n, n + 1] }
+val churn = (): Int32 =>
+  val junk = range(0, 20).map(i => fromInt(i))
+  return junk.length()
+
+// overwrites the field it is given the record of, then allocates
+val bump = (r: R): Int32 =>
+  r["d"] = r["d"].add(fromInt(100))
+  r["u"] = "changed${churn()}"
+  return 1
+
+val both = (d: Decimal, u: String | Int32, n: Int32): String =>
+  val c = churn()
+  return "${toString(d)} ${u} ${n + c}"
+
+val giveD = (d: Decimal): Decimal => d
+val giveU = (u: String | Int32): String | Int32 => u
+val part = (xs: String | Int32[]): Int32[] =>
+  if xs is String then return []
+  else return xs
+val store = (d: Decimal, u: String | Int32, ds: Decimal[], us: (String | Int32)[]): Null =>
+  ds.push(d)
+  us.push(u)
+val capture = (d: Decimal, u: String | Int32): (() => String) =>
+  return () => "${toString(d)}/${u}"
+val passOn = (d: Decimal, u: String | Int32): String => both(d, u, 0)
+val dflt = (d: Decimal, u: String | Int32, extra: Decimal = fromInt(7)): String => "${toString(d.add(extra))} ${u}"
+val spin = (r: R, d: Decimal, n: Int32): Decimal =>
+  if n == 0 then return d
+  else
+    val kept = r["d"]
+    r["d"] = r["d"].add(fromInt(1))
+    return spin(r, kept.add(d), n - 1)
+val after = (d: Decimal, g: () => Null): String =>
+  g()
+  return toString(d)
+
+val r = make(1)
+// a later argument overwrites the field
+print(both(r["d"], r["u"], bump(r)))
+print("${toString(r["d"])} ${r["u"]}")
+// returned, then the field is overwritten
+val d1 = giveD(r["d"])
+val u1 = giveU(r["u"])
+val p1 = part(r["xs"])
+r["d"] = fromInt(50)
+r["u"] = "other"
+r["xs"] = "none"
+val c1 = churn()
+print("${toString(d1)} ${u1} ${p1} ${c1}")
+// stored
+val ds: Decimal[] = []
+val us: (String | Int32)[] = []
+store(r["d"], r["u"], ds, us)
+r["d"] = fromInt(60)
+r["u"] = 9
+val c2 = churn()
+print("${toString(ds[0])} ${us[0]} ${c2}")
+// captured
+val held = capture(r["d"], r["u"])
+r["d"] = fromInt(70)
+r["u"] = "later"
+val c3 = churn()
+print("${held()} ${c3}")
+print(passOn(r["d"], r["u"]))
+print(dflt(r["d"], r["u"]))
+print(toString(spin(r, fromInt(0), 5)))
+// overwritten while the callee runs
+print(after(r["d"], () =>
+  r["d"] = fromInt(1000)
+  val c = churn()
+))
+// the record held only by a temporary
+print(both(make(3)["d"], make(4)["u"], 0))
+print("${make(5)["d"].lt(fromInt(9))} ${toString(make(6)["d"].mul(make(7)["d"]))}")
+// reads only, in a loop
+val rs = range(0, 100).map(i => make(i))
+var total = fromInt(0)
+rs.for(x =>
+  total = total.add(x["d"])
+  if x["d"].lt(fromInt(3)) then print("small ${toString(x["d"])} ${x["u"]}")
+)
+print(toString(total))
+// async
+val w = await(async(() => toString(make(8)["d"].add(fromInt(1)))))
+match w
+  is Error => print("err")
+  else => print(w)
+"##,
+    );
+    assert_eq!(
+        out,
+        [
+            "1 u1 21",
+            "101 changed20",
+            "101 changed20 [1, 2] 20",
+            "50 other 20",
+            "60/9 20",
+            "70 later 20",
+            "77 later",
+            "360",
+            "75",
+            "3 u4 20",
+            "true 42",
+            "small 0 u0",
+            "small 1 u1",
+            "small 2 u2",
+            "4950",
+            "9",
+        ]
+    );
+}
+
+#[test]
+fn test_a_decimal_field_is_copied_only_for_a_callee_that_may_write() {
+    let ir = build_ir(
+        r#"
+import { print } from "std/io"
+import { fromInt, add, lt, toString } from "std/decimal"
+
+type Account = { "balance": Decimal }
+
+val below = (a: Account, d: Decimal): Boolean => a["balance"].lt(d)
+val withDraw = (a: Account, d: Decimal): Null =>
+  a["balance"] = d
+val both = (a: Account, b: Decimal, n: Null): String => toString(b)
+val overwritten = (a: Account, d: Decimal): String => both(a, a["balance"], withDraw(a, d))
+
+val a: Account = { "balance": fromInt(1) }
+print("${below(a, fromInt(2))} ${overwritten(a, fromInt(3))}")
+"#,
+    );
+    let body = |name: &str| {
+        let from = ir
+            .match_indices("\ndefine ")
+            .map(|(at, _)| at + 1)
+            .find(|at| ir[*at..].lines().next().unwrap().contains(&format!("@{name}(")))
+            .unwrap_or_else(|| panic!("no function {name}"));
+        &ir[from..from + ir[from..].find("\n}").unwrap()]
+    };
+    assert!(!body("below").contains("lin_tagged_clone"), "{}", body("below"));
+    assert!(body("overwritten").contains("lin_tagged_clone"), "{}", body("overwritten"));
+}
