@@ -86,12 +86,10 @@ unsafe fn clone_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
     if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) && !cloning() {
         return src as *mut crate::map::LinMap;
     }
-    if crate::deep::map_nests(src) {
-        return once_on_path(src as usize, || copy_map(src));
-    }
-    copy_map(src)
+    once_on_path(src as usize, || copy_map(src))
 }
 
+#[inline(always)]
 unsafe fn copy_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
     let dst = crate::map::lin_map_alloc(
         (*src).len,
@@ -194,12 +192,10 @@ unsafe fn clone_sealed(src: *const u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    if crate::deep::record_nests(src) {
-        return once_on_path(src as usize, || copy_sealed(src));
-    }
-    copy_sealed(src)
+    once_on_path(src as usize, || copy_sealed(src))
 }
 
+#[inline(always)]
 unsafe fn copy_sealed(src: *const u8) -> *mut u8 {
     let size = crate::sealed::header_size(src);
     let desc = *((src.add(8)) as *const *const u8);   // heap descriptor @ 8
@@ -318,12 +314,10 @@ pub(crate) unsafe fn clone_array(src: *const LinArray) -> *mut LinArray {
     if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) && !cloning() {
         return src as *mut LinArray;
     }
-    if crate::deep::array_nests(src) {
-        return once_on_path(src as usize, || copy_array(src));
-    }
-    copy_array(src)
+    once_on_path(src as usize, || copy_array(src))
 }
 
+#[inline(always)]
 unsafe fn copy_array(src: *const LinArray) -> *mut LinArray {
     let len = (*src).len;
     let elem_tag = (*src).elem_tag;
@@ -463,8 +457,20 @@ fn cloning() -> bool {
     CLONING.get()
 }
 
-/// Copy the container at `src`, at any depth. One met again inside itself fails the copy.
+/// Copy the container at `src`, at any depth. One met again inside itself fails the copy, once the
+/// copy is deep enough for that to be noticed.
+#[inline(always)]
 unsafe fn once_on_path<T>(src: usize, copy: impl FnOnce() -> *mut T) -> *mut T {
+    if crate::deep::stack_low() {
+        copy_low(src, copy)
+    } else {
+        copy()
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn copy_low<T>(src: usize, copy: impl FnOnce() -> *mut T) -> *mut T {
     crate::deep::walk(|| match crate::deep::open(src, COPY) {
         Some(_open) => copy(),
         None => {
