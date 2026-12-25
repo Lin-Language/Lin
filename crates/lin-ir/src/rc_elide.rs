@@ -2141,7 +2141,9 @@ fn clonebox_src_invalidates(facts: &Facts, roots: &HashMap<Temp, Temp>, src: Tem
             // identity `Coerce` / `Bind` can change the static type), equal static types, or either side
             // unresolved; without a recorded container, any write
             Instruction::FieldSet { object, obj_ty, .. } | Instruction::IndexSet { object, obj_ty, .. } => match (container, container_ty) {
-                (Some(c), Some(cty)) => root(*object) == root(c) || obj_ty == cty || is_unresolved(obj_ty) || is_unresolved(cty),
+                (Some(c), Some(cty)) => {
+                    root(*object) == root(c) || obj_ty == cty || crate::rc_insert::writes_element(cty, obj_ty) || is_unresolved(obj_ty) || is_unresolved(cty)
+                }
                 _ => true,
             },
             Instruction::CellSet { .. } | Instruction::GlobalValSet { .. } => true,

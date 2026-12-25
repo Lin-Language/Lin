@@ -1215,6 +1215,22 @@ pub(crate) fn scalar_only_slot(ty: &Type) -> bool {
     }
 }
 
+/// Whether a read made through `container` may point into a record that is an element of it: a field read out of a
+/// list of records is one instruction (`SealedArrayFieldGet`), so its container is the list, not the record.
+pub(crate) fn holds_record_elements(container: &Type) -> bool {
+    let record = |t: &Type| matches!(t, Type::Object { .. } | Type::Named(_));
+    match container {
+        Type::Array(e) => record(e) || matches!(&**e, Type::Union(vs) if vs.iter().any(record)),
+        _ => false,
+    }
+}
+
+/// Whether a write of a field of a `written` value may store into an element of `container`.
+pub(crate) fn writes_element(container: &Type, written: &Type) -> bool {
+    holds_record_elements(container)
+        && matches!(container, Type::Array(e) if **e == *written || !matches!(&**e, Type::Object { .. }) || matches!(written, Type::TypeVar(_) | Type::Named(_) | Type::Union(_)))
+}
+
 /// May `instr` change the container `container` a borrowed read points into (store over the slot the read points at,
 /// or run code that does)? A direct write through a value that may be the container (the same pointer, the same static
 /// type, or a type too loose to tell); a store into a cell or a module slot, or a call that may write the heap, unless
@@ -1225,17 +1241,21 @@ pub(crate) fn may_change_container(facts: &Facts, writes: &crate::rc_elide::Writ
     use Instruction::*;
     let func = facts.func;
     let loose = |t: &Type| matches!(t, Type::TypeVar(_) | Type::Named(_) | Type::Union(_));
+    // (a list that never leaves the function can still hold records that do)
+    let local = || facts.is_local(container) && !holds_record_elements(&ty_of(func, container));
     match instr {
         IndexSet { object, obj_ty, .. } | FieldSet { object, obj_ty, .. } => {
             let cty = ty_of(func, container);
-            facts.same_pointer(container, *object) || (!facts.is_local(container) && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
+            facts.same_pointer(container, *object)
+                || writes_element(&cty, obj_ty)
+                || (!local() && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
         }
-        CellSet { ty, .. } | GlobalValSet { ty, .. } => !scalar_only_slot(ty) && !facts.is_local(container),
+        CellSet { ty, .. } | GlobalValSet { ty, .. } => !scalar_only_slot(ty) && !local(),
         Call { args, .. } => {
             if writes.call_leaves_heap(&func.temp_types, instr) {
                 return false;
             }
-            !facts.is_local(container) || args.iter().any(|a| facts.same_pointer(container, *a))
+            !local() || args.iter().any(|a| facts.same_pointer(container, *a))
         }
         // an intrinsic writes (`Inout`) or takes over (`Own`) only what it is handed, and changes anything else only by
         // running code it is handed as a callable (`intrinsic_arg_runs_code`); an unaudited one may do anything
@@ -1243,7 +1263,7 @@ pub(crate) fn may_change_container(facts: &Facts, writes: &crate::rc_elide::Writ
             let Some(cv) = intrinsic_conventions(intrinsic) else { return true };
             let handed = args.iter().enumerate().any(|(k, a)| facts.same_pointer(container, *a) && cv.params.get(k).copied().or(cv.vararg).unwrap_or(Convention::Own) != Convention::Borrow);
             let runs_code = args.iter().any(|a| func.temp_types.get(a).is_none_or(intrinsic_arg_runs_code));
-            handed || (runs_code && (!facts.is_local(container) || args.iter().any(|a| facts.same_pointer(container, *a))))
+            handed || (runs_code && (!local() || args.iter().any(|a| facts.same_pointer(container, *a))))
         }
         _ => false,
     }
