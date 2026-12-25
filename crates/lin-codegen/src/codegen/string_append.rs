@@ -166,7 +166,7 @@ pub(crate) fn follow<'a>(
                     result = *dst;
                     None
                 }
-                Instruction::DebugDeclare { .. } => None,
+                Instruction::DebugDeclare { .. } | Instruction::Const { .. } => None,
                 // A joined list comes back boxed, and is read out of its box before it is stored.
                 Instruction::Coerce { dst, src, from_ty, to_ty } if *src == result && is_value(to_ty) && from_ty.is_any_val() => {
                     result = *dst;
@@ -196,6 +196,13 @@ pub(crate) fn follow<'a>(
                     if *value == result =>
                 {
                     Some(Slot::Element { list: holder(&reread, *object), index: *key })
+                }
+                // A list built and then cut down (`[x, ...xs].take(n)`) is what gets stored.
+                Instruction::CallIntrinsic { dst, intrinsic, args, .. }
+                    if args.first() == Some(&result) && super::spread_reuse::is_one_range(intrinsic) =>
+                {
+                    result = *dst;
+                    None
                 }
                 // A tail call's other arguments are computed between the build and the call.
                 _ => break,

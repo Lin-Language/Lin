@@ -144,7 +144,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         StringBuildN => IntrinsicConv::new_varargs(Borrow, Own),
         Concat => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // The runtime takes its own references; an extended list comes back with one more of its own.
-        ArrayAppend | ArrayConcat => IntrinsicConv::new(vec![Borrow, Borrow], Own),
+        ArrayAppend | ArrayPrepend | ArrayConcat => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // lin_array_alloc(cap) / lin_object_alloc(cap) / lin_map_alloc(cap): scalar in, fresh +1 out.
         ArrayAlloc | ObjectAlloc => IntrinsicConv::new(vec![Own], Own),
         // FlatArrayAlloc(kind)(cap) -> fresh array.
