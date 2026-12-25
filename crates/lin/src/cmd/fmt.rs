@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 use std::process;
 
+use super::walk;
+
 #[derive(clap::Args)]
 pub struct FmtArgs {
     /// Source files or directories to format (defaults to **/*.lin in the current directory)
@@ -89,9 +91,9 @@ pub fn format_source(source: &str) -> Result<String, String> {
     })
 }
 
-/// Collect .lin files from the given paths. If a path is a directory, glob
-/// `**/*.lin` under it, skipping `.lin-cache/`. If no paths are given, glob
-/// `**/*.lin` in the current directory (skipping `.lin-cache/`). Any file whose
+/// Collect .lin files from the given paths. If a path is a directory, take the
+/// `.lin` files under it, skipping `.lin-cache/`. If no paths are given, take
+/// those under the current directory. Any file whose
 /// path matches one of `exclude` (glob patterns) is dropped — this applies to
 /// both globbed directory contents and explicitly-listed files.
 fn collect_files(input: &[PathBuf], exclude: &[String]) -> Vec<PathBuf> {
@@ -104,38 +106,16 @@ fn collect_files(input: &[PathBuf], exclude: &[String]) -> Vec<PathBuf> {
         patterns.iter().any(|pat| pat.matches(&s))
     };
 
-    let mut result = Vec::new();
-    if input.is_empty() {
-        result.extend(glob_lin_files(&PathBuf::from(".")));
+    let (dirs, mut result): (Vec<PathBuf>, Vec<PathBuf>) = if input.is_empty() {
+        (vec![PathBuf::from(".")], Vec::new())
     } else {
-        for p in input {
-            if p.is_dir() {
-                result.extend(glob_lin_files(p));
-            } else {
-                result.push(p.clone());
-            }
-        }
-    }
+        input.iter().cloned().partition(|p| p.is_dir())
+    };
+    let mut found = walk::lin_files(&dirs);
+    found.sort();
+    result.extend(found);
     result.retain(|p| !excluded(p));
     result
-}
-
-fn glob_lin_files(base: &PathBuf) -> Vec<PathBuf> {
-    let pattern = format!("{}/**/*.lin", base.display());
-    let mut files = Vec::new();
-    if let Ok(paths) = glob::glob(&pattern) {
-        for entry in paths.flatten() {
-            // Skip .lin-cache directories.
-            let skip = entry.components().any(|c| {
-                c.as_os_str() == ".lin-cache"
-            });
-            if !skip {
-                files.push(entry);
-            }
-        }
-    }
-    files.sort();
-    files
 }
 
 #[cfg(test)]

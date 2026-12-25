@@ -12,6 +12,7 @@ use std::io::Read;
 use std::path::PathBuf;
 use std::process;
 
+use super::walk;
 use lin_common::Span;
 use lin_parse::ast::{Expr, Module};
 
@@ -48,17 +49,8 @@ pub fn run(args: &MigrateReturnArgs) {
         print!("{out}");
         return;
     }
-    let mut files = Vec::new();
-    for p in &args.files {
-        if p.is_dir() {
-            let pattern = format!("{}/**/*.lin", p.display());
-            if let Ok(paths) = glob::glob(&pattern) {
-                files.extend(paths.flatten().filter(|e| !e.components().any(|c| c.as_os_str() == ".lin-cache")));
-            }
-        } else {
-            files.push(p.clone());
-        }
-    }
+    let (dirs, mut files): (Vec<_>, Vec<_>) = args.files.iter().cloned().partition(|p| p.is_dir());
+    files.extend(walk::lin_files(&dirs));
     files.sort();
     let mut pending: Vec<(std::path::PathBuf, String)> = Vec::new();
     for path in &files {
