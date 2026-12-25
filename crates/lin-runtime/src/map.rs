@@ -1000,10 +1000,10 @@ fn h2_of(hash: u64) -> u8 {
 
 // ── Key equality ─────────────────────────────────────────────────────────────────────────────
 
-/// Equality of two byte slices of the same length, with the short cases (up to 16 bytes, which is
-/// nearly every map key) done as two overlapping word compares instead of a `memcmp` call.
+/// Equality of two byte slices, with the short cases (up to 16 bytes, which is nearly every map
+/// key) done as a few overlapping loads instead of a `memcmp` call.
 #[inline(always)]
-fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     let n = a.len();
     if n != b.len() {
         return false;
@@ -1011,16 +1011,24 @@ fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     let (pa, pb) = (a.as_ptr(), b.as_ptr());
     // SAFETY: both slices hold `n` bytes and every read below stays within `n`.
     unsafe {
-        if n >= 8 && n <= 16 {
+        if n > 16 {
+            long_bytes_eq(a, b)
+        } else if n >= 8 {
             let r = |p: *const u8, at: usize| (p.add(at) as *const u64).read_unaligned();
             r(pa, 0) == r(pb, 0) && r(pa, n - 8) == r(pb, n - 8)
-        } else if n >= 4 && n < 8 {
+        } else if n >= 4 {
             let r = |p: *const u8, at: usize| (p.add(at) as *const u32).read_unaligned();
             r(pa, 0) == r(pb, 0) && r(pa, n - 4) == r(pb, n - 4)
         } else {
-            a == b
+            n == 0 || (*pa == *pb && *pa.add(n / 2) == *pb.add(n / 2) && *pa.add(n - 1) == *pb.add(n - 1))
         }
     }
+}
+
+/// Out of line, so that a probe which inlines [`bytes_eq`] saves no registers around a call.
+#[inline(never)]
+fn long_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    a == b
 }
 
 #[inline]
@@ -1047,9 +1055,81 @@ unsafe fn string_key_eq(a: *const LinString, b: *const LinString) -> bool {
 
 // ── Slot finder (String kind) — SwissTable ctrl-byte probe ──────────────────────────────────
 
+/// The number of control bytes [`next_candidate`] tests at once.
+#[cfg(target_arch = "x86_64")]
+const GROUP: usize = 16;
+
+/// The slots a probe tests one at a time before turning to [`next_candidate`].
+const SCALAR_STEPS: usize = 4;
+
+/// The linear probe from `home` over the control bytes of a table of `mask + 1` slots: the first
+/// slot whose byte is `h2` and for which `hit` holds, or else the first empty slot. The table must
+/// have an empty slot.
+#[inline(always)]
+unsafe fn probe_ctrl(ctrl: *const u8, mask: usize, h2: u8, home: usize, mut hit: impl FnMut(usize) -> bool) -> usize {
+    let mut idx = home;
+    for _ in 0..SCALAR_STEPS {
+        let c = *ctrl.add(idx);
+        if c == CTRL_EMPTY || c == h2 && hit(idx) {
+            return idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+    loop {
+        idx = next_candidate(ctrl, mask, h2, idx);
+        if *ctrl.add(idx) == CTRL_EMPTY || hit(idx) {
+            return idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
+/// The first slot from `start`, probing linearly, whose control byte is `h2` or empty. Groups of
+/// control bytes are aligned to the start of the array, whose length is a multiple of [`GROUP`].
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+unsafe fn next_candidate(ctrl: *const u8, mask: usize, h2: u8, start: usize) -> usize {
+    use std::arch::x86_64::{
+        __m128i, _mm_cmpeq_epi8, _mm_loadu_si128, _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_setzero_si128,
+    };
+    if mask < GROUP - 1 {
+        return next_candidate_bytewise(ctrl, mask, h2, start);
+    }
+    let wanted = _mm_set1_epi8(h2 as i8);
+    let found = |group: usize| {
+        let bytes = _mm_loadu_si128(ctrl.add(group) as *const __m128i);
+        let either = _mm_or_si128(_mm_cmpeq_epi8(bytes, wanted), _mm_cmpeq_epi8(bytes, _mm_setzero_si128()));
+        _mm_movemask_epi8(either) as u32
+    };
+    let mut group = start & !(GROUP - 1);
+    let mut matches = found(group) & (!0u32 << (start & (GROUP - 1)));
+    while matches == 0 {
+        group = (group + GROUP) & mask;
+        matches = found(group);
+    }
+    group + matches.trailing_zeros() as usize
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+#[inline(always)]
+unsafe fn next_candidate(ctrl: *const u8, mask: usize, h2: u8, start: usize) -> usize {
+    next_candidate_bytewise(ctrl, mask, h2, start)
+}
+
+#[inline(always)]
+unsafe fn next_candidate_bytewise(ctrl: *const u8, mask: usize, h2: u8, start: usize) -> usize {
+    let mut idx = start;
+    loop {
+        let c = *ctrl.add(idx);
+        if c == CTRL_EMPTY || c == h2 {
+            return idx;
+        }
+        idx = (idx + 1) & mask;
+    }
+}
+
 /// Find the slot index for `key` (String map). Returns the matching slot index or the first
-/// empty slot (ctrl == 0x00). Scans `ctrl[]` for h2 match or CTRL_EMPTY; loads the slot only
-/// on a ctrl-byte hit — drastically fewer data cache misses on large tables.
+/// empty slot (ctrl == 0x00); loads a slot only on a ctrl-byte hit.
 #[inline]
 unsafe fn find_slot_string(map: *const LinMap, key: *const LinString, khash: u64) -> usize {
     probe_string(map, key, khash)
@@ -1058,27 +1138,24 @@ unsafe fn find_slot_string(map: *const LinMap, key: *const LinString, khash: u64
 /// The body of [`find_slot_string`], for the lookups hot enough to want it without a call.
 #[inline(always)]
 unsafe fn probe_string(map: *const LinMap, key: *const LinString, khash: u64) -> usize {
-    let cap = (*map).cap as usize;
-    let mask = cap - 1;
-    let h2 = h2_of(khash);
-    let ctrl = (*map).ctrl;
+    let mask = (*map).cap as usize - 1;
     let stride = slot_stride((*map).value_kind);
     let base = (*map).slots;
-    let mut idx = (khash as usize) & mask;
-    for _ in 0..cap {
-        let c = *ctrl.add(idx);
-        if c == CTRL_EMPTY {
-            return idx;
-        }
-        if c == h2 {
-            let slot = slot_at(base, idx, stride);
-            if string_key_eq(slot_key(slot) as *const LinString, key) {
-                return idx;
-            }
-        }
-        idx = (idx + 1) & mask;
-    }
-    idx
+    probe_ctrl((*map).ctrl, mask, h2_of(khash), khash as usize & mask, |idx| unsafe {
+        string_key_eq(slot_key(slot_at(base, idx, stride)) as *const LinString, key)
+    })
+}
+
+/// [`probe_string`] for a key given as its bytes.
+#[inline(always)]
+unsafe fn probe_bytes(map: *const LinMap, bytes: &[u8], khash: u64) -> usize {
+    let mask = (*map).cap as usize - 1;
+    let stride = slot_stride((*map).value_kind);
+    let base = (*map).slots;
+    probe_ctrl((*map).ctrl, mask, h2_of(khash), khash as usize & mask, |idx| unsafe {
+        let key = slot_key(slot_at(base, idx, stride)) as *const LinString;
+        bytes_eq(std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize), bytes)
+    })
 }
 
 #[cold]
@@ -1506,46 +1583,37 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
             let ctrl = (*map).ctrl;
             let base = (*map).slots;
             let mask = (*map).cap as usize - 1;
-            let mut idx = (khash as usize) & mask;
-            for _ in 0..=mask {
-                let c = *ctrl.add(idx);
-                if c == CTRL_EMPTY {
-                    // A store into an immortal map immortalises the value (`store_into_immortal`): leave that to the slow path.
+            let idx = probe_ctrl(ctrl, mask, h2, khash as usize & mask, |idx| unsafe {
+                string_key_eq(slot_key(slot_at(base, idx, HOMO_STRIDE)) as *const LinString, key)
+            });
+            let slot = slot_at(base, idx, HOMO_STRIDE);
+            if *ctrl.add(idx) == CTRL_EMPTY {
+                // A store into an immortal map immortalises the value (`store_into_immortal`): leave that to the slow path.
+                #[cfg(feature = "shared-rc")]
+                if counted && (*map).refcount >= crate::string::IMMORTAL_RC {
+                    return map_store_slow(map, key, val);
+                }
+                if !over_load((*map).len + 1, (*map).cap) && (*map).len < (*map).cap_order {
+                    *(*map).order.add((*map).len as usize) = key as u64;
+                    *ctrl.add(idx) = h2;
                     #[cfg(feature = "shared-rc")]
-                    if counted && (*map).refcount >= crate::string::IMMORTAL_RC {
-                        break;
+                    if (*map).refcount >= crate::string::IMMORTAL_RC {
+                        crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
                     }
-                    if !over_load((*map).len + 1, (*map).cap) && (*map).len < (*map).cap_order {
-                        let slot = slot_at(base, idx, HOMO_STRIDE);
-                        *(*map).order.add((*map).len as usize) = key as u64;
-                        *ctrl.add(idx) = h2;
-                        #[cfg(feature = "shared-rc")]
-                        if (*map).refcount >= crate::string::IMMORTAL_RC {
-                            crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
-                        }
-                        lin_string_inc_ref(key);
-                        if counted {
-                            crate::tagged::retain_tagged_payload_pub(&*val);
-                        }
-                        set_slot_key(slot, key as u64);
-                        *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
-                        (*map).len += 1;
-                        return;
+                    lin_string_inc_ref(key);
+                    if counted {
+                        crate::tagged::retain_tagged_payload_pub(&*val);
                     }
-                    break;
+                    set_slot_key(slot, key as u64);
+                    *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
+                    (*map).len += 1;
+                    return;
                 }
-                if c == h2 {
-                    let slot = slot_at(base, idx, HOMO_STRIDE);
-                    if string_key_eq(slot_key(slot) as *const LinString, key) {
-                        if !counted {
-                            *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
-                        } else if !replace_counted(map, slot, val) {
-                            break;
-                        }
-                        return;
-                    }
-                }
-                idx = (idx + 1) & mask;
+            } else if !counted {
+                *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
+                return;
+            } else if replace_counted(map, slot, val) {
+                return;
             }
         }
     }
@@ -1954,34 +2022,7 @@ pub unsafe extern "C" fn lin_map_get_bytes_into(
         return std::ptr::null();
     }
     let bytes = std::slice::from_raw_parts(key_ptr, key_len as usize);
-    let h = string_hash_word(bytes);
-    let h2 = h2_of(h);
-    let cap = (*map).cap as usize;
-    let mask = cap - 1;
-    let vk = (*map).value_kind;
-    let stride = slot_stride(vk);
-    let ctrl = (*map).ctrl;
-    let base = (*map).slots;
-    let mut idx = (h as usize) & mask;
-    for _ in 0..cap {
-        let c = *ctrl.add(idx);
-        if c == CTRL_EMPTY {
-            return std::ptr::null();
-        }
-        if c == h2 {
-            let slot = slot_at(base, idx, stride);
-            let slot_key_ptr = slot_key(slot) as *const LinString;
-            let kl = (*slot_key_ptr).len as usize;
-            if kl == bytes.len() {
-                let kb = std::slice::from_raw_parts((*slot_key_ptr).data.as_ptr(), kl);
-                if bytes_eq(kb, bytes) {
-                    return slot_value_ptr(vk, slot, out);
-                }
-            }
-        }
-        idx = (idx + 1) & mask;
-    }
-    std::ptr::null()
+    value_in_slot(map, probe_bytes(map, bytes, string_hash_word(bytes)), out)
 }
 
 /// Upsert by raw UTF-8 key bytes — avoids allocating a temporary `LinString` on hit.
@@ -2028,54 +2069,31 @@ pub(crate) unsafe fn map_store_bytes(map: *mut LinMap, key_ptr: *const u8, key_l
     let h2 = h2_of(khash);
     let vk = (*map).value_kind;
     let stride = slot_stride(vk);
-    let cap = (*map).cap as usize;
-    let mask = cap - 1;
-    let mut idx = (khash as usize) & mask;
-    for _ in 0..cap {
-        let ctrl_byte = (*map).ctrl.add(idx);
-        let c = *ctrl_byte;
-        if c == CTRL_EMPTY {
-            // New key: materialise the LinString and insert.
-            let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len as usize);
-            // Store the cached hash so subsequent lin_map_get_into fast-paths can reuse it.
-            LinString::store_hash(key_str, khash);
-            #[cfg(feature = "shared-rc")]
-            if (*map).refcount >= crate::string::IMMORTAL_RC {
-                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
-            }
-            order_push(map, key_str as u64);
-            *ctrl_byte = h2;
-            set_slot_key(slot_at((*map).slots, idx, stride), key_str as u64);
-            store_slot_value(slot_at((*map).slots, idx, stride), vk, val_ref);
-            crate::tagged::retain_tagged_payload_pub(val_ref);
-            (*map).len += 1;
-            return;
+    let idx = probe_bytes(map, bytes, khash);
+    let ctrl_byte = (*map).ctrl.add(idx);
+    let slot = slot_at((*map).slots, idx, stride);
+    if *ctrl_byte == CTRL_EMPTY {
+        // New key: materialise the LinString and insert.
+        let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len as usize);
+        // Store the cached hash so subsequent lin_map_get_into fast-paths can reuse it.
+        LinString::store_hash(key_str, khash);
+        #[cfg(feature = "shared-rc")]
+        if (*map).refcount >= crate::string::IMMORTAL_RC {
+            crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
         }
-        if c == h2 {
-            let slot = slot_at((*map).slots, idx, stride);
-            let slot_key_ptr = slot_key(slot) as *const LinString;
-            let kl = (*slot_key_ptr).len as usize;
-            if kl == bytes.len() {
-                let kb = std::slice::from_raw_parts((*slot_key_ptr).data.as_ptr(), kl);
-                if bytes_eq(kb, bytes) {
-                    // Hit: overwrite value, no string alloc.
-                    let old = slot_value_owned(slot, vk);
-                    crate::tagged::retain_tagged_payload_pub(val_ref);
-                    store_slot_value(slot, vk, val_ref);
-                    crate::tagged::release_tagged_payload_pub(&old);
-                    return;
-                }
-            }
-        }
-        idx = (idx + 1) & mask;
+        order_push(map, key_str as u64);
+        *ctrl_byte = h2;
+        set_slot_key(slot, key_str as u64);
+        store_slot_value(slot, vk, val_ref);
+        crate::tagged::retain_tagged_payload_pub(val_ref);
+        (*map).len += 1;
+    } else {
+        // Hit: overwrite value, no string alloc.
+        let old = slot_value_owned(slot, vk);
+        crate::tagged::retain_tagged_payload_pub(val_ref);
+        store_slot_value(slot, vk, val_ref);
+        crate::tagged::release_tagged_payload_pub(&old);
     }
-    // Table is full (should be unreachable after ensure_capacity), fall back to inserting.
-    let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len as usize);
-    LinString::store_hash(key_str, khash);
-    let key_lin = key_str as *mut LinString;
-    lin_map_set(map, key_lin, val_ref);
-    // lin_map_set inc_refs the key; the construction +1 from from_bytes is our temp — release it.
-    lin_string_release(key_lin);
 }
 
 /// Get-or-insert a slot by raw UTF-8 key bytes.  Returns a raw pointer to the slot
@@ -2117,47 +2135,28 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
     let vk = (*map).value_kind;
     let stride = slot_stride(vk);
     let val_bytes = value_bytes(vk);
-    let cap = (*map).cap as usize;
-    let mask = cap - 1;
-    let mut idx = (khash as usize) & mask;
-    for _ in 0..cap {
-        let ctrl_byte = (*map).ctrl.add(idx);
-        let c = *ctrl_byte;
-        if c == CTRL_EMPTY {
-            // New key: materialise the LinString, insert the slot.
-            let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len as usize);
-            LinString::store_hash(key_str, khash);
-            #[cfg(feature = "shared-rc")]
-            if (*map).refcount >= crate::string::IMMORTAL_RC {
-                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
-            }
-            order_push(map, key_str as u64);
-            *ctrl_byte = h2;
-            let slot = slot_at((*map).slots, idx, stride);
-            set_slot_key(slot, key_str as u64);
-            // Zero the value region so the caller sees TAG_NULL (0) on payload read.
-            std::ptr::write_bytes(slot.add(SLOT_VAL_OFF), 0, val_bytes);
-            (*map).len += 1;
-            *is_new_out = 1;
-            return slot;
-        }
-        if c == h2 {
-            let slot = slot_at((*map).slots, idx, stride);
-            let slot_key_ptr = slot_key(slot) as *const LinString;
-            let kl = (*slot_key_ptr).len as usize;
-            if kl == bytes.len() {
-                let kb = std::slice::from_raw_parts((*slot_key_ptr).data.as_ptr(), kl);
-                if bytes_eq(kb, bytes) {
-                    *is_new_out = 0;
-                    return slot;
-                }
-            }
-        }
-        idx = (idx + 1) & mask;
+    let idx = probe_bytes(map, bytes, khash);
+    let ctrl_byte = (*map).ctrl.add(idx);
+    let slot = slot_at((*map).slots, idx, stride);
+    if *ctrl_byte != CTRL_EMPTY {
+        *is_new_out = 0;
+        return slot;
     }
-    // Full table (unreachable after ensure_capacity).
-    *is_new_out = 0;
-    std::ptr::null_mut()
+    // New key: materialise the LinString, insert the slot.
+    let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len as usize);
+    LinString::store_hash(key_str, khash);
+    #[cfg(feature = "shared-rc")]
+    if (*map).refcount >= crate::string::IMMORTAL_RC {
+        crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key_str as u64);
+    }
+    order_push(map, key_str as u64);
+    *ctrl_byte = h2;
+    set_slot_key(slot, key_str as u64);
+    // Zero the value region so the caller sees TAG_NULL (0) on payload read.
+    std::ptr::write_bytes(slot.add(SLOT_VAL_OFF), 0, val_bytes);
+    (*map).len += 1;
+    *is_new_out = 1;
+    slot
 }
 
 /// Whether a fused read-modify-write may hold a raw slot of `map` for a value of `value_tag`: the
@@ -2198,41 +2197,25 @@ pub unsafe extern "C" fn lin_map_upsert_slot(
     note_value_tag(map, value_tag);
     ensure_capacity(map);
     let khash = hash_string_key(key);
-    let h2 = h2_of(khash);
     let vk = (*map).value_kind;
-    let stride = slot_stride(vk);
-    let mask = (*map).cap as usize - 1;
-    let mut idx = (khash as usize) & mask;
-    for _ in 0..=mask {
-        let ctrl_byte = (*map).ctrl.add(idx);
-        let c = *ctrl_byte;
-        if c == CTRL_EMPTY {
-            #[cfg(feature = "shared-rc")]
-            if (*map).refcount >= crate::string::IMMORTAL_RC {
-                crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
-            }
-            order_push(map, key as u64);
-            *ctrl_byte = h2;
-            lin_string_inc_ref(key);
-            let slot = slot_at((*map).slots, idx, stride);
-            set_slot_key(slot, key as u64);
-            std::ptr::write_bytes(slot.add(SLOT_VAL_OFF), 0, value_bytes(vk));
-            (*map).len += 1;
-            *is_new_out = 1;
-            return slot;
-        }
-        if c == h2 {
-            let slot = slot_at((*map).slots, idx, stride);
-            let sk = slot_key(slot) as *const LinString;
-            if sk == key as *const LinString || string_key_eq(sk, key) {
-                *is_new_out = 0;
-                return slot;
-            }
-        }
-        idx = (idx + 1) & mask;
+    let idx = find_slot_string(map, key, khash);
+    let ctrl_byte = (*map).ctrl.add(idx);
+    let slot = slot_at((*map).slots, idx, slot_stride(vk));
+    if *ctrl_byte != CTRL_EMPTY {
+        return slot;
     }
-    *is_new_out = 0;
-    std::ptr::null_mut()
+    #[cfg(feature = "shared-rc")]
+    if (*map).refcount >= crate::string::IMMORTAL_RC {
+        crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
+    }
+    order_push(map, key as u64);
+    *ctrl_byte = h2_of(khash);
+    lin_string_inc_ref(key);
+    set_slot_key(slot, key as u64);
+    std::ptr::write_bytes(slot.add(SLOT_VAL_OFF), 0, value_bytes(vk));
+    (*map).len += 1;
+    *is_new_out = 1;
+    slot
 }
 
 /// `lin_map_upsert_slot` for an integer-keyed (non-dense) map, with the same decline rules.
@@ -4247,6 +4230,141 @@ mod tests {
             }
             assert!(idx.len() > 2950, "stride {stride}: index bits cluster ({})", idx.len());
             assert_eq!(ctl.len(), 128, "stride {stride}");
+        }
+    }
+
+    fn next_random(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// The group probe returns the slot a byte-at-a-time linear probe does, over tables full of
+    /// repeated control bytes, long runs and probes that wrap.
+    #[test]
+    fn probe_ctrl_matches_a_bytewise_probe() {
+        let mut state = 0x1234_5678_9abc_def1u64;
+        for round in 0..40_000 {
+            let cap = 1usize << (1 + round % 9);
+            let mask = cap - 1;
+            let empties = 1 + next_random(&mut state) as usize % (1 + cap / [2, 4, 8, 64][round / 9 % 4]);
+            let mut ctrl: Vec<u8> = (0..cap).map(|_| 0x80 | (next_random(&mut state) % 3) as u8).collect();
+            for _ in 0..empties {
+                ctrl[next_random(&mut state) as usize % cap] = CTRL_EMPTY;
+            }
+            let h2 = 0x80 | (next_random(&mut state) % 3) as u8;
+            let home = next_random(&mut state) as usize & mask;
+            let target = if round % 2 == 0 { next_random(&mut state) as usize & mask } else { cap };
+            let expected = (0..cap)
+                .map(|step| (home + step) & mask)
+                .find(|&i| ctrl[i] == CTRL_EMPTY || ctrl[i] == h2 && i == target)
+                .unwrap();
+            let mut tried = Vec::new();
+            let got = unsafe {
+                probe_ctrl(ctrl.as_ptr(), mask, h2, home, |i| {
+                    tried.push(i);
+                    i == target
+                })
+            };
+            assert_eq!(got, expected, "cap {cap} home {home} ctrl {ctrl:?}");
+            let candidates: Vec<usize> = (0..cap)
+                .map(|step| (home + step) & mask)
+                .take_while(|&i| ctrl[i] != CTRL_EMPTY)
+                .filter(|&i| ctrl[i] == h2)
+                .take(tried.len())
+                .collect();
+            assert_eq!(tried, candidates);
+        }
+    }
+
+    #[test]
+    fn bytes_eq_agrees_with_slice_equality() {
+        for len in 0..40usize {
+            let a: Vec<u8> = (0..len as u8).collect();
+            assert!(bytes_eq(&a, &a.clone()));
+            assert!(!bytes_eq(&a, &[&a[..], b"x"].concat()));
+            for at in 0..len {
+                let mut b = a.clone();
+                b[at] ^= 0x40;
+                assert!(!bytes_eq(&a, &b), "len {len} at {at}");
+            }
+        }
+    }
+
+    /// Random stores, lookups and removals through every String entry point, against a list of
+    /// pairs kept in insertion order.
+    #[test]
+    fn a_string_map_holds_what_a_list_of_pairs_holds() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        for round in 0..300 {
+            unsafe {
+                let span = [3, 12, 40, 200, 1500][round % 5];
+                let name = |n: u64| {
+                    let pad = [0usize, 1, 5, 7, 15, 28, 97][n as usize % 7];
+                    if n == 0 { String::new() } else { format!("{}{n}", "k".repeat(pad)) }
+                };
+                let map = lin_map_alloc(0, KEY_KIND_STRING);
+                let mut pairs: Vec<(String, i32)> = Vec::new();
+                for step in 0..span * 3 {
+                    let text = name(next_random(&mut state) % span);
+                    let key = str_key(&text);
+                    let at = pairs.iter().position(|(k, _)| *k == text);
+                    let value = step as i32;
+                    match next_random(&mut state) % 9 {
+                        0 | 1 => {
+                            lin_map_set(map, key, &int_val(value));
+                            match at {
+                                Some(i) => pairs[i].1 = value,
+                                None => pairs.push((text.clone(), value)),
+                            }
+                        }
+                        2 => {
+                            lin_map_set_bytes(map, text.as_ptr(), text.len() as u32, &int_val(value));
+                            match at {
+                                Some(i) => pairs[i].1 = value,
+                                None => pairs.push((text.clone(), value)),
+                            }
+                        }
+                        3 | 4 => {
+                            let mut is_new = 9u8;
+                            let slot = if step % 2 == 0 {
+                                lin_map_upsert_slot(map, key, TAG_INT32, &mut is_new)
+                            } else {
+                                lin_map_upsert_slot_bytes(map, text.as_ptr(), text.len() as u32, TAG_INT32, &mut is_new)
+                            };
+                            assert!(!slot.is_null());
+                            assert_eq!(is_new != 0, at.is_none());
+                            *(slot.add(SLOT_VAL_OFF) as *mut u64) = value as u32 as u64;
+                            match at {
+                                Some(i) => pairs[i].1 = value,
+                                None => pairs.push((text.clone(), value)),
+                            }
+                        }
+                        5 => {
+                            remove_string_key(map, key);
+                            if let Some(i) = at {
+                                pairs.remove(i);
+                            }
+                        }
+                        _ => {
+                            let expected = at.map(|i| pairs[i].1 as u32 as u64);
+                            assert_eq!(map_value(map, key).map(|v| v.payload), expected, "{text}");
+                            assert_eq!(map_value_bytes(map, text.as_ptr(), text.len() as u32).map(|v| v.payload), expected);
+                            assert_eq!(lin_map_has(map, key) != 0, at.is_some());
+                        }
+                    }
+                    crate::string::lin_string_release(key);
+                }
+                assert_eq!((*map).len as usize, pairs.len());
+                for (i, (text, value)) in pairs.iter().enumerate() {
+                    let stored = *(*map).order.add(i) as *const LinString;
+                    let bytes = std::slice::from_raw_parts((*stored).data.as_ptr(), (*stored).len as usize);
+                    assert_eq!(bytes, text.as_bytes());
+                    assert_eq!(map_value(map, stored).unwrap().payload, *value as u32 as u64);
+                }
+                lin_map_release(map);
+            }
         }
     }
 }

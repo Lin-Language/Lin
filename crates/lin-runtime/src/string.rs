@@ -1362,7 +1362,11 @@ pub unsafe extern "C" fn lin_string_eq(a: *const LinString, b: *const LinString)
     }
     let a_slice = std::slice::from_raw_parts((*a).data.as_ptr(), (*a).len as usize);
     let b_slice = std::slice::from_raw_parts((*b).data.as_ptr(), (*b).len as usize);
-    a_slice == b_slice
+    if a_slice.len() > 16 {
+        a_slice == b_slice
+    } else {
+        crate::map::bytes_eq(a_slice, b_slice)
+    }
 }
 
 /// The byte range `[start, end)` of a byte-offset slice: negative offsets count from the end,
