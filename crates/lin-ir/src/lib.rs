@@ -1,3 +1,4 @@
+pub mod bignum_fuse;
 pub mod split_fields;
 pub mod narrowed_read;
 pub mod anon_safety;
