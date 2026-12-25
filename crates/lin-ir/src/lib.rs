@@ -1,4 +1,5 @@
 pub mod split_fields;
+pub mod narrowed_read;
 pub mod anon_safety;
 pub mod container_safety;
 pub mod elem_scratch;

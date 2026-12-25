@@ -1342,6 +1342,18 @@ impl<'ctx> Codegen<'ctx> {
         Some(self.box_sumnode_retained(value))
     }
 
+    /// A stack `TAG_RECORD` view of a packed record going into a slot of its own layout. A map copies
+    /// the view and takes its own reference to the record, so a box on the heap would only be freed
+    /// again.
+    fn record_slot_view(&mut self, value: BasicValueEnum<'ctx>, val_ty: &Type, slot_ty: &Type) -> Option<inkwell::values::PointerValue<'ctx>> {
+        if !value.is_pointer_value() || Self::sealed_fields(val_ty).is_none() || !self.same_slot_record_layout(val_ty, slot_ty) {
+            return None;
+        }
+        let tag = self.context.i8_type().const_int(TAG_RECORD as u64, false);
+        let payload = self.builder.ptr_to_int(value.into_pointer_value(), self.context.i64_type(), "rsv_p");
+        Some(self.stack_view_box(tag, payload))
+    }
+
     /// Store `value` into a typed index-signature map (`lin_map_set`, ADR-026).
     ///
     /// `elem_ty` is the map's value type `T` (from `Type::Map(T)`); `val_ty` is the source
@@ -1427,6 +1439,10 @@ impl<'ctx> Codegen<'ctx> {
                 &[map_ptr.into(), key_ptr.into(), stack_tagged.into()]);
             return;
         }
+        if let Some(view) = self.record_slot_view(value, val_ty, elem_ty) {
+            self.map_write(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), view.into()]);
+            return;
+        }
         let val_is_fresh_box = !Self::is_union_type(val_ty);
         let val_tagged = if val_is_fresh_box {
             self.box_for_slot(value, val_ty, elem_ty)
@@ -1461,6 +1477,10 @@ impl<'ctx> Codegen<'ctx> {
             let stack_tagged = self.build_tagged_val_alloca(&coerced, elem_ty);
             self.map_write(self.rt.map_set_int,
                 &[map_ptr.into(), int_key.into(), stack_tagged.into()]);
+            return;
+        }
+        if let Some(view) = self.record_slot_view(value, val_ty, elem_ty) {
+            self.map_write(self.rt.map_set_int, &[map_ptr.into(), int_key.into(), view.into()]);
             return;
         }
         // A flat-nullable union (`Int64 | Null` as `{ i1, i64 }`) is not a `TaggedVal*`: materialise a
@@ -3318,6 +3338,9 @@ impl<'ctx> Codegen<'ctx> {
                 if !fields.contains_key(field) {
                     return self.null_value_for(result_ty);
                 }
+                if fields[field].is_read_from_boxed_record(result_ty) {
+                    return self.boxed_record_field(obj, field, obj_ty, &fields, result_ty);
+                }
                 let projected = self.unbox_tagged_val_to_type(obj, obj_ty);
                 if projected.is_pointer_value() {
                     let raw = self.sealed_field_get(projected, field, &fields, result_ty);
@@ -3356,6 +3379,73 @@ impl<'ctx> Codegen<'ctx> {
         } else { ptr_ty.const_null().into() }
     }
 
+
+    /// The field `field` of the boxed value `obj`, which is statically the record `obj_ty` and whose
+    /// field type needs no conversion that allocates: a map is looked up, a record of this layout is
+    /// loaded from, and anything else is converted to the layout first. The result is borrowed.
+    fn boxed_record_field(
+        &mut self,
+        obj: BasicValueEnum<'ctx>,
+        field: &str,
+        obj_ty: &Type,
+        fields: &indexmap::IndexMap<String, Type>,
+        result_ty: &Type,
+    ) -> BasicValueEnum<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let map_bb = self.context.append_basic_block(llvm_fn, "brf_map");
+        let other_bb = self.context.append_basic_block(llvm_fn, "brf_other");
+        let record_bb = self.context.append_basic_block(llvm_fn, "brf_record");
+        let load_bb = self.context.append_basic_block(llvm_fn, "brf_load");
+        let convert_bb = self.context.append_basic_block(llvm_fn, "brf_convert");
+        let merge_bb = self.context.append_basic_block(llvm_fn, "brf_merge");
+        let tag = self.builder.call(self.rt.get_tag, &[obj.into()], "brf_tag").try_as_basic_value().unwrap_basic().into_int_value();
+        let is_map = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_MAP as u64, false), "brf_ismap");
+        self.builder.conditional_branch(is_map, map_bb, other_bb);
+
+        self.builder.position_at_end(map_bb);
+        let map = self.builder.call(self.rt.unbox_ptr, &[obj.into()], "brf_mapp").try_as_basic_value().unwrap_basic();
+        let key = self.compile_string_lit(field).into_pointer_value();
+        let tagged = self.emit_map_get(map, key, "brf_get").try_as_basic_value().unwrap_basic();
+        let from_map = self.unbox_tagged_val_to_type(tagged, &fields[field]);
+        let map_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+
+        self.builder.position_at_end(other_bb);
+        let is_record = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(lin_common::tags::TAG_RECORD as u64, false), "brf_isrec");
+        self.builder.conditional_branch(is_record, record_bb, convert_bb);
+
+        self.builder.position_at_end(record_bb);
+        let record = self.builder.call(self.rt.unbox_ptr, &[obj.into()], "brf_recp").try_as_basic_value().unwrap_basic().into_pointer_value();
+        let named_p = unsafe { self.builder.gep(i8_ty, record, &[i64_ty.const_int(16, false)], "brf_ndp") };
+        let named = self.builder.load(ptr_ty, named_p, "brf_nd").into_pointer_value();
+        let target = self.sealed_named_descriptor(fields);
+        let same = self.builder.int_compare(
+            IntPredicate::EQ,
+            self.builder.ptr_to_int(named, i64_ty, "brf_nd_i"),
+            self.builder.ptr_to_int(target, i64_ty, "brf_tnd_i"),
+            "brf_same");
+        self.builder.conditional_branch(same, load_bb, convert_bb);
+
+        self.builder.position_at_end(load_bb);
+        let from_record = self.sealed_field_get(record.into(), field, fields, result_ty);
+        let load_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+
+        self.builder.position_at_end(convert_bb);
+        let projected = self.unbox_tagged_val_to_type(obj, obj_ty);
+        let from_converted = self.sealed_field_get(projected, field, fields, result_ty);
+        self.emit_sealed_release(projected, fields);
+        let convert_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(merge_bb);
+
+        self.builder.position_at_end(merge_bb);
+        let phi = self.builder.phi(from_record.get_type(), "brf_value");
+        phi.add_incoming(&[(&from_map, map_end), (&from_record, load_end), (&from_converted, convert_end)]);
+        phi.as_basic_value()
+    }
 
     /// Read a SEALED-RECORD-ARRAY field (`Pt[]`) out of a MAP-BACKED (boxed) object slot, returning an
     /// OWNED (+1) packed array. A literal-built object stores the still-packed `0xFD`/`0xFE` array

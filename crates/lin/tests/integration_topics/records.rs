@@ -17418,3 +17418,132 @@ go(1)
     let lost = src.replace("go(1)\n", "val wider: Wide = { \"extra\": \"\", \"id\": 1, \"name\": \"n\", \"tags\": [], \"note\": null }\nprint(change(wider))\n");
     assert!(run_expect_err(&lost).contains("this record was copied when it was converted"));
 }
+
+/// Field reads and `is` tests on a union held as a box: variants kept as maps (a list of the union
+/// keeps them so) and records boxed by pointer in `T | Error`, with writes between the reads.
+#[test]
+fn test_narrowed_field_reads_of_a_boxed_union() {
+    let src = r#"
+import { print } from "std/io"
+import { push, length } from "std/array"
+import { range, for } from "std/iter"
+
+type Leaf = { "kind": "leaf", "name": String, "n": Int32, "flag": Boolean, "w": Float64, "big": Int64 }
+type Node = { "kind": "node", "name": String, "kids": T[] }
+type T = Leaf | Node
+type U = { "name": String, "n": Int32 }
+
+val show = (t: T): String =>
+  match t
+    is Leaf => "${t["name"]} ${t["n"]} ${t["flag"]} ${t["w"]} ${t["big"]}"
+    is Node => "${t["name"]} ${t["kids"].length()}"
+
+val rename = (t: T): String =>
+  match t
+    is Leaf =>
+      val before = t["name"]
+      t["name"] = "${before}!"
+      return "${before} ${t["name"]}"
+    is Node =>
+      val kids = t["kids"]
+      t["kids"] = []
+      kids.push({ "kind": "leaf", "name": "x", "n": 7, "flag": false, "w": 1.5, "big": 5 })
+      return "${kids.length()} ${t["kids"].length()}"
+
+val find = (i: Int32): U | Error =>
+  if i < 0 then return { "type": "error", "message": "none" }
+  return { "name": "u${i}", "n": i }
+
+val touch = (x: U | Error): String =>
+  match x
+    is Error => x["message"]
+    is U =>
+      val a = x["name"]
+      x["name"] = "${a}?"
+      return "${a} ${x["name"]} ${x["n"]}"
+
+var last = ""
+range(0, 500).for(i =>
+  val a: T = { "kind": "leaf", "name": "leaf${i}", "n": i, "flag": i % 2 == 0, "w": 2.25, "big": 9000000000 }
+  val b: T = { "kind": "node", "name": "node${i}", "kids": [a] }
+  val u = find(i)
+  last = "${show(a)} | ${show(b)} | ${rename(a)} | ${rename(b)} | ${show(a)} | ${touch(u)} | ${touch(u)} | ${touch(find(-1))}"
+)
+print(last)
+"#;
+    let expected = [
+        "leaf499 499 false 2.25 9000000000 | node499 1 | leaf499 leaf499! | 2 0 | leaf499! 499 false 2.25 9000000000 | u499 u499? 499 | u499? u499?? 499 | none",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+/// A record stored into a map slot of its own type is held by the map, not copied, and the map's
+/// reference to it is counted.
+#[test]
+fn test_record_stored_in_a_map_is_shared_and_counted() {
+    let src = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+
+type U = { "name": String, "n": Int32 }
+
+val store: { String: U } = {}
+val byId: { Int32: U } = {}
+val held: U = { "name": "held", "n": 1 }
+store["h"] = held
+held["n"] = 2
+val back = store["h"]
+if back != null then back["name"] = "renamed"
+print("${store["h"]} ${held}")
+range(0, 1000).for(i =>
+  val fresh: U = { "name": "f${i}", "n": i }
+  store["a"] = fresh
+  store["b"] = fresh
+  byId[1] = fresh
+  byId[2] = fresh
+  store["a"] = held
+  byId[1] = held
+)
+print("${store["a"]} ${store["b"]} ${byId[1]} ${byId[2]}")
+"#;
+    let expected = [
+        r#"{"name": "renamed", "n": 2} {"name": "renamed", "n": 2}"#,
+        r#"{"name": "renamed", "n": 2} {"name": "f999", "n": 999} {"name": "renamed", "n": 2} {"name": "f999", "n": 999}"#,
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
+
+#[test]
+fn test_match_in_statement_position_runs_its_arm() {
+    let src = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+
+type A = { "kind": "a", "n": Int32 }
+type B = { "kind": "b", "s": String }
+type E = A | B
+
+val seen: { String: Int32 } = {}
+var other = 0
+val note = (e: E): Int32 =>
+  match e
+    is A => seen["a"] = (seen["a"] ?? 0) + e["n"]
+    is B => if e["s"] == "x" then other = other + 1 else seen[e["s"]] = 1
+  return other
+
+var total = 0
+range(0, 6).for(i =>
+  val e: E = if i % 2 == 0 then { "kind": "a", "n": i } else { "kind": "b", "s": if i == 1 then "x" else "y" }
+  total = note(e)
+)
+print("${seen} ${total}")
+"#;
+    let expected = [r#"{"a": 6, "y": 1} 1"#];
+    assert_eq!(run(src), expected);
+}

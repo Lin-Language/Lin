@@ -580,40 +580,21 @@ pub(crate) fn emit_discriminator(
                 });
                 return dst;
             }
-            // got = scrut[key]
-            let key_temp = builder.const_temp(Const::Str(key.clone()));
-            // One set of operand types for the emitted Index AND its ownership decision, so the
-            // release registered below can never drift from what codegen produces.
-            // A `S | Null` scrutinee that reached here was boxed at match entry: index the box.
-            let got_obj_ty = if is_nullable_sum(scrut_ty) { Type::TypeVar(u32::MAX) } else { scrut_ty.clone() };
-            let got_key_ty = Type::Str;
-            let got_ty = Type::TypeVar(u32::MAX);
-            let got = builder.alloc_temp(got_ty.clone());
-            builder.emit(Instruction::Index {
-                dst: got,
-                object: scrut,
-                key: key_temp,
-                obj_ty: got_obj_ty,
-                key_ty: got_key_ty,
-                result_ty: got_ty.clone(),
-                nonneg: false,
-                proven_inbounds: false,
+            // Borrowed: the field is compared where it is, so no box of it is made.
+            let dst = builder.alloc_temp(Type::Bool);
+            builder.emit(Instruction::HasPattern {
+                dst,
+                val: scrut,
+                pattern: HasDesc {
+                    required_fields: vec![],
+                    require_object: false,
+                    str_fields: vec![(key.clone(), value.clone())],
+                    string_fields: vec![],
+                    by_type: false,
+                    layouts: vec![],
+                },
             });
-            // lit = box("value")
-            let lit_raw = builder.const_temp(Const::Str(value.clone()));
-            let lit = box_to_json(lit_raw, &Type::Str, builder);
-            let eq = builder.alloc_temp(Type::Bool);
-            builder.emit(Instruction::Binary {
-                dst: eq,
-                op: BinOp::Eq,
-                lhs: got,
-                rhs: lit,
-                operand_ty: Type::TypeVar(u32::MAX),
-                ty: Type::Bool,
-            });
-            // `eq` is a Bool (not RC) so it survives; transient RC temps (fetched
-            // field, boxed literal) are released in this scope.
-            eq
+            dst
         }
     }
 }
