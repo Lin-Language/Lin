@@ -3366,30 +3366,27 @@ pub unsafe extern "C-unwind" fn lin_string_from_utf8(arr: *const u8) -> *mut u8 
         return make_error_tagged("fromUtf8: null byte array");
     }
     let len = lin_array_length(lin_arr) as usize;
-    let mut bytes: Vec<u8> = Vec::with_capacity(len);
     let elem_tag = (*lin_arr).elem_tag;
-    if elem_tag == TAG_UINT8 || elem_tag == TAG_INT8 {
-        // Flat 1-byte buffer: copy the raw bytes directly.
-        let data = (*lin_arr).data as *const u8;
-        for i in 0..len {
-            bytes.push(*data.add(i));
-        }
+    let boxed: Vec<u8>;
+    let bytes: &[u8] = if (elem_tag == TAG_UINT8 || elem_tag == TAG_INT8) && len > 0 {
+        std::slice::from_raw_parts((*lin_arr).data as *const u8, len)
     } else {
         // Tagged / wider-element arrays: box each element and truncate to a byte.
-        for i in 0..len as i64 {
-            let tv_ptr = lin_array_get_tagged(lin_arr, i);
-            let v = if tv_ptr.is_null() {
-                0u8
-            } else {
+        boxed = (0..len as i64)
+            .map(|i| {
+                let tv_ptr = lin_array_get_tagged(lin_arr, i);
+                if tv_ptr.is_null() {
+                    return 0u8;
+                }
                 let payload = (*tv_ptr).payload;
                 // Cached-box-safe free: flat-int reads may return an immutable cached static box.
                 crate::tagged::lin_tagged_release(tv_ptr as *mut u8);
                 payload as u8
-            };
-            bytes.push(v);
-        }
-    }
-    match std::str::from_utf8(&bytes) {
+            })
+            .collect();
+        &boxed
+    };
+    match std::str::from_utf8(bytes) {
         Ok(s) => alloc_tagged(TAG_STR, lin_string_from_bytes(s.as_ptr(), s.len() as u32) as u64),
         Err(_) => make_error_tagged("fromUtf8: invalid UTF-8 byte sequence"),
     }

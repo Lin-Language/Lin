@@ -32,6 +32,21 @@ val s = suite("std/string", [
     ]
   ),
 
+  test("fromUtf8 reads all of a list and nothing past it", () =>
+    val empty: UInt8[] = []
+    var grown: UInt8[] = []
+    range(0, 3).for(i => grown.push(226u8))
+    var cut: UInt8[] = [104u8, 226u8, 130u8]
+    var whole: UInt8[] = []
+    range(0, 5000).for(i => whole.push(97u8))
+    return [
+      expect(utf8Len(fromUtf8(empty))).toBe(0),
+      expect(utf8Len(fromUtf8(grown))).toBe(-1),
+      expect(utf8Len(fromUtf8(cut))).toBe(-1),
+      expect(utf8Len(fromUtf8(whole))).toBe(5000)
+    ]
+  ),
+
   test("interpolation of typed containers matches toString", () =>
     val m: { String: Int32 } = { "a": 1, "b": 2 }
     val ms: { String: String } = { "a": "x" }
