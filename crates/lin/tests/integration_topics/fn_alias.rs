@@ -92,7 +92,7 @@ print(toString(f(1)))
     let dir = TempProject::new("alias_ir", &[("lib.lin", LIB), ("re.lin", RE), ("main.lin", main)]);
     let out = build(&dir, &[("LIN_EMIT_IR", "1"), ("LIN_NO_OPT", "1")]);
     assert_eq!(String::from_utf8_lossy(&out.stdout), "8\n");
-    let ir = fs::read_to_string(dir.path("main.ll")).expect("no .ll emitted");
+    let ir = fs::read_to_string(dir.path("main.out.ll")).expect("no .ll emitted");
     let body = ir.split("\ndefine ").find(|f| f.lines().next().is_some_and(|l| l.contains("@f("))).expect("no f");
     let body = &body[..body.find("\n}").unwrap_or(body.len())];
     assert!(body.matches("_step(i32").count() == 2 && !body.contains("%ir_ind"), "{body}");
