@@ -238,7 +238,7 @@ pub(crate) fn subst_type(ty: &Type, subs: &HashMap<u32, Type>) -> Type {
             if !*sealed && fields.values().any(hidden) {
                 Type::object_sealing(substituted)
             } else {
-                Type::Object { fields: substituted, sealed: *sealed, name: None }
+                Type::Object { fields: substituted.into(), sealed: *sealed, name: None }
             }
         }
         Type::Function { params, ret, required, lset, opaque } => Type::Function {
@@ -272,7 +272,7 @@ fn unroll_named_nullable_binding(ty: &Type) -> Type {
     Type::Union(
         ms.iter()
             .map(|m| match m {
-                Type::Named(n) => Type::Object { fields: fields.clone(), sealed: true, name: Some(n.clone()) },
+                Type::Named(n) => Type::Object { fields: fields.clone().into(), sealed: true, name: Some(n.clone()) },
                 other => other.clone(),
             })
             .collect(),
@@ -287,7 +287,7 @@ fn unroll_named_nullable_binding(ty: &Type) -> Type {
 fn unroll_named_record_binding(ty: &Type) -> Type {
     let Type::Named(n) = ty else { return ty.clone() };
     let Some(fields) = Type::named_record_fields(n) else { return ty.clone() };
-    let resolved = Type::Object { fields, sealed: true, name: Some(n.clone()) };
+    let resolved = Type::Object { fields: fields.into(), sealed: true, name: Some(n.clone()) };
     if crate::lower::is_sealed_scalar_repr(&resolved) { resolved } else { ty.clone() }
 }
 
@@ -3462,7 +3462,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                         if let Some(id) = &lin_check::compat::hidden_leaf_id(&p.ty) {
                             if !subs.contains_key(id) {
                                 if let Some(Type::Object { fields, .. }) = lin_check::compat::record_bound(*id) {
-                                    subs.insert(*id, Type::object_sealing(fields));
+                                    subs.insert(*id, Type::object_sealing(fields.into()));
                                 }
                             }
                         }
@@ -3619,11 +3619,11 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             for field in bf.values_mut() {
                                 *field = subst_type(field, &subs);
                             }
-                            let closed = Type::object_sealing(bf);
+                            let closed = Type::object_sealing(bf.into());
                             jparams[i].ty = closed.clone();
                             let inst = match subs.get(id) {
                                 Some(Type::Named(n)) => Type::named_record_fields(n)
-                                    .map(|fields| Type::Object { fields, sealed: true, name: Some(n.clone()) }),
+                                    .map(|fields| Type::Object { fields: fields.into(), sealed: true, name: Some(n.clone()) }),
                                 other => other.cloned(),
                             };
                             if let Some(inst @ Type::Object { .. }) = inst {
@@ -3634,7 +3634,7 @@ fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
                             }
                             let arg_layout = match args.get(i).map(|a| a.ty()) {
                                 Some(Type::Named(n)) => Type::named_record_fields(&n)
-                                    .map(|fields| Type::Object { fields, sealed: true, name: Some(n.clone()) }),
+                                    .map(|fields| Type::Object { fields: fields.into(), sealed: true, name: Some(n.clone()) }),
                                 other => other,
                             };
                             if let Some(t @ Type::Object { .. }) = arg_layout {

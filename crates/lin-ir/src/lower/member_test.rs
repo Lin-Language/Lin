@@ -139,7 +139,7 @@ pub(super) fn member_test(scrut_ty: &Type, target: &Type, named_defs: &[(String,
     }
     let wanted = resolve_object_fields(target, named_defs).filter(|f| !f.is_empty())?;
     let records: Vec<&Fields> =
-        scrut.iter().filter_map(|m| if let Type::Object { fields, .. } = m { Some(fields) } else { None }).collect();
+        scrut.iter().filter_map(|m| if let Type::Object { fields, .. } = m { Some(&**fields) } else { None }).collect();
     let wanted_shape = telling(shape(wanted), wanted, &records);
     let others = (|| {
         if holds_literal(target, named_defs, &mut Vec::new()) {

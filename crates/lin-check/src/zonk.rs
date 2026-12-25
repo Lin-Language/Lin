@@ -73,7 +73,7 @@ fn zonk_type_guarded(ty: &Type, subs: &HashMap<u32, Type>, expanding: &mut Vec<u
             for (k, v) in fields {
                 out.insert(k.clone(), zonk_type_guarded(v, subs, expanding));
             }
-            Type::Object { fields: out, sealed: *sealed, name: name.clone() }
+            Type::Object { fields: out.into(), sealed: *sealed, name: name.clone() }
         }
         _ => ty.clone(),
     }

@@ -175,7 +175,7 @@ pub(crate) fn try_lower_sealed_literal_into_named(
     if !afields.keys().all(|k| fields.iter().any(|(fk, _)| fk == k)) {
         return None;
     }
-    let sealed_ty = Type::sealed_object(afields.clone());
+    let sealed_ty = Type::sealed_object(afields.clone().into());
     try_lower_sealed_literal(a, &sealed_ty, builder, ctx)
 }
 
@@ -1229,8 +1229,8 @@ pub(crate) fn callback_signature(expr: &TypedExpr) -> (Vec<Type>, Type) {
     }
 }
 
-/// `append(list, item)` and `concat(a, b)` over lists as intrinsics, so that codegen may extend the
-/// first list when the call consumes it.
+/// `append(list, item)`, `prepend(list, item)` and `concat(a, b)` over lists as intrinsics, so that
+/// codegen may extend the first list when the call consumes it.
 fn lower_list_join(
     name: &str,
     args: &[TypedExpr],
@@ -1242,12 +1242,12 @@ fn lower_list_join(
     let [list, other] = args else { return None };
     let Type::Array(elem) = list.ty() else { return None };
     let intrinsic = match name {
-        "append"
+        "append" | "prepend"
             if *result_type == list.ty()
                 && other.ty() == *elem
                 && (elem.is_flat_scalar() || elem.is_string_ish() || elem.is_any_val() || is_sealed_scalar_repr(&elem)) =>
         {
-            Intrinsic::ArrayAppend
+            if name == "append" { Intrinsic::ArrayAppend } else { Intrinsic::ArrayPrepend }
         }
         "concat" if is_union_ty(result_type) && matches!(other.ty(), Type::Array(_)) => Intrinsic::ArrayConcat,
         _ => return None,

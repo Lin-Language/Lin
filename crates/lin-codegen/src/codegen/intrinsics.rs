@@ -1056,7 +1056,7 @@ impl<'ctx> Codegen<'ctx> {
                 // (`is_union_type`) value passes through unboxed.
                 let raw_nr = |idx: usize| matches!(arg_reprs.get(idx), Some(lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::NullableRecord { .. })));
                 // A RAW nullable record pointer (`R | Null`) is a union TYPE but not a boxed TaggedVal.
-                let v_boxed = self.box_arg_for_runtime(v, &v_ty, raw_nr(0));
+                let v_boxed = self.box_arg_for_transfer(v, &v_ty, raw_nr(0));
                 let f = self.get_or_declare_fn("lin_shared_new", ptr_ty.fn_type(&[ptr_ty.into()], false));
                 let r = self.builder.call(f, &[v_boxed.into()], "ir_shared_new").try_as_basic_value().unwrap_basic();
                 self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr(0), arg_reprs.get(0));
@@ -1096,7 +1096,7 @@ impl<'ctx> Codegen<'ctx> {
                 // `lin_shared_*` deep-copies a boxed value across the thread boundary. Only an already-boxed
                 // (`is_union_type`) value passes through unboxed.
                 let raw_nr = matches!(arg_reprs.get(1), Some(lin_ir::repr::Repr::Packed(lin_ir::repr::Layout::NullableRecord { .. })));
-                let v_boxed = self.box_arg_for_runtime(v, &v_ty, raw_nr);
+                let v_boxed = self.box_arg_for_transfer(v, &v_ty, raw_nr);
                 let f = self.get_or_declare_fn("lin_shared_set", ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
                 let r = self.builder.call(f, &[s.into(), v_boxed.into()], "ir_shared_set").try_as_basic_value().unwrap_basic();
                 self.release_materialised_sum_box(v, v_boxed, &v_ty, raw_nr, arg_reprs.get(1));
@@ -1223,7 +1223,7 @@ impl<'ctx> Codegen<'ctx> {
                 // a raw `LinObject*`/`LinArray*`/`LinString*` message is a pointer but not a boxed
                 // TaggedVal, and `lin_worker_request` requires a boxed value to deep-copy for transfer.
                 let msg_nr = Self::arg_is_raw_nullable_record(arg_reprs, 1);
-                let msg_ptr = self.box_arg_for_runtime(msg, &msg_ty, msg_nr);
+                let msg_ptr = self.box_arg_for_transfer(msg, &msg_ty, msg_nr);
                 let req_fn = self.get_or_declare_fn(
                     if *intrinsic == Intrinsic::RequestLast { "lin_worker_request_last" } else { "lin_worker_request" },
                     ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
@@ -1252,7 +1252,7 @@ impl<'ctx> Codegen<'ctx> {
                 // generic-emitter crash). Only an already-boxed value (`is_union_type`: AnyVal / union /
                 // TypeVar / Named / Shared / Stream) is passed through unboxed.
                 let msg_nr = Self::arg_is_raw_nullable_record(arg_reprs, 1);
-                let msg_ptr = self.box_arg_for_runtime(msg, &msg_ty, msg_nr);
+                let msg_ptr = self.box_arg_for_transfer(msg, &msg_ty, msg_nr);
                 let msg_fn = self.get_or_declare_fn(
                     if *intrinsic == Intrinsic::MessageLast { "lin_worker_message_last" } else { "lin_worker_message" },
                     self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));

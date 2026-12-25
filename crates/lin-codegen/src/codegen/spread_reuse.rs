@@ -36,7 +36,9 @@ fn spread_build(func: &lir::LinFunction, ins: &Instruction) -> Option<(lir::Temp
     let (dst, first, rest) = match ins {
         Instruction::MakeArray { dst, elements, spreads, .. } => {
             let (at, first) = *spreads.first()?;
-            if at != 0 || !matches!(func.temp_types.get(&dst), Some(Type::Array(_))) {
+            // A list written in front of its one spread is appended to it and then moved.
+            let in_front = spreads.len() == 1 && at == elements.len();
+            if (at != 0 && !in_front) || !matches!(func.temp_types.get(&dst), Some(Type::Array(_))) {
                 return None;
             }
             let rest = spreads[1..].iter().map(|(_, t)| *t).chain(elements.iter().copied()).collect();
@@ -56,7 +58,7 @@ fn spread_build(func: &lir::LinFunction, ins: &Instruction) -> Option<(lir::Temp
                 .collect();
             (*dst, first, rest)
         }
-        Instruction::CallIntrinsic { dst, intrinsic: lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayConcat, args, .. } => {
+        Instruction::CallIntrinsic { dst, intrinsic: lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayPrepend | lir::Intrinsic::ArrayConcat, args, .. } => {
             let [list, other] = args.as_slice() else { return None };
             return Some((*dst, *list, vec![*other]));
         }
@@ -630,7 +632,9 @@ impl<'ctx> Codegen<'ctx> {
             None => Vec::new(),
         };
         let value = *temps.get(other)?;
-        let append = matches!(intrinsic, lir::Intrinsic::ArrayAppend);
+        let prepend = matches!(intrinsic, lir::Intrinsic::ArrayPrepend);
+        // A prepend is an append whose item is then moved to the front.
+        let append = prepend || matches!(intrinsic, lir::Intrinsic::ArrayAppend);
         // The item is boxed as a call passing it as `AnyVal` would box it.
         let boxed = match func.temp_types.get(other) {
             Some(ty) if append && !Self::is_union_type(ty) => {
@@ -664,6 +668,11 @@ impl<'ctx> Codegen<'ctx> {
             }
             None => copy(self),
         };
+        if prepend {
+            let rotate = self.get_or_declare_fn("lin_list_rotate_front",
+                self.context.void_type().fn_type(&[ptr_ty.into(), self.context.i64_type().into()], false));
+            self.builder.call(rotate, &[result.into(), self.context.i64_type().const_int(1, false).into()], "");
+        }
         if let Some((boxed, owns_payload)) = boxed {
             let drop = if owns_payload { "lin_tagged_release" } else { "lin_tagged_free_box" };
             let drop = self.get_or_declare_fn(drop, self.context.void_type().fn_type(&[ptr_ty.into()], false));

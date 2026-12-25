@@ -348,6 +348,7 @@ pub struct Codegen<'ctx> {
     reading_params: std::collections::HashSet<(String, usize)>,
     /// Set while a record is converted for a parameter that only reads it, which needs no mark.
     converting_for_reader: bool,
+    conversion_helpers: indexmap::IndexMap<(String, bool), FunctionValue<'ctx>>,
     marks_record_copies: bool,
 }
 
@@ -500,6 +501,7 @@ impl<'ctx> Codegen<'ctx> {
             copied_records: Default::default(),
             reading_params: Default::default(),
             converting_for_reader: false,
+            conversion_helpers: Default::default(),
             marks_record_copies: false,
         }
     }
@@ -3431,7 +3433,7 @@ impl<'ctx> Codegen<'ctx> {
                                 }
                                 continue;
                             }
-                            if matches!(intrinsic, lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayConcat) {
+                            if matches!(intrinsic, lir::Intrinsic::ArrayAppend | lir::Intrinsic::ArrayPrepend | lir::Intrinsic::ArrayConcat) {
                                 let joined = self.compile_list_join(
                                     func, intrinsic, args, spread_reuses.get(dst), &mut temp_map, &mut ir_global_vals,
                                     (&param_allocs, &tco_owns, tco_env_offset), ir_fn_to_llvm[&func.id],
@@ -4258,6 +4260,12 @@ impl<'ctx> Codegen<'ctx> {
                                 arr_v
                             };
                             self.unpin_operands(func, pins, &mut temp_map);
+                            // In place, `[x, ...xs]` was built as `[...xs, x]`.
+                            if let (Some(_), Some(&(front @ 1.., _))) = (reuse, spreads.first()) {
+                                let rotate = self.get_or_declare_fn("lin_list_rotate_front",
+                                    void_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+                                self.builder.call(rotate, &[arr.into(), i64_ty.const_int(front as u64, false).into()], "");
+                            }
                             if matches!(func.temp_types.get(dst), Some(Type::FixedArray(_))) {
                                 self.fix_list_length(arr, elements.len());
                             }

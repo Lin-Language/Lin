@@ -10,7 +10,7 @@
 
 use crate::memory::lin_alloc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
 /// A raw pointer asserted safe to move across threads. We uphold the invariant manually: the
@@ -24,7 +24,8 @@ unsafe impl Send for SendPtr {}
 /// or an error message captured at the thread boundary (built into an `Error` object lazily at
 /// `await`, to keep object construction on the awaiting thread).
 pub(crate) enum PromiseState {
-    Pending,
+    /// `true` once a thread is waiting for the outcome, so that publishing has someone to wake.
+    Pending(bool),
     Resolved(SendPtr),
     Failed(String),
 }
@@ -47,6 +48,19 @@ impl Drop for PromiseState {
 /// The mutex and condvar a promise and the thread resolving it share.
 pub(crate) type SharedPromise = (Mutex<PromiseState>, Condvar);
 
+/// Block on `cvar` until `state` settles or `limit` passes. Every wait for a promise goes through
+/// here: `publish` only wakes a promise marked as waited for.
+pub(crate) fn wait_pending(cvar: &Condvar, mut state: MutexGuard<'_, PromiseState>, limit: Option<std::time::Duration>) {
+    if let PromiseState::Pending(waited) = &mut *state {
+        *waited = true;
+    }
+    let pending = |s: &mut PromiseState| matches!(s, PromiseState::Pending(_));
+    match limit {
+        Some(limit) => drop(cvar.wait_timeout_while(state, limit, pending).unwrap()),
+        None => drop(cvar.wait_while(state, pending).unwrap()),
+    }
+}
+
 /// Wakes `race`, which waits for any of several promises: a count of settlements seen while
 /// anything was racing.
 static SETTLED: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
@@ -57,11 +71,14 @@ pub(crate) fn publish(promise: &SharedPromise, outcome: Result<*mut u8, String>)
     let (lock, cvar) = promise;
     {
         let mut state = lock.lock().unwrap();
+        let waited = matches!(*state, PromiseState::Pending(true));
         *state = match outcome {
             Ok(v) => PromiseState::Resolved(SendPtr(v)),
             Err(msg) => PromiseState::Failed(msg),
         };
-        cvar.notify_all();
+        if waited {
+            cvar.notify_all();
+        }
     }
     // Pairs with the fence in `lin_race`: either this sees the racer, or the racer sees the state.
     std::sync::atomic::fence(Ordering::SeqCst);
@@ -203,12 +220,7 @@ pub unsafe fn handle_release(h: *const u8) {
     }
     std::sync::atomic::fence(std::sync::atomic::Ordering::Acquire);
     {
-        let queue = Arc::clone(&(*pool).queue);
-        {
-            let mut state = queue.tasks.lock().unwrap();
-            state.shutdown = true;
-        }
-        queue.cvar.notify_all();
+        Arc::clone(&(*pool).queue).shut_down();
     }
     // Dropping the struct detaches the JoinHandles and drops the pool's `Arc<PoolQueue>`.
     std::ptr::drop_in_place(pool);
@@ -231,13 +243,64 @@ unsafe fn worker_release(w: *mut LinWorker) {
 }
 
 /// Shared task queue + shutdown flag, guarded by a mutex with a condvar for idle workers.
-struct PoolQueue {
-    tasks: Mutex<PoolQueueState>,
+///
+/// At most one wake-up is in flight: a push wakes a parked worker only if none is already on its way,
+/// and a worker that takes a task and leaves more behind wakes the next. A task cannot be stranded,
+/// since every awake worker looks at the queue under the lock before it parks.
+struct PoolQueue<T = PoolTask> {
+    tasks: Mutex<PoolQueueState<T>>,
     cvar: Condvar,
 }
-struct PoolQueueState {
-    queue: std::collections::VecDeque<PoolTask>,
+struct PoolQueueState<T> {
+    queue: std::collections::VecDeque<T>,
     shutdown: bool,
+    parked: usize,
+    waking: bool,
+}
+
+impl<T> PoolQueue<T> {
+    fn new() -> Self {
+        let state = PoolQueueState { queue: std::collections::VecDeque::new(), shutdown: false, parked: 0, waking: false };
+        PoolQueue { tasks: Mutex::new(state), cvar: Condvar::new() }
+    }
+
+    fn wake_one(&self, state: &mut PoolQueueState<T>) {
+        if state.parked > 0 && !state.waking {
+            state.waking = true;
+            self.cvar.notify_one();
+        }
+    }
+
+    fn push(&self, task: T) {
+        let mut state = self.tasks.lock().unwrap();
+        state.queue.push_back(task);
+        self.wake_one(&mut state);
+    }
+
+    /// The next task, waiting for one; `None` once the queue is shut down and empty.
+    fn take(&self) -> Option<T> {
+        let mut state = self.tasks.lock().unwrap();
+        loop {
+            if let Some(task) = state.queue.pop_front() {
+                if !state.queue.is_empty() {
+                    self.wake_one(&mut state);
+                }
+                return Some(task);
+            }
+            if state.shutdown {
+                return None;
+            }
+            state.parked += 1;
+            state = self.cvar.wait(state).unwrap();
+            state.parked -= 1;
+            state.waking = false;
+        }
+    }
+
+    fn shut_down(&self) {
+        self.tasks.lock().unwrap().shutdown = true;
+        self.cvar.notify_all();
+    }
 }
 
 /// An owned, deep-copied message crossing to a worker. It releases itself when dropped, so a message
@@ -266,6 +329,35 @@ enum WorkerMsg {
     Close,
 }
 unsafe impl Send for WorkerMsg {}
+
+/// How long a worker watches an empty mailbox before it parks, so that a sender keeping pace does
+/// not have to wake it for each message. An idle worker spends this much per message it receives and
+/// nothing while it waits.
+const MAILBOX_WATCH: std::time::Duration = std::time::Duration::from_micros(5);
+/// Polls made without giving up the CPU. Later ones yield, for when the sender has nowhere to run.
+const MAILBOX_SPINS: u32 = 64;
+
+fn receive_next<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
+    use std::sync::mpsc::{RecvError, TryRecvError};
+    let mut since = None;
+    let mut polls = 0;
+    loop {
+        match rx.try_recv() {
+            Ok(m) => return Ok(m),
+            Err(TryRecvError::Disconnected) => return Err(RecvError),
+            Err(TryRecvError::Empty) => {}
+        }
+        if since.get_or_insert_with(std::time::Instant::now).elapsed() >= MAILBOX_WATCH {
+            return rx.recv();
+        }
+        polls += 1;
+        if polls < MAILBOX_SPINS {
+            std::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
 
 /// A worker's reply to a `request`: the handler's result, or an error if the handler faulted
 /// (the worker survives a faulting message; the in-flight request gets the diagnostic, §24.6.5).
@@ -462,7 +554,7 @@ unsafe fn spawn_thunk(thunk: *mut u8, dying: bool) -> *mut LinPromise {
         8 + count * 8
     };
 
-    let inner = Arc::new((Mutex::new(PromiseState::Pending), Condvar::new()));
+    let inner = Arc::new((Mutex::new(PromiseState::Pending(false)), Condvar::new()));
     let inner_for_thread = Arc::clone(&inner);
     // Capture the pointers as usize (unconditionally Send) and recast inside; the safety
     // invariant — env_copy is a thread-private deep copy, fn_ptr is read-only code — is
@@ -510,7 +602,7 @@ pub unsafe extern "C-unwind" fn lin_stream_promise(s: *mut u8) -> *mut LinPromis
             Err(msg) => lin_make_promise(make_error_tagged(&msg)),
         };
     }
-    let inner = Arc::new((Mutex::new(PromiseState::Pending), Condvar::new()));
+    let inner = Arc::new((Mutex::new(PromiseState::Pending(false)), Condvar::new()));
     let inner_for_thread = Arc::clone(&inner);
     // The caller BORROWS `s` (like every other stream op: it releases its own reference at scope
     // exit, #272), so the worker takes its OWN shell + `StreamBox` reference (atomic rc). The
@@ -572,8 +664,9 @@ unsafe fn await_impl(promise: *mut LinPromise, take: Take) -> *mut u8 {
         let (lock, cvar) = &*inner;
         let mut state = lock.lock().unwrap();
         loop {
-            match &*state {
-                PromiseState::Pending => {
+            match &mut *state {
+                PromiseState::Pending(waited) => {
+                    *waited = true;
                     state = cvar.wait(state).unwrap();
                 }
                 PromiseState::Resolved(p) => {
@@ -625,7 +718,7 @@ unsafe fn poll_promise(promise: *mut LinPromise) -> Option<Result<*mut u8, Strin
     let (lock, _cvar) = &*(*promise).inner;
     let state = lock.lock().unwrap();
     match &*state {
-        PromiseState::Pending => None,
+        PromiseState::Pending(_) => None,
         PromiseState::Resolved(p) => Some(Ok(p.0)),
         PromiseState::Failed(msg) => Some(Err(msg.clone())),
     }
@@ -672,11 +765,7 @@ unsafe fn wait_settled(promise: *mut LinPromise, limit: Option<std::time::Durati
     if !promise.is_null() {
         let (lock, cvar) = &*(*promise).inner;
         let state = lock.lock().unwrap();
-        let pending = |s: &mut PromiseState| matches!(s, PromiseState::Pending);
-        match limit {
-            Some(limit) => drop(cvar.wait_timeout_while(state, limit, pending).unwrap()),
-            None => drop(cvar.wait_while(state, pending).unwrap()),
-        }
+        wait_pending(cvar, state, limit);
     }
     poll_promise(promise)
 }
@@ -883,19 +972,7 @@ pub unsafe extern "C-unwind" fn lin_parallel(tasks: *mut u8) -> *mut u8 {
 unsafe fn pool_worker_loop(queue: Arc<PoolQueue>) {
     crate::fault::install_quiet_fault_hook();
     loop {
-        let task = {
-            let mut state = queue.tasks.lock().unwrap();
-            loop {
-                if let Some(t) = state.queue.pop_front() {
-                    break Some(t);
-                }
-                if state.shutdown {
-                    break None;
-                }
-                state = queue.cvar.wait(state).unwrap();
-            }
-        };
-        let Some(task) = task else { return };
+        let Some(task) = queue.take() else { return };
         let fn_ptr = task.fn_addr as *mut u8;
         let env_ptr = task.env_addr as *mut u8;
         let outcome = crate::fault::with_async_boundary(|| {
@@ -914,10 +991,7 @@ unsafe fn pool_worker_loop(queue: Arc<PoolQueue>) {
 #[no_mangle]
 pub unsafe extern "C" fn lin_thread_pool_new(n: i32) -> *mut LinThreadPool {
     let count = n.max(1) as usize;
-    let queue = Arc::new(PoolQueue {
-        tasks: Mutex::new(PoolQueueState { queue: std::collections::VecDeque::new(), shutdown: false }),
-        cvar: Condvar::new(),
-    });
+    let queue = Arc::new(PoolQueue::new());
     let mut workers = Vec::with_capacity(count);
     for _ in 0..count {
         let q = Arc::clone(&queue);
@@ -962,7 +1036,7 @@ unsafe fn pool_thunk(pool: *mut LinThreadPool, thunk: *mut u8, dying: bool) -> *
         8 + crate::transfer::capture_count(cap_desc) as u64 * 8
     };
 
-    let result = Arc::new((Mutex::new(PromiseState::Pending), Condvar::new()));
+    let result = Arc::new((Mutex::new(PromiseState::Pending(false)), Condvar::new()));
     let task = PoolTask {
         fn_addr: fn_ptr as usize,
         env_addr: env_copy as usize,
@@ -970,12 +1044,7 @@ unsafe fn pool_thunk(pool: *mut LinThreadPool, thunk: *mut u8, dying: bool) -> *
         env_size,
         result: Arc::clone(&result),
     };
-    {
-        let q = &(*pool).queue;
-        let mut state = q.tasks.lock().unwrap();
-        state.queue.push_back(task);
-        q.cvar.notify_one();
-    }
+    (*pool).queue.push(task);
     new_promise(result, None)
 }
 
@@ -1112,7 +1181,7 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
         }
         let _envs = ReleaseEnvs(msg_priv, close_priv);
         // Process messages sequentially until Close (or the sender is dropped).
-        while let Ok(m) = rx.recv() {
+        while let Ok(m) = receive_next(&rx) {
             match m {
                 WorkerMsg::Request { msg, reply } => {
                     let msg_ptr = msg.into_raw();
@@ -1487,7 +1556,7 @@ mod await_last_tests {
 
     /// A promise whose thread built a list of one string; `extra` more references to the string.
     unsafe fn list_from_a_thread(extra: u32) -> *mut LinPromise {
-        let inner = Arc::new((Mutex::new(PromiseState::Pending), Condvar::new()));
+        let inner = Arc::new((Mutex::new(PromiseState::Pending(false)), Condvar::new()));
         let worker = Arc::clone(&inner);
         let handle = std::thread::spawn(move || unsafe {
             let s = crate::string::lin_string_alloc(1);
@@ -1542,6 +1611,66 @@ mod await_last_tests {
             lin_tagged_release(got);
             lin_promise_release(promise as *const u8);
             lin_promise_release(promise as *const u8);
+        }
+    }
+
+    /// Every task is run, and `WORKERS` tasks that wait for one another all get a worker: a wake-up
+    /// that went missing would leave one queued behind workers that never come back for it.
+    #[test]
+    fn pool_queue_never_strands_a_task() {
+        const WORKERS: usize = 4;
+        for seed in 1..=300u64 {
+            let queue: Arc<PoolQueue<(u64, Option<Arc<std::sync::Barrier>>)>> = Arc::new(PoolQueue::new());
+            let done = Arc::new(AtomicU32::new(0));
+            let workers: Vec<_> = (0..WORKERS)
+                .map(|_| {
+                    let (queue, done) = (Arc::clone(&queue), Arc::clone(&done));
+                    std::thread::spawn(move || {
+                        while let Some((pause, barrier)) = queue.take() {
+                            for _ in 0..pause {
+                                std::thread::yield_now();
+                            }
+                            if let Some(barrier) = barrier {
+                                barrier.wait();
+                            }
+                            done.fetch_add(1, Ordering::SeqCst);
+                        }
+                    })
+                })
+                .collect();
+            let mut random = seed;
+            let mut next = |n: u64| {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                random % n
+            };
+            let mut sent = 0;
+            for _ in 0..1 + next(4) {
+                for _ in 0..next(12) {
+                    queue.push((next(3), None));
+                    sent += 1;
+                    for _ in 0..next(3) {
+                        std::thread::yield_now();
+                    }
+                }
+                let barrier = Arc::new(std::sync::Barrier::new(WORKERS + 1));
+                for _ in 0..WORKERS {
+                    queue.push((next(3), Some(Arc::clone(&barrier))));
+                    sent += 1;
+                }
+                let (met, meeting) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let _ = met.send(());
+                });
+                meeting.recv_timeout(std::time::Duration::from_secs(20)).unwrap_or_else(|_| panic!("seed {seed}: a task was stranded"));
+            }
+            queue.shut_down();
+            for worker in workers {
+                worker.join().unwrap();
+            }
+            assert_eq!(done.load(Ordering::SeqCst), sent, "seed {seed}");
         }
     }
 }

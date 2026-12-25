@@ -686,7 +686,7 @@ impl<'a> State<'a> {
 
     fn fields_of(ty: &Type) -> Option<IndexMap<String, Type>> {
         match ty {
-            Type::Object { fields, .. } => Some(fields.clone()),
+            Type::Object { fields, .. } => Some(fields.clone().into()),
             Type::Named(n) => named_record(n),
             Type::Union(_) => Type::nullable_record_fields(ty),
             _ => None,
@@ -1930,7 +1930,7 @@ fn intrinsic_flow(st: &mut State, intrinsic: &Intrinsic, a: &[TRef], d: &TRef, s
                 st.mv(x, d, false);
             }
         }
-        ArrayAppend => {
+        ArrayAppend | ArrayPrepend => {
             if let [list, item] = a {
                 st.mv(list, d, false);
                 store(st, item, d);
@@ -2006,7 +2006,7 @@ mod tests {
     use super::*;
 
     fn record() -> Type {
-        Type::Object { fields: IndexMap::from([("x".to_string(), Type::Int64)]), sealed: true, name: None }
+        Type::Object { fields: IndexMap::from([("x".to_string(), Type::Int64)]).into(), sealed: true, name: None }
     }
 
     fn key(fields: &IndexMap<String, Type>) -> String {

@@ -144,7 +144,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         StringBuildN => IntrinsicConv::new_varargs(Borrow, Own),
         Concat => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // The runtime takes its own references; an extended list comes back with one more of its own.
-        ArrayAppend | ArrayConcat => IntrinsicConv::new(vec![Borrow, Borrow], Own),
+        ArrayAppend | ArrayPrepend | ArrayConcat => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // lin_array_alloc(cap) / lin_object_alloc(cap) / lin_map_alloc(cap): scalar in, fresh +1 out.
         ArrayAlloc | ObjectAlloc => IntrinsicConv::new(vec![Own], Own),
         // FlatArrayAlloc(kind)(cap) -> fresh array.
@@ -1265,7 +1265,7 @@ mod tests {
         use indexmap::IndexMap;
         let mut fields = IndexMap::new();
         fields.insert("x".into(), Type::Int32);
-        let rec = Type::Object { fields, sealed: true, name: None };
+        let rec = Type::Object { fields: fields.into(), sealed: true, name: None };
         // fn(p: rec, q: rec) -> Int32 { read p.x; return q }  — but ret is Int32 here; q escapes via
         // being the returned temp through a Copy. Simpler: p read-only, q returned.
         let mut f = func(

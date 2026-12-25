@@ -1572,7 +1572,7 @@ mod tests {
             .into_iter()
             .map(|(k, v)| (k.to_string(), v))
             .collect();
-        Type::Object { fields: map, sealed: false, name: None }
+        Type::Object { fields: map.into(), sealed: false, name: None }
     }
 
     fn map_type(key: Type, value: Type) -> Type {
@@ -1631,7 +1631,7 @@ mod tests {
         ]);
         let target = union(vec![
             map_type(Type::Str, Type::TypeVar(u32::MAX)),
-            Type::Object { fields: indexmap::IndexMap::new(), sealed: false, name: None },
+            Type::Object { fields: indexmap::IndexMap::new().into(), sealed: false, name: None },
         ]);
         let reasons = explain_incompatibility(&value, &target, None, false, false);
         assert!(!reasons.is_empty(), "expected a reason for union-with-Null mismatch");
@@ -2052,7 +2052,7 @@ pub fn display_bound(id: u32) -> Option<Type> {
 
 /// The declared fields of a hidden record-bounded type parameter, as an open record type.
 pub fn record_bound(id: u32) -> Option<Type> {
-    RECORD_BOUNDS.with(|b| b.borrow().get(&id).map(|f| Type::Object { fields: f.clone(), sealed: false, name: None }))
+    RECORD_BOUNDS.with(|b| b.borrow().get(&id).map(|f| Type::Object { fields: f.clone().into(), sealed: false, name: None }))
 }
 
 /// `ty` with each hidden record-bounded parameter in a list, tuple or union replaced by its bound.
@@ -2072,7 +2072,7 @@ pub(crate) fn with_record_bounds(ty: &Type) -> Type {
 /// `exact_fields` demands identical field types, as for a parameter that is the element of an array or map.
 pub fn record_param_instance(id: u32, cand: &Type, env: Option<&TypeEnv>, exact_fields: bool) -> Option<Type> {
     let Some(Type::Object { fields: bf, .. }) = record_bound(id) else { return None };
-    Some(record_instance(bf, cand, env, exact_fields))
+    Some(record_instance(bf.into(), cand, env, exact_fields))
 }
 
 /// `record_param_instance` for the declared fields `bf`, which for a generic record parameter are
@@ -2157,7 +2157,7 @@ pub fn hidden_leaf_id(t: &Type) -> Option<u32> {
 /// type of the arrays and maps around it.
 pub fn hidden_leaf_fields(ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
     match ty {
-        Type::Object { fields, .. } => Some(fields.clone()),
+        Type::Object { fields, .. } => Some(fields.clone().into()),
         Type::Array(e) => hidden_leaf_fields(e),
         Type::Map { value, .. } => hidden_leaf_fields(value),
         _ => None,
@@ -2179,7 +2179,7 @@ pub fn hidden_view(ty: &Type) -> Option<Type> {
     fn elem(ty: &Type) -> Option<Type> {
         match ty {
             Type::TypeVar(id) => match record_bound(*id) {
-                Some(Type::Object { fields, .. }) => Some(Type::object_sealing(fields)),
+                Some(Type::Object { fields, .. }) => Some(Type::object_sealing(fields.into())),
                 _ => None,
             },
             Type::Array(e) => elem(e).map(|v| Type::Array(Box::new(v))),
