@@ -4558,7 +4558,17 @@ impl<'ctx> Codegen<'ctx> {
                                 self.compile_ir_field_set(obj_v, field, val_v, obj_ty, val_ty, &obj_repr, &val_repr);
                             }
                         }
-                        Instruction::SealedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
+                        Instruction::SealedElemBase { dst, array, index, arr_ty } => {
+                            if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
+                                let idx_v = match func.temp_types.get(index) {
+                                    Some(t) if t.is_unsigned() && idx_v.is_int_value() => self.array_index_to_i64(idx_v, t).into(),
+                                    _ => idx_v,
+                                };
+                                let result = self.compile_ir_sealed_elem_base(arr_v, idx_v, arr_ty);
+                                temp_map.insert(*dst, result);
+                            }
+                        }
+                        Instruction::SealedArrayFieldGet { dst, array, index, field, arr_ty, result_ty, base } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
                                 // Unsigned index → zero-extend (the helper's own widening is signed).
                                 let idx_v = match func.temp_types.get(index) {
@@ -4566,7 +4576,8 @@ impl<'ctx> Codegen<'ctx> {
                                     _ => idx_v,
                                 };
                                 let arr_repr = func.repr_of(*array);
-                                let result = self.compile_ir_sealed_array_field_get(arr_v, idx_v, field, arr_ty, result_ty, &arr_repr);
+                                let base = base.and_then(|b| temp_map.get(&b).copied());
+                                let result = self.compile_ir_sealed_array_field_get(arr_v, idx_v, field, arr_ty, result_ty, &arr_repr, base);
                                 temp_map.insert(*dst, result);
                             }
                         }

@@ -631,7 +631,24 @@ pub enum Instruction {
     /// sealed struct for the element: codegen GEPs `data + index*stride + (field_off - HEADER)` and
     /// loads the scalar directly. `arr_ty` is the `Array(elem)` type (so codegen recovers the
     /// element fields/stride); `result_ty` is the field's type. Sound only for SCALAR fields (no RC).
-    SealedArrayFieldGet { dst: Temp, array: Temp, index: Temp, field: String, arr_ty: Type, result_ty: Type },
+    SealedArrayFieldGet {
+        dst: Temp,
+        array: Temp,
+        index: Temp,
+        field: String,
+        arr_ty: Type,
+        result_ty: Type,
+        /// The element's address from `SealedElemBase`, taken while the index was in range.
+        base: Option<Temp>,
+    },
+    /// The address of element `index` of a record array, for field reads while the element stays in
+    /// its place: its fields start here, inline or behind a record header.
+    SealedElemBase {
+        dst: Temp,
+        array: Temp,
+        index: Temp,
+        arr_ty: Type,
+    },
     /// Cache hint in front of an element read in a loop over a record list: fetch the record some elements ahead of
     /// `index`. Reads one element pointer inside the list's bounds, writes nothing and cannot fault.
     PrefetchElem { array: Temp, index: Temp, arr_ty: Type },

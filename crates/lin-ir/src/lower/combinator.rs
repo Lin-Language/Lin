@@ -673,6 +673,13 @@ pub(crate) fn inline_lambda_body_packed_view(
     let elem_slot = params.first().map(|p| p.slot);
     if let Some(slot) = elem_slot {
         ctx.packed_elem_slots.insert(slot, (array, index, elem_ty.clone()));
+        // The address is worth keeping only for reads in an inner loop: taken on every pass of this
+        // one, it would stop LLVM testing the list's layout once, outside it.
+        if super::effects::read_in_function(body, slot) && !ctx.effects.of_body(&[], body).moves_records() {
+            let dst = builder.alloc_temp(Type::Int64);
+            builder.emit(Instruction::SealedElemBase { dst, array, index, arr_ty: Type::Array(Box::new(elem_ty.clone())) });
+            ctx.elem_bases.insert(slot, dst);
+        }
     }
     // Optional index param: bind exactly as the generic inline path does.
     if let Some(p) = params.get(1) {
@@ -685,6 +692,7 @@ pub(crate) fn inline_lambda_body_packed_view(
     let (raw, body_ty) = finish_ret_exit(builder, raw, raw_ty);
     if let Some(slot) = elem_slot {
         ctx.packed_elem_slots.remove(&slot);
+        ctx.elem_bases.remove(&slot);
     }
     (raw, body_ty)
 }

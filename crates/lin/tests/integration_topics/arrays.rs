@@ -14657,3 +14657,251 @@ fn test_tagged_list_store_faults() {
         assert!(err.contains(message), "{src}\n{err}");
     }
 }
+
+/// The address of a record element is taken once per pass for reads in an inner loop; anything that
+/// can move the record (growing the list, assigning its slot, a call into unknown code) rules it out.
+#[test]
+fn test_element_read_in_an_inner_loop_follows_its_list() {
+    let out = run_rc_strict(
+        r##"
+import { print } from "std/io"
+import { range, for, map, some, find } from "std/iter"
+import { push, pop, insertAt, removeAt, length } from "std/array"
+import { async, await } from "std/async"
+
+type Item = { "a": Int32, "name": String }
+type Holder = { "items": Item[] }
+
+val make = (n: Int32): Item[] => range(0, n).map(i => { "a": i + 1, "name": "n${i}" })
+val fresh = (a: Int32): Item => { "a": a, "name": "new${a}" }
+
+val grow = (xs: Item[]): Null => range(0, 50).for(i => xs.push(fresh(100)))
+val swapFirst = (xs: Item[], i: Int32): Null => xs[i] = fresh(1000)
+
+// reads only
+val plain = make(4)
+var total = 0
+var names = ""
+plain.for(p => range(0, 3).for(k =>
+  total = total + p["a"]
+  names = "${names}${p["name"]}"
+))
+print("plain ${total} ${names.length()}")
+
+// push through another name
+val xs = make(3)
+val other = xs
+var t1 = 0
+xs.for((p, i) => range(0, 2).for(k =>
+  t1 = t1 + p["a"]
+  if i == 0 && k == 0 then grow(other)
+  t1 = t1 + p["a"]
+))
+print("alias push ${t1} ${xs.length()}")
+
+val ys = make(3)
+val alias = ys
+var t2 = 0
+ys.for((p, i) => range(0, 2).for(k =>
+  if ys.length() < 40 then alias.insertAt(0, fresh(7))
+  t2 = t2 + p["a"]
+))
+print("alias insertAt ${t2} ${ys.length()}")
+
+// a captured var
+var cur = make(3)
+var t3 = 0
+cur.for((p, i) => range(0, 2).for(k =>
+  t3 = t3 + p["a"]
+  cur.push(fresh(5))
+  t3 = t3 + p["a"]
+))
+print("var push ${t3} ${cur.length()}")
+
+var gone: Item[] | Null = make(3)
+var t4 = 0
+match gone
+  is Null => print("none")
+  else => gone.for(p => range(0, 2).for(k =>
+    gone = null
+    val filler = make(8)
+    t4 = t4 + p["a"] + filler.length()
+  ))
+print("var dropped ${t4}")
+
+val held: Holder = { "items": make(3) }
+var t5 = 0
+held["items"].for(p => range(0, 2).for(k =>
+  held["items"] = make(1)
+  val filler = make(8)
+  t5 = t5 + p["a"] + p["name"].length() + filler.length()
+))
+print("field replaced ${t5}")
+
+// a call into a function that is not known
+val calls = [grow]
+val zs = make(3)
+var t6 = 0
+zs.for((p, i) => range(0, 2).for(k =>
+  t6 = t6 + p["a"]
+  if i == 0 && k == 0 then calls[0](zs)
+  t6 = t6 + p["a"] + p["name"].length()
+))
+print("unknown call ${t6} ${zs.length()}")
+
+val viaParam = (items: Item[], f: (Item[]) => Null): Int32 =>
+  var sum = 0
+  items.for((p, i) => range(0, 2).for(k =>
+    if i == 0 && k == 0 then f(items)
+    sum = sum + p["a"] + p["name"].length()
+  ))
+  return sum
+print("param call ${viaParam(make(3), grow)}")
+
+// a worker
+val ws = make(3)
+var t7 = 0
+ws.for(p => range(0, 2).for(k =>
+  val got = await(async(() => 5))
+  match got
+    is Error => print("err")
+    else => t7 = t7 + p["a"] + got
+))
+print("worker ${t7}")
+
+// the element replaced in its list
+val rs = make(3)
+var t8 = 0
+rs.for((p, i) => range(0, 3).for(k =>
+  t8 = t8 + p["a"] + p["name"].length()
+  rs[i] = fresh(k * 10)
+  val filler = make(8)
+  t8 = t8 + p["a"] + p["name"].length() + filler.length()
+))
+print("index set ${t8}")
+
+val qs = make(3)
+var t9 = 0
+qs.for((p, i) => range(0, 2).for(k =>
+  t9 = t9 + p["name"].length()
+  swapFirst(qs, i)
+  val filler = make(8)
+  t9 = t9 + p["a"] + p["name"].length() + filler.length()
+))
+print("index set in a call ${t9}")
+
+// fields written in place
+val ms = make(3)
+val same = ms
+var t10 = 0
+ms.for((p, i) => range(0, 3).for(k =>
+  val q = same[i]
+  q["name"] = "${q["name"]}+"
+  q["a"] = q["a"] + 1
+  t10 = t10 + p["a"] + p["name"].length()
+))
+print("field write ${t10}")
+
+// three deep, early exit, a closure that escapes
+val deep = make(3)
+var t11 = 0
+deep.for(p => range(0, 2).for(i => range(0, 2).for(j => range(0, 2).for(k =>
+  t11 = t11 + p["a"] + p["name"].length()
+))))
+print("three deep ${t11}")
+
+val hits = deep.map(p => range(0, 100).some(k => k == p["a"]))
+print("early exit ${hits.length()} ${hits[0]} ${hits[2]}")
+val firsts = deep.map(p => range(0, 10).find(k => k * 2 > p["a"]))
+print("find ${firsts}")
+
+val keep: (() => Int32)[] = []
+deep.for(p => range(0, 2).for(k => keep.push(() => p["a"] + k)))
+var t12 = 0
+keep.for(f => t12 = t12 + f())
+print("escaped ${t12}")
+
+val empties = make(3)
+var t13 = 0
+empties.for(p => range(0, 0).for(k => t13 = t13 + p["a"]))
+print("zero ${t13}")
+
+// other element types
+type Other = { "b": String }
+val mixed: (Item | Other)[] = [fresh(1), { "b": "x" }]
+var t14 = 0
+mixed.for(p => range(0, 2).for(k =>
+  match p
+    is { "a": Int32 } => t14 = t14 + (p["a"] ?? 0)
+    else => t14 = t14 + 10
+))
+print("union ${t14}")
+
+type Loose = { "a": Int32 | Null, "tags": String[], "inner": Item }
+val loose: Loose[] = [{ "a": null, "tags": ["p"], "inner": fresh(2) }, { "a": 3, "tags": [], "inner": fresh(4) }]
+var t15 = 0
+loose.for(p => range(0, 2).for(k => t15 = t15 + p["tags"].length() + p["inner"]["a"]))
+print("boxed fields ${t15}")
+
+val lists = [[1, 2], [3]]
+var t16 = 0
+lists.for(p => range(0, 2).for(k => t16 = t16 + p.length() + p[0]))
+print("lists ${t16}")
+"##,
+    );
+    assert_eq!(
+        out,
+        [
+            "plain 30 24",
+            "alias push 24 53",
+            "alias insertAt 30 9",
+            "var push 24 9",
+            "var dropped 60",
+            "field replaced 72",
+            "unknown call 36 53",
+            "param call 24",
+            "worker 42",
+            "index set 144",
+            "index set in a call 84",
+            "field write 72",
+            "three deep 96",
+            "early exit 3 true true",
+            "find [1, 2, 2]",
+            "escaped 15",
+            "zero 0",
+            "union 22",
+            "boxed fields 14",
+            "lists 14",
+        ]
+    );
+}
+
+#[test]
+fn test_element_address_is_taken_only_where_the_record_cannot_move() {
+    let taken = |body: &str| {
+        build_ir(&format!(
+            r##"
+import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ push }} from "std/array"
+
+type Item = {{ "a": Int32 }}
+
+val f = (xs: Item[]): Int32 =>
+  val other = xs
+  var total = 0
+  xs.for((p, i) => range(0, 3).for(k =>
+    {body}
+  ))
+  return total
+
+print("${{f([{{ "a": 1 }}])}}")
+"##
+        ))
+        .contains("sarr_base")
+    };
+    assert!(taken(r#"total = total + p["a"]"#));
+    assert!(taken(r#"other[i]["a"] = total + p["a"]"#));
+    assert!(!taken(r#"if k > 5 then other.push({ "a": p["a"] })"#));
+    assert!(!taken(r#"other[i] = { "a": p["a"] }"#));
+}
