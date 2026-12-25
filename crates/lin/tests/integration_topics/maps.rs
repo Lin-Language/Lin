@@ -5073,8 +5073,8 @@ print("${m.keys()[0]} ${m.keys()[199]}")
     let big = src.replace("3200", "30200");
     let (live_big, total_big) = leak_counts_with_leak_runtime_env(&big, "omit_front_big", &[]).unwrap();
     assert_eq!(live, live_big, "maps or keys leaked");
-    // A key, and the list of one key handed to `omit`, per step.
-    assert!(total_big < total + 27_000 * 4, "a map per step: {total} -> {total_big}");
+    // A key per step: the list of one key written out for `omit` is not built.
+    assert!(total_big < total + 27_000 * 2, "an allocation besides the key per step: {total} -> {total_big}");
 }
 
 /// The length of `keys(m)`, `values(m)` and `entries(m)` is the map's, and no list is made for it.
@@ -5268,4 +5268,39 @@ print("${literal(source)} ${returned(source)} ${reassigned(source)}")
             assert!(!body.contains(list), "`{name}` builds a list with {list}");
         }
     }
+}
+
+/// `omit` of a list of one key builds no list, and takes a key that the removal itself frees.
+#[test]
+fn test_omit_of_one_written_key() {
+    let src = r#"import { print } from "std/io"
+import { range, for, length } from "std/iter"
+import { omit, keys } from "std/object"
+
+val make = (): { String: String } =>
+  var m: { String: String } = {}
+  range(0, 100).for(i => m["k${i}"] = "k${i + 1}")
+  return m
+
+var m = make()
+val first = m["k4"]
+m = m.omit([m["k4"] ?? ""])
+m = m.omit(["k0"])
+m = m.omit([first ?? ""])
+m = m.omit(["absent"])
+print("${m.keys().length()} ${first} ${m["k5"]} ${m["k4"]}")
+range(0, 100).for(i =>
+  if i % 3 == 0 then m = m.omit([m["k${i}"] ?? "k${i}"]))
+print("${m.keys()[0]} ${m.keys()[1]} ${m.keys().length()}")
+val kept = make()
+val less = kept.omit(["k0"])
+print("${kept.keys().length()} ${less.keys().length()} ${less.keys()[0]}")
+"#;
+    let expected = ["98 k5 null k5", "k1 k2 66", "100 99 k1"];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+    let ir = build_ir(src);
+    assert!(ir.contains("@lin_map_omit_key("), "a list of one key is built");
 }

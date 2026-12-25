@@ -2500,6 +2500,25 @@ pub unsafe extern "C-unwind" fn lin_map_omit(
     out
 }
 
+/// [`lin_map_omit`] for a list of the one key `name`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_map_omit_key(
+    src: *mut LinMap,
+    name: *const LinString,
+    expected: u32,
+    slot: *const *mut LinMap,
+) -> *mut LinMap {
+    // An integer-keyed map read through `AnyVal` is copied to a String-keyed one.
+    let strings = !src.is_null() && (*src).key_kind == KEY_KIND_STRING;
+    if strings && !lin_map_take(src, expected, slot).is_null() {
+        remove_string_key(src, name);
+        return src;
+    }
+    let out = lin_map_alloc(0, KEY_KIND_STRING);
+    lin_map_copy_except(out, src, &name, 1);
+    out
+}
+
 /// Remove `name` and its value from a String-keyed hash table, keeping the order of the rest. The
 /// table has no tombstones: entries probing past the freed slot move back into it.
 unsafe fn remove_string_key(map: *mut LinMap, name: *const LinString) {
@@ -2533,13 +2552,38 @@ unsafe fn remove_string_key(map: *mut LinMap, name: *const LinString) {
     crate::tagged::release_tagged_payload_pub(&value);
 }
 
+/// The index of `key` in `keys`.
+fn position_of(keys: &[u64], key: u64) -> Option<usize> {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        return unsafe { position_of_avx2(keys, key) };
+    }
+    position_by_blocks(keys, key)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn position_of_avx2(keys: &[u64], key: u64) -> Option<usize> {
+    position_by_blocks(keys, key)
+}
+
+/// A block is tested whole, without an exit inside it, so that the comparisons are vectorised.
+#[inline(always)]
+fn position_by_blocks(keys: &[u64], key: u64) -> Option<usize> {
+    const BLOCK: usize = 16;
+    let mut blocks = keys.chunks_exact(BLOCK);
+    let before = blocks.by_ref().position(|block| block.iter().fold(false, |found, &k| found | (k == key)));
+    let start = before.map_or(keys.len() - keys.len() % BLOCK, |b| b * BLOCK);
+    keys[start..].iter().position(|&k| k == key).map(|i| start + i)
+}
+
 /// Take `key` out of `order` by moving the shorter side of the list over it, so that removing from
 /// either end moves nothing.
 unsafe fn remove_from_order(map: *mut LinMap, key: u64) {
     let len = (*map).len as usize;
     let order = (*map).order;
     let keys = std::slice::from_raw_parts(order, len);
-    let Some(at) = keys.iter().position(|&k| k == key) else { return };
+    let Some(at) = position_of(keys, key) else { return };
     if at < len / 2 {
         std::ptr::copy(order, order.add(1), at);
         (*map).order = order.add(1);
@@ -2717,6 +2761,19 @@ pub unsafe extern "C" fn lin_map_or_null(tv: *const u8) -> *mut LinMap {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_key_is_found_in_every_place_of_the_order_list() {
+        for len in [0u64, 1, 15, 16, 17, 40, 64] {
+            let keys: Vec<u64> = (0..len).map(|k| (k << 32) | 7).collect();
+            for (at, &key) in keys.iter().enumerate() {
+                assert_eq!(super::position_of(&keys, key), Some(at));
+                assert_eq!(super::position_by_blocks(&keys, key), Some(at));
+            }
+            assert_eq!(super::position_of(&keys, 7 | (len << 32)), None);
+            assert_eq!(super::position_by_blocks(&keys, 7 | (len << 32)), None);
+        }
+    }
+
     use super::*;
 
     /// A lookup into storage of its own, leaked so that the assertions can hold any number.
