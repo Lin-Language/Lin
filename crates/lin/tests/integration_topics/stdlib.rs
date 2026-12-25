@@ -5272,3 +5272,59 @@ if records is Error then print(records["message"]) else show(renderWith(page, re
         assert_eq!(sanitised, out);
     }
 }
+
+/// Run `bin` with `stdin`, failing if it has not finished in ten seconds.
+fn stdout_within_ten_seconds(bin: &std::path::Path, stdin: std::io::PipeReader) -> String {
+    let mut child = Command::new(bin).stdin(stdin).stdout(Stdio::piped()).spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("readKey blocked on stdin");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{:?}", out.status);
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// The same reads on the plain runtime and, from a thread, on the shared-refcount one.
+fn read_key_twice_programs() -> [String; 2] {
+    let header = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { readKey } from "std/tty"
+import { async, await } from "std/async"
+
+val twice = (): String => "${toString(readKey())} ${toString(readKey())}"
+"#;
+    [
+        format!("{header}print(twice())\n"),
+        format!("{header}val p = async(() => twice())\nprint(toString(await(p)))\n"),
+    ]
+}
+
+#[test]
+fn test_read_key_returns_null_on_a_silent_open_pipe() {
+    for src in read_key_twice_programs() {
+        let bin = compiled_ok(lin_cmd(), &src);
+        let (reader, writer) = std::io::pipe().unwrap();
+        assert_eq!(stdout_within_ten_seconds(&bin, reader), "null null");
+        drop(writer);
+    }
+}
+
+#[test]
+fn test_read_key_returns_the_byte_waiting_then_null() {
+    for src in read_key_twice_programs() {
+        let bin = compiled_ok(lin_cmd(), &src);
+        for keep_open in [true, false] {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(b"x").unwrap();
+            let writer = keep_open.then_some(writer);
+            assert_eq!(stdout_within_ten_seconds(&bin, reader), "120 null", "writer open: {keep_open}");
+            drop(writer);
+        }
+    }
+}
