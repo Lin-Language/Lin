@@ -5816,6 +5816,112 @@ main()
     }
 }
 
+// Operators handed a `BigInt` whose reference ends at the call (they may write the result into its box), a
+// `bigInt(n)` passed as `n`, and `var`s updated from their own value: earlier readings keep their values.
+#[test]
+fn test_bigint_operators_reusing_their_operands() {
+    let src = r##"import { print } from "std/io"
+import { bigInt, add, sub, mul, div, mod, cmp, toString, zero } from "std/bignum"
+import { range, for, reduce } from "std/iter"
+import { push } from "std/array"
+
+type Line = { "qty": Int64, "price": Int64 }
+
+val text = (v: BigInt | Error): String => if v is Error then v["message"] else v.toString()
+
+// Every operator with a temporary on each side, with a `bigInt` on each side, and by zero.
+val forms = (a: BigInt, n: Int64): String =>
+  val sums = "${a.add(bigInt(n))} ${bigInt(n).add(a)} ${a.sub(bigInt(n))} ${bigInt(n).sub(a)}"
+  val products = "${a.mul(bigInt(n))} ${bigInt(n).mul(bigInt(n))} ${a.add(a).mul(a.sub(bigInt(1)))}"
+  val parts = "${text(a.add(bigInt(1)).div(bigInt(n)))} ${text(a.add(bigInt(1)).mod(bigInt(n)))} ${text(bigInt(n).div(a.sub(a)))} ${text(a.add(a).mod(a.sub(a)))}"
+  val order = "${a.cmp(bigInt(n))} ${bigInt(n).cmp(a)} ${a.add(a).cmp(a)}"
+  return "${sums} | ${products} | ${parts} | ${order} | ${a}"
+
+// `var`s written from their own value, with earlier readings of them kept.
+val vars = (rounds: Int32): String =>
+  var total = bigInt(9223372036854775000)
+  var product = bigInt(3)
+  var kept: BigInt[] = []
+  val first = total
+  range(0, rounds).for(i =>
+    total = total.add(bigInt(500))
+    kept.push(total)
+    val before = total
+    total = bigInt(i).add(total)
+    total = total.add(total).sub(before)
+    product = bigInt(7).sub(product.mul(product))
+  )
+  val lines: Line[] = [{ "qty": 3, "price": 9000000000000000000 }, { "qty": 500, "price": 7 }]
+  val net = lines.reduce(zero, (sum, l) => sum.add(bigInt(l["qty"]).mul(bigInt(l["price"]))))
+  return "${first} ${total} ${product} ${kept[0]} ${kept[1]} ${net.add(net)} ${net} ${zero}"
+
+val main = () =>
+  print(forms(bigInt(9223372036854775807), 3))
+  print(forms(bigInt(-9223372036854775807).sub(bigInt(1)), -1))
+  print(vars(4))
+
+main()
+"##;
+    let expected = [
+        "9223372036854775810 9223372036854775810 9223372036854775804 -9223372036854775804 | 27670116110564327421 9 170141183460469231676347071494755450884 | 3074457345618258602 2 div: division by zero mod: division by zero | 1 -1 1 | 9223372036854775807",
+        "-9223372036854775809 -9223372036854775809 -9223372036854775807 9223372036854775807 | 9223372036854775808 1 170141183460469231750134047789593657344 | 9223372036854775807 0 div: division by zero mod: division by zero | -1 1 -1 | -9223372036854775808",
+        "9223372036854775000 9223372036854777012 3 9223372036854775500 9223372036854776000 54000000000000007000 27000000000000003500 0",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r##"import {{ print }} from "std/io"
+import {{ bigInt, add, sub, mul, div, mod, cmp, toString, zero }} from "std/bignum"
+import {{ range, for, reduce }} from "std/iter"
+import {{ push }} from "std/array"
+
+type Line = {{ "qty": Int64, "price": Int64 }}
+
+val text = (v: BigInt | Error): String => if v is Error then v["message"] else v.toString()
+
+// Every operator with a temporary on each side, with a `bigInt` on each side, and by zero.
+val forms = (a: BigInt, n: Int64): String =>
+  val sums = "${{a.add(bigInt(n))}} ${{bigInt(n).add(a)}} ${{a.sub(bigInt(n))}} ${{bigInt(n).sub(a)}}"
+  val products = "${{a.mul(bigInt(n))}} ${{bigInt(n).mul(bigInt(n))}} ${{a.add(a).mul(a.sub(bigInt(1)))}}"
+  val parts = "${{text(a.add(bigInt(1)).div(bigInt(n)))}} ${{text(a.add(bigInt(1)).mod(bigInt(n)))}} ${{text(bigInt(n).div(a.sub(a)))}} ${{text(a.add(a).mod(a.sub(a)))}}"
+  val order = "${{a.cmp(bigInt(n))}} ${{bigInt(n).cmp(a)}} ${{a.add(a).cmp(a)}}"
+  return "${{sums}} | ${{products}} | ${{parts}} | ${{order}} | ${{a}}"
+
+// `var`s written from their own value, with earlier readings of them kept.
+val vars = (rounds: Int32): String =>
+  var total = bigInt(9223372036854775000)
+  var product = bigInt(3)
+  var kept: BigInt[] = []
+  val first = total
+  range(0, rounds).for(i =>
+    total = total.add(bigInt(500))
+    kept.push(total)
+    val before = total
+    total = bigInt(i).add(total)
+    total = total.add(total).sub(before)
+    product = bigInt(7).sub(product.mul(product))
+  )
+  val lines: Line[] = [{{ "qty": 3, "price": 9000000000000000000 }}, {{ "qty": 500, "price": 7 }}]
+  val net = lines.reduce(zero, (sum, l) => sum.add(bigInt(l["qty"]).mul(bigInt(l["price"]))))
+  return "${{first}} ${{total}} ${{product}} ${{kept[0]}} ${{kept[1]}} ${{net.add(net)}} ${{net}} ${{zero}}"
+
+var n = 0
+range(0, {n}).for(i =>
+  n = n + (if forms(bigInt(9223372036854775807), 3) == "" then 0 else 1) + (if vars(4) == "" then 0 else 1)
+)
+print(n)
+"##
+            )
+        },
+        "bigint_reuse",
+    );
+}
+
 // A map value read into one part of an interpolation is still borrowed while a later part is written out, and
 // writing a value out as text changes no map.
 #[test]

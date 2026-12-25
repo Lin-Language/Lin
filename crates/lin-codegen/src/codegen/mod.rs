@@ -24,6 +24,7 @@ use spread_reuse::RecordTarget;
 use builder_ext::BuilderExt;
 
 mod builder_ext;
+mod bignum;
 mod conversion;
 mod string_index;
 mod reloaded_bounds;
@@ -357,6 +358,8 @@ pub struct Codegen<'ctx> {
     pub import_named_convs: HashMap<String, Vec<lin_ir::ir::Convention>>,
     /// Whether imports run `json_source_fuse` (`PassSet::json_source_fuse`).
     pub json_source_fuse: bool,
+    /// Whether `bignum_fuse` rewrites `std/bignum` calls (not where a test replaces one of them).
+    pub bignum_fuse: bool,
     /// Per exported symbol of the already-compiled import modules: may its result alias one of its arguments?
     /// (`lin_ir::box_shell`). Absent means unknown.
     pub import_ret_alias: HashMap<String, bool>,
@@ -528,6 +531,7 @@ impl<'ctx> Codegen<'ctx> {
             tbaa: TbaaNodes::new(context),
             import_named_convs: HashMap::new(),
             json_source_fuse: true,
+            bignum_fuse: true,
             import_ret_alias: HashMap::new(),
             rc_untaken: Vec::new(),
             verify_immut: None,
@@ -2149,6 +2153,7 @@ impl<'ctx> Codegen<'ctx> {
             let mut tco_copy_in: StdMap<usize, PointerValue<'ctx>> = StdMap::new();
             let mut copy_skip = 0usize;
             let copy_use_counts: StdMap<lir::Temp, usize> = if func.repr.iter().any(|r| r.is_copy()) { Self::temp_use_counts(func) } else { StdMap::new() };
+            let bignum = if self.bignum_fuse { lin_ir::bignum_fuse::plan(func) } else { Default::default() };
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -2253,6 +2258,15 @@ impl<'ctx> Codegen<'ctx> {
                     }
                     if !copy_phis_pending.is_empty() && !matches!(instr, Instruction::Phi { .. }) {
                         self.copy_phis_arrive(func, &mut copy_phis_pending, &copy_stage, &temp_map);
+                    }
+                    if bignum.skip.contains(&(block.id, instr_idx)) {
+                        continue;
+                    }
+                    if let Some(rewrite) = bignum.rewrite.get(&(block.id, instr_idx)) {
+                        let Instruction::Call { dst, .. } = instr else { unreachable!("bignum_fuse rewrites calls") };
+                        let result = self.compile_bignum_rewrite(rewrite, &temp_map);
+                        temp_map.insert(*dst, result);
+                        continue;
                     }
                     self.stamp_dynamic_stores(instr, &fresh, &func.temp_types, &temp_map);
                     match instr {
@@ -4857,7 +4871,7 @@ impl<'ctx> Codegen<'ctx> {
                                     // store, clone+release on read), so `emit_release` here
                                     // dispatches the tag-aware `lin_tagged_release`. The release
                                     // fns null-check the cell's initial zero.
-                                    if Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty) {
+                                    if (Self::ty_is_concrete_rc(ty) || Self::is_union_type(ty)) && !bignum.store_only.contains(&(block.id, instr_idx)) {
                                         let llvm_ty = self.llvm_type(ty);
                                         let old = self.builder
                                             .load(llvm_ty, c.into_pointer_value(), "ir_cell_old");

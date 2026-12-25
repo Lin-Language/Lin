@@ -528,6 +528,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
     let empty_replaced: std::collections::HashSet<String> = std::collections::HashSet::new();
     let json_source_fuse = !replaced_by_path.get("std/fs").is_some_and(|names| names.contains("readJson"));
     cg.json_source_fuse = json_source_fuse;
+    cg.bignum_fuse = !replaced_by_path.contains_key("std/bignum");
 
     // Register imported modules with codegen in dependency order so cross-module slot
     // resolution works correctly (dependencies must be registered before dependents). Each
