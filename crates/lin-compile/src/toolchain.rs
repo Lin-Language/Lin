@@ -234,6 +234,31 @@ fn parse_linker_pref(v: &str) -> Result<LinkerPref, String> {
     }
 }
 
+/// Where lld-22 lives when its package is installed but not on `PATH`.
+const LLVM_BIN: &str = "/usr/lib/llvm-22/bin";
+
+/// An installed `ld.lld` for a system `cc` link: the first on `PATH`, else lld-22's own folder.
+pub(crate) fn find_system_lld() -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path)
+        .chain([PathBuf::from(LLVM_BIN)])
+        .map(|dir| dir.join("ld.lld"))
+        .find(|p| p.is_file())
+}
+
+/// `cc` with the arguments of `cmd`, linking with `lld`. The driver finds one on `PATH` by itself.
+pub(crate) fn link_with_lld(cmd: &Command, lld: &Path) -> Command {
+    let mut with = Command::new(cmd.get_program());
+    if let Some(dir) = lld.parent().filter(|d| *d == Path::new(LLVM_BIN)) {
+        with.arg(format!("-B{}", dir.display()));
+    }
+    with.arg("-fuse-ld=lld").args(cmd.get_args());
+    with
+}
+
 /// Which link path a build takes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum LinkerChoice {

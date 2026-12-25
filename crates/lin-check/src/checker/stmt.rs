@@ -191,7 +191,7 @@ impl Checker {
                         if let Some(ref hint_ty) = alloc_hint_elem {
                             self.check_expr(value, hint_ty)?
                         } else if let Some(ref expected_ty) = expected {
-                            self.check_expr(value, expected_ty)?
+                            self.check_declared(value, expected_ty)?
                         } else {
                             // No annotation and no allocation hint: this is the genuinely
                             // evidence-free position. A bare `[]`/`{}` here has no element/value
@@ -464,7 +464,7 @@ impl Checker {
                 // value (decided here, once, so a re-substituted body can't re-trigger it).
                 let annotated_concrete = expected.as_ref().map_or(false, |t| !t.contains_type_var());
                 let typed_value = if let Some(ref expected_ty) = expected {
-                    self.check_expr(value, expected_ty)?
+                    self.check_declared(value, expected_ty)?
                 } else {
                     // Evidence-free empty `[]`/`{}` with no annotation: require an annotation
                     // rather than inferring the degenerate element/value type (ADR-012).

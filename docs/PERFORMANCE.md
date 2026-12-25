@@ -838,6 +838,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **`groupBy` per-row work.** The map is a `val` (not a captured cell read and retained per row) and the callback's `match` is a statement (no boxed, discarded result) | stdlib | | about 40 ms of 750 on analytics |
 | **Typed `unique` over record arrays.** Record elements are deduplicated with a structural hash of their fields plus the typed same-layout equality (no per-element key string or box); records with array/map/tagged fields keep the dynamic key path | runtime `array.rs`/`sealed.rs` | #596 | `micro_unique_records` 100k records x10: 1960 ms to 19 ms (~100x) |
 | **Typed decode in one pass.** `T.fromJson(readJson(path))`, when the parsed tree has no other use, parses the file straight into `T`'s records, lists and string-keyed maps, builds a sum type's object straight into the map its variant is made from, and reads a `T | U` as whichever member alone can hold an object or a list. Other unions, integer-keyed maps, tuples and `AnyVal` parts are parsed as trees and decoded as before; anything that is not a success (malformed text, a mismatch, a repeated field) reruns the two-step form, which alone produces errors. `LIN_NO_JSON_SOURCE_FUSE=1` disables it | `lin-ir/src/json_source_fuse.rs`, runtime `json_typed.rs` | #1139 | 200,000 six-field records, 15 MB: 270 ms to 52 ms. 1,000 sum values: 675 to 305 µs; 1,000 records holding a map: 970 to 455 µs |
+| **JSON scalars, record shapes and writing.** A typed decode takes a scalar of its field's exact kind and range as it is and writes a number list straight into its flat buffer. A parsed object whose names and types match one of the 16 shapes its thread last built is allocated from that shape, without the descriptor lock or a layout pass. `writeJson` writes its own text, byte for byte what `serde_json` wrote, and reads a number list where it lies | runtime `json_typed.rs`, `json.rs`, `json_serialize.rs` | | § JSON against Go and Node: untyped read of 100k records 71 to 40 ms |
 | **Faster `fromJson`.** Map values validated by a slot-table pass, union probes without path clones, object fields read by byte key | runtime `decode.rs` | #217, `a0dae76f`, `9c7a72a4` | `micro_fromjson_map` −41% |
 | **Threads.** Scalar worker replies and cached-box messages cross threads without a copy | runtime | #449 | |
 | **`std/datetime`** day-of-year from a month table | runtime | `9c93a602` | |
@@ -1048,6 +1049,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | `lines()` refilling the string it last gave out, when the reader dropped it | 6% fewer instructions and 5% less time (252 to 239 ms) on 9M piped lines; most of the per-line cost is the box and the dispatch, not the string | Not worth the aliasing rules |
 | Templates rendered straight into the Lin string | Peak 145 to 138MB on a 20MB output, 2% slower: the unused part of the render buffer was never resident | Not worth it |
 | Perceus reuse (FBIP) | Ceiling under 1.5x on the target shapes | Not worth the complexity. That was measured when records were boxed objects and the shell was 30% of heap traffic; a record is now one flat block, so reusing it removes the whole allocation (§ *Updating a record in place*, built for that one case). |
+| Dropping the `.gcc_except_table` entries of runtime functions that `--gc-sections` removes when lld links (about 350KB a binary) | Not built: not a few lines. rustc gives each table its own section without `SHF_LINK_ORDER`, so lld keeps every one an `.eh_frame` entry points to, and it rejects `-C llvm-args=-binutils-version=2.36`, which would set the flag | It would take compiling the runtime to bitcode for `llc`, or a rustc change. The tables are read only while something unwinds. |
 | Frozen-borrow reads | +8–13% | |
 | Stack records keeping no-op RC calls | 12% slower | Calls across the runtime boundary cost more than the allocation; shipped later once escape analysis deleted the RC instructions (§2.2). |
 | LTO / cross-module inlining of RAPTOR | No speedup | The calls were already direct; the cost was value work inside the loop. |
@@ -1067,6 +1069,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Thread-local string pool | Broke a use-after-free test | The pool mutex is real churn, but a per-thread pool is unsound for strings that cross threads. |
 | One map lookup for get-or-create (`if m[k] == null then ...` then `(m[k] ?? []).push(x)`) | Ceiling 23% of that line; typed-IR rewrites were 2x slower | Keeping the first read in a binding boxes it, which costs more than the second lookup. Needs a borrowed read forwarded through the `if` in the IR. Re-measured with the direct form `if m[k] == null then m[k] = []` then `m[k].push(x)` (#1169): two lookups when present, three when absent; the second is about 65 of the 190 instructions of a hit in a loop that does nothing else (1,000 keys, `String` or `Int32`). |
 | One string test for `while i < s.length()` loops, and for reads at `i - 1` or `i + 1` in a `range` loop | Not built | No program has them in a hot loop: of 531 `.lin` files none reads a string by index in a `while` loop or at `i + 1`, and two exercise solutions read at `i - 1`. The `while` form also needs the bounds proof extended to string lengths and keeps the ASCII test inside the loop. |
+| Calling a local function that captures directly, passing the closure it is held in, so LLVM can inline it | Not built: instructions fall, time hardly moves (written, about 45 lines of compiler code) | Over loops calling such a helper, instructions fell by 6% to 49% but wall time changed between 7% slower and 7% faster: the indirect call it removes is well predicted. A bytecode interpreter with a captured `pop` helper: 5.65G to 5.29G instructions (−6.4%), 0.16 s to 0.14 s; no benchmark program changed. |
 | Dropping the retain/release of a value read from a container and held across a call, when nothing the call reaches writes a list or record of that type | Not built | Counted over 280 `.lin` files: of 366 such pairs, 270 could go (97 of 143 list elements, 136 of 177 record fields, 37 of 46 map reads); the rest are blocked by closure calls, two named calls with unknown effects and one same-type write. About 18 instructions a pair; estimated (not measured) under 1% on interp, 1-3% on RAPTOR, up to 30% on a tight loop with a small callee. Open: other threads, a `var` container reassigned during the call. |
 | Faster interpolation of two numbers, `parseInt32`, float `toString` | Not built | 24 ns, 6 ns and 72 ns an operation; no change found that pays for its complexity. |
 | Lambda sets for stored closures (switch on which lambda instead of an indirect call) | `closures` ceiling 5% | Hand-written switch in `applyAll`; the composed `chain` half is a recursive set. |
@@ -1320,6 +1323,37 @@ Master after batch 35 (`ea8f57d91`), median of 7, same machine. `recret` is a bi
 | Field read or write through a list element borrowed in place, where nothing between can free it | LRU cache, `micro_sum_field_array`, `micro_map_record_update` | about 5% of the LRU cache's instructions (estimate from the IR) |
 | No per-element retain and release in a loop calling a list of closures that cannot drop them | event emitter, `examples/raspberry-controller` | about 13% of the event emitter's instructions (estimate) |
 | An all-scalar record of at most 16 bytes returned in registers by `$copy` | `recret`, `micro_copy_return`, `micro_copy_width` (no other program built has such a function) | −9% wall on `recret`, measured on a C model of both calling shapes |
+
+### JSON against Go and Node (2026-12-25)
+
+Six programs, each reading a document (`r`) and writing it back (`rw`), against Go 1.27.5 `encoding/json` and Node 26. Median of 7, wall time and peak memory; 7 to 22 MB of JSON each. The programs' output agrees.
+
+| program | what it parses into | Lin | Go | Node |
+|---|---|---|---|---|
+| records r | 100k records, typed | 46 ms, 40 MB | 96 ms, 56 MB | 99 ms, 105 MB |
+| records rw | | 65 ms, 80 MB | 151 ms, 93 MB | 128 ms, 134 MB |
+| anyval r | the same file, untyped | 40 ms, 46 MB | 275 ms, 108 MB | 98 ms, 106 MB |
+| anyval rw | | 59 ms, 74 MB | 387 ms, 188 MB | 128 ms, 136 MB |
+| config r | a 22 KB document, 1000 times | 69 ms, 6 MB | 162 ms, 8 MB | 84 ms, 50 MB |
+| config rw | | 103 ms, 8 MB | 277 ms, 8 MB | 124 ms, 51 MB |
+| nested r | records of records and lists | 36 ms, 48 MB | 78 ms, 40 MB | 83 ms, 90 MB |
+| nested rw | | 52 ms, 72 MB | 114 ms, 66 MB | 104 ms, 107 MB |
+| numbers r | number lists | 23 ms, 18 MB | 39 ms, 20 MB | 43 ms, 59 MB |
+| numbers rw | | 31 ms, 36 MB | 69 ms, 48 MB | 62 ms, 71 MB |
+| strings r | string lists | 19 ms, 30 MB | 40 ms, 25 MB | 65 ms, 94 MB |
+| strings rw | | 25 ms, 54 MB | 67 ms, 47 MB | 84 ms, 127 MB |
+
+Three runtime changes came out of profiling these. Instructions, read and write:
+
+| program | before | exact scalars taken as they are | recent record shapes per thread | own JSON writer |
+|---|---|---|---|---|
+| records rw | 1307M | 1231M | 1230M | 1180M |
+| anyval r | 1214M | 1214M | 786M | 787M |
+| anyval rw | 1543M | 1543M | 1114M | 1060M |
+| config rw | 2028M | 1834M | 1834M | 1738M |
+| nested rw | 889M | 854M | 854M | 809M |
+| numbers rw | 727M | 628M | 627M | 539M |
+| strings rw | 400M | 376M | 376M | 344M |
 
 ### All seven languages, 2026-12-23
 

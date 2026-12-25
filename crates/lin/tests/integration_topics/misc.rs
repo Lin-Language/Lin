@@ -4105,3 +4105,104 @@ fn test_builds_beside_each_other_share_no_file() {
     assert!(!names().iter().any(|n| n.starts_with("y.a") && n.ends_with(".o")), "{:?}", names());
     fs::remove_dir_all(&dir).ok();
 }
+
+/// A program calling `half` from a shared library and `twice` from a static one, each in its own
+/// folder under `dir`; `missing` also declares a symbol neither has.
+#[cfg(target_os = "linux")]
+fn write_foreign_link_program(dir: &std::path::Path, missing: bool) -> std::path::PathBuf {
+    fs::create_dir_all(dir.join("shared")).unwrap();
+    fs::create_dir_all(dir.join("static")).unwrap();
+    fs::write(dir.join("shared/half.c"), "int half(int x) { return x / 2; }\n").unwrap();
+    fs::write(dir.join("static/twice.c"), "int twice(int x) { return x * 2; }\n").unwrap();
+    let cc = |args: &[&str]| assert!(Command::new("cc").args(args).current_dir(dir).status().unwrap().success());
+    cc(&["-shared", "-fPIC", "shared/half.c", "-o", "shared/libhalf.so"]);
+    cc(&["-c", "static/twice.c", "-o", "static/twice.o"]);
+    assert!(Command::new("ar").args(["rcs", "static/libtwice.a", "static/twice.o"]).current_dir(dir).status().unwrap().success());
+    let absent = if missing { "  val absent: (Int32) => Int32\n" } else { "" };
+    let call = if missing { "print(toString(absent(1)))\n" } else { "" };
+    let src = dir.join("main.lin");
+    fs::write(
+        &src,
+        format!(
+            "import {{ print }} from \"std/io\"\nimport {{ toString }} from \"std/string\"\n\
+import foreign \"shared/libhalf.so\"\n  val half: (Int32) => Int32\n\
+import foreign \"static/libtwice.a\"\n  val twice: (Int32) => Int32\n{absent}\
+print(toString(half(twice(21))))\n{call}"
+        ),
+    )
+    .unwrap();
+    src
+}
+
+#[cfg(target_os = "linux")]
+fn build_foreign_link_program(src: &std::path::Path, envs: &[(&str, &std::ffi::OsStr)]) -> std::process::Output {
+    let mut cmd = lin_cmd();
+    cmd.args(["build", src.to_str().unwrap(), "-o", src.with_extension("bin").to_str().unwrap()])
+        .env_remove("LIN_LINKER")
+        .env_remove("LIN_SANITIZE")
+        .env("LIN_BUILD_CACHE", "0")
+        .envs(envs.iter().copied());
+    cmd.output().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_cc_link_uses_lld_when_installed() {
+    if super::lld::lld_for_this_host().is_none() {
+        return;
+    }
+    let dir = scratch("cc_link_lld");
+    let src = write_foreign_link_program(&dir, false);
+    let verbose = ("LIN_LINK_VERBOSE", std::ffi::OsStr::new("1"));
+    for (linker, uses_lld) in [("auto", true), ("system", false)] {
+        let out = build_foreign_link_program(&src, &[verbose, ("LIN_LINKER", linker.as_ref())]);
+        let log = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{log}");
+        assert_eq!(log.contains("-fuse-ld=lld"), uses_lld, "{linker}: {log}");
+        let run = Command::new(src.with_extension("bin")).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "21\n", "{linker}");
+    }
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_link_lld_fails_is_made_with_the_system_linker() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("cc_link_broken_lld");
+    let src = write_foreign_link_program(&dir, false);
+    let broken = dir.join("broken");
+    fs::create_dir_all(&broken).unwrap();
+    fs::write(broken.join("ld.lld"), "#!/bin/sh\ntouch \"$0.ran\"\necho the-fake-linker-spoke >&2\nexit 1\n").unwrap();
+    fs::set_permissions(broken.join("ld.lld"), fs::Permissions::from_mode(0o755)).unwrap();
+    let path = std::env::join_paths(
+        std::iter::once(broken.clone()).chain(std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())),
+    )
+    .unwrap();
+    let out = build_foreign_link_program(&src, &[("PATH", &path)]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(broken.join("ld.lld.ran").exists(), "lld was not tried");
+    let log = String::from_utf8_lossy(&out.stderr);
+    assert!(!log.contains("the-fake-linker-spoke"), "{log}");
+    let run = Command::new(src.with_extension("bin")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "21\n");
+    let _ = fs::remove_dir_all(dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_missing_foreign_symbol_is_reported_as_the_system_linker_reports_it() {
+    let dir = scratch("cc_link_missing_symbol");
+    let src = write_foreign_link_program(&dir, true);
+    // The object file's name holds the compiler's process id.
+    let report = |linker: &str| {
+        let out = build_foreign_link_program(&src, &[("LIN_LINKER", linker.as_ref())]);
+        assert!(!out.status.success());
+        let text = String::from_utf8_lossy(&out.stderr).into_owned();
+        text.split_whitespace().filter(|w| !w.contains(".o:") && !w.contains(".o)")).collect::<Vec<_>>().join(" ")
+    };
+    let system = report("system");
+    assert!(system.contains("absent"), "{system}");
+    assert_eq!(report("auto"), system);
+    let _ = fs::remove_dir_all(dir);
+}

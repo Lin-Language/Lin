@@ -1933,12 +1933,12 @@ fn push_json_escaped(out: &mut String, st: &str) {
     out.push('"');
 }
 
-const SHORT_STRING: usize = 16;
+pub(crate) const SHORT_STRING: usize = 16;
 
 /// Quote a string of at most [`SHORT_STRING`] bytes that needs no escape, in one pass of fixed-size
 /// loads and stores; false, leaving `out` as it was, if it needs one. `out` has room for it.
 #[inline]
-fn push_json_short(out: &mut String, bytes: &[u8]) -> bool {
+pub(crate) fn push_json_short(out: &mut String, bytes: &[u8]) -> bool {
     let len = bytes.len();
     debug_assert!(len <= SHORT_STRING && out.capacity() - out.len() >= len + 2);
     // SAFETY: the caller reserved `len + 2` bytes, every store is within them, and the length is only
@@ -1990,7 +1990,7 @@ fn json_escapes(w: u64) -> u64 {
 
 /// The index of the first byte JSON must escape (a control byte, `"` or `\`), sixteen bytes a step.
 #[inline]
-fn json_escape_at(bytes: &[u8]) -> Option<usize> {
+pub(crate) fn json_escape_at(bytes: &[u8]) -> Option<usize> {
     let mut i = 0;
     while let Some(block) = bytes[i..].first_chunk::<16>() {
         if let Some(at) = json_escape_in_block(block) {
