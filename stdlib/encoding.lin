@@ -8,7 +8,7 @@
 // The Base64 and hex alphabets and output are pure ASCII.
 //
 // Structural URL parsing (scheme, host, path, fragment) is out of scope — see std/url.
-import { fromCodePoints, byteAt, fromUtf8, toString, lengthBytes, join } from "std/string"
+import { byteAt, fromUtf8, toString, lengthBytes, join, substringBytes } from "std/string"
 import { push } from "std/array"
 import { keys } from "std/object"
 import { for } from "std/iter"
@@ -113,20 +113,6 @@ val queryDecode = (s: String): String =>
   else
     decoded
 
-// Byte-range substring [start, end) as a String. Emits each byte as a codepoint; the slice
-// boundaries are always at ASCII `&`/`=`/start, so this is sound for re-feeding to
-// queryDecode (which re-validates the UTF-8 of any escaped multibyte content).
-val byteSlice = (s: String, start: Int32, end: Int32): String =>
-  val out: Int32[] = []
-  return fromCodePoints(byteSliceGo(s, start, end, out))
-
-val byteSliceGo = (s: String, i: Int32, end: Int32, out: Int32[]): Int32[] =>
-  if i >= end then
-    out
-  else
-    push(out, byteAt(s, i))
-    byteSliceGo(s, i + 1, end, out)
-
 // Parse a query string into a multimap of key -> list of values. Pairs split on `&`; each pair
 // splits on the first `=`. Keys/values are percent-decoded with `+`->space (form semantics),
 // leniently (malformed escapes are kept literal). A bare key (`flag`) maps to a single `""` value.
@@ -151,10 +137,10 @@ val parseQueryGo = (s: String, n: Int32, i: Int32, keyStart: Int32, eqAt: Int32,
     if c == 38 then
       if i > keyStart then
         val rawKey = if eqAt == -1 then
-          byteSlice(s, keyStart, i)
+          substringBytes(s, keyStart, i)
         else
-          byteSlice(s, keyStart, eqAt)
-        val rawVal = if eqAt == -1 then "" else byteSlice(s, eqAt + 1, i)
+          substringBytes(s, keyStart, eqAt)
+        val rawVal = if eqAt == -1 then "" else substringBytes(s, eqAt + 1, i)
         val k = queryDecode(rawKey)
         val v = queryDecode(rawVal)
         addPair(result, k, v)
