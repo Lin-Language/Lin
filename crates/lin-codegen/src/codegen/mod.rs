@@ -771,6 +771,7 @@ impl<'ctx> Codegen<'ctx> {
         all_replaced: &HashMap<String, std::collections::HashSet<String>>,
         // Specialisable functions of the modules lowered so far; this module's are added.
         callbacks: &mut lin_ir::closure_spec::Library,
+        effects: &lin_ir::SharedEffects,
     ) -> lir::LinModule {
         // Merge the imported module's intrinsic slot map (same as register_import) so the
         // importer's lowering still recognises re-exported intrinsics.
@@ -790,6 +791,7 @@ impl<'ctx> Codegen<'ctx> {
                 replaced_exports,
                 all_replaced,
                 self.specialises_functions(),
+                effects,
             );
         if std::env::var_os("LIN_CONV_TRACE").is_some() {
             for line in lin_ir::conv_coerce_report(&ir_module) {
