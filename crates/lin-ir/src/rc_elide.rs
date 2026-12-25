@@ -2137,6 +2137,7 @@ fn clonebox_src_invalidates(facts: &Facts, roots: &HashMap<Temp, Temp>, src: Tem
         let container_ty = container.and_then(|c| func.temp_types.get(&c));
         let root = |t: Temp| roots.get(&t).copied().unwrap_or(t);
         let hit = match instr {
+            _ if crate::rc_insert::writes_scalar_field(instr) => false,
             // a write that MAY target the container the read points into: the same alias class (an
             // identity `Coerce` / `Bind` can change the static type), equal static types, or either side
             // unresolved; without a recorded container, any write
@@ -2177,7 +2178,15 @@ fn fieldget_src_invalidates(src: Temp, instr: &Instruction) -> bool {
             | Instruction::IndexSet { .. }
             | Instruction::CellSet { .. }
             | Instruction::GlobalValSet { .. }
-    )) || src_instr_invalidates(src, instr)
+    ) && !overwrites_only_scalars(instr)) || src_instr_invalidates(src, instr)
+}
+
+/// Whether `instr` stores into a variable or record field that holds only scalars, which releases nothing.
+fn overwrites_only_scalars(instr: &Instruction) -> bool {
+    match instr {
+        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } => crate::rc_insert::scalar_only_slot(ty),
+        _ => crate::rc_insert::writes_scalar_field(instr),
+    }
 }
 
 /// Find the Release for `dst` using the idom post-dominator chain, starting from

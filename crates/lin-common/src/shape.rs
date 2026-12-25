@@ -52,6 +52,9 @@ pub struct Shape {
     /// With [`RECURSIVE`]: the named descriptor of the one record the type accepts, or null. A record
     /// that carries it is of the type already.
     pub own: *const u8,
+    /// The named descriptors, ended by a null, of those records of a union of several whose fields are all
+    /// numbers, Booleans or strings, or null. A record that carries one is of the type already.
+    pub members: *const *const u8,
 }
 
 #[repr(C)]

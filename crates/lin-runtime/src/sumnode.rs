@@ -499,7 +499,7 @@ pub enum VariantSlot {
 /// blocks start at byte offset 16
 /// (`SUMDESC_TABLE_OFFSET`). Each VariantDesc is a variable-length `[u32 heap_count | {u32 off, u32 kind}*]`,
 /// so the walk skips forward to the target variant.
-#[inline]
+#[inline(always)]
 pub unsafe fn for_each_variant_slot(node: *mut u8, desc: *const u8, reverse: bool, mut f: impl FnMut(VariantSlot)) {
     if node.is_null() || desc.is_null() {
         return;

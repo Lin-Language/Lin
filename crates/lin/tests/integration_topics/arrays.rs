@@ -15602,3 +15602,261 @@ print(["b", "a"].sort((a, b) => if a < b then -1 else if a > b then 1 else if a 
     );
     assert!(!other.contains("lin_sort_natural_ints"));
 }
+
+/// Reads of a list field held in a `val` while fields of its record are written under one name or another.
+const HELD_LIST_FIELD: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { for, range } from "std/iter"
+type S = { "at": Int32, "runs": Int32[], "note": Int32 | String }
+val make = (): S => { "at": 0, "runs": [11, 22, 33], "note": "n" }
+val counting = (s: S): Int32 =>
+  val runs = s["runs"]
+  var total = 0
+  range(0, 3).for(i =>
+    s["at"] = i
+    total = total + runs[i]
+  )
+  return total + s["at"]
+val alias = (s: S, t: S, other: Int32[]): Int32 =>
+  val runs = s["runs"]
+  t["at"] = 5
+  t["runs"] = other
+  return runs[2] + s["at"]
+val element = (s: S, all: S[], other: Int32[]): Int32 =>
+  val runs = s["runs"]
+  all[0]["at"] = 6
+  all[0]["runs"] = other
+  return runs[2] + s["at"]
+val anyval = (s: S, v: AnyVal): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 7
+  if v is S then v["runs"] = [1]
+  return runs[2]
+val replace = (t: S): Null =>
+  t["at"] = 8
+  t["runs"] = [1]
+val called = (s: S, t: S): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 1
+  replace(t)
+  return runs[2] + s["at"]
+val closed = (s: S, f: () => Null): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 2
+  f()
+  return runs[2]
+val viewed = (s: S, v: AnyVal): Null =>
+  val x = v["at"]
+  s["at"] = 9
+  print(toString(x))
+val early = (s: S, stop: Boolean): Int32 =>
+  val runs = s["runs"]
+  s["at"] = 3
+  if stop then return runs[1]
+  return runs[2]
+val a = make()
+print(toString(counting(a)))
+val b = make()
+print(toString(alias(b, b, [1])))
+val c = make()
+print(toString(element(c, [c], [1])))
+val d = make()
+print(toString(anyval(d, d)))
+val e = make()
+print(toString(called(e, e)))
+val g = make()
+print(toString(closed(g, () => replace(g))))
+val h = make()
+viewed(h, h)
+print(toString(early(make(), true)))
+print(toString(early(make(), false)))
+print(toString([a, b, c, d, e, g, h]))
+"#;
+
+#[test]
+fn test_a_list_field_held_in_a_val_survives_every_write_of_it_under_asan() {
+    let expected = [
+        "68",
+        "38",
+        "39",
+        "33",
+        "41",
+        "33",
+        "0",
+        "22",
+        "33",
+        r#"[{"at": 2, "runs": [11, 22, 33], "note": "n"}, {"at": 5, "runs": [1], "note": "n"}, {"at": 6, "runs": [1], "note": "n"}, {"at": 7, "runs": [1], "note": "n"}, {"at": 8, "runs": [1], "note": "n"}, {"at": 8, "runs": [1], "note": "n"}, {"at": 9, "runs": [11, 22, 33], "note": "n"}]"#,
+    ];
+    if let Some(lines) = run_asan_case(HELD_LIST_FIELD, true, true) {
+        assert_eq!(lines, expected);
+    }
+}
+
+#[test]
+fn test_a_list_field_is_held_without_a_count_past_writes_of_number_fields() {
+    let source = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { while } from "std/iter"
+type S = { "at": Int32, "runs": UInt8[], "base": Int32 }
+val earliest = (s: S, time: Int32): Int32 =>
+  val runs = s["runs"]
+  var i = s["at"]
+  var found = -1
+  while(() =>
+    if i < time then return false
+    if runs[s["base"] + (i >> 3)] != 0 then found = i
+    s["at"] = i
+    i = i - 1
+    return true
+  )
+  return found
+print(toString(earliest({ "at": 20, "runs": [1u8, 2u8, 4u8], "base": 0 }, 3)))
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_held_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_held_{id}"));
+    fs::write(&src, source).unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_DUMP_FINAL_IR", "earliest")
+        .env("LIN_BUILD_CACHE", "0")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let ran = Command::new(&bin).output().expect("failed to run");
+    let _ = fs::remove_file(&src);
+    let _ = fs::remove_file(&bin);
+    let dump = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{dump}");
+    assert!(dump.contains("field: \"runs\"") && !dump.contains("Retain {") && !dump.contains("Release {"), "{dump}");
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), "3");
+}
+
+/// Stores into lists of unions of values a store takes as they are, and of ones it has to look into.
+const UNION_STORES: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { push } from "std/array"
+type Conn = { "route": Int32, "trip": Int32 }
+type Walk = { "to": Int32, "name": String, "open": Boolean }
+type Opt = { "a": Int32, "b": Int32 | Null }
+type Deep = { "xs": Int32[] }
+type Leg = { "s": "leg", "n": Int32 }
+val put = (xs: (Conn | Int32 | Null)[], c: Conn): Null =>
+  xs[0] = c
+  xs[1] = 7
+  xs[2] = null
+  xs.push(c)
+val two = (xs: (Conn | Walk | Int32 | Null)[], c: Conn, w: Walk): Null =>
+  xs[0] = c
+  xs[1] = w
+  xs[2] = 3
+  xs[3] = null
+val opt = (xs: (Opt | Deep | Null)[], o: Opt, d: Deep): Null =>
+  xs[0] = o
+  xs[1] = d
+  xs[0] = { "a": 1 }
+  xs.push({ "a": 2, "b": 3 })
+val lit = (xs: (Leg | Null)[], l: Leg): Null =>
+  xs[0] = l
+val scalars = (xs: (Boolean | String | Float64 | Null)[]): Null =>
+  xs[0] = true
+  xs[1] = "s"
+  xs[2] = 1.5
+  xs[3] = null
+  xs[0] = 2.0
+val strs = (xs: ("a" | "b" | Null)[]): Null =>
+  xs[0] = "b"
+  xs[1] = null
+val a: (Conn | Int32 | Null)[] = [null, null, null]
+put(a, { "route": 1, "trip": 2 })
+print(toString(a))
+val b: (Conn | Walk | Int32 | Null)[] = [null, null, null, null]
+two(b, { "route": 1, "trip": 2 }, { "to": 4, "name": "w", "open": true })
+print(toString(b))
+val c: (Opt | Deep | Null)[] = [null, null]
+opt(c, { "a": 9, "b": null }, { "xs": [1] })
+print(toString(c))
+val d: (Leg | Null)[] = [null]
+lit(d, { "s": "leg", "n": 1 })
+print(toString(d))
+val e: (Boolean | String | Float64 | Null)[] = [null, null, null, null]
+scalars(e)
+print(toString(e))
+val f: ("a" | "b" | Null)[] = [null, null]
+strs(f)
+print(toString(f))
+val dyn = (v: AnyVal, x: AnyVal): Null =>
+  if v is AnyVal[] then v[0] = x
+dyn(a, { "route": 3, "trip": 4, "extra": 5 })
+print(toString(a))
+dyn(b, { "route": 3, "trip": 4 })
+dyn(b, 9)
+print(toString(b))
+"#;
+
+#[test]
+fn test_stores_into_a_list_of_a_union_hold_what_was_stored_under_asan() {
+    let expected = [
+        r#"[{"route": 1, "trip": 2}, 7, null, {"route": 1, "trip": 2}]"#,
+        r#"[{"route": 1, "trip": 2}, {"to": 4, "name": "w", "open": true}, 3, null]"#,
+        r#"[{"a": 1, "b": null}, {"xs": [1]}, {"a": 2, "b": 3}]"#,
+        r#"[{"s": "leg", "n": 1}]"#,
+        r#"[2.0, "s", 1.5, null]"#,
+        r#"["b", null]"#,
+        r#"[{"route": 3, "trip": 4}, 7, null, {"route": 1, "trip": 2}]"#,
+        r#"[9, {"to": 4, "name": "w", "open": true}, 3, null]"#,
+    ];
+    if let Some(lines) = run_asan_case(UNION_STORES, true, true) {
+        assert_eq!(lines, expected);
+    }
+}
+
+#[test]
+fn test_a_list_of_a_union_of_records_names_the_layouts_a_store_takes_as_they_are() {
+    let ir = build_ir(UNION_STORES);
+    assert!(ir.contains("@__members"), "no table of member layouts:\n{ir}");
+}
+
+#[test]
+fn test_a_store_no_member_of_a_union_list_takes_still_faults() {
+    for (name, source) in [
+        (
+            "narrower_list",
+            r#"import { print } from "std/io"
+import { toString } from "std/string"
+val dyn = (v: AnyVal, x: AnyVal): Null =>
+  if v is AnyVal[] then v[0] = x
+val n: (Int32 | Null)[] = [1]
+dyn(n, 2)
+print(toString(n))
+dyn(n, "no")
+print(toString(n))
+"#,
+        ),
+        (
+            "other_record",
+            r#"import { print } from "std/io"
+import { toString } from "std/string"
+type A = { "a": Int32 }
+type B = { "b": String }
+type C = { "a": String }
+val dyn = (v: AnyVal, x: AnyVal): Null =>
+  if v is AnyVal[] then v[0] = x
+val n: (A | B | Null)[] = [null]
+val x: A = { "a": 1 }
+dyn(n, x)
+print(toString(n))
+val y: B = { "b": "q" }
+dyn(n, y)
+print(toString(n))
+val z: C = { "a": "q" }
+dyn(n, z)
+print(toString(n))
+"#,
+        ),
+    ] {
+        let err = run_expecting_fault(source);
+        assert!(err.contains("is not of the list's element type"), "{name}: {err}");
+    }
+}

@@ -1215,6 +1215,14 @@ pub(crate) fn scalar_only_slot(ty: &Type) -> bool {
     }
 }
 
+/// Whether `instr` writes a record field declared as a number or a Boolean. Such a field is held by value, so the write
+/// releases no reference and changes no box a borrowed read points at, through whichever name of the record it is made.
+/// (A union field is excluded even when its members are scalars: a read of it can borrow its box.)
+pub(crate) fn writes_scalar_field(instr: &Instruction) -> bool {
+    let Instruction::FieldSet { field, obj_ty: Type::Object { fields, .. }, .. } = instr else { return false };
+    fields.get(field).is_some_and(|t| t.is_numeric() || matches!(t, Type::Bool))
+}
+
 /// Whether a read made through `container` may point into a record that is an element of it: a field read out of a
 /// list of records is one instruction (`SealedArrayFieldGet`), so its container is the list, not the record.
 pub(crate) fn holds_record_elements(container: &Type) -> bool {
@@ -1244,6 +1252,7 @@ pub(crate) fn may_change_container(facts: &Facts, writes: &crate::rc_elide::Writ
     // (a list that never leaves the function can still hold records that do)
     let local = || facts.is_local(container) && !holds_record_elements(&ty_of(func, container));
     match instr {
+        _ if writes_scalar_field(instr) => false,
         IndexSet { object, obj_ty, .. } | FieldSet { object, obj_ty, .. } => {
             let cty = ty_of(func, container);
             facts.same_pointer(container, *object)
