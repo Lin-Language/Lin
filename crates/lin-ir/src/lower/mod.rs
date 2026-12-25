@@ -160,7 +160,7 @@ pub fn lower_entry_module_with_imports(
     // A mocked export is not the body the module declares.
     if replaced.is_empty() {
         ctx.effects = EffectIndex::new(module, imports);
-        ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports);
+        ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports, true);
     }
     ctx.intrinsics = module.intrinsics.clone();
     ctx.next_slot = crate::monomorphize::max_slot(module) + 1;
@@ -823,7 +823,7 @@ pub fn lower_import_module_with_imports(
     ctx.replaced_syms = replaced_symbols(all_replaced);
     if all_replaced.is_empty() {
         ctx.effects = EffectIndex::new(module, imports);
-        ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports);
+        ctx.unwritten_params = crate::monomorphize::unwritten_params(module, imports, true);
     }
     ctx.intrinsics = module.intrinsics.clone();
     ctx.next_slot = crate::monomorphize::max_slot(module) + 1;

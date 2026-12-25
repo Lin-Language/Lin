@@ -284,7 +284,7 @@ impl Walk<'_> {
 
     fn read(&mut self, e: &TypedExpr, deep: bool) {
         if !self.fresh(e) {
-            self.effects.reads |= kinds(&e.ty(), deep, 0);
+            self.effects.reads |= kinds(&e.ty_ref(), deep, 0);
         }
     }
 
@@ -306,7 +306,7 @@ impl Walk<'_> {
             TypedExpr::LocalSet { slot, value, .. } => {
                 if !self.locals.declared.contains(slot) {
                     self.effects.var_writes.insert((self.module, *slot));
-                    self.effects.moves_records |= kinds(&value.ty(), true, 0) & LIST != 0;
+                    self.effects.moves_records |= kinds(&value.ty_ref(), true, 0) & LIST != 0;
                 }
             }
             TypedExpr::Index { object, .. } | TypedExpr::FieldGet { object, .. } => self.read(object, false),
@@ -423,10 +423,10 @@ impl Walk<'_> {
 
     fn arguments(&mut self, args: &[TypedExpr], writes: &[usize]) {
         for (i, arg) in args.iter().enumerate() {
-            let ty = arg.ty();
+            let ty = arg.ty_ref();
             if may_be_function(&ty) {
                 self.argument_function(arg);
-            } else if matches!(ty, Type::Stream(_)) {
+            } else if matches!(*ty, Type::Stream(_)) {
                 self.everything();
             } else if writes.contains(&i) {
                 self.write(arg, &ty);
@@ -448,13 +448,13 @@ impl Walk<'_> {
             // `push` and `set` write their first argument and keep the value without reading it.
             Some((writes, _)) if path == "std/array" && matches!(name, "push" | "set") => {
                 if let Some(target) = args.first() {
-                    self.write(target, &target.ty());
+                    self.write(target, &target.ty_ref());
                 }
                 debug_assert_eq!(writes, [0]);
             }
             Some((writes, _)) => self.arguments(args, writes),
             // An unclassified function may write any container it is given.
-            None if args.iter().all(|a| kinds(&a.ty(), false, 0) == 0) => self.arguments(args, &[]),
+            None if args.iter().all(|a| kinds(&a.ty_ref(), false, 0) == 0) => self.arguments(args, &[]),
             None => self.everything(),
         }
     }
@@ -463,7 +463,7 @@ impl Walk<'_> {
         match name {
             "lin_push" | "lin_array_set" | "lin_object_set" | "lin_list_remove_at" | "lin_list_move_last" => {
                 if let Some(target) = args.first() {
-                    self.write(target, &target.ty());
+                    self.write(target, &target.ty_ref());
                 }
             }
             "lin_print" => {
@@ -724,7 +724,7 @@ fn mentions(e: &TypedExpr, slot: usize) -> bool {
 pub(crate) fn may_fail(body: &TypedExpr) -> bool {
     let own = match body {
         TypedExpr::Call { .. } | TypedExpr::FromJson { .. } | TypedExpr::IndexSet { .. } => true,
-        TypedExpr::Index { object, .. } => !matches!(object.ty(), Type::Map { .. } | Type::Object { .. }),
+        TypedExpr::Index { object, .. } => !matches!(*object.ty_ref(), Type::Map { .. } | Type::Object { .. }),
         TypedExpr::Coerce { from, to, .. } => !(super::is_inline_scalar(from) && super::is_inline_scalar(to)),
         TypedExpr::BinaryOp { op: lin_parse::ast::BinOp::Div | lin_parse::ast::BinOp::Mod, right, .. } => {
             !matches!(**right, TypedExpr::IntLit(n, ..) if n > 0) && !matches!(**right, TypedExpr::FloatLit(..))

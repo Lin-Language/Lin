@@ -1093,7 +1093,7 @@ fn monomorphize_inner(
 
     let direct_callable_fn_slots = collect_direct_callable_fn_slots(module);
     let no_capture_fn_slots = collect_no_capture_fn_slots(module, imports);
-    let unwritten_params = unwritten_params(module, imports);
+    let unwritten_params = unwritten_params(module, imports, false);
 
     let module_lenient = module.lenient_json;
     let mut bind_env = lin_check::env::TypeEnv::new();
@@ -2647,13 +2647,22 @@ fn collect_direct_callable_fn_slots(module: &TypedModule) -> std::collections::H
 /// EXCLUDED — those keep the existing indirect closure-call path.
 /// The parameters of the module's `val` functions and imported functions that never write a converted copy,
 /// by function slot and position: `true` where the function also returns and stores none of it.
-pub(crate) fn unwritten_params(module: &TypedModule, imports: &std::collections::BTreeMap<String, TypedModule>) -> HashMap<(usize, usize), bool> {
+///
+/// Only functions the module uses as values are judged, and with `own_functions` also every function it
+/// declares itself; nothing asks about any other.
+pub(crate) fn unwritten_params(module: &TypedModule, imports: &std::collections::BTreeMap<String, TypedModule>, own_functions: bool) -> HashMap<(usize, usize), bool> {
     let check = crate::container_safety::NestedCheck::new(module, imports);
     let mut out = HashMap::new();
     let mut functions = collect_no_capture_fn_slots(module, imports);
+    let mut own = HashMap::new();
+    let mut values = HashSet::new();
     for stmt in &module.statements {
-        collect_fn_vals_stmt(stmt, &mut functions);
+        collect_fn_vals_stmt(stmt, &mut own);
+        collect_value_slots_stmt(stmt, &mut values);
     }
+    let own_slots: HashSet<usize> = own.keys().copied().collect();
+    functions.extend(own);
+    functions.retain(|slot, _| values.contains(slot) || (own_functions && own_slots.contains(slot)));
     for (slot, ty) in functions {
         let Type::Function { params, .. } = &ty else { continue };
         let func = TypedExpr::LocalGet { slot, ty: ty.clone(), span: lin_common::Span::dummy() };
@@ -2665,6 +2674,34 @@ pub(crate) fn unwritten_params(module: &TypedModule, imports: &std::collections:
         }
     }
     out
+}
+
+/// Slots read for anything but calling what they hold.
+fn collect_value_slots_stmt(stmt: &TypedStmt, out: &mut HashSet<usize>) {
+    match stmt {
+        TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } | TypedStmt::Expr(value) => collect_value_slots(value, out),
+        TypedStmt::Destructure { value, .. } | TypedStmt::ArrayDestructure { value, .. } => collect_value_slots(value, out),
+        _ => {}
+    }
+}
+
+fn collect_value_slots(expr: &TypedExpr, out: &mut HashSet<usize>) {
+    match expr {
+        TypedExpr::LocalGet { slot, .. } => {
+            out.insert(*slot);
+        }
+        TypedExpr::Call { func, args, .. } => {
+            if !matches!(**func, TypedExpr::LocalGet { .. }) {
+                collect_value_slots(func, out);
+            }
+            args.iter().for_each(|a| collect_value_slots(a, out));
+        }
+        TypedExpr::Block { stmts, expr, .. } => {
+            stmts.iter().for_each(|s| collect_value_slots_stmt(s, out));
+            collect_value_slots(expr, out);
+        }
+        _ => crate::container_safety::for_each_child(expr, &mut |child| collect_value_slots(child, out)),
+    }
 }
 
 fn collect_fn_vals_stmt(stmt: &TypedStmt, out: &mut HashMap<usize, Type>) {
