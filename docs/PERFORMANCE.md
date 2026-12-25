@@ -836,7 +836,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Dead-code stripping** at link (`--gc-sections` / `-dead_strip`); the bundled musl runtime archive is shrunk | `lin-compile` | `3c392575`, #72 | test-suite link 109 s → 22 s |
 | **Profile-guided optimisation**, opt-in (`LIN_PGO_GEN=1`, `LIN_PGO_USE=<profdata>`) | `lin-codegen` | `16a94cf6` | |
 | **Bundled linker on one thread** (`--threads=1`): the same bytes; a thread per core added CPU time and no speed to a link this small | `lin-compile` `toolchain.rs` | | links of 1 to 614 KB of objects, 128 cores: CPU 95-130 to 35-57 ms, wall within 2 ms |
-| **Import cycles cached.** A cycle is one `.lin-cache` entry, keyed by every member and everything they import | `lin-compile` `scc_cache_key` | | warm `lin check` of two journey planners 151 to 77 and 221 to 193 ms |
+| **Import cycles cached.** A cycle is one `.lin-cache` entry, keyed by every member and everything they import | `lin-check` `scc_cache_key` | | warm `lin check` of two journey planners 151 to 77 and 221 to 193 ms |
 
 ### 2.10 Runtime, stdlib and tooling
 

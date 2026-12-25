@@ -24,19 +24,15 @@ pub(super) fn collect_aliases(
     }
 }
 
-/// Build an import_types map from already-typed imported modules, then type-check `ast_module`.
-/// Uses `ModuleSignature` for each import — only needs the public name→type map, not the full IR.
-/// On success returns the `TypedModule` together with the checker's non-error diagnostics
-/// (warnings), which callers may render.
-pub fn check_module_with_imports(
+/// A checker given what `imported_modules` export, ready to check a module that imports them.
+pub fn importing_checker(
     session: &Session,
-    ast_module: &Module,
     imported_modules: &std::collections::BTreeMap<String, TypedModule>,
     lenient_json: bool,
     tag: &str,
     taken_bases: &std::collections::HashSet<u32>,
     source_dir: Option<&Path>,
-) -> Result<(TypedModule, Vec<lin_common::Diagnostic>), Vec<lin_common::Diagnostic>> {
+) -> Checker {
     let mut import_type_map: HashMap<(String, String), Type> = HashMap::new();
     let mut import_type_decls: HashMap<(String, String), (Vec<String>, Type)> = HashMap::new();
     let mut import_overloads: HashMap<(String, String), Vec<(Type, String)>> = HashMap::new();
@@ -91,6 +87,22 @@ pub fn check_module_with_imports(
     // env var is a test-only escape hatch for the compiler's own intrinsic-exercising fixtures.
     checker.allow_intrinsics = lenient_json || std::env::var_os("LIN_ALLOW_INTRINSICS").is_some();
     checker.protect_import_typevars();
+    checker
+}
+
+/// Type-check `ast_module` against already-typed imported modules.
+/// On success returns the `TypedModule` together with the checker's non-error diagnostics
+/// (warnings), which callers may render.
+pub fn check_module_with_imports(
+    session: &Session,
+    ast_module: &Module,
+    imported_modules: &std::collections::BTreeMap<String, TypedModule>,
+    lenient_json: bool,
+    tag: &str,
+    taken_bases: &std::collections::HashSet<u32>,
+    source_dir: Option<&Path>,
+) -> Result<(TypedModule, Vec<lin_common::Diagnostic>), Vec<lin_common::Diagnostic>> {
+    let mut checker = importing_checker(session, imported_modules, lenient_json, tag, taken_bases, source_dir);
     let typed = checker.check_module(ast_module)?;
     if checker.record_expr_types {
         *session.expr_types.borrow_mut() = std::mem::take(&mut checker.expr_types);
@@ -211,6 +223,11 @@ pub(super) fn check_module_with_seeded_imports(
 /// the form `export val NAME = ...` or `export type NAME ...` (modulo leading whitespace). We take
 /// the identifier immediately after `export val `/`export type `.
 pub(super) fn build_stdlib_export_index() -> HashMap<String, Vec<String>> {
+    static INDEX: std::sync::LazyLock<HashMap<String, Vec<String>>> = std::sync::LazyLock::new(index_stdlib_exports);
+    INDEX.clone()
+}
+
+fn index_stdlib_exports() -> HashMap<String, Vec<String>> {
     fn ident_after<'a>(rest: &'a str) -> Option<&'a str> {
         let rest = rest.trim_start();
         let end = rest

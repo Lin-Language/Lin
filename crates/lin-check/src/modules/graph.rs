@@ -1,10 +1,43 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use lin_parse::ast::{Module, Stmt};
 
 use super::check::closest_stdlib_module;
-use super::{module_identity, module_key, parse_source, tag_diagnostics, tag_of, ModuleError};
+use super::{module_identity, module_key, parse_source, tag_diagnostics, tag_of, ModuleError, OnError, Session};
+
+fn parse_module(session: &Session, source: &str) -> Result<Module, Vec<lin_common::Diagnostic>> {
+    match session.on_error {
+        OnError::Stop => parse_source(source),
+        OnError::Skip => {
+            let tokens = lin_lex::Lexer::new(source, 0).tokenize();
+            Ok(lin_parse::Parser::new(tokens).with_source(source).parse_module())
+        }
+    }
+}
+
+/// How many parsed sources are kept.
+const PARSED_SOURCES: usize = 512;
+
+/// [`parse_module`], once per source for what is resolved over and over: the embedded stdlib, and
+/// everything an editor's analyses read.
+fn parse_once(session: &Session, is_stdlib: bool, source: &str) -> Result<Module, Vec<lin_common::Diagnostic>> {
+    if !is_stdlib && session.on_error == OnError::Stop {
+        return parse_module(session, source);
+    }
+    static PARSED: std::sync::LazyLock<Mutex<HashMap<String, Module>>> = std::sync::LazyLock::new(Default::default);
+    if let Some(ast) = PARSED.lock().unwrap_or_else(|e| e.into_inner()).get(source) {
+        return Ok(ast.clone());
+    }
+    let ast = parse_module(session, source)?;
+    let mut parsed = PARSED.lock().unwrap_or_else(|e| e.into_inner());
+    if parsed.len() >= PARSED_SOURCES {
+        parsed.clear();
+    }
+    parsed.insert(source.to_string(), ast.clone());
+    Ok(ast)
+}
 
 /// A loaded-but-not-yet-checked import module, keyed in `ImportGraph` by its stable identity.
 pub(super) struct LoadedModule {
@@ -46,6 +79,7 @@ pub(super) struct ImportGraph {
 /// module once keyed by identity. Records adjacency (and every path string each module is reached
 /// by) without type-checking anything yet.
 pub(super) fn build_import_graph(
+    session: &Session,
     ast_module: &mut Module,
     base_dir: &Path,
     current_file: &str,
@@ -55,7 +89,6 @@ pub(super) fn build_import_graph(
     for stmt in &mut ast_module.statements {
         let Stmt::Import { path, span, .. } = stmt else { continue };
         let identity = module_identity(path, base_dir);
-        deps.push(identity.clone());
         // Rewrite the importer's spelling to the module's canonical key (#296): from here on the
         // path string IS the module identity, so `./leaf` reached from two directories can never
         // be conflated by the checker, the cache or codegen.
@@ -68,6 +101,7 @@ pub(super) fn build_import_graph(
         }
 
         if graph.modules.contains_key(&identity) {
+            deps.push(identity);
             continue;
         }
 
@@ -77,11 +111,15 @@ pub(super) fn build_import_graph(
                 // diagnostics untagged (file: None). The renderer will fall back to the entry
                 // file, which is harmless: stdlib parse errors don't occur in practice because
                 // CI type-checks stdlib on every push.
-                let ast = parse_source(src).map_err(ModuleError::TypeCheck)?;
+                let ast = parse_once(session, true, src).map_err(ModuleError::TypeCheck)?;
                 (ast, src.to_string(), base_dir.to_path_buf(), None, true)
             } else {
                 let file_path = base_dir.join(format!("{}.lin", path));
-                let src = std::fs::read_to_string(&file_path).map_err(|e| {
+                let read = std::fs::read_to_string(&file_path);
+                if read.is_err() && session.on_error == OnError::Skip {
+                    continue;
+                }
+                let src = read.map_err(|e| {
                     if e.kind() == std::io::ErrorKind::NotFound {
                         let std_like = path.starts_with("std/");
                         // `std/std/stream` -> `std/stream` is edit distance 4; allow a little
@@ -105,7 +143,7 @@ pub(super) fn build_import_graph(
                 })?;
                 // Tag parse-error diagnostics with the imported file's absolute path so the
                 // renderer points at the right file and offset (not the entry file).
-                let ast = parse_source(&src).map_err(|diags| {
+                let ast = parse_once(session, false, &src).map_err(|diags| {
                     let abs = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
                     ModuleError::TypeCheck(tag_diagnostics(diags, Some(&abs.to_string_lossy())))
                 })?;
@@ -129,9 +167,10 @@ pub(super) fn build_import_graph(
             deps: Vec::new(),
         });
         graph.order.push(identity.clone());
+        deps.push(identity.clone());
 
         let child_file = abs_path.as_deref().unwrap_or("<stdlib>");
-        let child_deps = build_import_graph(&mut ast, &imported_base, child_file, graph)?;
+        let child_deps = build_import_graph(session, &mut ast, &imported_base, child_file, graph)?;
         if let Some(m) = graph.modules.get_mut(&identity) {
             m.deps = child_deps;
             m.ast = ast;

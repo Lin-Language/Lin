@@ -5,7 +5,7 @@ use lin_parse::ast::{Module, Stmt};
 
 use super::check::{build_stdlib_export_index, check_module_with_imports, check_module_with_seeded_imports};
 use super::graph::{build_import_graph, expr_references_any, tarjan_sccs, ImportGraph, LoadedModule};
-use super::{tag_diagnostics, ModuleError, Session};
+use super::{tag_diagnostics, ModuleError, OnError, Session};
 use crate::typed_ir::TypedModule;
 use crate::types::Type;
 use crate::{Checker, ModuleSignature};
@@ -101,14 +101,12 @@ pub fn pre_resolve_imports_from_ast(
     cache: &mut std::collections::BTreeMap<String, TypedModule>,
     order: &mut Vec<String>,
     import_sources: &mut HashMap<String, (String, String)>,
-    sources: &mut Vec<(PathBuf, String)>,
+    sources: &mut Vec<(PathBuf, Option<String>)>,
 ) -> Result<(), ModuleError> {
     let mut graph = ImportGraph { root: base_dir.to_path_buf(), modules: HashMap::new(), order: Vec::new(), spellings: Vec::new() };
-    build_import_graph(ast_module, base_dir, &_entry_path.display().to_string(), &mut graph)?;
+    build_import_graph(session, ast_module, base_dir, &_entry_path.display().to_string(), &mut graph)?;
     for (path, identity) in &graph.spellings {
-        if let Some(m) = graph.modules.get(identity) {
-            sources.push((path.clone(), m.src_text.clone()));
-        }
+        sources.push((path.clone(), graph.modules.get(identity).map(|m| m.src_text.clone())));
     }
     let sccs = tarjan_sccs(&graph);
 
@@ -125,10 +123,13 @@ pub fn pre_resolve_imports_from_ast(
             let id = &scc[0];
             graph.modules.get(id).map(|m| m.deps.contains(id)).unwrap_or(false)
         };
-        if !is_cycle {
-            resolve_singleton(session, &scc[0], &graph, cache, order, import_sources, &mut dep_hashes)?;
+        let resolved = if is_cycle {
+            check_scc(session, scc, &graph, cache, order, import_sources, &mut dep_hashes)
         } else {
-            check_scc(session, scc, &graph, cache, order, import_sources, &mut dep_hashes)?;
+            resolve_singleton(session, &scc[0], &graph, cache, order, import_sources, &mut dep_hashes)
+        };
+        if session.on_error == OnError::Stop {
+            resolved?;
         }
     }
     Ok(())
@@ -142,7 +143,11 @@ pub(super) fn module_cache_key(session: &Session, m: &LoadedModule, dep_hashes: 
     let import_hashes: Vec<String> = m
         .deps
         .iter()
-        .filter_map(|dep| dep_hashes.get(dep).cloned())
+        .filter_map(|dep| {
+            let hash = dep_hashes.get(dep).cloned();
+            // Left out: the key says which, so that it is not the key of the check that had it.
+            hash.or_else(|| (session.on_error == OnError::Skip).then(|| format!("unresolved {dep}")))
+        })
         .collect();
     // `std/process.sourceDir()` bakes the file's directory into the typed module, so a module that
     // uses it must not be served from a cache entry written for another location.
@@ -185,7 +190,13 @@ pub(super) fn scc_cache_key(
         for dep in &graph.modules.get(id)?.deps {
             if seen.insert(dep) {
                 stack.push(dep);
-                outside.push((&graph.modules.get(dep)?.key, dep_hashes.get(dep)?));
+                let hash = match dep_hashes.get(dep) {
+                    Some(hash) => hash.as_str(),
+                    // Left out, as in `module_cache_key`.
+                    None if session.on_error == OnError::Skip => "unresolved",
+                    None => return None,
+                };
+                outside.push((&graph.modules.get(dep)?.key, hash));
             }
         }
     }
@@ -233,6 +244,12 @@ pub(super) fn resolve_singleton(
     // byte-identical (the stale-cache bug).
     let key = module_cache_key(session, m, dep_hashes);
 
+    let skip = session.on_error == OnError::Skip;
+    // Known to fail: not checked again.
+    if skip && session.store.load_cycle(&m.base_dir, &key).is_some_and(|c| c.is_empty()) {
+        return Ok(());
+    }
+
     // Cache fast path.
     if let Some(cached) = session.store.load(&m.base_dir, &key) {
         // Re-register the sum aliases a fresh check of this module would have (PERFORMANCE.md § Nullable sum children).
@@ -253,7 +270,12 @@ pub(super) fn resolve_singleton(
     }
 
     let (typed, _warnings) = check_module_with_imports(session, &m.ast, cache, m.is_stdlib, &m.tag, &transitive_import_bases(&[identity], graph, cache), m.source_dir())
-        .map_err(|diags| ModuleError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
+        .map_err(|diags| {
+            if skip {
+                session.store.save_cycle(&m.base_dir, &key, &[]);
+            }
+            ModuleError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref()))
+        })?;
     let sig = ModuleSignature::from_module(&typed);
     session.store.save(&m.base_dir, &key, &typed);
     session.store.save_signature(&m.base_dir, &key, &sig);
@@ -319,8 +341,9 @@ pub(super) fn check_scc(
 
     let key = scc_cache_key(session, scc, &members, graph, &scc_bases, dep_hashes);
     if let Some(cached) = key.as_deref().and_then(|key| session.store.load_cycle(&members[0].base_dir, key)) {
-        if cached.len() == members.len() {
-            for ((identity, m), typed) in scc.iter().zip(&members).zip(cached) {
+        if cached.len() == members.len() || session.on_error == OnError::Skip {
+            for typed in cached {
+                let Some((identity, m)) = scc.iter().zip(&members).find(|(_, m)| m.tag == typed.module_tag) else { continue };
                 dep_hashes.insert(identity.clone(), restore_cached(&typed).content_hash());
                 register_resolved(m, typed, cache, order, import_sources);
             }
@@ -437,7 +460,10 @@ pub(super) fn check_scc(
             }
         }
         match error {
-            Some(error) if seeded && failed.len() == pending.len() => return Err(error),
+            Some(error) if seeded && failed.len() == pending.len() => match session.on_error {
+                OnError::Stop => return Err(error),
+                OnError::Skip => break,
+            },
             None => break,
             Some(_) => {}
         }
@@ -453,9 +479,12 @@ pub(super) fn check_scc(
         }
         let before = provisional_shared.len();
         for m in &members {
-            let (typed, _w) =
-                check_module_with_seeded_imports(session, &m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases, m.source_dir())
-                    .map_err(|diags| ModuleError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
+            let checked = check_module_with_seeded_imports(session, &m.ast, cache, &HashMap::new(), &provisional_types, &no_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases, m.source_dir());
+            let typed = match checked {
+                Ok((typed, _warnings)) => typed,
+                Err(_) if session.on_error == OnError::Skip => continue,
+                Err(diags) => return Err(ModuleError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref()))),
+            };
             for name in &typed.shared_state_exports {
                 provisional_shared.insert((m.key.clone(), name.clone()));
             }
@@ -487,7 +516,7 @@ pub(super) fn check_scc(
                 }
             }
         }
-        if peer_value_imports.is_empty() {
+        if peer_value_imports.is_empty() || session.on_error == OnError::Skip {
             continue;
         }
         for stmt in &m.ast.statements {
@@ -514,9 +543,12 @@ pub(super) fn check_scc(
     // (3) Phase 2: re-check each member with the provisional peer signatures merged into the
     // import-type map, so cross-module references resolve to concrete types.
     for (identity, m) in scc.iter().zip(members.iter()) {
-        let (typed, _w) =
-            check_module_with_seeded_imports(session, &m.ast, cache, &provisional, &provisional_types, &provisional_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases, m.source_dir())
-                .map_err(|diags| ModuleError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref())))?;
+        let checked = check_module_with_seeded_imports(session, &m.ast, cache, &provisional, &provisional_types, &provisional_values, &provisional_shared, &peer_tags, m.is_stdlib, &m.tag, &scc_bases, m.source_dir());
+        let typed = match checked {
+            Ok((typed, _warnings)) => typed,
+            Err(_) if session.on_error == OnError::Skip => continue,
+            Err(diags) => return Err(ModuleError::TypeCheck(tag_diagnostics(diags, m.abs_path.as_deref()))),
+        };
         dep_hashes.insert(identity.clone(), ModuleSignature::from_module(&typed).content_hash());
         register_resolved(m, typed, cache, order, import_sources);
     }

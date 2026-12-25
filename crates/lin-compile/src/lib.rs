@@ -6,7 +6,7 @@ mod cache_dir;
 
 use lin_check::modules::{
     check_module_with_imports, module_identity_of_file, module_key, parse_source, pre_resolve_imports_from_ast,
-    tag_of, ModuleError, ModuleStore, Session,
+    tag_of, ModuleError, ModuleStore, OnError, Session,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -210,13 +210,14 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     let mut sources = vec![build_cache::Source::new(source_path, &source)];
     let session = Session {
         store: &DiskStore,
+        on_error: OnError::Stop,
         mocked: MOCKED.with(|m| m.borrow().clone()),
         legacy_block_tail: MIGRATING.with(|m| m.get()),
         expr_types: Default::default(),
     };
     let mut spellings = Vec::new();
     pre_resolve_imports_from_ast(&session, &mut ast_module, &base_dir, source_path, &mut imported_modules, &mut import_order, &mut import_sources, &mut spellings)?;
-    sources.extend(spellings.iter().map(|(path, text)| build_cache::Source::new(path, text)));
+    sources.extend(spellings.iter().filter_map(|(path, text)| Some(build_cache::Source::new(path, text.as_deref()?))));
 
     // The entry module's tag: its canonical path relative to its own directory (the project root).
     let main_tag = tag_of(

@@ -704,6 +704,11 @@ signatures carry the right representations. A member's types depend on its peers
 entry (`scc_cache_key`): every member's source in check order, and the signature of everything outside the cycle
 that any member imports, directly or not.
 
+All of this is `lin-check`'s `modules`, which `lin check`, `lin build` and the language server share. The compiler
+stops at the first module that fails and keeps checked modules in `.lin-cache`; the server (`OnError::Skip`) leaves a
+failing module out, keeps them in memory, and keeps the whole result of a document's imports until a file of it
+changes.
+
 ### Runtime archive
 
 `lin-runtime` is a Rust `staticlib` of C-ABI symbols that generated LLVM IR declares; binaries are self-contained

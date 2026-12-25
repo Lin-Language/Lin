@@ -8,10 +8,15 @@ use tower_lsp::lsp_types::*;
 use tower_lsp::{Client, LanguageServer, LspService, Server};
 
 use lin_check::typed_ir::{TypedExpr, TypedModule, TypedStmt};
+use lin_check::modules::{importing_checker, module_identity};
 use lin_check::types::Type;
 use lin_check::Checker;
 use lin_common::Severity;
 use lin_parse::ast::{Stmt, TypeExpr};
+
+mod resolve;
+
+use lin_check::stdlib::source as stdlib_source;
 
 // ── server ────────────────────────────────────────────────────────────────────
 
@@ -919,7 +924,7 @@ impl Backend {
             .insert(uri.clone(), source.to_string());
         // Re-index this file's symbol/import table so cross-file
         // references/symbols/rename stay current. This also refreshes the export
-        // signatures dependents read through `analyse`'s `pre_resolve_imports`.
+        // signatures dependents read through `analyse`.
         if let Ok(path) = uri.to_file_path() {
             WORKSPACE_INDEX
                 .write()
@@ -1081,27 +1086,29 @@ fn analyse(source: &str, base_dir: Option<&Path>) -> Analysis {
         .map(|d| lsp_diagnostic(source, d))
         .collect();
 
-    let mut imported: HashMap<String, Arc<TypedModule>> = HashMap::new();
     let effective_base = base_dir
         .map(|p| p.to_path_buf())
         .or_else(|| WORKSPACE_ROOT.read().unwrap_or_else(|e| e.into_inner()).clone())
         .unwrap_or_else(|| PathBuf::from("."));
 
-    let mut visiting: HashSet<String> = HashSet::new();
     // Check a copy whose import paths are rewritten to canonical module keys (#296); `module`
     // keeps the user's spellings for navigation/completion.
     let mut keyed_module = module.clone();
-    pre_resolve_imports(&mut keyed_module, &effective_base, &mut imported, &mut visiting);
-
-    let mut checker = Checker::new();
-    // Same identity model as lin-compile: the analysed buffer gets its own tag (it has no path
-    // here, and every real module's tag is a hash of a `.lin` path, so this cannot collide) and
-    // every import's tag/declarations are registered, so same-named types from different modules
-    // are distinguished exactly as `lin check` distinguishes them (#211, #268).
-    checker.set_module_tag_avoiding(Type::module_tag_for("<buffer>"), imported.values().map(|m| m.generic_tv_base));
-    checker.import_module_tags = imported.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
-    checker.seed_foreign_decls(imported.values().flat_map(|m| m.decls.iter()));
-    register_imports(&mut checker, &imported);
+    lin_check::types::Type::clear_sum_aliases();
+    let mut checker = resolve::with_session(&module, |session| {
+        let imported = resolve::resolve_imports(session, &mut keyed_module, &effective_base);
+        let source_dir = effective_base.canonicalize().unwrap_or_else(|_| effective_base.clone());
+        // The buffer has no path here; every real module's tag is a hash of a `.lin` path, so this
+        // one cannot collide.
+        importing_checker(
+            session,
+            &imported,
+            false,
+            &Type::module_tag_for("<buffer>"),
+            &imported.values().map(|m| m.generic_tv_base).collect(),
+            Some(&source_dir),
+        )
+    });
     // Record every expression's type so dot completion can type any receiver (`f(x).▮`).
     checker.record_expr_types = true;
 
@@ -1217,26 +1224,6 @@ fn find_name_in_import(source: &str, import_start: usize, name: &str) -> Option<
     if before_ok && after_ok { Some(byte_offset_to_char(source, abs)) } else { None }
 }
 
-// ── import resolution (mirrors lin-compile logic) ────────────────────────────
-
-use lin_check::stdlib::source as stdlib_source;
-
-/// A module's stable identity for cycle detection. Mirrors
-/// `lin_compile::module_identity`: stdlib paths (`std/...`) are already canonical;
-/// user modules are keyed by their canonicalised absolute file path so two spellings
-/// of the same file map to one identity.
-fn module_identity(path: &str, base_dir: &Path) -> String {
-    if stdlib_source(path).is_some() {
-        return path.to_string();
-    }
-    let file_path = base_dir.join(format!("{}.lin", path));
-    file_path
-        .canonicalize()
-        .unwrap_or(file_path)
-        .to_string_lossy()
-        .to_string()
-}
-
 /// Content hash of a module source, used as the cache key component that makes a stale entry
 /// impossible to hit for the file it was built from.
 fn source_hash(src: &str) -> u64 {
@@ -1245,21 +1232,6 @@ fn source_hash(src: &str) -> u64 {
     src.hash(&mut h);
     h.finish()
 }
-
-/// Cross-request cache of type-checked IMPORTED modules, keyed by resolved module identity plus the
-/// hash of that module's own source.
-///
-/// Without this, every request that calls `analyse` re-parsed and re-type-checked every module in
-/// the file's import closure — the embedded `std/*` sources included. That dominated the cost of a
-/// single analysis (~33ms of ~40ms for a two-import file), and completion multiplies it by the
-/// number of workspace files it inspects.
-///
-/// Entries for a module are keyed by that module's OWN source hash, so editing a file can't hit its
-/// own stale entry; a module's typed result also depends on its dependencies, which the hash does
-/// NOT cover, so `invalidate_user_module_cache` drops every non-stdlib entry whenever any document
-/// changes. Stdlib entries are built from `&'static` sources and never need invalidating.
-static MODULE_CACHE: std::sync::LazyLock<RwLock<HashMap<(String, u64, String), Arc<TypedModule>>>> =
-    std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Drop the cached analyses invalidated by an edit to `changed_id` (a canonical module id).
 ///
@@ -1301,10 +1273,6 @@ fn invalidate_dependents_of(changed_id: &str) {
     // identity, so there is nothing to match `affected` against. They are re-derived per edit
     // anyway — the cache exists to serve one edit generation's burst of requests, not to persist.
     ANALYSIS_CACHE.write().unwrap_or_else(|e| e.into_inner()).clear();
-    MODULE_CACHE
-        .write()
-        .unwrap_or_else(|e| e.into_inner())
-        .retain(|(identity, _, _), _| !affected.contains(identity));
     EXPORT_TYPE_CACHE
         .write()
         .unwrap_or_else(|e| e.into_inner())
@@ -1352,128 +1320,13 @@ fn analyse_cached(source: &str, base_dir: Option<&Path>) -> Arc<Analysis> {
     analysis
 }
 
-/// The canonical, importer-independent key of a module, mirroring `lin_compile::module_key`:
-/// `std/...` as is; a user module as its path relative to the project root, `.lin` stripped and
-/// `./`-prefixed. `pre_resolve_imports` rewrites every import path in the AST it resolves to this
-/// key, so same-spelled imports from different directories (#296) never share a cache slot.
-fn module_key(spelling: &str, identity: &str, root: &Path) -> String {
-    if stdlib_source(spelling).is_some() {
-        return spelling.to_string();
-    }
-    let rel = Type::rel_module_path(identity, root);
-    let rel = rel.strip_suffix(".lin").unwrap_or(&rel);
-    if rel.starts_with("..") { rel.to_string() } else { format!("./{}", rel) }
-}
-
-fn pre_resolve_imports(
-    ast_module: &mut lin_parse::ast::Module,
-    base_dir: &Path,
-    cache: &mut HashMap<String, Arc<TypedModule>>,
-    visiting: &mut HashSet<String>,
-) {
-    // The project root module identity tags are relative to: the directory the analysis starts
-    // from, exactly as lin-compile uses the entry module's directory.
-    pre_resolve_imports_in(ast_module, base_dir, base_dir, cache, visiting)
-}
-
-fn pre_resolve_imports_in(
-    ast_module: &mut lin_parse::ast::Module,
-    base_dir: &Path,
-    root: &Path,
-    cache: &mut HashMap<String, Arc<TypedModule>>,
-    // Identities of modules currently being resolved or already resolved. Guards
-    // against infinite recursion on cyclic import graphs (a now-supported language
-    // feature; cf. lin-compile's Tarjan SCC handling). Unlike the compiler, the LSP
-    // only needs to resolve each module once and not crash — it doesn't need SCC
-    // seed-and-recheck for accurate cross-cycle types.
-    visiting: &mut HashSet<String>,
-) {
-    for stmt in &mut ast_module.statements {
-        if let Stmt::Import { path, .. } = stmt {
-            let identity = module_identity(path.as_str(), base_dir);
-            // Rewrite the spelling to the canonical module key (see `module_key`); `spelling` is
-            // what to resolve on disk, `path` (now the key) is what every table is keyed by.
-            let key_path = module_key(path, &identity, root);
-            let spelling = std::mem::replace(path, key_path);
-            if cache.contains_key(path.as_str()) {
-                continue;
-            }
-            // Already resolved or currently on the resolution stack: skip to break cycles.
-            if !visiting.insert(identity.clone()) {
-                continue;
-            }
-            let (src, child_base) = if let Some(src) = stdlib_source(spelling.as_str()) {
-                (src.to_string(), base_dir.to_path_buf())
-            } else {
-                let file_path = base_dir.join(format!("{}.lin", spelling));
-                match std::fs::read_to_string(&file_path) {
-                    Ok(src) => {
-                        // Real location (symlinks resolved), so the module's own imports resolve
-                        // from its true directory.
-                        let real = file_path.canonicalize().unwrap_or_else(|_| file_path.clone());
-                        let child = real.parent().unwrap_or(base_dir).to_path_buf();
-                        (src, child)
-                    }
-                    Err(_) => continue,
-                }
-            };
-
-            // Cache hit: reuse the already-checked module and skip its subtree entirely. Its own
-            // imports don't need resolving — the only reason to descend was to seed the checker
-            // for THIS module, and it is already checked.
-            // Declaration identity (stage 3): same tag model as lin-compile (`Type::module_tag_for` of
-            // the module's path relative to the project root), so editor diagnostics agree with
-            // `lin check` about same-named types from different modules.
-            let tag = Type::module_tag_for(&Type::rel_module_path(&identity, root));
-            let key = (identity, source_hash(&src), tag.clone());
-            if let Some(hit) = MODULE_CACHE
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&key)
-                .cloned()
-            {
-                cache.insert(path.clone(), hit);
-                continue;
-            }
-
-            let mut ast_mod = {
-                let mut lexer = lin_lex::Lexer::new(&src, 0);
-                let tokens = lexer.tokenize();
-                let mut parser = lin_parse::Parser::new(tokens).with_source(&src);
-                parser.parse_module()
-            };
-
-            pre_resolve_imports_in(&mut ast_mod, &child_base, root, cache, visiting);
-
-            let mut checker = Checker::new();
-            checker.set_module_tag_avoiding(tag, cache.values().map(|m| m.generic_tv_base));
-            checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
-            checker.seed_foreign_decls(cache.values().flat_map(|m| m.decls.iter()));
-            register_imports(&mut checker, cache);
-            // Trusted stdlib modules legitimately reference `lin_*` intrinsics (ADR-032); allow
-            // them here so resolving an imported `std/...` dependency doesn't spuriously error.
-            let is_stdlib = stdlib_source(spelling.as_str()).is_some();
-            checker.lenient_json = is_stdlib;
-            checker.allow_intrinsics = is_stdlib;
-            if let Ok(typed) = checker.check_module(&ast_mod) {
-                let typed = Arc::new(typed);
-                MODULE_CACHE
-                    .write()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(key, Arc::clone(&typed));
-                cache.insert(path.clone(), typed);
-            }
-        }
-    }
-}
-
 /// Export name→type map for an imported module, used to enrich completion detail / signature for
 /// imported symbols.
 ///
 /// This surfaces only `val` exports (for completion detail). Imported `type` declarations are
 /// handled separately and DO resolve in annotations: callers read them from
 /// `TypedModule.exported_types` into `Checker::import_type_decls` (see `analyse` /
-/// `pre_resolve_imports`), mirroring lin-compile's import path. `var` exports are still not
+/// `importing_checker`), as `lin check` does. `var` exports are still not
 /// surfaced here — `TypedStmt::Var` carries only a `slot` (no `name`) — but that only costs
 /// inferred-type detail in completion; the name still completes via the cross-file index.
 fn extract_exports(module: &TypedModule) -> Vec<(String, Type)> {
@@ -2954,7 +2807,7 @@ const DOT_STRICT_MODULES: &[&str] = &["std/test"];
 
 /// All offered stdlib dot-completion candidates, computed ONCE from the embedded stdlib sources
 /// (which are static, so this never goes stale) and memoised. Type-checks each candidate module via
-/// the same `pre_resolve_imports` + `extract_exports` path the import-type map uses, so the rendered
+/// the same `resolve_imports` + `extract_exports` path the import-type map uses, so the rendered
 /// signatures match what completion/hover show for the already-imported case.
 static STDLIB_DOT_CANDIDATES: std::sync::LazyLock<Vec<StdlibCandidate>> =
     std::sync::LazyLock::new(build_stdlib_dot_candidates);
@@ -3166,8 +3019,8 @@ struct UserlandCandidate {
 /// specifier. The owner's export TYPES are recovered by re-analysing the owner's indexed source (the
 /// same path the stdlib candidate builder uses), so the precise dot-gate + detail have a real type.
 /// Memoised `export name → rendered type` map for one workspace file, keyed by its source hash so a
-/// stale entry can never be hit for edited content. `invalidate_user_module_cache` clears it
-/// alongside `MODULE_CACHE`, since these types come from a full analysis of the owner and so depend
+/// stale entry can never be hit for edited content. `invalidate_dependents_of` evicts it,
+/// since these types come from a full analysis of the owner and so depend
 /// on the owner's dependencies too.
 static EXPORT_TYPE_CACHE: std::sync::LazyLock<
     RwLock<HashMap<(String, u64), Arc<HashMap<String, String>>>>,
@@ -3334,24 +3187,6 @@ fn userland_completion_items(
     out
 }
 
-/// Give `checker` what the resolved `modules` export, as lin-compile does: built through
-/// `ModuleSignature` so that an overloaded name (`range` with two or three arguments) keeps every
-/// member, and with the `type` declarations, which are not in the value exports.
-fn register_imports(checker: &mut Checker, modules: &HashMap<String, Arc<TypedModule>>) {
-    for (path, module) in modules {
-        let signature = lin_check::ModuleSignature::from_module(module);
-        for (name, ty) in signature.exports {
-            checker.import_types.insert((path.clone(), name), ty);
-        }
-        for (name, members) in signature.overloads {
-            checker.import_overloads.insert((path.clone(), name), members.into_iter().map(|o| (o.ty, o.symbol)).collect());
-        }
-        for (name, decl) in &module.exported_types {
-            checker.import_type_decls.insert((path.clone(), name.clone()), decl.clone());
-        }
-    }
-}
-
 /// Type-check a single stdlib module (resolving its own imports first) and return its genuinely
 /// `export`ed `val`s as `(name, Type)`. The export flag is read from the PARSED AST (the typed
 /// module drops it), so private helpers like `_bisect` — declared `val`, not `export val` — are NOT
@@ -3367,28 +3202,22 @@ fn stdlib_module_exports(module_id: &str) -> Vec<(String, Type)> {
     let mut parser = lin_parse::Parser::new(tokens).with_source(src);
     let mut ast = parser.parse_module();
 
-    // Resolve the module's own imports (e.g. std/iter -> intrinsics) so it type-checks. stdlib ids
-    // are absolute, so the base dir is unused for resolution.
-    let base = PathBuf::from(".");
-    let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
-    let mut visiting: HashSet<String> = HashSet::new();
-    pre_resolve_imports(&mut ast, &base, &mut cache, &mut visiting);
-
     // The genuinely-`export`ed names, read from the AST (the typed module drops the flag — see
     // `ast_exported_names`). We INTERSECT the typed name→type pairs with this set so only real
     // exports become dot-completion candidates; private helpers like `_bisect` (declared `val`, not
     // `export val`) are filtered out while their TYPES still come from the typed module.
     let exported = ast_exported_names(&ast);
 
-    let mut checker = Checker::new();
-    // Same declaration identity as lin-compile (a stdlib module's tag is the hash of its `std/...`
-    // path), so same-named types from different modules stay distinct (ADR-040).
-    checker.set_module_tag_avoiding(Type::module_tag_for(module_id), cache.values().map(|m| m.generic_tv_base));
-    checker.import_module_tags = cache.iter().map(|(p, m)| (p.clone(), m.module_tag.clone())).collect();
-    register_imports(&mut checker, &cache);
-    // Trusted stdlib: it legitimately references `lin_*` intrinsics and forwards AnyVal (ADR-032).
-    checker.lenient_json = true;
-    checker.allow_intrinsics = true;
+    // Resolve the module's own imports (e.g. std/iter -> intrinsics) so it type-checks. Stdlib ids
+    // are absolute, so the base dir is unused for resolution.
+    let base = PathBuf::from(".");
+    let document = ast.clone();
+    let mut checker = resolve::with_session(&document, |session| {
+        let imported = resolve::resolve_imports(session, &mut ast, &base);
+        let taken = imported.values().map(|m| m.generic_tv_base).collect();
+        // Trusted stdlib: it references `lin_*` intrinsics and forwards AnyVal (ADR-032).
+        importing_checker(session, &imported, true, &Type::module_tag_for(module_id), &taken, None)
+    });
     match checker.check_module(&ast) {
         Ok(typed) => extract_exports(&typed)
             .into_iter()
@@ -9290,11 +9119,16 @@ export val thingCount = 7
         assert!(!msgs.iter().any(|m| m.contains('@')), "{msgs:?}");
     }
 
+    fn resolved(entry: &mut lin_parse::ast::Module, dir: &Path) -> Arc<std::collections::BTreeMap<String, TypedModule>> {
+        let document = entry.clone();
+        resolve::with_session(&document, |session| resolve::resolve_imports(session, entry, dir))
+    }
+
     /// Cyclic import graph (A imports B, B imports A) must terminate, not
     /// stack-overflow. Cyclic imports are a supported language feature; the LSP
     /// previously recursed unconditionally and crashed the server on open/edit.
     #[test]
-    fn pre_resolve_imports_terminates_on_import_cycle() {
+    fn resolving_an_import_cycle_terminates() {
         let dir = std::env::temp_dir().join(format!("lin_lsp_cycle_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // a imports b, b imports a.
@@ -9302,25 +9136,94 @@ export val thingCount = 7
         std::fs::write(dir.join("b.lin"), "import { fromA } from \"a\"\nval fromB = 2\n").unwrap();
 
         let mut entry = parse("import { fromA } from \"a\"\n");
-        let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
-        let mut visiting: HashSet<String> = HashSet::new();
         // The assertion is simply that this call returns (does not overflow the stack).
-        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
+        resolved(&mut entry, &dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Types flow across an import cycle as they do for `lin check`.
+    #[test]
+    fn an_import_cycle_gives_its_members_their_types() {
+        let dir = std::env::temp_dir().join(format!("lin_lsp_cycle_types_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("item.lin"), "export type Item = { \"name\": String }\n").unwrap();
+        std::fs::write(
+            dir.join("a.lin"),
+            "import { Item } from \"./item\"\nimport { first } from \"./b\"\nexport val find = (): Item[] | Null => [{ \"name\": \"x\" }]\nexport val pick = () => first()\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("b.lin"),
+            "import { Item } from \"./item\"\nimport { find } from \"./a\"\nexport val first = () => find() ?? []\n",
+        )
+        .unwrap();
+
+        let main_src = "import { print } from \"std/io\"\nimport { for } from \"std/iter\"\nimport { Item } from \"./item\"\nimport { pick } from \"./a\"\nval show = (i: Item): Null => print(i[\"name\"])\nval results = pick()\nresults.for(r => show(r))\n";
+        // Twice: the second analysis is served from the checked modules the first one kept.
+        for _ in 0..2 {
+            let messages: Vec<String> = analyse(main_src, Some(&dir)).diagnostics.into_iter().map(|d| d.message).collect();
+            assert!(messages.is_empty(), "{messages:?}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An edit to an imported module is seen by the next analysis, and one that stops checking is
+    /// left out without stopping the rest.
+    #[test]
+    fn an_edited_or_broken_import_is_resolved_again() {
+        let dir = std::env::temp_dir().join(format!("lin_lsp_edited_import_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("other.lin"), "export val kept = 1\n").unwrap();
+        let main_src = "import { v } from \"./dep\"\nimport { kept } from \"./other\"\nval a: Int32 = v + kept\n";
+        let messages = || -> Vec<String> {
+            analyse(main_src, Some(&dir)).diagnostics.into_iter().map(|d| d.message).collect()
+        };
+
+        std::fs::write(dir.join("dep.lin"), "export val v = 1\n").unwrap();
+        assert_eq!(messages(), Vec::<String>::new());
+        std::fs::write(dir.join("dep.lin"), "export val v = \"s\"\n").unwrap();
+        assert!(!messages().is_empty());
+        std::fs::write(dir.join("dep.lin"), "export val v: Int32 = \"s\"\n").unwrap();
+        assert_eq!(messages(), Vec::<String>::new());
+        std::fs::remove_file(dir.join("dep.lin")).unwrap();
+        assert_eq!(messages(), Vec::<String>::new());
+        std::fs::write(dir.join("dep.lin"), "export val v = \"s\"\n").unwrap();
+        assert!(!messages().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A member of an import cycle that does not check leaves the others resolved.
+    #[test]
+    fn a_broken_member_of_an_import_cycle_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("lin_lsp_broken_cycle_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.lin"), "import { fromB } from \"./b\"\nexport val fromA = (): Int32 => 1\n").unwrap();
+        let main_src = "import { fromA } from \"./a\"\nval s: String = fromA()\n";
+        // The message names `Int32` only where `a` was resolved.
+        let resolved_a = || analyse(main_src, Some(&dir)).diagnostics.iter().any(|d| d.message.contains("Int32"));
+
+        let broken = "import { fromA } from \"./a\"\nexport val fromB = (): Int32 => \"s\"\n";
+        let working = "import { fromA } from \"./a\"\nexport val fromB = (): Int32 => 2\n";
+        for b in [broken, broken, working, broken] {
+            std::fs::write(dir.join("b.lin"), b).unwrap();
+            assert!(resolved_a(), "{b}");
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Non-cyclic imports still resolve normally (the cycle guard must not regress them).
     #[test]
-    fn pre_resolve_imports_resolves_acyclic_chain() {
+    fn resolves_an_acyclic_chain() {
         let dir = std::env::temp_dir().join(format!("lin_lsp_acyclic_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("leaf.lin"), "val leafVal = 42\n").unwrap();
 
         let mut entry = parse("import { leafVal } from \"leaf\"\n");
-        let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
-        let mut visiting: HashSet<String> = HashSet::new();
-        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
+        let cache = resolved(&mut entry, &dir);
 
         assert!(cache.contains_key("./leaf"), "acyclic import should resolve: {:?}", cache.keys().collect::<Vec<_>>());
 
@@ -9341,14 +9244,12 @@ export val thingCount = 7
         std::fs::write(dir.join("b/mid.lin"), mid).unwrap();
 
         let mut entry = parse("import { get as ga } from \"./a/mid\"\nimport { get as gb } from \"./b/mid\"\n");
-        let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
-        let mut visiting: HashSet<String> = HashSet::new();
-        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
+        let cache = resolved(&mut entry, &dir);
 
         for k in ["./a/leaf", "./b/leaf", "./a/mid", "./b/mid"] {
             assert!(cache.contains_key(k), "{k} missing: {:?}", cache.keys().collect::<Vec<_>>());
         }
-        let ret = |k: &str| extract_exports(cache[k].as_ref()).into_iter().find(|(n, _)| n == "get").unwrap().1.to_string();
+        let ret = |k: &str| extract_exports(&cache[k]).into_iter().find(|(n, _)| n == "get").unwrap().1.to_string();
         assert_ne!(ret("./a/mid"), ret("./b/mid"));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -9386,10 +9287,10 @@ export val thingCount = 7
     }
 
     /// Transitively-imported types resolve too: module `b` imports a type from `c` and
-    /// re-exports it; `pre_resolve_imports` must register `c`'s `exported_types` while
+    /// re-exports it; the resolution must register `c`'s `exported_types` while
     /// checking `b`, or `b` itself fails to resolve the type and never lands in the cache.
     #[test]
-    fn transitively_imported_type_resolves_through_pre_resolve() {
+    fn transitively_imported_type_resolves() {
         let dir = std::env::temp_dir().join(format!("lin_lsp_transtype_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("c.lin"), "export type Id = String\n").unwrap();
@@ -9400,9 +9301,7 @@ export val thingCount = 7
         .unwrap();
 
         let mut entry = parse("import { makeId } from \"b\"\n");
-        let mut cache: HashMap<String, Arc<TypedModule>> = HashMap::new();
-        let mut visiting: HashSet<String> = HashSet::new();
-        pre_resolve_imports(&mut entry, &dir, &mut cache, &mut visiting);
+        let cache = resolved(&mut entry, &dir);
 
         // `b` checked successfully only if its `Id` annotation resolved (otherwise the
         // checker errors and `b` is never inserted into the cache).

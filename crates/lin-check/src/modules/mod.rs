@@ -16,12 +16,22 @@ use crate::typed_ir::TypedModule;
 use crate::types::Type;
 use crate::ModuleSignature;
 
-pub use check::check_module_with_imports;
+pub use check::{check_module_with_imports, importing_checker};
 pub use resolve::pre_resolve_imports_from_ast;
+
+/// What a resolution does with a module it cannot resolve.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OnError {
+    /// Report the first failure.
+    Stop,
+    /// Leave that module out and carry on, as an editor needs while a program is being written.
+    Skip,
+}
 
 /// What a resolution is run with, besides the sources.
 pub struct Session<'a> {
     pub store: &'a dyn ModuleStore,
+    pub on_error: OnError,
     /// The library exports the program mocks with `replace`, sorted. A checked module treats a call
     /// to one as unknown.
     pub mocked: Vec<(String, String)>,
@@ -39,7 +49,8 @@ pub trait ModuleStore {
     fn salt(&self) -> String;
     fn load(&self, dir: &Path, key: &str) -> Option<TypedModule>;
     fn save(&self, dir: &Path, key: &str, module: &TypedModule);
-    /// The members of an import cycle, kept together.
+    /// The members of an import cycle, kept together. Under [`OnError::Skip`] those that check are
+    /// kept, and an empty list stands for a module or cycle of which none does.
     fn load_cycle(&self, dir: &Path, key: &str) -> Option<Vec<TypedModule>>;
     fn save_cycle(&self, dir: &Path, key: &str, modules: &[&TypedModule]);
     fn load_signature(&self, dir: &Path, key: &str) -> Option<ModuleSignature>;
