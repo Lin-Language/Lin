@@ -956,6 +956,9 @@ pub(crate) fn lower_block_stmts(
 ) -> Vec<usize> {
     use std::collections::HashMap;
 
+    let chosen = super::splice::choose(stmts, block_expr, builder, ctx);
+    builder.splice_candidates.extend(chosen);
+
     // Collect the set of "inner fn slots" — Val stmts whose value is a Function literal and
     // that are NOT already pre-registered as module-level functions (global_fn_slots).
     let mut inner_fn_indices: HashMap<usize, usize> = HashMap::new(); // slot → stmt index

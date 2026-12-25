@@ -25,6 +25,7 @@ mod runtime_ffi;
 mod combinator;
 mod packed_source;
 mod string_reads;
+mod splice;
 mod conv;
 pub use conv::{aliases_source, named_record_projection_is_fresh, nullable_record_projection_is_fresh, nullable_record_target_is_identity, repr_box_is_fresh, repr_projection_is_fresh, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
 mod match_;
@@ -1528,6 +1529,9 @@ pub(crate) struct FuncBuilder {
     /// `LocalGet{slot}` back to the original lambda body, enabling the combinator inline path to
     /// fire even when the callback arrives as a stored value rather than an inline literal.
     pub(crate) local_fn_exprs: HashMap<usize, TypedExpr>,
+    /// Helpers the block being lowered will splice, and those already declared (see `splice`).
+    pub(crate) splice_candidates: std::collections::HashSet<usize>,
+    pub(crate) spliced: HashMap<usize, std::rc::Rc<splice::Spliced>>,
     /// Local function `val`s that capture nothing and have no default parameters, by binding slot: a call through
     /// the slot (from this function or a nested one) is a direct call of the function, not a call through the
     /// closure value and its boxed wrapper. Inherited by nested function builders (lexical scope).
@@ -1645,6 +1649,8 @@ impl FuncBuilder {
             group_calls: HashMap::new(),
             nonneg_range_ivs: std::collections::HashSet::new(),
             local_fn_exprs: HashMap::new(),
+            splice_candidates: Default::default(),
+            spliced: Default::default(),
             local_direct_fns: HashMap::new(),
             self_call: None,
             ret_exits: Vec::new(),

@@ -606,6 +606,14 @@ pub(crate) fn lower_call(
         }
     }
 
+    if let TypedExpr::LocalGet { slot, .. } = func {
+        if !partial && !builder.slots.contains_key(slot) {
+            if let Some(value) = super::splice::call(*slot, args, result_type, builder, ctx) {
+                return value;
+            }
+        }
+    }
+
     // A call of another member of the mutually recursive group this function belongs to: the members
     // share an env layout, so the call is direct and passes this function's own env on.
     if let TypedExpr::LocalGet { slot, .. } = func {
@@ -1296,6 +1304,16 @@ mod inline_lowered_tests {
     }
 }
 
+/// A tail call of the function around a lambda is not one once the lambda's body is part of it.
+pub(crate) fn not_tail(e: &mut TypedExpr) {
+    if let TypedExpr::Call { is_tail, .. } = e {
+        *is_tail = false;
+    }
+    if !matches!(e, TypedExpr::Function { .. }) {
+        lin_check::typed_ir::for_each_child_mut(e, &mut not_tail);
+    }
+}
+
 /// `((x) => body)(arg)` as `body` with `x` bound to `arg`: no function value is made or called.
 fn lower_applied_lambda(
     func: &TypedExpr,
@@ -1309,15 +1327,6 @@ fn lower_applied_lambda(
         return None;
     }
     let mut body = body.clone();
-    // A tail call of the function around this one is not one once the lambda's body is part of it.
-    fn not_tail(e: &mut TypedExpr) {
-        if let TypedExpr::Call { is_tail, .. } = e {
-            *is_tail = false;
-        }
-        if !matches!(e, TypedExpr::Function { .. }) {
-            lin_check::typed_ir::for_each_child_mut(e, &mut not_tail);
-        }
-    }
     not_tail(&mut body);
     let args: Vec<(Temp, Type)> = args
         .iter()
