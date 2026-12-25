@@ -5304,3 +5304,25 @@ print("${kept.keys().length()} ${less.keys().length()} ${less.keys()[0]}")
     let ir = build_ir(src);
     assert!(ir.contains("@lin_map_omit_key("), "a list of one key is built");
 }
+
+#[test]
+fn test_flag_stores_into_string_and_integer_keyed_maps() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for, filter } from "std/iter"
+import { length } from "std/array"
+import { keys } from "std/object"
+val main = () =>
+  var seen: { String: Boolean } = {}
+  var odd: { Int32: Boolean } = {}
+  range(0, 100).for(i =>
+    seen["k${i % 10}"] = i % 2 == 0
+    odd[i % 7] = true
+  )
+  odd[3] = false
+  seen["k0"] = false
+  print("${seen.keys().filter(k => seen[k] == true).length()} ${seen.keys().length()} ${odd[3]} ${odd[4]} ${odd[9]}")
+
+main()
+"#);
+    assert_eq!(out, vec!["4 10 false true null"]);
+}
