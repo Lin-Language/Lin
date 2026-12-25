@@ -40,7 +40,7 @@ use sha2::{Sha256, Sha512};
 /// The bytes of a `UInt8[]` argument. A flat 1-byte list is borrowed from its data buffer, for no
 /// longer than the call; any other shape is read element by element (truncating to u8). A null
 /// pointer is an empty list.
-unsafe fn read_byte_buf<'a>(arr: *const u8) -> Cow<'a, [u8]> {
+pub(crate) unsafe fn read_byte_buf<'a>(arr: *const u8) -> Cow<'a, [u8]> {
     let lin_arr = crate::tagged::list_arg(arr);
     if lin_arr.is_null() {
         return Cow::Borrowed(&[]);
@@ -84,7 +84,7 @@ pub unsafe extern "C-unwind" fn lin_encoding_hex(arr: *const u8) -> *mut crate::
 /// Build an owned raw packed `UInt8[]` (`LinArray*`) from a byte slice, for a `=> UInt8[]` foreign
 /// return: codegen expects the bare array pointer, not a boxed `TaggedVal(Array)` (cf.
 /// `lin_string_utf8_bytes`).
-unsafe fn make_byte_buf(bytes: &[u8]) -> *mut u8 {
+pub(crate) unsafe fn make_byte_buf(bytes: &[u8]) -> *mut u8 {
     let arr = lin_flat_array_alloc_u8(bytes.len() as u64);
     if !bytes.is_empty() {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*arr).data as *mut u8, bytes.len());

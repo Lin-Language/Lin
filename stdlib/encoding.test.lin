@@ -1,7 +1,7 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { length, push } from "std/array"
 import { for } from "std/iter"
-import { fromUtf8 } from "std/string"
+import { fromUtf8, toString } from "std/string"
 import { keys } from "std/object"
 import { base64Encode, base64Decode, base64UrlEncode, base64UrlDecode, base64EncodeString, base64DecodeString, hexEncode, hexDecode, urlEncode, urlDecode, parseQuery, buildQuery, hash } from "std/encoding"
 
@@ -15,6 +15,8 @@ val isErr = <T>(r: T): Boolean =>
   match r
     is Error => true
     else => false
+
+val failure = (message: String): Error => { "type": "error", "message": message }
 
 // Render a UInt8[] | Error as a comma-joined byte list (or "ERR") for a stable toBe compare.
 val bytesStr = (r: UInt8[] | Error): String =>
@@ -244,7 +246,21 @@ val s = suite("std/encoding", [
     return [
       expect(buildQuery(parseQuery(q))).toBe("a=1&a=3&b=hello+world")
     ]
-  )
+  ),
+
+  test("decoders report the first thing wrong", () => [
+    expect(toString(base64Decode("SGkx="))).toBe(toString(failure("base64: invalid padding"))),
+    expect(toString(base64Decode("SGk=x"))).toBe(toString(failure("base64: data after padding"))),
+    expect(toString(base64Decode("SG-x!"))).toBe(toString(failure("base64: invalid character"))),
+    expect(toString(base64UrlDecode("SG+x"))).toBe(toString(failure("base64: invalid character"))),
+    expect(toString(base64Decode("SGkxa"))).toBe(toString(failure("base64: invalid length"))),
+    expect(toString(hexDecode("zzz"))).toBe(toString(failure("hex: odd-length input"))),
+    expect(toString(hexDecode("aAzz"))).toBe(toString(failure("hex: invalid character"))),
+    expect(toString(urlDecode("%zz%4"))).toBe(toString(failure("url: invalid percent-escape"))),
+    expect(toString(urlDecode("a+%4"))).toBe(toString(failure("url: truncated percent-escape"))),
+    expect(toString(urlDecode("a+b%2B%c3%a9"))).toBe("a b+é"),
+    expect(bytesStr(hexDecode("aAfF00"))).toBe("170,255,0")
+  ])
 ])
 
 // Unwrap a UInt8[] | Error to the bytes (empty UInt8[] on the error arm — only used in
