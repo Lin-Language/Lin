@@ -70,6 +70,12 @@ impl Owned {
     }
 }
 
+impl std::borrow::Borrow<TaggedVal> for Owned {
+    fn borrow(&self) -> &TaggedVal {
+        &self.0
+    }
+}
+
 impl Drop for Owned {
     fn drop(&mut self) {
         unsafe { release_tagged_payload_pub(&self.0) }
@@ -554,17 +560,16 @@ impl<'de> Visitor<'de> for Dynamic {
     }
 
     fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Owned, A::Error> {
-        let mut entries: Vec<(Cow<'de, str>, Owned)> = Vec::new();
+        let mut entries: Vec<(Cow<'de, str>, Owned)> = Vec::with_capacity(8);
         while let Some(key) = map.next_key_seed(Key)? {
             entries.push((key, map.next_value_seed(Dynamic)?));
         }
         keep_first_positions(&mut entries);
+        let (tag, payload) = unsafe { crate::json::object_from_entries(&entries) };
         // The record takes over each value's reference.
-        let fields: Vec<(Cow<str>, TaggedVal)> = entries
-            .into_iter()
-            .map(|(key, value)| (key, unsafe { std::ptr::read(&std::mem::ManuallyDrop::new(value).0) }))
-            .collect();
-        let (tag, payload) = unsafe { crate::json::object_from_entries(&fields) };
+        for (_, value) in entries {
+            std::mem::forget(value);
+        }
         Ok(Owned::new(tag, payload))
     }
 

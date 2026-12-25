@@ -9,6 +9,8 @@ use crate::sealed::{
     KIND_STRING, KIND_ARRAY, KIND_SEALED, KIND_MAP,
 };
 use std::sync::{Mutex, OnceLock};
+use std::borrow::Borrow;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
 
@@ -35,6 +37,61 @@ static NAMED_DESC_CACHE: OnceLock<Mutex<DescCache>> = OnceLock::new();
 
 fn desc_cache() -> &'static Mutex<DescCache> {
     NAMED_DESC_CACHE.get_or_init(Default::default)
+}
+
+/// A shape this thread has built a record of, held so that the next one needs neither the lock nor
+/// the layout. The descriptors and the names in them are immortal.
+struct Recent {
+    heap_desc: *const u8,
+    named_desc: *const u8,
+    total_size: usize,
+    rows: Box<[Row]>,
+}
+
+struct Row {
+    name: &'static str,
+    nkind: u32,
+    nested: *const u8,
+    offset: u32,
+}
+
+const RECENT: usize = 16;
+
+thread_local! {
+    static RECENT_SHAPES: RefCell<[Option<Recent>; RECENT]> = const { RefCell::new([const { None }; RECENT]) };
+}
+
+/// The nkind of the slot a parsed value takes, and the named descriptor of a nested record.
+#[inline]
+unsafe fn slot_of(value: &TaggedVal) -> (u32, *const u8) {
+    let nkind = match value.tag {
+        TAG_BOOL => NKIND_BOOL,
+        TAG_INT32 => NKIND_INT32,
+        TAG_INT64 => NKIND_INT64,
+        TAG_FLOAT64 => NKIND_FLOAT64,
+        TAG_ARRAY => NKIND_ARRAY,
+        TAG_RECORD => NKIND_SEALED,
+        TAG_MAP => NKIND_MAP,
+        // A `null` is a null pointer in an 8-byte slot, which reads back as `null`.
+        _ => NKIND_STRING,
+    };
+    let nested = if nkind == NKIND_SEALED {
+        *((value.payload as *const u8).add(16) as *const *const u8)
+    } else {
+        std::ptr::null()
+    };
+    (nkind, nested)
+}
+
+#[inline]
+unsafe fn store_slot(slot: *mut u8, nkind: u32, value: &TaggedVal) {
+    match nkind {
+        NKIND_BOOL => *slot = value.payload as u8,
+        NKIND_INT32 => *(slot as *mut i32) = value.payload as i32,
+        NKIND_INT64 => *(slot as *mut i64) = value.payload as i64,
+        NKIND_FLOAT64 => *(slot as *mut f64) = f64::from_bits(value.payload),
+        _ => *(slot as *mut u64) = if value.tag == TAG_NULL { 0 } else { value.payload },
+    }
 }
 
 unsafe fn describes(named_desc: *const u8, fields: &[(&str, u32, *const u8)]) -> bool {
@@ -160,57 +217,64 @@ unsafe fn get_or_build_descriptors(
 /// The tag and owned (rc = 1) payload of a parsed object with the fields `entries`, in their order:
 /// a sealed record, or a map when the key set has no descriptor left for this order. The names are
 /// distinct, and each value's reference passes to the object.
-pub(crate) unsafe fn object_from_entries<K: AsRef<str>>(entries: &[(K, TaggedVal)]) -> (u8, u64) {
+pub(crate) unsafe fn object_from_entries<K: AsRef<str>, V: Borrow<TaggedVal>>(entries: &[(K, V)]) -> (u8, u64) {
+    // Only picks the slot: a shape is taken from it when every name and type is the same.
+    let at = entries.iter().fold(entries.len(), |at, (name, value)| {
+        at.wrapping_mul(31) ^ name.as_ref().len() ^ ((value.borrow().tag as usize) << 3)
+    }) % RECENT;
+    RECENT_SHAPES.with_borrow_mut(|recent| {
+        let known = recent[at].as_ref().is_some_and(|shape| {
+            shape.rows.len() == entries.len()
+                && shape.rows.iter().zip(entries).all(|(row, (name, value))| {
+                    let (nkind, nested) = slot_of(value.borrow());
+                    row.nkind == nkind && row.nested == nested && row.name == name.as_ref()
+                })
+        });
+        if !known {
+            let Some(shape) = shape_of(entries) else {
+                return (TAG_MAP, map_from_entries(entries) as u64);
+            };
+            recent[at] = Some(shape);
+        }
+        let shape = recent[at].as_ref().unwrap_unchecked();
+        let sptr = crate::sealed::lin_sealed_alloc(shape.total_size, shape.heap_desc, shape.named_desc);
+        for (row, (_, value)) in shape.rows.iter().zip(entries) {
+            store_slot(sptr.add(row.offset as usize), row.nkind, value.borrow());
+        }
+        (TAG_RECORD, sptr as u64)
+    })
+}
+
+/// The interned descriptors of the shape of `entries`, or `None` when it gets none.
+unsafe fn shape_of<K: AsRef<str>, V: Borrow<TaggedVal>>(entries: &[(K, V)]) -> Option<Recent> {
     let field_schema: Vec<(&str, u32, *const u8)> = entries
         .iter()
         .map(|(name, value)| {
-            let nkind = match value.tag {
-                TAG_BOOL => NKIND_BOOL,
-                TAG_INT32 => NKIND_INT32,
-                TAG_INT64 => NKIND_INT64,
-                TAG_FLOAT64 => NKIND_FLOAT64,
-                TAG_ARRAY => NKIND_ARRAY,
-                TAG_RECORD => NKIND_SEALED,
-                TAG_MAP => NKIND_MAP,
-                // A `null` is a null pointer in an 8-byte slot, which reads back as `null`.
-                _ => NKIND_STRING,
-            };
-            let nested = if nkind == NKIND_SEALED {
-                *((value.payload as *const u8).add(16) as *const *const u8)
-            } else {
-                std::ptr::null()
-            };
+            let (nkind, nested) = slot_of(value.borrow());
             (name.as_ref(), nkind, nested)
         })
         .collect();
-
-    let Some((heap_desc, named_desc)) = get_or_build_descriptors(&field_schema) else {
-        return (TAG_MAP, map_from_entries(entries) as u64);
-    };
+    let (heap_desc, named_desc) = get_or_build_descriptors(&field_schema)?;
     let slots: Vec<(&str, u32)> = field_schema.iter().map(|&(name, nkind, _)| (name, nkind)).collect();
-    let (offsets, total_size) = compute_layout(&slots);
-    let sptr = crate::sealed::lin_sealed_alloc(total_size, heap_desc, named_desc);
-
-    for (((_, value), &(_, nkind, _)), offset) in entries.iter().zip(&field_schema).zip(offsets) {
-        let slot = sptr.add(offset);
-        match nkind {
-            NKIND_BOOL => *slot = value.payload as u8,
-            NKIND_INT32 => *(slot as *mut i32) = value.payload as i32,
-            NKIND_INT64 => *(slot as *mut i64) = value.payload as i64,
-            NKIND_FLOAT64 => *(slot as *mut f64) = f64::from_bits(value.payload),
-            _ => *(slot as *mut u64) = if value.tag == TAG_NULL { 0 } else { value.payload },
-        }
-    }
-    (TAG_RECORD, sptr as u64)
+    let (_, total_size) = compute_layout(&slots);
+    let mut at = 8;
+    let rows = (0..field_schema.len())
+        .map(|_| {
+            let (offset, nkind, nested, name, next) = crate::sealed::read_named_field(named_desc, at);
+            at = next;
+            Row { name, nkind, nested, offset }
+        })
+        .collect();
+    Some(Recent { heap_desc, named_desc, total_size, rows })
 }
 
-unsafe fn map_from_entries<K: AsRef<str>>(entries: &[(K, TaggedVal)]) -> *mut crate::map::LinMap {
+unsafe fn map_from_entries<K: AsRef<str>, V: Borrow<TaggedVal>>(entries: &[(K, V)]) -> *mut crate::map::LinMap {
     let map = crate::map::lin_map_alloc(entries.len() as u32, crate::map::KEY_KIND_STRING);
     for (name, value) in entries {
         let key = make_string(name.as_ref()) as *mut LinString;
-        crate::map::lin_map_set(map, key, value);
+        crate::map::lin_map_set(map, key, value.borrow());
         crate::string::lin_string_release(key);
-        crate::tagged::release_tagged_payload_pub(value);
+        crate::tagged::release_tagged_payload_pub(value.borrow());
     }
     map
 }
@@ -606,6 +670,54 @@ mod fromjson_record_tests {
             // Release the outer box: rc=1→0 → heap_desc walk releases the string (rc→0, freed).
             crate::tagged::lin_tagged_release(tv_ptr);
             // No assertion here — just "didn't crash" proves the walk fired without double-free.
+        }
+    }
+}
+
+#[cfg(test)]
+mod recent_shape_tests {
+    use super::*;
+
+    unsafe fn text(document: &str) -> String {
+        let value = parse_json_document(document);
+        let json = crate::string::lin_to_json(value as *const TaggedVal);
+        let out = (*json).as_str().to_owned();
+        crate::string::lin_string_release(json);
+        crate::tagged::lin_tagged_release(value);
+        out
+    }
+
+    /// Objects with the same names and different types, and more shapes than a thread holds, keep
+    /// their own types and key order on every thread.
+    #[test]
+    fn shapes_are_not_mixed() {
+        let types = ["1", "3000000000", "1.5", "true", "\"s\"", "null", "[1]", "{\"a\":1}", "{\"a\":1.5}"];
+        let mut documents = Vec::new();
+        for (i, first) in types.iter().enumerate() {
+            let second = types[(i + 4) % types.len()];
+            documents.push(format!("{{\"x\":{first},\"y\":{second}}}"));
+            documents.push(format!("{{\"y\":{second},\"x\":{first}}}"));
+            documents.push(format!("{{\"n\":{{\"x\":{first}}},\"y\":{second}}}"));
+        }
+        for n in 0..40 {
+            documents.push(format!("{{\"k{n}\":{n},\"v\":\"{n}\"}}"));
+        }
+        let all = format!("[{}]", documents.join(","));
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let (all, documents) = (all.clone(), documents.clone());
+                std::thread::spawn(move || unsafe {
+                    for _ in 0..20 {
+                        for document in documents.iter().skip(t).step_by(t + 1) {
+                            assert_eq!(&text(document), document);
+                        }
+                        assert_eq!(text(&all), all);
+                    }
+                })
+            })
+            .collect();
+        for thread in threads {
+            thread.join().unwrap();
         }
     }
 }
