@@ -14099,3 +14099,461 @@ walk({{ "stops": [1, 2, 3], "seen": [] }}, [0, 1, 2, bad()])
         assert!(err.contains(" out of bounds (len 3)"), "{index}: {err}");
     }
 }
+
+#[test]
+fn test_iter_of_a_list_answers_as_the_copy_it_no_longer_makes() {
+    let source = r##"
+import { print } from "std/io"
+import { iterOf, map, filter, reduce, for, while, find, some, every } from "std/iter"
+import { length, push } from "std/array"
+val named = (x: Int32): Int32 => x * 3
+val src1: (Int32)[] = [1, 2, 3, 4]
+val go1 = (xs: (Int32)[]): Null =>
+  print(xs.iterOf().map(x => x + 10))
+  print(xs.iterOf().filter(x => x > 2))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + x))
+  print(xs.iterOf().find(x => x > 2))
+  print(xs.iterOf().some(x => x > 2))
+  print(xs.iterOf().every(x => x > 2))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x > 2)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go1(src1)
+val src2: (Int32)[] = []
+val go2 = (xs: (Int32)[]): Null =>
+  print(xs.iterOf().map(x => x + 10))
+  print(xs.iterOf().filter(x => x > 2))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + x))
+  print(xs.iterOf().find(x => x > 2))
+  print(xs.iterOf().some(x => x > 2))
+  print(xs.iterOf().every(x => x > 2))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x > 2)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go2(src2)
+val src3: (Float64)[] = [1.5, -0.0, 3.0]
+val go3 = (xs: (Float64)[]): Null =>
+  print(xs.iterOf().map(x => x * 2.0))
+  print(xs.iterOf().filter(x => x > 1.0))
+  print(xs.iterOf().reduce(0.0, (acc, x) => acc + x))
+  print(xs.iterOf().find(x => x > 1.0))
+  print(xs.iterOf().some(x => x > 1.0))
+  print(xs.iterOf().every(x => x > 1.0))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x > 1.0)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go3(src3)
+val src4: (Float64)[] = []
+val go4 = (xs: (Float64)[]): Null =>
+  print(xs.iterOf().map(x => x * 2.0))
+  print(xs.iterOf().filter(x => x > 1.0))
+  print(xs.iterOf().reduce(0.0, (acc, x) => acc + x))
+  print(xs.iterOf().find(x => x > 1.0))
+  print(xs.iterOf().some(x => x > 1.0))
+  print(xs.iterOf().every(x => x > 1.0))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x > 1.0)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go4(src4)
+val src5: (String)[] = ["a", "bb", "cc"]
+val go5 = (xs: (String)[]): Null =>
+  print(xs.iterOf().map(x => "${x}!"))
+  print(xs.iterOf().filter(x => x != "a"))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x != "a"))
+  print(xs.iterOf().some(x => x != "a"))
+  print(xs.iterOf().every(x => x != "a"))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x != "a")
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go5(src5)
+val src6: (String)[] = []
+val go6 = (xs: (String)[]): Null =>
+  print(xs.iterOf().map(x => "${x}!"))
+  print(xs.iterOf().filter(x => x != "a"))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x != "a"))
+  print(xs.iterOf().some(x => x != "a"))
+  print(xs.iterOf().every(x => x != "a"))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x != "a")
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go6(src6)
+val src7: (Boolean)[] = [true, false, true]
+val go7 = (xs: (Boolean)[]): Null =>
+  print(xs.iterOf().map(x => "${x}"))
+  print(xs.iterOf().filter(x => x))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x))
+  print(xs.iterOf().some(x => x))
+  print(xs.iterOf().every(x => x))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go7(src7)
+val src8: (Boolean)[] = []
+val go8 = (xs: (Boolean)[]): Null =>
+  print(xs.iterOf().map(x => "${x}"))
+  print(xs.iterOf().filter(x => x))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x))
+  print(xs.iterOf().some(x => x))
+  print(xs.iterOf().every(x => x))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go8(src8)
+val src9: ({ "n": Int32 })[] = [{ "n": 1 }, { "n": 2 }, { "n": 3 }]
+val go9 = (xs: ({ "n": Int32 })[]): Null =>
+  print(xs.iterOf().map(x => x["n"]))
+  print(xs.iterOf().filter(x => x["n"] > 1))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + x["n"]))
+  print(xs.iterOf().find(x => x["n"] > 1))
+  print(xs.iterOf().some(x => x["n"] > 1))
+  print(xs.iterOf().every(x => x["n"] > 1))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x["n"] > 1)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go9(src9)
+val src10: ({ "n": Int32 })[] = []
+val go10 = (xs: ({ "n": Int32 })[]): Null =>
+  print(xs.iterOf().map(x => x["n"]))
+  print(xs.iterOf().filter(x => x["n"] > 1))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + x["n"]))
+  print(xs.iterOf().find(x => x["n"] > 1))
+  print(xs.iterOf().some(x => x["n"] > 1))
+  print(xs.iterOf().every(x => x["n"] > 1))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x["n"] > 1)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go10(src10)
+val src11: (Int32 | String | Null | { "n": Int32 })[] = [1, "two", null, { "n": 3 }]
+val go11 = (xs: (Int32 | String | Null | { "n": Int32 })[]): Null =>
+  print(xs.iterOf().map(x => "${x}"))
+  print(xs.iterOf().filter(x => x is String))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x is String))
+  print(xs.iterOf().some(x => x is String))
+  print(xs.iterOf().every(x => x is String))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x is String)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go11(src11)
+val src12: (Int32 | String | Null | { "n": Int32 })[] = []
+val go12 = (xs: (Int32 | String | Null | { "n": Int32 })[]): Null =>
+  print(xs.iterOf().map(x => "${x}"))
+  print(xs.iterOf().filter(x => x is String))
+  print(xs.iterOf().reduce("", (acc, x) => "${acc}${x}"))
+  print(xs.iterOf().find(x => x is String))
+  print(xs.iterOf().some(x => x is String))
+  print(xs.iterOf().every(x => x is String))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(x is String)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go12(src12)
+val src13: (Int32[])[] = [[1], [2, 3], []]
+val go13 = (xs: (Int32[])[]): Null =>
+  print(xs.iterOf().map(x => length(x)))
+  print(xs.iterOf().filter(x => length(x) > 1))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + length(x)))
+  print(xs.iterOf().find(x => length(x) > 1))
+  print(xs.iterOf().some(x => length(x) > 1))
+  print(xs.iterOf().every(x => length(x) > 1))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(length(x) > 1)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go13(src13)
+val src14: (Int32[])[] = []
+val go14 = (xs: (Int32[])[]): Null =>
+  print(xs.iterOf().map(x => length(x)))
+  print(xs.iterOf().filter(x => length(x) > 1))
+  print(xs.iterOf().reduce(0, (acc, x) => acc + length(x)))
+  print(xs.iterOf().find(x => length(x) > 1))
+  print(xs.iterOf().some(x => length(x) > 1))
+  print(xs.iterOf().every(x => length(x) > 1))
+  xs.iterOf().for(x => print(x))
+  xs.iterOf().while(x =>
+    print(x)
+    return !(length(x) > 1)
+  )
+  xs.iterOf().map((x, i) => i).for(print)
+  val kept = xs.iterOf().filter(x => true)
+  print("${length(kept)} ${kept}")
+go14(src14)
+val n = [5, 6, 7]
+print(n.iterOf().map(named))
+var m = [1, 2, 3]
+m.iterOf().for(x =>
+  m = []
+  print(x)
+)
+val grow = [1, 2, 3]
+grow.iterOf().for(x =>
+  push(grow, x)
+  print(x)
+)
+print(grow)
+print(n.iterOf().map(x => x - 1).reduce(0, (a, x) => a + x))
+print(n.iterOf().filter(x => x > 5).map(x => x * 2).reduce(0, (a, x) => a + x))
+print(n.iterOf().map(x => x - 1).filter(x => x > 2))
+print(n.iterOf().filter(x => x > 5).map(x => x * 2).filter(x => x > 2))
+print(n.iterOf().map(x => x - 1).find(x => x > 2))
+print(n.iterOf().filter(x => x > 5).map(x => x * 2).find(x => x > 2))
+print(n.iterOf().map(x => x - 1).some(x => x > 2))
+print(n.iterOf().filter(x => x > 5).map(x => x * 2).some(x => x > 2))
+val walk = [1, 2, 3]
+print(walk.iterOf().map(x => x * 2).reduce(0, (a, x) =>
+  push(walk, x)
+  return a + x
+))
+print(walk)
+val inner = [1, 2, 3]
+print(inner.iterOf().map(x =>
+  push(inner, x)
+  return x
+).filter(x => x > 0))
+print(inner)
+"##;
+    let want = [
+        r#"[11, 12, 13, 14]"#,
+        r#"[3, 4]"#,
+        r#"10"#,
+        r#"3"#,
+        r#"true"#,
+        r#"false"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"4"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"4 [1, 2, 3, 4]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"0"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"[3.0, -0.0, 6.0]"#,
+        r#"[1.5, 3.0]"#,
+        r#"4.5"#,
+        r#"1.5"#,
+        r#"true"#,
+        r#"false"#,
+        r#"1.5"#,
+        r#"-0.0"#,
+        r#"3.0"#,
+        r#"1.5"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3 [1.5, -0.0, 3.0]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"0.0"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"["a!", "bb!", "cc!"]"#,
+        r#"["bb", "cc"]"#,
+        r#"abbcc"#,
+        r#"bb"#,
+        r#"true"#,
+        r#"false"#,
+        r#"a"#,
+        r#"bb"#,
+        r#"cc"#,
+        r#"a"#,
+        r#"bb"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3 ["a", "bb", "cc"]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"["true", "false", "true"]"#,
+        r#"[true, true]"#,
+        r#"truefalsetrue"#,
+        r#"true"#,
+        r#"true"#,
+        r#"false"#,
+        r#"true"#,
+        r#"false"#,
+        r#"true"#,
+        r#"true"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3 [true, false, true]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"[1, 2, 3]"#,
+        r#"[{"n": 2}, {"n": 3}]"#,
+        r#"6"#,
+        r#"{"n": 2}"#,
+        r#"true"#,
+        r#"false"#,
+        r#"{"n": 1}"#,
+        r#"{"n": 2}"#,
+        r#"{"n": 3}"#,
+        r#"{"n": 1}"#,
+        r#"{"n": 2}"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3 [{"n": 1}, {"n": 2}, {"n": 3}]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"0"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"["1", "two", "null", "{"n": 3}"]"#,
+        r#"["two"]"#,
+        r#"1twonull{"n": 3}"#,
+        r#"two"#,
+        r#"true"#,
+        r#"false"#,
+        r#"1"#,
+        r#"two"#,
+        r#"null"#,
+        r#"{"n": 3}"#,
+        r#"1"#,
+        r#"two"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"4 [1, "two", null, {"n": 3}]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"[1, 2, 0]"#,
+        r#"[[2, 3]]"#,
+        r#"3"#,
+        r#"[2, 3]"#,
+        r#"true"#,
+        r#"false"#,
+        r#"[1]"#,
+        r#"[2, 3]"#,
+        r#"[]"#,
+        r#"[1]"#,
+        r#"[2, 3]"#,
+        r#"0"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3 [[1], [2, 3], []]"#,
+        r#"[]"#,
+        r#"[]"#,
+        r#"0"#,
+        r#"null"#,
+        r#"false"#,
+        r#"true"#,
+        r#"0 []"#,
+        r#"[15, 18, 21]"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"1"#,
+        r#"2"#,
+        r#"3"#,
+        r#"[1, 2, 3, 1, 2, 3]"#,
+        r#"15"#,
+        r#"26"#,
+        r#"[4, 5, 6]"#,
+        r#"[12, 14]"#,
+        r#"4"#,
+        r#"12"#,
+        r#"true"#,
+        r#"true"#,
+        r#"12"#,
+        r#"[1, 2, 3, 2, 4, 6]"#,
+        r#"[1, 2, 3]"#,
+        r#"[1, 2, 3, 1, 2, 3]"#,
+    ];
+    assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), want);
+}
