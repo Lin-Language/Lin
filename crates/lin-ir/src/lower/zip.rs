@@ -422,17 +422,32 @@ pub(crate) fn reversed_list<'a>(e: &'a TypedExpr, ctx: &LowerCtx) -> Option<&'a 
 }
 
 /// Let a walk that may stop early read `reverse(list)` out of `list`, when what it runs writes no list.
-pub(crate) fn mark_reversed_walk(func: &TypedExpr, args: &[TypedExpr], builder: &FuncBuilder, ctx: &mut LowerCtx) {
-    let Some(name) = callee(func, builder, ctx) else { return };
-    let [source, callback] = args else { return };
+/// For a search, the intrinsic that walks it is returned: called through the library function, the
+/// list would be bound first, and so built.
+pub(crate) fn mark_reversed_walk(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    builder: &FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<&'static str> {
+    let name = callee(func, builder, ctx)?;
+    let [source, callback] = args else { return None };
     if !matches!(name.as_str(), "some" | "every" | "find" | "while")
         || !matches!(callback, TypedExpr::Function { .. })
         || reversed_list(source, ctx).is_none()
+        // A search of a number list skips whole blocks of a list in order, which is worth the copy.
+        || (name != "while" && matches!(source.ty(), Type::Array(elem) if FlatElemKind::from_type(&elem).is_some()))
         || terminal_effects(callback, &[], builder, ctx).writes_lists()
     {
-        return;
+        return None;
     }
     ctx.reversed_walks.insert(source.span());
+    match name.as_str() {
+        "find" => Some("lin_find"),
+        "some" => Some("lin_some"),
+        "every" => Some("lin_every"),
+        _ => None,
+    }
 }
 
 /// [`mark_map_walk`] for the list a loop walks, `callbacks` being what that loop runs itself.
