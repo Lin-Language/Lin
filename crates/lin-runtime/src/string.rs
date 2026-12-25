@@ -2422,16 +2422,23 @@ fn split_parts<'a>(st: &'a str, delim: &str, mut part: impl FnMut(&'a str) -> bo
         }
         part(&st[from..]);
     } else {
-        let mut from = 0;
-        let mut stopped = false;
-        each_match(st, delim, |at| {
-            stopped = !part(&st[from..at]);
-            from = at + delim.len();
-            !stopped
-        });
-        if !stopped {
-            part(&st[from..]);
-        }
+        split_on_text(st, delim, part);
+    }
+}
+
+/// [`split_parts`] for a delimiter of two bytes or more, out of line so that it takes no registers
+/// from the one-byte loop.
+#[inline(never)]
+fn split_on_text<'a>(st: &'a str, delim: &str, mut part: impl FnMut(&'a str) -> bool) {
+    let mut from = 0;
+    let mut stopped = false;
+    each_match(st, delim, |at| {
+        stopped = !part(&st[from..at]);
+        from = at + delim.len();
+        !stopped
+    });
+    if !stopped {
+        part(&st[from..]);
     }
 }
 
