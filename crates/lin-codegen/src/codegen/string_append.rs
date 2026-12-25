@@ -43,6 +43,16 @@ pub(crate) enum Slot {
     Element { list: Holder, index: lir::Temp },
 }
 
+/// The most parts an interpolation may have to be written by generated code.
+const MAX_DIRECT_PARTS: usize = 8;
+
+/// The lengths of an interpolation's pieces, with each number's value widened for writing it.
+struct Measured<'ctx> {
+    total: IntValue<'ctx>,
+    lengths: Vec<IntValue<'ctx>>,
+    numbers: Vec<Option<IntValue<'ctx>>>,
+}
+
 pub(crate) struct Plan {
     /// Temps holding the first part's string: a moved string is rebound in all of them.
     pub(crate) members: Vec<lir::Temp>,
@@ -376,6 +386,102 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// The byte length of each piece of an interpolation, and of them all.
+    fn emit_piece_lengths(&mut self, pieces: &[InlinePart<'ctx>]) -> Measured<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let mut total = i64_ty.const_zero();
+        let mut lengths = Vec::with_capacity(pieces.len());
+        let mut numbers = Vec::with_capacity(pieces.len());
+        for piece in pieces {
+            let mut number = None;
+            let len = match *piece {
+                InlinePart::Str(piece) => {
+                    let at = unsafe { self.builder.in_bounds_gep(i8_ty, piece, &[i64_ty.const_int(4, false)], "part_len_at") };
+                    let len = self.builder.load(i32_ty, at, "part_len").into_int_value();
+                    self.builder.int_z_extend(len, i64_ty, "part_len64")
+                }
+                InlinePart::Bool(value) => {
+                    let value = self.builder.int_truncate_or_bit_cast(value, self.context.bool_type(), "part_bool");
+                    number = Some(value);
+                    let len = self.builder.build_select(value, i64_ty.const_int(4, false), i64_ty.const_int(5, false), "part_bool_len");
+                    len.unwrap().into_int_value()
+                }
+                InlinePart::Int { value, signed } => {
+                    let value = if signed {
+                        self.builder.int_s_extend_or_bit_cast(value, i64_ty, "part_int")
+                    } else {
+                        self.builder.int_z_extend_or_bit_cast(value, i64_ty, "part_int")
+                    };
+                    number = Some(value);
+                    let (len, _) = self.decimal_fns(signed);
+                    self.builder
+                        .call(len, &[value.into()], "part_digits")
+                        .try_as_basic_value()
+                        .unwrap_basic()
+                        .into_int_value()
+                }
+            };
+            lengths.push(len);
+            numbers.push(number);
+            total = self.builder.int_add(total, len, "parts_len");
+        }
+        Measured { total, lengths, numbers }
+    }
+
+    /// Write the measured pieces one after another, from byte `at` of `data`.
+    fn emit_piece_writes(&mut self, data: PointerValue<'ctx>, mut at: IntValue<'ctx>, pieces: &[InlinePart<'ctx>], measured: &Measured<'ctx>) {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        for ((piece, len), number) in pieces.iter().zip(&measured.lengths).zip(&measured.numbers) {
+            let to = unsafe { self.builder.in_bounds_gep(i8_ty, data, &[at], "part_to") };
+            match (piece, number) {
+                (InlinePart::Int { signed, .. }, Some(value)) => {
+                    let (_, write) = self.decimal_fns(*signed);
+                    self.builder.call(write, &[to.into(), (*len).into(), (*value).into()], "");
+                }
+                (InlinePart::Bool(_), Some(value)) => {
+                    let yes = self.string_bytes("true", "part_true");
+                    let no = self.string_bytes("false", "part_false");
+                    let from = self.builder.build_select(*value, yes, no, "part_bool_text").unwrap().into_pointer_value();
+                    self.builder.build_memcpy(to, 1, from, 1, *len).unwrap();
+                }
+                (InlinePart::Str(piece), _) => {
+                    let from = unsafe { self.builder.in_bounds_gep(i8_ty, *piece, &[i64_ty.const_int(16, false)], "part_from") };
+                    self.builder.build_memcpy(to, 1, from, 1, *len).unwrap();
+                }
+                _ => unreachable!("every number part has a value"),
+            }
+            at = self.builder.int_add(at, *len, "part_past");
+        }
+    }
+
+    /// An interpolation built here: its parts are measured, one string of that length is allocated and
+    /// each is written into it. `None` when a part needs the runtime to format it (a float) or there
+    /// are too many for the code this takes to be worth it.
+    pub(crate) fn compile_direct_build(&mut self, parts: &[(BasicValueEnum<'ctx>, Option<&Type>)]) -> Option<BasicValueEnum<'ctx>> {
+        if parts.len() < 2 || parts.len() > MAX_DIRECT_PARTS {
+            return None;
+        }
+        let pieces: Vec<InlinePart<'ctx>> = parts.iter().map(|(v, ty)| Self::inline_part(*v, *ty)).collect::<Option<_>>()?;
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let measured = self.emit_piece_lengths(&pieces);
+        let alloc = self.get_or_declare_fn("lin_string_alloc_parts", ptr_ty.fn_type(&[i64_ty.into()], false));
+        let result = self
+            .builder
+            .call(alloc, &[measured.total.into()], "parts_str")
+            .try_as_basic_value()
+            .unwrap_basic()
+            .into_pointer_value();
+        let data = unsafe {
+            self.builder.in_bounds_gep(self.context.i8_type(), result, &[i64_ty.const_int(16, false)], "parts_data")
+        };
+        self.emit_piece_writes(data, i64_ty.const_zero(), &pieces, &measured);
+        Some(result.into())
+    }
+
     /// The runtime's decimal length and writer for a signed or unsigned 64-bit integer.
     fn decimal_fns(&self, signed: bool) -> (FunctionValue<'ctx>, FunctionValue<'ctx>) {
         let i64_ty = self.context.i64_type();
@@ -453,42 +559,8 @@ impl<'ctx> Codegen<'ctx> {
         let old_len = self.builder.load(i32_ty, len_at, "append_len").into_int_value();
         let old_len = self.builder.int_z_extend(old_len, i64_ty, "append_len64");
         let header = i64_ty.const_int(16, false);
-        let mut new_len = old_len;
-        let mut lengths = Vec::with_capacity(pieces.len());
-        let mut numbers = Vec::with_capacity(pieces.len());
-        for piece in pieces {
-            let mut number = None;
-            let len = match *piece {
-                InlinePart::Str(piece) => {
-                    let at = field(self, piece, 4);
-                    let len = self.builder.load(i32_ty, at, "append_piece_len").into_int_value();
-                    self.builder.int_z_extend(len, i64_ty, "append_piece_len64")
-                }
-                InlinePart::Bool(value) => {
-                    let value = self.builder.int_truncate_or_bit_cast(value, self.context.bool_type(), "append_bool");
-                    number = Some(value);
-                    let len = self.builder.build_select(value, i64_ty.const_int(4, false), i64_ty.const_int(5, false), "append_bool_len");
-                    len.unwrap().into_int_value()
-                }
-                InlinePart::Int { value, signed } => {
-                    let value = if signed {
-                        self.builder.int_s_extend_or_bit_cast(value, i64_ty, "append_int")
-                    } else {
-                        self.builder.int_z_extend_or_bit_cast(value, i64_ty, "append_int")
-                    };
-                    number = Some(value);
-                    let (len, _) = self.decimal_fns(signed);
-                    self.builder
-                        .call(len, &[value.into()], "append_digits")
-                        .try_as_basic_value()
-                        .unwrap_basic()
-                        .into_int_value()
-                }
-            };
-            lengths.push(len);
-            numbers.push(number);
-            new_len = self.builder.int_add(new_len, len, "append_new_len");
-        }
+        let measured = self.emit_piece_lengths(pieces);
+        let new_len = self.builder.int_add(old_len, measured.total, "append_new_len");
         // The allocator hands out at least the size class of what was asked for: in words, the
         // request rounded up to a quarter of the largest power of two below it.
         let word = i64_ty.const_int(8, false);
@@ -520,28 +592,7 @@ impl<'ctx> Codegen<'ctx> {
         let fits = self.builder.and(fits, modest, "append_fits");
         next(self, fits);
         let data = field(self, first, 16);
-        let mut at = old_len;
-        for ((piece, len), number) in pieces.iter().zip(&lengths).zip(&numbers) {
-            let to = byte_at(self, data, at);
-            match (piece, number) {
-                (InlinePart::Int { signed, .. }, Some(value)) => {
-                    let (_, write) = self.decimal_fns(*signed);
-                    self.builder.call(write, &[to.into(), (*len).into(), (*value).into()], "");
-                }
-                (InlinePart::Bool(_), Some(value)) => {
-                    let yes = self.string_bytes("true", "append_true");
-                    let no = self.string_bytes("false", "append_false");
-                    let from = self.builder.build_select(*value, yes, no, "append_bool_text").unwrap().into_pointer_value();
-                    self.builder.build_memcpy(to, 1, from, 1, *len).unwrap();
-                }
-                (InlinePart::Str(piece), _) => {
-                    let from = field(self, *piece, 16);
-                    self.builder.build_memcpy(to, 1, from, 1, *len).unwrap();
-                }
-                _ => unreachable!("every number part has a value"),
-            }
-            at = self.builder.int_add(at, *len, "append_past");
-        }
+        self.emit_piece_writes(data, old_len, pieces, &measured);
         let new_len = self.builder.int_truncate(new_len, i32_ty, "append_new_len32");
         self.builder.store(len_at, new_len);
         let counted = self.builder.int_add(expected, i32_ty.const_int(1, false), "append_counted");
