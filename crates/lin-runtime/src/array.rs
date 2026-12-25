@@ -191,6 +191,21 @@ pub unsafe extern "C" fn lin_array_alloc(initial_cap: u64) -> *mut LinArray {
     ptr
 }
 
+/// A list of the `len` strings `next` gives, each with a ref for the list.
+///
+/// # Safety
+/// `next` returns live strings and does not unwind.
+#[inline(always)]
+pub(crate) unsafe fn string_list(len: usize, mut next: impl FnMut() -> *mut crate::string::LinString) -> *mut LinArray {
+    let arr = lin_array_alloc(len as u64);
+    for i in 0..len {
+        let payload = next() as u64;
+        (*arr).data.add(i).write(LinArrayElem { tag: crate::tagged::TAG_STR, _pad: [0; 7], payload });
+    }
+    (*arr).len = len as u64;
+    arr
+}
+
 /// A writable list of the contents of `src`, a constant literal held as static data: its lists are
 /// copied, and its strings, which are immortal, shared.
 #[no_mangle]

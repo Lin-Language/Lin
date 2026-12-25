@@ -2513,12 +2513,30 @@ pub unsafe extern "C" fn lin_string_field(s: *const LinString, delimiter: *const
     lin_string_from_bytes(part.as_ptr(), part.len() as u32)
 }
 
+/// `split(st, "")`, whose length is known before the first part, so the list is filled where it is.
+#[inline(never)]
+unsafe fn split_chars(st: &str) -> *mut crate::array::LinArray {
+    if st.is_ascii() {
+        let chars = &ASCII_STR_CACHE.get_or_init(|| immortal_scope(build_ascii_str_cache)).0;
+        let mut bytes = st.bytes();
+        return crate::array::string_list(st.len(), || chars[(bytes.next().unwrap_unchecked() & 0x7f) as usize]);
+    }
+    let mut rest = st.char_indices();
+    crate::array::string_list(count_codepoints(st.as_bytes()), || {
+        let (i, c) = rest.next().unwrap_unchecked();
+        text_string(&st.as_bytes()[i..i + c.len_utf8()])
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter: *const LinString) -> *mut crate::array::LinArray {
     use crate::array::{lin_array_alloc, lin_array_push};
     use crate::tagged::TAG_STR;
     let st = (*s).as_str();
     let delim = (*delimiter).as_str();
+    if delim.is_empty() {
+        return split_chars(st);
+    }
     let arr = lin_array_alloc(4);
     let push_part = |part: &str| {
         let part_str = text_string(part.as_bytes());
