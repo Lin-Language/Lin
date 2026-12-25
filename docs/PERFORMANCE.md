@@ -766,6 +766,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **A part of a list nothing else can reach is a view.** A list made where it is bound and only ever read through its own name cannot be written by any function a callback calls, so `take`, `drop` or `slice` of it read by a loop is not copied | lowering `slice_view::note_private_list` | | the transfer-pattern planner's `sorted.drop(i + 1).some(..)`: instructions 5.2G to 2.15G |
 | **A spread literal is allocated at full length.** `[...legs, leg]` sums the lengths of its spread lists before allocating, so appending them never grows the list. Stamping a list's elements passes over records and scalars, which take no shape | codegen `literal_capacity`, runtime `shape.rs` | | spreading a list of 5 to 40 items plus one: instructions down 40 to 80% (numbers) and 24 to 42% (union records); under 4 items unchanged |
 | **Updating a record in place.** `{ ...acc, n: acc["n"] + 1 }` writes into `acc` when `acc` is dropped by the same step (a `reduce` accumulator, a `var`, a record field or list element being overwritten) and its count at run time is exactly the references about to go, its layout is the literal's and it is a heap record that may be written. Every old value is taken before the first write and released after the last; fields given the value they already hold are not touched. Otherwise a new record is built as before. A function passed to `reduce` by name is spliced into the loop when it returns the record type it takes first and does not call itself, so its spreads are covered too. Not covered: nested and nullable records, map entries, a parameter of a function that is not inlined (a direct call, a reducer from another module) | codegen `spread_reuse.rs` | | Loop doing only the spread: 227M to 113M instructions, 0.09s to 0.04s at 20M steps. A reducer passed by name with several branches: 316M to 156M. particles, nbody, lists, records, interp and the planner unchanged |
+| **Compression by zlib-rs at level 7**, in place of miniz_oxide at level 6: output of the same size, in other bytes than before | runtime `stream.rs` `COMPRESSION_LEVEL` | | compressing 78MB 2070 to 1550 ms; `gzip` then `gunzip` of 21MB 310 to 200 ms |
 | **Removing keys from a map in place.** `m = m.omit(ks)` removes the keys from `m` itself when `m` is dropped by the same step (as above) and nothing else holds it; otherwise it copies. The hash table has no tombstones (entries probing past the freed slot move back), and removing the first or last key moves nothing in the insertion order; a key in the middle moves the shorter side of the order list, 8 bytes a key. `keys(m)[i]` reads the key from the map without building the list | runtime `lin_map_omit`, codegen `spread_reuse.rs` | | An LRU evicting the oldest of 1000: 3.2s to 0.02s (Node 0.03s); one that finds the oldest by a stamp: 0.93s to 0.13s (Node 0.11s). knucleotide, hashjoin, analytics and lists unchanged |
 | **Spreading a record builds the record.** `{ ...p, "x": v }` over records writes each field of the result directly, reading a spread's fields where the spread is written; only a spread whose fields are known at run time (a map, `AnyVal`, an open parameter) still merges through a map | lowering `spread_as_fields` | | 1M updates of a 5-field record 450 to 10 ms; of a 24-field record 710 to 10 ms; 3M list elements 1.13 to 0.02 s |
 | **Padding in one allocation.** `padStart`/`padEnd` call one runtime function instead of building the fill with `repeat` and `substring` and interpolating it | runtime `string.rs`, `std/string` | | a padded short string 45 to 18 ns; `micro_string_pad` |
@@ -1111,6 +1112,29 @@ Instructions a round, Lin over Rust, on small programs doing the same work (`Rc`
 | `update` a field of each record | 2.31 | 11 instructions against 5. Not attempted |
 
 At or below 1.5: `split`, `join`, `trim`, `replace`, `startsWith`, interpolation, number formatting, date formatting, map counting, grouping, nesting and both key kinds, records as map values, `sortBy` on one key, sort with a comparator, `find`, record spread in `map`, `filter`/`map`/`sum`, `match`, union construction, closures, CSV both ways, reading lines, `fromJson(readJson(path))`.
+
+### I/O and data plumbing against Node (2026-12-25)
+
+Whole-process wall time in ms and peak memory in MB, best of 7, Node 26.15.1, master `16516129f`, load 22 to 32. The same work and the same output on both sides.
+
+| Program | Lin ms / MB | Node ms / MB |
+|---|---:|---:|
+| Count and group the lines of a 78MB log | 200 / 8 | 520 / 61 |
+| JSON Lines in, filter and map, JSON Lines out (300k lines) | 170 / 6 | 150 / 59 |
+| CSV report from 1.5M updates to a file | 100 / 50 | 240 / 134 |
+| Write and read back 10k small files | 150 / 6 | 190 / 51 |
+| Glob and stat a tree of 20k files, 6 passes | 150 / 8 | 440 / 107 |
+| `gzip` to a file, then `gunzip` and count lines (21MB) | 310 / 29, since 200 | 250 / 65 |
+| Read a `.tar.gz` of 2000 entries, 148MB unpacked | 140 / 32 | 370 / 62 |
+| Stream `map`/`filter`/`take` with an early stop, 200 times | 90 / 7 | 210 / 115 |
+| 60k `appendFile` calls | 120 / 8 | 180 / 56 |
+| 10k HTTP requests in turn to a local server | 120 / 7 | 700 / 169 |
+| 32k HTTP requests, 32 at a time | 320 / 38 | 1390 / 188 |
+| Sum 9M lines piped from `seq` | 250 / 9 | 420 / 70 |
+| Render 300k rows with a template to a file | 190 / 301 | 160 / 276 |
+| Start-up of a program that prints one line | 1.7 / 6 | 20 / 43 |
+
+The template program compares `std/template` with a JavaScript template literal. JSON Lines is left as it is: three quarters of its instructions are the typed parse.
 
 ---
 

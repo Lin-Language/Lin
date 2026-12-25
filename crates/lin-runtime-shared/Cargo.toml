@@ -47,7 +47,7 @@ jaq-json = "2.0.0"
 # Streaming gzip/DEFLATE for std/compress. Pure-Rust miniz_oxide backend (no libz C dep) —
 # already in the workspace lockfile via ureq. We use the low-level Compress/Decompress streaming
 # API (not the whole-buffer convenience fns) so the stream adapters work chunk-by-chunk.
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 glob = "0.3"
 tempfile = "3"
 regex = "1"

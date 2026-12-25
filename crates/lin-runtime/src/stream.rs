@@ -1634,6 +1634,9 @@ impl StreamSource for CycleSource {
 
 use flate2::write::{DeflateDecoder, DeflateEncoder, GzEncoder, MultiGzDecoder};
 use flate2::Compression;
+
+/// The level every compressor writes at: with zlib-rs, level 7 gives output of the usual size.
+const COMPRESSION_LEVEL: u32 = 7;
 use std::io::Write;
 
 // The (de)compression engine behind a `CodecSource`. We use flate2's WRITE-based streaming
@@ -2290,7 +2293,7 @@ pub unsafe extern "C" fn lin_stream_gzip(s: *const u8) -> *mut u8 {
     let up = own_upstream(s);
     StreamBox::new_boxed(Box::new(CodecSource {
         up,
-        codec: Codec::GzEnc(GzEncoder::new(Vec::new(), Compression::default())),
+        codec: Codec::GzEnc(GzEncoder::new(Vec::new(), Compression::new(COMPRESSION_LEVEL))),
         upstream_done: false,
         finished: false,
     }))
@@ -2314,7 +2317,7 @@ pub unsafe extern "C" fn lin_stream_deflate(s: *const u8) -> *mut u8 {
     let up = own_upstream(s);
     StreamBox::new_boxed(Box::new(CodecSource {
         up,
-        codec: Codec::DfEnc(DeflateEncoder::new(Vec::new(), Compression::default())),
+        codec: Codec::DfEnc(DeflateEncoder::new(Vec::new(), Compression::new(COMPRESSION_LEVEL))),
         upstream_done: false,
         finished: false,
     }))
