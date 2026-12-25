@@ -5511,3 +5511,45 @@ print(readFile("{p}"))
          {\n  \"a\": [\n    -128,\n    127\n  ],\n  \"e\": {},\n  \"l\": []\n}"
     );
 }
+
+#[test]
+fn test_list_arguments_of_runtime_functions_at_every_reference_count() {
+    let dir = TempProject::new("list_args_refcount", &[]);
+    let main = format!(
+        r#"import {{ print }} from "std/io"
+import {{ exec }} from "std/process"
+import {{ writeLines, writeFileBytes, readFile }} from "std/fs"
+import {{ sha256Hex, constantTimeEqual, hmacSha256Hex }} from "std/crypto"
+import {{ hexEncode }} from "std/encoding"
+import {{ range, for, map }} from "std/iter"
+import {{ push }} from "std/array"
+import {{ toUInt8 }} from "std/number"
+
+val wide = (x: Int32): Int64 => x
+val args = ["hello"]
+val lines = ["a", "b"]
+val bytes = range(0, 3).map(i => toUInt8(wide(65 + i)))
+var heldArgs: String[][] = []
+var heldLines: String[][] = []
+var heldBytes: UInt8[][] = []
+range(0, 20).for(i =>
+  push(heldArgs, args)
+  push(heldLines, lines)
+  push(heldBytes, bytes)
+  writeLines("{lines}", lines)
+  writeFileBytes("{bytes}", bytes)
+  val ran = exec("echo", args)
+  val out = if ran is Error then "failed" else ran["stdout"]
+  print("${{out}}${{readFile("{lines}")}}${{readFile("{bytes}")}} ${{hexEncode(bytes)}} ${{sha256Hex(bytes)}} ${{hmacSha256Hex(bytes, bytes)}} ${{constantTimeEqual(bytes, bytes)}}")
+)
+"#,
+        lines = dir.path("lines.txt"),
+        bytes = dir.path("bytes.bin"),
+    );
+    let out = run(&main);
+    assert_eq!(out.len(), 20 * 4, "{out:?}");
+    for round in out.chunks(4) {
+        assert_eq!(round, &out[..4]);
+    }
+    assert!(out[3].starts_with("ABC 414243 "), "{out:?}");
+}

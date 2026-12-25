@@ -161,6 +161,16 @@ pub unsafe fn alloc_tagged(tag: u8, payload: u64) -> *mut u8 {
 
 /// The address of the string in a boxed value, for appending to it in place; null when it holds
 /// something else.
+/// The list an argument is, or boxes. The first word of a box is its tag alone; that of a list
+/// holds its reference count and, above it, an element tag, which is never 0.
+pub(crate) unsafe fn list_arg(p: *const u8) -> *const crate::array::LinArray {
+    if !p.is_null() && (p as *const u64).read_unaligned() == TAG_ARRAY as u64 {
+        (*(p as *const TaggedVal)).payload as *const crate::array::LinArray
+    } else {
+        p as *const crate::array::LinArray
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_tagged_string_slot(value: *mut TaggedVal) -> *mut *mut crate::string::LinString {
     if value.is_null() || (*value).tag != TAG_STR {

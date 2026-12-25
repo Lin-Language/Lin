@@ -472,14 +472,7 @@ pub unsafe extern "C-unwind" fn lin_fs_write_file_bytes(path: *const u8, arr: *c
     if arr.is_null() {
         return make_error_tagged("null array");
     }
-    // arr may be a TaggedVal*(Array) or a raw LinArray*
-    let tag = *arr;
-    let lin_arr = if tag == TAG_ARRAY {
-        let tv = arr as *const TaggedVal;
-        (*tv).payload as *const LinArray
-    } else {
-        arr as *const LinArray
-    };
+    let lin_arr = crate::tagged::list_arg(arr);
     let len = lin_array_length(lin_arr) as usize;
     let mut bytes: Vec<u8> = Vec::with_capacity(len);
     let elem_tag = (*lin_arr).elem_tag;
@@ -525,14 +518,7 @@ pub unsafe extern "C" fn lin_fs_write_lines(path: *const u8, arr: *const u8) -> 
     if arr.is_null() {
         return make_error_tagged("null array");
     }
-    // arr may be a TaggedVal*(Array) or a raw LinArray*
-    let tag = *arr;
-    let lin_arr = if tag == TAG_ARRAY {
-        let tv = arr as *const TaggedVal;
-        (*tv).payload as *const LinArray
-    } else {
-        arr as *const LinArray
-    };
+    let lin_arr = crate::tagged::list_arg(arr);
     let len = lin_array_length(lin_arr) as usize;
     let mut lines: Vec<String> = Vec::with_capacity(len);
     // Read each String element's LinString* directly from the array's data buffer

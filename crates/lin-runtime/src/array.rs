@@ -2919,12 +2919,7 @@ pub unsafe extern "C-unwind" fn lin_array_slice_dyn(arr: *const u8, start: i64, 
     }
     // `AnyVal` arrays cross the FFI boundary as a TaggedVal*(Array); a raw LinArray*
     // can also arrive from typed array params. Unwrap to the inner LinArray*.
-    let tag = *arr;
-    let lin_arr = if tag == TAG_ARRAY {
-        (*(arr as *const TaggedVal)).payload as *const LinArray
-    } else {
-        arr as *const LinArray
-    };
+    let lin_arr = crate::tagged::list_arg(arr);
     let out: *mut LinArray = match (*lin_arr).elem_tag {
         0xFF => lin_array_slice_tagged(lin_arr, start, end),
         SEALED_PTR_ARRAY_TAG | SEALED_ARRAY_TAG => {
@@ -3042,13 +3037,8 @@ unsafe fn append_tagged(out: *mut LinArray, src: *const LinArray) {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_concat_dyn(a: *const u8, b: *const u8) -> *mut u8 {
     use crate::tagged::*;
-    unsafe fn unwrap(p: *const u8) -> *const LinArray {
-        if p.is_null() { return std::ptr::null(); }
-        if *p == TAG_ARRAY { (*(p as *const TaggedVal)).payload as *const LinArray }
-        else { p as *const LinArray }
-    }
-    let la = unwrap(a);
-    let lb = unwrap(b);
+    let la = crate::tagged::list_arg(a);
+    let lb = crate::tagged::list_arg(b);
     let ta = if la.is_null() { 0xFF } else { (*la).elem_tag };
     let tb = if lb.is_null() { 0xFF } else { (*lb).elem_tag };
     let total = (if la.is_null() { 0 } else { (*la).len }) + (if lb.is_null() { 0 } else { (*lb).len });
@@ -3134,13 +3124,6 @@ pub unsafe extern "C-unwind" fn lin_array_spread_into(dst: *mut LinArray, src: *
 /// retains every tagged element it copies. That makes append/prepend RC-self-contained: the
 /// returned array can be released independently of `arr`/`item` with no over- or under-release,
 /// even when the elements are fresh (non-interned) heap values.
-unsafe fn array_unwrap(p: *const u8) -> *const LinArray {
-    use crate::tagged::TAG_ARRAY;
-    if p.is_null() { return std::ptr::null(); }
-    if *p == TAG_ARRAY { (*(p as *const crate::tagged::TaggedVal)).payload as *const LinArray }
-    else { p as *const LinArray }
-}
-
 /// Allocate a fresh result array matching `src`'s element representation, sized for
 /// `src.len + 1` (the appended/prepended item). A flat source yields a flat result of the
 /// same `elem_tag`; a tagged/null source yields a tagged result.
@@ -3238,7 +3221,7 @@ unsafe fn copy_all_retaining(out: *mut LinArray, src: *const LinArray) {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_append_dyn(arr: *const u8, item: *const u8) -> *mut u8 {
     use crate::tagged::*;
-    let src = array_unwrap(arr);
+    let src = crate::tagged::list_arg(arr);
     let out = alloc_like(src, 1);
     copy_all_retaining(out, src);
     // lin_push_dyn coerces `item` into a flat element (no RC) or copies+retains it for a
@@ -3251,7 +3234,7 @@ pub unsafe extern "C-unwind" fn lin_array_append_dyn(arr: *const u8, item: *cons
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_prepend_dyn(arr: *const u8, item: *const u8) -> *mut u8 {
     use crate::tagged::*;
-    let src = array_unwrap(arr);
+    let src = crate::tagged::list_arg(arr);
     let out = alloc_like(src, 1);
     lin_push_dyn(out, item as *const TaggedVal);
     copy_all_retaining(out, src);
