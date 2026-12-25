@@ -1259,7 +1259,8 @@ fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes, pl
         for i in &block.instructions {
             let Instruction::Phi { dst, incomings, .. } = i else { continue };
             // the field read, or it under another type, is the last thing its block does before joining
-            let read = incomings.iter().find_map(|(t, from)| {
+            let mut boxed = false;
+            let reads = incomings.iter().filter_map(|(t, from)| {
                 let mut wanted = *t;
                 for i in func.block(*from)?.instructions.iter().rev() {
                     match i {
@@ -1267,15 +1268,19 @@ fn borrowed_chain_links(func: &LinFunction, writes: &crate::rc_elide::Writes, pl
                         Instruction::CloneBox { dst, src, .. } if *dst == wanted => wanted = *src,
                         Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && plans.is_alias_coerce(func, dst, *src, from_ty, to_ty) => wanted = *src,
                         // (boxing a string, list or map takes no reference to it)
-                        Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && borrowing_box(from_ty) && matches!(plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Box)) => wanted = *src,
+                        Instruction::Coerce { dst, src, from_ty, to_ty } if *dst == wanted && borrowing_box(from_ty) && matches!(plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Box)) => {
+                            boxed = true;
+                            wanted = *src;
+                        }
                         Instruction::FieldGet { dst, object, .. } => return (*dst == wanted && on_every_path(func, plans, *object, block.id)).then_some(*t),
                         _ => return None,
                     }
                 }
                 None
             });
-            let Some(read) = read else { continue };
-            if only_passed_through(func, writes, plans, block, *dst) {
+            // (every arm is walked: a box on any of them makes the joined value one)
+            let Some(read) = reads.fold(None, |first, t| first.or(Some(t))) else { continue };
+            if only_passed_through(func, writes, plans, block, *dst, boxed) {
                 out.push((*dst, read));
             }
         }
@@ -1325,11 +1330,24 @@ fn chain_incomings(func: &LinFunction, phi: Temp) -> Option<Vec<Temp>> {
 /// Whether every use of `value`, defined by a phi of `block`, keeps nothing of it (a test, a
 /// comparison, a copy of its scalar, a measurement, a field read) and every path from the phi to that
 /// use runs only instructions that release nothing and write nothing but scalars.
-fn only_passed_through(func: &LinFunction, writes: &crate::rc_elide::Writes, plans: &Plans, block: &BasicBlock, value: Temp) -> bool {
+///
+/// `boxed`: on some arm the value is a box made for the join. Codegen keeps it on the stack while it is only
+/// tested and compared; interpolating or unboxing it puts it on the heap, where it is freed before
+/// the join, so those uses are not allowed.
+fn only_passed_through(func: &LinFunction, writes: &crate::rc_elide::Writes, plans: &Plans, block: &BasicBlock, value: Temp, boxed: bool) -> bool {
     let instructions = || func.blocks.iter().flat_map(|b| b.instructions.iter());
     // the same pointer under another type: nothing is allocated, retained or released to get it
     let renames = |dst: &Temp, src: Temp, from_ty: &Type, to_ty: &Type| {
         plans.is_alias_coerce(func, dst, src, from_ty, to_ty) || (matches!(plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Unbox)) && borrowing_box(to_ty))
+    };
+    // (`??`: the value unboxed on its way into a join, which takes a reference of its own)
+    let joins_own = |dst: &Temp, from_ty: &Type, to_ty: &Type| {
+        !boxed
+            && matches!(plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::Unbox))
+            && borrowing_box(to_ty)
+            && instructions().all(|i| matches!(i, Instruction::Phi { .. }) || !crate::liveness::instr_use_def(i).0.contains(dst))
+            && instructions().any(|i| matches!(i, Instruction::Phi { incomings, .. } if incomings.iter().any(|(t, _)| t == dst)))
+            && func.blocks.iter().all(|b| !crate::liveness::terminator_uses(&b.terminator).contains(dst))
     };
     // the value and the other names it is read under
     let mut names = vec![value];
@@ -1338,7 +1356,7 @@ fn only_passed_through(func: &LinFunction, writes: &crate::rc_elide::Writes, pla
         for i in instructions() {
             let (dst, src) = match i {
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => (dst, src),
-                Instruction::Coerce { dst, src, from_ty, to_ty } if renames(dst, *src, from_ty, to_ty) => (dst, src),
+                Instruction::Coerce { dst, src, from_ty, to_ty } if renames(dst, *src, from_ty, to_ty) && !joins_own(dst, from_ty, to_ty) => (dst, src),
                 _ => continue,
             };
             if names.contains(src) && !names.contains(dst) {
@@ -1363,7 +1381,9 @@ fn only_passed_through(func: &LinFunction, writes: &crate::rc_elide::Writes, pla
             used_by(i) || matches!(i, Instruction::Binary { op: Op::Eq | Op::NotEq, lhs, rhs, .. } if [lhs, rhs].iter().any(|t| is_null_const(func, **t)))
         }
         Instruction::IsType { val, ty, .. } => *ty == Type::Null || names.contains(val),
-        Instruction::Coerce { dst, src, to_ty, .. } => names.contains(dst) || (names.contains(src) && is_value_ty(to_ty)),
+        Instruction::Coerce { dst, src, from_ty, to_ty } => names.contains(dst) || (names.contains(src) && (is_value_ty(to_ty) || joins_own(dst, from_ty, to_ty))),
+        // (an interpolation copies the characters)
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::ToString, .. } => !boxed && used_by(i),
         Instruction::CallIntrinsic { intrinsic: Intrinsic::Length, .. } => used_by(i),
         Instruction::Copy { dst, .. } | Instruction::Bind { dst, .. } => names.contains(dst),
         _ => field_of(i),
@@ -1380,7 +1400,7 @@ fn only_passed_through(func: &LinFunction, writes: &crate::rc_elide::Writes, pla
         | Instruction::IsType { .. }
         | Instruction::GlobalValGet { .. }
         | Instruction::CellGet { .. }
-        | Instruction::CallIntrinsic { intrinsic: Intrinsic::Length, .. } => true,
+        | Instruction::CallIntrinsic { intrinsic: Intrinsic::Length | Intrinsic::ToString | Intrinsic::StringBuildN, .. } => true,
         // a callee that changes nothing on the heap drops no reference a container holds
         Instruction::Call { .. } => writes.call_leaves_heap(&func.temp_types, i),
         Instruction::FieldGet { .. } | Instruction::CloneBox { .. } => true,
