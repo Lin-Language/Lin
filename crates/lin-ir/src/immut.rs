@@ -143,7 +143,7 @@ impl Analysis {
     }
 
     pub fn facts(&self, record_key: RecordKey) -> Facts {
-        Facts { immutable: self.immutable_keys(), all: self.layouts.iter().map(|l| l.key.clone()).collect(), record_key }
+        Facts { immutable: self.immutable_keys(), all: self.layouts.iter().map(|l| l.key.clone()).collect(), elements_kept: false, record_key }
     }
 }
 
@@ -154,6 +154,8 @@ pub struct Facts {
     pub immutable: HashSet<String>,
     /// Every layout of the program, immutable or not.
     pub all: HashSet<String>,
+    /// No list of the program that another thread may read ever loses an element (`append_borrow`).
+    pub elements_kept: bool,
     record_key: RecordKey,
 }
 

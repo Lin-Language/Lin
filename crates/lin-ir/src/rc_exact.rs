@@ -1859,7 +1859,7 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
         // the classes the insertion pass took: the lowerer's hand placement of the rest is not held to this rule, and
         // goes once every class is taken.)
         for &(v, c) in &cx.views {
-            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) && container_may_change(cx, c, instr) && !stores_into_view_only(cx, v, instr) {
+            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) && container_may_change(cx, c, instr) && !stores_into_view_only(cx, v, instr) && !crate::append_borrow::Keeps::new(func, cx.writes).keeps(v, instr) {
                 sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change t{}", v.0, c.0, c.0));
             }
         }

@@ -1132,6 +1132,11 @@ pub(crate) struct Writes {
 }
 
 impl Writes {
+    /// Whether an element borrowed from a list stays in it, whatever other threads do (`immut::Facts::elements_kept`).
+    pub(crate) fn elements_kept(&self) -> bool {
+        self.immutable.as_ref().is_some_and(|f| f.elements_kept)
+    }
+
     /// Whether a value of static type `ty` is a record or sum node no instruction of the program writes a field of.
     pub(crate) fn immutable_value(&self, ty: &Type) -> bool {
         self.immutable.as_ref().is_some_and(|f| f.immutable_value(ty))

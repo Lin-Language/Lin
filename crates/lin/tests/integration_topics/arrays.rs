@@ -13648,3 +13648,282 @@ fn test_pop_of_scalar_lists() {
     let ir = build_ir(POP_SCALARS);
     assert!(ir.contains("pop_store"), "no pop was inlined");
 }
+
+// An element borrowed out of a list takes its own reference only where it is kept, and keeps it from
+// the read wherever something between may drop it from the list.
+const BORROWED_KEPT: &str = r#"
+import { print } from "std/io"
+import { range, for, map, reduce, zipWith, some, while } from "std/iter"
+import { push, pop, set, length, removeAt } from "std/array"
+import { lengthBytes, join } from "std/string"
+
+type R = { "id": Int32, "name": String }
+val strs = (n: Int32): String[] => range(0, n).map(i => "s${i}")
+val recs = (n: Int32): R[] => range(0, n).map(i => { "id": i, "name": "n${i}" })
+
+// the source is overwritten through an alias held in a container the function made
+val viaInner = (): String =>
+  val out: String[][] = []
+  out.push(strs(3))
+  val inner = out[0]
+  var seen = ""
+  inner.for(x =>
+    out[0] = strs(1)
+    seen = "${seen}${x};"
+  )
+  return seen
+
+val viaBox = (): String =>
+  val box: { String: R[] } = {}
+  box["k"] = recs(3)
+  var seen = ""
+  (box["k"] ?? []).for(r =>
+    box["k"] = recs(1)
+    seen = "${seen}${r["name"]};"
+  )
+  return seen
+
+// the list is replaced while its element is in hand
+val viaVar = (): String =>
+  var xs = strs(3)
+  var seen = ""
+  xs.for(x =>
+    xs = strs(1)
+    seen = "${seen}${x};"
+  )
+  return seen
+
+val viaSet = (xs: String[]): String =>
+  var seen = ""
+  xs.for(x =>
+    xs[0] = "z${x}"
+    xs[1] = "w"
+    seen = "${seen}${x};"
+  )
+  return seen
+
+val viaSetRec = (xs: R[]): String =>
+  var seen = ""
+  range(0, xs.length()).for(i =>
+    val r = xs[i]
+    xs[i] = { "id": 0, "name": "gone" }
+    seen = "${seen}${r["name"]};"
+  )
+  return seen
+
+val viaPop = (xs: String[]): String =>
+  var seen = ""
+  range(0, xs.length()).for(i =>
+    if i < xs.length() then
+      val x = xs[i]
+      xs.removeAt(i)
+      seen = "${seen}${x};"
+  )
+  return seen
+
+val appendSelf = (): String =>
+  val xs = strs(2)
+  xs.for(x => if xs.length() < 6 then xs.push(x))
+  return xs.join(",")
+
+val keepers = (xs: String[], rs: R[]): String =>
+  val a: String[] = []
+  val b: R[] = []
+  val by: { String: R } = {}
+  var last = ""
+  var lastR: R = { "id": -1, "name": "" }
+  xs.for(x => if x.lengthBytes() > 1 && x != "s2" then a.push(x))
+  xs.for(x => if x == "s1" then last = x)
+  rs.for(r =>
+    if r["id"] % 2 == 0 then
+      b.push(r)
+      by[r["name"]] = r
+      lastR = r
+  )
+  return "${a.join(",")} ${last} ${b.length()} ${by["n2"]["id"] ?? -1} ${lastR["name"]}"
+
+val wraps = (rs: R[]): Int32 =>
+  val o: { "k": R }[] = []
+  val l: R[][] = []
+  rs.for(r => if r["id"] > 1 then o.push({ "k": r }))
+  rs.for(r => if r["id"] > 1 then l.push([r, r]))
+  return o.length() + l.length()
+
+print(viaInner())
+print(viaBox())
+print(viaVar())
+print(viaSet(strs(3)))
+print(viaSetRec(recs(3)))
+print(viaPop(strs(4)))
+print(appendSelf())
+print(keepers(strs(4), recs(5)))
+print(wraps(recs(4)))
+"#;
+
+#[test]
+fn test_borrowed_element_kept_on_some_paths() {
+    let want = vec!["s0;s1;s2;", "n0;n1;n2;", "s0;s1;s2;", "s0;w;s2;", "n0;n1;n2;", "s0;s2;", "s0,s1,s0,s1", "s0,s1,s3 s1 3 2 n4", "4"];
+    assert_eq!(run_rc_exact(BORROWED_KEPT), want);
+    if let Some(got) = run_asan_case(BORROWED_KEPT, true, true) {
+        assert_eq!(got, want);
+    }
+}
+
+// Threads: a writer replacing a shared list's elements under `withLock` beside readers, then a thunk
+// reading its own copy of a list the parent goes on pushing to.
+const BORROWED_UNDER_LOCK: &str = r#"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { async, await, shared, withLock } from "std/async"
+import { lengthBytes } from "std/string"
+
+val box = shared(range(0, 200).map(i => "item${i}"))
+
+val write = (): Int32 =>
+  range(0, 300).for(round =>
+    box.withLock(items =>
+      range(0, 200).for(i => items[i] = "item${i}")
+      return 0
+    )
+  )
+  return 1
+
+val read = (): Int32 =>
+  var total = 0
+  range(0, 300).for(round =>
+    total = total + box.withLock(items =>
+      var n = 0
+      val kept: String[] = []
+      items.for(it =>
+        n = n + it.lengthBytes()
+        if it == "item7" then kept.push(it)
+      )
+      return n + kept.length()
+    )
+  )
+  return total
+
+val w = async(write)
+val rs = range(0, 3).map(i => async(read))
+rs.for(p => print(await(p)))
+print(await(w))
+
+val mine = range(0, 500).map(i => "m${i}")
+val task = async(() =>
+  var t = 0
+  range(0, 100).for(r => mine.for(x => t = t + x.lengthBytes()))
+  return t
+)
+print(await(task))
+"#;
+
+const BORROWED_SHARED: &str = r#"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { async, await } from "std/async"
+import { lengthBytes } from "std/string"
+
+val items: String[] = range(0, 2000).map(i => "item${i}")
+
+val read = (): Int32 =>
+  var total = 0
+  val kept: String[] = []
+  range(0, 50).for(round =>
+    items.for(it =>
+      total = total + it.lengthBytes()
+      if round == 0 && it == "item7" then kept.push(it)
+    )
+  )
+  return total + kept.length()
+
+val rs = range(0, 4).map(i => async(read))
+rs.for(p => print(await(p)))
+"#;
+
+const BORROWED_CAPTURED_PUSHED: &str = r#"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { async, await } from "std/async"
+import { lengthBytes } from "std/string"
+
+val run = (): Int32 =>
+  val mine = range(0, 500).map(i => "m${i}")
+  val task = async(() =>
+    var t = 0
+    val kept: String[] = []
+    range(0, 100).for(r =>
+      mine.for(x =>
+        t = t + x.lengthBytes()
+        if r == 0 && x == "m7" then kept.push(x)
+      )
+    )
+    return t + kept.length()
+  )
+  range(0, 5000).for(i => mine.push("late${i}"))
+  val got = await(task)
+  print(mine.length())
+  return if got is Error then -1 else got
+
+print(run())
+"#;
+
+#[test]
+fn test_borrowed_element_with_threads() {
+    for (src, want) in [
+        (BORROWED_UNDER_LOCK, vec!["387300", "387300", "387300", "1", "189000"]),
+        (BORROWED_SHARED, vec!["744501", "744501", "744501", "744501"]),
+        (BORROWED_CAPTURED_PUSHED, vec!["5500", "189001"]),
+    ] {
+        assert_eq!(run_rc_exact(src), want);
+        if let Some(got) = run_asan_case(src, true, true) {
+            assert_eq!(got, want);
+        }
+    }
+}
+
+const BORROWED_READ_ONLY: &str = r#"
+import { print } from "std/io"
+import { range, map, for, reduce } from "std/iter"
+import { push, length } from "std/array"
+import { lengthBytes, byteAt } from "std/string"
+
+val total = (xs: String[]): Int32 => xs.reduce(0, (a, x) => a + x.lengthBytes() * 7 + x.byteAt(0))
+
+val pick = (xs: String[]): Int32 =>
+  val out: String[] = []
+  var n = 0
+  xs.for(x =>
+    n = n + x.lengthBytes()
+    if x == "s1" then out.push(x)
+  )
+  return n + out.length()
+
+val xs = range(0, 10).map(i => "s${i}")
+print("${total(xs)} ${pick(xs)}")
+"#;
+
+#[test]
+fn test_read_only_list_element_takes_no_reference() {
+    assert_eq!(run(BORROWED_READ_ONLY), vec!["1290 21"]);
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_borrow_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_borrow_{}", id));
+    std::fs::write(&src, BORROWED_READ_ONLY).unwrap();
+    for name in ["total", "pick"] {
+        let out = lin_cmd()
+            .env("LIN_DUMP_FINAL_IR", name)
+            .env("LIN_BUILD_CACHE", "0")
+            .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(ir.contains("Index {"), "no element read in {name}: {ir}");
+        assert!(!ir.contains("Retain {"), "{name} retains an element it only borrows:\n{ir}");
+    }
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+}

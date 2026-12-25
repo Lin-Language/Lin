@@ -2597,6 +2597,9 @@ const LEAF_RUNTIME_SYMBOLS: &[&str] = &[
     "lin_pair_try_parse_uint64_range",
     "lin_pair_try_parse_float32_range",
     "lin_pair_try_parse_float64_range",
+    "lin_string_byte_at",
+    "lin_string_byte_length",
+    "lin_string_char_at",
     "lin_string_char_code",
     "lin_string_ascii_code",
     "lin_string_ascii_char",
@@ -3574,6 +3577,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     // that may mutate or free runs while they are live (or uses them).
     {
         let any_root = classes.iter().any(|c| c.root_slot.is_some());
+        let keeps = crate::append_borrow::Keeps::new(func, writes);
         let (_, live_out) = compute_live(&effs, &term_effs);
         for b in 0..nb {
             if !reach[b] {
@@ -3606,8 +3610,10 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                     };
                     for c in across.iter() {
                         if classes[c].parent.is_some() && written != Some(c) {
-                            let mut pin = !leaves_heap;
-                            if leaves_heap {
+                            // (a list element stays in its list past a store that cannot reach the list)
+                            let kept = leaves_heap || classes[c].rep.is_some_and(|t| keeps.keeps(t, &func.blocks[b].instructions[k]));
+                            let mut pin = !kept;
+                            if kept {
                                 let mut a = classes[c].parent;
                                 while let Some(p) = a {
                                     if e.cons.iter().any(|(x, _, _)| *x == p) || e.consp.iter().any(|(x, _, _)| *x == p) {

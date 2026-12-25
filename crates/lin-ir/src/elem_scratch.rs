@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use lin_check::types::Type;
 
+use crate::append_borrow::Keeps;
 use crate::ir::*;
 use crate::liveness::Liveness;
 use crate::liveness::{instr_use_def, terminator_uses};
@@ -247,8 +248,9 @@ pub fn borrowed_elem_temps(func: &LinFunction, reads: &HashSet<Temp>, effects: &
         Instruction::FreeBoxShell { .. } => true,
         _ => effects.0.call_leaves_heap(&func.temp_types, instr) || !crate::rc_insert::clobbers(&func.temp_types, instr),
     };
+    let keeps = Keeps::new(func, &effects.0);
     defs.into_iter()
-        .filter(|&(temp, def)| !moved.contains(&temp) && until_released(func, &at, temp, def, |instr| kept(temp, instr)))
+        .filter(|&(temp, def)| !moved.contains(&temp) && until_released(func, &at, temp, def, |instr| kept(temp, instr) || keeps.keeps(temp, instr)))
         .map(|(temp, _)| temp)
         .collect()
 }
@@ -287,6 +289,7 @@ pub fn borrowed_record_reads(func: &LinFunction, effects: &HeapEffects) -> HashS
         return HashSet::new();
     }
     let at: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    let keeps = Keeps::new(func, &effects.0);
     // Releasing another borrowed record drops no reference, so the sets stand or fall together.
     loop {
         let before = defs.len();
@@ -297,7 +300,7 @@ pub fn borrowed_record_reads(func: &LinFunction, effects: &HeapEffects) -> HashS
                     Instruction::Release { val, ty } => {
                         *val == temp || defs.contains_key(val) || matches!(ty, Type::Str | Type::StrLit(_))
                     }
-                    _ => effects.0.call_leaves_heap(&func.temp_types, instr) || !crate::rc_insert::clobbers(&func.temp_types, instr),
+                    _ => effects.0.call_leaves_heap(&func.temp_types, instr) || !crate::rc_insert::clobbers(&func.temp_types, instr) || keeps.keeps(temp, instr),
                 })
             })
             .map(|(&temp, _)| temp)

@@ -3057,6 +3057,12 @@ impl<'ctx> Codegen<'ctx> {
                                     let at_end = name == "lin_string_ends_with";
                                     self.emit_string_affix_test(arg_vals[0].into_pointer_value(), arg_vals[1].into_pointer_value(), at_end).into()
                                 }
+                                CallTarget::Named(name) if name == "lin_string_byte_length" && arg_vals.len() == 1 && arg_vals[0].is_pointer_value() => {
+                                    let i64_ty = self.context.i64_type();
+                                    let at = [i64_ty.const_int(4, false)];
+                                    let len_p = unsafe { self.builder.gep(self.context.i8_type(), arg_vals[0].into_pointer_value(), &at, "sbl_len_p") };
+                                    self.builder.load(self.context.i32_type(), len_p, "sbl_len")
+                                }
                                 CallTarget::Named(name) if name == "lin_string_byte_at" && arg_vals.len() == 2 => {
                                     // INLINE the O(1) byte accessor (mirrors flat_array_get, PERFORMANCE.md § Combinator inlining and fusion):
                                     // lin_string_byte_at is a hot per-byte call in Lin-side string
