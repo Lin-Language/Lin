@@ -44,6 +44,10 @@ val optDelimInvalid = (opts: CsvOptions): Boolean =>
     val b0 = byteAt(d, 0)
     n != 1 || b0 == QUOTE || b0 == CR || b0 == LF
 
+// The delimiter byte the streaming parser is given: -1, which it refuses, for an invalid option.
+val streamDelimByte = (opts: CsvOptions): Int32 =>
+  return if optDelimInvalid(opts) then -1 else optDelimByte(opts)
+
 val optTrim = (opts: CsvOptions): Boolean =>
   opts["trim"] == true
 
@@ -139,11 +143,23 @@ val scanField = (s: String, n: Int32, start: Int32, delim: Int32, trim: Boolean)
     // (no-escape) case is a single slice.
     val parts: String[] = []
     val res = scanQuotedSpans(s, n, start + 1, start + 1, parts)
-    {
-      "value": join(parts, ""),
-      "pos": res["pos"],
-      "ok": res["ok"]
-    }
+    val close: Int32 = res["pos"]
+    val next = byteAt(s, close)
+    if next == -1 || next == delim || next == CR || next == LF then
+      {
+        "value": join(parts, ""),
+        "pos": close,
+        "ok": res["ok"]
+      }
+    else
+      // Text after the closing quote belongs to the field, as in `rows`.
+      val rest = scanUnquoted(s, n, close, delim)
+      push(parts, substringBytes(s, close, rest["pos"]))
+      {
+        "value": join(parts, ""),
+        "pos": rest["pos"],
+        "ok": rest["ok"]
+      }
   else
     // Unquoted field: scan to delimiter / CR / LF / EOF. A `"` mid-field is a stray-quote error.
     val res = scanUnquoted(s, n, start, delim)
@@ -236,7 +252,8 @@ val scanRows = (rows: String[][], s: String, n: Int32, pos: Int32, delim: Int32,
 
 // Parse a CSV document into positional records (a list of rows, each a list of String fields).
 // Quoted fields, embedded delimiters and newlines, and the `""` quote-escape are handled per
-// RFC 4180; fields are never coerced, so every field is a String.
+// RFC 4180; fields are never coerced, so every field is a String. Text after a closing quote is part
+// of the field.
 // @param s     the CSV text.
 // @param opts  accepts `{ delimiter, trim }`. `delimiter` defaults to `,` and must be a single
 //              character that is not `"`, CR, or LF; `trim`, when true, strips leading and trailing
@@ -367,26 +384,29 @@ export val stringifyRecords = (records: { String: String }[], opts: CsvOptions =
 // chunks rather than splitting on line boundaries. An unterminated quote at end of input surfaces
 // as an Error at the terminal; the in-flight buffer is capped at 64 MiB.
 import foreign "lin-runtime"
-  val lin_stream_csv_rows: (Stream, Int32) => Stream
+  val lin_stream_csv_rows: (Stream, Int32, Boolean) => Stream
 
 // Lazily parse a byte stream into a stream of CSV rows (`String[]` per row), quote-aware so a
 // quoted field may span newlines without splitting the row. Memory is bounded; a malformed input
-// (such as an unterminated quote) surfaces as an `Error` at the terminal.
+// (an unterminated quote, or a field which is not valid UTF-8) surfaces as an `Error` at the
+// terminal, as does an invalid delimiter.
 // @param src  the source byte stream (e.g. from `readStream`).
-// @param opts  accepts `{ delimiter, trim }`; the delimiter defaults to ",".
+// @param opts  accepts `{ delimiter, trim }`; the delimiter defaults to "," and is restricted as for
+//              `parse`.
 // @returns a `Stream<String[]>` of rows.
 export val rows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<String[]> =>
-  lin_stream_csv_rows(src, optDelimByte(opts))
+  lin_stream_csv_rows(src, streamDelimByte(opts), optTrim(opts))
 
 import foreign "lin-runtime"
-  val lin_stream_csv_records: (Stream, Int32) => Stream<{ String: String }>
+  val lin_stream_csv_records: (Stream, Int32, Boolean) => Stream<{ String: String }>
 
 import foreign "lin-runtime"
-  val lin_stream_csv_records_projected: (Stream, Int32, String[]) => Stream<{ String: String }>
+  val lin_stream_csv_records_projected: (Stream, Int32, Boolean, String[]) => Stream<{ String: String }>
 
 // Lazily parse a byte stream into a stream of keyed records, using the first row as the header.
 // Each subsequent row becomes a record keyed by the header columns. The header is consumed on the
-// first pull and held for the life of the pipeline.
+// first pull and held for the life of the pipeline. A record with a field which is not valid UTF-8
+// surfaces as an `Error` at the terminal, as for `rows`.
 // @param src   the source byte stream.
 // @param opts  accepts `{ delimiter, trim, columns }`; the delimiter defaults to ",". When
 //              `columns` is provided, only those header columns are materialized per row (others
@@ -395,6 +415,6 @@ import foreign "lin-runtime"
 export val recordRows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<{ String: String }> =>
   val cols = opts["columns"]
   return if cols != null && length(cols) > 0 then
-    lin_stream_csv_records_projected(src, optDelimByte(opts), cols)
+    lin_stream_csv_records_projected(src, streamDelimByte(opts), optTrim(opts), cols)
   else
-    lin_stream_csv_records(src, optDelimByte(opts))
+    lin_stream_csv_records(src, streamDelimByte(opts), optTrim(opts))

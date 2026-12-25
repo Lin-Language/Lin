@@ -144,7 +144,8 @@ export val stat = (path: String, opts: StatOpts | Null = null): FileStat | Error
 // List the entries of a directory.
 // @param path  the directory to list.
 // @param opts  accepts `{ recursive }`; when true, walks the whole tree instead of one level.
-// @returns an array of entry paths, or an Error if `path` cannot be read.
+// @returns an array of entry paths, or an Error naming the folder which cannot be read, or which
+//   holds a name that is not UTF-8. A folder removed while the tree is being walked is left out.
 // @example ls("src", {})                       // one level
 // @example ls("src", { "recursive": true })    // whole tree, relative paths
 export val ls = (path: String, opts: LsOpts | Null): String[] | Error =>
@@ -175,7 +176,7 @@ export val mkdir = (path: String, opts: MkdirOpts | Null): Null | Error =>
 // @param opts  accepts `{ recursive }`; when true, removes a directory and its contents (a
 //   non-recursive call on a non-empty directory is an Error). A symlink is removed by itself,
 //   never what it names, even when the path ends in `/` or `/.`.
-// @returns Null on success, or an Error.
+// @returns Null on success, or an Error naming the path which could not be removed.
 // @example rm("temp.txt", {})
 // @example rm("build/", { "recursive": true })
 export val rm = (path: String, opts: RmOpts | Null): Null | Error =>
@@ -225,7 +226,7 @@ export val writeLines = (path: String, lines: String[]): Null | Error =>
 // to folders, but not into a folder it is already below, so links which loop do not repeat files.
 // @param pattern  the glob pattern.
 // @returns a sorted String[] of matches (an empty array when nothing matches — not a fault), or
-//   an Error only when the pattern is malformed.
+//   an Error when the pattern is malformed or a match is not valid UTF-8.
 export val glob = (pattern: String): String[] | Error =>
   lin_fs_glob(pattern)
 
@@ -295,7 +296,8 @@ export val symlink = (target: String, linkPath: String): Null | Error =>
 
 // Read the target string stored in a symbolic link (verbatim, not resolved — use realpath for that).
 // @param path  the symlink to read.
-// @returns the stored target String, or an Error if `path` is not a symlink or does not exist.
+// @returns the stored target String, or an Error if `path` is not a symlink, does not exist, or
+//   stores a target that is not UTF-8.
 export val readlink = (path: String): String | Error =>
   lin_fs_readlink(path)
 
@@ -323,7 +325,8 @@ export val touch = (path: String): Null | Error =>
 // Resolve `path` to its canonical, absolute, symlink-free form by touching the disk. The effectful
 // counterpart to the pure-string `std/path.resolve`.
 // @param path  the path to canonicalise.
-// @returns the canonical absolute path, or an Error if any component is absent.
+// @returns the canonical absolute path, or an Error if any component is absent or the result is not
+//   UTF-8.
 export val realpath = (path: String): String | Error =>
   lin_fs_realpath(path)
 

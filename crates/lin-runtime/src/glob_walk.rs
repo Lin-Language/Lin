@@ -152,8 +152,8 @@ impl Walk {
     }
 }
 
-/// Every path matching `pattern`, in the order of `glob::glob`. A folder which cannot be read gives
-/// nothing.
+/// Every path matching `pattern`, in the order of `glob::glob`, and those with a name which is not
+/// UTF-8. A folder which cannot be read gives nothing.
 pub(crate) fn glob_paths(pattern: &str) -> Result<Vec<PathBuf>, PatternError> {
     Pattern::new(pattern)?;
     let rest: PathBuf = Path::new(pattern)
@@ -206,8 +206,9 @@ pub(crate) fn glob_paths(pattern: &str) -> Result<Vec<PathBuf>, PatternError> {
             }
             index = last + 1;
         }
-        let Some(name) = entry.path.file_name().and_then(|name| name.to_str()) else { continue };
-        if walk.parts[index].pattern.matches(name) {
+        let Some(name) = entry.path.file_name() else { continue };
+        // A name which is not UTF-8 matches as it is shown, for the caller to report.
+        if walk.parts[index].pattern.matches(&name.to_string_lossy()) {
             walk.queue_match(index, entry, &chain);
         }
     }

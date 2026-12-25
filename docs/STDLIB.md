@@ -3546,7 +3546,9 @@ Import:
 import { parse, parseWithHeader, stringify, stringifyRecords, rows, recordRows } from "std/csv"
 ```
 
-RFC 4180 CSV parse and stringify — eager (`parse`/`parseWithHeader`/`stringify`/`stringifyRecords`) and streaming (`rows`/`recordRows`).
+RFC 4180 CSV parse and stringify — eager (`parse`/`parseWithHeader`/`stringify`/`stringifyRecords`) and streaming (`rows`/`recordRows`). Fields are read the same way by both: text after a closing quote is part of the field.
+
+The streaming forms read bytes: a record with a field which is not valid UTF-8 is an in-band `Error`, as a failed read is. So is a delimiter which `parse` would refuse.
 
 ---
 
@@ -3679,7 +3681,7 @@ isFile("missing")    // false
 val ls: (path: String, opts: AnyVal) -> String[] | Error
 ```
 
-Returns an array of entry names in the directory at `path`. Pass `{ "recursive": true }` to walk subdirectories recursively (returns relative paths). Returns an `Error` if `path` does not exist or is not a directory.
+Returns an array of entry names in the directory at `path`. Pass `{ "recursive": true }` to walk subdirectories recursively (returns relative paths, each folder before what it holds). Returns an `Error` naming the path if it does not exist or is not a directory, if a folder cannot be read, or if a name is not valid UTF-8 (it could not be opened again as a `String`). A folder removed while the tree is being walked is left out.
 
 ```txt
 val entries = ls("src", {})
@@ -3725,7 +3727,7 @@ match mv("tmp/output.json", "output.json")
 val glob: (pattern: String) -> String[] | Error
 ```
 
-The paths matching a shell pattern (`*`, `?`, `[…]`, and `**` for a folder and all those below it), sorted. No match is an empty array, a folder which cannot be read gives nothing, and only a malformed pattern is an `Error`. Links to folders are followed, but `**` does not go into a folder it is already below, so links which loop do not repeat files.
+The paths matching a shell pattern (`*`, `?`, `[…]`, and `**` for a folder and all those below it), sorted. No match is an empty array and a folder which cannot be read gives nothing. A malformed pattern is an `Error`, and so is a match whose path is not valid UTF-8 (it could not be opened again as a `String`). Links to folders are followed, but `**` does not go into a folder it is already below, so links which loop do not repeat files.
 
 ```txt
 glob("src/**/*.lin")
@@ -4566,7 +4568,7 @@ match text
 val lines: (Stream<UInt8[]>) -> Stream<String>
 ```
 
-Lazily views a byte stream as a stream of lines (splitting on `\n`, `\r\n` and a lone `\r`, like `std/string` `lines`, decoding UTF-8 per line). An adapter — it reads nothing until driven.
+Lazily views a byte stream as a stream of lines (splitting on `\n`, `\r\n` and a lone `\r`, like `std/string` `lines`, decoding UTF-8 per line). An adapter — it reads nothing until driven. A line which is not valid UTF-8 is an in-band `Error`, as a failed read is.
 
 ```txt
 readStream("access.log").lines().for(line => print(line))   // `for` from std/iter
@@ -4612,7 +4614,7 @@ readStream("frames.bin").chunks(188).for(frame => process(frame))
 val readText: (Stream<UInt8[]>) -> String | Error
 ```
 
-Terminal. Drives a byte stream to completion and returns its full contents as one `String`, or an `Error` if a read fails or the text is larger than 4 GB. Synchronous (calling thread).
+Terminal. Drives a byte stream to completion and returns its full contents as one `String`, or an `Error` if a read fails, the bytes are not valid UTF-8 or the text is larger than 4 GB. Synchronous (calling thread).
 
 ---
 
@@ -5471,7 +5473,7 @@ import { getEnv, environ } from "std/env"
 val environ: () -> Environ   // Environ = { String: String }
 ```
 
-Returns every environment variable as a `{ String: String }` map from name to value. Reading a missing name gives `null`.
+Returns every environment variable as a `{ String: String }` map from name to value, leaving out any whose name or value is not valid UTF-8. Reading a missing name gives `null`.
 
 ```txt
 val env = environ()

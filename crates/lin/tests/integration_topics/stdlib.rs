@@ -6063,3 +6063,465 @@ show(glob("{d}/l1/*.lin"))
     );
     assert_eq!(out.trim_end(), format!("{d}/x.lin\n{d}/l1/x.lin"));
 }
+
+#[cfg(unix)]
+fn set_mode(path: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+const SHOW_PATHS: &str = r#"import { print } from "std/io"
+import { ls, rm, readlink, realpath } from "std/fs"
+import { join } from "std/string"
+import { length } from "std/array"
+val show = (found: String[] | Error) =>
+  if found is Error then print(found["message"]) else print("${found.length()}")
+val done = (r: Null | Error) =>
+  if r is Error then print(r["message"]) else print("ok")
+val one = (found: String | Error) =>
+  if found is Error then print(found["message"]) else print(found)
+"#;
+
+#[cfg(unix)]
+#[test]
+fn test_ls_and_rm_name_the_folder_which_cannot_be_read() {
+    let (_dir, root) = fs_sandbox();
+    std::fs::create_dir_all(format!("{root}/t/a/locked/below")).unwrap();
+    set_mode(&format!("{root}/t/a/locked"), 0);
+    let out = run(&format!(
+        r#"{SHOW_PATHS}
+show(ls("{root}/t", {{ "recursive": true }}))
+show(ls("{root}/t/a/locked", {{}}))
+done(rm("{root}/t", {{ "recursive": true }}))
+done(rm("{root}/absent", {{}}))
+"#
+    ));
+    set_mode(&format!("{root}/t/a/locked"), 0o755);
+    let locked = format!("{root}/t/a/locked: Permission denied");
+    for line in &out[..3] {
+        assert!(line.starts_with(&locked), "{out:?}");
+    }
+    assert!(out[3].starts_with(&format!("{root}/absent: ")), "{out:?}");
+}
+
+/// Deeper than the number of files the process may have open.
+#[cfg(unix)]
+#[test]
+fn test_ls_lists_a_tree_deeper_than_the_open_file_limit() {
+    let (_dir, root) = fs_sandbox();
+    std::fs::create_dir_all(format!("{root}/deep{}", "/a".repeat(300))).unwrap();
+    let bin = compiled_ok(
+        lin_cmd(),
+        &format!("{SHOW_PATHS}\nshow(ls(\"{root}/deep\", {{ \"recursive\": true }}))\n"),
+    );
+    let out = Command::new("sh")
+        .args(["-c", "ulimit -n 64 && exec \"$0\""])
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "300");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_name_which_is_not_utf8_is_an_error_not_altered() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_dir, root) = fs_sandbox();
+    let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
+    std::fs::create_dir_all(format!("{root}/t/sub")).unwrap();
+    std::fs::write(std::path::Path::new(&format!("{root}/t/sub")).join(bad), "").unwrap();
+    std::os::unix::fs::symlink(bad, format!("{root}/link")).unwrap();
+    std::os::unix::fs::symlink(std::path::Path::new("t/sub").join(bad), format!("{root}/to_bad")).unwrap();
+    let out = run(&format!(
+        r#"{SHOW_PATHS}
+show(ls("{root}/t/sub", {{}}))
+show(ls("{root}/t", {{ "recursive": true }}))
+one(readlink("{root}/link"))
+one(realpath("{root}/to_bad"))
+"#
+    ));
+    let named = format!("{root}/t/sub: the name bad\u{fffd} is not valid UTF-8");
+    assert_eq!(out[0], named);
+    assert_eq!(out[1], named);
+    assert!(out[2].ends_with("the link target bad\u{fffd} is not valid UTF-8"), "{out:?}");
+    assert!(out[3].ends_with("/t/sub/bad\u{fffd} is not valid UTF-8"), "{out:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_a_line_which_is_not_utf8_is_an_error_not_replaced() {
+    let (_dir, root) = fs_sandbox();
+    std::fs::write(format!("{root}/mid"), b"ok\nbad\xff\nlast\n").unwrap();
+    std::fs::write(format!("{root}/end"), b"ok\n\xc3").unwrap();
+    std::fs::write(format!("{root}/good"), "h\u{e9}\n\u{20ac}").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, lines }} from "std/stream"
+import {{ for }} from "std/iter"
+val show = (path: String) =>
+  val r = readStream(path).lines().for(line => print(line))
+  if r is Error then print(r["message"]) else print("end")
+show("{root}/mid")
+show("{root}/end")
+show("{root}/good")
+"#
+    ));
+    let bad = "stream did not contain valid UTF-8";
+    assert_eq!(out, vec!["ok", bad, "ok", bad, "h\u{e9}", "\u{20ac}", "end"]);
+}
+
+/// The peak memory of `source`, run alone, in KiB, and what it printed.
+#[cfg(target_os = "linux")]
+fn peak_of(source: &str) -> (u64, String) {
+    let bin = compiled_ok(lin_cmd(), source);
+    let out = Command::new("/usr/bin/env")
+        .args(["python3", "-I", "-c", "import resource, subprocess, sys\nr = subprocess.run([sys.argv[1]], capture_output=True, text=True)\nprint(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)\nprint(r.stdout, end='')"])
+        .arg(&bin)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&out.stdout).into_owned();
+    let (peak, printed) = out.split_once('\n').unwrap();
+    (peak.parse().unwrap(), printed.trim().to_string())
+}
+
+#[test]
+fn test_reading_and_writing_split_text_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_string();
+    // Lines across the 64 KiB buffer, `\r\n`, a lone `\r`, and no end to the last one.
+    let long = "y".repeat(70_000);
+    let text = format!("a\r\nb\n\nc\rd\r\n{long}\r\n{long}\n\u{e9}\r");
+    std::fs::write(dir.path().join("in"), &text).unwrap();
+    std::fs::write(dir.path().join("bad"), b"ok\n\xff\n").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readFile, readLines, writeLines, readFileBytes, writeFileBytes, writeFile }} from "std/fs"
+val lines = readLines("{root}/in")
+if lines is Error then print(lines["message"]) else
+  val _ = writeLines("{root}/lines", lines)
+val text = readFile("{root}/in")
+if text is Error then print(text["message"]) else
+  val _ = writeFile("{root}/text", text)
+val bytes = readFileBytes("{root}/in")
+if bytes is Error then print(bytes["message"]) else
+  val _ = writeFileBytes("{root}/bytes", bytes)
+val _n = writeLines("{root}/none", [])
+val bad = readLines("{root}/bad")
+if bad is Error then print(bad["message"]) else print("read")
+val badText = readFile("{root}/bad")
+if badText is Error then print(badText["message"]) else print("read")
+"#
+    ));
+    assert_eq!(out, vec!["stream did not contain valid UTF-8"; 2]);
+    let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
+    let want: String = text.lines().map(|line| format!("{line}\n")).collect();
+    assert_eq!(read("lines"), want.as_bytes());
+    assert_eq!(read("text"), text.as_bytes());
+    assert_eq!(read("bytes"), text.as_bytes());
+    assert_eq!(read("none"), b"\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_reading_a_file_holds_it_once() {
+    // The sanitiser's own memory would be measured.
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_string();
+    let line = "z".repeat(4095) + "\n";
+    std::fs::write(dir.path().join("in"), line.repeat(16 * 1024)).unwrap();
+    // 64 MiB of text, with room for the program itself but not for a second copy.
+    for (name, expr) in [("readFile", "readFile"), ("readFileBytes", "readFileBytes")] {
+        let (peak, printed) = peak_of(&format!(
+            r#"import {{ print }} from "std/io"
+import {{ {name} }} from "std/fs"
+val read = {expr}("{root}/in")
+if read is Error then print("error") else print("read")
+"#
+        ));
+        assert_eq!(printed, "read");
+        assert!(peak < 110 * 1024, "{name}: {peak} KiB");
+    }
+    let (peak, printed) = peak_of(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readLines, writeLines }} from "std/fs"
+val lines = readLines("{root}/in")
+if lines is Error then print("error") else
+  val _ = writeLines("{root}/out", lines)
+  print("written")
+"#
+    ));
+    assert_eq!(printed, "written");
+    assert!(peak < 120 * 1024, "lines: {peak} KiB");
+}
+
+#[test]
+fn test_a_csv_field_which_is_not_utf8_is_an_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_string();
+    let write = |name: &str, text: &[u8]| std::fs::write(dir.path().join(name), text).unwrap();
+    write("row", b"k,v\n1,ok\n2,bad\xff\n3,no\n");
+    write("quoted", b"k,v\n1,\"a\xc3\n\"\n");
+    write("end", b"k,v\n1,\xc3");
+    write("header", b"k,\xff\n1,2\n");
+    // Larger than one read chunk, so characters straddle chunk boundaries, with ASCII after them.
+    let mut text = "k,v\n".to_string();
+    text.push_str(&"\u{20ac},h\u{e9}\n".repeat(20_000));
+    text.push_str(&"a,b\n".repeat(40_000));
+    write("good", text.as_bytes());
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream }} from "std/stream"
+import {{ rows, recordRows }} from "std/csv"
+import {{ for }} from "std/iter"
+import {{ toString }} from "std/string"
+val end = (r: Null | Error) => if r is Error then print(r["message"]) else print("end")
+val show = (name: String) =>
+  end(readStream("{root}/${{name}}").rows().for(row => print(toString(row))))
+  end(readStream("{root}/${{name}}").recordRows().for(row => print(toString(row))))
+  end(readStream("{root}/${{name}}").recordRows({{ "columns": ["k"] }}).for(row => print(toString(row))))
+show("row")
+show("quoted")
+show("end")
+show("header")
+var count = 0
+end(readStream("{root}/good").recordRows().for(row => count = count + 1))
+print(toString(count))
+"#
+    ));
+    let bad = "stream did not contain valid UTF-8";
+    let head = "[\"k\", \"v\"]";
+    let row = ["{\"k\": \"1\", \"v\": \"ok\"}", "{\"k\": \"1\"}"];
+    let mut expected = vec![head, "[\"1\", \"ok\"]", bad, row[0], bad, row[1], bad];
+    // In "quoted" and "end" the first record after the header is the bad one.
+    for _ in 0..2 {
+        expected.extend([head, bad, bad, bad]);
+    }
+    expected.extend([bad, bad, bad, "end", "60000"]);
+    assert_eq!(out, expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_read_text_of_a_stream_which_is_not_utf8_is_an_error() {
+    let (_dir, root) = fs_sandbox();
+    std::fs::write(format!("{root}/bad"), b"ok\nbad\xff\n").unwrap();
+    std::fs::write(format!("{root}/cut"), b"ok\xc3").unwrap();
+    std::fs::write(format!("{root}/good"), "h\u{e9} \u{20ac}").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, readText }} from "std/stream"
+val show = (path: String) =>
+  val text = readStream(path).readText()
+  if text is Error then print(text["message"]) else print(text)
+show("{root}/bad")
+show("{root}/cut")
+show("{root}/good")
+"#
+    ));
+    let bad = "stream did not contain valid UTF-8";
+    assert_eq!(out, vec![bad, bad, "h\u{e9} \u{20ac}"]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_glob_of_a_name_which_is_not_utf8_is_an_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_dir, root) = fs_sandbox();
+    let bad = std::path::Path::new(std::ffi::OsStr::from_bytes(b"bad\xff"));
+    let t = std::path::PathBuf::from(format!("{root}/t"));
+    std::fs::create_dir_all(t.join("files")).unwrap();
+    std::fs::create_dir_all(t.join("folders").join(bad)).unwrap();
+    std::fs::write(t.join("files").join(bad), "").unwrap();
+    std::fs::write(t.join("files/ok.lin"), "").unwrap();
+    std::fs::write(t.join("folders").join(bad).join("x.lin"), "").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ glob }} from "std/fs"
+import {{ join }} from "std/string"
+val show = (found: String[] | Error) =>
+  if found is Error then print(found["message"]) else print(found.join(" "))
+show(glob("{root}/t/files/*"))
+show(glob("{root}/t/**/*.lin"))
+show(glob("{root}/t/folders/*/x.lin"))
+show(glob("{root}/t/files/*.lin"))
+"#
+    ));
+    let file = format!("{root}/t/files: the name bad\u{fffd} is not valid UTF-8");
+    let folder = format!("{root}/t/folders: the name bad\u{fffd} is not valid UTF-8");
+    assert_eq!(out, vec![file, folder.clone(), folder, format!("{root}/t/files/ok.lin")]);
+}
+
+#[test]
+fn test_a_csv_stream_refuses_the_delimiters_parse_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("in.csv");
+    std::fs::write(&file, "k\u{e9}v\n\u{e9}\u{e9}1\n").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream }} from "std/stream"
+import {{ parse, rows, recordRows, CsvOptions }} from "std/csv"
+import {{ for }} from "std/iter"
+import {{ toString }} from "std/string"
+val end = (r: Null | Error) => if r is Error then print(r["message"]) else print("end")
+val show = (delimiter: String) =>
+  val parsed = parse("a", {{ "delimiter": delimiter }})
+  if parsed is Error then print(parsed["message"]) else print("parsed")
+  val opts: CsvOptions = {{ "delimiter": delimiter }}
+  end(readStream("{file}").rows(opts).for(row => print(toString(row))))
+  end(readStream("{file}").recordRows(opts).for(row => print(toString(row))))
+  end(readStream("{file}").recordRows({{ "delimiter": delimiter, "columns": ["k"] }}).for(row => print(toString(row))))
+show("\u{{eb}}")
+show("")
+show(";;")
+show("\"")
+show("\r")
+show("\n")
+"#,
+        file = file.display()
+    ));
+    let bad = "csv: delimiter must be a single character that is not '\"', CR, or LF";
+    assert_eq!(out, vec![bad; 24]);
+}
+
+#[test]
+fn test_csv_streams_read_what_parse_reads() {
+    const DELIMITERS: [(char, &str); 5] = [(',', ","), (';', ";"), ('\t', "\\t"), (' ', " "), ('\0', "\\u{0}")];
+    const PLAIN: [&str; 10] = ["", "a", "abcdefghijklmnopqrstu", "\u{e9}\u{20ac}", " ", "\t", "  b  ", "\t c d \t", "\0", ";"];
+    const QUOTED: [&str; 9] = [
+        "\"\"", "\" a \"", "\"q,\r\n q\"\"q\t\"", "\" \"", "\"; \t\"",
+        // With text after the closing quote.
+        "\"a\"b", "\" a \" ", "\"\"x\t ", "\"q\"\"\"yz",
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap().to_string();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut below = move |n: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % n as u64) as usize
+    };
+    let mut cases = Vec::new();
+    for file in 0..150 {
+        let (delimiter, written) = DELIMITERS[file % DELIMITERS.len()];
+        let mut text = String::new();
+        for _ in 0..below(16) {
+            // A quote in a field which did not start with one is refused.
+            match below(8) {
+                0 | 2 => text.push_str(QUOTED[below(QUOTED.len())]),
+                1 if file % 7 == 0 => text.push_str([" \"a\"", "x\"y", "\"a\"b\"", "\"a\"b\"\""][below(4)]),
+                _ => text.push_str(&PLAIN[below(PLAIN.len())].replace(delimiter, "")),
+            }
+            match below(5) {
+                0 => text.push('\n'),
+                1 => text.push_str("\r\n"),
+                _ => text.push(delimiter),
+            }
+        }
+        if below(2) == 0 {
+            text.pop();
+        }
+        std::fs::write(dir.path().join(format!("{file}.csv")), text).unwrap();
+        cases.push(format!("\"{written}\""));
+    }
+    std::fs::write(dir.path().join("header.csv"), " k ,\tv\t,\" w \"\n 1 , 2 ,\" 3 \"\n").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readFile }} from "std/fs"
+import {{ readStream, chunks }} from "std/stream"
+import {{ parse, parseWithHeader, rows, recordRows, CsvOptions }} from "std/csv"
+import {{ toString }} from "std/string"
+import {{ for }} from "std/iter"
+import {{ push }} from "std/array"
+val check = (file: Int32, delimiter: String, trim: Boolean, size: Int32) =>
+  val path = "{root}/${{file}}.csv"
+  val text = readFile(path)
+  val opts: CsvOptions = {{ "delimiter": delimiter, "trim": trim }}
+  if text is Error then print(text["message"]) else
+    val streamed: String[][] = []
+    val end = readStream(path).chunks(size).rows(opts).for(row => push(streamed, row))
+    val parsed = parse(text, opts)
+    val eager = if parsed is Error then "error" else toString(parsed)
+    val lazy = if end is Error then "error" else toString(streamed)
+    if eager != lazy then print("rows ${{file}} ${{trim}} ${{size}}: ${{eager}} ${{lazy}}")
+    val records: {{ String: String }}[] = []
+    val recordsEnd = readStream(path).chunks(size).recordRows(opts).for(row => push(records, row))
+    val keyed = parseWithHeader(text, opts)
+    val eagerKeyed = if keyed is Error then "error" else toString(keyed)
+    val lazyKeyed = if recordsEnd is Error then "error" else toString(records)
+    if eagerKeyed != lazyKeyed then print("records ${{file}} ${{trim}} ${{size}}: ${{eagerKeyed}} ${{lazyKeyed}}")
+var file = 0
+[{delimiters}].for(delimiter =>
+  [false, true].for(trim =>
+    [1, 3, 16, 4096].for(size => check(file, delimiter, trim, size)))
+  file = file + 1
+)
+val header = (trim: Boolean) =>
+  val _ = readStream("{root}/header.csv").recordRows({{ "trim": trim, "columns": ["k", "v", " w "] }}).for(row => print(toString(row)))
+header(true)
+header(false)
+"#,
+        delimiters = cases.join(", ")
+    ));
+    assert_eq!(
+        out,
+        vec![r#"{"k": "1", "v": "2", " w ": " 3 "}"#, r#"{" w ": " 3 "}"#]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_environ_leaves_out_a_variable_which_is_not_utf8() {
+    use std::os::unix::ffi::OsStrExt;
+    let bad = std::ffi::OsStr::from_bytes(b"bad\xff");
+    let binary = compiled_ok(
+        lin_cmd(),
+        r#"import { print } from "std/io"
+import { environ, getEnv } from "std/env"
+val all = environ()
+print(all["LIN_GOOD"] ?? "unset")
+print(all["LIN_BAD_VALUE"] ?? "unset")
+print(getEnv("LIN_BAD_VALUE") ?? "unset")
+"#,
+    );
+    let out = Command::new(&binary)
+        .env("LIN_GOOD", "yes")
+        .env("LIN_BAD_VALUE", bad)
+        .env(bad, "value")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "yes\nunset\nunset\n");
+}
+
+#[test]
+fn test_csv_parse_keeps_text_after_a_closing_quote_in_the_field() {
+    let out = run(r#"import { print } from "std/io"
+import { parse } from "std/csv"
+import { toString } from "std/string"
+val show = (text: String, trim: Boolean) =>
+  val parsed = parse(text, { "trim": trim })
+  if parsed is Error then print("error") else print(toString(parsed))
+show("\"a\"b,c\nd,e\n", false)
+show("\"a\" ,c", false)
+show("\" a \" , c ", true)
+show("\"\"x,\"q\"\"\"y\r\n\"z\"w\rv", false)
+show("\"a\"b\"", false)
+show("\"a\"b\"\",c", false)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            r#"[["ab", "c"], ["d", "e"]]"#,
+            r#"[["a ", "c"]]"#,
+            r#"[[" a  ", "c"]]"#,
+            r#"[["x", "q"y"], ["zw"], ["v"]]"#,
+            "error",
+            "error",
+        ]
+    );
+}

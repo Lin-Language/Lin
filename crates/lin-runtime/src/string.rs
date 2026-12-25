@@ -890,7 +890,7 @@ pub unsafe extern "C" fn lin_string_alloc(len: usize) -> *mut LinString {
 
 /// Allocate a string whose payload the caller overwrites completely before it is observed.
 #[inline]
-unsafe fn string_alloc_uninit(len: usize) -> *mut LinString {
+pub(crate) unsafe fn string_alloc_uninit(len: usize) -> *mut LinString {
     let len = alloc_len(len);
     let layout = Layout::from_size_align_unchecked(HEADER_SIZE + len as usize, HEADER_ALIGN);
     let ptr = crate::alloc_object(layout) as *mut LinString;

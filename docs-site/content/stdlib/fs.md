@@ -213,7 +213,8 @@ val ls = (path: String, opts: LsOpts | Null): String[] | Error
 List the entries of a directory.
 - **`path`** — the directory to list.
 - **`opts`** — accepts `{ recursive }`; when true, walks the whole tree instead of one level.
-- **Returns** an array of entry paths, or an Error if `path` cannot be read.
+- **Returns** an array of entry paths, or an Error naming the folder which cannot be read, or which
+  holds a name that is not UTF-8. A folder removed while the tree is being walked is left out.
 
 **Example:**
 
@@ -262,7 +263,7 @@ Remove the file or directory at `path`.
 - **`opts`** — accepts `{ recursive }`; when true, removes a directory and its contents (a
   non-recursive call on a non-empty directory is an Error). A symlink is removed by itself,
   never what it names, even when the path ends in `/` or `/.`.
-- **Returns** Null on success, or an Error.
+- **Returns** Null on success, or an Error naming the path which could not be removed.
 
 **Example:**
 
@@ -341,7 +342,7 @@ Expand a shell-glob pattern (`**`/`*`/`?`/`[…]`) to the matching paths, sorted
 to folders, but not into a folder it is already below, so links which loop do not repeat files.
 - **`pattern`** — the glob pattern.
 - **Returns** a sorted String[] of matches (an empty array when nothing matches — not a fault), or
-  an Error only when the pattern is malformed.
+  an Error when the pattern is malformed or a match is not valid UTF-8.
 
 #### `tempFile`
 
@@ -420,7 +421,8 @@ val readlink = (path: String): String | Error
 
 Read the target string stored in a symbolic link (verbatim, not resolved — use realpath for that).
 - **`path`** — the symlink to read.
-- **Returns** the stored target String, or an Error if `path` is not a symlink or does not exist.
+- **Returns** the stored target String, or an Error if `path` is not a symlink, does not exist, or
+  stores a target that is not UTF-8.
 
 #### `isSymlink`
 
@@ -464,7 +466,8 @@ val realpath = (path: String): String | Error
 Resolve `path` to its canonical, absolute, symlink-free form by touching the disk. The effectful
 counterpart to the pure-string `std/path.resolve`.
 - **`path`** — the path to canonicalise.
-- **Returns** the canonical absolute path, or an Error if any component is absent.
+- **Returns** the canonical absolute path, or an Error if any component is absent or the result is not
+  UTF-8.
 
 #### `openRead`
 
