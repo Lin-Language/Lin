@@ -2633,3 +2633,66 @@ print("${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n
         ]
     );
 }
+
+// An unsigned value taken from a list, record, map or iterator must behave as the same value held in a
+// typed `val`, whatever consumes it. Each line is `name<tab>got<tab>want`.
+const UNSIGNED_CONSUMERS: &str = r#"import { print } from "std/io"
+import { map, filter, reduce, for, range } from "std/iter"
+import { sort, sortBy, max, min, push } from "std/array"
+import { values, keys } from "std/object"
+import { toString, join } from "std/string"
+import { toJson } from "std/json"
+
+type R = { "v": T }
+val a: T = MAX
+val b: T = HIGH
+val one: T = 1
+val three: T = 3
+val list: T[] = [a, b, one]
+val recs: R[] = [{ "v": a }, { "v": b }, { "v": one }]
+val held: { String: T } = { "a": a, "b": b, "c": one }
+val want = "${a},${b},${one}"
+val check = (name: String, got: String, expect: String): Null => print("${name}\t${got}\t${expect}")
+
+check("map interpolation", list.map(x => "${x}").join(","), want)
+check("map toString", list.map(toString).join(","), want)
+check("map method", list.map(x => x.toString()).join(","), want)
+check("map with text", list.map(x => "<${x}>").join(","), "<${a}>,<${b}>,<${one}>")
+check("record field", recs.map(r => "${r["v"]}").join(","), want)
+check("map values", held.values().map(x => "${x}").join(","), want)
+check("indexed", range(0, 3).map(i => "${list[i]}").join(","), want)
+check("filter", list.filter(x => x > one).map(toString).join(","), "${a},${b}")
+check("reduce", list.reduce("", (s, x) => "${s}${x};"), "${a};${b};${one};")
+var seen: String[] = []
+list.for(x => seen.push("${x}"))
+check("for", seen.join(","), want)
+check("sortBy", list.sortBy(x => x).map(toString).join(","), "${one},${b},${a}")
+check("sort", list.sort((p, q) => if p < q then -1 else if p > q then 1 else 0).map(toString).join(","), "${one},${b},${a}")
+check("max and min", "${list.max()} ${list.min()}", "${a} ${one}")
+check("comparisons", list.map(x => "${x > b} ${x == a} ${x < b}").join(","), "${a > b} ${a == a} ${a < b},${b > b} ${b == a} ${b < b},${one > b} ${one == a} ${one < b}")
+check("division", list.map(x => "${x / three} ${x % three}").join(","), "${a / three} ${a % three},${b / three} ${b % three},${one / three} ${one % three}")
+check("shift", list.map(x => "${x >> one}").join(","), "${a >> one},${b >> one},${one >> one}")
+val float = (x: T): Float64 => x
+check("to Float64", list.map(x => "${float(x)}").join(","), "${float(a)},${float(b)},${float(one)}")
+val wide = (x: T): UInt64 => x
+check("to wider", list.map(x => "${wide(x)}").join(","), want)
+check("toJson", list.map(x => toJson(x)).join(","), want)
+check("toJson of list", toJson(list), "[${a},${b},${one}]")
+check("list text", toString(list), "[${a}, ${b}, ${one}]")
+"#;
+
+#[test]
+fn test_unsigned_elements_behave_as_typed_values() {
+    let widths = [("UInt8", "255", "128"), ("UInt16", "65535", "32768"), ("UInt32", "4294967295", "2147483648"), ("UInt64", "18446744073709551615", "9223372036854775808")];
+    let mut wrong = Vec::new();
+    for (width, top, high) in widths {
+        let source = UNSIGNED_CONSUMERS.replace("MAX", top).replace("HIGH", high).replace(": T", &format!(": {width}")).replace("T[]", &format!("{width}[]")).replace("String: T ", &format!("String: {width} "));
+        for line in run(&source) {
+            let fields: Vec<&str> = line.split('\t').collect();
+            if fields[1] != fields[2] {
+                wrong.push(format!("{width} {line}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

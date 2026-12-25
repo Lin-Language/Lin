@@ -3580,6 +3580,17 @@ pub unsafe extern "C" fn lin_strbuf_push_i64(buf: *mut LinStrBuf, n: i64) {
     bytes.set_len(at + len);
 }
 
+/// [`lin_strbuf_push_i64`] for a `UInt64`, whose upper half an `i64` would print as negative.
+#[no_mangle]
+pub unsafe extern "C" fn lin_strbuf_push_u64(buf: *mut LinStrBuf, n: u64) {
+    let len = dec_len_u64(n);
+    let bytes = &mut (*buf).bytes;
+    bytes.reserve(len);
+    let at = bytes.len();
+    write_u64_at(bytes.as_mut_ptr().add(at), len, n);
+    bytes.set_len(at + len);
+}
+
 /// Append the `"true"` or `"false"` representation of `b` directly into `buf`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_strbuf_push_bool(buf: *mut LinStrBuf, b: bool) {

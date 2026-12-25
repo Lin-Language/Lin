@@ -5848,7 +5848,7 @@ fn extract_interp_parts(body: &TypedExpr) -> Option<&[TypedStringPart]> {
 fn is_direct_buf_numeric(ty: &Type) -> bool {
     matches!(ty,
         Type::Int8 | Type::UInt8 | Type::Int16 | Type::UInt16 |
-        Type::Int32 | Type::UInt32 | Type::Int64 | Type::UInt64 |
+        Type::Int32 | Type::UInt32 | Type::Int64 |
         Type::Bool
     )
 }
@@ -5863,7 +5863,8 @@ fn is_direct_buf_numeric(ty: &Type) -> bool {
 ///     (which RETAINS the string, returning an owned +1 copy), then `lin_strbuf_push_owned`
 ///     (copies bytes and releases the +1 copy).
 ///   - `Expr` parts typed as integer/bool: lowered to their flat scalar, then
-///     `lin_strbuf_push_i64` or `lin_strbuf_push_bool` (no `LinString` alloc at all).
+///     `lin_strbuf_push_i64`, `lin_strbuf_push_u64` (for `UInt64`) or `lin_strbuf_push_bool`
+///     (no `LinString` alloc at all).
 ///   - `Expr` parts of any other type: lowered, then `Intrinsic::ToString` → `push_owned`.
 ///
 /// The params of the enclosing lambda must already be bound in `builder.slots` before this is
@@ -5895,6 +5896,14 @@ fn emit_interp_parts_into_buf(
                     builder.emit(Instruction::Call {
                         dst: void,
                         callee: CallTarget::Named("lin_strbuf_push_bool".to_string()),
+                        args: vec![buf, val],
+                        ret_ty: Type::Null,
+                    });
+                } else if ty == Type::UInt64 {
+                    let void = builder.alloc_temp(Type::Null);
+                    builder.emit(Instruction::Call {
+                        dst: void,
+                        callee: CallTarget::Named("lin_strbuf_push_u64".to_string()),
                         args: vec![buf, val],
                         ret_ty: Type::Null,
                     });
