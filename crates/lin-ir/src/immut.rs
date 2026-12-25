@@ -2027,6 +2027,7 @@ mod tests {
             params: Vec::new(),
             is_closure: false,
             ret_ty: Type::Null,
+            boxed_return: false,
             param_conventions: Vec::new(),
             ret_convention: Convention::Own,
             blocks: vec![BasicBlock { id: BlockId(0), label: None, instructions, terminator: Terminator::Return(None), span: None, instr_spans: Vec::new() }],

@@ -4497,3 +4497,21 @@ fn first_allowed_core() -> String {
     let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap();
     list.trim().split([',', '-']).next().unwrap().to_string()
 }
+
+// Whether a function returns a box or a pair is passed up a chain of callers one function at a time,
+// which must not mean looking at the whole program once per link.
+#[test]
+fn test_compile_time_is_near_linear_in_a_chain_of_union_returns() {
+    let n = 2000;
+    let mut src = String::from(
+        "import { print } from \"std/io\"\ntype A = { \"id\": Int32 }\ntype F = { \"code\": Int32 }\nval m: { String: A | F } = { \"k\": { \"id\": 7 } }\n\
+         val f0 = (i: Int32): A | F =>\n  val v = m[\"k\"]\n  if v == null then return { \"code\": i }\n  return v\n",
+    );
+    for i in 1..n {
+        src.push_str(&format!("val f{i} = (i: Int32): A | F =>\n  if i == {i} then return {{ \"code\": i }}\n  return f{}(i + 1)\n", i - 1));
+    }
+    src.push_str(&format!("print(f{}(5000))\n", n - 1));
+    let (out, elapsed) = build_and_run_within(&src, "unionchain", 120);
+    assert_eq!(out, "{\"id\": 7}");
+    eprintln!("a chain of {n} union returns compiled in {elapsed:?}");
+}

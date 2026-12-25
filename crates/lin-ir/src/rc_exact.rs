@@ -737,12 +737,19 @@ pub(crate) fn alias_pair(func: &LinFunction, instr: &Instruction) -> Option<(Tem
     match instr {
         Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => Some((*dst, *src)),
         Instruction::Coerce { dst, src, from_ty, to_ty }
-            if coerce_is_one_class(func, *src, from_ty, to_ty) || boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) =>
+            if !fills_pair(func, *dst, *src)
+                && (coerce_is_one_class(func, *src, from_ty, to_ty) || boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty)) =>
         {
             Some((*dst, *src))
         }
         _ => None,
     }
+}
+
+/// Whether a `Coerce` of `src` into `dst` builds a pair from a value that is not one. The pair then has a
+/// reference of its own, or holds what was built for it.
+fn fills_pair(func: &LinFunction, dst: Temp, src: Temp) -> bool {
+    matches!(func.repr_of(dst), crate::repr::Repr::FlatBox { .. }) && !matches!(func.repr_of(src), crate::repr::Repr::FlatBox { .. })
 }
 
 /// A `Coerce` whose result is the same counted value as its source: one alias class.
@@ -2155,6 +2162,11 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
                 // not tracked past the box (the box removal of stage 9 makes this a fact).
                 // (`rc_insert` marks the boxes it takes as classes of their own: the box holds the shell only, the
                 // payload stays the function's, and a `Retain` of the box takes the payload reference it lacks.)
+                // Filling a pair from anything else takes a reference of its own, or builds what it holds.
+                if fills_pair(func, *dst, *src) {
+                    define(cx, &mut st, *dst, Acct::Held(1), block, sink);
+                    continue;
+                }
                 if func.alias_boxes.contains_key(dst) {
                     define(cx, &mut st, *dst, Acct::Shell, block, sink);
                     continue;
@@ -2363,6 +2375,7 @@ pub(crate) mod tests {
             params,
             is_closure: false,
             ret_ty: ret,
+            boxed_return: false,
             param_conventions: Vec::new(),
             ret_convention: Convention::Own,
             blocks,

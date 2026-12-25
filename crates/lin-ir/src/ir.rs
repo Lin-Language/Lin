@@ -941,6 +941,8 @@ pub struct LinFunction {
     /// Whether this is a closure (first param is an implicit env pointer).
     pub is_closure: bool,
     pub ret_ty: Type,
+    /// Whether a union of heap types is returned as a box instead of the pair its type would give.
+    pub boxed_return: bool,
     /// Ownership convention of each parameter, PARALLEL to `params` (Path-10/11 Leg 1).
     /// Inferred at lowering (`infer_conventions`): `Borrow` for a read-only-never-escaping
     /// param, `Own` (today's behaviour) when it is stored/captured/returned or on any doubt,

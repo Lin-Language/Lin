@@ -419,6 +419,7 @@ mod tests {
             params: vec![],
             is_closure: false,
             ret_ty: Type::Int32,
+            boxed_return: false,
             param_conventions: vec![],
             ret_convention: Convention::Own,
             blocks,
