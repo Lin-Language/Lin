@@ -143,11 +143,23 @@ val scanField = (s: String, n: Int32, start: Int32, delim: Int32, trim: Boolean)
     // (no-escape) case is a single slice.
     val parts: String[] = []
     val res = scanQuotedSpans(s, n, start + 1, start + 1, parts)
-    {
-      "value": join(parts, ""),
-      "pos": res["pos"],
-      "ok": res["ok"]
-    }
+    val close: Int32 = res["pos"]
+    val next = byteAt(s, close)
+    if next == -1 || next == delim || next == CR || next == LF then
+      {
+        "value": join(parts, ""),
+        "pos": close,
+        "ok": res["ok"]
+      }
+    else
+      // Text after the closing quote belongs to the field, as in `rows`.
+      val rest = scanUnquoted(s, n, close, delim)
+      push(parts, substringBytes(s, close, rest["pos"]))
+      {
+        "value": join(parts, ""),
+        "pos": rest["pos"],
+        "ok": rest["ok"]
+      }
   else
     // Unquoted field: scan to delimiter / CR / LF / EOF. A `"` mid-field is a stray-quote error.
     val res = scanUnquoted(s, n, start, delim)
@@ -240,7 +252,8 @@ val scanRows = (rows: String[][], s: String, n: Int32, pos: Int32, delim: Int32,
 
 // Parse a CSV document into positional records (a list of rows, each a list of String fields).
 // Quoted fields, embedded delimiters and newlines, and the `""` quote-escape are handled per
-// RFC 4180; fields are never coerced, so every field is a String.
+// RFC 4180; fields are never coerced, so every field is a String. Text after a closing quote is part
+// of the field.
 // @param s     the CSV text.
 // @param opts  accepts `{ delimiter, trim }`. `delimiter` defaults to `,` and must be a single
 //              character that is not `"`, CR, or LF; `trim`, when true, strips leading and trailing

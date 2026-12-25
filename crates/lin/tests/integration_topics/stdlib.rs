@@ -6391,7 +6391,11 @@ show("\n")
 fn test_csv_streams_read_what_parse_reads() {
     const DELIMITERS: [(char, &str); 5] = [(',', ","), (';', ";"), ('\t', "\\t"), (' ', " "), ('\0', "\\u{0}")];
     const PLAIN: [&str; 10] = ["", "a", "abcdefghijklmnopqrstu", "\u{e9}\u{20ac}", " ", "\t", "  b  ", "\t c d \t", "\0", ";"];
-    const QUOTED: [&str; 5] = ["\"\"", "\" a \"", "\"q,\r\n q\"\"q\t\"", "\" \"", "\"; \t\""];
+    const QUOTED: [&str; 9] = [
+        "\"\"", "\" a \"", "\"q,\r\n q\"\"q\t\"", "\" \"", "\"; \t\"",
+        // With text after the closing quote.
+        "\"a\"b", "\" a \" ", "\"\"x\t ", "\"q\"\"\"yz",
+    ];
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap().to_string();
     let mut seed = 0x9e37_79b9_7f4a_7c15u64;
@@ -6406,10 +6410,10 @@ fn test_csv_streams_read_what_parse_reads() {
         let (delimiter, written) = DELIMITERS[file % DELIMITERS.len()];
         let mut text = String::new();
         for _ in 0..below(16) {
-            // A quote after a space is in an unquoted field, which `parse` refuses.
+            // A quote in a field which did not start with one is refused.
             match below(8) {
-                0 => text.push_str(QUOTED[below(QUOTED.len())]),
-                1 if file % 7 == 0 => text.push_str(" \"a\""),
+                0 | 2 => text.push_str(QUOTED[below(QUOTED.len())]),
+                1 if file % 7 == 0 => text.push_str([" \"a\"", "x\"y", "\"a\"b\"", "\"a\"b\"\""][below(4)]),
                 _ => text.push_str(&PLAIN[below(PLAIN.len())].replace(delimiter, "")),
             }
             match below(5) {
@@ -6492,4 +6496,32 @@ print(getEnv("LIN_BAD_VALUE") ?? "unset")
         .unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert_eq!(String::from_utf8_lossy(&out.stdout), "yes\nunset\nunset\n");
+}
+
+#[test]
+fn test_csv_parse_keeps_text_after_a_closing_quote_in_the_field() {
+    let out = run(r#"import { print } from "std/io"
+import { parse } from "std/csv"
+import { toString } from "std/string"
+val show = (text: String, trim: Boolean) =>
+  val parsed = parse(text, { "trim": trim })
+  if parsed is Error then print("error") else print(toString(parsed))
+show("\"a\"b,c\nd,e\n", false)
+show("\"a\" ,c", false)
+show("\" a \" , c ", true)
+show("\"\"x,\"q\"\"\"y\r\n\"z\"w\rv", false)
+show("\"a\"b\"", false)
+show("\"a\"b\"\",c", false)
+"#);
+    assert_eq!(
+        out,
+        vec![
+            r#"[["ab", "c"], ["d", "e"]]"#,
+            r#"[["a ", "c"]]"#,
+            r#"[[" a  ", "c"]]"#,
+            r#"[["x", "q"y"], ["zw"], ["v"]]"#,
+            "error",
+            "error",
+        ]
+    );
 }

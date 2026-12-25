@@ -33,7 +33,8 @@ val parse = (s: String, opts: CsvOptions = {}): String[][] | Error
 
 Parse a CSV document into positional records (a list of rows, each a list of String fields).
 Quoted fields, embedded delimiters and newlines, and the `""` quote-escape are handled per
-RFC 4180; fields are never coerced, so every field is a String.
+RFC 4180; fields are never coerced, so every field is a String. Text after a closing quote is part
+of the field.
 - **`s`** — the CSV text.
 - **`opts`** — accepts `{ delimiter, trim }`. `delimiter` defaults to `,` and must be a single
              character that is not `"`, CR, or LF; `trim`, when true, strips leading and trailing
