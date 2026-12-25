@@ -1223,11 +1223,30 @@ unsafe fn store_into_immortal(map: *const LinMap, val: *const TaggedVal) {
     }
 }
 
+/// Overwrite the value of a slot of `map`, committed to the counted tag of `val`. False, with nothing
+/// done, for an immortal map, which immortalises what it is given (`store_into_immortal`).
+#[inline(always)]
+unsafe fn replace_counted(map: *const LinMap, slot: *mut u8, val: *const TaggedVal) -> bool {
+    #[cfg(feature = "shared-rc")]
+    if (*map).refcount >= crate::string::IMMORTAL_RC {
+        return false;
+    }
+    let value = slot.add(SLOT_VAL_OFF) as *mut u64;
+    let old = *value;
+    if old != (*val).payload {
+        crate::tagged::retain_tagged_payload_pub(&*val);
+        *value = (*val).payload;
+        // Last, as releasing the old value can run code that reaches this map.
+        crate::tagged::release_tagged_payload_pub(&TaggedVal { tag: (*val).tag, _pad: [0; 7], payload: old });
+    }
+    true
+}
+
 /// Insert / overwrite `key -> *val` (String map).
 ///
-/// A scalar value stored into a map already committed to that scalar tag, under a key whose hash is
-/// cached, needs no RC and no layout change: an overwrite stores the payload and a fresh insert
-/// fills the empty slot (when the table has room). Everything else takes `map_store_slow`.
+/// A value stored into a map already committed to its tag, under a key whose hash is cached, needs no
+/// layout change: an overwrite stores the payload and a fresh insert fills the empty slot (when the
+/// table has room). Everything else takes `map_store_slow`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if !map.is_null() && !crate::shape::map_shape(map).is_null() {
@@ -1289,11 +1308,11 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
                 if c == h2 {
                     let slot = slot_at(base, idx, HOMO_STRIDE);
                     if string_key_eq(slot_key(slot) as *const LinString, key) {
-                        // Overwriting a counted value releases the old one: slow path.
-                        if counted {
+                        if !counted {
+                            *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
+                        } else if !replace_counted(map, slot, val) {
                             break;
                         }
-                        *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
                         return;
                     }
                 }
@@ -1477,9 +1496,26 @@ pub(crate) unsafe fn map_store_int(map: *mut LinMap, key: i64, val: *const Tagge
     map_store_int_slow(map, key, val);
 }
 
+/// [`replace_counted`] for the entry of an Int map under `key`; false when it has none.
+#[inline(always)]
+unsafe fn replace_counted_int(map: *const LinMap, key: u64, val: *const TaggedVal) -> bool {
+    let khash = int_key_hash(key);
+    let idx = find_slot_int(map, key, khash);
+    *(*map).ctrl.add(idx) != CTRL_EMPTY && replace_counted(map, slot_at((*map).slots, idx, HOMO_STRIDE), val)
+}
+
 #[inline(never)]
 unsafe fn map_store_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if map.is_null() { return; }
+    if !val.is_null()
+        && (*map).key_kind == KEY_KIND_INT
+        && !(*map).ctrl.is_null()
+        && (*map).value_kind == (*val).tag as u32
+        && !is_scalar_tag((*val).tag)
+        && replace_counted_int(map, key as u64, val)
+    {
+        return;
+    }
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };

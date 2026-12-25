@@ -5326,3 +5326,95 @@ main()
 "#);
     assert_eq!(out, vec!["4 10 false true null"]);
 }
+
+#[test]
+fn test_overwrite_counted_map_value() {
+    let out = run(r#"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push } from "std/array"
+import { keys } from "std/object"
+
+type Row = { "n": Int32, "tags": String[] }
+
+var rows: { String: Row } = {}
+var names: { Int32: String } = {}
+var lists: { String: Int32[] } = {}
+var nested: { Int32: { String: Int32 } } = {}
+
+val key = "k"
+rows[key] = { "n": 1, "tags": ["a"] }
+val first = rows[key]
+rows[key] = { "n": 2, "tags": ["b"] }
+val second = rows[key]
+if second != null then rows[key] = second
+print("${first} ${rows[key]}")
+
+names[7] = "seven ${1}"
+val name = names[7]
+names[7] = "seven ${2}"
+val again = names[7] ?? ""
+names[7] = again
+print("${name} ${names[7]}")
+
+lists["a"] = [1]
+val list = lists["a"] ?? []
+lists["a"] = list
+list.push(2)
+print("${lists["a"]}")
+lists["a"] = [3]
+print("${lists["a"]} ${list}")
+
+nested[1] = { "x": 1 }
+nested[1] = { "y": 2 }
+print("${nested}")
+
+var held: { String: AnyVal } = {}
+held["self"] = { "v": 1 }
+held["self"] = held
+held["self"] = { "v": 2 }
+print("${held}")
+
+range(0, 3).for(i => rows[key] = { "n": i, "tags": ["t${i}"] })
+rows.keys().for(k =>
+  val v = rows[k]
+  if v != null then
+    rows[k] = { "n": v["n"] + 1, "tags": v["tags"] }
+    print("${v} ${rows[k]}")
+)
+"#);
+    assert_eq!(out, vec![
+        r#"{"n": 1, "tags": ["a"]} {"n": 2, "tags": ["b"]}"#,
+        "seven 1 seven 2",
+        "[1, 2]",
+        "[3] [1, 2]",
+        r#"{"1": {"y": 2}}"#,
+        r#"{"self": {"v": 2}}"#,
+        r#"{"n": 2, "tags": ["t2"]} {"n": 3, "tags": ["t2"]}"#,
+    ]);
+}
+
+#[test]
+fn test_overwrite_counted_map_value_releases_the_old_one() {
+    assert_no_per_call_leak(
+        |n| format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+
+type Row = {{ "tags": String[] }}
+var rows: {{ String: Row }} = {{}}
+var names: {{ Int32: String }} = {{}}
+range(0, {n}).for(i =>
+  val key = "k${{i % 3}}"
+  rows[key] = {{ "tags": ["t${{i}}"] }}
+  rows[key] = rows[key] ?? {{ "tags": [] }}
+  names[i % 3] = "name ${{i}}"
+  names[i % 3] = names[i % 3] ?? ""
+)
+print("ok")
+"#
+        ),
+        "map_overwrite",
+    );
+}
