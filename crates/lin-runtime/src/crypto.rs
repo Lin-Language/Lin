@@ -19,7 +19,7 @@
 use crate::array::{lin_array_length, lin_flat_array_alloc_u8, LinArray};
 use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
 use crate::tagged::{
-    lin_box_int64, TaggedVal, TAG_ARRAY, TAG_INT8, TAG_UINT8,
+    lin_box_int64, TAG_INT8, TAG_UINT8,
 };
 
 use std::collections::HashMap;
@@ -44,13 +44,7 @@ unsafe fn read_byte_buf(arr: *const u8) -> Vec<u8> {
     if arr.is_null() {
         return Vec::new();
     }
-    let tag = *arr;
-    let lin_arr = if tag == TAG_ARRAY {
-        let tv = arr as *const TaggedVal;
-        (*tv).payload as *const LinArray
-    } else {
-        arr as *const LinArray
-    };
+    let lin_arr = crate::tagged::list_arg(arr);
     if lin_arr.is_null() {
         return Vec::new();
     }

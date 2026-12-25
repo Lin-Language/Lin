@@ -100,7 +100,7 @@ impl Pattern {
 
 /// Whether `text`, the text of `s`, is ASCII, where that costs little beside the operation.
 unsafe fn is_ascii_subject(s: *const u8, text: &str, whole: bool) -> bool {
-    if !s.is_null() && (s as *const u64).read_unaligned() != crate::tagged::TAG_STR as u64 {
+    if !s.is_null() && !crate::tagged::is_boxed_str(s) {
         let string = s as *const LinString;
         let known = if whole {
             LinString::is_ascii_cached(string, false)
@@ -237,7 +237,7 @@ unsafe fn handle_to_regex<'a>(handle: *const u8) -> Option<&'a Pattern> {
 
 /// A cursor over `subject`, the borrowed text of `s`.
 unsafe fn cp_cursor(s: *const u8) -> CpCursor {
-    let raw = !s.is_null() && (s as *const u64).read_unaligned() != crate::tagged::TAG_STR as u64;
+    let raw = !s.is_null() && !crate::tagged::is_boxed_str(s);
     let ascii = raw && LinString::is_ascii_cached(s as *const LinString, false) == Some(true);
     CpCursor { ascii, ..CpCursor::default() }
 }
@@ -245,7 +245,7 @@ unsafe fn cp_cursor(s: *const u8) -> CpCursor {
 /// The subject or replacement of a regex call, borrowed from the caller's string. A string already
 /// known to be ASCII is not validated again, so a call costs the search rather than the length.
 unsafe fn subject<'a>(s: *const u8) -> Option<&'a str> {
-    if !s.is_null() && (s as *const u64).read_unaligned() != crate::tagged::TAG_STR as u64 {
+    if !s.is_null() && !crate::tagged::is_boxed_str(s) {
         let string = s as *const LinString;
         if LinString::ascii_known(string, (*string).len as usize) == Some(true) {
             return Some((*string).as_str());

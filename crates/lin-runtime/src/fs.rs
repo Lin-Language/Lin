@@ -51,14 +51,6 @@ unsafe fn map_set_str(map: *mut LinMap, key: &str, val: &str) -> *mut LinMap {
 
 /// Resolve a path that may be either a bare LinString* or a TaggedVal*(Str).
 /// Returns a Rust String on success, None on null/invalid input.
-///
-/// Discriminating boxed-vs-raw by the first byte is unsound: a boxed `TaggedVal{tag,pad,..}`
-/// has `tag` at offset 0, but a raw `LinString{refcount:u32,len:u32,..}` has its refcount
-/// there — so a string whose refcount's low byte equals TAG_STR(6) would be mis-detected as
-/// boxed and its char data read as a pointer. Compare the FULL first 8 bytes instead: a
-/// boxed string's leading u64 is exactly TAG_STR (tag=6 with zeroed pad), whereas a raw
-/// LinString's leading u64 is `(len << 32) | refcount`, which only equals 6 for an empty
-/// string with refcount exactly 6 — a collision narrow enough not to arise in practice.
 pub unsafe fn resolve_lin_str(ptr: *const u8) -> Option<String> {
     borrow_lin_str(ptr).map(str::to_owned)
 }
@@ -75,8 +67,7 @@ unsafe fn lin_str_of(ptr: *const u8) -> Option<*const LinString> {
     if ptr.is_null() {
         return None;
     }
-    let head = (ptr as *const u64).read_unaligned();
-    Some(if head == TAG_STR as u64 {
+    Some(if crate::tagged::is_boxed_str(ptr) {
         lin_unbox_ptr(ptr) as *const LinString
     } else {
         ptr as *const LinString
@@ -472,14 +463,7 @@ pub unsafe extern "C-unwind" fn lin_fs_write_file_bytes(path: *const u8, arr: *c
     if arr.is_null() {
         return make_error_tagged("null array");
     }
-    // arr may be a TaggedVal*(Array) or a raw LinArray*
-    let tag = *arr;
-    let lin_arr = if tag == TAG_ARRAY {
-        let tv = arr as *const TaggedVal;
-        (*tv).payload as *const LinArray
-    } else {
-        arr as *const LinArray
-    };
+    let lin_arr = crate::tagged::list_arg(arr);
     let len = lin_array_length(lin_arr) as usize;
     let mut bytes: Vec<u8> = Vec::with_capacity(len);
     let elem_tag = (*lin_arr).elem_tag;
@@ -525,14 +509,7 @@ pub unsafe extern "C" fn lin_fs_write_lines(path: *const u8, arr: *const u8) -> 
     if arr.is_null() {
         return make_error_tagged("null array");
     }
-    // arr may be a TaggedVal*(Array) or a raw LinArray*
-    let tag = *arr;
-    let lin_arr = if tag == TAG_ARRAY {
-        let tv = arr as *const TaggedVal;
-        (*tv).payload as *const LinArray
-    } else {
-        arr as *const LinArray
-    };
+    let lin_arr = crate::tagged::list_arg(arr);
     let len = lin_array_length(lin_arr) as usize;
     let mut lines: Vec<String> = Vec::with_capacity(len);
     // Read each String element's LinString* directly from the array's data buffer
