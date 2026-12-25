@@ -811,6 +811,11 @@ pub(crate) fn lower_intrinsic_call(
         "lin_find" => return lower_find(args, result_type, builder, ctx),
         "lin_map_entry_key" => return lower_map_entry(true, args, result_type, builder, ctx),
         "lin_map_entry_value" => return lower_map_entry(false, args, result_type, builder, ctx),
+        "lin_shallow_clone" => {
+            if let Some(spread) = args.first().and_then(spread_copy) {
+                return lower_expr(&spread, builder, ctx);
+            }
+        }
         _ => {}
     }
 
@@ -853,6 +858,8 @@ pub(crate) fn lower_intrinsic_call(
         "lin_timeout" => Intrinsic::Timeout,
         "lin_retry" => Intrinsic::Retry,
         "lin_thread_pool" => Intrinsic::ThreadPool,
+        "lin_deep_clone" => Intrinsic::DeepClone,
+        "lin_shallow_clone" => Intrinsic::ShallowClone,
         "lin_shared" => Intrinsic::SharedNew,
         "lin_shared_get" => Intrinsic::SharedGet,
         "lin_shared_set" => Intrinsic::SharedSet,
@@ -1285,6 +1292,24 @@ fn lower_list_join(
     let dst = builder.alloc_temp(result_type.clone());
     builder.emit(Instruction::CallIntrinsic { dst, intrinsic, args: lowered, ret_ty: result_type.clone() });
     Some(dst)
+}
+
+/// `[...value]` or `{ ...value }`, when the type of `value` says which.
+fn spread_copy(value: &TypedExpr) -> Option<TypedExpr> {
+    let (ty, span) = (value.ty(), value.span());
+    match ty {
+        Type::Array(_) => Some(TypedExpr::MakeArray { elements: Vec::new(), spreads: vec![(0, value.clone())], ty, span }),
+        Type::Object { .. } | Type::Map { .. } => Some(TypedExpr::MakeObject {
+            fields: Vec::new(),
+            spreads: vec![value.clone()],
+            computed_fields: Vec::new(),
+            order: Vec::new(),
+            spread_shadows: Vec::new(),
+            ty,
+            span,
+        }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

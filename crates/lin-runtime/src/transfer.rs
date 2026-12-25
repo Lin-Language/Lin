@@ -31,6 +31,10 @@ unsafe fn clone_string(s: *const LinString) -> *mut LinString {
     if crate::string::rc_is_frozen(crate::string::rc_peek(&(*s).refcount)) {
         return s as *mut LinString;
     }
+    if cloning() {
+        crate::string::lin_string_inc_ref(s as *mut LinString);
+        return s as *mut LinString;
+    }
     let len = (*s).len;
     let fresh = lin_string_alloc(len);
     if len > 0 {
@@ -79,9 +83,16 @@ unsafe fn clone_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) {
+    if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) && !cloning() {
         return src as *mut crate::map::LinMap;
     }
+    if crate::deep::map_nests(src) {
+        return once_on_path(src as usize, || copy_map(src));
+    }
+    copy_map(src)
+}
+
+unsafe fn copy_map(src: *const crate::map::LinMap) -> *mut crate::map::LinMap {
     let dst = crate::map::lin_map_alloc(
         (*src).len,
         (*src).key_kind | if (*src).key_unsigned() { crate::map::KEY_FLAG_UNSIGNED } else { 0 },
@@ -133,6 +144,10 @@ pub(crate) unsafe fn clone_sumnode(src: *mut u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
+    once_on_path(src as usize, || copy_sumnode(src))
+}
+
+unsafe fn copy_sumnode(src: *mut u8) -> *mut u8 {
     // Header: [u32 rc | u32 size | u64 desc_ptr | u32 tag | u32 pad | payload...]
     let size = crate::sealed::header_size(src);
     let desc = *((src.add(8)) as *const *const u8); // SumDesc ptr @ 8
@@ -179,6 +194,13 @@ unsafe fn clone_sealed(src: *const u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
+    if crate::deep::record_nests(src) {
+        return once_on_path(src as usize, || copy_sealed(src));
+    }
+    copy_sealed(src)
+}
+
+unsafe fn copy_sealed(src: *const u8) -> *mut u8 {
     let size = crate::sealed::header_size(src);
     let desc = *((src.add(8)) as *const *const u8);   // heap descriptor @ 8
     let named_desc = *((src.add(16)) as *const *const u8); // named descriptor @ 16 (SEALED_HEADER=24)
@@ -293,9 +315,16 @@ pub(crate) unsafe fn clone_array(src: *const LinArray) -> *mut LinArray {
     // never deep-copy through (Frozen<T>, ADR-044). Safe because their contents and refcount are never
     // written. An array reachable from a module global (shared count) is writable, so it is copied like
     // any other: share-nothing (ADR-041).
-    if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) {
+    if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) && !cloning() {
         return src as *mut LinArray;
     }
+    if crate::deep::array_nests(src) {
+        return once_on_path(src as usize, || copy_array(src));
+    }
+    copy_array(src)
+}
+
+unsafe fn copy_array(src: *const LinArray) -> *mut LinArray {
     let len = (*src).len;
     let elem_tag = (*src).elem_tag;
     if elem_tag == crate::array::SEALED_ARRAY_TAG {
@@ -417,6 +446,115 @@ unsafe fn transfer_payload(tag: u8, payload: u64) -> u64 {
         }
         _ => payload,
     }
+}
+
+const CYCLE_FAIL_MSG: &str = "a value that contains itself cannot be copied";
+/// The [`crate::deep::open`] key of a copy.
+const COPY: usize = 4;
+
+thread_local! {
+    /// Set while the copy under way is a `deepClone`, which stays on this thread: strings are
+    /// retained and nothing frozen is shared.
+    static CLONING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+fn cloning() -> bool {
+    CLONING.get()
+}
+
+/// Copy the container at `src`, at any depth. One met again inside itself fails the copy.
+unsafe fn once_on_path<T>(src: usize, copy: impl FnOnce() -> *mut T) -> *mut T {
+    crate::deep::walk(|| match crate::deep::open(src, COPY) {
+        Some(_open) => copy(),
+        None => {
+            xfer_fail(CYCLE_FAIL_MSG);
+            std::ptr::null_mut()
+        }
+    })
+}
+
+/// `deepClone(v)`: a copy of `v` sharing nothing that can change.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_deep_clone(p: *const u8) -> *mut u8 {
+    CLONING.set(true);
+    let copy = transfer_clone_checked(p);
+    CLONING.set(false);
+    match copy {
+        Ok(copy) => copy,
+        Err(msg) => crate::fault::runtime_fault(&format!("Runtime error: {msg}")),
+    }
+}
+
+/// `shallowClone(v)` of a value whose kind is known only here: a new list, map or record holding the
+/// same values, and `v` itself when it is none of these.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_shallow_clone(p: *const u8) -> *mut u8 {
+    use crate::tagged::{TAG_MAP, TAG_RECORD, TAG_SUMNODE};
+    if p.is_null() || crate::tagged::is_cached_box_pub(p) {
+        return p as *mut u8;
+    }
+    let v = &*(p as *const TaggedVal);
+    let payload = match v.tag {
+        TAG_ARRAY if v.payload != 0 => {
+            let src = v.payload as *const LinArray;
+            let dst = crate::array::lin_list_copy(src, 0, (*src).len as i64, 0xFF);
+            if (*src)._pad3[2] & crate::array::FIXED_LENGTH != 0 {
+                crate::array::fix_length(dst);
+            }
+            dst as u64
+        }
+        TAG_MAP if v.payload != 0 => {
+            let src = v.payload as *const crate::map::LinMap;
+            let dst = crate::map::lin_map_alloc(
+                (*src).len,
+                (*src).key_kind | if (*src).key_unsigned() { crate::map::KEY_FLAG_UNSIGNED } else { 0 },
+            );
+            crate::map::lin_map_merge(dst, src);
+            crate::shape::copy_map_shape(dst, src);
+            dst as u64
+        }
+        TAG_RECORD if v.payload != 0 => shallow_sealed(v.payload as *const u8) as u64,
+        TAG_SUMNODE if v.payload != 0 => {
+            let map = crate::sumnode::lin_sumnode_materialize(v.payload as *mut u8);
+            return crate::tagged::alloc_tagged(TAG_MAP, map as u64);
+        }
+        _ => {
+            crate::tagged::retain_tagged_payload_pub(v);
+            v.payload
+        }
+    };
+    crate::tagged::alloc_tagged(v.tag, payload)
+}
+
+unsafe fn shallow_sealed(src: *const u8) -> *mut u8 {
+    use crate::sealed::{PtrKind, Slot};
+    use crate::tagged::{retain_tagged_payload_pub, TAG_MAP, TAG_RECORD, TAG_SUMNODE};
+    let size = crate::sealed::header_size(src);
+    let desc = *((src.add(8)) as *const *const u8);
+    let named_desc = *((src.add(16)) as *const *const u8);
+    let fresh = crate::sealed::lin_sealed_alloc(size, desc, named_desc);
+    if size > crate::sealed::SEALED_HEADER {
+        std::ptr::copy_nonoverlapping(
+            src.add(crate::sealed::SEALED_HEADER),
+            fresh.add(crate::sealed::SEALED_HEADER),
+            size - crate::sealed::SEALED_HEADER,
+        );
+    }
+    crate::sealed::for_each_slot(fresh, desc, 0, |slot| match slot {
+        Slot::Tagged(tv) => retain_tagged_payload_pub(&*tv),
+        Slot::Ptr(kind, p) => {
+            let tag = match kind {
+                PtrKind::Str => TAG_STR,
+                PtrKind::Array => TAG_ARRAY,
+                PtrKind::Sealed => TAG_RECORD,
+                PtrKind::Map => TAG_MAP,
+                PtrKind::SumNode => TAG_SUMNODE,
+            };
+            retain_tagged_payload_pub(&TaggedVal { tag, _pad: [0; 7], payload: *p as u64 });
+        }
+    });
+    fresh
 }
 
 const STREAM_FAIL_MSG: &str = "this Stream cannot cross a thread boundary; only file/network/process/stdin streams (and simple closure-free adapters over them) can";

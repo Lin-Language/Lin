@@ -504,6 +504,22 @@ impl Checker {
     /// The export name the identifier `local` was imported from `std/async` under (`go` for
     /// `import { async as go }` resolves to `async`), or `local` itself when it is not that import
     /// (including a local that shadows one).
+    /// The function, iterator, stream, promise or archive entry that a value of type `ty` holds.
+    fn uncopyable_part(&self, ty: &Type, seen: &mut std::collections::HashSet<String>) -> Option<Type> {
+        match ty {
+            Type::Function { .. } | Type::Iterator(_) | Type::Stream(_) | Type::Promise(_) => Some(ty.clone()),
+            Type::Opaque(n, _) if n == "TarEntry" => Some(ty.clone()),
+            Type::Array(inner) => self.uncopyable_part(inner, seen),
+            Type::Map { value, .. } => self.uncopyable_part(value, seen),
+            Type::FixedArray(parts) | Type::Union(parts) => parts.iter().find_map(|t| self.uncopyable_part(t, seen)),
+            Type::Object { fields, .. } => fields.values().find_map(|t| self.uncopyable_part(t, seen)),
+            Type::Named(n) if seen.insert(n.clone()) => {
+                self.resolve_named_body(ty).and_then(|body| self.uncopyable_part(&body, seen))
+            }
+            _ => None,
+        }
+    }
+
     fn std_async_export<'a>(&'a self, local: &'a str) -> &'a str {
         match self.env.lookup(local).and_then(|i| self.std_async_slots.get(&i.slot)) {
             Some(export) => export,
@@ -2667,6 +2683,18 @@ impl Checker {
                         span,
                         format!("cannot freeze a value of type '{}' — iterators and streams are stateful cursors, not shareable data", arg.ty()),
                     ).with_help("collect it into an array first, then freeze the array".to_string()));
+                }
+            }
+        }
+        let is_deep_clone = matches!(func, Expr::Ident(name, _)
+            if self.import_origins.get(name).is_some_and(|(m, e)| m == "std/object" && e == "deepClone"));
+        if is_deep_clone {
+            for arg in &typed_args {
+                if let Some(held) = self.uncopyable_part(&arg.ty(), &mut Default::default()) {
+                    self.diagnostics.push(Diagnostic::error(
+                        span,
+                        format!("cannot deep clone a value of type '{}' — it holds a '{}', which cannot be copied", arg.ty(), held),
+                    ).with_help("clone the data alone, and put functions and streams in the copy afterwards".to_string()));
                 }
             }
         }

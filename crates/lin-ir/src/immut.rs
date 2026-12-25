@@ -1952,6 +1952,11 @@ fn intrinsic_flow(st: &mut State, intrinsic: &Intrinsic, a: &[TRef], d: &TRef, s
                 st.mv(x, d, true);
             }
         }
+        DeepClone => {
+            if let Some(x) = a.first() {
+                st.def_from(&x.ty, d);
+            }
+        }
         SharedNew => match ret {
             Type::Shared(inner) if !a.is_empty() => st.use_at(&a[0], inner),
             _ => {
