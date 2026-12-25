@@ -322,6 +322,13 @@ pub(crate) fn lower_callback_arg(
     lower_function_expr_with_id(None, Some(forced_ret.clone()), name, params, body, ret_type, captures, thread_bound, builder, ctx)
 }
 
+/// Whether a local function `val` returns its declared type rather than the closure ABI's box. A
+/// capture-free one does, like a top-level function, and so does any that returns a plain scalar:
+/// calls by name read the value directly, and the closure entries box it for indirect callers.
+pub(crate) fn local_keeps_declared_ret(capture_free: bool, params: &[TypedParam], ret_type: &Type) -> bool {
+    (capture_free && params.iter().all(|p| p.default.is_none())) || ret_type.is_numeric() || matches!(ret_type, Type::Bool)
+}
+
 /// Lower a function literal. `forced_fid` reuses a pre-assigned FuncId (for top-level
 /// named functions registered in `global_fn_slots` during the pre-scan, so that
 /// `CallTarget::Direct` references resolve to the actually-emitted function); pass
@@ -340,13 +347,10 @@ pub(crate) fn lower_function_expr_with_id(
 ) -> Temp {
     let self_slot = ctx.pending_self_slot.take();
     let group = ctx.pending_group.take();
-    // A capture-free local function `val` is only called by name (see `local_direct_fns`) or through the closure
-    // wrapper, which boxes a typed return: it keeps its declared return like a top-level function.
     let typed_local_ret = if forced_ret.is_none()
         && forced_fid.is_none()
         && self_slot.is_some()
-        && captures.is_empty()
-        && params.iter().all(|p| p.default.is_none())
+        && local_keeps_declared_ret(captures.is_empty(), params, ret_type)
     {
         Some(ret_type.clone())
     } else {

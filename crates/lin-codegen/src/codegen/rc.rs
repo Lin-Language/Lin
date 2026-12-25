@@ -77,6 +77,7 @@ impl<'ctx> Codegen<'ctx> {
             let lp_ty = self.context.struct_type(&[ptr_ty.into(), self.context.i32_type().into()], false);
             let personality = self.eh_personality();
             let lp = self.builder.build_landing_pad(lp_ty, personality, &[], true, "unwind_lp").unwrap();
+            self.outline_releases = true;
             for item in &pad.items {
                 if let Some(stack) = item.cell {
                     if stack {
@@ -106,11 +107,72 @@ impl<'ctx> Codegen<'ctx> {
             }
             // A tail-call slot the loop owns holds a reference nothing else releases.
             self.emit_tco_release_exit(func, llvm_fn, tco_owns, param_allocs);
+            self.outline_releases = false;
             self.builder.build_resume(lp).unwrap();
         }
         if any {
             llvm_fn.set_personality_function(self.eh_personality());
         }
+    }
+
+    /// Release `val` from a cleanup block with a single call: to the runtime when the release is one
+    /// runtime call, else to a function holding the inline sequence.
+    fn call_pad_release(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, repr: Option<&Repr>) {
+        let key = format!("{:?} {ty:?} {repr:?}", val.get_type());
+        let release = match self.pad_releases.get(&key) {
+            Some(f) => *f,
+            None => {
+                let f = self.build_pad_release(val.get_type(), ty, repr);
+                self.pad_releases.insert(key, f);
+                f
+            }
+        };
+        if let Some(f) = release {
+            self.builder.call(f, &[val.into()], "");
+        }
+    }
+
+    fn build_pad_release(&mut self, val_ty: inkwell::types::BasicTypeEnum<'ctx>, ty: &Type, repr: Option<&Repr>) -> Option<FunctionValue<'ctx>> {
+        let f = self.module.add_function(
+            &format!("__lin_unwind_release_{}", self.pad_releases.len()),
+            self.context.void_type().fn_type(&[val_ty.into()], false),
+            Some(inkwell::module::Linkage::Internal),
+        );
+        let saved_bb = self.builder.get_insert_block().unwrap();
+        let saved_dbg = self.enter_helper_fn_dbg();
+        let entry = self.context.append_basic_block(f, "entry");
+        self.builder.position_at_end(entry);
+        let arg = f.get_nth_param(0).unwrap();
+        self.outline_releases = false;
+        match repr {
+            Some(repr) => self.emit_release_repr(arg, ty, repr),
+            None => self.emit_release(arg, ty),
+        }
+        self.outline_releases = true;
+        self.builder.build_return(None).unwrap();
+        self.builder.position_at_end(saved_bb);
+        self.leave_helper_fn_dbg(saved_dbg);
+
+        let direct = (f.count_basic_blocks() == 1).then(|| Self::sole_call_of_param(entry, arg)).flatten();
+        let nothing = f.count_basic_blocks() == 1 && entry.get_first_instruction() == entry.get_terminator();
+        if direct.is_some() || nothing {
+            unsafe { f.delete() };
+            return direct;
+        }
+        self.mark_user_fn_nounwind(f);
+        self.add_fn_attrs(f, &["noinline", "cold"]);
+        Some(f)
+    }
+
+    /// The callee, when `block` is nothing but `callee(arg)` and a return.
+    fn sole_call_of_param(block: inkwell::basic_block::BasicBlock<'ctx>, arg: BasicValueEnum<'ctx>) -> Option<FunctionValue<'ctx>> {
+        let first = block.get_first_instruction()?;
+        if first.get_next_instruction() != block.get_terminator() {
+            return None;
+        }
+        let call = inkwell::values::CallSiteValue::try_from(first).ok()?;
+        let only_the_param = first.get_num_operands() == 2 && first.get_operand(0).and_then(|o| o.value()) == Some(arg);
+        only_the_param.then(|| call.get_called_fn_value()).flatten()
     }
 
     /// Run `body` with an unwind of its calls that also releases `val` with `release_fn`: a value codegen holds for
@@ -1226,6 +1288,9 @@ impl<'ctx> Codegen<'ctx> {
     /// raw nullable pointer (#575 review). Every other repr defers to the static-type [`emit_release`], whose
     /// boxed releaser for the type is the right one.
     pub(crate) fn emit_release_repr(&mut self, val: BasicValueEnum<'ctx>, ty: &Type, repr: &Repr) {
+        if self.outline_releases {
+            return self.call_pad_release(val, ty, Some(repr));
+        }
         if let (Repr::FlatBox { scalar }, true) = (repr, val.is_struct_value()) {
             self.fb_release(val.into_struct_value(), scalar);
             return;
@@ -1322,6 +1387,9 @@ impl<'ctx> Codegen<'ctx> {
     /// Emit a type-dispatched release call for a heap-allocated value.
     /// No-op for scalars (non-pointer LLVM values) and null pointers.
     pub(crate) fn emit_release(&mut self, val: BasicValueEnum<'ctx>, ty: &Type) {
+        if self.outline_releases {
+            return self.call_pad_release(val, ty, None);
+        }
         if !val.is_pointer_value() { return; }
         let ptr = val.into_pointer_value();
         match ty {

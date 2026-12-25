@@ -317,6 +317,13 @@ pub(crate) fn capture_resolvable(cap: &Capture, builder: &FuncBuilder, ctx: &Low
     if cap.is_mutable {
         return false;
     }
+    // The name of the function being lowered, or of a mutually recursive sibling, is not one of its
+    // values: a body spliced into it calls or rebuilds it the way the function itself does.
+    if !builder.slots.contains_key(&slot)
+        && (builder.self_call.as_ref().is_some_and(|sc| sc.slot == slot) || builder.group_calls.contains_key(&slot))
+    {
+        return true;
+    }
     // Immutable capture: the value lives directly in a plain local slot temp. Require it to be present
     // and to share the capture's representation.
     if let Some(&t) = builder.slots.get(&slot) {
