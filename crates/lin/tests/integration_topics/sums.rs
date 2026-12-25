@@ -14509,3 +14509,68 @@ bodies.for(b =>
     ];
     assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), want);
 }
+
+/// #1310: a map of a tagged union written through `AnyVal`, whole or one entry at a time, takes only
+/// members of the union.
+#[test]
+fn test_a_map_of_a_tagged_union_written_through_anyval_takes_only_its_members() {
+    let program = |ty: &str, store: &str, initial: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+type A = {{ "k": "a", "v": Int32 }}
+type B = {{ "k": "b" }}
+type E = A | B
+type R = {ty}
+val w = (x: AnyVal): Null =>
+  {store}
+  return null
+val r: R = {initial}
+w(r)
+print(r)
+"#
+        )
+    };
+    let bad = r#"{ "k": "a", "v": "text" }"#;
+    let routes = [
+        (r#"{ "e": { String: E } }"#, format!(r#"x["e"] = {{ "q": {bad} }}"#), r#"{ "e": {} }"#),
+        (r#"{ "e": { String: E } | Null }"#, format!(r#"x["e"] = {{ "q": {bad} }}"#), r#"{ "e": null }"#),
+        (r#"{ "e": { String: { String: E } } }"#, format!(r#"x["e"] = {{ "z": {{ "q": {bad} }} }}"#), r#"{ "e": {} }"#),
+        (r#"{ String: E }"#, format!(r#"x["q"] = {bad}"#), "{}"),
+        (r#"{ String: { String: E } }"#, format!(r#"x["e"] = {{ "q": {bad} }}"#), "{}"),
+        (r#"{ String: E }[]"#, format!(r#"if x is AnyVal then x[0] = {{ "q": {bad} }}"#), "[{}]"),
+    ];
+    for (ty, store, initial) in &routes {
+        let out = run_expect_err(&program(ty, store, initial));
+        assert!(out.contains("matched none of the expected variants"), "{ty}: {out}");
+    }
+}
+
+#[test]
+fn test_a_map_of_a_tagged_union_written_through_anyval_keeps_its_members() {
+    let source = r#"
+import { print } from "std/io"
+type A = { "k": "a", "v": Float64 }
+type B = { "k": "b", "l": Int32[] }
+type E = A | B
+type R = { "e": { String: E } }
+val w = (x: AnyVal, y: AnyVal): Null =>
+  x["e"] = y
+  return null
+val r: R = { "e": {} }
+w(r, { "q": { "k": "a", "v": 2 }, "s": { "k": "b", "l": [1] } })
+val q = r["e"]["q"]
+if q != null then
+  match q
+    is A => print(q["v"] + 1.5)
+    is B => print("B")
+val o: R = { "e": { "z": { "k": "b", "l": [2] } } }
+w(r, o["e"])
+val z = r["e"]["z"]
+if z != null then
+  match z
+    is A => print("A")
+    is B => print(z["l"])
+"#;
+    assert_eq!(run_rc_exact(source), vec!["3.5", "[2]"]);
+}
