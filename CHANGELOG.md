@@ -1,6 +1,565 @@
 # Changelog
 
 All notable changes to Lin are documented here.
+## [2.1.1](https://github.com/Lin-Language/Lin/compare/v2.1.0...v2.1.1) - 2026-12-25
+
+### Bug Fixes
+
+- Narrow by every test of a condition chain, and check an error literal in an if branch
+- Keep the literal type of a result literal against a concrete member of a generic union
+- Decide from the literal as written which member it is checked against
+- **runtime**: Limit each line in linesMax, not the bytes read ahead
+- **runtime**: Keep the linesMax error message
+- Say that an iterator is not an array, and document range's types
+- Give the column sort's push import its alias field
+- Keep the walk for a tested field that a walk would still shape or mark
+- Keep fault positions when a pass inserts or removes instructions
+- **runtime**: Render a sink item outside the lock that exit takes
+- Keep parsed JSON keys in document order
+- Leave the order writeJson uses unchanged
+- A field a member does not declare says nothing about whether a literal is written for it
+- Emit the same code for the same source on every build
+- Hold the imported modules of the column sort in an ordered map
+- A default argument can hold a list too
+- Fetch returns the whole body and the headers, and keeps connections open
+- Build against the current liveness sets
+- Keep a reducer passed by name in its own function under coverage and debug
+- Is Error is false of a value whose message is not a String
+- A record function used before its declaration takes records in its own layout
+- Declare lin_encoding_hex C-unwind
+- Keep the clone of a cell read used after the cell is freed
+- Free an inlined body's var cell once
+- Give every file written beside -o a name no other build uses
+- Reject a twice-freed cell and a read of a freed cell's box in the exact verifier
+- Report a truncated DEFLATE stream from inflate
+- **runtime**: ReadKey returns Null instead of blocking when stdin has nothing to read
+- Read a JSON number as the double nearest to its text
+- Check a lambda against the function type declared for it
+- Check the lambdas declared inside a callback
+- **codegen**: Retain what an iterator buffer is given
+- An unread identity conversion is not a use-after-release in the exact verifier
+- **runtime**: Tell a boxed list from a list by its whole first word
+- **runtime**: Do not read a string or template map as a box by its reference count
+- **runtime**: Tell an empty map with any capacity and key kind from a box
+- **stdlib**: ParseQuery keeps characters that are not percent-encoded
+- **codegen**: Declare no memory effect on the map stores
+- **codegen**: Leave a list to the record conversion
+- Do not view a field of a record converted in one arm past the join
+- Treat a join as boxed when any arm boxes its field read
+- **parse**: Say that `?.` and `?[` are not needed
+- Make serve robust against slow and broken clients
+
+### Documentation
+
+- Regenerate the tryMap reference
+- Record that sharing types in the checker is not worth it
+- Record what reading a record's lists before a loop gains
+- Typed maps list their keys in insertion order, not hash order
+- Record that proving while-loop list bounds gained no run time
+- Record why integer and Boolean sum variants do not share constant nodes
+- Record the allocation and ASCII test gains and the ideas measured on interp and optres
+- Record the union field load
+- Input and output against Rust, and the buffered stream sinks
+- A killed program can lose the last lines of a stream sink
+- Record the spread literal capacity
+- Record borrowing across pure calls
+- What is left between closures, records and Rust
+- Put the field reader's comment back on it
+- Record the bytes each kept object takes
+- Note frozen for large read-only thunk inputs
+- Record the threaded emission and literal val measurements and re-measure against Rust
+- Map walk rule
+- Small map layout measurements
+- Record that releasing a tagged list's records in place is not worth a helper
+- Element swap; update the particles IR snapshot
+- Everyday programs, Lin and Go
+- Cleanup-block releases and what else was measured in LLVM's passes
+- Build time of the cleanup-block change
+- The set 6 programs against Go, and what was tried after it
+- **perf**: Record where Go is still ahead on three programs
+- Direct calls of capturing local functions, measured and not built
+- JSON against Go and Node, and what the three changes save
+- Size of a binary linked with lld
+- Size of a binary linked with lld, stripped and not
+- **perf**: Record the standard library survey and keep its scripts
+- Regenerate the std/math page
+- Record the comparison of everyday programs against Go
+- How literal stdlib callbacks are compiled today
+- Record where the journey planners spend their time
+- Record set on a String list after the inline tagged store
+- The standard library's other modules against Go
+- Regenerate the std/encoding reference page
+- Benchmark results of 25 December
+
+### Other
+
+- Merge commit '99b528398' into fix/literal-in-callback-branch
+- Merge test/capped-leak-tests into batch/29
+- Merge commit '495ac5c1282ce48a034dc5733f478570b4d5a563' into test/faster-slow-tests
+- Merge test/faster-slow-tests into batch/29
+- Merge perf/type-copies into batch/29
+- Merge perf/dense-liveness into batch/29
+- Merge perf/json-escape into batch/29
+- Merge fix/lines-max into batch/29
+- Merge fix/range-array-message into batch/29
+- Merge perf/fill-scatter into batch/29
+- Merge perf/datetime-iso into batch/29
+- Merge perf/string-reads-find into batch/29
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/strings.rs
+- Merge perf/slice-view-user-fn into batch/29
+- Merge perf/build-cache into batch/29
+- Merge perf/append-inline into batch/29
+
+# Conflicts:
+#	benchmarks/ir-snapshots/micro_string_append.txt
+#	crates/lin/tests/integration_topics/strings.rs
+- Merge commit '2e1c12cee' into perf/alias-rows
+- Merge 8fa4b9fed into batch/29
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/strings.rs
+- Merge docs/map-insertion-order into batch/29
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/maps.rs
+- Merge a3c045d5f into batch/29
+
+# Conflicts:
+#	docs/PERFORMANCE.md
+- Merge docs/loop-bounds-negative into batch/29
+- Merge refactor/use-contains into batch/29
+- Merge perf/string-reads into batch/29
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/decode.rs
+#	docs/PERFORMANCE.md
+- Merge perf/sortby-columns into batch/29
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__analytics__analytics.txt
+#	benchmarks/ir-snapshots/micro_generic_combinators.txt
+#	benchmarks/ir-snapshots/micro_map_entries.txt
+#	benchmarks/ir-snapshots/micro_sealed_array_passthrough.txt
+#	benchmarks/ir-snapshots/micro_sortby_minby.txt
+- Merge perf/sort-records into batch/29
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/arrays.rs
+#	crates/lin/tests/integration_topics/rc_leaks.rs
+- Merge perf/string-loop into batch/29
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__lists__lists.txt
+#	crates/lin/tests/integration_topics/arrays.rs
+#	crates/lin/tests/integration_topics/rc_leaks.rs
+- Merge perf/closure-call-cold into batch/29
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__closures__closures.txt
+#	benchmarks/ir-snapshots/compare__lists__lists.txt
+#	benchmarks/ir-snapshots/micro_closure_loop.txt
+#	benchmarks/ir-snapshots/micro_closure_record_arg.txt
+#	benchmarks/ir-snapshots/micro_closure_typed.txt
+#	benchmarks/ir-snapshots/micro_sortby_minby.txt
+#	benchmarks/ir-snapshots/micro_sum_field_array.txt
+#	benchmarks/ir-snapshots/record_nullable_fields.txt
+- Merge perf/alias-rows into batch/29
+
+# Conflicts:
+#	docs/PERFORMANCE.md
+- Merge commit '069ed24ad' into perf/interp-optres
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/stdlib.rs
+#	docs/PERFORMANCE.md
+- Merge perf/dps-shell into batch/29
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/stdlib.rs
+#	docs/PERFORMANCE.md
+- Merge perf/int-tostring into batch/29
+
+# Conflicts:
+#	benchmarks/ir-snapshots/array_pipeline.txt
+#	benchmarks/ir-snapshots/async_await.txt
+#	benchmarks/ir-snapshots/closures.txt
+#	benchmarks/ir-snapshots/compare__analytics__analytics.txt
+#	benchmarks/ir-snapshots/compare__async_io__async_io.txt
+#	benchmarks/ir-snapshots/compare__binarytrees__binarytrees.txt
+#	benchmarks/ir-snapshots/compare__bytecode__bytecode.txt
+#	benchmarks/ir-snapshots/compare__closures__closures.txt
+#	benchmarks/ir-snapshots/compare__csvparse__csvparse.txt
+#	benchmarks/ir-snapshots/compare__dijkstra__dijkstra.txt
+#	benchmarks/ir-snapshots/compare__hashjoin__hashjoin.txt
+#	benchmarks/ir-snapshots/compare__interp__interp.txt
+#	benchmarks/ir-snapshots/compare__knucleotide__knucleotide.txt
+#	benchmarks/ir-snapshots/compare__lists__lists.txt
+#	benchmarks/ir-snapshots/compare__nbody__nbody.txt
+#	benchmarks/ir-snapshots/compare__optres__optres.txt
+#	benchmarks/ir-snapshots/compare__parallel__parallel.txt
+#	benchmarks/ir-snapshots/compare__particles__particles.txt
+#	benchmarks/ir-snapshots/compare__pipeline__pipeline.txt
+#	benchmarks/ir-snapshots/compare__records__records.txt
+#	benchmarks/ir-snapshots/compare__recursion__recursion.txt
+#	benchmarks/ir-snapshots/compare__revcomp__revcomp.txt
+#	benchmarks/ir-snapshots/map_flat_scalar.txt
+#	benchmarks/ir-snapshots/map_index_signature.txt
+#	benchmarks/ir-snapshots/micro_anon_layout_spec.txt
+#	benchmarks/ir-snapshots/micro_array_push_index.txt
+#	benchmarks/ir-snapshots/micro_closure_loop.txt
+#	benchmarks/ir-snapshots/micro_closure_record_arg.txt
+#	benchmarks/ir-snapshots/micro_closure_record_ret.txt
+#	benchmarks/ir-snapshots/micro_closure_typed.txt
+#	benchmarks/ir-snapshots/micro_const_table.txt
+#	benchmarks/ir-snapshots/micro_copy_elem_read.txt
+#	benchmarks/ir-snapshots/micro_copy_return.txt
+#	benchmarks/ir-snapshots/micro_copy_width.txt
+#	benchmarks/ir-snapshots/micro_fromjson_map.txt
+#	benchmarks/ir-snapshots/micro_generic_combinators.txt
+#	benchmarks/ir-snapshots/micro_map_entries.txt
+#	benchmarks/ir-snapshots/micro_map_record_update.txt
+#	benchmarks/ir-snapshots/micro_map_rmw.txt
+#	benchmarks/ir-snapshots/micro_map_rmw_int.txt
+#	benchmarks/ir-snapshots/micro_map_rmw_local.txt
+#	benchmarks/ir-snapshots/micro_match_nullable.txt
+#	benchmarks/ir-snapshots/micro_number_list_combinators.txt
+#	benchmarks/ir-snapshots/micro_push_record.txt
+#	benchmarks/ir-snapshots/micro_push_typed.txt
+#	benchmarks/ir-snapshots/micro_range_combinators.txt
+#	benchmarks/ir-snapshots/micro_record_array_alloc.txt
+#	benchmarks/ir-snapshots/micro_record_eq.txt
+#	benchmarks/ir-snapshots/micro_scalar_map.txt
+#	benchmarks/ir-snapshots/micro_sealed_array_passthrough.txt
+#	benchmarks/ir-snapshots/micro_sort_strings.txt
+#	benchmarks/ir-snapshots/micro_sortby_minby.txt
+#	benchmarks/ir-snapshots/micro_stdlib_ffi_records.txt
+#	benchmarks/ir-snapshots/micro_stdlib_ffi_returns.txt
+#	benchmarks/ir-snapshots/micro_stdlib_ffi_url.txt
+#	benchmarks/ir-snapshots/micro_string_append.txt
+#	benchmarks/ir-snapshots/micro_string_index.txt
+#	benchmarks/ir-snapshots/micro_string_interp.txt
+#	benchmarks/ir-snapshots/micro_string_literal_eq.txt
+#	benchmarks/ir-snapshots/micro_string_oneshot.txt
+#	benchmarks/ir-snapshots/micro_string_pad.txt
+#	benchmarks/ir-snapshots/micro_sum_field_array.txt
+#	benchmarks/ir-snapshots/micro_sum_named_variant_chain.txt
+#	benchmarks/ir-snapshots/micro_sum_tree_build.txt
+#	benchmarks/ir-snapshots/micro_sum_var_chain.txt
+#	benchmarks/ir-snapshots/micro_tailrec_walk.txt
+#	benchmarks/ir-snapshots/micro_unique_records.txt
+#	benchmarks/ir-snapshots/micro_user_hof.txt
+#	benchmarks/ir-snapshots/micro_user_hof_lambda.txt
+#	benchmarks/ir-snapshots/micro_while_length.txt
+#	benchmarks/ir-snapshots/multifile_hotloop.txt
+#	benchmarks/ir-snapshots/object_access.txt
+#	benchmarks/ir-snapshots/object_equality.txt
+#	benchmarks/ir-snapshots/parallel_speedup.txt
+#	benchmarks/ir-snapshots/record_nullable_fields.txt
+#	benchmarks/ir-snapshots/recursion.txt
+#	benchmarks/ir-snapshots/shared_lock.txt
+#	benchmarks/ir-snapshots/string_build.txt
+#	benchmarks/ir-snapshots/thread_pool.txt
+#	crates/lin/tests/integration_topics/strings.rs
+- Merge perf/union-field-read into batch/29
+
+# Conflicts:
+#	crates/lin-codegen/src/codegen/mod.rs
+#	docs/PERFORMANCE.md
+- Merge commit '069ed24ad4bdbfe84daa73c0328b0db9e3b5b798' into perf/split-try
+- Merge origin/master into perf/split-try
+- Merge perf/split-try into batch/29
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/stdlib.rs
+#	docs/PERFORMANCE.md
+- Merge commit '420f2fe1815e46d3fb78309fdef7cda2c0a8b87e' into fix/fault-spans
+- Merge fix/fault-spans into batch/29
+
+# Conflicts:
+#	crates/lin-ir/src/pipeline.rs
+- Merge commit '0d4aa52182ce8da62fed13288f0ebaa3ebc8fca1' into perf/write-lines
+- Merge perf/write-lines into batch/29
+- Merge commit '4da57eb93' into fix/1377-json-order
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/maps.rs
+- Merge commit '0d4aa52182ce8da62fed13288f0ebaa3ebc8fca1' into fix/1377-json-order
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/maps.rs
+- Merge commit '420f2fe1815e46d3fb78309fdef7cda2c0a8b87e' into fix/1377-json-order
+- Merge fix/1377-json-order into batch/29
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/maps.rs
+- Merge perf/spread-presize into batch/29
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/arrays.rs
+- Merge commit 'a7a6865f91b3b42f43caa97fc2c4bea9ed4aba3d' into fix/literal-in-callback-branch
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/checker.rs
+#	crates/lin/tests/integration_topics/narrowing.rs
+- Merge perf/borrow-across-reads into batch/30
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/rc_leaks.rs
+- Merge perf/ascii-slice-range into batch/30
+
+# Conflicts:
+#	docs/PERFORMANCE.md
+- Merge perf/thread-move into batch/30
+
+# Conflicts:
+#	benchmarks/ir-snapshots/async_await.txt
+#	benchmarks/ir-snapshots/compare__async_io__async_io.txt
+#	benchmarks/ir-snapshots/thread_pool.txt
+- Merge perf/closures-records into batch/30
+
+# Conflicts:
+#	docs/PERFORMANCE.md
+- Merge perf/everyday-3 into batch/30
+- Merge perf/regain-retains into batch/30
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/rc_leaks.rs
+- Merge batch/29 into batch/30
+- Merge fix/deterministic-output into batch/30
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/misc.rs
+- Merge perf/json-direct into batch/30
+- Merge perf/thread-move-sends into batch/30
+- Merge master into batch/30
+- Merge perf/pad-fill into batch/31
+- Merge perf/static-literal-lists into batch/31
+- Merge perf/private-list-view into batch/31
+- Merge master into batch/31
+- Merge fix/fetch-pool into batch/31
+- Merge commit 'a7fdd6832' into perf/record-reuse-2
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/rc_leaks.rs
+- Merge batch/28 into perf/record-reuse
+- Merge perf/record-reuse-2 into batch/31
+- Merge fix/1385-is-field-types into batch/31
+- Merge commit '9389b9b9b' into perf/table-compile-time
+- Merge perf/table-compile-time into batch/31
+- Merge fix/forward-named-record-fn into batch/31
+- Merge perf/everyday-4 into batch/32
+- Merge perf/map-omit-in-place into batch/32
+- Merge perf/table-compile-time into batch/32
+- Merge perf/type-clones into batch/32
+- Merge batch/31 into batch/32
+- Merge perf/parallel (part 1) into batch/32
+- Merge commit '03b9f6660a1e746018f16811d0783d6f14c78a54' into perf/list-reuse
+- Merge perf/list-reuse into batch/32
+- Merge master into batch/32
+- Merge docs into batch/33
+- Merge perf/type-arc into batch/33
+- Merge perf/map-walk-2 into batch/33
+- Merge master into batch/33
+- Merge perf/parallel (wake-ups) into batch/33
+- Merge perf/everyday-5 into batch/33
+- Merge perf/build-time into batch/33
+- Merge batch 33
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__lists__lists.txt
+- Merge perf/anyval-reads into batch/34
+- Merge fix/output-temp-names into batch/34
+- Merge perf/everyday-5 into batch/34
+- Merge 2e8d5bf95e611c72b4c9f9500bb0bb2ff9eec054 into batch/34
+- Merge c6ac3979f21387f6d0f128a1c2f4f3b73afca46a into batch/34
+- Merge 1e8a11a29f089211116a22e0ca56ec34f30e47ac into batch/34
+- Merge commit '5f20381d8d422f96c2b175714a74e1d56b9bc9c1' into perf/map-remove
+- Merge perf/map-remove into batch/35
+- Merge d2a4bb69decd1c1745a92204ecc4bcb8e7778eb9 into batch/35
+- Merge perf/string-field-read into batch/35
+- Merge perf/io-6 into batch/35
+- Merge a079be1178f9dbd3198505ee8177d22edf9f6f2a into batch/35
+- Merge fa089329f415c6d9dc8e381e6f689879b025f591 into batch/35
+- Merge perf/local-closure-ret into batch/35
+- Merge batch/35 into perf/layout-effects
+- Merge perf/layout-effects into batch/35
+- Merge fc6ba4580f682c17adf9a4cef3901e4401a11831 into batch/36
+- Merge perf/plan-once into batch/36
+- Merge fix/readkey-poll into batch/36
+- Merge perf/io-7 into batch/36
+- Merge perf/local-recursive-ret into batch/36
+- Merge docs/go-gap into batch/36
+- Merge ef32b4ca31295a16d3cc4e92b07f824ecd6b0a0e into batch/36
+- Merge fix/json-float-roundtrip into batch/36
+- Merge 958c40731 into batch/37
+- Merge fix/lambda-return-type into batch/37
+- Merge perf/json-1 into batch/37
+- Merge commit 'f9f57cfe87531a9e259af0e720b6e0c8a8dfa6df' into perf/lld-cc-link
+- Merge perf/lld-cc-link into batch/37
+- Merge fix/iter-value-uaf into batch/37
+- Merge 50886ce4251b99d1129b1b6e85b6168d58219206 into batch/38
+- Merge perf/stdlib-merge-math into batch/38
+- Merge commit 'f9f57cfe87531a9e259af0e720b6e0c8a8dfa6df' into perf/splice-debug
+- Merge perf/splice-debug into batch/38
+- Merge perf/stdlib-length-is into batch/38
+- Merge perf/keep-retain into batch/38
+- Merge master into batch/38
+- Merge perf/index-sext into batch/38
+- Merge perf/stdlib-iter-fusion into batch/38
+- Merge perf/store-borrow into batch/38
+- Merge d2068cbca64d17fbc51b4a1d254aa6fde501e693 into batch/38
+- Merge e8dd09b76185da31425e7071c034bc7a361bff53 into batch/38
+- Merge fix/byte-list-read into batch/39
+- Merge perf/index-sext into batch/39
+- Survey the rest of the standard library's pure functions
+- Merge perf/stdlib-native into batch/39
+- Merge 8a43f0c5d83898af2f1074b27572c5e11a049239 into batch/39
+- Merge perf/boxed-union-reads into batch/39
+- Merge fix/view-past-join-1410 into batch/39
+- Merge 0bc36f299fa3f35c87ac47a4ae4ec0be5f300932 into batch/40
+- Merge b7639c45b909b3e4a3d3c5744dcae57fb027159c into batch/40
+- Merge perf/unchanged-strings into batch/40
+- Merge master into batch/40
+
+### Performance
+
+- Check a large type without copying it to inspect it
+- **ir**: Keep liveness as bit sets and compute it only when a pair needs judging
+- **runtime**: Write record keys without a scan and look for escapes a block at a time
+- Vectorise loops over the elements of number lists
+- Format, parse and compare ISO dates and times with fewer instructions
+- **ir**: Test a string once for a searching range loop that reads it by index
+- View a slice given to a function that only reads it
+- Reuse the binary when nothing it was built from has changed
+- Append integer and boolean parts in generated code
+- **ir**: Call a val that only names a function as that function
+- **runtime**: Share short split and CSV fields, and write each CSV row at its size
+- Record the wall times of the CSV record changes
+- **ir**: Parse a request body straight into the type it is decoded to
+- Keep a list sort key as columns
+- Sort a list key's columns beside a number from the first
+- Classify _sortByColumns and renumber the IR snapshots
+- A record sort borrows the records of its snapshot
+- Some and every branch out of their loop on the predicate
+- Keep the boxed path of a closure call out of line
+- Outline the boxed path in async programs that emit no unwind cleanup, with a test
+- **runtime**: Find CSV fields sixteen bytes at a time, and end CRLF rows in the same loop
+- **runtime**: Compare and intern short CSV fields as one word
+- **runtime**: Stop interning a CSV column whose values do not come back
+- Return runtime scalar unions in registers, and parse before trimming
+- **runtime**: Slice a known-ASCII string for parsing without walking to the bounds
+- Parse a substring in place for tryParse too
+- **runtime**: Take a new heap object straight from mimalloc's small-block path
+- Test a string's ASCII flag with one byte load
+- Leave the header of a returned record shell alone
+- Format an integer converted on its own directly
+- Tell a union's members apart by their fields instead of walking the value for is
+- Leave out of a member test what the union already guarantees
+- Word no refusal and remember no record of scalars when a walk only answers is
+- Walk nothing for a field whose type holds only scalars
+- Tell a record by its layout in a field test instead of looking each field up
+- Load a field every union member declares alike from its slot
+- Read the fields of a split in place when its list is only indexed
+- Try-parse a field of a split where it is
+- Keep the list of a split read in a loop or searched too often
+- **runtime**: Write a stream line and its newline in one call
+- **runtime**: Buffer a stream file sink that only reads files and memory
+- **runtime**: Write file content without copying it or re-checking ASCII text
+- Allocate a spread list literal at its full length
+- Borrow a list element across calls that write nothing
+- Cut a known-ASCII string at its indices without a call
+- Hand an awaited result over instead of copying it when nothing else holds it
+- Keep the caller's signature when an await takes its result
+- Store records into lists inline and keep compiled templates
+- Bank the inline record release in the particles snapshot
+- **ir**: An element narrowed to a record is read without a box
+- Write integral floats through the integer formatter
+- Move data to a thread when the sender does not use it again
+- Fill a one-byte pad in one go in padStart and padEnd
+- Make list literals of lists and strings static when nothing can write them
+- Read a part of a list nothing else holds where it is
+- Write a spread of a dying record into it
+- Write fields read from a list element into it, and fix tagged fields written in place
+- Build new field values aside before writing a record in place
+- **ir**: A reducer passed by name that rebuilds its record is inlined into the loop
+- Decode a parsed value from its text when it is only tested before the decode
+- Compile large data tables in linear time
+- Search ASCII text with an ASCII form of the pattern, encode hex and ASCII code points in the runtime
+- Build the template context directly from the Lin value
+- Omit removes the keys from a map that dies at the call
+- Keys(m)[i] reads the key from the map without listing the keys
+- Build long list literals a part at a time
+- Compiler analyses borrow expression types and judge only the functions that are asked about
+- The length of a map's keys, values or entries is read from the map
+- An AnyVal read that is only tested, compared or converted makes no box
+- Send records to other threads as records
+- Write in front of a dying list instead of copying it
+- The copies of an object type share its fields
+- Wake a pool worker only when one is needed
+- Watch a worker's mailbox briefly before parking
+- **codegen**: Convert a boxed record in one function per layout
+- **codegen**: Keep every conversion function out of line
+- Take findMap, tryMap and findLast into the caller when the lambda is written out
+- Do not stamp a list spread into a list of the same element type
+- Read a reversed list backwards in a walk that may stop early
+- Bank the IR snapshot for the inlined findMap
+- A record read out of a list takes no reference while it is only read
+- Read a reversed record or string list backwards in find, some, every and findIndex
+- Walk a map while filling another one made in the function
+- **runtime**: A new entry holding a counted value takes the map_store fast path
+- **runtime**: Find a removed map key by blocks, and build no list for omit of one key
+- Compare a string field of records without boxing it
+- Compress with zlib-rs at level 7
+- Hold the records of a template context without a tree each
+- Exchange two list elements in place
+- A capturing local function returns its scalar unboxed
+- Pop of a number list is inline
+- **codegen**: Lay a record out once when spelling its layout and descriptor keys
+- **lower**: Analyse the effects of a program's imports once, not for every module lowered
+- **codegen**: Release in unwind cleanup blocks with one call
+- **rc**: Work out each conversion of a function once
+- Split and search backwards without building a two-way searcher per call
+- Hash a short string when its ASCII state is first needed
+- Keep the longer-delimiter split out of the one-byte loop
+- Recursive local functions with captures return scalars unboxed
+- Inline callbacks that name their enclosing local function
+- Typed JSON decode takes an exactly matching scalar as it is
+- A parsed object of the same shape as a recent one is built without the lock
+- WriteJson writes its text itself
+- **build**: Link with lld when the system C compiler does the linking
+- Splice local helpers that are only ever called
+- **stdlib**: Extend the first map of a merge in place
+- **math**: Emit min, max, round and trunc as LLVM operations
+- **runtime**: Format toFixed exactly in integer arithmetic
+- Keep a helper as its own function under --debug and coverage
+- **stdlib**: Read the count of a known list, String or map in length and isEmpty
+- **codegen**: Answer a type test on a record from its layout
+- Borrow a list element that is kept on only some paths
+- Count only calls known to keep a list's elements
+- Test a reloaded length against the sign-extended index
+- **ir**: Walk the list itself when iterOf is consumed where it is made
+- Drop the retain around a store into a list or record held by a captured var
+- Release an immortal closure without a call
+- **stdlib**: Count the indentation in stripIndent without a trimmed copy
+- **stdlib**: Format and parse date-times with fewer intermediate strings
+- Store into a tagged list inline
+- Validate fromUtf8's bytes where they are
+- **runtime**: Build path parts from the bytes of the path
+- **runtime**: Read a flat UInt8[] in place
+- **stdlib**: Base64, hex and percent coding in the runtime
+- **stdlib**: Shuffle and sample draw from a scalar state
+- **ir**: Box nothing for a match whose value is discarded
+- Read a boxed union's field and tag where they are
+- Read a union field through a nullable record as a view
+- Store a flag into a map of flags without boxing it
+- **runtime**: Give back the source string when a transform leaves it unchanged
+- **runtime**: MatchPath allocates on a match only
+
+### Refactor
+
+- Use contains for a flag test in the vulkan example
 ## [2.1.0](https://github.com/Lin-Language/Lin/compare/v2.0.3...v2.1.0) - 2026-12-24
 
 2.1.0 is mostly about correctness and speed. Many cases where a write was silently lost, a value was read as the wrong type, or a program crashed are fixed. Some programs that 2.0.3 accepted are now refused, or stop with an error: see "What you may have to change".
