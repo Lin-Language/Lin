@@ -231,6 +231,15 @@ val s = suite("std/encoding", [
     ]
   ),
 
+  test("parseQuery keeps characters that are not percent-encoded", () =>
+    val m = parseQuery("?q=café 🎉&ü=1&e=%C3%A9é")
+    return [
+      expect(m["q"][0]).toBe("café 🎉"),
+      expect(m["ü"][0]).toBe("1"),
+      expect(m["e"][0]).toBe("éé")
+    ]
+  ),
+
   // --- buildQuery -----------------------------------------------------------
   test("buildQuery serializes a multimap (inverse of parseQuery)", () =>
     [
