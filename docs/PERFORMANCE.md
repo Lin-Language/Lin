@@ -441,6 +441,7 @@ dominate the function's exits (a loop or branch body) is never freed by its crea
 | **Two runtime flavours.** In a program that spawns threads, each top-level value's graph is promoted once to *shared* (an atomic count word) and `lin-runtime-shared` is linked; every other program links the plain archive, which has no shared paths | `lin-runtime` feature `shared-rc` | #673 | about 4% on RC-heavy single-threaded code |
 | **Dead boxed-union results.** A statement-position `match`/`if` no longer boxes arm values nobody reads | `lin-ir/src/dead_union_result.rs` | `10307620` | |
 | **Unread results are not built.** A call whose result nothing reads calls a copy of the function without the reads (`lin_array_at`) and boxing that only fed the returned value. Only instructions that cannot fault and change nothing are dropped, and only a copy that saves an allocation is made | `lin-ir/src/unused_result.rs` | | a discarded `pop` of a `String[]`: 52.8M instructions to 26.0M over a bracket-matching loop (the `slice` idiom takes 31.4M) |
+| **`pop` of a number list is inline.** The removal is the length less one, where the list holds its type flat, is not empty and may be shortened; anything else calls the runtime | codegen `pop_scalar_slot` | | the same interpreter: 8.7G instructions to 5.7G |
 | **Read and remove moves the element.** `lin_array_at` followed by the removal of the same position is one `lin_list_take`: the list's reference moves to the result, with no retain and release | `lin-ir/src/list_take.rs` | | a used `pop`, same loop: 53.7M to 41.5M (`at` with `slice`: 48.0M) |
 
 ### 2.3 Allocation and memory layout
@@ -642,7 +643,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **Monomorphisation** of generics (incl. `Number`, ADR-008), and specialisation of imported generics in the importer (§ Cross-module generic specialisation) | `lin-ir/src/monomorphize.rs` | | native code per type |
 | **Typed closure entries.** A closure carries a second entry taking its arguments as a direct call does, matched by a signature id over their representations: scalars, `String`, `Null`, boxed unions, closures, arrays, maps, open objects and packed-record parameters, and any of these (or nothing) as the result. Sum, nullable-record and record results, and sum and nullable-record arguments, stay boxed: the lowering converts them at the call | codegen `call.rs` | #683, #925 | 2 → 0 allocations per call for `(Int64) => Int64` |
 | **Boxed path out of line.** Where a call has a typed entry, the boxed call it falls back to (boxing the arguments, unboxing the result) is a cold function of its own, so it takes no registers from the typed call. Not in programs with unwind cleanup, `--debug` or coverage builds | codegen `call.rs` | | `closures` 8.71 to 7.41 billion instructions, about 1% of time |
-| **Raw closure returns.** Anonymous closures return raw scalars or owned strings instead of a box | `lin-ir/src/unbox_closure_ret.rs` | #733, #825 | |
+| **Raw closure returns.** Anonymous closures return raw scalars or owned strings instead of a box; a local function that captures returns a raw scalar too, where only its closure value reaches it (not one that calls itself or its siblings by name) | `lin-ir/src/unbox_closure_ret.rs` | #733, #825 | a bytecode interpreter whose stack helper is such a function: 12.2G instructions to 8.7G |
 | **Callback devirtualisation.** A named no-capture callback to any generic higher-order function is substituted into a specialisation; non-generic higher-order functions are cloned per known callback; capture-free lambdas passed to repeatedly called callbacks are lifted; specs are shared by lambda identity and capped in size | monomorphizer | `8eba5dc6`, `1adae2e4`, #627 | `find`/`some` 2.5x |
 | **Literal lambdas inline** at combinator call sites, capturing ones included; bare named callbacks are eta-expanded so they take the same path; stored capturing lambdas inline too | lowering `combinator.rs` | `991859b5`, `1a69b175`, `79cb0bbd`, `4a06cab0` | |
 | **Combinator fusion.** `range().map().filter().reduce()` and record-array sources fuse into one counted loop with no intermediates; `flatMap` fuses as a nested loop. Only where step-by-step order cannot be told apart (ADR-051, `lower/effects.rs`): a chain splits between two steps with side effects, a step that reads what another writes, or a last step that may write the list being read | lowering `combinator.rs` | `e4f020e8`, `e3c7cebd`, `a261568b`, `599dfe20` | `array_pipeline` ~10x; `pipeline` 43 ms vs Rust 3.5 s |
@@ -1267,6 +1268,27 @@ reference, so the `Rc` program is the one that does the same work: 2.6 times, no
   keeps it would remove the pair.
 - The rest is each `a[i]` testing the length, the prefetch distance, the list's layout (packed or pointers) and `null`.
   Testing the layout outside the loop would be a larger change.
+
+### Everyday programs, Lin and Go, 2026-12-25
+
+Fourteen small programs doing the same work, Go written as a Go programmer would (`maps.Clone`, `slices.Clone`, `iota` opcodes), no hand tuning. Lin is branch `perf/local-closure-ret` at `00c3007d6` (batch 34, `bebee450a`, with unboxed local closure returns and inline `pop`); Go 1.27.5, default `go build`. AMD Threadripper 9980X (128 threads), Linux 7.0, Debian 12. Wall time of the whole process, median of 7; outputs identical. Go's collector spreads over every processor, so Go is also run with `GOMAXPROCS=4` and the ratio uses the faster of the two. Load was about 30.
+
+| Program | Lin ms | Go ms | Go, 4 procs ms | Lin / best Go | Lin MB | Go MB |
+|---|--:|--:|--:|--:|--:|--:|
+| bytecode interpreter (446 ms before the two changes) | 169 | 77 | 76 | 2.23 | 6 | 3 |
+| task scheduler on a binary heap | 144 | 95 | 88 | 1.63 | 6 | 6 |
+| LRU cache | 229 | 157 | 154 | 1.49 | 6 | 7 |
+| event emitter | 204 | 152 | 151 | 1.35 | 6 | 3 |
+| expression parser and evaluator | 336 | 374 | 353 | 0.95 | 6 | 7 |
+| word wrap and common subsequence | 178 | 401 | 220 | 0.81 | 6 | 6 |
+| deep copy and equality | 166 | 347 | 235 | 0.70 | 6 | 10 |
+| log lines to JSON and back | 108 | 178 | 179 | 0.60 | 38 | 30 |
+| persistent AVL tree | 329 | 578 | 546 | 0.60 | 14 | 12 |
+| Huffman coding | 113 | 218 | 193 | 0.59 | 12 | 7 |
+| heat grid with string keys | 208 | 406 | 356 | 0.58 | 16 | 8 |
+| text search | 222 | 638 | 563 | 0.39 | 10 | 10 |
+| hash join and aggregate | 211 | 688 | 703 | 0.31 | 20 | 21 |
+| sales report | 174 | 1501 | 1476 | 0.12 | 18 | 38 |
 
 ### All seven languages, 2026-12-23
 
