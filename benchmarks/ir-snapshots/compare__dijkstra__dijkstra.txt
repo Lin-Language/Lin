@@ -1,4 +1,5 @@
 __dropA_: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1
+__lin_convert: lin_get_tag=1 lin_map_get_into=2 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_record_read_i64=2 lin_unbox_int32=2 lin_unbox_ptr=1 lin_union_force_to_map=1
 addEdge: lin_array_get=1 lin_array_release=1 lin_obj_alloc=1 lin_panic=1 lin_sealed_drop_at_zero=1 lin_sealed_free=1
 arrayAllocateFilled$Bool: lin_array_alloc_null=1 lin_array_fill=1
 arrayAllocateFilled$Int32: lin_flat_array_alloc_filled_i32=1

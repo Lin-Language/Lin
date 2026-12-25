@@ -1,3 +1,4 @@
 __drop_24_1: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1 lin_string_release=1
+__lin_convert: lin_get_tag=2 lin_map_get_into=6 lin_map_release=2 lin_named_desc_same=2 lin_obj_alloc=4 lin_record_read_f64=2 lin_record_read_i64=2 lin_record_read_ptr_retain=2 lin_unbox_float64=2 lin_unbox_int32=2 lin_unbox_ptr=4 lin_union_force_to_map=2
 main: lin_args_init=1 lin_box_str=1 lin_closure_release=7 lin_int_format=1 lin_string_release=1 lin_tagged_free_box=1
 step: lin_obj_alloc=1
