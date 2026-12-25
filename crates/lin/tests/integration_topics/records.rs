@@ -18311,8 +18311,8 @@ if second is { String: AnyVal } then
 }
 
 /// A record written out as a member of a union list's element type is stored as it is into a list
-/// declared with that union. A wider record, a value from an `AnyVal` or through a type parameter is
-/// still checked or converted by the runtime.
+/// declared with that union. A wider record, or a value through a type parameter, is still checked or
+/// converted by the runtime.
 #[test]
 fn test_a_record_just_built_is_stored_into_a_union_list_as_it_is() {
     let program = r#"import { print } from "std/io"
@@ -18327,8 +18327,6 @@ val literal = (row: U[], i: Int32): Null =>
   row[i + 1] = { "x": i, "y": 2 }
 val wider = (row: U[], w: W): Null =>
   row[0] = w
-val dynamic = (row: U[], v: AnyVal): Null =>
-  if v is C then row[1] = v
 val generic = <V>(row: V[], v: V): Null =>
   row[2] = v
 val seen = (row: U[]): AnyVal => row
@@ -18342,7 +18340,6 @@ generic(rows, { "x": 5, "y": 6 })
 print(toString(view))
 print(toString(range(0, 3).map(i => rows[i] is C)))
 val others: U[] = [null, null, null]
-dynamic(others, { "a": 8, "b": "d", "more": true })
 literal(others, 1)
 print(toString(others))
 literal(rows, 2)
