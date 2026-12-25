@@ -1354,6 +1354,25 @@ impl<'ctx> Codegen<'ctx> {
         Some(self.stack_view_box(tag, payload))
     }
 
+    /// Store a string or list, whose box is only a tag and the pointer, through a stack view. The map
+    /// takes its own reference, so the one handed to the store is dropped here.
+    fn map_store_wrapped(&mut self, f: inkwell::values::FunctionValue<'ctx>, map_ptr: BasicValueEnum<'ctx>, key: BasicValueEnum<'ctx>, value: BasicValueEnum<'ctx>, val_ty: &Type) -> bool {
+        if !value.is_pointer_value() {
+            return false;
+        }
+        let (tag, release) = match val_ty {
+            Type::Str | Type::StrLit(_) => (TAG_STR, self.rt.string_release),
+            Type::Array(_) | Type::FixedArray(_) => (TAG_ARRAY, self.rt.array_release),
+            _ => return false,
+        };
+        let tag = self.context.i8_type().const_int(tag as u64, false);
+        let payload = self.builder.ptr_to_int(value.into_pointer_value(), self.context.i64_type(), "wsv_p");
+        let view = self.stack_view_box(tag, payload);
+        self.map_write(f, &[map_ptr.into(), key.into(), view.into()]);
+        self.builder.call(release, &[value.into()], "");
+        true
+    }
+
     /// Store `value` into a typed index-signature map (`lin_map_set`, ADR-026).
     ///
     /// `elem_ty` is the map's value type `T` (from `Type::Map(T)`); `val_ty` is the source
@@ -1443,6 +1462,9 @@ impl<'ctx> Codegen<'ctx> {
             self.map_write(self.rt.map_set, &[map_ptr.into(), key_ptr.into(), view.into()]);
             return;
         }
+        if self.map_store_wrapped(self.rt.map_set, map_ptr, key_ptr, value, val_ty) {
+            return;
+        }
         let val_is_fresh_box = !Self::is_union_type(val_ty);
         let val_tagged = if val_is_fresh_box {
             self.box_for_slot(value, val_ty, elem_ty)
@@ -1486,6 +1508,9 @@ impl<'ctx> Codegen<'ctx> {
         }
         if let Some(view) = self.record_slot_view(value, val_ty, elem_ty) {
             self.map_write(self.rt.map_set_int, &[map_ptr.into(), int_key.into(), view.into()]);
+            return;
+        }
+        if self.map_store_wrapped(self.rt.map_set_int, map_ptr, int_key, value, val_ty) {
             return;
         }
         // A flat-nullable union (`Int64 | Null` as `{ i1, i64 }`) is not a `TaggedVal*`: materialise a

@@ -13417,3 +13417,41 @@ print(sum)
         assert!(total_many - total_few < 1500, "allocates a box per read: {total_few} then {total_many}");
     }
 }
+
+#[test]
+fn test_string_and_list_stores_into_maps_keep_one_reference() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for }} from "std/iter"
+import {{ length, push }} from "std/array"
+val once = (i: Int32): Int32 =>
+  var s: {{ String: String }} = {{}}
+  var l: {{ Int32: Int32[] }} = {{}}
+  var u: {{ String: String[] | String }} = {{}}
+  val name = "n${{toString(i)}}"
+  val list = [i, i + 1]
+  s[name] = name
+  s["a"] = name
+  s["a"] = s["a"] ?? ""
+  s["a"] = "x${{toString(i)}}"
+  l[1] = list
+  l[2] = list
+  l[1] = [i]
+  list.push(3)
+  u[name] = [name, name]
+  u["a"] = name
+  return (s["a"] ?? "").length() + (s[name] ?? "").length() + (l[2] ?? []).length() + (l[1] ?? []).length() + list.length()
+var t = 0
+range(0, {n}).for(i => t = t + once(i % 10))
+print(toString(t))
+"#
+        )
+    };
+    assert_eq!(run(&prog(10)), ["110"]);
+    if let Some(out) = run_asan_case(&prog(10), true, true) {
+        assert_eq!(out, ["110"]);
+    }
+    assert_no_per_call_leak(prog, "map_wrapped_store");
+}
