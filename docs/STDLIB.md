@@ -3686,6 +3686,20 @@ match mv("tmp/output.json", "output.json")
 
 ---
 
+### glob
+
+```txt
+val glob: (pattern: String) -> String[] | Error
+```
+
+The paths matching a shell pattern (`*`, `?`, `[…]`, and `**` for a folder and all those below it), sorted. No match is an empty array, a folder which cannot be read gives nothing, and only a malformed pattern is an `Error`. Links to folders are followed, but `**` does not go into a folder it is already below, so links which loop do not repeat files.
+
+```txt
+glob("src/**/*.lin")
+```
+
+---
+
 ### readFile
 
 ```txt
