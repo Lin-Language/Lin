@@ -1363,6 +1363,17 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             builder.const_temp(Const::Null)
         }
 
+        TypedExpr::Fault { message, .. } => {
+            let msg = builder.const_temp(Const::Str(message.clone()));
+            let dst = builder.alloc_temp(Type::Null);
+            builder.emit(Instruction::Call { dst, callee: CallTarget::Named("lin_type_fault".to_string()), args: vec![msg], ret_ty: Type::Null });
+            builder.terminate(Terminator::Unreachable);
+            let post = builder.alloc_block("fault_post");
+            builder.diverged_blocks.insert(post);
+            builder.switch_to(post);
+            dst
+        }
+
         TypedExpr::LocalGet { slot, ty, span } => {
             // PATH-1: a packed-array element VIEW slot read as a WHOLE value (not a `p["field"]`
             // const-offset read, which `try_lower_packed_elem_field` already intercepts upstream).

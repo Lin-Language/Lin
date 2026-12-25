@@ -622,7 +622,7 @@ pub(crate) fn elem_used_only_for_scalar_fields(slot: usize, body: &TypedExpr) ->
             TypedExpr::Is { expr, .. } => walk(slot, expr),
             TypedExpr::Return { value, .. } => walk(slot, value),
             TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) | TypedExpr::StringLit(..)
-            | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => true,
+            | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) | TypedExpr::Fault { .. } => true,
         }
     }
     fn stmt_ok(slot: usize, s: &TypedStmt) -> bool {
@@ -5393,7 +5393,7 @@ pub(crate) fn expr_uses_slot(slot: usize, expr: &TypedExpr) -> bool {
                 || params.iter().any(|p| p.default.as_ref().is_some_and(|d| expr_uses_slot(slot, d)))
         }
         TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) | TypedExpr::StringLit(..)
-        | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => false,
+        | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) | TypedExpr::Fault { .. } => false,
     }
 }
 

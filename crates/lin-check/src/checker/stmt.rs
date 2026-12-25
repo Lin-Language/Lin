@@ -466,6 +466,7 @@ impl Checker {
                     _ => None,
                 };
                 self.note_declared_anyval(slot, declared, Some(&typed_value));
+                self.note_write_free(slot, &typed_value);
 
                 Ok(TypedStmt::Val {
                     slot,

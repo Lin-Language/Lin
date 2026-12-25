@@ -209,30 +209,32 @@ impl Checker {
         // Both mirror `infer_if`'s branch narrowing. `x != null && f(x)` and `x == null || f(x)`
         // must both type-check with `x` narrowed to non-Null inside the right operand.
         let typed_right = if matches!(op, BinOp::And | BinOp::Or) {
-            let narrowing = self.null_test_narrowing(left);
-            // Proofs accumulate along a whole `&&`/`||` chain, not only from the test just before.
+            // What holds along the whole `&&`/`||` chain before `right`, not only from the test just before.
             let chain = self.compound_condition_narrowings(left);
             let entering_then = matches!(op, BinOp::And);
-            let effect_free = !may_write(&typed_left);
             let mut kills = std::collections::HashSet::new();
             let before = self.index_narrowings.clone();
+            let mut lost = Vec::new();
             let (r, right_facts) = self.on_path(&before, |this| this.in_branch(&mut kills, |this| {
                 this.env.push_scope();
-                this.apply_null_narrowing(&narrowing, entering_then);
-                for test in &chain {
-                    // An earlier test still holds after the operands that followed it only if they
-                    // could not have changed what it tested.
-                    if effect_free || this.is_immutable_binding(&test.place) {
-                        this.apply_null_narrowing(&Some(test.clone()), entering_then);
-                    } else {
-                        this.apply_proofs(test, entering_then);
-                    }
-                }
+                this.apply_narrowings_list(&chain, entering_then);
+                let held = this.held_facts(&chain, entering_then);
+                let mark = this.env.flow_mark();
+                this.condition_operands += 1;
                 let r = this.infer_expr(right);
+                this.condition_operands -= 1;
+                if let Ok(typed) = &r {
+                    lost = this.facts_lost(held, mark, typed);
+                }
                 this.env.pop_scope();
                 r
             }));
             let r = r?;
+            if lost.is_empty() {
+                self.condition_lost.remove(&span);
+            } else {
+                self.condition_lost.insert(span, lost);
+            }
             self.join_branches(&kills);
             // The right operand may not run.
             self.join_facts(before.clone(), &[before, right_facts]);
@@ -678,11 +680,4 @@ enum OrderKind {
     Num,
     Str,
     Dyn,
-}
-
-/// Whether evaluating `expr` can change a variable or a container: it calls or assigns.
-fn may_write(expr: &TypedExpr) -> bool {
-    let mut found = matches!(expr, TypedExpr::Call { .. } | TypedExpr::LocalSet { .. } | TypedExpr::IndexSet { .. });
-    crate::typed_ir::for_each_child(expr, &mut |child| found = found || may_write(child));
-    found
 }

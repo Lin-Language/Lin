@@ -279,6 +279,7 @@ fn walk_expr(expr: &TypedExpr, s: &mut Stats) {
         | TypedExpr::StringLit(..)
         | TypedExpr::BoolLit(..)
         | TypedExpr::NullLit(..)
+        | TypedExpr::Fault { .. }
         | TypedExpr::LocalGet { .. } => {}
     }
 }

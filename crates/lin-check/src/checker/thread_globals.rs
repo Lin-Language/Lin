@@ -217,6 +217,7 @@ pub fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr))
         | TypedExpr::StringLit(..)
         | TypedExpr::BoolLit(..)
         | TypedExpr::NullLit(_)
+        | TypedExpr::Fault { .. }
         | TypedExpr::LocalGet { .. } => {}
     }
 }

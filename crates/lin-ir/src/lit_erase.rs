@@ -287,7 +287,7 @@ fn expr(e: &mut TypedExpr) {
     }
     match e {
         TypedExpr::IntLit(_, ty, _) | TypedExpr::FloatLit(_, ty, _) | TypedExpr::StringLit(_, ty, _) => set(ty),
-        TypedExpr::BoolLit(..) | TypedExpr::NullLit(_) | TypedExpr::StringInterp { .. } => {}
+        TypedExpr::BoolLit(..) | TypedExpr::NullLit(_) | TypedExpr::Fault { .. } | TypedExpr::StringInterp { .. } => {}
         TypedExpr::LocalGet { ty, .. } | TypedExpr::LocalSet { ty, .. } | TypedExpr::Block { ty, .. } => set(ty),
         TypedExpr::BinaryOp { result_type, .. }
         | TypedExpr::UnaryOp { result_type, .. }
