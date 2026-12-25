@@ -6303,3 +6303,25 @@ print(toString(count))
     expected.extend([bad, bad, bad, "end", "60000"]);
     assert_eq!(out, expected);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_read_text_of_a_stream_which_is_not_utf8_is_an_error() {
+    let (_dir, root) = fs_sandbox();
+    std::fs::write(format!("{root}/bad"), b"ok\nbad\xff\n").unwrap();
+    std::fs::write(format!("{root}/cut"), b"ok\xc3").unwrap();
+    std::fs::write(format!("{root}/good"), "h\u{e9} \u{20ac}").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, readText }} from "std/stream"
+val show = (path: String) =>
+  val text = readStream(path).readText()
+  if text is Error then print(text["message"]) else print(text)
+show("{root}/bad")
+show("{root}/cut")
+show("{root}/good")
+"#
+    ));
+    let bad = "stream did not contain valid UTF-8";
+    assert_eq!(out, vec![bad, bad, "h\u{e9} \u{20ac}"]);
+}

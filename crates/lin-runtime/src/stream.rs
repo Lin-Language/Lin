@@ -861,16 +861,21 @@ const NOT_UTF8: &str = "stream did not contain valid UTF-8";
 /// `readFile` does not replace them.
 unsafe fn line_outcome(bytes: &[u8]) -> TaggedOutcome {
     use crate::tagged::{alloc_tagged, TAG_STR};
-    // As in `string_to_tagged`, the ASCII check is the cheap one for short text.
-    let text = if bytes.is_ascii() {
-        std::str::from_utf8_unchecked(bytes)
+    match utf8_text(bytes) {
+        Some(text) => TaggedOutcome::Item(alloc_tagged(TAG_STR, crate::fs::make_string(text) as u64)),
+        None => TaggedOutcome::Err(NOT_UTF8.to_string()),
+    }
+}
+
+/// `bytes` as text, if they are UTF-8.
+fn utf8_text(bytes: &[u8]) -> Option<&str> {
+    // Both UTF-8 checks walk short text a byte at a time; the ASCII one reads it a word at a time.
+    if bytes.is_ascii() {
+        // SAFETY: ASCII is UTF-8.
+        Some(unsafe { std::str::from_utf8_unchecked(bytes) })
     } else {
-        match std::str::from_utf8(bytes) {
-            Ok(text) => text,
-            Err(_) => return TaggedOutcome::Err(NOT_UTF8.to_string()),
-        }
-    };
-    TaggedOutcome::Item(alloc_tagged(TAG_STR, crate::fs::make_string(text) as u64))
+        std::str::from_utf8(bytes).ok()
+    }
 }
 
 impl StreamSource for LinesSource {
@@ -2037,26 +2042,14 @@ fn fits_in_string(held: usize, more: usize) -> bool {
     held.checked_add(more).and_then(crate::string::string_len).is_some()
 }
 
-/// [`string_to_tagged`], with an `Error` for text too long: replacing bytes which are not UTF-8
-/// lengthens it.
+/// The whole of a stream's bytes as a `String`, or an `Error` if they cannot be one.
 unsafe fn text_to_tagged(bytes: &[u8]) -> *mut u8 {
-    let text = String::from_utf8_lossy(bytes);
-    match fits_in_string(text.len(), 0) {
-        true => string_to_tagged(text.as_bytes()),
-        false => crate::fs::make_error_tagged(TEXT_TOO_LONG),
-    }
-}
-
-/// Box a byte slice as a `String` tagged value (lossy UTF-8). Lines/text are UTF-8 strings.
-unsafe fn string_to_tagged(bytes: &[u8]) -> *mut u8 {
     use crate::tagged::{alloc_tagged, TAG_STR};
-    // Both UTF-8 checks walk short text a byte at a time; the ASCII one reads it a word at a time.
-    let lin = if bytes.is_ascii() {
-        crate::fs::make_string(std::str::from_utf8_unchecked(bytes))
-    } else {
-        crate::fs::make_string(&String::from_utf8_lossy(bytes))
-    };
-    alloc_tagged(TAG_STR, lin as u64)
+    match utf8_text(bytes) {
+        None => crate::fs::make_error_tagged(NOT_UTF8),
+        Some(text) if !fits_in_string(text.len(), 0) => crate::fs::make_error_tagged(TEXT_TOO_LONG),
+        Some(text) => alloc_tagged(TAG_STR, crate::fs::make_string(text) as u64),
+    }
 }
 
 // -------------------------------------------------------------------------

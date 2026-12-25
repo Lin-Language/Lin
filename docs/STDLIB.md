@@ -4614,7 +4614,7 @@ readStream("frames.bin").chunks(188).for(frame => process(frame))
 val readText: (Stream<UInt8[]>) -> String | Error
 ```
 
-Terminal. Drives a byte stream to completion and returns its full contents as one `String`, or an `Error` if a read fails or the text is larger than 4 GB. Synchronous (calling thread).
+Terminal. Drives a byte stream to completion and returns its full contents as one `String`, or an `Error` if a read fails, the bytes are not valid UTF-8 or the text is larger than 4 GB. Synchronous (calling thread).
 
 ---
 
