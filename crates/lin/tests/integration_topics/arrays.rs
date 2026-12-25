@@ -13704,3 +13704,76 @@ print("${toString(picked)}")
     assert_eq!(text[7].matches("\"id\"").count(), 4, "{}", text[7]);
     assert!(build_ir(source).contains("@lin_array_reserve_filtered("), "a filter did not reserve");
 }
+
+/// A counted range is never a list, so `filter` over a long one must not ask for that much memory.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_filter_of_a_long_range_reserves_nothing() {
+    let source = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, filter } from "std/iter"
+
+print(toString(filter(range(0, 1000000000), x => x % 200000000 == 0)))
+"#;
+    assert_eq!(run_with_vmem_cap_kb(source, 2_000_000), ["[0, 200000000, 400000000, 600000000, 800000000]"]);
+    assert!(!build_ir(source).contains("@lin_array_reserve_filtered("), "a filter of a range reserved");
+}
+
+#[test]
+fn test_filter_of_a_large_list_whose_predicate_changes_it() {
+    let grown = run(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, filter, map } from "std/iter"
+import { push, length as size } from "std/array"
+
+val grown = range(0, 300000).map(i => i)
+val kept = filter(grown, x =>
+  if x < 3 then push(grown, x)
+  return x % 100000 == 0)
+print("${toString(size(grown))} ${toString(kept)}")
+"#);
+    assert_eq!(grown, ["300003 [0, 100000, 200000]"]);
+    let shrunk = run_expect_err(r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, filter, map } from "std/iter"
+import { pop } from "std/array"
+
+val shrunk = range(0, 300000).map(i => i)
+print(toString(filter(shrunk, x =>
+  if x == 0 then
+    range(0, 100000).map(i => pop(shrunk))
+  return x % 100000 == 0)))
+"#);
+    assert!(shrunk.contains("array index 200000 out of bounds (len 200000)"), "{shrunk}");
+}
+
+/// The predicate faults late in a large list: the reserved result goes with the frame.
+#[test]
+fn test_filter_of_a_large_list_whose_predicate_faults_in_async() {
+    let program = |len: u32| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, filter, map }} from "std/iter"
+import {{ async, await }} from "std/async"
+
+val numbers = range(0, {len}).map(i => i)
+val none: Int32[] = [0]
+print(toString(await(async(() => filter(numbers, x => x < {len} - 1 || none[x] == 0)))))
+"#
+        )
+    };
+    let out = run(&program(300000));
+    assert!(out[0].contains("out of bounds (len 1)"), "{out:?}");
+    // A small source reserves nothing, so it says what the fault leaves behind without one.
+    if let (Some(large), Some(small)) = (
+        live_allocs_with_leak_runtime(&program(300000), "filter_fault_large"),
+        live_allocs_with_leak_runtime(&program(1000), "filter_fault_small"),
+    ) {
+        assert_eq!(large, small);
+    }
+}

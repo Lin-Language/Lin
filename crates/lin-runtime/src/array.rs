@@ -391,14 +391,18 @@ unsafe fn element_size_align(arr: *const LinArray) -> (usize, usize) {
     }
 }
 
-/// Set the capacity of `arr`, which has no free slots in front, to `cap` slots.
+/// Set the capacity of `arr`, which has no free slots in front, to `cap` slots. Where there is no
+/// memory for that, `arr` is left as it is.
 unsafe fn set_capacity(arr: *mut LinArray, cap: usize) {
     debug_assert_eq!((*arr).front, 0);
     let (size, align) = element_size_align(arr);
     let layout = Layout::from_size_align_unchecked(size * (*arr).cap as usize, align);
-    let data = realloc((*arr).data as *mut u8, layout, size * cap);
+    let Some(bytes) = size.checked_mul(cap).filter(|&bytes| bytes <= isize::MAX as usize) else {
+        return;
+    };
+    let data = realloc((*arr).data as *mut u8, layout, bytes);
     if data.is_null() {
-        std::alloc::handle_alloc_error(layout);
+        return;
     }
     (*arr).data = data as *mut LinArrayElem;
     (*arr).cap = cap as u64;
@@ -4902,6 +4906,25 @@ mod unshare_tests {
             assert_eq!((*(*arr).data).tag, crate::tagged::TAG_ARRAY);
             (*(*out).data).tag = crate::tagged::TAG_ARRAY;
             lin_array_release(out);
+            lin_array_release(arr);
+        }
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::*;
+
+    #[test]
+    fn a_reservation_that_cannot_be_made_is_not_made() {
+        unsafe {
+            let arr = lin_array_alloc(4);
+            for len in [u64::MAX, u64::MAX / 32, 1 << 50] {
+                lin_array_reserve_filtered(arr, len);
+                assert_eq!((*arr).cap, 4);
+            }
+            lin_array_reserve_filtered(arr, 1000);
+            assert_eq!((*arr).cap, 1000);
             lin_array_release(arr);
         }
     }

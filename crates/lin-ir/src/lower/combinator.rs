@@ -4015,17 +4015,23 @@ fn lower_map_step(args: &[TypedExpr], result_type: &Type, builder: &mut FuncBuil
 const FILTER_RESERVE_FROM: i64 = 1 << 18;
 
 /// Before the loop of a `filter` over `len` elements: reserve them all if there are many. The result
-/// is the test `trim_filtered` branches on again.
-fn reserve_filtered(out: Temp, len: Temp, builder: &mut FuncBuilder) -> Temp {
+/// is the test `trim_filtered` branches on again. A counted range takes no memory for its elements,
+/// so its length says nothing of what there is room for, and nothing is reserved.
+fn reserve_filtered(source: LoopSource, out: Temp, len: Temp, builder: &mut FuncBuilder) -> Option<Temp> {
+    if matches!(source, LoopSource::Counter { .. }) {
+        return None;
+    }
     let from = builder.const_temp(Const::Int(FILTER_RESERVE_FROM, Type::Int64));
     let large = builder.alloc_temp(Type::Bool);
     builder.emit(Instruction::Binary { dst: large, op: BinOp::GtEq, lhs: len, rhs: from, operand_ty: Type::Int64, ty: Type::Bool });
     call_when(large, "lin_array_reserve_filtered", vec![out, len], builder);
-    large
+    Some(large)
 }
 
-fn trim_filtered(out: Temp, large: Temp, builder: &mut FuncBuilder) {
-    call_when(large, "lin_array_trim_filtered", vec![out], builder);
+fn trim_filtered(out: Temp, large: Option<Temp>, builder: &mut FuncBuilder) {
+    if let Some(large) = large {
+        call_when(large, "lin_array_trim_filtered", vec![out], builder);
+    }
 }
 
 fn call_when(cond: Temp, runtime_fn: &str, args: Vec<Temp>, builder: &mut FuncBuilder) {
@@ -4141,7 +4147,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
     // native param repr. The keep/skip split + element-box reclaim is byte-for-byte the closure path.
     if let Some((target, native_params)) = bare_fn_call_target(&args[1], builder, ctx) {
         let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
-        let large = reserve_filtered(out, len, builder);
+        let large = reserve_filtered(source, out, len, builder);
         emit_index_loop_with_len(source, &iterable_ty, &elem_ty, len, builder, ctx, |i, elem, b, _| {
             let idx = narrow_loop_index(i, b);
             let keep = call_body_direct(
@@ -4170,7 +4176,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
         let lam_params = lam_params.to_vec();
         let lam_body = lam_body.clone();
         let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
-        let large = reserve_filtered(out, len, builder);
+        let large = reserve_filtered(source, out, len, builder);
         emit_index_loop_with_len(source, &iterable_ty, &elem_ty, len, builder, ctx, |i, elem, b, c| {
             // Optional 0-based SOURCE index (the source position, even though filter's OUTPUT
             // position differs); narrowed Int64→Int32. Ignored by a 1-param predicate.
@@ -4210,7 +4216,7 @@ pub(crate) fn lower_filter(args: &[TypedExpr], result_type: &Type, builder: &mut
 
     let pred = lower_callback_in_safe_ctx(&args[1], builder, ctx);
     let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
-    let large = reserve_filtered(out, len, builder);
+    let large = reserve_filtered(source, out, len, builder);
     emit_index_loop_with_len(source, &iterable_ty, &elem_ty, len, builder, ctx, |i, elem, b, _| {
         let idx = narrow_loop_index(i, b);
         let keep = call_body_closure(pred, &[(elem, elem_ty.clone()), (idx, Type::Int32)], &param_tys, &Type::Bool, b);
