@@ -1,3 +1,4 @@
+__lin_convert: lin_get_tag=4 lin_map_get_into=15 lin_map_release=4 lin_named_desc_same=4 lin_obj_alloc=8 lin_record_read_i64=15 lin_unbox_int64=15 lin_unbox_ptr=4 lin_union_force_to_map=4
 f2: lin_obj_alloc=2
 f3: lin_obj_alloc=2
 f4: lin_obj_alloc=2

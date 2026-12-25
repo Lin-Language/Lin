@@ -348,6 +348,7 @@ pub struct Codegen<'ctx> {
     reading_params: std::collections::HashSet<(String, usize)>,
     /// Set while a record is converted for a parameter that only reads it, which needs no mark.
     converting_for_reader: bool,
+    conversion_helpers: indexmap::IndexMap<(String, bool), FunctionValue<'ctx>>,
     marks_record_copies: bool,
 }
 
@@ -500,6 +501,7 @@ impl<'ctx> Codegen<'ctx> {
             copied_records: Default::default(),
             reading_params: Default::default(),
             converting_for_reader: false,
+            conversion_helpers: Default::default(),
             marks_record_copies: false,
         }
     }
