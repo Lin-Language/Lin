@@ -4569,18 +4569,30 @@ mod unchanged_tests {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod copy_piece_tests {
     use super::copy_piece;
 
+    // The source ends where an unreadable page begins, so a read past it stops the test.
     #[test]
-    fn copies_every_length_exactly() {
-        for len in 0..40usize {
-            let src: Box<[u8]> = (0..len).map(|i| i as u8 + 1).collect();
-            let mut dst = vec![0xEEu8; len + 8];
-            unsafe { copy_piece(src.as_ptr(), dst.as_mut_ptr(), len) };
-            assert_eq!(&dst[..len], &src[..]);
-            assert!(dst[len..].iter().all(|&b| b == 0xEE), "wrote past {len}");
+    fn copies_every_length_without_reading_past_it() {
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let map = libc::mmap(std::ptr::null_mut(), 2 * page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            assert_ne!(map, libc::MAP_FAILED);
+            let end = map.cast::<u8>().add(page);
+            assert_eq!(libc::mprotect(end.cast(), page, libc::PROT_NONE), 0);
+            for len in 0..40usize {
+                let src = end.sub(len);
+                for i in 0..len {
+                    *src.add(i) = i as u8 + 1;
+                }
+                let mut dst = vec![0xEEu8; len + 8];
+                copy_piece(src, dst.as_mut_ptr(), len);
+                assert_eq!(&dst[..len], std::slice::from_raw_parts(src, len));
+                assert!(dst[len..].iter().all(|&b| b == 0xEE), "wrote past {len}");
+            }
+            libc::munmap(map, 2 * page);
         }
     }
 }
