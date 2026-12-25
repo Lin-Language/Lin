@@ -357,6 +357,8 @@ fn run_with_args(source: &str, prog_args: &[&str]) -> String {
     String::from_utf8_lossy(&run_out.stdout).trim().to_string()
 }
 
+#[path = "integration_topics/iterators.rs"]
+mod iterators;
 #[path = "integration_topics/sums.rs"]
 mod sums;
 #[path = "integration_topics/workers.rs"]
