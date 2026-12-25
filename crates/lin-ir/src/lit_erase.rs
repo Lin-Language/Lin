@@ -119,7 +119,7 @@ pub fn erase_type(ty: &Type) -> Type {
         Type::Array(t) => Type::Array(Box::new(erase_type(t))),
         Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(erase_type).collect()),
         Type::Object { fields, sealed, name } => Type::Object {
-            fields: fields.iter().map(|(k, v)| (k.clone(), erase_type(v))).collect(),
+            fields: fields.iter().map(|(k, v)| (k.clone(), erase_type(v).record_unions_by_name())).collect(),
             sealed: *sealed,
             name: name.clone(),
         },
@@ -337,7 +337,7 @@ fn expr(e: &mut TypedExpr) {
 /// before monomorphization and lowering, on the entry module and every import alike, so that both
 /// sides of a cross-module call agree on the representation.
 pub fn erase_int_lit_unions(module: &mut TypedModule) {
-    lin_check::compat::map_record_bounds(erase_type);
+    lin_check::compat::map_record_bounds(|t| erase_type(t).record_unions_by_name());
     for s in module.statements.iter_mut() {
         match s {
             TypedStmt::Val { value, ty, .. } | TypedStmt::Var { value, ty, .. } => {

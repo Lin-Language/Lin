@@ -86,7 +86,7 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         // Unsealed though it could have been packed is a literal written for an `AnyVal`,
                         // which binds no write.
-                        let layout_boxed = !fields.values().all(|f| f.is_sealed_field() && !f.mentions_generic_or_named());
+                        let layout_boxed = !(fields.values().all(Type::fits_anonymous_record) && Type::sealable_record_fields(fields));
                         if matches!(member, Type::Object { sealed: true, .. }) {
                             slots = self.slot_table(fields.iter().map(|(k, t)| (Some(k.as_str()), t)));
                         } else if layout_boxed {
@@ -120,7 +120,7 @@ impl<'ctx> Codegen<'ctx> {
                 (if lists == 1 { list } else { null }).into(),
                 (if maps == 1 { map } else { null }).into(),
                 (if records == 1 { record } else { null }).into(),
-                self.context.i64_type().const_int(Self::type_identity(ty), false).into(),
+                self.context.i64_type().const_int(ty.identity(), false).into(),
                 (if records == 1 { slots } else { null }).into(),
                 (if records > 1 || accepts & bits::LITERAL != 0 { self.shape_schema(ty) } else { null }).into(),
                 null.into(),
@@ -166,7 +166,7 @@ impl<'ctx> Codegen<'ctx> {
         if !members.contains(record) {
             return None;
         }
-        Some(Self::type_identity(element)).filter(|id| *id != 0)
+        Some(element.identity()).filter(|id| *id != 0)
     }
 
     /// Whether `ty` is, or is a union with, a type named for referring to itself.
@@ -218,7 +218,7 @@ impl<'ctx> Codegen<'ctx> {
                 null.into(),
                 null.into(),
                 null.into(),
-                i64_ty.const_int(Self::type_identity(ty), false).into(),
+                i64_ty.const_int(ty.identity(), false).into(),
                 null.into(),
                 schema.into(),
                 own.into(),
@@ -232,10 +232,15 @@ impl<'ctx> Codegen<'ctx> {
         global.as_pointer_value()
     }
 
-    /// A hash that two types share only when they hold the same values, or 0 when it cannot be told.
-    /// A recursive type hashes the same wherever its expansion starts.
-    fn type_identity(ty: &Type) -> u64 {
-        TypeGraph::default().identity(ty)
+    /// The identity of a tagged field's union, which a descriptor is keyed by. `None` for any other
+    /// type.
+    pub(crate) fn union_identity(ty: &Type) -> Option<u64> {
+        let union = match ty {
+            Type::Union(_) => true,
+            Type::Named(name) => matches!(Type::alias_body(name), Some(Type::Union(_))),
+            _ => false,
+        };
+        union.then(|| ty.identity()).filter(|id| *id != 0)
     }
 
     /// The shape of a type no shape describes: it accepts anything and states only which type it is.
@@ -244,7 +249,7 @@ impl<'ctx> Codegen<'ctx> {
         if matches!(ty, Type::FixedArray(_)) {
             accepts |= bits::TUPLE;
         }
-        let id = Self::type_identity(ty);
+        let id = ty.identity();
         let mut name = format!("__shape_{}_{id:x}", if opaque { "opaque" } else { "choice" });
         if matches!(ty, Type::FixedArray(_)) {
             use std::hash::{Hash, Hasher};
@@ -504,7 +509,7 @@ impl<'ctx> Codegen<'ctx> {
         if !val.is_pointer_value() || Self::sealed_fields(ty).is_some() || !fields.values().any(Self::takes_a_shape) {
             return;
         }
-        let id = Self::type_identity(ty);
+        let id = ty.identity();
         let name = format!("__shape_spread_{id:x}");
         let shape = match self.module.get_global(&name) {
             Some(global) => global.as_pointer_value(),
@@ -660,122 +665,3 @@ impl<'ctx> Codegen<'ctx> {
 
 /// Each list or map built to be used once, with a list's elements.
 pub(crate) type FreshContainers = std::collections::HashMap<lin_ir::ir::Temp, Vec<lin_ir::ir::Temp>>;
-
-/// A type as a finite graph: an alias is its body, and a union's members are its node's children.
-#[derive(Default)]
-struct TypeGraph {
-    nodes: Vec<(String, Vec<usize>)>,
-    index: std::collections::HashMap<String, usize>,
-}
-
-/// The label of a union node, whose hash is its sole member's when it has one.
-const UNION_LABEL: &str = "|";
-
-/// How many levels of a type its identity tells apart.
-const IDENTITY_DEPTH: usize = 32;
-
-impl TypeGraph {
-    fn identity(&mut self, ty: &Type) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let hash = |value: &(&str, &[u64])| {
-            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-            value.hash(&mut hasher);
-            hasher.finish()
-        };
-        let Some(root) = self.node(ty) else { return 0 };
-        let mut hashes: Vec<u64> = self.nodes.iter().map(|(label, _)| hash(&(label, &[]))).collect();
-        for _ in 0..IDENTITY_DEPTH {
-            hashes = self
-                .nodes
-                .iter()
-                .map(|(label, children)| {
-                    let mut below: Vec<u64> = children.iter().map(|&c| hashes[c]).collect();
-                    if label == UNION_LABEL {
-                        below.sort_unstable();
-                        below.dedup();
-                        if let [only] = below[..] {
-                            return only;
-                        }
-                    }
-                    hash(&(label, &below))
-                })
-                .collect();
-        }
-        hashes[root].max(1)
-    }
-
-    /// The node for `ty`, or `None` when part of it is unknown.
-    fn node(&mut self, ty: &Type) -> Option<usize> {
-        let key = format!("{ty:?}");
-        if let Some(&at) = self.index.get(&key) {
-            return Some(at);
-        }
-        if let Type::Named(name) = ty {
-            if let Some(body) = Type::alias_body(name).filter(|b| !matches!(b, Type::Union(_))) {
-                let at = self.node(&body)?;
-                self.index.insert(key, at);
-                return Some(at);
-            }
-        }
-        let at = self.nodes.len();
-        self.nodes.push((String::new(), Vec::new()));
-        self.index.insert(key, at);
-        let (label, parts): (String, Vec<&Type>) = match ty {
-            Type::TypeVar(_) => return None,
-            Type::Array(element) => ("[".into(), vec![&**element]),
-            Type::Map { key, value, .. } => ("<".into(), vec![&**key, &**value]),
-            Type::FixedArray(members) => ("(".into(), members.iter().collect()),
-            Type::Object { fields, .. } => {
-                let mut names: Vec<&String> = fields.keys().collect();
-                names.sort_unstable();
-                (format!("{{{names:?}"), names.iter().map(|n| &fields[*n]).collect())
-            }
-            Type::Union(_) | Type::Named(_) => (UNION_LABEL.into(), Vec::new()),
-            leaf => (format!("{leaf:?}"), Vec::new()),
-        };
-        let mut children = Vec::with_capacity(parts.len());
-        for part in parts {
-            children.push(self.node(part)?);
-        }
-        let label = match ty {
-            Type::Union(_) | Type::Named(_) => {
-                let mut members = Vec::new();
-                self.members(ty, &mut Vec::new(), &mut members);
-                for member in &members {
-                    children.push(self.node(member)?);
-                }
-                match ty {
-                    Type::Named(name) if members.is_empty() => name.clone(),
-                    _ => label,
-                }
-            }
-            _ => label,
-        };
-        self.nodes[at] = (label, children);
-        Some(at)
-    }
-
-    /// The members of a union, through any aliases of unions among them.
-    fn members(&self, ty: &Type, seen: &mut Vec<String>, out: &mut Vec<Type>) {
-        match ty {
-            Type::Union(members) => {
-                for member in members {
-                    match member {
-                        Type::Union(_) => self.members(member, seen, out),
-                        Type::Named(name) if matches!(Type::alias_body(name), Some(Type::Union(_))) => {
-                            self.members(member, seen, out)
-                        }
-                        _ => out.push(member.clone()),
-                    }
-                }
-            }
-            Type::Named(name) if !seen.contains(name) => {
-                if let Some(body) = Type::alias_body(name).filter(|b| matches!(b, Type::Union(_))) {
-                    seen.push(name.clone());
-                    self.members(&body, seen, out);
-                }
-            }
-            _ => {}
-        }
-    }
-}
