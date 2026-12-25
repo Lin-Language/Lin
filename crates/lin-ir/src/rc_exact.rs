@@ -1807,13 +1807,13 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
         return false;
     }
     let rc = cx.rep(c);
-    let local = cx.local_containers.contains(&rc);
+    let local = cx.local_containers.contains(&rc) && !crate::rc_insert::holds_record_elements(&ty_of(func, c));
     let loose = |t: &Type| matches!(t, Type::TypeVar(_) | Type::Named(_) | Type::Union(_));
     let passed = |args: &[Temp]| args.iter().any(|a| cx.rep(*a) == rc);
     match instr {
         Instruction::IndexSet { object, obj_ty, .. } | Instruction::FieldSet { object, obj_ty, .. } => {
             let cty = ty_of(func, c);
-            cx.rep(*object) == rc || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
+            cx.rep(*object) == rc || crate::rc_insert::writes_element(&cty, obj_ty) || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
         }
         Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } => !local && !crate::rc_insert::scalar_only_slot(ty),
         Instruction::Call { args, .. } => {
