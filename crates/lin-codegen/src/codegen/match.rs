@@ -450,14 +450,20 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// The descriptor of each record layout `pattern` names, with whether it has every required field.
+    /// The record layouts `pattern` names whose descriptor alone answers it, with the answer. A
+    /// layout without a probed field answers false whatever its values, as the probe for that field
+    /// would. A layout with them all answers true unless a literal is still to be compared.
     fn known_layouts(&mut self, pattern: &lir::HasDesc) -> Vec<(PointerValue<'ctx>, bool)> {
         let mut known: Vec<(PointerValue<'ctx>, bool)> = Vec::new();
         for ty in &pattern.layouts {
             let Some(fields) = Self::sealed_fields(ty) else { continue };
             let desc = self.sealed_named_descriptor(fields);
             if known.iter().all(|(d, _)| *d != desc) {
-                known.push((desc, pattern.required_fields.iter().all(|f| fields.contains_key(f))));
+                let mut probed = pattern.required_fields.iter().chain(pattern.str_fields.iter().map(|(k, _)| k)).chain(&pattern.string_fields);
+                let has_all = probed.all(|f| fields.contains_key(f));
+                if !has_all || pattern.str_fields.is_empty() {
+                    known.push((desc, has_all));
+                }
             }
         }
         known

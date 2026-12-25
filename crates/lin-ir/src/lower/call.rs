@@ -391,6 +391,13 @@ pub(crate) fn lower_call(
             if let Some(arr_intr) = array_op_intrinsic_name(&sym, args) {
                 return lower_intrinsic_call(arr_intr, args, result_type, builder, ctx);
             }
+            if sym == "std_object_isEmpty" && !partial && is_counted_container(args) {
+                let count = lower_intrinsic_call("lin_length", args, &Type::Int32, builder, ctx);
+                let zero = builder.const_temp(Const::Int(0, Type::Int32));
+                let dst = builder.alloc_temp(Type::Bool);
+                builder.emit(Instruction::Binary { dst, op: BinOp::Eq, lhs: count, rhs: zero, operand_ty: Type::Int32, ty: Type::Bool });
+                return dst;
+            }
             // FUSED `range(a, b).for(f)` across the module boundary: in the IMPORTING module `for`
             // and `range` are calls to the compiled `std_iter_for` / `std_iter_range` symbols, so the
             // intrinsic-level fusion in `lower_for` never sees them. When `std_iter_for`'s receiver is
@@ -1187,32 +1194,29 @@ fn range_shortcircuit_intrinsic_name(
 /// path instead of `lin_length_dyn`.
 ///
 /// Fail-safe: only fires for a receiver whose static type the intrinsic handles WITHOUT the
-/// dynamic fallback (concrete array / string / object / map). An `AnyVal`/union/TypeVar receiver
-/// keeps the Named-call path (no behaviour change). `push` additionally requires a concrete
-/// `Array` receiver (the intrinsic's element-coercion is keyed on the array's element type).
+/// dynamic fallback (`is_counted_container`, or an iterator). An `AnyVal`/union/TypeVar receiver
+/// keeps the Named-call path, and so does a record, whose `lin_length` is not its key count. `push`
+/// additionally requires a concrete `Array` receiver (the intrinsic's element-coercion is keyed on
+/// the array's element type).
 pub(crate) fn array_op_intrinsic_name(sym: &str, args: &[TypedExpr]) -> Option<&'static str> {
     let export = sym.strip_prefix("std_array_")?;
     let recv_ty = args.first().map(|a| a.ty())?;
-    // Concrete (statically-resolved) receiver whose `lin_length` intrinsic branch emits a FAITHFUL
-    // direct op with no box. Arrays/iterators/strings only: `lin_array_length`/`lin_string_length`
-    // read a real length field. `Object`/`Named`/`Map` are DELIBERATELY excluded — a packed sealed
-    // record is NOT a runtime `LinObject`, so the intrinsic's `lin_object_length` would read a
-    // struct byte as the count (`length(rec)` → 32 instead of the key count). Those keep the
-    // dynamic Named-call wrapper, which boxes/materializes correctly. (This is the documented
-    // "specialization machinery has bitten before" hazard — fail safe to the dynamic ABI.)
-    let recv_is_concrete_lengthable = matches!(
-        &recv_ty,
-        Type::Array(_) | Type::FixedArray(_) | Type::Iterator(_)
-            | Type::Str | Type::StrLit(_)
-    );
     match export {
         // `length(x)` — non-generic `(x: AnyVal)` wrapper; the concrete receiver is otherwise boxed.
-        "length" if recv_is_concrete_lengthable => Some("lin_length"),
+        "length" if matches!(recv_ty, Type::Iterator(_)) || is_counted_container(args) => Some("lin_length"),
         // `push(arr, item)` — generic `<T>(arr: T[], item: T)`; redirect only for a concrete array
         // receiver (the Push intrinsic dispatches the element store on the array's element type).
         "push" if matches!(&recv_ty, Type::Array(_)) => Some("lin_push"),
         _ => None,
     }
+}
+
+/// Whether the argument is statically a list, String or map, whose count is read from its header. A
+/// record is not: it may hold more fields than its type names.
+fn is_counted_container(args: &[TypedExpr]) -> bool {
+    args.first().is_some_and(|a| {
+        matches!(a.ty(), Type::Array(_) | Type::FixedArray(_) | Type::Str | Type::StrLit(_) | Type::Map { .. })
+    })
 }
 
 pub(crate) fn safe_combinator_callback_index(name: &str) -> Option<usize> {
