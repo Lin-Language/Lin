@@ -1301,6 +1301,26 @@ Fourteen small programs doing the same work, Go written as a Go programmer would
 | hash join and aggregate | 211 | 688 | 703 | 0.31 | 20 | 21 |
 | sales report | 174 | 1501 | 1476 | 0.12 | 18 | 38 |
 
+#### Where Go is still ahead: LRU cache, event emitter, records from recursion (2026-12-25)
+
+Master after batch 35 (`ea8f57d91`), median of 7, same machine. `recret` is a binary recursion over 4,096 values that returns a record of four `Int32` from each node; an operation is one node. Instructions and allocations are per operation. None of the three has a general fix that helps many programs, and none is built.
+
+| Program | Lin / Go ms | Instructions, Lin / Go | Allocations, Lin / Go |
+|---|--:|--:|--:|
+| LRU cache | 187 / 157 | 1250 / 1086 | 1.58 / 1.00 |
+| event emitter | 199 / 151 | 655 / 519 | 1.00 / 0.00 |
+| `recret` | 293 / 242 | 45 / about 38 | 0 / 0 |
+
+- **LRU cache.** Removing a key from the insertion-ordered map costs about 500 instructions (0.57 removals per operation), some 180 per operation more than Go: that is the entry numbering, settled in § 3. Building the key (about 350) is level with Go. The program's own code is 335 against about 200: each `c["entries"][i]["f"] = v` retains the element, stores, and releases it through its drop path, besides a retain and release of `c["entries"]` and the branch on the list's layout.
+- **Event emitter.** The event record is one heap allocation per emit, where Go passes it by value. It escapes into a closure that may keep it; reusing one record in the source gives 201 to 185 ms (−8%), which the compiler could only get by recycling a block it finds unshared (§ 3, Perceus reuse). Dispatch is about 33 instructions per handler against 20: the retain and release of each closure around its call, and the signature check. Map access is cheaper than Go's.
+- **`recret`.** Nothing is allocated: the record is built in the caller's frame and the result written there by `summarise$copy` (§ 2.11). The difference is that the four fields go through memory, where Go returns them in registers.
+
+| Possible fix | Programs it helps | Ceiling |
+|---|---|---|
+| Field read or write through a list element borrowed in place, where nothing between can free it | LRU cache, `micro_sum_field_array`, `micro_map_record_update` | about 5% of the LRU cache's instructions (estimate from the IR) |
+| No per-element retain and release in a loop calling a list of closures that cannot drop them | event emitter, `examples/raspberry-controller` | about 13% of the event emitter's instructions (estimate) |
+| An all-scalar record of at most 16 bytes returned in registers by `$copy` | `recret`, `micro_copy_return`, `micro_copy_width` (no other program built has such a function) | −9% wall on `recret`, measured on a C model of both calling shapes |
+
 ### All seven languages, 2026-12-23
 
 Cross-language suite, `benchmarks/compare/compare.sh`, 2026-12-23, `RUNS=5`, on master `459ad6f0` (after 2.0.3,
