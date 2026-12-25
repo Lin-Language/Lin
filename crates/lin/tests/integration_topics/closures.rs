@@ -7987,3 +7987,13 @@ print("${run(3)}")
     let ir = ir.expect("LLVM IR .ll not emitted");
     assert!(ir.contains("DISubprogram(name: \"bump\""), "{ir}");
 }
+
+#[test]
+fn test_releasing_a_function_that_captures_nothing_makes_no_call() {
+    let ir = build_ir(r#"import { print } from "std/io"
+type Op = { "run": (Int32) => Int32 }
+val apply = (op: Op, x: Int32): Int32 => op["run"](x)
+print("${apply({ "run": (x) => x + 1 }, 2)}")
+"#);
+    assert!(ir.contains("clsrel_imm"), "{ir}");
+}

@@ -14557,3 +14557,44 @@ print(inner)
     ];
     assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), want);
 }
+
+#[test]
+fn test_a_store_into_a_captured_var_takes_no_count_on_the_container() {
+    let ir = build_ir(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+import { arrayAllocateFilled } from "std/array"
+val fill = (n: Int32): Int32 =>
+  var cur: Int32[] = arrayAllocateFilled(n, 0)
+  range(0, n).for(j => cur[j] = j)
+  val r = cur[n - 1]
+  cur = arrayAllocateFilled(1, 0)
+  return r + cur[0]
+print("${fill(10)}")
+"#);
+    assert!(ir.contains("%ir_cellget") && !ir.contains("@lin_array_release(ptr %ir_cellget"), "{ir}");
+}
+
+#[test]
+fn test_a_store_into_a_captured_var_while_it_is_replaced() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+var rows: String[] = ["a", "b"]
+var other: String[] = ["c", "d"]
+var table: { String: String } = {}
+val swap = (): String =>
+  val t = rows
+  rows = other
+  other = t
+  return "s${rows[0]}"
+var local: String[] = ["x", "y"]
+range(0, 4).for(i =>
+  rows[i % 2] = swap()
+  local[i % 2] = "${local[(i + 1) % 2]}${i}"
+  table["k${i % 2}"] = local[i % 2]
+  if i == 2 then local = ["p", "q"]
+  local[0] = local[1]
+)
+print("${rows} ${other} ${local} ${table}")
+"#);
+    assert_eq!(out, vec![r#"["a", "sa"] ["ssc", "d"] ["q3", "q3"] {"k0": "y12", "k1": "q3"}"#]);
+}

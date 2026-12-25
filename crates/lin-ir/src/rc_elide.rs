@@ -479,6 +479,11 @@ fn instr_is_interference(
     if slot_read_clobbered(temp, instr) || view_call_clobbered(temp, instr) {
         return true;
     }
+    // A store INTO the container a variable holds keeps the variable's own reference: nothing new owns the container
+    // and nothing the store drops can be the last reference to it.
+    if store_into_slot_read(temp, instr) {
+        return false;
+    }
     match instr {
         // CallIntrinsic: use the hand-audited intrinsic convention table. If temp
         // only appears at Borrow or Inout positions, this call doesn't create a new owner.
@@ -1507,6 +1512,17 @@ fn slot_read_clobbered(temp: Temp, instr: &Instruction) -> bool {
     SLOT_CTX.with(|c| {
         c.borrow().as_ref().is_some_and(|ctx| ctx.keys.get(&temp).is_some_and(|k| ctx.writes.may_write(&ctx.types, instr, *k)))
     })
+}
+
+/// Is `instr` a field or element store whose container is `temp`, a read of a mutable variable, storing neither
+/// `temp` itself nor under it?
+fn store_into_slot_read(temp: Temp, instr: &Instruction) -> bool {
+    let into = match instr {
+        Instruction::IndexSet { object, key, value, .. } => *object == temp && *key != temp && *value != temp,
+        Instruction::FieldSet { object, value, .. } => *object == temp && *value != temp,
+        _ => false,
+    };
+    into && SLOT_CTX.with(|c| c.borrow().as_ref().is_some_and(|ctx| ctx.keys.contains_key(&temp)))
 }
 
 /// Blocks (by index) from which a REAL read of `dst` is still reachable after the block: a use other than the
