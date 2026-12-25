@@ -17418,3 +17418,142 @@ go(1)
     let lost = src.replace("go(1)\n", "val wider: Wide = { \"extra\": \"\", \"id\": 1, \"name\": \"n\", \"tags\": [], \"note\": null }\nprint(change(wider))\n");
     assert!(run_expect_err(&lost).contains("this record was copied when it was converted"));
 }
+
+const FIELD_THROUGH_NULLABLE: &str = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+
+type Address = { "city": String | Null, "tag": Int32 | String }
+type Profile = { "address": Address | Null }
+
+val make = (n: Int32): Profile => { "address": { "city": "city${n}", "tag": "tag${n}" } }
+
+val def = (p: Profile): String =>
+  val city = p["address"]["city"] ?? "none"
+  return "${city}:${p["address"]["city"]}:${p["address"]["tag"]}"
+
+val same = (p: Profile): Boolean => (p["address"]["city"] ?? "none") == "city1"
+
+val kind = (p: Profile): Int32 =>
+  val t = p["address"]["tag"]
+  match t
+    is String => return 1
+    is Int32 => return 2
+    else => return 3
+
+val change = (a: Address | Null): Null =>
+  if a != null then
+    a["city"] = "changed${1 + 1}"
+    a["tag"] = 7
+  return null
+
+val written = (p: Profile): String =>
+  val city = p["address"]["city"] ?? "none"
+  val c = p["address"]["city"]
+  val t = p["address"]["tag"]
+  change(p["address"])
+  return "${city} ${c} ${t} ${p["address"]["city"]}"
+
+val between = (p: Profile): String =>
+  val c = p["address"]["city"]
+  val a = p["address"]
+  if a != null then a["city"] = "other${2}"
+  return "${c ?? "none"}"
+
+val dropped = (p: Profile): String =>
+  var q = p
+  val c = q["address"]["city"]
+  q = make(9)
+  return "${c} ${q["address"]["city"]}"
+
+val kept: String[] = []
+val keep = (p: Profile): Null =>
+  val city = p["address"]["city"] ?? "none"
+  kept.push(city)
+  return null
+
+val gives = (p: Profile): String => p["address"]["city"] ?? "none"
+
+range(0, 3).for(i =>
+  val p = make(i)
+  val empty: Profile = { "address": null }
+  keep(p)
+  print("${def(p)} ${def(empty)} ${same(p)} ${kind(p)} ${kind(empty)} ${gives(p)}")
+  print("${between(make(i))} ${dropped(make(i))} ${written(p)}")
+)
+print("${kept}")
+"#;
+
+// A union field read through a nullable record is a view of the record's slot while only read, and
+// has its own box wherever the slot may be written before the last use.
+#[test]
+fn test_union_field_through_a_nullable_record() {
+    let want: Vec<String> = (0..3)
+        .flat_map(|i| {
+            [
+                format!("city{i}:city{i}:tag{i} none:null:null {} 1 3 city{i}", i == 1),
+                format!("city{i} city{i} city9 city{i} city{i} tag{i} changed2"),
+            ]
+        })
+        .chain([r#"["city0", "city1", "city2"]"#.to_string()])
+        .collect();
+    assert_eq!(run_rc_exact(FIELD_THROUGH_NULLABLE), want);
+    if let Some(got) = run_asan_case(FIELD_THROUGH_NULLABLE, true, true) {
+        assert_eq!(got, want);
+    }
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_clone_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_clone_{}", id));
+    std::fs::write(&src, FIELD_THROUGH_NULLABLE).unwrap();
+    for name in ["def", "same", "kind"] {
+        let out = lin_cmd()
+            .env("LIN_DUMP_FINAL_IR", name)
+            .env("LIN_BUILD_CACHE", "0")
+            .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let ir = String::from_utf8_lossy(&out.stderr);
+        assert!(ir.contains("FieldGet {"), "no field read in {name}: {ir}");
+        assert!(!ir.contains("CloneBox {"), "{name} copies a field it only reads:\n{ir}");
+    }
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+}
+
+/// A field read of a record converted inside one arm is not a view of it past the join.
+#[test]
+fn test_field_of_a_record_converted_in_one_arm_outlives_it() {
+    let src = r#"import { print } from "std/io"
+
+type P = { "k": String }
+type U = P | Int32
+
+val f = (x: U): Null =>
+  val seen = if x is P then x["k"] else "not P"
+  print(seen == "a")
+  print("${seen}")
+
+val g = (): Null =>
+  val v: P = { "k": "a" }
+  val xs: U[] = [v, 1]
+  val u = xs[0]
+  v["k"] = "zz"
+  val seen = if u is P then u["k"] else "not P"
+  print("got ${seen}")
+  val w = xs[1]
+  val other = if w is P then w["k"] else "not P"
+  print(other == "not P")
+
+val u: U = { "k": "a" }
+f(u)
+f(2)
+g()
+"#;
+    let want = vec!["true", "a", "false", "not P", "got zz", "true"];
+    assert_eq!(run_rc_exact(src), want);
+    if let Some(got) = run_asan_case(src, true, true) {
+        assert_eq!(got, want);
+    }
+}
