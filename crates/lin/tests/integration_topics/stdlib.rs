@@ -5230,3 +5230,45 @@ fn test_damaged_compressed_input_reports_the_same_errors() {
         assert_eq!(out, want);
     }
 }
+
+#[test]
+fn test_templates_see_records_as_they_see_the_same_json_maps() {
+    let template = r#"{% for r in rows %}{{ r }}|{{ r.id }},{{ r["name"] }},{{ r.score }},{{ r.gone }},{{ r.missing }}|{% for k in r %}{{ k }};{% endfor %}{% for k in r|reverse %}{{ k }};{% endfor %}{% for k, v in r|items %}{{ k }}={{ v }};{% endfor %}{{ r|length }}{% if r %}t{% endif %}{% if "name" in r %}n{% endif %}
+{% endfor %}{{ rows }}
+{{ rows|length }} {{ rows[-1].name|upper }} {{ rows|map(attribute="id")|join(",") }} {{ (rows|sort(attribute="name"))|map(attribute="name")|join(",") }} {{ rows|selectattr("score")|list|length }}
+{{ rows[0] == rows[0] }} {{ rows[0] == rows[1] }} {% for r in rows|sort %}{{ r.id }}{% endfor %} {{ rows|dictsort|length if false else "" }}
+{% for r in rows %}{% for t in r.tags %}{{ t.label }}-{{ t }}{% endfor %}{% endfor %}"#;
+    let data = r#"[{"id":2,"name":"b","score":1.5,"gone":null,"tags":[{"label":"x","n":-1}]},
+        {"id":1,"name":"a","score":2.0,"gone":null,"tags":[]}]"#;
+    let src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ renderWith }} from "std/template"
+import {{ fromJson }} from "std/json"
+import {{ parseBody }} from "std/http"
+
+type Tag = {{ "label": String, "n": Int32 }}
+type Row = {{ "id": Int32, "name": String, "score": Float64, "gone": String | Null, "tags": Tag[] }}
+type Data = {{ "rows": Row[] }}
+
+val page = {page:?}
+val json = {json:?}
+val maps = parseBody({{ "body": json }})
+val records = Data.fromJson(parseBody({{ "body": json }}))
+val show = (out: String | Error): Null =>
+  return if out is Error then print(out["message"]) else print(out)
+
+if maps is Error then print(maps["message"]) else show(renderWith(page, maps))
+print("----")
+if records is Error then print(records["message"]) else show(renderWith(page, records))
+"#,
+        page = template,
+        json = format!("{{\"rows\":{}}}", data.replace('\n', "")),
+    );
+    let out = run(&src);
+    let middle = out.iter().position(|l| l == "----").expect("separator");
+    assert!(out[..middle].len() > 4, "{out:?}");
+    assert_eq!(out[..middle], out[middle + 1..]);
+    if let Some(sanitised) = run_asan_case(&src, true, true) {
+        assert_eq!(sanitised, out);
+    }
+}

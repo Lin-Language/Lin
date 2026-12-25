@@ -1131,7 +1131,7 @@ Whole-process wall time in ms and peak memory in MB, best of 7, Node 26.15.1, ma
 | 10k HTTP requests in turn to a local server | 120 / 7 | 700 / 169 |
 | 32k HTTP requests, 32 at a time | 320 / 38 | 1390 / 188 |
 | Sum 9M lines piped from `seq` | 250 / 9 | 420 / 70 |
-| Render 300k rows with a template to a file | 190 / 301 | 160 / 276 |
+| Render 300k rows with a template to a file | 190 / 301, since 170 / 140 | 160 / 276 |
 | Start-up of a program that prints one line | 1.7 / 6 | 20 / 43 |
 
 The template program compares `std/template` with a JavaScript template literal. JSON Lines is left as it is: three quarters of its instructions are the typed parse.
