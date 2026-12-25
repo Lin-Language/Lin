@@ -237,6 +237,14 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
         module.thread_visible = visible.remove(&Some(key.clone())).unwrap_or_default();
     }
 
+    let written = lin_ir::written_fields::written_fields(std::iter::once(&typed_module).chain(imported_modules.values()));
+    let kept = lin_check::types::Type::keep_written_unions_boxed(&written.names, written.unknown);
+    if std::env::var_os("LIN_TRACE_UNIONS").is_some() {
+        for (name, why) in &kept {
+            eprintln!("union `{}` is held boxed: {why}", name.split('@').next().unwrap_or(name));
+        }
+    }
+
     // A non-fresh array or map passed as a looser view of itself must not be written through. Judged
     // after checking and before the integer-literal erasure, which would hide that `(1 | 2)[]` and
     // `(1 | 2 | 3)[]` differ. The standard library is trusted.
@@ -403,7 +411,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
     for m in imported_modules.values_mut() {
         lin_ir::lit_erase::erase_int_lit_unions(m);
     }
-    lin_check::types::Type::respell_record_registry(lin_ir::lit_erase::erase_type);
+    lin_check::types::Type::respell_layout_registries();
 
     // Surface any type-check warnings (e.g. exhaustiveness, did-you-mean) rendered against the
     // main module's source.

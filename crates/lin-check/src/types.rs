@@ -352,6 +352,286 @@ fn sum_tagged_fields_enabled() -> bool {
     *ENABLED.get_or_init(|| !std::env::var_os("LIN_NO_SUM_TAGGED").is_some_and(|v| !v.is_empty()))
 }
 
+fn fits_i32(n: i64) -> bool {
+    n >= i32::MIN as i64 && n <= i32::MAX as i64
+}
+
+/// Whether the narrow (`Int32`-sized) literal-union erasure is on. Literal types with a member outside
+/// `Int32` are always held as `Int64`, because they have no boxed form that keeps the member.
+fn narrow_erasure_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LIN_NO_LIT_ERASE").is_none())
+}
+
+fn str_erasure_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LIN_ERASE_STR_OFF").is_none())
+}
+
+/// Every field name and record variant a value of a type can hold, at any depth.
+#[derive(Default)]
+struct Reach {
+    fields: HashSet<String>,
+    variants: HashSet<String>,
+    seen: HashSet<String>,
+}
+
+impl Reach {
+    fn of(ty: &Type) -> Reach {
+        let mut reach = Reach::default();
+        reach.visit(ty);
+        reach
+    }
+
+    fn visit(&mut self, ty: &Type) {
+        match ty {
+            Type::Union(members) => {
+                for m in members {
+                    if let Type::Object { fields, .. } = m {
+                        self.variants.insert(Type::variant_signature(fields));
+                    }
+                    self.visit(m);
+                }
+            }
+            Type::Object { fields, .. } => {
+                for (name, field) in fields {
+                    // A write of a single literal can only write the value the field already has.
+                    if !matches!(field, Type::StrLit(_)) {
+                        self.fields.insert(name.clone());
+                    }
+                    self.visit(field);
+                }
+            }
+            Type::Array(t) => self.visit(t),
+            Type::FixedArray(ts) => ts.iter().for_each(|t| self.visit(t)),
+            Type::Map { value, .. } => self.visit(value),
+            Type::Named(name) => {
+                if self.seen.insert(name.clone()) {
+                    let bodies: Vec<Type> = Type::alias_body(name)
+                        .into_iter()
+                        .chain(SUM_ALIASES.with(|m| m.borrow().get(name).map(|v| v.iter().map(|(_, t)| t.clone()).collect::<Vec<_>>()).unwrap_or_default()))
+                        .chain(UNION_ALIASES.with(|m| m.borrow().get(name).cloned().unwrap_or_default()))
+                        .chain(RECORD_ALIASES.with(|m| {
+                            m.borrow().get(name).map(|v| v.iter().map(|f| Type::object(f.clone().into())).collect::<Vec<_>>()).unwrap_or_default()
+                        }))
+                        .collect();
+                    bodies.iter().for_each(|b| self.visit(b));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Type {
+    /// True for a union whose every member is a string literal.
+    pub fn is_str_lit_enum(&self) -> bool {
+        match self {
+            Type::Union(ms) if !ms.is_empty() => ms.iter().all(|m| matches!(m, Type::StrLit(_))),
+            _ => false,
+        }
+    }
+
+    /// The type as its values are stored: every integer-literal type or union of them replaced by its
+    /// integer type (`Int32`, or `Int64` when a member does not fit) and every string-literal union by
+    /// `String`, at any depth. Integer literals inside a mixed union or another type stay, unless one
+    /// needs `Int64`. Layouts are decided by this spelling, whichever one is asked about.
+    pub fn stored_spelling(&self) -> Type {
+        if let Some(base) = self.int_lit_storage() {
+            if base == Type::Int64 || (!matches!(self, Type::IntLit(_)) && narrow_erasure_enabled()) {
+                return base;
+            }
+        }
+        if self.is_str_lit_enum() && str_erasure_enabled() {
+            return Type::Str;
+        }
+        match self {
+            Type::Array(t) => Type::Array(Box::new(t.stored_spelling())),
+            Type::FixedArray(ts) => Type::FixedArray(ts.iter().map(Type::stored_spelling).collect()),
+            Type::Object { fields, sealed, name } => Type::Object {
+                fields: fields.iter().map(|(k, v)| (k.clone(), v.stored_spelling())).collect(),
+                sealed: *sealed,
+                name: name.clone(),
+            },
+            // The key stays: a closed non-negative integer-literal key selects the dense map layout.
+            Type::Map { key, value, name } => Type::Map {
+                key: key.clone(),
+                value: Box::new(value.stored_spelling()),
+                name: name.clone(),
+            },
+            Type::Union(ms) => {
+                let mut out: Vec<Type> = Vec::with_capacity(ms.len());
+                let has_wide = ms.iter().any(|m| matches!(m, Type::IntLit(n) if !fits_i32(*n)));
+                for m in ms {
+                    let e = match m {
+                        Type::IntLit(_) if has_wide => Type::Int64,
+                        Type::IntLit(_) => m.clone(),
+                        _ => m.stored_spelling(),
+                    };
+                    if !out.contains(&e) {
+                        out.push(e);
+                    }
+                }
+                // Records that differ only in literal types are one record once erased, not a union of one.
+                if out.len() == 1 {
+                    out.remove(0)
+                } else {
+                    Type::Union(out)
+                }
+            }
+            Type::Function { params, ret, required, lset, opaque } => Type::Function {
+                params: params.iter().map(Type::stored_spelling).collect(),
+                ret: Box::new(ret.stored_spelling()),
+                required: *required,
+                lset: lset.clone(),
+                opaque: *opaque,
+            },
+            Type::Iterator(t) => Type::Iterator(Box::new(t.stored_spelling())),
+            Type::Shared(t) => Type::Shared(Box::new(t.stored_spelling())),
+            Type::Stream(t) => Type::Stream(Box::new(t.stored_spelling())),
+            Type::Promise(t) => Type::Promise(Box::new(t.stored_spelling())),
+            Type::Opaque(n, ts) => Type::Opaque(n.clone(), ts.iter().map(Type::stored_spelling).collect()),
+            _ => self.clone(),
+        }
+    }
+
+    /// Decides which recursive unions stay boxed because the program writes a field they hold. A sum
+    /// node stores its own copy of a variant's fields, so only a write can tell it from the boxed form.
+    /// This applies to the unions that are sum nodes only because layouts are decided on the stored
+    /// spelling; to be called once every module is checked. Returns the unions kept boxed, with why.
+    /// Temporary: a representation in which a variant is the record itself removes the need.
+    pub fn keep_written_unions_boxed(written: &HashSet<String>, unknown: bool) -> Vec<(String, String)> {
+        KEPT_BOXED.with(|k| k.borrow_mut().clear());
+        bump_alias_generation();
+        let mut unions: Vec<(String, Type)> = Vec::new();
+        SUM_ALIASES.with(|m| unions.extend(m.borrow().iter().flat_map(|(n, v)| v.iter().map(|(_, t)| (n.clone(), t.clone())))));
+        UNION_ALIASES.with(|m| unions.extend(m.borrow().iter().flat_map(|(n, v)| v.iter().map(|t| (n.clone(), t.clone())))));
+        ALIAS_BODIES.with(|m| unions.extend(m.borrow().iter().map(|(n, t)| (n.clone(), t.clone()))));
+        unions.sort_by(|a, b| a.0.cmp(&b.0));
+        // The unions that are sum nodes now and would not be if literal spellings were compared.
+        let newly: Vec<(String, Type)> = unions
+            .into_iter()
+            .filter(|(_, ty)| {
+                Type::sum_type_eligible(ty) && {
+                    COMPARE_AS_DECLARED.with(|c| c.set(true));
+                    let before = Type::sum_type_discriminant_uncached(&ty.stored_spelling());
+                    COMPARE_AS_DECLARED.with(|c| c.set(false));
+                    before.is_none()
+                }
+            })
+            .collect();
+        let reaches: Vec<Reach> = newly.iter().map(|(_, ty)| Reach::of(ty)).collect();
+        let mut why: Vec<Option<String>> = reaches
+            .iter()
+            .map(|r| {
+                if unknown {
+                    Some("a write whose field cannot be told".to_string())
+                } else {
+                    r.fields.iter().find(|f| written.contains(*f)).map(|f| format!("the program writes a field `{f}`"))
+                }
+            })
+            .collect();
+        // Unions that share a variant record are held alike.
+        loop {
+            let shared: HashSet<&String> = reaches.iter().zip(&why).filter(|(_, w)| w.is_some()).flat_map(|(r, _)| r.variants.iter()).collect();
+            let next: Vec<usize> = (0..newly.len()).filter(|&i| why[i].is_none() && reaches[i].variants.iter().any(|v| shared.contains(v))).collect();
+            if next.is_empty() {
+                break;
+            }
+            for i in next {
+                why[i] = Some("it shares a variant with a union kept boxed".to_string());
+            }
+        }
+        let mut kept = Vec::new();
+        for ((name, ty), why) in newly.iter().zip(why) {
+            if let Some(why) = why {
+                if let Some(signature) = Type::union_signature(ty) {
+                    KEPT_BOXED.with(|k| k.borrow_mut().insert(signature));
+                    kept.push((name.clone(), why));
+                }
+            }
+        }
+        kept.dedup();
+        bump_alias_generation();
+        kept
+    }
+
+    /// A record variant by its field names and literal tags, which no literal spelling changes.
+    fn variant_signature(fields: &IndexMap<String, Type>) -> String {
+        let mut parts: Vec<String> = fields
+            .iter()
+            .map(|(name, ty)| match ty {
+                Type::StrLit(tag) => format!("{name}={tag}"),
+                _ => name.clone(),
+            })
+            .collect();
+        parts.sort();
+        parts.join(",")
+    }
+
+    fn union_signature(ty: &Type) -> Option<std::collections::BTreeSet<String>> {
+        let Type::Union(members) = ty else { return None };
+        members
+            .iter()
+            .map(|m| match m {
+                Type::Object { fields, .. } => Some(Type::variant_signature(fields)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn is_kept_boxed(ty: &Type) -> bool {
+        KEPT_BOXED.with(|k| {
+            let k = k.borrow();
+            !k.is_empty() && Type::union_signature(ty).is_some_and(|s| k.contains(&s))
+        })
+    }
+
+    /// Puts the registries that layouts are resolved through (records, sums and recursive unions) into
+    /// the spelling the typed IR is lowered in. To be called once nothing is left to check: the checker
+    /// resolves declarations with their literal types.
+    pub fn respell_layout_registries() {
+        bump_alias_generation();
+        let respell = |ty: &Type| if Type::is_kept_boxed(ty) { ty.clone() } else { ty.stored_spelling() };
+        RECORD_ALIASES.with(|m| {
+            for layouts in m.borrow_mut().values_mut() {
+                let mut respelt: Vec<IndexMap<String, Type>> = Vec::new();
+                for fields in layouts.drain(..) {
+                    let fields = fields.into_iter().map(|(name, ty)| (name, ty.stored_spelling())).collect();
+                    if !respelt.iter().any(|f| Type::same_record_fields(f, &fields)) {
+                        respelt.push(fields);
+                    }
+                }
+                *layouts = respelt;
+            }
+        });
+        SUM_ALIASES.with(|m| {
+            for sums in m.borrow_mut().values_mut() {
+                let mut respelt: Vec<(Vec<String>, Type)> = Vec::new();
+                for (tags, ty) in sums.drain(..) {
+                    let entry = (tags, respell(&ty));
+                    if !respelt.contains(&entry) {
+                        respelt.push(entry);
+                    }
+                }
+                *sums = respelt;
+            }
+        });
+        UNION_ALIASES.with(|m| {
+            for unions in m.borrow_mut().values_mut() {
+                let mut respelt: Vec<Type> = Vec::new();
+                for ty in unions.drain(..) {
+                    let ty = respell(&ty);
+                    if !respelt.contains(&ty) {
+                        respelt.push(ty);
+                    }
+                }
+                *unions = respelt;
+            }
+        });
+    }
+}
+
 impl Type {
     /// Construct an UNSEALED structural object type (the default: anonymous literals, inferred
     /// shapes, built-in aliases). See the `Object` variant docs for the `sealed` semantics.
@@ -1502,6 +1782,9 @@ impl Type {
         if variants.len() < 2 || !variants.iter().all(|v| matches!(v, Type::Object { fields, .. } if !fields.is_empty())) {
             return None;
         }
+        if COMPARE_AS_DECLARED.with(|c| c.get()) {
+            return Type::sum_type_discriminant_uncached(ty);
+        }
         let guard_hits = NR_GUARD_HITS.with(|h| h.get());
         let key = ty.fingerprint();
         let generation = ALIAS_GENERATION.with(|g| g.get());
@@ -1526,6 +1809,11 @@ impl Type {
     fn sum_type_discriminant_uncached(ty: &Type) -> Option<String> {
         #[cfg(test)]
         UNCACHED_DISCRIMINANT_RUNS.with(|c| c.set(c.get() + 1));
+        let as_declared = COMPARE_AS_DECLARED.with(|c| c.get());
+        if !as_declared && Type::is_kept_boxed(ty) {
+            return None;
+        }
+        let ty = &if as_declared { ty.clone() } else { ty.stored_spelling() };
         let variants = match ty {
             Type::Union(vs) => vs,
             _ => return None,
@@ -1699,25 +1987,6 @@ impl Type {
             let v = m.entry(name.to_string()).or_default();
             if !v.iter().any(|f| Type::same_record_fields(f, fields)) {
                 v.push(fields.clone().into());
-            }
-        });
-    }
-
-    /// Puts the record registry, which recursive record layouts are resolved through, into the spelling
-    /// the typed IR is lowered in. To be called once nothing is left to check: the checker resolves
-    /// declarations with their literal types.
-    pub fn respell_record_registry(spell: impl Fn(&Type) -> Type) {
-        bump_alias_generation();
-        RECORD_ALIASES.with(|m| {
-            for layouts in m.borrow_mut().values_mut() {
-                let mut respelt: Vec<IndexMap<String, Type>> = Vec::new();
-                for fields in layouts.drain(..) {
-                    let fields = fields.into_iter().map(|(name, ty)| (name, spell(&ty))).collect();
-                    if !respelt.iter().any(|f| Type::same_record_fields(f, &fields)) {
-                        respelt.push(fields);
-                    }
-                }
-                *layouts = respelt;
             }
         });
     }
@@ -2306,7 +2575,7 @@ impl Type {
                     fx.len() == fy.len()
                         && fx.iter().all(|(n, tx)| {
                             fy.get(n).is_some_and(|ty| {
-                                tx == ty || (child_like(tx) && child_like(ty) && nullable(tx) == nullable(ty))
+                                tx == ty || (!COMPARE_AS_DECLARED.with(|c| c.get()) && tx.stored_spelling() == ty.stored_spelling()) || (child_like(tx) && child_like(ty) && nullable(tx) == nullable(ty))
                             })
                         })
                 }
@@ -2493,6 +2762,10 @@ thread_local! {
     /// Each entry keeps the expanded union too, so lookups compare layout, not just the name.
     static SUM_ALIASES: RefCell<std::collections::HashMap<String, Vec<(Vec<String>, Type)>>> =
         RefCell::new(std::collections::HashMap::new());
+    /// The variant signatures of the unions `keep_written_unions_boxed` holds back.
+    static KEPT_BOXED: RefCell<HashSet<std::collections::BTreeSet<String>>> = RefCell::new(HashSet::new());
+    /// Set while asking what the sum gate answered before layouts were compared by stored spelling.
+    static COMPARE_AS_DECLARED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Names of aliases whose expansion is a multi-variant UNION (an eligible sum or not): a
     /// `Named(n) | Null` slot over one of them is a union, never a raw sealed-record pointer (#224).
     static ALIAS_BODIES: RefCell<std::collections::HashMap<String, Type>> = RefCell::new(Default::default());

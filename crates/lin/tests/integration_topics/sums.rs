@@ -14509,3 +14509,192 @@ bodies.for(b =>
     ];
     assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), want);
 }
+
+/// Whether the program reads any field of any value by name, as it must when a union is held as maps.
+fn reads_fields_by_name(source: &str) -> bool {
+    build_ir(source).lines().any(|l| l.contains("call ") && l.contains("@lin_value_field_is_str"))
+}
+
+#[test]
+fn test_a_literal_union_field_beside_a_self_child_is_a_sum_node() {
+    for (field, value) in [
+        (r#""+" | "-""#, r#""+""#),
+        ("1 | 2", "2"),
+        (r#""a" | 1"#, "1"),
+        (r#""a" | "b" | Null"#, "null"),
+        ("Boolean | Null", "true"),
+    ] {
+        let source = format!(
+            r##"import {{ print }} from "std/io"
+type Leaf = {{ "k": "leaf", "op": {field} }}
+type Wrap = {{ "k": "wrap", "inner": T }}
+type T = Leaf | Wrap
+val depth = (t: T): Int32 =>
+  match t
+    is Leaf => 0
+    is Wrap => depth(t["inner"]) + 1
+val t: T = {{ "k": "wrap", "inner": {{ "k": "leaf", "op": {value} }} }}
+print("${{depth(t)}}")
+"##
+        );
+        assert_eq!(run(&source), vec!["1"], "{field}");
+        assert!(!reads_fields_by_name(&source), "`{field}` left the union held as maps");
+    }
+}
+
+#[test]
+fn test_literal_union_fields_of_a_recursive_sum_keep_their_meaning() {
+    let source = r##"import { print } from "std/io"
+import { push, length } from "std/array"
+import { toJson } from "std/json"
+import { frozen, async, await, worker, request } from "std/async"
+import { range, reduce } from "std/iter"
+
+type Op = "+" | "-"
+type Same = "-" | "+"
+type Lvl = 1 | 2
+type Num = { "kind": "num", "value": Int32 }
+type Bin = { "kind": "bin", "op": Op, "lvl": Lvl, "mix": "a" | 1, "opt": "x" | "y" | Null, "flag": Boolean | Null, "left": Expr }
+type Neg = { "kind": "neg", "op": Same, "arg": Expr }
+type All = { "kind": "all", "of": Expr[], "by": { String: Expr } }
+type Expr = Num | Bin | Neg | All
+
+val show = (e: Expr): String =>
+  match e
+    is Num => "n${e["value"]}"
+    is Neg => "neg ${e["op"]} ${show(e["arg"])}"
+    is All => "all ${e["of"].length()}"
+    is Bin =>
+      val o = match e["op"]
+        is "+" => "plus"
+        is "-" => "minus"
+      return "bin ${o} ${e["lvl"]} ${e["mix"]} ${e["opt"]} ${e["flag"]} ${show(e["left"])}"
+
+val leaf: Expr = { "kind": "num", "value": 1 }
+val b: Expr = { "kind": "bin", "op": "+", "lvl": 2, "mix": 1, "opt": null, "flag": true, "left": leaf }
+val n: Expr = { "kind": "neg", "op": "-", "arg": b }
+print(show(n))
+print("${n}")
+print(toJson(n))
+print("${n == n} ${b == n}")
+print(show(n))
+val held: Expr = { "kind": "all", "of": [n, b], "by": { "n": n } }
+print("${show(held)} ${held}")
+val copy = { ...b }
+print("${copy}")
+print(await(async(() => show(n))))
+val w = worker((e: Expr) => show(e), () => null)
+print(request(w, n))
+print(show(frozen(n)))
+val tower = (size: Int32): String =>
+  val deep = range(0, size).reduce(leaf, (acc, i): Expr => { "kind": "neg", "op": if i % 2 == 0 then "+" else "-", "arg": acc })
+  return match deep
+    is Neg => "deep ${deep["op"]}"
+    else => "no"
+print(tower(100000))
+"##;
+    let bin = r#"{"kind": "bin", "op": "+", "lvl": 2, "mix": 1, "opt": null, "flag": true, "left": {"kind": "num", "value": 1}}"#;
+    let neg = format!(r#"{{"kind": "neg", "op": "-", "arg": {bin}}}"#);
+    let shown = "neg - bin plus 2 1 null true n1";
+    let want = vec![
+        shown.to_string(),
+        r#"{"kind": "neg", "op": "-", "arg": {"kind": "bin", "op": "+", "lvl": 2, "mix": 1, "opt": null, "flag": true, "left": {"kind": "num", "value": 1}}}"#.to_string(),
+        r#"{"kind":"neg","op":"-","arg":{"kind":"bin","op":"+","lvl":2,"mix":1,"opt":null,"flag":true,"left":{"kind":"num","value":1}}}"#.to_string(),
+        "true false".to_string(),
+        shown.to_string(),
+        format!(r#"all 2 {{"kind": "all", "of": [{neg}, {bin}], "by": {{"n": {neg}}}}}"#),
+        bin.to_string(),
+        shown.to_string(),
+        shown.to_string(),
+        shown.to_string(),
+        "deep -".to_string(),
+    ];
+    assert_eq!(run(source), want);
+    assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), want);
+    if let Some(live) = live_allocs_with_leak_runtime_env(source, "litunion_sum", &[]) {
+        assert!(live < 1000, "the tree of 100000 nodes was not freed: {live} live allocations");
+    }
+}
+
+#[test]
+fn test_an_imported_recursive_sum_with_a_literal_union_field() {
+    let lib = r##"export type Leaf = { "k": "leaf", "op": "+" | "-" }
+export type Wrap = { "k": "wrap", "op": "-" | "+", "inner": T }
+export type T = Leaf | Wrap
+export val make = (n: Int32): T =>
+  if n == 0 then return { "k": "leaf", "op": "+" }
+  return { "k": "wrap", "op": "-", "inner": make(n - 1) }
+"##;
+    let main = r##"import { print } from "std/io"
+import { T, Wrap, make } from "b"
+val ops = (t: T): String =>
+  match t
+    is Wrap => "${t["op"]}${ops(t["inner"])}"
+    else => t["op"]
+val local: T = { "k": "wrap", "op": "+", "inner": make(2) }
+print(ops(local))
+print("${local}")
+"##;
+    assert_eq!(
+        run_entry_cycle("litunion_sum", main, lib),
+        "+--+\n{\"k\": \"wrap\", \"op\": \"+\", \"inner\": {\"k\": \"wrap\", \"op\": \"-\", \"inner\": {\"k\": \"wrap\", \"op\": \"-\", \"inner\": {\"k\": \"leaf\", \"op\": \"+\"}}}}\n"
+    );
+}
+
+/// A sum node holds its own copy of a variant's fields, which only a write can tell from the boxed
+/// union, so a program that writes such a field holds the union boxed and every write arrives.
+#[test]
+fn test_a_program_that_writes_a_variant_field_keeps_the_union_boxed() {
+    let head = r##"import { print } from "std/io"
+import { push } from "std/array"
+type L = { "type": "l", "n": Int32 }
+type R = { "type": "r", "u": "x" | "y", "next": T | Null }
+type T = L | R
+val h: T = { "type": "r", "u": "x", "next": null }
+"##;
+    let written = [r#"{"type": "r", "u": "y", "next": null}"#];
+    for body in [
+        "  val e: R[] = [g]\n  e[0][\"u\"] = \"y\"\n",
+        "  val m: { String: R } = { \"k\": g }\n  val d = m[\"k\"]\n  if d != null then d[\"u\"] = \"y\"\n",
+        "  val set = (r: R): Null => r[\"u\"] = \"y\"\n  set(g)\n",
+        "  val set = (r: R): Null => r[\"u\"] = \"y\"\n  val call = (f: (R) => Null, r: R): Null => f(r)\n  call(set, g)\n",
+        "  val a: AnyVal = g\n  val key = \"u\"\n  a[key] = \"y\"\n",
+    ] {
+        let source = format!("{head}val g = h\nif g is R then\n{body}print(h)\n");
+        assert_eq!(run(&source), written, "{source}");
+        assert!(reads_fields_by_name(&source), "{source}");
+    }
+}
+
+/// The layout follows the whole program: a module that was checked and cached before another one
+/// gained a write to its union's field is built to match, and back again.
+#[test]
+fn test_a_write_in_one_module_boxes_the_union_of_a_cached_one() {
+    let shape = r##"export type L = { "type": "l", "n": Int32 }
+export type R = { "type": "r", "u": "x" | "y", "next": T | Null }
+export type T = L | R
+export val make = (): T => { "type": "r", "u": "x", "next": null }
+export val show = (t: T): String =>
+  match t
+    is L => "l ${t["n"]}"
+    is R => "r ${t["u"]}"
+"##;
+    let reads = r##"import { print } from "std/io"
+import { make, show } from "b"
+val h = make()
+print(show(h))
+"##;
+    let writes = r##"import { print } from "std/io"
+import { push } from "std/array"
+import { make, show, R } from "b"
+val h = make()
+if h is R then
+  val e: R[] = [h]
+  e[0]["u"] = "y"
+print(show(h))
+"##;
+    let tag = "literal_union_layout";
+    for (main, want) in [(reads, "r x"), (writes, "r y"), (reads, "r x"), (writes, "r y")] {
+        assert_eq!(run_entry_cycle(tag, main, shape).trim(), want);
+    }
+}

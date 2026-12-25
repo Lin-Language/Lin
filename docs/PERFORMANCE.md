@@ -317,7 +317,7 @@ so a tree very deep along a non-tail field can still exhaust the stack). The top
 | Technique | Where | Introduced | Effect |
 |---|---|---|---|
 | **Keep-packed boxes.** A record or sum node in a union or `AnyVal` slot is boxed by pointer (`TAG_RECORD`, `TAG_SUMNODE`) instead of materialised as a map; readers dispatch on the tag. A union does this for a record laid out as one of its record members when no other member can see it as a map (not a string-keyed map, nor an open record the record could be taken for): a call returning `R \| Error` went from about 120 to 22 ns | codegen `boxing.rs`, `Type::union_keeps_record_packed` | `81052a96`, `9b722eb1` | removed a whole-record materialisation per iteration in RAPTOR's hottest loop |
-| **Reads of a boxed union in place.** A variant of a union that is not a sum node (one with a list of the union in it, say) is held as a map. A field read through the narrowed name converted the whole map to a record to read one field, and the tag test copied the tag into a box; a number, boolean or string is now read from the map or record itself, and the tag is compared where it is. A record going into a map slot of its own type is no longer boxed on the heap for the store, and a `match` whose value is discarded boxes nothing | `lin-ir` `narrowed_read.rs`, `lower/match_.rs` `emit_discriminator`, `lower/stmt.rs` `discarded_union_branches`; codegen `data/index.rs` `boxed_record_field`, `record_slot_view` | | a rule interpreter 322 → 155 ms; event replay over a map of records 198 → 153 ms |
+| **Reads of a boxed union in place.** A variant of a union that is not a sum node is held as a map. A field read through the narrowed name converted the whole map to a record to read one field, and the tag test copied the tag into a box; a number, boolean or string is now read from the map or record itself, and the tag is compared where it is. A record going into a map slot of its own type is no longer boxed on the heap for the store, and a `match` whose value is discarded boxes nothing. It costs `micro_map_rmw` 0.34% to 0.78% more instructions, for an attribute that is now correct | `lin-ir` `narrowed_read.rs`, `lower/match_.rs` `emit_discriminator`, `lower/stmt.rs` `discarded_union_branches`; codegen `data/index.rs` `boxed_record_field`, `record_slot_view` | | a rule interpreter 322 → 155 ms; event replay over a map of records 198 → 153 ms |
 | **Same-layout records alias.** A boxed record whose named descriptor is the target's is retained, not projected; across the closure ABI and in partial application too. Records that differ only in a tagged field's type are copied, never aliased (`named_desc_same` never proves two tagged rows equal) | codegen `sealed_project_from_hint` | #628, `a5bee534` | |
 | **Tagged slots.** Fields of any union, `AnyVal`, function or handle type are 16-byte inline `TaggedVal`s (not pointers to boxes, so payload copies stay bitwise and a write allocates nothing), so every named record packs; concrete scalars, strings, arrays and maps are stored into them inline | codegen `store_field_slot` | #622, ADR-025 | `record_nullable_fields` −41%, dijkstra −17% |
 | **Integer-literal unions as `i32` slots** (`DayOfWeek`), and direct GEP indexing of `{ IntLitUnion: V }` records | codegen `types.rs` | `43eec071`, `7edf9d5e` | RAPTOR GROUP −12% |
@@ -1371,11 +1371,25 @@ in brackets.
 
 What is left where Lin is behind:
 
-- **A tagged union with a list of itself** (`All = { "rules": Rule[] }`) is not a sum node: only a direct
-  self-reference is. Its variants are maps, every field read is a lookup by name and every `is` test a runtime
-  call. Making `Self[]` and `{ String: Self }` children eligible for sum nodes is the change that closes it.
-- **A record with fields its literal leaves out** (`{ "port": 8000 }` for a record of nullable fields) is held as
-  a map, and each read of it at the record type converts it.
+- **A recursive union with a literal-union field** was held as maps: see the next section.
+- **A record with fields its literal leaves out**, stored into a map value or a union slot, kept the literal's
+  shape, and each read of it at the record type converted it (#1413).
+
+### Recursive unions with literal-union fields
+
+A variant field such as `"op": "<" | ">" | "=="` beside a self child kept two spellings of one field layout
+from comparing equal, so the union was not a sum node: its variants were maps, every field read a lookup by
+name and every `is` test a runtime call. Lists and maps of the union were never the cause. Layout is now
+compared on the stored spelling (`Type::stored_spelling`): the rule interpreter went from 3,677M to 667M
+instructions and 150 to 37 ms.
+
+**Only in a program that never writes such a field.** A sum node holds its own copy of a variant's fields,
+which only a write can tell from the maps. So if any module of the program assigns a field whose name one of
+the union's variants holds, at any depth, on a record, union, `AnyVal` or generic value, the union is held as
+maps, as before, and so is any union sharing a variant with it. A computed key on such a value, or a foreign
+function handed one, does the same to every such union. One write can therefore make reads elsewhere slower,
+even a write to an unrelated record with a field of the same name (`Type::keep_written_unions_boxed`,
+`lin-ir` `written_fields.rs`). `LIN_TRACE_UNIONS=1 lin build` prints the unions held back and why.
 
 ### JSON against Go and Node (2026-12-25)
 

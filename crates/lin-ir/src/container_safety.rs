@@ -607,6 +607,8 @@ impl<'a> Pass<'a> {
                 "put a copy of your own into the union (`{ ...value }`), or give the union a member that types the value's fields as they are, which shares it".to_string()
             } else if returned {
                 format!("declare the function's return type as `{caller}` so it returns the record itself, or have the function build its own copy of it (`{{ ...value }}`)")
+            } else if matches!(caller, Type::Union(_)) && crate::anon_safety::stored_as_sum(&unfolded(caller)) {
+                format!("write the field on the value where it was tested (`name[\"field\"] = ..` in that arm changes the original), or store it as the union it is (a list of the union, not of `{declared}`), which shares it")
             } else {
                 format!("write through the name that was tested (`name[\"field\"] = ..` changes the original), or work on a copy of your own (`val copy = {{ ...value }}`)")
             };
