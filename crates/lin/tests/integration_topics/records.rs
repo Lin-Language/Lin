@@ -18376,3 +18376,81 @@ print(n)
 "##;
     assert_eq!(run(source), [r#"{"u": 2, "s": null}"#, r#"{"u": 2}"#]);
 }
+
+/// A record whose fields include a recursive union is held as a map. A record written to one of its fields is the
+/// record the slot holds, so a write through either name is seen by the other.
+#[test]
+fn test_a_record_written_to_a_field_of_a_map_held_record_is_not_copied() {
+    let source = r#"import { print } from "std/io"
+import { for } from "std/iter"
+type A = { "k": "a", "n": Int32, "in": S | Null, "o": S | Int32 }
+type S = A | { "k": "b" }
+type R = { "u": Int32 }
+type Node = { "u": Int32, "next": Node | Null }
+type Box = { "r": R, "g": S }
+type Opt = { "r": R | Null, "g": S }
+type Rec = { "r": Node, "g": S }
+type Deep = { "b": Box, "g": S }
+val g0 = (): S => { "k": "b" }
+val fresh = (): R => { "u": 1 }
+val box = (): Box => { "r": fresh(), "g": g0() }
+val put = (h: Box, r: R): Null =>
+  h["r"] = r
+  null
+val moduleBox: Box = box()
+val moduleRecord: R = fresh()
+val seen = (holder: Box, r: R): Null =>
+  r["u"] = r["u"] + 1
+  print("${holder["r"]["u"]} ${r["u"]}")
+  holder["r"]["u"] = holder["r"]["u"] + 1
+  print("${holder["r"]["u"]} ${r["u"]}")
+val run = () =>
+  val a = box()
+  val ra = fresh()
+  a["r"] = ra
+  seen(a, ra)
+  val b = box()
+  val rb = fresh()
+  put(b, rb)
+  seen(b, rb)
+  val inferred = { "r": fresh(), "g": g0() }
+  val ri = fresh()
+  inferred["r"] = ri
+  seen(inferred, ri)
+  val d: Deep = { "b": box(), "g": g0() }
+  val rd = fresh()
+  d["b"]["r"] = rd
+  seen(d["b"], rd)
+  val bs: Box[] = [box()]
+  val rl = fresh()
+  bs[0]["r"] = rl
+  seen(bs[0], rl)
+  val c = box()
+  val rc = fresh()
+  val either: Box | Opt = c
+  either["r"] = rc
+  seen(c, rc)
+  val e = box()
+  val re = fresh()
+  [re].for(v => e["r"] = v)
+  seen(e, re)
+  val o: Opt = { "r": null, "g": g0() }
+  val ro = fresh()
+  val either2: Opt | Box = o
+  either2["r"] = ro
+  ro["u"] = 5
+  val held = o["r"]
+  if held != null then print(held["u"])
+  val rec: Rec = { "r": { "u": 1, "next": null }, "g": g0() }
+  val node: Node = { "u": 1, "next": null }
+  rec["r"] = node
+  node["u"] = 6
+  print(rec["r"]["u"])
+  moduleBox["r"] = moduleRecord
+  seen(moduleBox, moduleRecord)
+run()
+"#;
+    let mut expected = ["2 2", "3 3"].repeat(7);
+    expected.extend(["5", "6", "2 2", "3 3"]);
+    assert_eq!(run_rc_strict(source), expected);
+}
