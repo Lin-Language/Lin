@@ -3092,6 +3092,28 @@ unsafe fn record_key_string(sealed: *const u8, named_desc: *const u8) -> String 
     object_key_string(pairs)
 }
 
+/// Copy `len` bytes, a piece of up to [`SHORT_STRING`] of them by two loads that overlap in the
+/// middle, so that a short piece costs no call. Nothing outside `src..src + len` is read.
+#[inline(always)]
+unsafe fn copy_piece(src: *const u8, dst: *mut u8, len: usize) {
+    if len > SHORT_STRING {
+        std::ptr::copy_nonoverlapping(src, dst, len);
+    } else if len >= 8 {
+        let (a, b) = (src.cast::<u64>().read_unaligned(), src.add(len - 8).cast::<u64>().read_unaligned());
+        dst.cast::<u64>().write_unaligned(a);
+        dst.add(len - 8).cast::<u64>().write_unaligned(b);
+    } else if len >= 4 {
+        let (a, b) = (src.cast::<u32>().read_unaligned(), src.add(len - 4).cast::<u32>().read_unaligned());
+        dst.cast::<u32>().write_unaligned(a);
+        dst.add(len - 4).cast::<u32>().write_unaligned(b);
+    } else if len > 0 {
+        let (a, b, c) = (*src, *src.add(len / 2), *src.add(len - 1));
+        *dst = a;
+        *dst.add(len / 2) = b;
+        *dst.add(len - 1) = c;
+    }
+}
+
 /// Join an array of strings with a separator in a single allocation.
 /// `arr` must be a LinArray* of LinString* elements (TAG_STR).
 #[no_mangle]
@@ -3117,11 +3139,11 @@ pub unsafe extern "C-unwind" fn lin_string_join_arr(arr: *const crate::array::Li
     let mut dst = (*result).data.as_mut_ptr();
     for i in 0..n {
         if i > 0 {
-            std::ptr::copy_nonoverlapping(sep.as_ptr(), dst, sep_len);
+            copy_piece(sep.as_ptr(), dst, sep_len);
             dst = dst.add(sep_len);
         }
         let s = part(i);
-        std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+        copy_piece(s.as_ptr(), dst, s.len());
         dst = dst.add(s.len());
     }
     result
@@ -4543,6 +4565,22 @@ mod unchanged_tests {
                 (*r).refcount = 1;
                 lin_string_release(r);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod copy_piece_tests {
+    use super::copy_piece;
+
+    #[test]
+    fn copies_every_length_exactly() {
+        for len in 0..40usize {
+            let src: Box<[u8]> = (0..len).map(|i| i as u8 + 1).collect();
+            let mut dst = vec![0xEEu8; len + 8];
+            unsafe { copy_piece(src.as_ptr(), dst.as_mut_ptr(), len) };
+            assert_eq!(&dst[..len], &src[..]);
+            assert!(dst[len..].iter().all(|&b| b == 0xEE), "wrote past {len}");
         }
     }
 }
