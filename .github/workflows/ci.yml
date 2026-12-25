@@ -677,7 +677,7 @@ jobs:
           RUSTFLAGS: "-Zsanitizer=thread"
           RUSTDOCFLAGS: "-Zsanitizer=thread"
           # The runtime intentionally retains program-lifetime globals; TSan only flags races.
-          TSAN_OPTIONS: report_signal_unsafe=0
+          TSAN_OPTIONS: report_signal_unsafe=0:allocator_may_return_null=1
         run: |
           # --lib: run the unit-test suite (which holds the multi-threaded race tests). Doctests
           # are skipped — under -Zbuild-std rustdoc can't reconcile the sanitizer ABI across a
