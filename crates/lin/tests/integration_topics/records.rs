@@ -18021,3 +18021,35 @@ if a != null then print("${a.keys()} ${a has { "host" }}")
         ]
     );
 }
+
+/// A record list built by a callback in a `Number` body is the list that `push` then writes to.
+#[test]
+fn test_a_push_into_a_list_a_callback_made_under_number_is_kept() {
+    for ty in ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64"] {
+        let program = format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push, length, sortBy }} from "std/array"
+import {{ map, filter, flatMap, reduce, concat }} from "std/iter"
+val mk = <T, U>(x: T, g: (T) => U): U[] => [g(x)]
+val f = (xs: Number[]): Null =>
+  val mapped = xs.map(x => {{ "v": x }})
+  mapped.push({{ "v": xs[0] }})
+  val made = mk(xs[0], x => {{ "v": x }})
+  made.push({{ "v": xs[0] }})
+  val nested = xs.map(x => [x].map(y => {{ "v": y }}))
+  nested[0].push({{ "v": xs[0] }})
+  val flat = xs.flatMap(x => [{{ "v": x }}])
+  flat.push({{ "v": xs[0] }})
+  val kept = mapped.filter(r => r["v"] == xs[0])
+  kept.push({{ "v": xs[0] }})
+  val sorted = mapped.sortBy(r => r["v"])
+  sorted.push({{ "v": xs[0] }})
+  print("${{mapped.length()}} ${{made.length()}} ${{nested[0].length()}} ${{flat.length()}} ${{kept.length()}} ${{sorted.length()}}")
+val a: {ty} = 5
+f([a, a])
+"#
+        );
+        assert_eq!(run_rc_exact(&program), vec!["3 2 2 3 4 4"], "{ty}");
+    }
+}
