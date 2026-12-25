@@ -143,7 +143,7 @@ mod tests {
     use std::sync::{Condvar, Mutex};
 
     fn on_cached_thread(f: impl FnOnce() + Send + 'static) {
-        let promise = Arc::new((Mutex::new(PromiseState::Pending), Condvar::new()));
+        let promise = Arc::new((Mutex::new(PromiseState::Pending(false)), Condvar::new()));
         run(
             Arc::clone(&promise),
             Box::new(move || {
@@ -152,7 +152,7 @@ mod tests {
             }),
         );
         let state = promise.0.lock().unwrap();
-        drop(promise.1.wait_while(state, |s| matches!(s, PromiseState::Pending)).unwrap());
+        crate::async_rt::wait_pending(&promise.1, state, None);
     }
 
     fn blocked(sig: i32) -> bool {
