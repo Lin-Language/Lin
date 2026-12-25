@@ -51,7 +51,8 @@ export val readStream = (path: String): Stream<UInt8[]> =>
 
 // Adapter: split the upstream byte stream into `String` lines on `\n`, `\r\n` or a lone `\r` (terminators dropped). Lazy (no reads yet).
 // @param s  the upstream byte stream.
-// @returns a `Stream<String>`. A single line is capped at 64 MiB, so a newline-less input fails
+// @returns a `Stream<String>`. A line which is not valid UTF-8 fails in-band with an `Error`, as does
+//   a read. A single line is capped at 64 MiB, so a newline-less input fails
 //   in-band with an `Error` rather than buffering the whole stream; use `linesMax` to change the
 //   cap.
 // @example readStream("access.log").lines().for(line => print(line))   // `for` from std/iter
@@ -61,7 +62,8 @@ export val lines = (s: Stream<UInt8[]>): Stream<String> =>
 // Adapter: like `lines`, but with an explicit per-line byte cap. Lazy.
 // @param s         the upstream byte stream.
 // @param maxBytes  the per-line cap in bytes; `n <= 0` keeps the 64 MiB default.
-// @returns a `Stream<String>`; a line exceeding the cap fails in-band with an `Error`.
+// @returns a `Stream<String>`; a line exceeding the cap, or not valid UTF-8, fails in-band with an
+//   `Error`.
 export val linesMax = (s: Stream<UInt8[]>, maxBytes: Int32): Stream<String> =>
   lin_stream_lines(s, maxBytes)
 

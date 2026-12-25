@@ -855,6 +855,22 @@ impl LinesSource {
         ))
     }
 }
+/// A line as a `String`, or a failure to read it: bytes which are not UTF-8 are not replaced, as
+/// `readFile` does not replace them.
+unsafe fn line_outcome(bytes: &[u8]) -> TaggedOutcome {
+    use crate::tagged::{alloc_tagged, TAG_STR};
+    // As in `string_to_tagged`, the ASCII check is the cheap one for short text.
+    let text = if bytes.is_ascii() {
+        std::str::from_utf8_unchecked(bytes)
+    } else {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => return TaggedOutcome::Err("stream did not contain valid UTF-8".to_string()),
+        }
+    };
+    TaggedOutcome::Item(alloc_tagged(TAG_STR, crate::fs::make_string(text) as u64))
+}
+
 impl StreamSource for LinesSource {
     unsafe fn reads_file(&self, file: (u64, u64)) -> bool {
         self.up.reads_file(file)
@@ -877,9 +893,9 @@ impl StreamSource for LinesSource {
                 if len > self.max_line_bytes {
                     return self.too_long();
                 }
-                let line = string_to_tagged(&self.buf.as_slice()[..len]);
+                let line = line_outcome(&self.buf.as_slice()[..len]);
                 self.buf.consume(taken);
-                return TaggedOutcome::Item(line);
+                return line;
             }
             if self.upstream_done {
                 // Flush a final unterminated line, if any.
@@ -889,10 +905,10 @@ impl StreamSource for LinesSource {
                 if self.buf.len() > self.max_line_bytes {
                     return self.too_long();
                 }
-                let line = string_to_tagged(self.buf.as_slice());
+                let line = line_outcome(self.buf.as_slice());
                 self.buf.clear();
                 self.scanned = 0;
-                return TaggedOutcome::Item(line);
+                return line;
             }
             // What is buffered is the start of one line, ending perhaps in a `\r` held back.
             if self.buf.len() - usize::from(self.buf.as_slice().ends_with(b"\r")) > self.max_line_bytes {

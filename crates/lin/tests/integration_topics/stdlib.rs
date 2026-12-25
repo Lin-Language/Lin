@@ -6147,3 +6147,26 @@ one(realpath("{root}/to_bad"))
     assert!(out[2].ends_with("the link target bad\u{fffd} is not valid UTF-8"), "{out:?}");
     assert!(out[3].ends_with("/t/sub/bad\u{fffd} is not valid UTF-8"), "{out:?}");
 }
+
+#[cfg(unix)]
+#[test]
+fn test_a_line_which_is_not_utf8_is_an_error_not_replaced() {
+    let (_dir, root) = fs_sandbox();
+    std::fs::write(format!("{root}/mid"), b"ok\nbad\xff\nlast\n").unwrap();
+    std::fs::write(format!("{root}/end"), b"ok\n\xc3").unwrap();
+    std::fs::write(format!("{root}/good"), "h\u{e9}\n\u{20ac}").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream, lines }} from "std/stream"
+import {{ for }} from "std/iter"
+val show = (path: String) =>
+  val r = readStream(path).lines().for(line => print(line))
+  if r is Error then print(r["message"]) else print("end")
+show("{root}/mid")
+show("{root}/end")
+show("{root}/good")
+"#
+    ));
+    let bad = "stream did not contain valid UTF-8";
+    assert_eq!(out, vec!["ok", bad, "ok", bad, "h\u{e9}", "\u{20ac}", "end"]);
+}

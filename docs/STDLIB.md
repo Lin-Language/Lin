@@ -4566,7 +4566,7 @@ match text
 val lines: (Stream<UInt8[]>) -> Stream<String>
 ```
 
-Lazily views a byte stream as a stream of lines (splitting on `\n`, `\r\n` and a lone `\r`, like `std/string` `lines`, decoding UTF-8 per line). An adapter — it reads nothing until driven.
+Lazily views a byte stream as a stream of lines (splitting on `\n`, `\r\n` and a lone `\r`, like `std/string` `lines`, decoding UTF-8 per line). An adapter — it reads nothing until driven. A line which is not valid UTF-8 is an in-band `Error`, as a failed read is.
 
 ```txt
 readStream("access.log").lines().for(line => print(line))   // `for` from std/iter
