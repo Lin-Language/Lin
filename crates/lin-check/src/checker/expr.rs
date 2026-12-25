@@ -5678,7 +5678,28 @@ impl Checker {
                     // threaded through `literal_variants` (it only kept the field maps). These
                     // tagged-union variants are not packed as sealed scalar arrays, so directing
                     // them UNSEALED preserves existing behaviour (the discriminant still narrows).
-                    Some(vf) => Ok(Some(self.check_object_fields(fields, vf, false, span)?)),
+                    Some(vf) => {
+                        // A recursive union that holds its records by pointer takes a literal spelling one
+                        // of them, keys in order, as that record.
+                        let record = expected.is_boxed_record_union()
+                            && Type::is_record_union_member(vf)
+                            && fields.len() == vf.len()
+                            && fields.iter().zip(vf.keys()).all(|(f, key)| {
+                                matches!(f, ObjectField::Pair(Expr::StringLit(name, _), _) if name == key)
+                            });
+                        let mut typed = self.check_object_fields(fields, vf, record, span)?;
+                        // Typed as the member itself, so the record has that member's layout and no
+                        // read of it has to convert it.
+                        if record {
+                            let member = bodies.iter().find(|m| {
+                                matches!(m, Type::Object { fields: f, .. } if std::ptr::eq(&**f, *vf))
+                            });
+                            if let (Some(Type::Object { fields: f, name, .. }), TypedExpr::MakeObject { ty, .. }) = (member, &mut typed) {
+                                *ty = Type::Object { fields: f.clone(), sealed: true, name: name.clone() };
+                            }
+                        }
+                        Ok(Some(typed))
+                    }
                     None => {
                         // An integer tag written as something other than a literal (a `val` of the
                         // tag's type) is judged by the compatibility check.
@@ -5878,7 +5899,8 @@ impl Checker {
         }
         self.in_tail_position = saved_tail;
         if sealed
-            && expected_fields.values().all(|t| t.is_sealed_field() && !self.mentions_shape_var(t))
+            && Type::sealable_record_fields(expected_fields)
+            && !expected_fields.values().any(|t| self.mentions_shape_var(t))
             && obj_type.keys().all(|k| expected_fields.contains_key(k.as_str()))
         {
             for (key, ft) in expected_fields {
@@ -5924,7 +5946,7 @@ impl Checker {
         // via the sealed-record path (codegen checks `is_sum_type` and routes to SumNode reads),
         // so no consumer/producer repr mismatch arises.
         let all_fields_sealed =
-            !obj_type.is_empty() && obj_type.values().all(|t| t.is_sealed_field());
+            !obj_type.is_empty() && Type::sealable_record_fields(&obj_type);
         let has_sum_field = obj_type.values().any(|t| Type::sum_type_eligible(t));
         // A self-recursive child field (`next: Node | Null`, a `Named` alias) is accepted by
         // `is_sealed_field` eagerly, on the promise that the named record is itself sealed. When the
@@ -5937,7 +5959,7 @@ impl Checker {
                 && ms.iter().all(|m| matches!(m, Type::Named(_) | Type::Null)),
             _ => false,
         };
-        let expected_sealable = expected_fields.values().all(|t| t.is_sealed_field());
+        let expected_sealable = Type::sealable_record_fields(expected_fields);
         let unsealable_named_child = !expected_sealable && obj_type.values().any(|t| named_child(t));
         // A declared record with no packed form (a recursive field) is held as a boxed record. Its literal is
         // typed as declared, never by its values: a packed layout of its own would be converted, so copied,

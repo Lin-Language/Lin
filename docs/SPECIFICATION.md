@@ -901,7 +901,9 @@ seen by every other holder. That holds however the union's other members type th
 into a `String`) is a runtime error. Where `U` includes a map, a write through the union works when the
 value is a map; when it is a record, a write that the record cannot hold (a new key, or a value its
 field's type refuses) is a runtime error, and so is every write made where `is` has narrowed the value
-to the map type. It is a converted copy, as below, only in a tagged sum type.
+to the map type. That map is a copy made where it is taken, so a later write to the record does not show
+in it. It is a converted copy, as below, only in a tagged sum type.
+A variant of a recursive union of records is such a record, a literal written at the union included.
 Every record is mutable: there is no `mut` or read-only modifier. The compiler infers which
 record types no code of the program ever writes and may then hold such a record by value
 instead of by reference (`docs/PERFORMANCE.md` § Immutability inference and § Copy records); a record that is never written behaves the same
@@ -3326,7 +3328,7 @@ val results = parallel(
 
 **`frozen(v)` returns the plain type `T`, so readers are oblivious to freezing** — the frozen value is passed wherever a `T` is expected and indexing into it (`timetable["WAT"]["routes"][3]`) is plain pointer-chasing into the shared graph, no lock, no copy.
 
-**Read-only-ness is by lifetime, not yet by the type system.** The design's compile-time *read-only coercion* — accepting a `Frozen<T>` in a `T` slot only if the callee provably does not mutate it, via an interprocedural mutation-inference pass — is **deferred** (it needs a dedicated `Type::Frozen` variant; ADR-044). Today `frozen(v): T` keeps the plain type, so reads "just work", but *mutating* a frozen value is **not** a compile error, and a write through a statically typed place (`arr.push(x)`, `arr[i] = x`, `m[k] = v`, `r["f"] = v`) is performed in place; only a runtime-keyed field write on a frozen record faults. Treat frozen data as read-only by convention: writing it while other threads read it is a data race.
+**Read-only-ness is by lifetime, not yet by the type system.** The design's compile-time *read-only coercion* — accepting a `Frozen<T>` in a `T` slot only if the callee provably does not mutate it, via an interprocedural mutation-inference pass — is **deferred** (it needs a dedicated `Type::Frozen` variant; ADR-044). Today `frozen(v): T` keeps the plain type, so reads "just work", but *mutating* a frozen value is **not** a compile error, and a write through a statically typed place (`arr.push(x)`, `arr[i] = x`, `m[k] = v`, `r["f"] = v`) is performed in place; only two writes on a frozen record fault: a field write through a runtime key, and a field write made where `match` or `is` has narrowed a sum type or a recursive union of records to a variant. Treat frozen data as read-only by convention: writing it while other threads read it is a data race.
 
 **Lifetime — immortal ⇒ never freed.** `frozen` is for load-once, program-lifetime reference data: one O(size) seal at startup, then free for the program's life. A `frozen()` value created-and-discarded in a loop **leaks**. `frozen(v)` requires `v` transferable/acyclic, same as `shared`. A frozen graph is acyclic and immutable, so unlike `Shared<T>` it adds no deadlock and no new cycle hazard.
 

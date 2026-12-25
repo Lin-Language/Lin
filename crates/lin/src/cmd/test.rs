@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 
-use super::{describe_signal, killing_signal};
+use super::{describe_signal, killing_signal, walk};
 
 #[derive(clap::ValueEnum, Clone, Default, PartialEq)]
 pub enum CoverageFormat {
@@ -962,28 +962,24 @@ pub fn collect_test_files(paths: &[String], filter: Option<&str>) -> Vec<PathBuf
         paths.to_vec()
     };
 
+    let mut dirs: Vec<PathBuf> = Vec::new();
     for input in &inputs {
         let has_glob = input.contains('*') || input.contains('?') || input.contains('[');
         if has_glob {
-            match glob::glob(input) {
-                Ok(entries) => {
-                    for entry in entries.flatten() {
-                        if is_test_lin(&entry) {
-                            files.push(entry);
-                        }
-                    }
-                }
+            match glob_test_files(input) {
+                Ok(found) => files.extend(found),
                 Err(e) => eprintln!("Invalid glob pattern '{}': {}", input, e),
             }
         } else {
             let path = PathBuf::from(input);
             if path.is_dir() {
-                collect_from_dir(&path, &mut files);
+                dirs.push(path);
             } else if is_test_lin(&path) {
                 files.push(path);
             }
         }
     }
+    files.extend(test_files_under(&dirs));
 
     files.sort();
     files.dedup();
@@ -995,22 +991,36 @@ pub fn collect_test_files(paths: &[String], filter: Option<&str>) -> Vec<PathBuf
     files
 }
 
-fn collect_from_dir(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
-    let entries = match std::fs::read_dir(dir) {
-        Ok(e) => e,
-        Err(e) => {
-            eprintln!("Cannot read {}: {}", dir.display(), e);
-            return;
-        }
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p.is_dir() {
-            collect_from_dir(&p, out);
-        } else if is_test_lin(&p) {
-            out.push(p);
-        }
+fn test_files_under(dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let unreadable = |dir: &std::path::Path, e| eprintln!("Cannot read {}: {}", dir.display(), e);
+    let mut files = walk::files_under(dirs, |_| true, unreadable);
+    files.retain(|p| is_test_lin(p));
+    files
+}
+
+/// The test files matching `pattern`. `glob` follows links without end under `**`, so such a pattern
+/// is matched against the files of a walk.
+fn glob_test_files(pattern: &str) -> Result<Vec<PathBuf>, glob::PatternError> {
+    if !pattern.contains("**") {
+        return Ok(glob::glob(pattern)?.flatten().filter(|p| is_test_lin(p)).collect());
     }
+    let matcher = glob::Pattern::new(pattern.strip_prefix("./").unwrap_or(pattern))?;
+    let options = glob::MatchOptions { require_literal_separator: true, ..Default::default() };
+    let mut root: PathBuf = std::path::Path::new(pattern)
+        .components()
+        .take_while(|c| !c.as_os_str().to_string_lossy().contains(['*', '?', '[']))
+        .collect();
+    if root.as_os_str().is_empty() {
+        root.push(".");
+    }
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    Ok(test_files_under(&[root])
+        .into_iter()
+        .map(walk::without_dot)
+        .filter(|p| matcher.matches_path_with(p, options))
+        .collect())
 }
 
 fn is_test_lin(p: &std::path::Path) -> bool {

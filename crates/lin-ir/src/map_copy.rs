@@ -207,6 +207,10 @@ fn merged(graph: CopyGraph) -> CopyGraph {
 /// The fields of each record held as a map that a value of type `ty` can be. A sum's variants are
 /// nodes, which the conversion into the sum builds, so they are none of these.
 fn map_records(ty: &Type) -> Vec<IndexMap<String, Type>> {
+    Type::by_map_layout_rules(|| records_held_as_maps(ty))
+}
+
+fn records_held_as_maps(ty: &Type) -> Vec<IndexMap<String, Type>> {
     if packed_by_name(ty) {
         return Vec::new();
     }

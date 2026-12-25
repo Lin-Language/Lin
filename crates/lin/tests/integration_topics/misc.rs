@@ -4278,3 +4278,101 @@ else
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), expected, "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// `lin args` in `dir`, killed and failed if it has not finished after a minute.
+#[cfg(unix)]
+fn lin_in(dir: &std::path::Path, args: &[&str]) -> (bool, String) {
+    let (stdout, stderr) = (dir.join("stdout"), dir.join("stderr"));
+    let mut child = lin_cmd()
+        .current_dir(dir)
+        .args(args)
+        .stdout(std::fs::File::create(&stdout).unwrap())
+        .stderr(std::fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("lin {args:?} did not finish");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let out = std::fs::read_to_string(&stdout).unwrap() + &std::fs::read_to_string(&stderr).unwrap();
+    (status.success(), out)
+}
+
+#[cfg(unix)]
+const PASSING_TEST: &str = r#"import { expect, toBe, test, suite, run } from "std/test"
+run(suite("s", [test("t", () => return [expect(1).toBe(1)])]))
+"#;
+
+/// The test files `output` says passed, by name: they are reported as they finish.
+#[cfg(unix)]
+fn tested(output: &str) -> Vec<String> {
+    let mut names: Vec<String> = output
+        .lines()
+        .filter_map(|line| line.strip_prefix("PASS  "))
+        .map(|rest| rest.split_whitespace().next().unwrap().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[cfg(unix)]
+#[test]
+fn test_walking_packages_which_link_back_to_their_folder_ends() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::create_dir_all(dir.join("tree/src")).unwrap();
+    for package in ["a", "b"] {
+        let package = dir.join("tree/lin_modules").join(package);
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("own.test.lin"), PASSING_TEST).unwrap();
+        symlink("..", package.join("lin_modules")).unwrap();
+    }
+    // Sorts before `src`, and leads to it.
+    symlink("src", dir.join("tree/alias")).unwrap();
+    symlink("x.test.lin", dir.join("tree/src/again.test.lin")).unwrap();
+    std::fs::write(dir.join("tree/src/x.test.lin"), PASSING_TEST).unwrap();
+    std::fs::create_dir(dir.join("tree/.lin-cache")).unwrap();
+    let expected = ["lin_modules/a/own.test.lin", "lin_modules/b/own.test.lin", "src/x.test.lin"];
+    let from_here: Vec<String> = expected.iter().map(|path| format!("./{path}")).collect();
+
+    let (ok, out) = lin_in(&dir.join("tree"), &["test", "."]);
+    assert!(ok, "{out}");
+    assert_eq!(tested(&out), from_here, "{out}");
+    let (ok, out) = lin_in(&dir.join("tree"), &["test", "**/*.test.lin"]);
+    assert!(ok, "{out}");
+    assert_eq!(tested(&out), expected, "{out}");
+    for args in [["fmt", "--check", "."], ["migrate-return", "--check", "."]] {
+        let (ok, out) = lin_in(&dir.join("tree"), &args);
+        assert!(ok, "{out}");
+    }
+    let (ok, out) = lin_in(&dir.join("tree"), &["clean"]);
+    assert!(ok, "{out}");
+    assert!(!dir.join("tree/.lin-cache").exists(), "{out}");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_tests_in_a_linked_folder_outside_the_tree_are_run() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::create_dir_all(dir.join("tree")).unwrap();
+    std::fs::create_dir_all(dir.join("outside/deeper")).unwrap();
+    std::fs::write(dir.join("outside/deeper/far.test.lin"), PASSING_TEST).unwrap();
+    symlink("../outside", dir.join("tree/linked")).unwrap();
+    symlink("../outside", dir.join("tree/twice")).unwrap();
+    for args in [&["test", "tree"][..], &["test", "tree/**/*.test.lin"]] {
+        let (ok, out) = lin_in(dir, args);
+        assert!(ok, "{out}");
+        assert_eq!(tested(&out), ["tree/linked/deeper/far.test.lin"], "{out}");
+    }
+}

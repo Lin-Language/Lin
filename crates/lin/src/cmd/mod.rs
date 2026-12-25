@@ -6,6 +6,7 @@ pub mod migrate_return;
 pub mod run;
 pub mod test;
 pub mod update;
+pub mod walk;
 pub mod watch;
 
 /// The signal that ended a child process, if one did.
