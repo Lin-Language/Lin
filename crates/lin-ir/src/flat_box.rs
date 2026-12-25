@@ -12,7 +12,7 @@
 //! type stays a boxed `TaggedVal*`, converted once at its definition. A pair parameter with a use that
 //! cannot consume it is read through a boxed twin cloned at entry.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use lin_check::types::Type;
 
@@ -249,75 +249,112 @@ fn twin_param(func: &mut LinFunction, p: Temp) -> Temp {
     twin
 }
 
-/// The temps of `func` held as pairs: the greatest set closed under [`violations`]. A pair parameter
-/// with a use that cannot consume it is twinned, which can change the verdict on its neighbours, so
-/// the analysis repeats until it is stable.
-fn flat_box_temps(func: &mut LinFunction, boxed: &BoxedReturns) -> HashSet<Temp> {
+/// The temps of a function held as pairs, and its pair parameters with a use that cannot consume one.
+struct Pairs {
+    flat: HashSet<Temp>,
+    /// In the order found; each is read through a boxed twin ([`twin_param`]).
+    twinned: Vec<Temp>,
+}
+
+/// The greatest set of temps closed under [`violations`]. A pair parameter is always a pair; its uses
+/// that cannot consume it count as uses of its boxed twin, which is not one, so they are judged as if
+/// the parameter were not.
+fn pair_temps(func: &LinFunction, boxed: &BoxedReturns) -> Pairs {
     let (mut flat, params) = candidates(func);
+    let mut twinned: Vec<Temp> = Vec::new();
     loop {
         let bad = set_violations(func, &flat, boxed);
         if bad.is_empty() {
-            return flat;
+            return Pairs { flat, twinned };
         }
-        let mut twin: Vec<Temp> = Vec::new();
         for t in bad {
-            if params.contains(&t) {
-                if !twin.contains(&t) {
-                    twin.push(t);
-                }
-            } else {
-                flat.remove(&t);
+            if flat.remove(&t) && params.contains(&t) {
+                twinned.push(t);
             }
-        }
-        for p in twin {
-            twin_param(func, p);
         }
     }
 }
 
-/// The symbols of the functions that return boxes, over the whole program: the greatest set of pair
-/// returns in which every function [`returns_built_values`]. Marks them and holds every module's pairs.
+/// [`pair_temps`], with the boxed twins it calls for put into `func`.
+fn flat_box_temps(func: &mut LinFunction, boxed: &BoxedReturns) -> HashSet<Temp> {
+    let Pairs { mut flat, twinned } = pair_temps(func, boxed);
+    for p in twinned {
+        twin_param(func, p);
+        flat.insert(p);
+    }
+    flat
+}
+
+/// Marks the functions that return boxes and holds every module's pairs; gives the symbols of those
+/// functions. Pair returns are the greatest set in which every function [`returns_built_values`]: a
+/// function is judged once, and again only when something it calls turns out to return a box.
 pub fn mark_flat_box(modules: &mut [&mut LinModule]) -> HashSet<String> {
-    let mut boxed: Vec<BoxedReturns> = modules.iter().map(|_| BoxedReturns::default()).collect();
     for module in modules.iter_mut() {
         for func in &mut module.functions {
             declare_params(func);
         }
     }
-    let mut names: HashSet<String> = HashSet::new();
-    loop {
-        let mut changed = false;
-        for (module, boxed) in modules.iter().zip(&mut boxed) {
-            boxed.names.clone_from(&names);
-            for func in &module.functions {
-                if !is_heap_union(&func.ret_ty) || boxed.ids.contains(&func.id) {
-                    continue;
-                }
-                let mut trial = func.clone();
-                let keeps_box = func.name.as_ref().is_some_and(|n| names.contains(n)) || {
-                    let flat = flat_box_temps(&mut trial, boxed);
-                    !returns_built_values(&trial, &flat, boxed)
-                };
-                if keeps_box {
-                    boxed.ids.insert(func.id);
-                    names.extend(func.name.clone());
-                    boxed.names.extend(func.name.clone());
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    for (module, boxed) in modules.iter_mut().zip(&mut boxed) {
-        boxed.names.clone_from(&names);
+    let (ids, names) = boxed_returns(modules);
+    for (module, ids) in modules.iter_mut().zip(&ids) {
+        let boxed = BoxedReturns { ids, names: &names };
         for func in &mut module.functions {
-            func.boxed_return = boxed.ids.contains(&func.id);
-            mark_flat_box_fn(func, boxed);
+            func.boxed_return = ids.contains(&func.id);
+            mark_flat_box_fn(func, &boxed);
         }
     }
     names
+}
+
+/// The functions that return boxes, by id in each module and by symbol.
+fn boxed_returns(modules: &[&mut LinModule]) -> (Vec<HashSet<FuncId>>, HashSet<String>) {
+    type At = (usize, usize);
+    let mut work: VecDeque<At> = VecDeque::new();
+    let mut named: HashMap<&str, Vec<At>> = HashMap::new();
+    let mut callers_by_id: HashMap<(usize, FuncId), Vec<At>> = HashMap::new();
+    let mut callers_by_name: HashMap<&str, Vec<At>> = HashMap::new();
+    for (m, module) in modules.iter().enumerate() {
+        for (f, func) in module.functions.iter().enumerate() {
+            if !is_heap_union(&func.ret_ty) {
+                continue;
+            }
+            work.push_back((m, f));
+            if let Some(name) = &func.name {
+                named.entry(name).or_default().push((m, f));
+            }
+            for instr in func.blocks.iter().flat_map(|b| &b.instructions) {
+                match instr {
+                    Instruction::Call { callee: CallTarget::Direct(id), .. } => callers_by_id.entry((m, *id)).or_default().push((m, f)),
+                    Instruction::Call { callee: CallTarget::Named(n), .. } => callers_by_name.entry(n).or_default().push((m, f)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    let mut waiting: HashSet<At> = work.iter().copied().collect();
+    let mut ids: Vec<HashSet<FuncId>> = modules.iter().map(|_| HashSet::new()).collect();
+    let mut names: HashSet<String> = HashSet::new();
+    while let Some((m, f)) = work.pop_front() {
+        waiting.remove(&(m, f));
+        let func = &modules[m].functions[f];
+        if ids[m].contains(&func.id) {
+            continue;
+        }
+        let boxed = BoxedReturns { ids: &ids[m], names: &names };
+        let keeps_box = func.name.as_ref().is_some_and(|n| names.contains(n))
+            || !returns_built_values(func, &pair_temps(func, &boxed), &boxed);
+        if !keeps_box {
+            continue;
+        }
+        ids[m].insert(func.id);
+        let mut again: Vec<At> = callers_by_id.get(&(m, func.id)).into_iter().flatten().copied().collect();
+        if let Some(name) = &func.name {
+            if names.insert(name.clone()) {
+                again.extend(named.get(name.as_str()).into_iter().chain(callers_by_name.get(name.as_str())).flatten().copied());
+            }
+        }
+        work.extend(again.into_iter().filter(|&at| waiting.insert(at)));
+    }
+    (ids, names)
 }
 
 fn declare_params(func: &mut LinFunction) {
@@ -435,13 +472,12 @@ fn enters_pair_directly(func: &LinFunction, src: Temp, from_ty: &Type, to_ty: &T
 
 /// The functions that hand back a union of heap types as a box, not as a pair: by id in the module at
 /// hand, and by symbol across modules.
-#[derive(Default)]
-struct BoxedReturns {
-    ids: HashSet<FuncId>,
-    names: HashSet<String>,
+struct BoxedReturns<'a> {
+    ids: &'a HashSet<FuncId>,
+    names: &'a HashSet<String>,
 }
 
-impl BoxedReturns {
+impl BoxedReturns<'_> {
     fn has(&self, callee: &CallTarget) -> bool {
         match callee {
             CallTarget::Direct(id) => self.ids.contains(id),
@@ -454,7 +490,7 @@ impl BoxedReturns {
 /// Whether every value `func` returns is one it builds, is passed, or is handed as a pair. A function
 /// that returns a box it already holds (read from a map, a list, a field or a global, or given back by
 /// a function value) keeps returning boxes, since a pair would have its caller allocate a second one.
-fn returns_built_values(func: &LinFunction, flat: &HashSet<Temp>, boxed: &BoxedReturns) -> bool {
+fn returns_built_values(func: &LinFunction, pairs: &Pairs, boxed: &BoxedReturns) -> bool {
     let mut defs: HashMap<Temp, &Instruction> = HashMap::new();
     let mut work: Vec<Temp> = Vec::new();
     for block in &func.blocks {
@@ -470,16 +506,16 @@ fn returns_built_values(func: &LinFunction, flat: &HashSet<Temp>, boxed: &BoxedR
     let is_param = |t: &Temp| func.params.iter().any(|(p, _)| p == t);
     let mut seen: HashSet<Temp> = HashSet::new();
     while let Some(t) = work.pop() {
-        if !seen.insert(t) || is_param(&t) {
+        if !seen.insert(t) || is_param(&t) && !pairs.twinned.contains(&t) {
             continue;
         }
-        if !flat.contains(&t) {
+        if is_param(&t) || !pairs.flat.contains(&t) {
             return false;
         }
         match defs.get(&t) {
             Some(Instruction::Copy { src, .. } | Instruction::Bind { src, .. }) => work.push(*src),
             Some(Instruction::Phi { incomings, .. }) => work.extend(incomings.iter().map(|(t, _)| *t)),
-            Some(Instruction::Coerce { src, from_ty, to_ty, .. }) if flat.contains(src) && passes_as_pair(from_ty, to_ty) => {
+            Some(Instruction::Coerce { src, from_ty, to_ty, .. }) if pairs.flat.contains(src) && passes_as_pair(from_ty, to_ty) => {
                 work.push(*src)
             }
             Some(Instruction::Coerce { src, from_ty, to_ty, .. }) if enters_pair_directly(func, *src, from_ty, to_ty) => {}
