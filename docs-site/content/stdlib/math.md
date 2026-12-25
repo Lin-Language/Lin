@@ -71,7 +71,7 @@ Round `x` up to the nearest integer (toward positive infinity).
 val round = (x: Float64): Float64
 ```
 
-Round `x` to the nearest integer (ties round to the larger value).
+Round `x` to the nearest integer (halves round away from zero: `round(-2.5)` is `-3.0`).
 - **`x`** — the value to round.
 - **Returns** the nearest integer to `x`.
 
