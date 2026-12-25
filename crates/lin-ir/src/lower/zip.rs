@@ -300,6 +300,40 @@ pub(crate) fn map_walk_source<'a>(e: &'a TypedExpr, ctx: &LowerCtx) -> Option<(&
     (is_keys && (key.is_integer() || *key == Type::Str)).then_some((map, true))
 }
 
+/// `length(keys(m))`, and of `values(m)` or `entries(m)`: the map's length, without making the list.
+pub(crate) fn lower_map_list_length(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let [list] = args else { return None };
+    if callee(func, builder, ctx).as_deref() != Some("length") || *result_type != Type::Int32 {
+        return None;
+    }
+    let TypedExpr::Call { func: lister, args: maps, partial: false, .. } = peel_combinator_coerce(list, builder, ctx) else {
+        return None;
+    };
+    let map = match values_map_arg(lister, maps, ctx) {
+        Some(map) => map,
+        None => {
+            let [map] = maps.as_slice() else { return None };
+            let is_keys = matches!(lister.as_ref(), TypedExpr::LocalGet { slot, .. } if ctx.keys_spec_slots.contains(slot))
+                || other_library_callee(lister, ctx).is_some_and(|sym| sym.split('$').next() == Some("std_object_keys"));
+            (is_keys || is_entries(lister, ctx)).then_some(map)?
+        }
+    };
+    if !matches!(map.ty(), Type::Map { .. }) {
+        return None;
+    }
+    let map = lower_expr(map, builder, ctx);
+    let len = LoopSource::MapWalk { map, keys: true }.len(&Type::Null, builder);
+    let dst = builder.alloc_temp(Type::Int32);
+    builder.emit(Instruction::Coerce { dst, src: len, from_ty: Type::Int64, to_ty: Type::Int32 });
+    Some(dst)
+}
+
 /// `keys(m)[i]` over a String-keyed map, read from the map without building the list of its keys.
 pub(crate) fn lower_key_at(
     object: &TypedExpr,

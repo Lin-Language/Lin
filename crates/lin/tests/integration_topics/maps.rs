@@ -5076,3 +5076,38 @@ print("${m.keys()[0]} ${m.keys()[199]}")
     // A key, and the list of one key handed to `omit`, per step.
     assert!(total_big < total + 27_000 * 4, "a map per step: {total} -> {total_big}");
 }
+
+/// The length of `keys(m)`, `values(m)` and `entries(m)` is the map's, and no list is made for it.
+#[test]
+fn test_length_of_a_map_listing_makes_no_list() {
+    let src = r#"import { print } from "std/io"
+import { range, for, length } from "std/iter"
+import { keys, values, entries } from "std/object"
+
+type R = { "n": Int32 }
+val m: { String: R } = {}
+print("${m.keys().length()} ${length(values(m))} ${m.entries().length()}")
+range(0, 5).for(i => m["k${i}"] = { "n": i })
+val before = m.keys()
+m["late"] = { "n": 9 }
+print("${before.length()} ${m.keys().length()} ${length(values(m))} ${m.entries().length()}")
+val u: { Int32: (Int32 | String | Null) } = { 1: null, 2: "b" }
+print("${u.keys().length()} ${u.values().length()} ${u.entries().length()}")
+val make = (): { String: String[] } => { "x": ["y"] }
+print("${make().keys().length()} ${make().values().length()} ${make().entries().length()}")
+var total = 0
+range(0, 2000).for(i => total = total + m.keys().length() + m.values().length() + m.entries().length())
+print("${total}")
+"#;
+    let expected = ["0 0 0", "5 6 6 6", "2 2 2", "1 1 1", "36000"];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+    let Some((live, total)) = leak_counts_with_leak_runtime_env(src, "map_list_length", &[]) else {
+        eprintln!("NOT RUN: leak-count runtime missing (scripts/build-leakcount-runtime.sh)");
+        return;
+    };
+    assert!(total < 200, "a list per length: {total} allocations");
+    assert!(live < 40, "{live} allocations live");
+}
