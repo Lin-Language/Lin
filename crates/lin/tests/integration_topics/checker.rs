@@ -7215,3 +7215,20 @@ fn test_many_recursive_record_unions_check_in_bounded_time() {
     };
     assert!(status.success());
 }
+
+// A lambda pushed into a list of functions is reported as the argument at fault, as for a parameter.
+#[test]
+fn test_a_function_pushed_into_a_list_of_another_function_type_is_the_reported_argument() {
+    for (call, argument) in [("hs.push(e => c = c + e)", 2), ("hs.set(0, e => c = c + e)", 3)] {
+        let src = format!(
+            r#"import {{ push, set }} from "std/array"
+var c = 0
+val hs: ((Int32) => Null)[] = []
+{call}
+"#
+        );
+        let (ok, out) = check_source(&src);
+        let want = format!("Argument {argument} has type (Int32) => Int32, expected (Int32) => Null");
+        assert!(!ok && out.contains(&want), "{call}\n{out}");
+    }
+}

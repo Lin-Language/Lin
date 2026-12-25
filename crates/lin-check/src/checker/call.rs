@@ -2369,6 +2369,9 @@ impl Checker {
                         if let Some(error) = callback_error.take() {
                             return Err(error);
                         }
+                        if let Some(error) = self.later_function_mismatch(i, params, args, &typed_args) {
+                            return Err(error);
+                        }
                         let arg_ty = crate::compat::declared_object_type(&arg_ty);
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
@@ -2907,6 +2910,31 @@ impl Checker {
                 subs.insert(id, fixed);
             }
         }
+    }
+
+    /// Where argument `i` fails because a later function argument rebound a type parameter that `i`
+    /// had fixed (`hs.push(f)`), the error that names the function and the type `i` gives it.
+    fn later_function_mismatch(&self, i: usize, params: &[Type], args: &[Expr], typed: &[TypedExpr]) -> Option<Diagnostic> {
+        let mut fixed = std::collections::HashMap::new();
+        super::helpers::collect_type_subs(&params[i], &typed[i].ty(), &mut fixed);
+        params.iter().enumerate().skip(i + 1).find_map(|(j, param)| {
+            let Type::TypeVar(id) = param else { return None };
+            let want = fixed.get(id)?;
+            let got = typed.get(j)?.ty();
+            if !matches!(want, Type::Function { .. }) || !matches!(got, Type::Function { .. }) || self.arg_compatible(&got, want) {
+                return None;
+            }
+            let mut msg = format!(
+                "Argument {} has type {}, expected {}",
+                j + 1,
+                crate::compat::alias_display_type(&got, &self.env),
+                crate::compat::alias_display_type(want, &self.env)
+            );
+            if let Some(breakdown) = self.explain_mismatch(&got, want) {
+                msg.push_str(&breakdown);
+            }
+            Some(Diagnostic::error(args[j].span(), msg))
+        })
     }
 
     fn callee_is_std_list_writer(&self, func: &Expr) -> bool {
