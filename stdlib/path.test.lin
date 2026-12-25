@@ -2,6 +2,20 @@ import { expect, toBe, test, suite, run } from "std/test"
 import { basename, dirname, extname, stem, isAbsolute, normalize, join, split } from "std/path"
 
 val s = suite("std/path", [
+  test("extensions and stems at the edges", () => [
+    expect("a/e.".extname()).toBe("."),
+    expect(".profile".extname()).toBe(""),
+    expect("a/b.txt/".extname()).toBe(".txt"),
+    expect("a/..".extname()).toBe(""),
+    expect("a/é.ü".extname()).toBe(".ü"),
+    expect("a/é.ü".stem()).toBe("é"),
+    expect("/".basename()).toBe(""),
+    expect("//a/..".normalize()).toBe("/"),
+    expect("a/..".normalize()).toBe("."),
+    expect(join(["a/", "/b"])).toBe("a/b"),
+    expect(join(["", "", "b"])).toBe("b")
+  ]),
+
   test("basename returns filename from absolute path", () => [
     expect("/foo/bar.txt".basename()).toBe("bar.txt")
   ]),
