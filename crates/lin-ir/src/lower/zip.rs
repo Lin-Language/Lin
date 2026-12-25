@@ -409,6 +409,20 @@ pub(crate) fn mark_map_walk(func: &TypedExpr, args: &[TypedExpr], builder: &Func
     }
 }
 
+/// What `run` finds while the loop over `map` runs: writes to private maps other than `map` itself
+/// cannot change what the walk reads.
+fn apart_from_private_maps<T>(map: &TypedExpr, ctx: &mut LowerCtx, run: impl FnOnce(&mut LowerCtx) -> T) -> T {
+    let mut walked = map;
+    while let TypedExpr::Coerce { expr, .. } = walked {
+        walked = expr;
+    }
+    let walked = match walked {
+        TypedExpr::LocalGet { slot, .. } => Some(*slot),
+        _ => None,
+    };
+    EffectIndex::apart_from_private_maps(ctx, walked, run)
+}
+
 /// [`mark_map_walk`] for the list a loop walks, `callbacks` being what that loop runs itself.
 pub(crate) fn mark_map_walk_chain<'a>(
     list: &'a TypedExpr,
@@ -421,12 +435,12 @@ pub(crate) fn mark_map_walk_chain<'a>(
         callbacks.push(&found.args[1]);
         cur = peel_combinator_coerce(&found.args[0], builder, ctx);
     }
-    if map_walk_source(cur, ctx).is_none() {
-        return;
-    }
-    let writes = callbacks.into_iter().any(|arg| match arg.ty() {
-        Type::Function { .. } => terminal_effects(arg, &[], builder, ctx).writes_maps(),
-        _ => ctx.effects.of_body(&[], arg).writes_maps(),
+    let Some((map, _)) = map_walk_source(cur, ctx) else { return };
+    let writes = apart_from_private_maps(map, ctx, |ctx| {
+        callbacks.into_iter().any(|arg| match arg.ty() {
+            Type::Function { .. } => terminal_effects(arg, &[], builder, ctx).writes_maps(),
+            _ => ctx.effects.of_body(&[], arg).writes_maps(),
+        })
     });
     if writes {
         ctx.map_walks.remove(&cur.span());
@@ -556,20 +570,24 @@ pub(crate) fn rewrite_zip_chain(
         return None;
     }
     let pair_links = first_map.map_or(links.len(), |k| k + 1);
-    for l in &links {
-        if written(terminal_effects(&l.args[1], &[], builder, ctx)) {
-            return None;
+    let any_written = |ctx: &mut LowerCtx| {
+        if links.iter().any(|l| written(terminal_effects(&l.args[1], &[], builder, ctx))) {
+            return true;
         }
-    }
-    // The pairs are built before the ending's other arguments are evaluated.
-    for arg in args.iter().skip(1).filter(|_| ending) {
-        let effects = match arg.ty() {
-            Type::Function { .. } => terminal_effects(arg, &[], builder, ctx),
-            _ => ctx.effects.of_body(&[], arg),
-        };
-        if written(effects) {
-            return None;
-        }
+        // The pairs are built before the ending's other arguments are evaluated.
+        args.iter().skip(1).filter(|_| ending).any(|arg| {
+            written(match arg.ty() {
+                Type::Function { .. } => terminal_effects(arg, &[], builder, ctx),
+                _ => ctx.effects.of_body(&[], arg),
+            })
+        })
+    };
+    let refused = match source {
+        Source::Lists(..) => any_written(ctx),
+        Source::Entries(map) => apart_from_private_maps(map, ctx, any_written),
+    };
+    if refused {
+        return None;
     }
     let zipped = match source {
         Source::Lists(a, b) => {
@@ -624,7 +642,7 @@ fn rewrite_entries_each(
     let Type::Function { params, .. } = f.ty() else { return None };
     let [Type::FixedArray(components)] = params.as_slice() else { return None };
     let elems = <[Type; 2]>::try_from(components.clone()).ok()?;
-    if terminal_effects(f, &[], builder, ctx).writes_maps() {
+    if apart_from_private_maps(map, ctx, |ctx| terminal_effects(f, &[], builder, ctx).writes_maps()) {
         return None;
     }
     let zipped = Zipped::entries(map, elems, span, ctx);
