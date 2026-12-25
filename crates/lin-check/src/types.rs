@@ -2656,6 +2656,7 @@ impl Type {
         OPAQUE_IDS.with(|m| m.borrow_mut().clear());
         BOXED_RECORDS.with(|m| m.borrow_mut().clear());
         RECORD_NAMES.with(|m| m.borrow_mut().clear());
+        KEPT_BOXED.with(|k| k.borrow_mut().clear());
     }
 
     /// The ordered discriminant values of an eligible sum `S` itself.

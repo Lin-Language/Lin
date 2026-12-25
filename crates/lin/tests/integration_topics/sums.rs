@@ -14719,3 +14719,23 @@ print(h)
     assert_eq!(run(source), [want]);
     assert!(!reads_fields_by_name(source));
 }
+
+/// What one file holds back says nothing about the next one `lin test` checks on the same thread.
+#[test]
+fn test_a_held_back_union_is_forgotten_before_the_next_file_is_checked() {
+    let types = r##"import { print } from "std/io"
+type L = { "type": "l", "n": Int32 }
+type R = { "type": "r", "u": "x" | "y", "c": Int32, "next": T | Null }
+type T = L | R
+val h: T = { "type": "r", "u": "x", "c": 1, "next": null }
+"##;
+    let dir = std::env::temp_dir().join(format!("lin_kept_boxed_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // The first file holds the union back; the second writes the union itself, which the checker refuses.
+    std::fs::write(dir.join("a.test.lin"), format!("{types}if h is R then h[\"c\"] = 2\n")).unwrap();
+    std::fs::write(dir.join("b.test.lin"), format!("{types}h[\"c\"] = 2\n")).unwrap();
+    let out = lin_cmd().args(["test", "--parallel", "1"]).arg(&dir).output().unwrap();
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(text.contains("FAIL (compile)") && text.contains("cannot assign to a field of a sum-typed value"), "{text}");
+}
