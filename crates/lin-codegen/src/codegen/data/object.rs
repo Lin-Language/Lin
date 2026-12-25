@@ -2544,6 +2544,8 @@ impl<'ctx> Codegen<'ctx> {
         );
         self.conversion_helpers.insert(key, f);
         self.mark_user_fn_nounwind(f);
+        // LLVM would otherwise inline it back into each caller.
+        self.add_fn_attrs(f, &["noinline"]);
         let saved_bb = self.builder.get_insert_block().unwrap();
         let saved_dbg = self.enter_helper_fn_dbg();
         let entry = self.context.append_basic_block(f, "entry");
@@ -2554,16 +2556,6 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(saved_bb);
         self.leave_helper_fn_dbg(saved_dbg);
         f
-    }
-
-    /// Once every function is emitted: a conversion helper called in one or two places is inlined there,
-    /// and one called from more stays out of line.
-    pub fn finalize_conversion_helpers(&mut self) {
-        for f in self.conversion_helpers.values() {
-            let first = inkwell::values::BasicValue::get_first_use(&f.as_global_value().as_pointer_value());
-            let uses = std::iter::successors(first, |u| u.get_next_use()).take(3).count();
-            self.add_fn_attrs(*f, &[if uses <= 2 { "alwaysinline" } else { "noinline" }]);
-        }
     }
 
     /// Whether converting a field of type `ty` can involve a sum: its projector has cleanup of its own,
