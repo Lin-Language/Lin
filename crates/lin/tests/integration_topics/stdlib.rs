@@ -6354,3 +6354,35 @@ show(glob("{root}/t/files/*.lin"))
     let folder = format!("{root}/t/folders: the name bad\u{fffd} is not valid UTF-8");
     assert_eq!(out, vec![file, folder.clone(), folder, format!("{root}/t/files/ok.lin")]);
 }
+
+#[test]
+fn test_a_csv_stream_refuses_the_delimiters_parse_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("in.csv");
+    std::fs::write(&file, "k\u{e9}v\n\u{e9}\u{e9}1\n").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readStream }} from "std/stream"
+import {{ parse, rows, recordRows, CsvOptions }} from "std/csv"
+import {{ for }} from "std/iter"
+import {{ toString }} from "std/string"
+val end = (r: Null | Error) => if r is Error then print(r["message"]) else print("end")
+val show = (delimiter: String) =>
+  val parsed = parse("a", {{ "delimiter": delimiter }})
+  if parsed is Error then print(parsed["message"]) else print("parsed")
+  val opts: CsvOptions = {{ "delimiter": delimiter }}
+  end(readStream("{file}").rows(opts).for(row => print(toString(row))))
+  end(readStream("{file}").recordRows(opts).for(row => print(toString(row))))
+  end(readStream("{file}").recordRows({{ "delimiter": delimiter, "columns": ["k"] }}).for(row => print(toString(row))))
+show("\u{{eb}}")
+show("")
+show(";;")
+show("\"")
+show("\r")
+show("\n")
+"#,
+        file = file.display()
+    ));
+    let bad = "csv: delimiter must be a single character that is not '\"', CR, or LF";
+    assert_eq!(out, vec![bad; 24]);
+}

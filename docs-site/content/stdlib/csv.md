@@ -102,9 +102,10 @@ val rows = (src: Stream<UInt8[]>, opts: CsvOptions = {}): Stream<String[]>
 Lazily parse a byte stream into a stream of CSV rows (`String[]` per row), quote-aware so a
 quoted field may span newlines without splitting the row. Memory is bounded; a malformed input
 (an unterminated quote, or a field which is not valid UTF-8) surfaces as an `Error` at the
-terminal.
+terminal, as does an invalid delimiter.
 - **`src`** — the source byte stream (e.g. from `readStream`).
-- **`opts`** — accepts `{ delimiter, trim }`; the delimiter defaults to ",".
+- **`opts`** — accepts `{ delimiter, trim }`; the delimiter defaults to "," and is restricted as for
+             `parse`.
 - **Returns** a `Stream<String[]>` of rows.
 
 #### `recordRows`

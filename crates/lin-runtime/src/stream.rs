@@ -4287,12 +4287,38 @@ struct CsvRowsSource {
     upstream_done: bool,
     /// True once the final EOF flush has run.
     flushed: bool,
+    /// The delimiter was refused, and the `Error` saying so has not been handed out yet.
+    refused: bool,
+}
+
+/// `delim` as the byte to split at, if it can be one: a field cut at a byte which is not ASCII could
+/// end part way through a character.
+fn csv_delimiter(delim: i32) -> Option<u8> {
+    u8::try_from(delim).ok().filter(|byte| byte.is_ascii() && !matches!(byte, b'"' | b'\r' | b'\n'))
 }
 
 impl CsvRowsSource {
+    unsafe fn over(s: *const u8, delim: i32) -> CsvRowsSource {
+        let delimiter = csv_delimiter(delim);
+        CsvRowsSource {
+            up: own_upstream(s),
+            asm: CsvAssembler::new(delimiter.unwrap_or(b',')),
+            upstream_done: false,
+            flushed: false,
+            refused: delimiter.is_none(),
+        }
+    }
+
     /// Pull one record from the assembler, threading EOF/Err. The record stays readable until the
     /// next call.
     unsafe fn next_raw(&mut self) -> RawRecord {
+        if std::mem::take(&mut self.refused) {
+            self.upstream_done = true;
+            self.flushed = true;
+            return RawRecord::Err(
+                "csv: delimiter must be a single character that is not '\"', CR, or LF".to_string(),
+            );
+        }
         loop {
             if let Some(rec) = self.asm.next_record() {
                 return RawRecord::Item(rec);
@@ -4670,25 +4696,13 @@ impl StreamSource for CsvRecordsSource {
 /// `rows(s, delim)` → a `Stream<String[]>` of parsed CSV rows over the byte stream `s`.
 #[no_mangle]
 pub unsafe extern "C" fn lin_stream_csv_rows(s: *const u8, delim: i32) -> *mut u8 {
-    let up = own_upstream(s);
-    StreamBox::new_boxed(Box::new(CsvRowsSource {
-        up,
-        asm: CsvAssembler::new(delim as u8),
-        upstream_done: false,
-        flushed: false,
-    }))
+    StreamBox::new_boxed(Box::new(CsvRowsSource::over(s, delim)))
 }
 
 /// `recordRows(s, delim)` → a `Stream<{ String: String }>` keyed by the first (header) record.
 #[no_mangle]
 pub unsafe extern "C" fn lin_stream_csv_records(s: *const u8, delim: i32) -> *mut u8 {
-    let up = own_upstream(s);
-    let inner = CsvRowsSource {
-        up,
-        asm: CsvAssembler::new(delim as u8),
-        upstream_done: false,
-        flushed: false,
-    };
+    let inner = CsvRowsSource::over(s, delim);
     StreamBox::new_boxed(Box::new(CsvRecordsSource {
         inner,
         has_header: false,
@@ -4744,13 +4758,7 @@ pub unsafe extern "C-unwind" fn lin_stream_csv_records_projected(
             }
         }
     };
-    let up = own_upstream(s);
-    let inner = CsvRowsSource {
-        up,
-        asm: CsvAssembler::new(delim as u8),
-        upstream_done: false,
-        flushed: false,
-    };
+    let inner = CsvRowsSource::over(s, delim);
     StreamBox::new_boxed(Box::new(CsvRecordsSource {
         inner,
         has_header: false,
