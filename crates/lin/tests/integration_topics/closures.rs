@@ -7949,3 +7949,41 @@ print(once(2))
     );
     assert_eq!(out, vec!["2"]);
 }
+
+#[test]
+fn test_debug_build_keeps_a_helper_as_its_own_function() {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let ws = workspace_root();
+    let src = ws.join(format!("target/lin_test_dbg_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_dbg_{}", id));
+    let ll = ws.join(format!("target/lin_test_dbg_{}.ll", id));
+    fs::write(
+        &src,
+        r#"
+import { print } from "std/io"
+
+val run = (n: Int32): Int32 =>
+  var total = 0
+  val bump = (v: Int32): Null =>
+    total = total + v
+  bump(n)
+  return total
+
+print("${run(3)}")
+"#,
+    )
+    .unwrap();
+    let compile = lin_cmd()
+        .args(["build", "--debug", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin binary");
+    let ir = fs::read_to_string(&ll);
+    for path in [&src, &bin, &ll] {
+        let _ = fs::remove_file(path);
+    }
+    assert!(compile.status.success(), "{}", String::from_utf8_lossy(&compile.stderr));
+    let ir = ir.expect("LLVM IR .ll not emitted");
+    assert!(ir.contains("DISubprogram(name: \"bump\""), "{ir}");
+}

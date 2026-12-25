@@ -161,6 +161,7 @@ pub fn lower_entry_module_with_imports(
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
+    ctx.splice_helpers = inline_named_reducers;
     ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(replaced);
     // A mocked export is not the body the module declares.
@@ -832,6 +833,7 @@ pub fn lower_import_module_with_imports(
     let module: &TypedModule = &owned;
 
     let mut ctx = LowerCtx::new();
+    ctx.splice_helpers = inline_named_reducers;
     ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(all_replaced);
     if all_replaced.is_empty() {
@@ -1253,6 +1255,8 @@ pub(crate) struct LowerCtx {
     reversed_walks: std::collections::HashSet<lin_common::Span>,
     /// Parameters and body of each specialisation [`inline_spec`] may copy into its callers.
     inlined_spec_bodies: std::collections::HashMap<usize, (Vec<TypedParam>, TypedExpr)>,
+    /// Whether helpers may be spliced into their callers: not in a build that keeps each function's own body.
+    pub(crate) splice_helpers: bool,
     /// The `values(m)` and `keys(m)` calls, by span, whose loop may read `m` itself
     /// ([`mark_map_walk`]).
     map_walks: std::collections::HashSet<lin_common::Span>,
@@ -1418,6 +1422,7 @@ impl LowerCtx {
             reverse_spec_slots: Default::default(),
             reversed_walks: Default::default(),
             inlined_spec_bodies: Default::default(),
+            splice_helpers: true,
             map_walks: Default::default(),
             flat_producer_spec_slots: std::collections::HashSet::new(),
             range2_spec_slots: std::collections::HashSet::new(),

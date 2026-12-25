@@ -131,6 +131,9 @@ fn size(e: &mut TypedExpr) -> usize {
 
 /// The helpers of the block `stmts; tail` to splice.
 pub(crate) fn choose(stmts: &[TypedStmt], tail: Option<&TypedExpr>, builder: &FuncBuilder, ctx: &LowerCtx) -> HashSet<usize> {
+    if !ctx.splice_helpers {
+        return HashSet::new();
+    }
     let mut candidates = HashMap::new();
     let mut order = Vec::new();
     for (index, stmt) in stmts.iter().enumerate() {
