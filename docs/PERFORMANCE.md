@@ -802,7 +802,7 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | Technique | Where | Introduced | Effect |
 |---|---|---|---|
 | **Internal linkage** for user functions; `nounwind` unless the program spawns threads | codegen | `0370efdb`, `d7b63895` | |
-| **One call a release in unwind cleanup blocks.** A cleanup block calls the runtime, or a `noinline` `cold` function holding the inline sequence, so only the code a fault runs changes; release order is as before | codegen `rc.rs` `call_pad_release` | | `transfer-patterns`: IR handed to LLVM −6% (98,958 to 92,595), object code −3.5% |
+| **One call a release in unwind cleanup blocks.** A cleanup block calls the runtime, or a `noinline` `cold` function holding the inline sequence, so only the code a fault runs changes; release order is as before | codegen `rc.rs` `call_pad_release` | | `transfer-patterns`: IR handed to LLVM −6% (98,958 to 92,595), object code −3.5%, build 5.58 to 5.12 s |
 | **Memory-effect attributes** on runtime declarations; module-local inlinable bodies for `lin_get_tag`/`lin_unbox_*` | codegen `runtime.rs` | `4f81326f`, #363 | |
 | **`alwaysinline` small leaf user functions** (never on recursion cycles) and box/dispatch shims; mid-body allocas hoisted to the entry block | codegen | `cb68de94`, `fc9eba70` | |
 | **Immutable top-level `val` globals** are interned constants GlobalOpt can fold | codegen | `b0977c6d` | |
