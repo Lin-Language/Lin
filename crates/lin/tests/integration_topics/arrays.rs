@@ -13463,3 +13463,56 @@ print("${a[0]} ${b[0]} ${length(a)} ${length(b)} ${last}")
     assert!(total < 200, "a list per step: {total} allocations");
     assert!(live < 20, "{live} allocations live");
 }
+
+const POP_SCALARS: &str = r#"
+import { print } from "std/io"
+import { pop, push, length } from "std/array"
+import { range, for, map, while } from "std/iter"
+import { fromJson } from "std/json"
+
+type Ints = Int32[]
+
+val drain = (xs: Int32[]): String =>
+  var out = ""
+  while(() =>
+    val x = xs.pop()
+    if x == null then return false
+    out = "${out}${x} "
+    return true
+  )
+  return "${out}| ${xs.length()} ${xs.pop()}"
+
+var global: Int32[] = [1, 2, 3]
+
+print(drain([1, 2, 3]))
+print(drain([]))
+print(drain(range(0, 5).map(i => i * 2)))
+val floats = [1.5, 2.5]
+print("${floats.pop()} ${floats}")
+val bytes: UInt8[] = [200, 201]
+print("${bytes.pop()} ${bytes}")
+val longs: Int64[] = [10000000000]
+print("${longs.pop()} ${longs} ${longs.pop()}")
+val flags = [true, false]
+print("${flags.pop()} ${flags}")
+val decoded = Ints.fromJson([4, 5, 6])
+if decoded is Ints then print("${decoded.pop()} ${decoded}")
+print("${global.pop()} ${global}")
+val alias = global
+alias.pop()
+print("${global} ${alias}")
+global.push(9)
+print("${global.pop()} ${alias}")
+val one = [7]
+one.pop()
+one.push(8)
+print("${one}")
+"#;
+
+// A scalar list is popped in place; an empty one gives Null and aliases see the shorter list.
+#[test]
+fn test_pop_of_scalar_lists() {
+    assert_eq!(run(POP_SCALARS), vec![r#"3 2 1 | 0 null"#, r#"| 0 null"#, r#"8 6 4 2 0 | 0 null"#, r#"2.5 [1.5]"#, r#"201 [200]"#, r#"10000000000 [] null"#, r#"false [true]"#, r#"6 [4, 5]"#, r#"3 [1, 2]"#, r#"[1] [1]"#, r#"9 [1]"#, r#"[8]"#]);
+    let ir = build_ir(POP_SCALARS);
+    assert!(ir.contains("pop_store"), "no pop was inlined");
+}
