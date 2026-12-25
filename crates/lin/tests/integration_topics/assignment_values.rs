@@ -356,3 +356,32 @@ fn test_stores_of_sum_variants_from_every_source_into_every_slot() {
     store_matrix(true, "AnyVal[]", "[1]", "d[0]");
     store_matrix(true, "A", &format!(r#"{{ "k": "add", "n": 0, "l": {leaf} }}"#), r#"d["l"]"#);
 }
+
+/// The value of a store into a sum's field is read as the sum it is, not by the field's alias (#1431).
+#[test]
+fn test_the_value_of_a_store_into_a_sum_field_of_a_sum_is_that_value() {
+    for (ty, leaf, shown) in [
+        ("E", r#"{ "k": "n", "v": 7 }"#, r#"{"k": "n", "v": 7}"#),
+        ("E | Null", r#"{ "k": "n", "v": 7 }"#, r#"{"k": "n", "v": 7}"#),
+        ("E | Null", "null", "null"),
+    ] {
+        let program = format!(
+            r#"
+import {{ print }} from "std/io"
+type A = {{ "k": "add", "l": {ty} }}
+type E = {{ "k": "n", "v": Int32 }} | A
+val x: E = {{ "k": "add", "l": {{ "k": "n", "v": 5 }} }}
+val y: {ty} = {leaf}
+if x is A then
+  print(x["l"] = y)
+  val r = (x["l"] = y)
+  print(r)
+  if r is A then print("add") else print("not add")
+  val below = (x["l"] = x)
+  print("kept")
+  if below is A then print("add")
+"#
+        );
+        check(&program, &[shown, shown, "not add", "kept", "add"].map(String::from));
+    }
+}
