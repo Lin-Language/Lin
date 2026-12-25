@@ -17336,7 +17336,13 @@ val failed = suite("s", [test("runs", () => [expect(run({ "n": 0, "name": "x" })
         .current_dir(&dir)
         .output()
         .unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if text.contains("cannot open") && text.contains("libclang_rt.profile") {
+        eprintln!("NOT RUN: clang's coverage runtime (libclang_rt.profile) is missing");
+        fs::remove_dir_all(&dir).ok();
+        return;
+    }
+    assert!(out.status.success(), "{text}");
     let info = fs::read_to_string(dir.join("o.info")).unwrap();
     let ran = info.lines().any(|l| l.starts_with("FNDA:") && !l.starts_with("FNDA:0,") && l.ends_with("_apply"));
     assert!(ran, "the reducer is not counted:\n{info}");
