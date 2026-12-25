@@ -103,7 +103,7 @@ impl BundledToolchain {
     }
 
     /// Build the invocation that links `obj` into a fully static musl executable.
-    pub fn link_command(&self, obj: &Path, output: &Path, shared_runtime: bool) -> Command {
+    pub fn link_command(&self, objs: &[PathBuf], output: &Path, shared_runtime: bool) -> Command {
         let mut cmd = Command::new(&self.lin_exe);
         cmd.arg(LLD_SUBCOMMAND);
         cmd.arg("-static")
@@ -123,7 +123,7 @@ impl BundledToolchain {
         cmd.arg(self.sysroot_file("crt1.o"))
             .arg(self.sysroot_file("crti.o"))
             .arg(self.sysroot_file("crtbegin.o"));
-        cmd.arg(obj);
+        cmd.args(objs);
         // One group so the archives can reference each other in any direction (e.g. musl's libc.a
         // needing a compiler-builtins helper that lives in the runtime archive). musl's libc.a
         // also provides libm, so there is no separate -lm.
@@ -477,7 +477,7 @@ mod tests {
 
     #[test]
     fn link_command_shape() {
-        let cmd = tc().link_command(Path::new("/tmp/a.o"), Path::new("/tmp/a"), false);
+        let cmd = tc().link_command(&["/tmp/a.o".into(), "/tmp/a2.o".into()], Path::new("/tmp/a"), false);
         assert_eq!(cmd.get_program(), std::ffi::OsStr::new("/opt/lin/lin"));
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args[0], LLD_SUBCOMMAND);
@@ -485,7 +485,8 @@ mod tests {
         let pos = |needle: &str| args.iter().position(|a| a.ends_with(needle)).unwrap();
         // crt start objects before the program, end objects last, archives grouped in between.
         assert!(pos("crt1.o") < pos("a.o"));
-        assert!(pos("a.o") < pos("--start-group"));
+        assert!(pos("a.o") < pos("a2.o"));
+        assert!(pos("a2.o") < pos("--start-group"));
         assert!(pos("--start-group") < pos("liblin_runtime.a"));
         assert!(pos("libc.a") < pos("--end-group"));
         assert!(pos("--end-group") < pos("crtend.o"));
@@ -495,7 +496,7 @@ mod tests {
 
     #[test]
     fn link_command_selects_the_shared_runtime_for_a_threaded_program() {
-        let cmd = tc().link_command(Path::new("/tmp/a.o"), Path::new("/tmp/a"), true);
+        let cmd = tc().link_command(&["/tmp/a.o".into()], Path::new("/tmp/a"), true);
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert!(args.contains(&"/opt/lin/toolchain/sysroot/liblin_runtime_shared.a".to_string()));
         assert!(!args.contains(&"/opt/lin/toolchain/sysroot/liblin_runtime.a".to_string()));

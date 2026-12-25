@@ -12,9 +12,11 @@
 //! arms call `lin_bignum_retain_box`/`lin_bignum_release_box`); the final drop frees the box.
 //!
 //! Ownership contract (the recurring UAF/double-free class — verify under ASan):
-//!   * Every operation borrows its `BigInt` argument(s) (no retain) and returns a FRESH +1-owned
-//!     handle, exactly the standard owned-call-result contract. The arithmetic never mutates in
-//!     place (values are immutable).
+//!   * Every operation `std/bignum` declares borrows its `BigInt` argument(s) (no retain) and returns
+//!     a FRESH +1-owned handle, exactly the standard owned-call-result contract.
+//!   * The `_take` / `_int` forms (emitted by `lin_ir::bignum_fuse`) also consume the references
+//!     their `take` bits name, and may return a consumed operand's box holding the result. Only a box
+//!     with no other reference is written, so a value is immutable to everything that can read it.
 //!   * Fallible operations (`parse`, `div`, `mod`, `pow`, `modPow`, `toInt64`) return the canonical
 //!     `{ "type": "error", "message": … }` tagged object on failure, discriminated by `is Error`.
 //!
@@ -24,10 +26,11 @@
 
 use crate::fs::make_error_tagged;
 use crate::string::{LinString, lin_string_from_bytes};
-use crate::tagged::{alloc_tagged, TaggedVal, TAG_BIGNUM};
+use crate::tagged::{alloc_tagged, lin_tagged_release, TaggedVal, TAG_BIGNUM};
 
 use num_bigint::BigInt;
 use num_traits::{Signed, ToPrimitive, Zero, One};
+use std::alloc::Layout;
 use std::borrow::Cow;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -191,7 +194,12 @@ impl BigNumBox {
     /// Allocate a `BigNumBox` over `val`, boxed into a `TaggedVal*(TAG_BIGNUM)` with refcount 1.
     /// The returned pointer is a fresh +1-owned handle.
     unsafe fn new_boxed(val: Num) -> *mut u8 {
-        let b = Box::into_raw(Box::new(BigNumBox { rc: AtomicU32::new(1), val }));
+        let layout = Layout::new::<BigNumBox>();
+        let b = crate::alloc_object(layout) as *mut BigNumBox;
+        if b.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        b.write(BigNumBox { rc: AtomicU32::new(1), val });
         alloc_tagged(TAG_BIGNUM, b as u64)
     }
 }
@@ -364,6 +372,133 @@ pub unsafe extern "C" fn lin_bignum_abs(a: *const u8) -> *mut u8 {
 }
 
 // ----------------------------------------------------------------------------------------------
+// Forms the compiler emits (`lin_ir::bignum_fuse`): an operand whose reference ends at the call is
+// consumed (`take`), and a `bigInt(n)` used only as an operand is passed as `n`.
+// ----------------------------------------------------------------------------------------------
+
+/// Store `val` for a call that consumes the references `take` names (bit 0: `a`, bit 1: `b`), into
+/// a consumed operand's own box when that was its only reference.
+#[inline(always)]
+unsafe fn store(val: Num, a: *mut u8, b: *mut u8, take: u32) -> *mut u8 {
+    let (take_a, take_b) = (take & 1 != 0, take & 2 != 0);
+    if take_a && unshared(a) {
+        overwrite(a, val);
+        if take_b {
+            lin_tagged_release(b);
+        }
+        a
+    } else if take_b && unshared(b) {
+        overwrite(b, val);
+        if take_a {
+            lin_tagged_release(a);
+        }
+        b
+    } else {
+        let out = BigNumBox::new_boxed(val);
+        consume(a, b, take);
+        out
+    }
+}
+
+unsafe fn consume(a: *mut u8, b: *mut u8, take: u32) {
+    if take & 1 != 0 {
+        lin_tagged_release(a);
+    }
+    if take & 2 != 0 {
+        lin_tagged_release(b);
+    }
+}
+
+unsafe fn number_box(p: *mut u8) -> *mut BigNumBox {
+    (*(p as *const TaggedVal)).payload as *mut BigNumBox
+}
+
+/// Whether `p` is a `BigInt` whose number nothing else refers to.
+unsafe fn unshared(p: *mut u8) -> bool {
+    borrow(p).is_some() && (*number_box(p)).rc.load(Ordering::Acquire) == 1
+}
+
+unsafe fn overwrite(p: *mut u8, val: Num) {
+    (*number_box(p)).val = val;
+}
+
+#[inline(always)]
+unsafe fn take_binop(a: *mut u8, b: *mut u8, take: u32, name: &str, f: impl FnOnce(&Num, &Num) -> Num) -> *mut u8 {
+    match (borrow(a), borrow(b)) {
+        (Some(x), Some(y)) => {
+            let val = f(x, y);
+            store(val, a, b, take)
+        }
+        _ => {
+            consume(a, b, take);
+            make_error_tagged(&format!("{name}: argument is not a BigInt"))
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn int_binop(a: *mut u8, n: i64, take: u32, name: &str, f: impl FnOnce(&Num, &Num) -> Num) -> *mut u8 {
+    match borrow(a) {
+        Some(x) => {
+            let val = f(x, &Num::Small(n));
+            store(val, a, std::ptr::null_mut(), take & 1)
+        }
+        None => {
+            consume(a, std::ptr::null_mut(), take & 1);
+            make_error_tagged(&format!("{name}: argument is not a BigInt"))
+        }
+    }
+}
+
+macro_rules! operator_forms {
+    ($take:ident, $int:ident, $name:literal, $f:path) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $take(a: *mut u8, b: *mut u8, take: u32) -> *mut u8 {
+            take_binop(a, b, take, $name, $f)
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $int(a: *mut u8, n: i64, take: u32) -> *mut u8 {
+            int_binop(a, n, take, $name, $f)
+        }
+    };
+}
+
+operator_forms!(lin_bignum_add_take, lin_bignum_add_int, "add", Num::add);
+operator_forms!(lin_bignum_sub_take, lin_bignum_sub_int, "sub", Num::sub);
+operator_forms!(lin_bignum_mul_take, lin_bignum_mul_int, "mul", Num::mul);
+
+macro_rules! division_forms {
+    ($take:ident, $int:ident, $name:literal, $f:path) => {
+        #[no_mangle]
+        pub unsafe extern "C" fn $take(a: *mut u8, b: *mut u8, take: u32) -> *mut u8 {
+            if borrow(b).is_some_and(Num::is_zero) {
+                consume(a, b, take);
+                return make_error_tagged(concat!($name, ": division by zero"));
+            }
+            take_binop(a, b, take, $name, $f)
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C" fn $int(a: *mut u8, n: i64, take: u32) -> *mut u8 {
+            if n == 0 && borrow(a).is_some() {
+                consume(a, std::ptr::null_mut(), take & 1);
+                return make_error_tagged(concat!($name, ": division by zero"));
+            }
+            int_binop(a, n, take, $name, $f)
+        }
+    };
+}
+
+division_forms!(lin_bignum_div_take, lin_bignum_div_int, "div", Num::div);
+division_forms!(lin_bignum_mod_take, lin_bignum_mod_int, "mod", Num::rem);
+
+#[no_mangle]
+pub unsafe extern "C" fn lin_bignum_cmp_int(a: *const u8, n: i64) -> i32 {
+    borrow(a).map_or(0, |x| x.cmp(&Num::Small(n)) as i32)
+}
+
+// ----------------------------------------------------------------------------------------------
 // Comparison (scalar returns: raw i32 / i32-bool)
 // ----------------------------------------------------------------------------------------------
 
@@ -447,7 +582,8 @@ pub unsafe extern "C" fn lin_bignum_release_box(b: *const u8) {
     if b.is_null() {
         return;
     }
-    if (*b).rc.fetch_sub(1, Ordering::Release) == 1 {
+    // The last reference needs no atomic write: nothing else can reach the box.
+    if (*b).rc.load(Ordering::Acquire) == 1 || (*b).rc.fetch_sub(1, Ordering::Release) == 1 {
         std::sync::atomic::fence(Ordering::Acquire);
         drop(Box::from_raw(b as *mut BigNumBox));
     }
@@ -530,6 +666,80 @@ mod tests {
                 if !b.is_zero() {
                     assert_eq!(form(&a.div(&b)), canonical(x / y), "{x} / {y}");
                     assert_eq!(form(&a.rem(&b)), canonical(x % y), "{x} % {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn consuming_forms_agree_and_leave_a_shared_operand_alone() {
+        type Take = fn(*mut u8, *mut u8, u32) -> *mut u8;
+        type Int = fn(*mut u8, i64, u32) -> *mut u8;
+        type Exact = fn(&BigInt, &BigInt) -> Option<BigInt>;
+        macro_rules! forms {
+            ($take:ident, $int:ident, $exact:expr) => {
+                (
+                    (|a, b, take| unsafe { $take(a, b, take) }) as Take,
+                    (|a, n, take| unsafe { $int(a, n, take) }) as Int,
+                    $exact as Exact,
+                )
+            };
+        }
+        let operators = [
+            forms!(lin_bignum_add_take, lin_bignum_add_int, |x, y| Some(x + y)),
+            forms!(lin_bignum_sub_take, lin_bignum_sub_int, |x, y| Some(x - y)),
+            forms!(lin_bignum_mul_take, lin_bignum_mul_int, |x, y| Some(x * y)),
+            forms!(lin_bignum_div_take, lin_bignum_div_int, |x, y| (!y.is_zero()).then(|| x / y)),
+            forms!(lin_bignum_mod_take, lin_bignum_mod_int, |x, y| (!y.is_zero()).then(|| x % y)),
+        ];
+        unsafe {
+            let make = |v: &BigInt| BigNumBox::new_boxed(Num::from_big(v.clone()));
+            let value = |p: *mut u8| borrow(p).map(|n| n.big().into_owned());
+            let values = operands();
+            for (i, x) in values.iter().enumerate() {
+                for y in values.iter().skip(i % 7).step_by(7) {
+                    for (take_form, int_form, exact) in operators {
+                        let expected = exact(x, y);
+                        for take in 0..4u32 {
+                            // A second reference to each operand, so that neither box may be written.
+                            for shared in [false, true] {
+                                let (a, b) = (make(x), make(y));
+                                let held = |p: *mut u8, bit: u32| {
+                                    (shared || take & bit == 0).then(|| crate::tagged::lin_tagged_clone(p))
+                                };
+                                let (a2, b2) = (held(a, 1), held(b, 2));
+                                let out = take_form(a, b, take);
+                                assert_eq!(value(out), expected, "{x} {y} take {take}");
+                                for (kept, was, bit, p) in [(a2, x, 1, a), (b2, y, 2, b)] {
+                                    if let Some(kept) = kept {
+                                        assert_eq!(value(kept).as_ref(), Some(was));
+                                        lin_tagged_release(kept);
+                                    }
+                                    if take & bit == 0 {
+                                        lin_tagged_release(p);
+                                    }
+                                }
+                                lin_tagged_release(out);
+                            }
+                        }
+                        if let Some(n) = y.to_i64() {
+                            for take in 0..2u32 {
+                                let a = make(x);
+                                let out = int_form(a, n, take);
+                                assert_eq!(value(out), expected, "{x} {n} take {take}");
+                                if take == 0 {
+                                    assert_eq!(value(a).as_ref(), Some(x));
+                                    lin_tagged_release(a);
+                                }
+                                lin_tagged_release(out);
+                            }
+                        }
+                    }
+                    if let Some(n) = y.to_i64() {
+                        let a = make(x);
+                        assert_eq!(lin_bignum_cmp_int(a, n), x.cmp(y) as i32);
+                        lin_tagged_release(a);
+                    }
                 }
             }
         }

@@ -4376,3 +4376,124 @@ fn test_tests_in_a_linked_folder_outside_the_tree_are_run() {
         assert_eq!(tested(&out), ["tree/linked/deeper/far.test.lin"], "{out}");
     }
 }
+
+/// A program large enough to be emitted as several objects. It runs a fault in an `async` thunk, which
+/// unwinds through frames of the parts, and with `foreign` calls into a static library.
+#[cfg(target_os = "linux")]
+fn write_split_program(dir: &std::path::Path, foreign: bool) -> std::path::PathBuf {
+    const FUNCTIONS: usize = 60;
+    let mut source = String::from(
+        "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\n\
+import { range, map, filter, reduce } from \"std/iter\"\nimport { async, await } from \"std/async\"\n",
+    );
+    if foreign {
+        fs::write(dir.join("twice.c"), "int twice(int x) { return x * 2; }\n").unwrap();
+        let cc = |program: &str, args: &[&str]| {
+            assert!(Command::new(program).args(args).current_dir(dir).status().unwrap().success());
+        };
+        cc("cc", &["-c", "twice.c", "-o", "twice.o"]);
+        cc("ar", &["rcs", "libtwice.a", "twice.o"]);
+        source.push_str("import foreign \"libtwice.a\"\n  val twice: (Int32) => Int32\n");
+    } else {
+        source.push_str("val twice = (x: Int32) => x * 2\n");
+    }
+    source.push_str("val table = [10, 20, 30]\n");
+    for i in 0..FUNCTIONS {
+        source.push_str(&format!(
+            "val f{i} = (n: Int32) =>\n  val xs = range(0, n).map(k => k * {i}).filter(k => k % 3 != 1)\n  \
+return \"f{i}: ${{toString(xs.reduce(table[{i} % 3], (a, b) => a + b))}}\"\n"
+        ));
+    }
+    for i in 0..FUNCTIONS {
+        source.push_str(&format!("print(f{i}(twice(7)))\n"));
+    }
+    source.push_str(
+        "val at = (i: Int32) =>\n  val held = [\"${toString(i)} held\"]\n  val x = table[i]\n  \
+return \"${held[0]} ${toString(x)}\"\n\
+val show = (i: Int32) =>\n  val r = await(async(() => at(i)))\n  match r\n    is Error => print(\"fault\")\n    \
+else => print(r)\nshow(1)\nshow(9)\n",
+    );
+    let path = dir.join("main.lin");
+    fs::write(&path, source).unwrap();
+    path
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_large_program_emitted_in_parts_behaves_as_one_object() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    write_split_program(dir, true);
+    let build = |output: &str, parts: Option<&str>, one_core: bool| {
+        let lin = lin_cmd();
+        let mut cmd = if one_core {
+            let mut pinned = Command::new("taskset");
+            pinned.args(["-c", &first_allowed_core()]).arg(lin.get_program());
+            pinned.envs(lin.get_envs().filter_map(|(k, v)| Some((k, v?))));
+            pinned
+        } else {
+            lin
+        };
+        cmd.args(["build", "main.lin", "-o", output]).env("LIN_LINK_VERBOSE", "1").current_dir(dir);
+        match parts {
+            Some(n) => cmd.env("LIN_CODEGEN_PARTS", n),
+            None => cmd.env_remove("LIN_CODEGEN_PARTS"),
+        };
+        let out = cmd.output().unwrap();
+        let log = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "{log}");
+        let command = log.lines().find(|l| l.contains("main.lin") || l.contains(&format!("{output}."))).unwrap_or("");
+        command.split_whitespace().filter(|w| w.trim_matches('"').ends_with(".o")).count()
+    };
+    let run = |output: &str| {
+        let out = Command::new(dir.join(output)).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+
+    let whole_objects = build("whole", Some("1"), false);
+    let parts = build("split", None, false);
+    let again = build("again", None, false);
+    let pinned = build("pinned", None, true);
+
+    // A sanitised build keeps one object.
+    if std::env::var_os("LIN_SANITIZE").is_none() {
+        assert!(parts > whole_objects, "the program was not split: {parts} objects against {whole_objects}");
+    }
+    assert_eq!((parts, parts), (again, pinned));
+    let printed = run("whole");
+    assert!(printed.ends_with("1 held 20\nfault\n"), "{printed}");
+    assert_eq!(run("split"), printed);
+    let split = fs::read(dir.join("split")).unwrap();
+    assert!(fs::read(dir.join("again")).unwrap() == split, "the same build gave a different binary");
+    assert!(fs::read(dir.join("pinned")).unwrap() == split, "the number of cores changed the binary");
+
+    let exported = Command::new("nm").args(["-g", "--defined-only", "split"]).current_dir(dir).output().unwrap();
+    let exported = String::from_utf8_lossy(&exported.stdout);
+    assert!(exported.contains("main") && !exported.contains(".lin_local"), "{exported}");
+    let left: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.starts_with("split.") || n.starts_with("whole."))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+#[test]
+fn bundled_toolchain_links_a_program_emitted_in_parts() {
+    #[cfg(target_os = "linux")]
+    {
+        let Some(tc) = bundled_toolchain_dir() else { return };
+        let temp = tempfile::tempdir().unwrap();
+        let main = write_split_program(temp.path(), false);
+        assert_bundled_matches_system(&tc, &main, "emitted_in_parts", true);
+    }
+}
+
+/// A core this process may run on, as `taskset -c` names it.
+#[cfg(target_os = "linux")]
+fn first_allowed_core() -> String {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let list = status.lines().find_map(|l| l.strip_prefix("Cpus_allowed_list:")).unwrap();
+    list.trim().split([',', '-']).next().unwrap().to_string()
+}

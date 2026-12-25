@@ -189,7 +189,7 @@ pub fn run(args: &TestArgs) {
     let compiled: Vec<Result<PathBuf, String>> = pool.install(|| {
         test_files
             .par_iter()
-            .map(|src| compile_test(src, run_dirs.dir_for(src), coverage, json))
+            .map(|src| compile_test(src, run_dirs.dir_for(src), coverage, json, test_files.len() == 1))
             .collect()
     });
 
@@ -400,6 +400,7 @@ fn compile_test(
     bin_dir: &Path,
     coverage: bool,
     json: bool,
+    only_file: bool,
 ) -> Result<PathBuf, String> {
     use lin_compile::{compile, CompileError, CompileOptions};
     use std::fs;
@@ -416,6 +417,8 @@ fn compile_test(
         debug: false,
         pgo: lin_compile::PgoMode::None,
         reuse: true,
+        // Many files already build on every core.
+        split_objects: only_file,
     };
 
     match compile(&opts) {

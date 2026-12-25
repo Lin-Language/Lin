@@ -58,6 +58,7 @@ pub fn run(args: &BuildArgs) {
         debug: args.debug,
         pgo,
         reuse: true,
+        split_objects: true,
     };
 
     let t = Instant::now();

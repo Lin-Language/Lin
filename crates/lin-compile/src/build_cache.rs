@@ -17,6 +17,7 @@ const SIZE_LIMIT: u64 = 200 << 20;
 /// may ask for output a reused build would not produce, and turns reuse off.
 const KEYED_VARS: &[&str] = &[
     "LIN_ALLOW_INTRINSICS",
+    "LIN_CODEGEN_PARTS",
     "LIN_LAYOUT_FLAGS",
     "LIN_LINKER",
     "LIN_NO_AVX512",
@@ -105,7 +106,7 @@ impl Entry {
         // The spelling as well as the file: fault messages name the source as it was given.
         field(opts.source_path.as_os_str().as_encoded_bytes());
         field(fs::canonicalize(&opts.source_path).ok()?.as_os_str().as_encoded_bytes());
-        field(&[u8::from(opts.optimize)]);
+        field(&[u8::from(opts.optimize), u8::from(opts.split_objects)]);
         for (name, value) in &vars {
             field(name.as_bytes());
             field(value.as_encoded_bytes());
