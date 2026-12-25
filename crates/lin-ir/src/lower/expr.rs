@@ -3266,6 +3266,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     return lower_expr(&rewritten, builder, ctx);
                 }
             }
+            // The rewrites below fit the value to the slot. The assignment still evaluates to the value as
+            // written, at its own type, so `lower_stored` is told how many conversions they wrapped it in.
+            let source: &TypedExpr = value;
+            let mut wraps = 0;
             // #154: storing a fresh scalar array literal into an `AnyVal[]` / `{ String: AnyVal }`
             // slot builds it tagged.
             let slot_is_anyval = match obj_ty {
@@ -3286,6 +3290,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let value: &Box<TypedExpr> = match tuple_entering_list(value, obj_ty, key) {
                 Some(c) => {
                     copied_box = Box::new(c);
+                    wraps += 1;
                     &copied_box
                 }
                 None => value,
@@ -3307,6 +3312,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let value: &Box<TypedExpr> = match entered {
                 Some(e) => {
                     entering_box = Box::new(e);
+                    wraps += 1;
                     &entering_box
                 }
                 None => value,
@@ -3320,6 +3326,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             let value: &Box<TypedExpr> = match copy_to {
                 Some(slot) => {
                     copied_box = Box::new(TypedExpr::Coerce { expr: value.clone(), from: value.ty(), to: slot.clone(), span: value.span() });
+                    wraps += 1;
                     &copied_box
                 }
                 None => value,
@@ -3331,10 +3338,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if crate::repr::sum_type_eligible(obj_ty) {
                 if let TypedExpr::StringLit(name, _, _) = key.as_ref() {
                     let obj_temp = lower_expr(object, builder, ctx);
-                    let (val_temp, val_ty) = match value.as_ref() {
-                        TypedExpr::Coerce { expr, to, .. } => (lower_value_into_slot(expr, to, builder, ctx), to.clone()),
-                        other => (lower_expr(value, builder, ctx), other.ty()),
-                    };
+                    let val_ty = value.ty();
+                    let (val_temp, result) = lower_stored(source, value, wraps, true, builder, ctx);
                     builder.emit(Instruction::FieldSet {
                         object: obj_temp,
                         field: name.clone(),
@@ -3342,7 +3347,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         obj_ty: obj_ty.clone(),
                         val_ty,
                     });
-                    return val_temp;
+                    return result;
                 }
             }
             // SEALED-RECORD FIELD WRITE (the write counterpart of the FieldGet fast path above):
@@ -3366,7 +3371,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         // Lower object then value (the value may reference the object's fields, e.g.
                         // `rng["state"] = rng["state"] + rng["inc"]`; reading first is correct).
                         let obj_temp = lower_expr(object, builder, ctx);
-                        let val_temp = lower_expr(value, builder, ctx);
+                        let (val_temp, result) = lower_stored(source, value, wraps, false, builder, ctx);
                         let object_full_ty = object.ty();
                         if is_nullable_sealed_record(&object_full_ty) {
                             // The container is a raw NULLABLE record pointer (`m["k"]` over a record
@@ -3411,7 +3416,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             });
                             builder.terminate(Terminator::Jump(merge_bb));
                             builder.switch_to(merge_bb);
-                            return val_temp;
+                            return result;
                         }
                         builder.emit(Instruction::FieldSet {
                             object: obj_temp,
@@ -3420,12 +3425,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             obj_ty: obj_ty.clone(),
                             val_ty,
                         });
-                        // The assignment evaluates to the assigned value (spec §8). Unlike the
-                        // generic path, `FieldSet` does NOT transfer/consume the source (codegen
-                        // retains its own field reference and releases the old), so `val_temp` is
-                        // still the scope-owned value `lower_expr` produced — return it directly as
-                        // the result (`rc_insert` borrows it for the store).
-                        return val_temp;
+                        // `FieldSet` does not consume `val_temp`: codegen retains the field's own
+                        // reference, and `rc_insert` borrows the value for the store.
+                        return result;
                     }
                 }
             }
@@ -3443,10 +3445,10 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             // `m[k] = v` through a variable holding `{ K: V } | Null`: the box it holds, borrowed, and
             // the map taken from it only where the store runs.
             let borrows_nullable_map = !boxed_elem_write && is_nullable_map_var(object, &obj_ty);
-            let (obj_temp, key_temp, val_temp) =
+            let (obj_temp, key_temp, val_temp, result) =
                 if borrows_nullable_map {
                     let key_temp = lower_expr(key, builder, ctx);
-                    let val_temp = lower_expr(value, builder, ctx);
+                    let (val_temp, result) = lower_stored(source, value, wraps, false, builder, ctx);
                     let (held, held_ty) = lower_var_box_borrowed(object, builder, ctx);
                     let null = builder.const_temp(Const::Null);
                     let is_null = builder.alloc_temp(Type::Bool);
@@ -3459,7 +3461,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         ty: Type::Bool,
                     });
                     absent_container = Some(is_null);
-                    (held, key_temp, val_temp)
+                    (held, key_temp, val_temp, result)
                 } else if boxed_elem_write {
                     // `rows[i]["f"] = v` (or a nested `rows[i]["pt"]["x"] = v`) over a BOXED `Object[]` of
                     // records (one that is not array-packable): the element is a shared dynamic record, so
@@ -3469,17 +3471,17 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     // through the dynamic path, which dispatches on the element's tag (`TAG_MAP` and
                     // `TAG_RECORD` both write in place).
                     let key_temp = lower_expr(key, builder, ctx);
-                    let val_temp = lower_expr(value, builder, ctx);
+                    let (val_temp, result) = lower_stored(source, value, wraps, false, builder, ctx);
                     let elem = lower_boxed_elem_chain(object, builder, ctx)
                         .expect("is_boxed_elem_write guarantees a lowerable chain");
                     obj_ty = Type::TypeVar(u32::MAX);
-                    (elem, key_temp, val_temp)
+                    (elem, key_temp, val_temp, result)
                 } else if lower_container_base_borrowed_check(object, ctx) {
                     let key_temp = lower_expr(key, builder, ctx);
-                    let val_temp = lower_expr(value, builder, ctx);
+                    let (val_temp, result) = lower_stored(source, value, wraps, false, builder, ctx);
                     let obj_temp = lower_container_base_borrowed(object, builder, ctx)
                         .unwrap_or_else(|| lower_expr(object, builder, ctx));
-                    (obj_temp, key_temp, val_temp)
+                    (obj_temp, key_temp, val_temp, result)
                 } else {
                     // AUTO-VIVIFY intermediate map levels (the WRITE counterpart of the read
                     // null-propagation, spec §6.1). For `m[k1][k2] = v` the `object` here is the
@@ -3505,8 +3507,8 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         },
                     };
                     let key_temp = lower_expr(key, builder, ctx);
-                    let val_temp = lower_expr(value, builder, ctx);
-                    (obj_temp, key_temp, val_temp)
+                    let (val_temp, result) = lower_stored(source, value, wraps, false, builder, ctx);
+                    (obj_temp, key_temp, val_temp, result)
                 };
             // D3b: unsealed boxed Object value stored into a narrower unsealed Object Map slot —
             // project into a fresh narrower copy so extra fields are severed before insertion.
@@ -3571,7 +3573,6 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
                 _ => false,
             };
-            let orig_val = (val_temp, val_ty.clone());
             // A sum value stored into an array of the same sum goes in as the node itself: codegen
             // wraps it in a keep-packed `TAG_SUMNODE` box that takes over the consumed reference.
             let keep_packed_sum_store = sum_slot_store
@@ -3650,18 +3651,55 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 builder.switch_to(merge_bb);
             }
             // The assignment EXPRESSION evaluates to the assigned value (spec §8 / §27 rule 8).
-            // The container now owns ONE reference to the value (handed over by `rc_insert` at the
-            // store, or taken by the runtime store). The result is the same temp: `rc_insert` keeps it
-            // live past the store and gives a consuming caller (block tail, `if` merge, `return`) its
-            // own reference, distinct from the container's — exactly the `LocalSet` model.
-            let result = if sum_slot_store {
-                orig_val.0
-            } else {
-                val_temp
-            };
+            // The container now owns ONE reference to what was stored (handed over by `rc_insert` at
+            // the store, or taken by the runtime store). Where the result is that same temp,
+            // `rc_insert` keeps it live past the store and gives a consuming caller (block tail, `if`
+            // merge, `return`) its own reference — exactly the `LocalSet` model.
             result
         }
     }
+}
+
+/// Lower the value of a store. `stored` is `source` as the slot takes it, `wraps` conversions around
+/// it. Returns what the store takes and what the assignment evaluates to, which every consumer reads
+/// as `source`'s type. `into_node` builds a literal straight into a sum type's node.
+///
+/// A value that is read from somewhere is lowered once and converted for the slot, and is itself the
+/// result, so a write through the result is a write to it. A literal is built as the slot takes it,
+/// and converted back for the result.
+fn lower_stored(
+    source: &TypedExpr,
+    stored: &TypedExpr,
+    wraps: u32,
+    into_node: bool,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> (Temp, Temp) {
+    if std::ptr::eq(source, stored) {
+        let value = lower_expr(source, builder, ctx);
+        return (value, value);
+    }
+    let literal = matches!(source, TypedExpr::MakeObject { .. } | TypedExpr::MakeArray { .. });
+    if !literal && wraps > 0 {
+        let held = lower_expr(source, builder, ctx);
+        let slot = ctx.fresh_slot();
+        builder.slots.insert(slot, held);
+        let mut converted = stored.clone();
+        let mut inner = &mut converted;
+        for _ in 0..wraps {
+            let TypedExpr::Coerce { expr, .. } = inner else { unreachable!("each rewrite of a stored value wraps it") };
+            inner = expr;
+        }
+        *inner = TypedExpr::LocalGet { slot, ty: source.ty(), span: source.span() };
+        let value = lower_expr(&converted, builder, ctx);
+        builder.slots.remove(&slot);
+        return (value, held);
+    }
+    let value = match stored {
+        TypedExpr::Coerce { expr, to, .. } if into_node => lower_value_into_slot(expr, to, builder, ctx),
+        _ => lower_expr(stored, builder, ctx),
+    };
+    (value, coerce_to_slot_type(value, &stored.ty(), &source.ty(), builder))
 }
 
 use crate::repr::index_receiver_is_map;
