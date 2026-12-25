@@ -408,9 +408,9 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(cont_bb);
     }
 
-    /// Release a closure: a plain count above one is decremented in place; the last reference,
-    /// an immortal or shared word and null go through `lin_closure_release`, which owns the
-    /// capture walk and the free.
+    /// Release a closure: a plain count above one is decremented in place and an immortal one (a function
+    /// that captures nothing) is left alone; the last reference and a shared word go through
+    /// `lin_closure_release`, which owns the capture walk and the free.
     pub(crate) fn emit_closure_release_inline(&mut self, ptr: PointerValue<'ctx>) {
         let i32_ty = self.context.i32_type();
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -423,7 +423,18 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(check_bb);
         let rc = self.builder.load(i32_ty, ptr, "clsrel_rc").into_int_value();
         let above_one = self.builder.int_compare(IntPredicate::SGT, rc, i32_ty.const_int(1, false), "clsrel_gt1");
-        self.builder.conditional_branch(above_one, dec_bb, slow_bb);
+        let not_plain_bb = self.context.append_basic_block(llvm_fn, "clsrel_notplain");
+        self.builder.conditional_branch(above_one, dec_bb, not_plain_bb);
+        self.builder.position_at_end(not_plain_bb);
+        let immortal = i32_ty.const_int(IMMORTAL_RC as u64, false);
+        let is_immortal = if self.seal_globals {
+            let past = self.builder.int_sub(rc, immortal, "clsrel_past");
+            let span = i32_ty.const_int((SHARED_FLAG - IMMORTAL_RC) as u64, false);
+            self.builder.int_compare(IntPredicate::ULT, past, span, "clsrel_imm")
+        } else {
+            self.builder.int_compare(IntPredicate::UGE, rc, immortal, "clsrel_imm")
+        };
+        self.builder.conditional_branch(is_immortal, cont_bb, slow_bb);
         self.builder.position_at_end(dec_bb);
         let new_rc = self.builder.int_sub(rc, i32_ty.const_int(1, false), "clsrel_new");
         self.builder.store(ptr, new_rc);
