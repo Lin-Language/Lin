@@ -86,7 +86,7 @@ unsafe fn clone_map<const LOCAL: bool>(src: *const crate::map::LinMap) -> *mut c
     if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) && !LOCAL {
         return src as *mut crate::map::LinMap;
     }
-    once_on_path(src as usize, || copy_map::<LOCAL>(src))
+    once_on_path(src.cast(), |s| copy_map::<LOCAL>(s.cast()).cast()).cast()
 }
 
 #[inline(always)]
@@ -142,7 +142,7 @@ pub(crate) unsafe fn clone_sumnode<const LOCAL: bool>(src: *mut u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    once_on_path(src as usize, || copy_sumnode::<LOCAL>(src))
+    once_on_path(src, |s| copy_sumnode::<LOCAL>(s.cast_mut()))
 }
 
 unsafe fn copy_sumnode<const LOCAL: bool>(src: *mut u8) -> *mut u8 {
@@ -192,7 +192,7 @@ unsafe fn clone_sealed<const LOCAL: bool>(src: *const u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
-    once_on_path(src as usize, || copy_sealed::<LOCAL>(src))
+    once_on_path(src, |s| copy_sealed::<LOCAL>(s))
 }
 
 #[inline(always)]
@@ -314,7 +314,7 @@ pub(crate) unsafe fn clone_array<const LOCAL: bool>(src: *const LinArray) -> *mu
     if crate::string::rc_is_frozen(crate::string::rc_peek(&(*src).refcount)) && !LOCAL {
         return src as *mut LinArray;
     }
-    once_on_path(src as usize, || copy_array::<LOCAL>(src))
+    once_on_path(src.cast(), |s| copy_array::<LOCAL>(s.cast()).cast()).cast()
 }
 
 #[inline(always)]
@@ -449,19 +449,19 @@ const COPY: usize = 4;
 /// Copy the container at `src`, at any depth. One met again inside itself fails the copy, once the
 /// copy is deep enough for that to be noticed.
 #[inline(always)]
-unsafe fn once_on_path<T>(src: usize, copy: impl FnOnce() -> *mut T) -> *mut T {
+unsafe fn once_on_path(src: *const u8, copy: unsafe fn(*const u8) -> *mut u8) -> *mut u8 {
     if crate::deep::stack_low() {
         copy_low(src, copy)
     } else {
-        copy()
+        copy(src)
     }
 }
 
 #[cold]
 #[inline(never)]
-unsafe fn copy_low<T>(src: usize, copy: impl FnOnce() -> *mut T) -> *mut T {
-    crate::deep::walk(|| match crate::deep::open(src, COPY) {
-        Some(_open) => copy(),
+unsafe fn copy_low(src: *const u8, copy: unsafe fn(*const u8) -> *mut u8) -> *mut u8 {
+    crate::deep::walk(|| match crate::deep::open(src as usize, COPY) {
+        Some(_open) => copy(src),
         None => {
             xfer_fail(CYCLE_FAIL_MSG);
             std::ptr::null_mut()
