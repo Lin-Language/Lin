@@ -11922,7 +11922,7 @@ val l: (String | Int32)[][] = m
 
 #[test]
 fn test_steps_over_windows_of_a_number_list_in_either_storage() {
-    let json_path = workspace_root().join("target/window_storage.json");
+    let json_path = scratch("window_storage.json");
     let src = r#"import { print } from "std/io"
 import { writeFile, readJson } from "std/fs"
 import { toString } from "std/string"

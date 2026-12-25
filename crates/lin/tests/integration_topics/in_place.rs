@@ -700,8 +700,8 @@ fn extended_in_place(source: &str, tag: &str) -> Option<u64> {
         return None;
     };
     let ws = workspace_root();
-    let src = ws.join(format!("target/lin_in_place_{tag}.lin"));
-    let bin = ws.join(format!("target/lin_in_place_{tag}"));
+    let src = scratch(&format!("lin_in_place_{tag}.lin"));
+    let bin = scratch(&format!("lin_in_place_{tag}"));
     fs::write(&src, source).unwrap();
     let compile = lin_cmd()
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
