@@ -9,7 +9,7 @@
 //! exited by the time `await` reads it — ownership transfer, no shared access).
 
 use crate::memory::lin_alloc;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 
@@ -244,28 +244,37 @@ unsafe fn worker_release(w: *mut LinWorker) {
 
 /// Shared task queue + shutdown flag, guarded by a mutex with a condvar for idle workers.
 ///
-/// At most one wake-up is in flight: a push wakes a parked worker only if none is already on its way,
-/// and a worker that takes a task and leaves more behind wakes the next. A task cannot be stranded,
-/// since every awake worker looks at the queue under the lock before it parks.
+/// A worker that finds the queue empty watches it for `IDLE_WATCH` before it parks, one worker at a
+/// time, so that a sender keeping pace does not have to wake anyone. At most one wake-up is in
+/// flight: a parked worker is woken only if none is on its way and none is watching, and a worker
+/// that takes a task and leaves more behind wakes the next.
+///
+/// No task is stranded: `watching`, `waking`, `parked` and the queue change under one lock. A push
+/// that wakes nobody because a worker is watching happened before that worker took the lock again,
+/// and it looks at the queue in the same critical section in which it stops being the watcher. So a
+/// non-empty queue has a worker watching or woken, or none parked.
 struct PoolQueue<T = PoolTask> {
     tasks: Mutex<PoolQueueState<T>>,
     cvar: Condvar,
+    /// Whether the queue holds a task, for the watcher to read without the lock.
+    queued: AtomicBool,
 }
 struct PoolQueueState<T> {
     queue: std::collections::VecDeque<T>,
     shutdown: bool,
     parked: usize,
     waking: bool,
+    watching: bool,
 }
 
 impl<T> PoolQueue<T> {
     fn new() -> Self {
-        let state = PoolQueueState { queue: std::collections::VecDeque::new(), shutdown: false, parked: 0, waking: false };
-        PoolQueue { tasks: Mutex::new(state), cvar: Condvar::new() }
+        let state = PoolQueueState { queue: std::collections::VecDeque::new(), shutdown: false, parked: 0, waking: false, watching: false };
+        PoolQueue { tasks: Mutex::new(state), cvar: Condvar::new(), queued: AtomicBool::new(false) }
     }
 
     fn wake_one(&self, state: &mut PoolQueueState<T>) {
-        if state.parked > 0 && !state.waking {
+        if state.parked > 0 && !state.waking && !state.watching {
             state.waking = true;
             self.cvar.notify_one();
         }
@@ -274,15 +283,19 @@ impl<T> PoolQueue<T> {
     fn push(&self, task: T) {
         let mut state = self.tasks.lock().unwrap();
         state.queue.push_back(task);
+        self.queued.store(true, Ordering::Relaxed);
         self.wake_one(&mut state);
     }
 
     /// The next task, waiting for one; `None` once the queue is shut down and empty.
     fn take(&self) -> Option<T> {
         let mut state = self.tasks.lock().unwrap();
+        let mut watched = false;
         loop {
             if let Some(task) = state.queue.pop_front() {
-                if !state.queue.is_empty() {
+                if state.queue.is_empty() {
+                    self.queued.store(false, Ordering::Relaxed);
+                } else {
                     self.wake_one(&mut state);
                 }
                 return Some(task);
@@ -290,6 +303,16 @@ impl<T> PoolQueue<T> {
             if state.shutdown {
                 return None;
             }
+            if !watched && !state.watching {
+                state.watching = true;
+                drop(state);
+                watch(|| self.queued.load(Ordering::Relaxed).then_some(()));
+                state = self.tasks.lock().unwrap();
+                state.watching = false;
+                watched = true;
+                continue;
+            }
+            watched = false;
             state.parked += 1;
             state = self.cvar.wait(state).unwrap();
             state.parked -= 1;
@@ -330,33 +353,41 @@ enum WorkerMsg {
 }
 unsafe impl Send for WorkerMsg {}
 
-/// How long a worker watches an empty mailbox before it parks, so that a sender keeping pace does
-/// not have to wake it for each message. An idle worker spends this much per message it receives and
-/// nothing while it waits.
-const MAILBOX_WATCH: std::time::Duration = std::time::Duration::from_micros(5);
+/// How long a thread watches an empty mailbox or task queue before it parks, so that a sender
+/// keeping pace does not have to wake it for each message. An idle thread spends this much per
+/// message it receives and nothing while it waits.
+const IDLE_WATCH: std::time::Duration = std::time::Duration::from_micros(5);
 /// Polls made without giving up the CPU. Later ones yield, for when the sender has nowhere to run.
-const MAILBOX_SPINS: u32 = 64;
+const WATCH_SPINS: u32 = 64;
 
-fn receive_next<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
-    use std::sync::mpsc::{RecvError, TryRecvError};
+/// Poll `found` until it answers or `IDLE_WATCH` has passed.
+fn watch<T>(mut found: impl FnMut() -> Option<T>) -> Option<T> {
     let mut since = None;
     let mut polls = 0;
     loop {
-        match rx.try_recv() {
-            Ok(m) => return Ok(m),
-            Err(TryRecvError::Disconnected) => return Err(RecvError),
-            Err(TryRecvError::Empty) => {}
+        if let Some(t) = found() {
+            return Some(t);
         }
-        if since.get_or_insert_with(std::time::Instant::now).elapsed() >= MAILBOX_WATCH {
-            return rx.recv();
+        if since.get_or_insert_with(std::time::Instant::now).elapsed() >= IDLE_WATCH {
+            return None;
         }
         polls += 1;
-        if polls < MAILBOX_SPINS {
+        if polls < WATCH_SPINS {
             std::hint::spin_loop();
         } else {
             std::thread::yield_now();
         }
     }
+}
+
+fn receive_next<T>(rx: &std::sync::mpsc::Receiver<T>) -> Result<T, std::sync::mpsc::RecvError> {
+    use std::sync::mpsc::{RecvError, TryRecvError};
+    let polled = watch(|| match rx.try_recv() {
+        Ok(m) => Some(Ok(m)),
+        Err(TryRecvError::Disconnected) => Some(Err(RecvError)),
+        Err(TryRecvError::Empty) => None,
+    });
+    polled.unwrap_or_else(|| rx.recv())
 }
 
 /// A worker's reply to a `request`: the handler's result, or an error if the handler faulted
@@ -1652,6 +1683,15 @@ mod await_last_tests {
                     sent += 1;
                     for _ in 0..next(3) {
                         std::thread::yield_now();
+                    }
+                    // Gaps on both sides of `IDLE_WATCH`, so that pushes meet a worker that is
+                    // watching, about to park and parked.
+                    if next(4) == 0 {
+                        let gap = IDLE_WATCH * next(5) as u32 / 2;
+                        let since = std::time::Instant::now();
+                        while since.elapsed() < gap {
+                            std::hint::spin_loop();
+                        }
                     }
                 }
                 let barrier = Arc::new(std::sync::Barrier::new(WORKERS + 1));
