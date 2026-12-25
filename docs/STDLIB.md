@@ -3586,7 +3586,7 @@ Appends `content` to the end of the file at `path`.
 val cp: (src: String, dst: String) -> Null | Error
 ```
 
-Copies the file at `src` to `dst`. Returns `Null` on success, `Error` on failure.
+Copies the file at `src` to `dst`. Returns `Null` on success, `Error` on failure. Copying a file onto itself, by any path, symlink or hard link, is an `Error` and leaves it unchanged.
 
 ```txt
 match cp("src/main.lin", "backup/main.lin")
@@ -3674,7 +3674,7 @@ mkdir("output/reports/2024", { "parents": true })
 val mv: (src: String, dst: String) -> Null | Error
 ```
 
-Moves or renames the file at `src` to `dst`. On most systems this is atomic if both paths are on the same filesystem.
+Moves or renames the file at `src` to `dst`. On most systems this is atomic if both paths are on the same filesystem. Moving a symlink onto the file it names is an `Error`.
 
 ```txt
 match mv("tmp/output.json", "output.json")
@@ -3763,7 +3763,7 @@ match readLines("data.csv")
 val rm: (path: String, opts: AnyVal) -> Null | Error
 ```
 
-Removes the file or directory at `path`. Pass `{ "recursive": true }` to remove a directory and all its contents. Without `recursive`, only files (not directories) can be removed.
+Removes the file or directory at `path`. Pass `{ "recursive": true }` to remove a directory and all its contents. Without `recursive`, only files (not directories) can be removed. A symlink is removed by itself, never what it names, even when the path ends in `/` or `/.`; links inside a removed directory are not followed.
 
 ```txt
 rm("tmp/cache.json", {})

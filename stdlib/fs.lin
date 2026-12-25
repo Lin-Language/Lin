@@ -172,7 +172,8 @@ export val mkdir = (path: String, opts: MkdirOpts | Null): Null | Error =>
 // Remove the file or directory at `path`.
 // @param path  the path to remove.
 // @param opts  accepts `{ recursive }`; when true, removes a directory and its contents (a
-//   non-recursive call on a non-empty directory is an Error).
+//   non-recursive call on a non-empty directory is an Error). A symlink is removed by itself,
+//   never what it names, even when the path ends in `/` or `/.`.
 // @returns Null on success, or an Error.
 // @example rm("temp.txt", {})
 // @example rm("build/", { "recursive": true })
@@ -187,14 +188,15 @@ export val rm = (path: String, opts: RmOpts | Null): Null | Error =>
 // Copy a file from `src` to `dst`, overwriting `dst` if it exists.
 // @param src  the source file.
 // @param dst  the destination path.
-// @returns Null on success, or an Error.
+// @returns Null on success, or an Error. Copying a file onto itself, by any path, symlink or hard
+//   link, is an Error and leaves it unchanged.
 export val cp = (src: String, dst: String): Null | Error =>
   lin_fs_cp(src, dst)
 
 // Move (rename) a file or directory from `src` to `dst`.
 // @param src  the source path.
 // @param dst  the destination path.
-// @returns Null on success, or an Error.
+// @returns Null on success, or an Error. Moving a symlink onto the file it names is an Error.
 export val mv = (src: String, dst: String): Null | Error =>
   lin_fs_rename(src, dst)
 
