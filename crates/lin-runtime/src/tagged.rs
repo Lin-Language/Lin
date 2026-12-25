@@ -1212,6 +1212,47 @@ pub unsafe extern "C" fn lin_sort_by_difference(arr: *mut crate::array::LinArray
     1
 }
 
+fn sort_in_order<T>(items: &mut [T], descending: i32, cmp: impl Fn(&T, &T) -> std::cmp::Ordering) {
+    if descending != 0 {
+        items.sort_unstable_by(|a, b| cmp(b, a));
+    } else {
+        items.sort_unstable_by(cmp);
+    }
+}
+
+/// Sort a `String[]` in place in natural order (byte order, as `<` compares). Equal strings cannot be
+/// told apart, so the sort need not be stable.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sort_natural_strings(arr: *mut crate::array::LinArray, descending: i32) -> i32 {
+    let items = std::slice::from_raw_parts_mut((*arr).data, (*arr).len as usize);
+    sort_in_order(items, descending, |a, b| {
+        let [a, b] = [a, b].map(|e| (*(e.payload as *const crate::string::LinString)).as_str());
+        a.as_bytes().cmp(b.as_bytes())
+    });
+    1
+}
+
+/// [`lin_sort_natural_strings`] for a flat list of integers of any width.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sort_natural_ints(arr: *mut crate::array::LinArray, descending: i32) -> i32 {
+    unsafe fn sort<T: Ord>(arr: *mut crate::array::LinArray, descending: i32) {
+        let items = std::slice::from_raw_parts_mut((*arr).data as *mut T, (*arr).len as usize);
+        sort_in_order(items, descending, T::cmp);
+    }
+    match (*arr).elem_tag {
+        TAG_INT8 => sort::<i8>(arr, descending),
+        TAG_UINT8 => sort::<u8>(arr, descending),
+        TAG_INT16 => sort::<i16>(arr, descending),
+        TAG_UINT16 => sort::<u16>(arr, descending),
+        TAG_INT32 => sort::<i32>(arr, descending),
+        TAG_UINT32 => sort::<u32>(arr, descending),
+        TAG_INT64 => sort::<i64>(arr, descending),
+        TAG_UINT64 => sort::<u64>(arr, descending),
+        _ => return 0,
+    }
+    1
+}
+
 /// [`lin_sort_by_difference`] for elements ordered by a key each: writes into `order`, a flat `Int32`
 /// list as long as `keys`, the positions in stable key order.
 #[no_mangle]
