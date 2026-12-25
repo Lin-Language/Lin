@@ -372,8 +372,14 @@ unsafe fn release_elements(arr: *mut LinArray, from: usize, count: usize) {
             let drop_elems: unsafe extern "C-unwind" fn(*const LinArrayElem, u64) = std::mem::transmute((*arr).elem_drop);
             drop_elems(slots, count as u64);
         } else {
+            // A list of strings, the common one, is released without the call and dispatch for each.
             for i in 0..count {
-                release_tagged_elem(slots.add(i));
+                let slot = slots.add(i);
+                if (*slot).tag == crate::tagged::TAG_STR {
+                    crate::string::release_string((*slot).payload as *mut crate::string::LinString);
+                } else {
+                    release_tagged_elem(slot);
+                }
             }
         }
     } else if (*arr).elem_tag == SEALED_ARRAY_TAG {

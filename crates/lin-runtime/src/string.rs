@@ -878,6 +878,12 @@ pub unsafe extern "C" fn lin_string_free(s: *mut LinString) {
 /// Decrement refcount and free if zero.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_release(s: *mut LinString) {
+    release_string(s)
+}
+
+/// [`lin_string_release`], inline for a loop over many strings.
+#[inline(always)]
+pub(crate) unsafe fn release_string(s: *mut LinString) {
     if s.is_null() {
         return;
     }
