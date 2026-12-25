@@ -67,7 +67,7 @@ val readFile = (path: String): String | Error
 
 Read the entire contents of a file as a UTF-8 string.
 - **`path`** — the file to read.
-- **Returns** the file contents as a String, or an Error if it cannot be read.
+- **Returns** the file contents as a String, or an Error if it cannot be read or is larger than 4 GB.
 
 **Example:**
 
@@ -105,7 +105,8 @@ val readLines = (path: String): String[] | Error
 
 Read a file and split it into an array of lines (line terminators removed).
 - **`path`** — the file to read.
-- **Returns** a String[] of the file's lines, or an Error if it cannot be read.
+- **Returns** a String[] of the file's lines, or an Error if it cannot be read or a line is larger than
+  4 GB.
 
 #### `readJson`
 

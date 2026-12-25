@@ -43,7 +43,7 @@ pub extern "C" fn lin_time_elapsed(timer_start: i64) -> i64 {
 pub unsafe extern "C" fn lin_time_to_iso(ms: i64) -> *mut LinString {
     let c = CivilDateTime::from_unix_secs(div_floor(ms, 1000));
     match canonical_iso(&c, rem_floor(ms, 1000)) {
-        Some(text) => crate::string::lin_string_from_bytes(text.as_ptr(), text.len() as u32),
+        Some(text) => crate::string::lin_string_from_bytes(text.as_ptr(), text.len()),
         None => make_string(&to_iso(ms)),
     }
 }

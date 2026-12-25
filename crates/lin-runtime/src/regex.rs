@@ -511,7 +511,7 @@ mod tests {
     unsafe fn lin_str(s: &str) -> *mut u8 {
         alloc_tagged(
             TAG_STR,
-            lin_string_from_bytes(s.as_ptr(), s.len() as u32) as u64,
+            lin_string_from_bytes(s.as_ptr(), s.len()) as u64,
         )
     }
 

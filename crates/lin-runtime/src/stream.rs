@@ -1980,6 +1980,23 @@ impl ByteQueue {
     }
 }
 
+const TEXT_TOO_LONG: &str = "the text is larger than 4 GB, the most a String can hold";
+
+/// Whether `held` bytes and `more` still make one `String`.
+fn fits_in_string(held: usize, more: usize) -> bool {
+    held.checked_add(more).and_then(crate::string::string_len).is_some()
+}
+
+/// [`string_to_tagged`], with an `Error` for text too long: replacing bytes which are not UTF-8
+/// lengthens it.
+unsafe fn text_to_tagged(bytes: &[u8]) -> *mut u8 {
+    let text = String::from_utf8_lossy(bytes);
+    match fits_in_string(text.len(), 0) {
+        true => string_to_tagged(text.as_bytes()),
+        false => crate::fs::make_error_tagged(TEXT_TOO_LONG),
+    }
+}
+
 /// Box a byte slice as a `String` tagged value (lossy UTF-8). Lines/text are UTF-8 strings.
 unsafe fn string_to_tagged(bytes: &[u8]) -> *mut u8 {
     use crate::tagged::{alloc_tagged, TAG_STR};
@@ -2854,11 +2871,14 @@ pub unsafe extern "C-unwind" fn lin_stream_read_text(s: *const u8) -> *mut u8 {
     let mut bytes: Vec<u8> = Vec::new();
     let result = loop {
         match pull_tagged(b) {
-            TaggedOutcome::Eof => break string_to_tagged(&bytes),
+            TaggedOutcome::Eof => break text_to_tagged(&bytes),
             TaggedOutcome::Err(m) => break crate::fs::make_error_tagged(&m),
             TaggedOutcome::Item(item) => {
                 let line = item_to_line_bytes(item);
                 crate::tagged::lin_tagged_release(item);
+                if !fits_in_string(bytes.len(), line.len()) {
+                    break crate::fs::make_error_tagged(TEXT_TOO_LONG);
+                }
                 bytes.extend_from_slice(&line);
             }
         }
@@ -4542,7 +4562,7 @@ impl StreamSource for CsvRecordsSource {
                             Some(names) => names.iter().any(|n| n.as_slice() == **name),
                         })
                         .map(|(i, name)| {
-                            (i, crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32))
+                            (i, crate::string::lin_string_from_bytes(name.as_ptr(), name.len()))
                         })
                         .collect();
                     self.sharing = Sharing::new(self.columns.len());
@@ -4933,7 +4953,7 @@ mod tests {
         unsafe {
             let path = "/tmp/lin_stream_file_source_test.bin";
             std::fs::write(path, b"hello stream").unwrap();
-            let path_str = crate::string::lin_string_from_bytes(path.as_ptr(), path.len() as u32);
+            let path_str = crate::string::lin_string_from_bytes(path.as_ptr(), path.len());
             let path_tagged = crate::tagged::alloc_tagged(crate::tagged::TAG_STR, path_str as u64);
 
             let s = lin_fs_open(path_tagged as *const u8);
@@ -4958,7 +4978,7 @@ mod tests {
         unsafe {
             let path = "/tmp/lin_stream_definitely_missing_file_xyz.bin";
             let _ = std::fs::remove_file(path);
-            let path_str = crate::string::lin_string_from_bytes(path.as_ptr(), path.len() as u32);
+            let path_str = crate::string::lin_string_from_bytes(path.as_ptr(), path.len());
             let path_tagged = crate::tagged::alloc_tagged(crate::tagged::TAG_STR, path_str as u64);
             let r = lin_fs_open(path_tagged as *const u8);
             // An open failure is an Error map (TAG_MAP), NOT a stream.
@@ -5549,7 +5569,7 @@ mod tests {
 
     /// Build a boxed `path` String tagged value for the sink entry points.
     unsafe fn path_tagged(path: &str) -> *mut u8 {
-        let s = crate::string::lin_string_from_bytes(path.as_ptr(), path.len() as u32);
+        let s = crate::string::lin_string_from_bytes(path.as_ptr(), path.len());
         crate::tagged::alloc_tagged(crate::tagged::TAG_STR, s as u64)
     }
 

@@ -125,7 +125,8 @@ export val collect = <T>(s: Stream<T>): T[] | Error =>
 
 // Terminal: pull all bytes into a single UTF-8 string.
 // @param s  the byte pipeline to drive.
-// @returns a `String` of the decoded bytes, or an `Error` if a read/transform faulted.
+// @returns a `String` of the decoded bytes, or an `Error` if a read/transform faulted or the text is
+//   larger than 4 GB.
 export val readText = (s: Stream): String | Error =>
   lin_stream_read_text(s)
 

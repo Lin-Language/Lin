@@ -5937,3 +5937,20 @@ if text is String then print(text)
     ));
     assert_eq!(out.join("\n").trim_end(), "a\nb\nc\nd\na\nb\na\nb");
 }
+
+/// The file is sparse: it has the length and no blocks.
+#[cfg(unix)]
+#[test]
+fn test_read_file_of_more_than_a_string_holds_is_an_error() {
+    let (_dir, root) = fs_sandbox();
+    let file = std::fs::File::create(format!("{root}/big")).unwrap();
+    file.set_len((4 << 30) + 10).unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ readFile }} from "std/fs"
+val text = readFile("{root}/big")
+if text is Error then print(text["message"]) else print("read")
+"#
+    ));
+    assert_eq!(out, vec!["file is larger than 4 GB, the most a String can hold"]);
+}

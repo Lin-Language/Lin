@@ -1,5 +1,5 @@
 use crate::array::{lin_array_length, LinArray};
-use crate::string::{lin_string_from_bytes, LinString};
+use crate::string::{string_of, LinString};
 
 unsafe fn elem_ptr<T>(arr: *const LinArray, i: usize) -> *const T {
     (*(*arr).data.add(i)).payload as *const T
@@ -43,7 +43,5 @@ pub unsafe extern "C-unwind" fn lin_csv_write(
         }
         out.push(b'\n');
     }
-    let len = u32::try_from(out.len())
-        .unwrap_or_else(|_| crate::fault::runtime_fault("CSV output exceeds 4 GB"));
-    lin_string_from_bytes(out.as_ptr(), len)
+    string_of(&out)
 }

@@ -384,7 +384,7 @@ pub unsafe extern "C-unwind" fn lin_record_store(map: *mut LinMap, key: *mut Lin
 /// [`record_store`] under the decimal text of an integer key.
 pub(crate) unsafe fn record_store_int(map: *mut LinMap, idx: i64, value: *const TaggedVal) -> bool {
     let text = idx.to_string();
-    let key = crate::string::lin_string_from_bytes(text.as_ptr(), text.len() as u32);
+    let key = crate::string::lin_string_from_bytes(text.as_ptr(), text.len());
     let stored = record_store(map, key, value);
     crate::string::lin_string_release(key);
     stored

@@ -69,7 +69,7 @@ pub unsafe fn bignum_render(payload: *const u8) -> *mut LinString {
         return lin_string_from_bytes(b"0".as_ptr(), 1);
     }
     let s = (*b).val.to_string();
-    lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+    lin_string_from_bytes(s.as_ptr(), s.len())
 }
 
 // ----------------------------------------------------------------------------------------------
@@ -257,7 +257,7 @@ pub unsafe extern "C" fn lin_bignum_to_string(a: *const u8) -> *mut LinString {
     match borrow(a) {
         Some(x) => {
             let s = x.to_string();
-            lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+            lin_string_from_bytes(s.as_ptr(), s.len())
         }
         None => lin_string_from_bytes(b"0".as_ptr(), 1),
     }

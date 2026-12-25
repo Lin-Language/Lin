@@ -857,7 +857,7 @@ mod tests {
             // Build 3 elements each with a unique string.
             let strs: Vec<*mut crate::string::LinString> = (0..3).map(|i| {
                 crate::string::lin_string_from_bytes(
-                    format!("str{i}").as_ptr(), format!("str{i}").len() as u32
+                    format!("str{i}").as_ptr(), format!("str{i}").len()
                 )
             }).collect();
             for (i, &s) in strs.iter().enumerate() {

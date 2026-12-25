@@ -107,10 +107,10 @@ fn fixed_digits(x: f64, decimals: usize, buf: &mut [u8; 48]) -> Option<usize> {
 pub unsafe extern "C" fn lin_math_to_fixed(x: f64, decimals: i64) -> *mut LinString {
     let mut buf = [0u8; 48];
     if let Some(len) = fixed_digits(x, decimals as usize, &mut buf) {
-        return lin_string_from_bytes(buf.as_ptr(), len as u32);
+        return lin_string_from_bytes(buf.as_ptr(), len);
     }
     let s = format!("{:.prec$}", x, prec = decimals as usize);
-    lin_string_from_bytes(s.as_ptr(), s.len() as u32)
+    lin_string_from_bytes(s.as_ptr(), s.len())
 }
 
 #[cfg(test)]

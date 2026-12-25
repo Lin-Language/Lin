@@ -242,7 +242,7 @@ pub unsafe extern "C-unwind" fn lin_url_join(base: *const u8, reference: *const 
         Err(_) => return empty(),
     };
     match base_url.join(&ref_s) {
-        Ok(resolved) => lin_string_from_bytes(resolved.as_str().as_ptr(), resolved.as_str().len() as u32),
+        Ok(resolved) => crate::string::string_of(resolved.as_str().as_bytes()),
         Err(_) => empty(),
     }
 }

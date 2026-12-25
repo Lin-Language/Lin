@@ -2645,3 +2645,27 @@ fn test_unsigned_elements_behave_as_typed_values() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn test_a_string_over_4_gb_faults_before_it_is_made() {
+    for expr in [r#""abc".repeat(2000000000)"#, r#""x".padStart(2000000000, "€")"#, r#""x".padEnd(2000000000, "€")"#] {
+        let err = run_expect_err(&format!(
+            r#"import {{ print }} from "std/io"
+import {{ repeat, padStart, padEnd }} from "std/string"
+print({expr})
+"#
+        ));
+        assert!(err.contains("combined length exceeds 4 GB"), "{expr}: {err}");
+    }
+}
+
+#[test]
+fn test_a_string_over_4_gb_is_an_error_at_an_async_boundary() {
+    let out = run(r#"import { print } from "std/io"
+import { repeat } from "std/string"
+import { async, await } from "std/async"
+val made = await(async(() => "abc".repeat(2000000000)))
+if made is Error then print(made["message"]) else print("made")
+"#);
+    assert_eq!(out, vec!["string overflow: combined length exceeds 4 GB"]);
+}

@@ -493,6 +493,8 @@ incrementally (constant memory) and threads decode errors in-band like every oth
 
 String operations are codepoint-aware. All indices and lengths count Unicode codepoints, not bytes.
 
+A `String` holds up to 4 GB of UTF-8. A function whose result may be an `Error` returns one for text past that (`readFile`, `readText`, `fromUtf8` and the like); anything else which would make a longer string (`+`, `repeat`, `join`, `padStart`, `toString`) is a runtime fault.
+
 Import:
 
 ```txt
@@ -3690,7 +3692,7 @@ match mv("tmp/output.json", "output.json")
 val readFile: (path: String) -> String | Error
 ```
 
-Reads the entire contents of the file at `path` as a UTF-8 string.
+Reads the entire contents of the file at `path` as a UTF-8 string. A file larger than 4 GB is an `Error`.
 
 ```txt
 match readFile("config.txt")
@@ -3745,7 +3747,7 @@ match config
 val readLines: (path: String) -> String[] | Error
 ```
 
-Reads the file at `path` and returns an array of strings, one per line. Returns an `Error` if the file cannot be read.
+Reads the file at `path` and returns an array of strings, one per line. Returns an `Error` if the file cannot be read or a line is larger than 4 GB.
 
 ```txt
 match readLines("data.csv")
@@ -4563,7 +4565,7 @@ readStream("frames.bin").chunks(188).for(frame => process(frame))
 val readText: (Stream<UInt8[]>) -> String | Error
 ```
 
-Terminal. Drives a byte stream to completion and returns its full contents as one `String`, or an `Error` if a read fails. Synchronous (calling thread).
+Terminal. Drives a byte stream to completion and returns its full contents as one `String`, or an `Error` if a read fails or the text is larger than 4 GB. Synchronous (calling thread).
 
 ---
 

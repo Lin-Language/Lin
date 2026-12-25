@@ -201,7 +201,8 @@ val readText = (s: Stream): String | Error
 
 Terminal: pull all bytes into a single UTF-8 string.
 - **`s`** — the byte pipeline to drive.
-- **Returns** a `String` of the decoded bytes, or an `Error` if a read/transform faulted.
+- **Returns** a `String` of the decoded bytes, or an `Error` if a read/transform faulted or the text is
+  larger than 4 GB.
 
 #### `close`
 

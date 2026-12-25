@@ -4,7 +4,7 @@ use std::path::Path;
 
 /// The bytes of a part of a path that came from a `String`, so they are UTF-8.
 unsafe fn part_string(part: &[u8]) -> *mut LinString {
-    lin_string_from_bytes(part.as_ptr(), part.len() as u32)
+    lin_string_from_bytes(part.as_ptr(), part.len())
 }
 
 unsafe fn os_part_string(part: Option<&OsStr>) -> *mut LinString {
@@ -14,7 +14,8 @@ unsafe fn os_part_string(part: Option<&OsStr>) -> *mut LinString {
 /// One new string holding `parts` in order.
 unsafe fn joined_string(parts: [&str; 3]) -> *mut LinString {
     let len: usize = parts.iter().map(|part| part.len()).sum();
-    let result = lin_string_alloc(len as u32);
+    crate::string::checked_len(len);
+    let result = lin_string_alloc(len);
     let mut at = (*result).data.as_mut_ptr();
     for part in parts {
         std::ptr::copy_nonoverlapping(part.as_ptr(), at, part.len());
@@ -91,7 +92,7 @@ pub unsafe extern "C" fn lin_path_normalize(p: *const LinString) -> *mut LinStri
 
 /// Join two path segments, normalising redundant slashes.
 #[no_mangle]
-pub unsafe extern "C" fn lin_path_join2(a: *const LinString, b: *const LinString) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_path_join2(a: *const LinString, b: *const LinString) -> *mut LinString {
     let a_str = (*a).as_str();
     let b_str = (*b).as_str();
     joined_string(if a_str.is_empty() {
@@ -112,7 +113,7 @@ fn into_text(text: OsString) -> String {
 /// Resolve a path to an absolute path using the real filesystem (canonicalise if possible,
 /// otherwise join cwd + path).
 #[no_mangle]
-pub unsafe extern "C" fn lin_path_resolve(p: *const LinString) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_path_resolve(p: *const LinString) -> *mut LinString {
     let st = (*p).as_str();
     let result = std::fs::canonicalize(st).map(|p| into_text(p.into_os_string())).unwrap_or_else(|_| {
         let cwd = std::env::current_dir().map(|p| into_text(p.into_os_string())).unwrap_or_default();

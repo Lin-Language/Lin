@@ -2390,7 +2390,7 @@ mod named_desc_tests {
         use crate::tagged::TaggedVal;
         let map = crate::map::lin_map_alloc(2, crate::map::KEY_KIND_STRING);
         for (name, v) in [("x", xv), ("y", yv)] {
-            let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32);
+            let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len());
             let tv = TaggedVal { tag: TAG_INT32, _pad: [0; 7], payload: v as i64 as u64 };
             crate::map::map_store(map, key, &tv);
             crate::string::lin_string_release(key);
@@ -2492,7 +2492,7 @@ mod named_desc_tests {
             // (mirrors what the dynamic boundary sees after fpext boxing).
             let src_map = crate::map::lin_map_alloc(2, crate::map::KEY_KIND_STRING);
             for (name, val) in [("a", 3.0f64), ("b", 4.5f64)] {
-                let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len() as u32);
+                let key = crate::string::lin_string_from_bytes(name.as_ptr(), name.len());
                 let tv = TaggedVal { tag: TAG_FLOAT64, _pad: [0; 7], payload: val.to_bits() };
                 crate::map::map_store(src_map, key, &tv);
                 crate::string::lin_string_release(key);

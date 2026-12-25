@@ -32,7 +32,7 @@ unsafe fn clone_string(s: *const LinString) -> *mut LinString {
         return s as *mut LinString;
     }
     let len = (*s).len;
-    let fresh = lin_string_alloc(len);
+    let fresh = lin_string_alloc(len as usize);
     if len > 0 {
         std::ptr::copy_nonoverlapping((*s).data.as_ptr(), (*fresh).data.as_mut_ptr(), len as usize);
     }
@@ -1275,7 +1275,7 @@ mod tests {
             // Push two elements, each owning a +1 (non-interned) String.
             for txt in ["alpha", "beta"] {
                 let st = lin_sealed_alloc(SEALED_HEADER + stride as usize, heap_desc.as_ptr(), std::ptr::null());
-                let s = crate::string::lin_string_from_bytes(txt.as_ptr(), txt.len() as u32);
+                let s = crate::string::lin_string_from_bytes(txt.as_ptr(), txt.len());
                 *((st.add(24)) as *mut *mut u8) = s as *mut u8; // struct owns the +1
                 *((st.add(32)) as *mut i32) = txt.len() as i32;
                 // Borrowed-source push: array retains each heap field (string rc -> 2).
@@ -1308,7 +1308,7 @@ mod tests {
                 let ds = *(dp as *const *const crate::string::LinString);
                 assert_eq!((*ds).refcount, 1);
                 let want = if i == 0 { "alpha" } else { "beta" };
-                let wp = crate::string::lin_string_from_bytes(want.as_ptr(), want.len() as u32);
+                let wp = crate::string::lin_string_from_bytes(want.as_ptr(), want.len());
                 assert!(crate::string::lin_string_eq(ds, wp));
                 crate::string::lin_string_release(wp);
             }
