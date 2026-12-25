@@ -414,6 +414,9 @@ impl<'ctx> Codegen<'ctx> {
             } else {
                 self.unbox_value(key, &Type::Int64).into_int_value()
             };
+            if result_ty.is_any_val() && std::mem::take(&mut self.scratch_request) {
+                return self.read_into_stack("lin_union_get_int_value", obj, idx).into();
+            }
             let res = self.emit_union_get_int(obj, idx, "ir_any_iget");
             return self.finish_owned_box_result(res, result_ty);
         }
@@ -1160,6 +1163,9 @@ impl<'ctx> Codegen<'ctx> {
         // a tag check — dispatch on TAG_MAP/TAG_RECORD; otherwise return Null. Without this,
         // lin_map_get_into would read a LinArray*/scalar as a LinMap* and crash. Mirrors the
         // AST compile_index string-key-on-AnyVal path.
+        if obj_ty.is_any_val() && result_ty.is_any_val() && key_ty.is_string_ish() && std::mem::take(&mut self.scratch_request) {
+            return self.any_key_into_stack(obj, container, key_str).into();
+        }
         if Self::is_union_type(obj_ty) {
             // A `{ String: T } | Null` index (e.g. the inner read of a NESTED typed map
             // `outer[a][b]`, where `outer[a]` is `{ String: T } | Null` and is NOT spellable as
@@ -2278,6 +2284,82 @@ impl<'ctx> Codegen<'ctx> {
     /// Owned `+1` box of field `key` of a boxed `TAG_RECORD` or `TAG_SUMNODE` value `obj` (`tag` is its
     /// runtime tag, `payload` the unboxed struct / node pointer): the descriptor-driven reader that
     /// matches the representation.
+    /// `value[key]` on an `AnyVal`, into an entry-block slot holding the field's tag and payload: with
+    /// a reference of its own, or a view of the container when `borrow_read` (a value the read had to
+    /// build is then marked [`lin_common::tags::OWNED_WORD`]).
+    fn any_key_into_stack(&mut self, obj: BasicValueEnum<'ctx>, container: BasicValueEnum<'ctx>, key_str: BasicValueEnum<'ctx>) -> inkwell::values::PointerValue<'ctx> {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let words_ty = self.context.struct_type(&[i64_ty.into(), i64_ty.into()], false);
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let borrow = self.borrow_read;
+        let slot = self.entry_alloca(i64_ty.array_type(2), "any_tv");
+        let store = |cg: &mut Self, at: u64, word: BasicValueEnum<'ctx>| {
+            let to = unsafe { cg.builder.gep(i64_ty, slot, &[i64_ty.const_int(at, false)], "any_word_p") };
+            cg.builder.store(to, word);
+        };
+        let done = self.context.append_basic_block(llvm_fn, "any_key_done");
+        let map_b = self.context.append_basic_block(llvm_fn, "any_key_map");
+        let other = self.context.append_basic_block(llvm_fn, "any_key_other");
+        let rec_b = self.context.append_basic_block(llvm_fn, "any_key_rec");
+        let none = self.context.append_basic_block(llvm_fn, "any_key_none");
+        let tag = self.builder.call(self.rt.get_tag, &[obj.into()], "any_key_tag").try_as_basic_value().unwrap_basic().into_int_value();
+        let is = |cg: &mut Self, t: u8| cg.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(t as u64, false), "any_key_is");
+        let is_map = is(self, TAG_MAP);
+        self.builder.conditional_branch(is_map, map_b, other);
+
+        self.builder.position_at_end(map_b);
+        let found = self.inline_map_get_str(container, key_str, "any_mget");
+        if borrow {
+            let missing = self.builder.build_is_null(found.into_pointer_value(), "any_missing").unwrap();
+            let load_b = self.context.append_basic_block(llvm_fn, "any_key_load");
+            self.builder.conditional_branch(missing, none, load_b);
+            self.builder.position_at_end(load_b);
+            let p = found.into_pointer_value();
+            // The box's padding is not part of its tag.
+            let tag_byte = self.builder.load(i8_ty, p, "any_tag_b").into_int_value();
+            let word = self.builder.int_z_extend_or_bit_cast(tag_byte, i64_ty, "any_tag_w");
+            let payload_p = unsafe { self.builder.gep(i64_ty, p, &[i64_ty.const_int(1, false)], "any_payload_p") };
+            let payload = self.builder.load(i64_ty, payload_p, "any_payload");
+            store(self, 0, word.into());
+            store(self, 1, payload);
+        } else {
+            let share = self.get_or_declare_fn("lin_tagged_share_words", words_ty.fn_type(&[ptr_ty.into()], false));
+            let words = self.builder.call(share, &[found.into()], "any_share").try_as_basic_value().unwrap_basic().into_struct_value();
+            for i in 0..2 {
+                let word = self.builder.extract_value(words, i, "any_word");
+                store(self, i as u64, word);
+            }
+        }
+        self.builder.unconditional_branch(done);
+
+        self.builder.position_at_end(other);
+        let is_record = is(self, TAG_RECORD);
+        let is_sum = is(self, TAG_SUMNODE);
+        let is_record = self.builder.or(is_record, is_sum, "any_key_isrec");
+        self.builder.conditional_branch(is_record, rec_b, none);
+        self.builder.position_at_end(rec_b);
+        let owned = self.emit_record_or_sumnode_get_field(tag, container, key_str);
+        let take = self.get_or_declare_fn("lin_tagged_move_words", words_ty.fn_type(&[ptr_ty.into()], false));
+        let words = self.builder.call(take, &[owned.into()], "any_move").try_as_basic_value().unwrap_basic().into_struct_value();
+        let mut word = self.builder.extract_value(words, 0, "any_word").into_int_value();
+        if borrow {
+            word = self.builder.or(word, i64_ty.const_int(lin_common::tags::OWNED_WORD, false), "any_owned");
+        }
+        store(self, 0, word.into());
+        let payload = self.builder.extract_value(words, 1, "any_word");
+        store(self, 1, payload);
+        self.builder.unconditional_branch(done);
+
+        self.builder.position_at_end(none);
+        store(self, 0, i64_ty.const_int(lin_common::tags::TAG_NULL as u64, false).into());
+        store(self, 1, i64_ty.const_zero().into());
+        self.builder.unconditional_branch(done);
+        self.builder.position_at_end(done);
+        slot
+    }
+
     fn emit_record_or_sumnode_get_field(
         &mut self,
         tag: inkwell::values::IntValue<'ctx>,

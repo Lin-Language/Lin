@@ -48,6 +48,7 @@ impl<'ctx> Codegen<'ctx> {
             "lin_array_get_value" if self.borrow_read => "lin_array_borrow_value",
             "lin_array_at_value" if self.borrow_read => "lin_array_at_borrow",
             "lin_map_raw_value_words" if self.borrow_read => "lin_map_raw_value_borrow",
+            "lin_union_get_int_value" if self.borrow_read => "lin_union_get_int_borrow",
             _ => reader,
         };
         let get_value = self.get_or_declare_fn(reader,

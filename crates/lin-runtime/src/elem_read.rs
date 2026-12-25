@@ -1,7 +1,7 @@
 //! Element reads that return the value in registers instead of allocating a box for it.
 
 use crate::array::{lin_array_get_tagged, LinArray, SEALED_ARRAY_TAG, SEALED_PTR_ARRAY_TAG};
-use crate::tagged::TaggedWords;
+use crate::tagged::{TaggedVal, TaggedWords, OWNED_WORD, TAG_ARRAY};
 
 /// `lin_array_get_tagged` without the box: the element's tag and payload, returned in registers, with a
 /// reference of its own. Release it with `lin_tagged_drop_value`.
@@ -99,4 +99,51 @@ pub unsafe extern "C-unwind" fn lin_array_at_borrow(arr: *const LinArray, idx: i
 pub unsafe extern "C-unwind" fn lin_array_at(arr: *const LinArray, idx: i64) -> *mut u8 {
     let v = lin_array_at_value(arr, idx);
     crate::tagged::alloc_tagged(v.tag as u8, v.payload)
+}
+
+/// A box's tag and payload with a reference of their own, the box staying where it is. Null is Null.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_share_words(p: *const u8) -> TaggedWords {
+    let Some(v) = (p as *const TaggedVal).as_ref() else {
+        return TaggedWords { tag: crate::tagged::TAG_NULL as u64, payload: 0 };
+    };
+    crate::tagged::retain_tagged_payload_pub(v);
+    TaggedWords { tag: v.tag as u64, payload: v.payload }
+}
+
+/// An owned box's tag and payload, the reference going with them. Null is Null.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_move_words(p: *mut u8) -> TaggedWords {
+    let Some(v) = (p as *const TaggedVal).as_ref() else {
+        return TaggedWords { tag: crate::tagged::TAG_NULL as u64, payload: 0 };
+    };
+    let words = TaggedWords { tag: v.tag as u64, payload: v.payload };
+    crate::tagged::lin_tagged_free_box(p);
+    words
+}
+
+/// `value[idx]` on a value whose shape is known only at run time, as [`lin_array_get_value`] reads.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_union_get_int_value(tv: *const u8, idx: i64) -> TaggedWords {
+    union_get_int::<false>(tv, idx)
+}
+
+/// [`lin_union_get_int_value`] as [`lin_array_borrow_value`] reads.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_union_get_int_borrow(tv: *const u8, idx: i64) -> TaggedWords {
+    union_get_int::<true>(tv, idx)
+}
+
+#[inline(always)]
+unsafe fn union_get_int<const BORROW: bool>(tv: *const u8, idx: i64) -> TaggedWords {
+    if let Some(v) = (tv as *const TaggedVal).as_ref() {
+        if v.tag == TAG_ARRAY && idx >= 0 {
+            return element::<BORROW>(v.payload as *const LinArray, idx);
+        }
+    }
+    let mut words = lin_tagged_move_words(crate::tagged::lin_union_get_int(tv, idx));
+    if BORROW {
+        words.tag |= OWNED_WORD;
+    }
+    words
 }
