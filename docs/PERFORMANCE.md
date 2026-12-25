@@ -835,6 +835,8 @@ ownership insertion pass (§ Ownership insertion); `LIN_OWNERSHIP_SHADOW` remain
 | **SLP capped at 128 bits** (`-slp-max-reg-size`, applied before the optimisation pipeline). Wider straight-line stores lose more to lane shuffles and store forwarding than they gain; loop vectorisation keeps the full width, and LLVM does not apply the limit to every SLP tree. `LIN_SLP_MAX_BITS=<n>` changes the cap, `0` removes it | codegen | | nbody 834 → 679 ms |
 | **Dead-code stripping** at link (`--gc-sections` / `-dead_strip`); the bundled musl runtime archive is shrunk | `lin-compile` | `3c392575`, #72 | test-suite link 109 s → 22 s |
 | **Profile-guided optimisation**, opt-in (`LIN_PGO_GEN=1`, `LIN_PGO_USE=<profdata>`) | `lin-codegen` | `16a94cf6` | |
+| **Bundled linker on one thread** (`--threads=1`): the same bytes; a thread per core added CPU time and no speed to a link this small | `lin-compile` `toolchain.rs` | | links of 1 to 614 KB of objects, 128 cores: CPU 95-130 to 35-57 ms, wall within 2 ms |
+| **Import cycles cached.** A cycle is one `.lin-cache` entry, keyed by every member and everything they import | `lin-compile` `scc_cache_key` | | warm `lin check` of two journey planners 151 to 77 and 221 to 193 ms |
 
 ### 2.10 Runtime, stdlib and tooling
 
@@ -1207,6 +1209,20 @@ The Go columns are a later run (Go 1.27.5, median of 7, load 14 to 20) with Lin 
 The template program compares `std/template` with a JavaScript template literal. JSON Lines is left as it is: three quarters of its instructions are the typed parse.
 
 ---
+
+### Open: build time (2026-12-25)
+
+A cold build of the two large journey planners takes 3.8 to 4.7 s, most of it the LLVM passes (43% of instructions) and object emission (34%). Before the passes they hold 570 to 620 functions in 81k to 86k lines of IR, of which:
+
+| Part | Share | Idea | Estimate, not measured |
+|---|---|---|---|
+| Record converters (`__lin_convert_N`, about 50, 250 to 290 lines each) | 16-17% | one step shared between converters | build -5 to -10%, more risk to speed |
+| `$dps` pairs (about 30): the smaller of each pair | 6-9% | one of each pair calls the other | build -5 to -7% |
+| Specialisations | 13-14% | | |
+| Retain and release helpers | 5-6% | | |
+| Identical function bodies | 3% | | too little to merge them for |
+
+Each needs the benchmarks run on the built programs before it is taken.
 
 ## 4. Current standing
 
