@@ -4,7 +4,7 @@ findIndex$String: lin_array_get=1 lin_string_release=2
 fromEntries$String_Int32: lin_array_get=3 lin_array_get_tagged=1 lin_flat_array_oob_at=1 lin_map_alloc=1 lin_map_release=1 lin_map_set=1 lin_string_release=1 lin_tagged_release=1 lin_unbox_int32=2
 index: lin_array_get=1 lin_map_alloc=1 lin_map_raw_len=1 lin_map_release=1 lin_map_set=1
 indexOf$String: lin_array_get=1 lin_string_eq=1
-main: lin_args_init=1 lin_array_alloc=1 lin_array_push=1 lin_array_release=1 lin_box_str=1 lin_closure_release=12 lin_global_root=2 lin_int_format=1 lin_map_alloc=1 lin_map_release=1 lin_map_set=1 lin_string_build_parts=3 lin_string_release=3 lin_tagged_free_box=1
+main: lin_args_init=1 lin_array_alloc=1 lin_array_push=1 lin_array_release=1 lin_box_str=1 lin_closure_release=12 lin_dec_len_i64=3 lin_dec_write_i64=3 lin_global_root=2 lin_int_format=1 lin_map_alloc=1 lin_map_release=1 lin_map_set=1 lin_string_alloc_parts=3 lin_string_release=3 lin_tagged_free_box=1
 odd: lin_array_alloc=1 lin_array_push=1 lin_array_release=2 lin_flat_array_alloc_i32=1 lin_flat_array_oob_at=1 lin_flat_array_push_i32=1 lin_map_key_str_borrow=1 lin_map_length=1 lin_map_value_i64_at=1 lin_panic=1
 position: lin_array_get=1
 runs: lin_array_release=1
