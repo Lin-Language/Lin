@@ -5406,3 +5406,118 @@ print("${s.get() == row}")
         assert!(calls.iter().all(|f| !f.contains("@lin_map_alloc")), "`{intrinsic}` builds a map from a record");
     }
 }
+
+#[test]
+fn test_parallel_tasks_have_private_copies_of_lists_of_flat_records() {
+    let source = r#"
+import { print } from "std/io"
+import { parallel } from "std/async"
+import { range, map } from "std/iter"
+import { slice, push, length } from "std/array"
+
+type Item = { "id": Int32, "qty": Int32 }
+
+val items: Item[] = range(0, 3000).map(i => { "id": i, "qty": 1 })
+val nums: Int32[] = range(0, 100).map(i => i)
+
+val bump = (part: Item[], by: Int32): Int32 =>
+  range(0, part.length()).for(i => part[i]["qty"] = part[i]["qty"] + by)
+  part.push({ "id": by, "qty": by })
+  return range(0, part.length()).reduce(0, (acc: Int32, i: Int32): Int32 => acc + part[i]["qty"])
+
+val run = (): Null =>
+  val local: Item[] = range(0, 3000).map(i => { "id": i, "qty": 1 })
+  val head = local.slice(0, 2000)
+  val tail = local.slice(1000, 3000)
+  val shared = items.slice(1000, 3000)
+  val ns = nums.slice(10, 20)
+  val suffix = "s"
+  val thunk = () => bump(shared, 3)
+  print(toString(parallel([() => bump(head, 1), () => bump(tail, 2), () => bump(local, 4), thunk, thunk])))
+  print(toString(parallel([() => "${ns[0]}${suffix}", () => "${ns.length()}${suffix}"])))
+  head[0]["qty"] = 100
+  items[1000]["qty"] = 7
+  print("${head[0]["qty"]} ${local[0]["qty"]} ${tail[0]["qty"]} ${shared[0]["qty"]} ${items[1000]["qty"]} ${local.length()} ${head.length()}")
+
+run()
+"#;
+    let source = format!("import {{ toString }} from \"std/string\"\nimport {{ for, reduce }} from \"std/iter\"{source}");
+    assert_eq!(run(&source), vec![
+        "[4001, 6002, 15004, 8003, 8003]",
+        r#"["10s", "10s"]"#,
+        "100 100 1 7 7 3000 2000",
+    ]);
+}
+
+#[test]
+fn test_parallel_results_that_are_the_captured_lists_are_independent() {
+    let source = r#"
+import { print } from "std/io"
+import { parallel, async, await } from "std/async"
+import { range, map } from "std/iter"
+import { push, length } from "std/array"
+import { toString } from "std/string"
+
+type Item = { "id": Int32 }
+
+val run = (): Null =>
+  val xs: Item[] = range(0, 3).map(i => { "id": i })
+  val never = async(() => xs)
+  val got = parallel([() => xs, () => xs])
+  xs[0]["id"] = 50
+  xs.push({ "id": 3 })
+  val a = got[0]
+  val b = got[1]
+  if !(a is Error) then
+    if !(b is Error) then
+      a[1]["id"] = 9
+      a.push({ "id": 4 })
+      print("${a} ${b} ${xs}")
+
+run()
+"#;
+    assert_eq!(run(source), vec![
+        r#"[{"id": 0}, {"id": 9}, {"id": 2}, {"id": 4}] [{"id": 0}, {"id": 1}, {"id": 2}] [{"id": 50}, {"id": 1}, {"id": 2}, {"id": 3}]"#,
+    ]);
+}
+
+#[test]
+fn test_parallel_captures_of_nested_and_union_values_and_a_faulting_task() {
+    let source = r#"
+import { print } from "std/io"
+import { parallel } from "std/async"
+import { range, map } from "std/iter"
+import { slice, push, length } from "std/array"
+import { toString } from "std/string"
+
+type Flat = { "n": Int32 }
+type Deep = { "name": String, "tags": String[], "attrs": { String: Int32 }, "note": Int32 | String }
+
+val run = (): Null =>
+  val flat: Flat[] = range(0, 4).map(i => { "n": i })
+  val deep: Deep[] = [{ "name": "a", "tags": ["t"], "attrs": { "k": 1 }, "note": "x" }, { "name": "b", "tags": [], "attrs": {}, "note": 2 }]
+  val mixed: (Flat | String)[] = [{ "n": 1 }, "one"]
+  val words = ["p", "q"]
+  val part = flat.slice(1, 3)
+  val out = parallel([
+    () => toString(part),
+    () => part[9]["n"],
+    () => "${deep} ${mixed} ${words}",
+    () => part.length()
+  ])
+  print(toString(out[0]))
+  print("${out[1] is Error}")
+  print(toString(out[2]))
+  print(toString(out[3]))
+  print(toString(part))
+
+run()
+"#;
+    assert_eq!(run(source), vec![
+        r#"[{"n": 1}, {"n": 2}]"#,
+        "true",
+        r#"[{"name": "a", "tags": ["t"], "attrs": {"k": 1}, "note": "x"}, {"name": "b", "tags": [], "attrs": {}, "note": 2}] [{"n": 1}, "one"] ["p", "q"]"#,
+        "2",
+        r#"[{"n": 1}, {"n": 2}]"#,
+    ]);
+}
