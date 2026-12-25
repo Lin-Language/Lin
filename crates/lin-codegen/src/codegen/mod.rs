@@ -1697,6 +1697,8 @@ impl<'ctx> Codegen<'ctx> {
             // Inlined, the parts of a long literal would be one long function again.
             if name.contains(lin_ir::split_literals::PART_PREFIX) {
                 self.add_fn_attrs(llvm_fn, &["noinline", "optnone"]);
+            } else if name.ends_with(lin_ir::lower::ONCE_SUFFIX) {
+                self.add_fn_attrs(llvm_fn, &["noinline"]);
             } else {
                 self.maybe_mark_alwaysinline(func, llvm_fn);
             }
