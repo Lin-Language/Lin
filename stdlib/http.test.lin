@@ -106,6 +106,19 @@ val s = suite("std/http", [
     return [expect(m).toBe(null)]
   ),
 
+  test("matchPath counts empty segments and keeps percent escapes", () =>
+    val slashed = matchPath("/a/", "/a")
+    val doubled = matchPath("//a", "/:x/a")
+    val empty = matchPath("//a", "/:x")
+    val escaped = matchPath("/f/a%20b", "/f/:name")
+    return [
+      expect(slashed).toBe(null),
+      expect((doubled ?? {})["x"]).toBe(""),
+      expect(empty).toBe(null),
+      expect((escaped ?? {})["name"]).toBe("a%20b")
+    ]
+  ),
+
   test("json helper serialises the data into the body", () =>
     val resp = json(201, { "name": "x" })
     return [
