@@ -1531,7 +1531,7 @@ Single `std` functions over 10 to 100,000 elements, against a hand-written loop 
 | `iterOf` into `reduce`, `for` (each pass fed by the one before) | 17 | 0.65 | 0.25 (plain sum) |
 | `iter` into `reduce`. Not fused: nothing in `std`, the examples or the benchmarks calls `iter`, and splicing its producers needs a second loop form | 20 | | 0.25 |
 | `for`, `reduce` over String elements | 2.9 | | 0.5-0.9 |
-| `set` on a String list | 7 | | 0.5-0.7 |
+| `set` on a String list | 7 | 3.4 | 0.5-0.7 |
 | `pop` then `push`, String list | 10x Go (records 4x) | | |
 | `isEmpty` on a map | 8 | 0.4 or less | 0.4 |
 | `date` | 17 | | 8 |
