@@ -5554,3 +5554,91 @@ print(toString(named))
         assert_eq!(out, expected);
     }
 }
+
+// The same maps, re-keyed or not yet, through spread, `merge`, `deepClone` and a worker.
+#[test]
+fn test_a_re_keyed_map_is_copied_merged_and_sent_as_its_new_kind() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { keys, merge, deepClone } from "std/object"
+import { range, for } from "std/iter"
+import { worker, request, close } from "std/async"
+
+val by_name = (m: { String: Int32 }): Null =>
+  val spread: { String: Int32 } = { ...m }
+  val cloned = m.deepClone()
+  spread["s"] = 1
+  cloned["c"] = 2
+  m["k"] = 3
+  print(toString(spread))
+  print(toString(cloned))
+  print(toString(m))
+  val again: { String: Int32 } = { ...m, ...spread }
+  print(toString(again.merge(cloned)))
+  print(toString(m.deepClone() == m))
+
+val by_number = (m: { Int32: Int32 }): Null =>
+  val spread: { Int32: Int32 } = { ...m }
+  val cloned = m.deepClone()
+  spread[1] = 1
+  cloned[2] = 2
+  m[3] = 3
+  print(toString(spread))
+  print(toString(cloned))
+  print(toString(m))
+  val again: { Int32: Int32 } = { ...m, ...spread }
+  again[4] = 4
+  print(toString(again))
+  print(toString(m.deepClone() == m))
+
+val numbered = (): Null =>
+  val narrow: { Int32: Int32 } = {}
+  val a: AnyVal = narrow
+  match a
+    is { String: Int32 } => by_name(a)
+    else => print("not matched")
+
+val named = (): Null =>
+  val strings: { String: Int32 } = {}
+  val s: AnyVal = strings
+  match s
+    is { Int32: Int32 } => by_number(s)
+    else => print("not matched")
+
+numbered()
+named()
+
+val names = worker(
+  (empty: { Int32: Int32 }): Null =>
+    val a: AnyVal = empty
+    match a
+      is { String: Int32 } => by_name(a)
+      else => print("not matched"),
+  () => null
+)
+val none: { Int32: Int32 } = {}
+val first = request(names, none)
+close(names)
+if first is Error then print("error")
+
+val numbers = worker(
+  (empty: { String: Int32 }): Null =>
+    val a: AnyVal = empty
+    match a
+      is { Int32: Int32 } => by_number(a)
+      else => print("not matched"),
+  () => null
+)
+val bare: { String: Int32 } = {}
+val second = request(numbers, bare)
+close(numbers)
+if second is Error then print("error")
+"##;
+    let by_name = [r#"{"s": 1}"#, r#"{"c": 2}"#, r#"{"k": 3}"#, r#"{"k": 3, "s": 1, "c": 2}"#, "true"];
+    let by_number = [r#"{"1": 1}"#, r#"{"2": 2}"#, r#"{"3": 3}"#, r#"{"3": 3, "1": 1, "4": 4}"#, "true"];
+    let expected = [by_name, by_number, by_name, by_number].concat();
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}

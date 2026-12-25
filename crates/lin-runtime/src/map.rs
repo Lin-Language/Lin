@@ -1475,6 +1475,9 @@ unsafe fn replace_counted(map: *const LinMap, slot: *mut u8, val: *const TaggedV
 /// table has room). Everything else takes `map_store_slow`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
+    if !map.is_null() && (*map).key_kind != KEY_KIND_STRING {
+        rekey_or_fault(map, KEY_KIND_STRING);
+    }
     if !map.is_null() && !crate::shape::map_shape(map).is_null() {
         let converted = crate::shape::conform_entry(map, val);
         map_store(map, key, converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal));
@@ -1553,7 +1556,7 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
 unsafe fn map_store_slow(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if map.is_null() { return; }
     if (*map).key_kind != KEY_KIND_STRING {
-        recommit_key_kind(map, KEY_KIND_STRING);
+        rekey_if_empty(map, KEY_KIND_STRING);
     }
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
@@ -1671,6 +1674,9 @@ unsafe fn value_in_slot(map: *const LinMap, idx: usize, out: *mut TaggedVal) -> 
 /// committed to that tag take the RC-free fast path described on `lin_map_set`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    if !map.is_null() && (*map).key_kind == KEY_KIND_STRING {
+        rekey_or_fault(map, KEY_KIND_INT);
+    }
     if !map.is_null() && !crate::shape::map_shape(map).is_null() {
         map_store_int_shaped(map, key, val);
         return;
@@ -1759,7 +1765,7 @@ unsafe fn map_store_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) 
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
     if (*map).key_kind == KEY_KIND_STRING {
-        recommit_key_kind(map, KEY_KIND_INT);
+        rekey_if_empty(map, KEY_KIND_INT);
     }
     // Dense path: direct flat-array set (O(1), no hashing) — but only for non-negative keys within
     // the dense capacity ceiling. A negative or large/sparse key would force a pathological flat
@@ -1865,24 +1871,33 @@ pub unsafe extern "C" fn lin_map_get_tagged_key_into(
     }
 }
 
-/// Make `map`, allocated for the other kind of key, a map of `kind` keys ([`KEY_KIND_STRING`] or
-/// [`KEY_KIND_INT`]). Only a map with no entries and no storage can be re-keyed, since the tables of
-/// the kinds are not compatible: a type-erased `var m: { K: V } = {}` is allocated String-keyed, and
-/// an empty map passes `is { K: V }` whatever it was allocated for. Any other map faults.
+/// Make `map`, allocated for the other kind of key, ready for keys of `kind` ([`KEY_KIND_STRING`] or
+/// [`KEY_KIND_INT`]), and say whether it now is. A type-erased `var m: { K: V } = {}` is allocated
+/// String-keyed, and an empty map passes `is { K: V }` whatever it was allocated for, so an empty map
+/// with no storage takes the kind; the tables of the kinds are not compatible, so no other does. A
+/// narrow map is widened in either case, so that the generic stores never write into its layout.
 #[cold]
-unsafe fn recommit_key_kind(map: *mut LinMap, kind: u32) {
-    if (*map).len != 0 || !(*map).ctrl.is_null() || !(*map).slots.is_null() {
+unsafe fn rekey_if_empty(map: *mut LinMap, kind: u32) -> bool {
+    if (*map).key_kind == KEY_KIND_NARROW {
+        narrow_widen(map);
+    }
+    let empty = (*map).len == 0 && (*map).ctrl.is_null() && (*map).slots.is_null();
+    if empty {
+        (*map).key_kind = kind;
+    }
+    empty
+}
+
+/// [`rekey_if_empty`] for a store the program asked for: a map that cannot take the key faults.
+#[cold]
+unsafe fn rekey_or_fault(map: *mut LinMap, kind: u32) {
+    if !rekey_if_empty(map, kind) {
         crate::fault::runtime_fault(if kind == KEY_KIND_STRING {
             "map key kind mismatch: String key stored into an Int-keyed map"
         } else {
             "map key kind mismatch: Int key stored into a String-keyed map"
         });
     }
-    // An empty narrow map's `order` is not the generic one.
-    if (*map).key_kind == KEY_KIND_NARROW {
-        narrow_widen(map);
-    }
-    (*map).key_kind = kind;
 }
 
 /// Insert / overwrite with a BOXED generic key (ADR-026; the set twin of `lin_map_get_tagged_key_into`).
@@ -1901,13 +1916,13 @@ pub unsafe extern "C-unwind" fn lin_map_set_tagged_key(map: *mut LinMap, key: *c
     match tagged_map_key(key) {
         Some(Ok(i)) => {
             if !is_int_map {
-                recommit_key_kind(map, KEY_KIND_INT);
+                rekey_or_fault(map, KEY_KIND_INT);
             }
             lin_map_set_int(map, i, val);
         }
         Some(Err(s)) => {
             if is_int_map {
-                recommit_key_kind(map, KEY_KIND_STRING);
+                rekey_or_fault(map, KEY_KIND_STRING);
             }
             lin_map_set(map, s, val);
         }
@@ -1984,6 +1999,9 @@ pub unsafe extern "C-unwind" fn lin_map_set_bytes(
     val: *const TaggedVal,
 ) {
     if map.is_null() { return; }
+    if (*map).key_kind != KEY_KIND_STRING {
+        rekey_or_fault(map, KEY_KIND_STRING);
+    }
     if crate::shape::map_shape(map).is_null() {
         map_store_bytes(map, key_ptr, key_len, val);
         return;
@@ -1996,7 +2014,7 @@ pub unsafe extern "C-unwind" fn lin_map_set_bytes(
 pub(crate) unsafe fn map_store_bytes(map: *mut LinMap, key_ptr: *const u8, key_len: u32, val: *const TaggedVal) {
     if map.is_null() { return; }
     if (*map).key_kind != KEY_KIND_STRING {
-        recommit_key_kind(map, KEY_KIND_STRING);
+        rekey_if_empty(map, KEY_KIND_STRING);
     }
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
