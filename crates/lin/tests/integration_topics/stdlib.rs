@@ -5815,3 +5815,21 @@ main()
         assert_eq!(out, expected);
     }
 }
+
+// A map value read into one part of an interpolation is still borrowed while a later part is written out, and
+// writing a value out as text changes no map.
+#[test]
+fn test_a_bigint_read_from_a_map_is_borrowed_across_to_string() {
+    let src = r##"import { print } from "std/io"
+import { bigInt, add, zero, toFloat64 } from "std/bignum"
+import { range, for } from "std/iter"
+
+val show = (n: Int32): String =>
+  var kept: { String: BigInt } = {}
+  range(0, n).for(i => kept["a"] = (kept["a"] ?? zero).add(bigInt(i)))
+  return "${kept["a"]} ${zero.toFloat64()}"
+
+print(show(3))
+"##;
+    assert_eq!(run_rc_exact(src), vec!["3 0.0"]);
+}
