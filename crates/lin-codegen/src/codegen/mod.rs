@@ -257,6 +257,9 @@ pub struct Codegen<'ctx> {
     scratch_request: bool,
     /// The candidates that need no reference of their own (`borrowed_elem_temps`).
     scratch_borrowed: std::collections::HashSet<lin_ir::ir::Temp>,
+    /// The current function's element reads asked only for their tag (`tag_only_elem_temps`).
+    tag_only_reads: std::collections::HashSet<lin_ir::ir::Temp>,
+    tag_only_request: bool,
     /// Set while emitting the read of one of them.
     borrow_read: bool,
     /// The current function's record reads that need no reference (`borrowed_record_reads`).
@@ -466,6 +469,8 @@ impl<'ctx> Codegen<'ctx> {
             exclusive_shells: Default::default(),
             scratch_request: false,
             scratch_borrowed: Default::default(),
+            tag_only_reads: Default::default(),
+            tag_only_request: false,
             borrow_read: false,
             borrowed_records: Default::default(),
             borrow_record: false,
@@ -2093,6 +2098,9 @@ impl<'ctx> Codegen<'ctx> {
                 let effects = heap_effects.get_or_init(|| lin_ir::elem_scratch::HeapEffects::of(module));
                 lin_ir::elem_scratch::borrowed_elem_temps(func, &self.scratch_candidates, effects)
             };
+            self.tag_only_reads = lin_ir::elem_scratch::tag_only_elem_temps(func, &self.scratch_candidates);
+            // Its release has nothing to drop.
+            self.scratch_borrowed.extend(self.tag_only_reads.iter().copied());
             self.record_owners.clear();
             self.borrowed_records = if func.blocks.iter().any(|b| b.instructions.iter().any(|i| matches!(i, Instruction::Index { obj_ty: Type::Array(_), result_ty: Type::Object { .. }, .. }))) {
                 let effects = heap_effects.get_or_init(|| lin_ir::elem_scratch::HeapEffects::of(module));
@@ -4443,6 +4451,7 @@ impl<'ctx> Codegen<'ctx> {
                                     self.index_trusted_form = trusted_sum_reads.contains(&(func.id, *dst));
                                     self.scratch_request = self.scratch_candidates.contains(dst);
                                     self.borrow_read = self.scratch_borrowed.contains(dst);
+                                    self.tag_only_request = self.tag_only_reads.contains(dst);
                                     self.borrow_record = self.borrowed_records.contains(dst);
                                     let field = str_consts.get(key).filter(|_| obj_v.is_pointer_value() && obj_repr.nullable_sumnode_sum_ty().is_none());
                                     let by_layout = field.and_then(|k| Some((k, self.union_field_layouts(obj_ty, k, result_ty)?)));

@@ -2755,3 +2755,73 @@ print(parsed("{}"))
     }
     assert!(ir_function(&ir, "parsed").contains("@lin_value_field_is_string("), "parsed data");
 }
+
+/// `is` and `== null` asked of an element of a union list copy its tag out of the slot: whatever the
+/// list is stored as, and whatever is written to the slot before the answer is used.
+#[test]
+fn test_the_tag_of_a_list_element_is_read_in_place() {
+    let program = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+import { frozen, shared } from "std/async"
+type C = { "a": Int32 }
+type V = C | String | Float64 | Int32[] | Int32 | Null
+type E = String | Float64
+val kinds = (xs: V[][], k: Int32, i: Int32): String =>
+  var out = ""
+  if xs[k][i] == null then out = "${out} null"
+  if xs[k][i] != null then out = "${out} some"
+  if xs[k][i] is Int32 then out = "${out} int"
+  if xs[k][i] is String then out = "${out} string"
+  if xs[k][i] is Float64 then out = "${out} float"
+  if xs[k][i] is Int32[] then out = "${out} list"
+  if xs[k][i] is C then out = "${out} record"
+  if xs[k][i] is E then out = "${out} either"
+  return out
+val rows = (): V[][] =>
+  val mixed: V[] = [null, "s", 1.5, [1, 2], 7, { "a": 1 }]
+  val numbers: V[] = [4, 5]
+  val records: V[] = [{ "a": 2 }]
+  val maybe: V[] = [null, { "a": 3 }]
+  return [mixed, numbers, records, maybe]
+val all = (xs: V[][]): Null => range(0, xs.length()).for(k => range(0, xs[k].length()).for(i => print(kinds(xs, k, i))))
+val overwritten = (xs: V[]): String =>
+  val before = xs[0]
+  xs[0] = "now"
+  val empty = before == null
+  val number = before is Int32
+  xs[0] = null
+  return "${empty} ${number} ${xs[0] == null}"
+
+all(rows())
+all(frozen(rows()))
+print(overwritten([5]))
+print(overwritten([null]))
+"#;
+    let row = [
+        " null", " some string either", " some float either", " some list", " some int", " some record",
+        " some int", " some int", " some record", " null", " some record",
+    ];
+    let mut expected: Vec<&str> = row.iter().chain(row.iter()).copied().collect();
+    expected.extend(["false true true", "true false true"]);
+    assert_eq!(run_rc_exact(program), expected);
+    if let Some(out) = run_asan_case(program, true, true) {
+        assert_eq!(out, expected);
+    }
+    assert!(build_ir(program).contains("tag_slot:"), "no tag was read in place");
+}
+
+#[test]
+fn test_the_tag_of_an_element_outside_the_list_faults_as_the_read_does() {
+    for (index, shown) in [("2", "2"), ("0 - 1", "-1")] {
+        let err = run_failing_binary(&format!(
+            r#"import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+val asks = (xs: (Int32 | Null)[][], i: Int32): Boolean => xs[0][i] == null
+print(toString(asks([[1, null]], {index})))
+"#
+        ));
+        assert!(err.contains(&format!("array index {shown} out of bounds (len 2)")), "{err}");
+    }
+}

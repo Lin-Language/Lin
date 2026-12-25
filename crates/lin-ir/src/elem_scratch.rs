@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 
 use lin_check::types::Type;
+use lin_parse::ast::BinOp;
 
 use crate::append_borrow::Keeps;
 use crate::ir::*;
@@ -59,6 +60,52 @@ pub fn elem_scratch_temps(func: &LinFunction) -> HashSet<Temp> {
     let at: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     defs.retain(|&temp, &mut def| released_on_every_path(func, &at, temp, def));
     defs.into_keys().collect()
+}
+
+/// The list element reads of `reads` ([`elem_scratch_temps`]) asked nothing but their tag: each use is
+/// an `is` the tag decides, or a comparison with `null`. Codegen can copy the tag alone out of the
+/// slot, which holds no reference and is unaffected by later writes.
+pub fn tag_only_elem_temps(func: &LinFunction, reads: &HashSet<Temp>) -> HashSet<Temp> {
+    let mut only: HashSet<Temp> = HashSet::new();
+    let mut nulls: HashSet<Temp> = HashSet::new();
+    for instr in func.blocks.iter().flat_map(|b| &b.instructions) {
+        match instr {
+            Instruction::Index { dst, obj_ty: Type::Array(_), key_ty, .. } if reads.contains(dst) && key_ty.is_integer() => {
+                only.insert(*dst);
+            }
+            Instruction::Const { dst, val: Const::Null } => {
+                nulls.insert(*dst);
+            }
+            _ => {}
+        }
+    }
+    for instr in func.blocks.iter().flat_map(|b| &b.instructions) {
+        for used in instr_use_def(instr).0 {
+            let asks_tag = match instr {
+                Instruction::IsType { ty, .. } => decided_by_tag(ty),
+                Instruction::Binary { op: BinOp::Eq | BinOp::NotEq, lhs, rhs, .. } => {
+                    nulls.contains(if *lhs == used { rhs } else { lhs })
+                }
+                Instruction::Release { .. } => true,
+                _ => false,
+            };
+            if !asks_tag {
+                only.remove(&used);
+            }
+        }
+    }
+    only
+}
+
+/// Whether `is ty` reads nothing of a box but its tag. A map is told by its keys and a handle by its
+/// kind word.
+fn decided_by_tag(ty: &Type) -> bool {
+    match ty {
+        Type::Union(members) => members.iter().all(decided_by_tag),
+        Type::Map { key, .. } => key.is_integer(),
+        Type::Opaque(..) => false,
+        _ => true,
+    }
 }
 
 /// The values of each join (`Phi`, and the `Copy`/`Bind` aliases around it) that can live in stack

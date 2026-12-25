@@ -955,6 +955,9 @@ impl<'ctx> Codegen<'ctx> {
             // a valid TaggedVal* regardless of whether the array is flat or tagged.
             if Self::is_union_type(result_ty) {
                 if std::mem::take(&mut self.scratch_request) {
+                    if std::mem::take(&mut self.tag_only_request) {
+                        return self.array_get_tag_only(container, idx).into();
+                    }
                     return self.array_get_into_stack(container, idx).into();
                 }
                 let get_tagged_fn = self.get_or_declare_fn("lin_array_get_tagged",
