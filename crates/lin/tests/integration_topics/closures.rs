@@ -6983,3 +6983,24 @@ range(0, 2).for(k =>
         assert_eq!(out, expected);
     }
 }
+
+#[test]
+fn test_an_inlined_body_in_a_functions_entry_block_frees_its_var_once() {
+    let source = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+
+val last = (m: Int32): String | Null =>
+  val y = ((n: Int32): String | Null =>
+    var s: String | Null = null
+    range(0, n).for(i => s = "heap${i}")
+    return s)(m)
+  return y
+
+print("${last(3)} ${last(2)}")
+"#;
+    let expected = vec!["heap2 heap1"];
+    assert_eq!(run(source), expected);
+    if let Some(out) = run_asan_case(source, true, true) {
+        assert_eq!(out, expected);
+    }
+}
