@@ -1546,6 +1546,30 @@ Single `std` functions over 10 to 100,000 elements, against a hand-written loop 
 | `findLast` over records and Strings: the loop counts every element although it keeps only matches | 1.1 | | |
 | `lines`: one String an element, no change | 1.5-2x Go | | |
 
+The other modules, ns a call, against Go (`benchmarks/stdlib-survey/more.py`):
+
+| Function | Before | After | Go |
+|---|---:|---:|---:|
+| `path.basename`, `stem`, `dirname` | 32-40 | 20 | 7-67 |
+| `path.extname` | 44 | 20 | 1.7 (Go slices) |
+| `path.normalize` | 86 | 61 | 92 |
+| `path.join` (3 parts) | 125 | 54 | 43 |
+| `toHex`, `sha256Hex` (20 bytes) | 32, 102 | 22, 80 | 57, 125 |
+| `constantTimeEqual` | 21 | 6 | |
+| `base64Encode`, `base64Decode` | 68, 68 | 27, 49 | 29, 23 |
+| `hexDecode` | 60 | 39 | 36 |
+| `urlEncode`, `urlDecode` | 78, 82 | 42, 67 | 34, 53 |
+| `base64EncodeString`, `base64DecodeString` | 78, 115 | 35, 80 | 33, 31 |
+| `buildQuery` | 280 | 205 | 190 |
+| `shuffle` of 100 | 960 | 420 | 375 |
+| `sample` 5 of 100 | 132 | 100 | 52 |
+| `random.choice`: its result has a union field under a generic record alias, and is built as a map | 66 | | 2.6 |
+| `bignum.cmp`, `toInt64` over a list: the cost is reading a handle out of the list, which boxes it | 15-17 | | 1-2 |
+| `jqFirst`: the value goes through JSON text on the way in and out (the filter is cached) | 1070 | | |
+
+Number parsing at every width, `datetime` arithmetic, `toJson`/`fromJson`, CSV, regex matching and
+`std/test` (0.8 us a test) are within 2x of Go or faster.
+
 ## 5. Writing fast Lin
 
 1. **Type your data.** A typed record field read is a constant-offset load; an `AnyVal` field read is a

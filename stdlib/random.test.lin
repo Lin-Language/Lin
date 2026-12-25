@@ -1,8 +1,9 @@
 import { expect, toBe, test, suite, run } from "std/test"
 import { seed, nextInt, randInt, float, boolean, choice, shuffle, shuffleInPlace, sample, reseed, next, int, real, flip, pick, shuffled, Rng } from "std/random"
 import { length, slice, push } from "std/array"
-import { range, for, map } from "std/iter"
-import { join } from "std/string"
+import { range, for, map, reduce } from "std/iter"
+import { toUInt64 } from "std/number"
+import { join, toString } from "std/string"
 
 // ── Helpers ──────────────────────────────────────────────────────────────────────────────────
 // Draw the first `n` raw Int32 outputs of a generator into an array (threading the handle). Pulling
@@ -217,12 +218,46 @@ val s = suite("std/random", [
 
   test("global pick/shuffled are generic over String elements", () => [
     expect(globalPickShuffledStrings()).toBe(true)
+  ]),
+
+  test("shuffle and sample give fixed results for a seed", () => [
+    expect(drawsFor([0, 42, 123456789], [0, 1, 2, 100])).toBe([
+      "7 3515209528151389089 [] 3515209528151389089",
+      "217 3515209528151389089 [0] 3321655248375103030",
+      "6728 3321655248375103030 [1, 0] 15808725607575979367",
+      "500789 706102200030317348 [33, 38, 49, 85, 21] 4960048240495266434",
+      "7 8334512855553044851 [] 8334512855553044851",
+      "217 8334512855553044851 [0] 10143366032291192894",
+      "6728 10143366032291192894 [1, 0] 7600585144998301421",
+      "480484 12351738688250920336 [47, 65, 63, 87, 5] 10303842766132468338",
+      "7 9123952529560540667 [] 9123952529560540667",
+      "217 9123952529560540667 [0] 15552562235205992060",
+      "6728 15552562235205992060 [1, 0] 18074168659230579753",
+      "415133 13025282407869494578 [81, 18, 84, 42, 76] 6836110693017010328"
+    ])
   ])
 ])
 
 // ── Test bodies pulled out as named helpers (match/closure-heavy logic stays out of the inline
 //    `test(...)` argument, which keeps the suite readable and sidesteps awkward multiline inline
 //    bodies in a callback). ──────────────────────────────────────────────────────────────────────
+val wide = (x: Int32): Int64 => x
+
+// For each seed and size: a digest of the shuffled list, its generator, five sampled and theirs.
+val drawsFor = (seeds: Int32[], sizes: Int32[]): String[] =>
+  val rows: String[] = []
+  seeds.for(n =>
+    val start = seed(toUInt64(wide(n)))
+    sizes.for(size =>
+      val xs = range(0, size).map(x => x)
+      val a = shuffle(start, xs)
+      val b = sample(start, xs, 5)
+      val digest = a["value"].reduce(7, (acc, x) => (acc * 31 + x) % 1000003)
+      rows.push("${digest} ${a["rng"]["state"]} ${toString(b["value"])} ${b["rng"]["state"]}")
+    )
+  )
+  return rows
+
 val shuffleSourceUnchanged = (): Int32[] =>
   val src = [
     1,

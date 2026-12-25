@@ -84,9 +84,12 @@ val rotr32 = (x: UInt64, rot: UInt64): UInt64 =>
 // `r["state"]` keeps the generator allocation-clean. Annotated below in PCG terms:
 //   value = rotr32( (((old >> 18) ^ old) >> 27) & 0xFFFFFFFF, old >> 59 )   -- XSH-RR permutation
 //   rng.state = old * MULT + inc                                           -- LCG advance
+val permute = (state: UInt64): UInt64 =>
+  rotr32(((state >> 18u64) ^ state) >> 27u64 & LOW32, state >> 59u64)
+
 val step = (r: Rng): Step =>
   {
-    "value": rotr32(((r["state"] >> 18u64) ^ r["state"]) >> 27u64 & LOW32, r["state"] >> 59u64),
+    "value": permute(r["state"]),
     "rng": { "state": r["state"] * MULT + r["inc"], "inc": r["inc"] }
   }
 
@@ -194,18 +197,19 @@ export val sample = <T>(r: Rng, xs: T[], k: Int32): Draw<T[]> =>
   val pool = copyOf(xs)
   val n = length(pool)
   val take = if k > n then n else if k < 0 then 0 else k
-  var rng = r
+  val inc = r["inc"]
+  var state = r["state"]
   var i = 0
   range(0, take).for(_ =>
     // pick j in [i, n); swap pool[i] <-> pool[j]; advance window
-    val d = randInt(rng, i, n)
-    rng = d["rng"]
-    val j = d["value"]
+    val j = i + below(state, n - i)
+    state = state * MULT + inc
     val tmp = pool[i]
     pool[i] = pool[j]
     pool[j] = tmp
     i = i + 1
   )
+  val rng: Rng = if take == 0 then r else { "state": state, "inc": inc }
   return { "value": slice(pool, 0, take), "rng": rng }
 
 // ── Global convenience API ───────────────────────────────────────────────────────────────────
@@ -272,19 +276,7 @@ export val pick = <T>(xs: T[]): T | Null =>
 // @example shuffled([1, 2, 3, 4])   // e.g. [3, 1, 4, 2]
 export val shuffled = <T>(xs: T[]): T[] =>
   val out = slice(xs, 0, length(xs))
-  val n = length(out)
-  var r = g
-  var i = n - 1
-  range(0, n - 1).for(_ =>
-    val d = randInt(r, 0, i + 1)
-    r = d["rng"]
-    val j = d["value"]
-    val tmp = out[i]
-    out[i] = out[j]
-    out[j] = tmp
-    i = i - 1
-  )
-  g = r
+  g = shuffleInto(g, out)
   return out
 
 // ── Lin-side numeric helpers (no extra intrinsics) ───────────────────────────────────────────
@@ -309,6 +301,10 @@ val toU64 = (x: Int32): UInt64 =>
 val u32ToFloat = (x: UInt64): Float64 =>
   lin_uint64_to_float64(x & LOW32) / 4294967296.0
 
+// The draw `randInt(r, 0, span)` makes from `state`, for a positive `span`.
+val below = (state: UInt64, span: Int32): Int32 =>
+  toI32(permute(state) % toU64(span))
+
 // A shallow copy of an array (so shuffle/sample stay non-mutating). Uses `slice` (a runtime
 // dispatch on the element representation) rather than a push-loop: a push-built copy of an
 // imported generic produced a mis-represented array across the module boundary (the elements read
@@ -319,16 +315,18 @@ val copyOf = <T>(xs: T[]): T[] =>
 // Fisher–Yates over `arr` in place using generator `r`; returns the advanced generator.
 val shuffleInto = <T>(r: Rng, arr: T[]): Rng =>
   val n = length(arr)
-  var rng = r
+  if n <= 1 then return r
+  // The state is carried as a scalar: a record for each draw would be allocated and dropped.
+  val inc = r["inc"]
+  var state = r["state"]
   var i = n - 1
   range(0, n - 1).for(_ =>
     // j in [0, i]; swap arr[i] <-> arr[j]; step i down
-    val d = randInt(rng, 0, i + 1)
-    rng = d["rng"]
-    val j = d["value"]
+    val j = below(state, i + 1)
+    state = state * MULT + inc
     val tmp = arr[i]
     arr[i] = arr[j]
     arr[j] = tmp
     i = i - 1
   )
-  return rng
+  return { "state": state, "inc": inc }

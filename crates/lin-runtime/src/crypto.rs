@@ -16,6 +16,7 @@
 //! handing a raw pointer across the FFI boundary and reuses the proven, ASan-clean registry
 //! pattern (no `Box::into_raw`/`from_raw` lifetime hazards).
 
+use std::borrow::Cow;
 use crate::array::{lin_array_length, lin_flat_array_alloc_u8, LinArray};
 use crate::fs::{make_error_tagged, make_string, resolve_lin_str};
 use crate::tagged::{
@@ -36,32 +37,24 @@ use sha2::{Sha256, Sha512};
 // Buffer ABI helpers
 // ---------------------------------------------------------------------------
 
-/// Read a `UInt8[]` argument (`TaggedVal*(Array)` or raw `LinArray*`) into a `Vec<u8>`.
-/// Mirrors `lin_fs_write_file_bytes`' unpacking: a flat 1-byte array is read straight from its
-/// data buffer; any other shape falls back to the element-by-element path (truncating to u8).
-/// A null pointer yields an empty vec.
-unsafe fn read_byte_buf(arr: *const u8) -> Vec<u8> {
-    if arr.is_null() {
-        return Vec::new();
-    }
+/// The bytes of a `UInt8[]` argument. A flat 1-byte list is borrowed from its data buffer, for no
+/// longer than the call; any other shape is read element by element (truncating to u8). A null
+/// pointer is an empty list.
+pub(crate) unsafe fn read_byte_buf<'a>(arr: *const u8) -> Cow<'a, [u8]> {
     let lin_arr = crate::tagged::list_arg(arr);
     if lin_arr.is_null() {
-        return Vec::new();
+        return Cow::Borrowed(&[]);
     }
     let len = lin_array_length(lin_arr) as usize;
     let elem_tag = (*lin_arr).elem_tag;
-    let mut bytes = Vec::with_capacity(len);
-    if elem_tag == TAG_UINT8 || elem_tag == TAG_INT8 {
-        let data = (*lin_arr).data as *const u8;
-        for i in 0..len {
-            bytes.push(*data.add(i));
-        }
+    if len == 0 {
+        Cow::Borrowed(&[])
+    } else if elem_tag == TAG_UINT8 || elem_tag == TAG_INT8 {
+        Cow::Borrowed(std::slice::from_raw_parts((*lin_arr).data as *const u8, len))
     } else {
-        // Fallback for tagged / other-width arrays (e.g. an AnyVal array of small ints): box each
-        // element, take its low byte, and free the transient box (matches fs.rs). The box may be
-        // an immutable cached small-int static (lin_array_get_tagged routes flat ints through the
-        // box cache), so free it via lin_tagged_release (cached-box-safe) — NOT a raw dealloc,
-        // which would corrupt the static table.
+        // The box of an element may be an immutable cached small-int static, so it is freed with
+        // lin_tagged_release, never a raw dealloc.
+        let mut bytes = Vec::with_capacity(len);
         for i in 0..len as i64 {
             let tv_ptr = crate::array::lin_array_get_tagged(lin_arr, i);
             let v = if tv_ptr.is_null() {
@@ -73,8 +66,8 @@ unsafe fn read_byte_buf(arr: *const u8) -> Vec<u8> {
             };
             bytes.push(v);
         }
+        Cow::Owned(bytes)
     }
-    bytes
 }
 
 /// `std/encoding.hexEncode`: two lower-case hex digits per byte, as an owned `String`.
@@ -91,7 +84,7 @@ pub unsafe extern "C-unwind" fn lin_encoding_hex(arr: *const u8) -> *mut crate::
 /// Build an owned raw packed `UInt8[]` (`LinArray*`) from a byte slice, for a `=> UInt8[]` foreign
 /// return: codegen expects the bare array pointer, not a boxed `TaggedVal(Array)` (cf.
 /// `lin_string_utf8_bytes`).
-unsafe fn make_byte_buf(bytes: &[u8]) -> *mut u8 {
+pub(crate) unsafe fn make_byte_buf(bytes: &[u8]) -> *mut u8 {
     let arr = lin_flat_array_alloc_u8(bytes.len() as u64);
     if !bytes.is_empty() {
         std::ptr::copy_nonoverlapping(bytes.as_ptr(), (*arr).data as *mut u8, bytes.len());
@@ -116,25 +109,25 @@ unsafe fn make_str_raw(s: &str) -> *mut u8 {
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_crypto_sha256(data: *const u8) -> *mut u8 {
-    let d = Sha256::digest(read_byte_buf(data));
+    let d = Sha256::digest(&read_byte_buf(data)[..]);
     make_byte_buf(&d)
 }
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_crypto_sha512(data: *const u8) -> *mut u8 {
-    let d = Sha512::digest(read_byte_buf(data));
+    let d = Sha512::digest(&read_byte_buf(data)[..]);
     make_byte_buf(&d)
 }
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_crypto_sha1(data: *const u8) -> *mut u8 {
-    let d = Sha1::digest(read_byte_buf(data));
+    let d = Sha1::digest(&read_byte_buf(data)[..]);
     make_byte_buf(&d)
 }
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_crypto_md5(data: *const u8) -> *mut u8 {
-    let d = Md5::digest(read_byte_buf(data));
+    let d = Md5::digest(&read_byte_buf(data)[..]);
     make_byte_buf(&d)
 }
 
@@ -190,8 +183,10 @@ pub unsafe extern "C-unwind" fn lin_crypto_ct_eq(a: *const u8, b: *const u8) -> 
     if av.len() != bv.len() {
         return 0;
     }
+    // `subtle` compares every byte, with no early exit, and passes each result through an
+    // optimisation barrier so the compiler cannot reintroduce one.
     use subtle::ConstantTimeEq;
-    let eq: bool = av.ct_eq(&bv).into();
+    let eq: bool = av[..].ct_eq(&bv[..]).into();
     eq as u8
 }
 

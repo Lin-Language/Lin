@@ -141,6 +141,7 @@ pub mod transfer;
 pub mod tty;
 pub mod bignum;
 pub mod crypto;
+pub mod encoding;
 pub mod decimal;
 pub mod os;
 pub mod random;
