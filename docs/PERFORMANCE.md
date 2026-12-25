@@ -1200,6 +1200,33 @@ The template program compares `std/template` with a JavaScript template literal.
 
 ## 4. Current standing
 
+### Lin, 2026-12-25
+
+Master `774248629` (batch 39) against 2.1.0, 16 interleaved runs of each, each program pinned to one core, six programs at a
+time on an otherwise quiet machine, ms:
+
+| Workload | 2.1.0 median | Master median | Paired median |
+|---|---:|---:|---:|
+| nbody | 761 | 761 | 0.0% |
+| knucleotide | 698 | 678 | -1.6% |
+| closures | 693 | 685 | -1.2% |
+| records | 1609 | 1608 | 0.0% |
+| bytecode | 1007 | 1015 | +0.9% |
+| optres | 682 | 693 | +1.5% |
+
+The whole suite, `RUNS=5` and not pinned, is in `benchmarks/compare/results/2026-12-25.txt`. It gave `nbody` 852 and
+`knucleotide` 757, 20% and 16% over the table of the day before, for code that the pinned runs show to be no slower. Compare two
+versions only with interleaved, pinned runs.
+
+The transfer pattern planner's `test/compare/journeys` over the GB rail feed of 17 December 2026, the port and the
+original alternating, best and median of 5, ms, the same journeys from both:
+
+| Step | Lin | Node 26.15.1 |
+|---|---:|---:|
+| load the feed | 1184 / 1313 | 3009 / 3266 |
+| load the patterns | 40 / 40 | 111 / 125 |
+| 576 plans | 148 / 150 | 243 / 278 |
+
 ### Lin and Rust, 2026-12-24
 
 Lin 2.1.0 (master `6d84c0a34`), `RUNS=5`, each cell the lower of two passes, min wall-clock ms. Lin and Rust ran one after

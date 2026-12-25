@@ -1,0 +1,19 @@
+# Lin, 2026-12-25, master 774248629, RUNS=5, two passes, lower of the two; 1-minute load under 6
+# min wall-clock ms: workload, lin
+dijkstra         123
+interp           793
+parallel         540
+recursion         68
+pipeline          42
+records         1561
+nbody            852
+knucleotide      757
+binarytrees      897
+revcomp          648
+closures         777
+optres           790
+bytecode        1085
+analytics        530
+csvparse         848
+hashjoin        1057
+lists            550
