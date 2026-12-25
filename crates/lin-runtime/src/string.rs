@@ -2178,7 +2178,30 @@ const SHORT_HAYSTACK_ONE_BYTE: usize = 16;
 fn rfind_bytes(haystack: &str, needle: &str) -> Option<usize> {
     match needle.as_bytes() {
         [byte] => memchr::memrchr(*byte, haystack.as_bytes()),
-        _ => haystack.rfind(needle),
+        [] => Some(haystack.len()),
+        n if haystack.len() <= SHORT_REPLACE => haystack.as_bytes().windows(n.len()).rposition(|w| w == n),
+        n => memchr::memmem::rfind(haystack.as_bytes(), n),
+    }
+}
+
+/// Calls `found` with the byte offset of each occurrence of the non-empty `needle`, left to right
+/// without overlaps, until it returns false.
+fn each_match(haystack: &str, needle: &str, mut found: impl FnMut(usize) -> bool) {
+    if haystack.len() > PAIR_HAYSTACK || needle.len() > PAIR_NEEDLE {
+        // One searcher serves every occurrence.
+        for at in memchr::memmem::find_iter(haystack.as_bytes(), needle.as_bytes()) {
+            if !found(at) {
+                return;
+            }
+        }
+        return;
+    }
+    let mut from = 0;
+    while let Some(at) = find_bytes(&haystack[from..], needle) {
+        if !found(from + at) {
+            return;
+        }
+        from += at + needle.len();
     }
 }
 
@@ -2392,10 +2415,15 @@ fn split_parts<'a>(st: &'a str, delim: &str, mut part: impl FnMut(&'a str) -> bo
         }
         part(&st[from..]);
     } else {
-        for p in st.split(delim) {
-            if !part(p) {
-                return;
-            }
+        let mut from = 0;
+        let mut stopped = false;
+        each_match(st, delim, |at| {
+            stopped = !part(&st[from..at]);
+            from = at + delim.len();
+            !stopped
+        });
+        if !stopped {
+            part(&st[from..]);
         }
     }
 }
@@ -3531,7 +3559,7 @@ pub unsafe extern "C" fn lin_strbuf_push_bool(buf: *mut LinStrBuf, b: bool) {
 
 #[cfg(test)]
 mod replace_tests {
-    use super::replaced;
+    use super::{replaced, rfind_bytes, split_parts};
 
     /// Either side of the length up to which the search is done in place, with near-matches, matches
     /// at both ends and text outside ASCII.
@@ -3555,6 +3583,26 @@ mod replace_tests {
             for needle in needles {
                 for with in ["", "b", "ééé"] {
                     assert_eq!(replaced(h, needle, with), h.replace(needle, with), "{h:?} {needle:?} {with:?}");
+                }
+            }
+            for needle in needles.into_iter().chain(["", "aaaaaaaaaa", "b é"]) {
+                assert_eq!(rfind_bytes(h, needle), h.rfind(needle), "{h:?} {needle:?}");
+                if needle.is_empty() {
+                    continue;
+                }
+                let mut parts = Vec::new();
+                split_parts(h, needle, |p| {
+                    parts.push(p);
+                    true
+                });
+                assert_eq!(parts, h.split(needle).collect::<Vec<_>>(), "{h:?} {needle:?}");
+                for wanted in 1..parts.len().min(4) {
+                    let mut first = Vec::new();
+                    split_parts(h, needle, |p| {
+                        first.push(p);
+                        first.len() < wanted
+                    });
+                    assert_eq!(first, parts[..wanted], "{h:?} {needle:?}");
                 }
             }
         }
