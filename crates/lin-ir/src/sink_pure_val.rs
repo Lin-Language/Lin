@@ -204,6 +204,7 @@ fn sink_expr(expr: &mut TypedExpr) {
         | TypedExpr::StringLit(..)
         | TypedExpr::BoolLit(..)
         | TypedExpr::NullLit(..)
+        | TypedExpr::Fault { .. }
         | TypedExpr::LocalGet { .. } => {}
     }
 }
@@ -501,7 +502,7 @@ fn is_pure_expr(expr: &TypedExpr) -> bool {
         TypedExpr::LocalGet { .. } => true,
 
         // LocalSet is mutation → not pure.
-        TypedExpr::LocalSet { .. } => false,
+        TypedExpr::LocalSet { .. } | TypedExpr::Fault { .. } => false,
 
         TypedExpr::FieldGet { object, .. } => is_pure_expr(object),
 
@@ -735,7 +736,8 @@ fn expr_uses_slot(expr: &TypedExpr, slot: usize) -> bool {
         | TypedExpr::FloatLit(..)
         | TypedExpr::StringLit(..)
         | TypedExpr::BoolLit(..)
-        | TypedExpr::NullLit(..) => false,
+        | TypedExpr::NullLit(..)
+        | TypedExpr::Fault { .. } => false,
     }
 }
 

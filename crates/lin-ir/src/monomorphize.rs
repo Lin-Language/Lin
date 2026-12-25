@@ -6047,7 +6047,7 @@ fn subst_expr_inner(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
             }
         }
         TypedExpr::FloatLit(_, ty, _) | TypedExpr::StringLit(_, ty, _) => *ty = subst_type(ty, subs),
-        TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => {}
+        TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) | TypedExpr::Fault { .. } => {}
         TypedExpr::LocalGet { ty, .. } | TypedExpr::LocalSet { ty, .. } => {
             *ty = subst_type(ty, subs);
         }

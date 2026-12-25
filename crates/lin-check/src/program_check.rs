@@ -692,7 +692,8 @@ impl<'p, 'a> Analysis<'p, 'a> {
             | TypedExpr::FloatLit(..)
             | TypedExpr::StringLit(..)
             | TypedExpr::BoolLit(..)
-            | TypedExpr::NullLit(_) => Lvl::None,
+            | TypedExpr::NullLit(_)
+            | TypedExpr::Fault { .. } => Lvl::None,
             TypedExpr::LocalGet { slot, .. } => {
                 let p = self.p;
                 let info = &p.mods[m];

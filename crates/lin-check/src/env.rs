@@ -64,6 +64,8 @@ pub struct VarInfo {
     /// A shadow binding made by a structural `is` test that keeps the value as the same record
     /// (`same_record`). Reads and writes through it go to the stored value.
     pub same_record: bool,
+    /// A narrowing that may no longer hold, so a read made under it tests the value.
+    pub unsure: bool,
 }
 
 /// One alternate in a function overload set (ADR-014). Each alternate is a distinct
@@ -170,6 +172,7 @@ impl TypeEnv {
             def_span: None,
             overloads: Vec::new(),
             same_record: false,
+            unsure: false,
         };
         self.innermost().bindings.insert(name, info);
     }
@@ -181,6 +184,13 @@ impl TypeEnv {
         info.declared_ty = Some(info.declared_ty.unwrap_or_else(|| info.ty.clone()));
         info.proven.extend(types);
         self.innermost().bindings.insert(name.to_string(), info);
+    }
+
+    /// Mark the narrowing of `name` (the innermost binding) as one that may no longer hold.
+    pub fn mark_unsure(&mut self, name: &str) {
+        if let Some(info) = self.binding_mut(name) {
+            info.unsure = true;
+        }
     }
 
     /// Mark the binding `name` (the innermost one) as kept as the same record by a structural `is` test.
@@ -208,6 +218,7 @@ impl TypeEnv {
                 self.widened.push((idx, name.clone(), info.clone()));
                 info.ty = declared;
                 info.proven.clear();
+                info.unsure = false;
             }
         }
     }
@@ -237,6 +248,11 @@ impl TypeEnv {
             }
         }
         out
+    }
+
+    /// Whether a narrowing of the variable in `slot` has been widened since `mark`.
+    pub fn widened_since(&self, mark: usize, slot: usize) -> bool {
+        self.widened[mark..].iter().any(|(_, _, info)| info.slot == slot)
     }
 
     /// Position in the undo log; pass to `end_branch` after checking a conditionally-run region.
@@ -302,6 +318,7 @@ impl TypeEnv {
             def_span,
             overloads: Vec::new(),
             same_record: false,
+            unsure: false,
         };
         self.innermost().bindings.insert(name, info);
         slot
@@ -342,6 +359,7 @@ impl TypeEnv {
             def_span,
             overloads: Vec::new(),
             same_record: false,
+            unsure: false,
         };
         scope.bindings.insert(name, info);
         (slot, false)

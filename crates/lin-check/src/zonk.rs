@@ -124,7 +124,7 @@ fn zonk_expr(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
     match expr {
         TypedExpr::IntLit(_, ty, _) => *ty = zonk_type(ty, subs),
         TypedExpr::FloatLit(_, ty, _) => *ty = zonk_type(ty, subs),
-        TypedExpr::StringLit(..) | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => {}
+        TypedExpr::StringLit(..) | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) | TypedExpr::Fault { .. } => {}
         TypedExpr::LocalGet { ty, .. } => *ty = zonk_type(ty, subs),
         TypedExpr::LocalSet { value, ty, .. } => {
             *ty = zonk_type(ty, subs);

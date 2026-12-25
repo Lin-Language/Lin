@@ -1672,7 +1672,7 @@ impl Walker<'_> {
                 }
                 Kind::Plain
             }
-            TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) | TypedExpr::StringLit(..) | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) => Kind::Plain,
+            TypedExpr::IntLit(..) | TypedExpr::FloatLit(..) | TypedExpr::StringLit(..) | TypedExpr::BoolLit(..) | TypedExpr::NullLit(..) | TypedExpr::Fault { .. } => Kind::Plain,
         }
     }
 

@@ -261,6 +261,14 @@ impl Checker {
 
     /// `note_call` for the typed result of checking a call expression.
     pub(crate) fn note_typed_call(&mut self, callee: Option<&str>, result: &Result<crate::typed_ir::TypedExpr, lin_common::Diagnostic>, log_mark: usize) {
+        // The right operand of `&&`/`||` calling a function that writes nothing assigns no variable.
+        if self.condition_operands > 0 && self.closure_log.len() == log_mark {
+            if let Ok(crate::typed_ir::TypedExpr::Call { func, .. }) = result {
+                if matches!(func.as_ref(), crate::typed_ir::TypedExpr::LocalGet { slot, .. } if self.write_free_slots.contains(slot)) {
+                    return;
+                }
+            }
+        }
         let (arg_tys, result_ty): (Vec<Type>, Type) = match result {
             Ok(e @ crate::typed_ir::TypedExpr::Call { args, .. }) => (args.iter().map(|a| a.ty()).collect(), e.ty()),
             _ => (Vec::new(), Type::TypeVar(0)),
