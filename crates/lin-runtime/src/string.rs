@@ -886,7 +886,7 @@ pub unsafe extern "C" fn lin_string_release(s: *mut LinString) {
     // decremented — they are shared, allocated once, and outlive every container that borrows
     // them. Return before the underflow assert and the decrement. Single predictable branch on
     // the hot release path (the sentinel comparison); ordinary strings fall through unchanged.
-    debug_assert!((*s).refcount > 0, "lin_string_release: refcount underflow (double free)");
+    debug_assert!(rc_peek(s as *const u32) > 0, "lin_string_release: refcount underflow (double free)");
     rc_dec_then!(s as *mut u32, {
         lin_string_free(s);
     });
@@ -1879,24 +1879,47 @@ fn trim_text(text: &str) -> &str {
     &text[from..to]
 }
 
+/// One more owned reference to `s`, for a transform that leaves it as it is.
+#[inline]
+unsafe fn share_string(s: *const LinString) -> *mut LinString {
+    let s = s as *mut LinString;
+    rc_inc!(std::ptr::addr_of_mut!((*s).refcount));
+    s
+}
+
+/// `part`, cut from `s`, as an owned string: `s` itself when nothing was cut off.
+#[inline]
+unsafe fn owned_part(s: *const LinString, part: &str) -> *mut LinString {
+    if part.len() == (*s).len as usize {
+        share_string(s)
+    } else {
+        lin_string_from_bytes(part.as_ptr(), part.len() as u32)
+    }
+}
+
+/// `made` from `s` as an owned string: `s` itself when the two are equal.
+#[inline]
+unsafe fn owned_change(s: *const LinString, made: &str) -> *mut LinString {
+    if made == (*s).as_str() {
+        share_string(s)
+    } else {
+        lin_string_from_bytes(made.as_ptr(), made.len() as u32)
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_trim(s: *const LinString) -> *mut LinString {
-    let trimmed = trim_text((*s).as_str());
-    lin_string_from_bytes(trimmed.as_ptr(), trimmed.len() as u32)
+    owned_part(s, trim_text((*s).as_str()))
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_trim_start(s: *const LinString) -> *mut LinString {
-    let st = (*s).as_str();
-    let trimmed = st.trim_start();
-    lin_string_from_bytes(trimmed.as_ptr(), trimmed.len() as u32)
+    owned_part(s, (*s).as_str().trim_start())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_trim_end(s: *const LinString) -> *mut LinString {
-    let st = (*s).as_str();
-    let trimmed = st.trim_end();
-    lin_string_from_bytes(trimmed.as_ptr(), trimmed.len() as u32)
+    owned_part(s, (*s).as_str().trim_end())
 }
 
 /// Append the JSON-escaped, double-quoted representation of `st` to `out`.
@@ -2071,16 +2094,12 @@ pub unsafe extern "C" fn lin_json_escape(s: *const LinString) -> *mut LinString 
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_to_upper(s: *const LinString) -> *mut LinString {
-    let st = (*s).as_str();
-    let upper = st.to_uppercase();
-    lin_string_from_bytes(upper.as_ptr(), upper.len() as u32)
+    owned_change(s, &(*s).as_str().to_uppercase())
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_to_lower(s: *const LinString) -> *mut LinString {
-    let st = (*s).as_str();
-    let lower = st.to_lowercase();
-    lin_string_from_bytes(lower.as_ptr(), lower.len() as u32)
+    owned_change(s, &(*s).as_str().to_lowercase())
 }
 
 /// Codepoint index of the first occurrence of `needle` in `s`, or -1.
@@ -2217,7 +2236,7 @@ fn replaced<'a>(haystack: &'a str, needle: &str, with: &str) -> Cow<'a, str> {
     if needle.is_empty() {
         return Cow::Owned(haystack.replace(needle, with));
     }
-    if haystack.len() <= SHORT_REPLACE {
+    if haystack.len() <= SHORT_REPLACE && (needle.len() > 1 || haystack.len() <= SHORT_HAYSTACK_ONE_BYTE) {
         return replaced_short(haystack, needle, with);
     }
     let Some(first) = find_bytes(haystack, needle) else {
@@ -2351,8 +2370,10 @@ pub unsafe extern "C" fn lin_string_replace(s: *const LinString, pattern: *const
     let st = (*s).as_str();
     let pat = (*pattern).as_str();
     let rep = (*replacement).as_str();
-    let result = replaced(st, pat, rep);
-    lin_string_from_bytes(result.as_ptr(), result.len() as u32)
+    match replaced(st, pat, rep) {
+        Cow::Borrowed(_) => share_string(s),
+        Cow::Owned(made) => lin_string_from_bytes(made.as_ptr(), made.len() as u32),
+    }
 }
 
 #[no_mangle]
@@ -3093,10 +3114,12 @@ pub unsafe extern "C" fn lin_string_replace_all(
     let pat = (*pattern).as_str();
     let rep = (*replacement).as_str();
     if pat.is_empty() {
-        return lin_string_from_bytes(src.as_ptr(), src.len() as u32);
+        return share_string(s);
     }
-    let result = replaced(src, pat, rep);
-    lin_string_from_bytes(result.as_ptr(), result.len() as u32)
+    match replaced(src, pat, rep) {
+        Cow::Borrowed(_) => share_string(s),
+        Cow::Owned(made) => lin_string_from_bytes(made.as_ptr(), made.len() as u32),
+    }
 }
 
 /// Convert a TaggedVal* to a string, dispatching on the runtime tag.
@@ -4364,6 +4387,120 @@ mod csv_intern_tests {
             seen.sort();
             seen.dedup();
             assert_eq!(seen.len(), fields.len());
+        }
+    }
+}
+
+#[cfg(test)]
+mod unchanged_tests {
+    use super::*;
+
+    unsafe fn made(text: &str) -> *mut LinString {
+        lin_string_from_bytes(text.as_ptr(), text.len() as u32)
+    }
+
+    /// Each transform of `s` that leaves it as it is.
+    unsafe fn same(s: *const LinString, absent: *const LinString, empty: *const LinString) -> [*mut LinString; 8] {
+        [
+            lin_string_trim(s),
+            lin_string_trim_start(s),
+            lin_string_trim_end(s),
+            lin_string_replace(s, absent, empty),
+            lin_string_replace_all(s, absent, empty),
+            lin_string_replace_all(s, empty, absent),
+            lin_string_to_lower(s),
+            lin_string_replace(s, absent, absent),
+        ]
+    }
+
+    #[test]
+    fn an_unchanged_string_is_shared_and_outlives_its_source() {
+        unsafe {
+            for text in ["plain text", "a longer line of text that is searched with a searcher, not in place, é"] {
+                let (s, absent, empty) = (made(text), made("#"), made(""));
+                let results = same(s, absent, empty);
+                assert!(results.iter().all(|&r| r == s));
+                assert_eq!((*s).refcount, 1 + results.len() as u32);
+                lin_string_release(s);
+                for r in results {
+                    assert_eq!((*r).as_str(), text);
+                    lin_string_release(r);
+                }
+                lin_string_release(absent);
+                lin_string_release(empty);
+            }
+        }
+    }
+
+    #[test]
+    fn a_changed_string_is_a_new_one() {
+        unsafe {
+            let (s, a, empty) = (made(" Ab "), made("b"), made(""));
+            for (r, expected) in [
+                (lin_string_trim(s), "Ab"),
+                (lin_string_trim_start(s), "Ab "),
+                (lin_string_trim_end(s), " Ab"),
+                (lin_string_replace_all(s, a, empty), " A "),
+                (lin_string_replace(s, empty, a), "b bAbbb b"),
+                (lin_string_to_upper(s), " AB "),
+                (lin_string_to_lower(s), " ab "),
+            ] {
+                assert!(r != s);
+                assert_eq!((*r).as_str(), expected);
+                lin_string_release(r);
+            }
+            assert_eq!((*s).refcount, 1);
+            for r in [s, a, empty] {
+                lin_string_release(r);
+            }
+        }
+    }
+
+    #[test]
+    fn a_literal_keeps_its_count() {
+        unsafe {
+            let (s, absent, empty) = (made("kept"), made("#"), made(""));
+            (*s).refcount = IMMORTAL_RC;
+            for r in same(s, absent, empty) {
+                assert_eq!((*r).refcount, IMMORTAL_RC);
+                lin_string_release(r);
+            }
+            assert_eq!((*s).refcount, IMMORTAL_RC);
+            (*s).refcount = 1;
+            for r in [s, absent, empty] {
+                lin_string_release(r);
+            }
+        }
+    }
+
+    #[cfg(feature = "shared-rc")]
+    #[test]
+    fn threads_share_an_unchanged_string() {
+        unsafe {
+            let (s, absent, empty) = (made("shared by every thread"), made("#"), made(""));
+            for r in [s, absent, empty] {
+                (*r).refcount = SHARED_FLAG | 1;
+            }
+            let addresses = [s as usize, absent as usize, empty as usize];
+            let threads: Vec<_> = (0..4)
+                .map(|_| {
+                    std::thread::spawn(move || {
+                        let [s, absent, empty] = addresses.map(|a| a as *mut LinString);
+                        for _ in 0..1000 {
+                            for r in same(s, absent, empty) {
+                                assert_eq!((*r).as_str(), "shared by every thread");
+                                lin_string_release(r);
+                            }
+                        }
+                    })
+                })
+                .collect();
+            threads.into_iter().for_each(|t| t.join().unwrap());
+            for r in [s, absent, empty] {
+                assert_eq!(rc_peek(r as *const u32), SHARED_FLAG | 1);
+                (*r).refcount = 1;
+                lin_string_release(r);
+            }
         }
     }
 }
