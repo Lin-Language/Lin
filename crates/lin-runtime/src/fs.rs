@@ -115,10 +115,12 @@ enum Content<T> {
 /// Read into `len` bytes at `into` until they are full or the file ends; the count read.
 unsafe fn read_into(file: &File, into: *mut u8, len: usize) -> std::io::Result<usize> {
     use std::os::fd::AsRawFd;
+    // Some systems refuse a count above `i32::MAX`.
+    const MOST_AT_ONCE: usize = 1 << 30;
     let mut got = 0;
     while got < len {
         // SAFETY: the caller owns `len` bytes at `into`, of which `got` are filled.
-        match libc::read(file.as_raw_fd(), into.add(got).cast(), len - got) {
+        match libc::read(file.as_raw_fd(), into.add(got).cast(), (len - got).min(MOST_AT_ONCE)) {
             0 => break,
             n if n > 0 => got += n as usize,
             _ => {
