@@ -1412,9 +1412,9 @@ impl Checker {
                 check_int_literal_fits(*v, expected, *span)?;
                 return Ok(TypedExpr::IntLit(*v, expected.clone(), *span));
             }
-            // A `Number` parameter's type takes a literal that every numeric type holds, as each concrete
-            // type does; specialisation gives it the instantiated type.
-            if matches!(expected, Type::TypeVar(id) if self.is_numeric_tv(*id)) && (0..=i64::from(i8::MAX)).contains(v) {
+            // A `Number` parameter's type takes a literal, as each concrete type does; specialisation
+            // gives it the instantiated type, which has to hold it.
+            if matches!(expected, Type::TypeVar(id) if self.is_numeric_tv(*id)) {
                 return Ok(TypedExpr::IntLit(*v, expected.clone(), *span));
             }
             // Integer-literal singleton refinement (mirrors ADR-010 for StrLit). A bare integer
@@ -6928,7 +6928,7 @@ pub(crate) fn erase_generic_type_vars(ty: &Type) -> Type {
 fn adopt_number_literals(value: &mut TypedExpr, number: &Type) {
     fn fits(e: &TypedExpr, number: &Type) -> bool {
         match e {
-            TypedExpr::IntLit(v, ty, _) => (0..=i64::from(i8::MAX)).contains(v) && (ty == number || *ty == Type::Int32),
+            TypedExpr::IntLit(_, ty, _) => ty == number || *ty == Type::Int32,
             TypedExpr::If { then_br, else_br, .. } => fits(then_br, number) && fits(else_br, number),
             TypedExpr::Match { arms, .. } => arms.iter().all(|a| fits(&a.body, number)),
             TypedExpr::Block { expr, .. } => fits(expr, number),

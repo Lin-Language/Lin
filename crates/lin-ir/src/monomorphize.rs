@@ -6436,6 +6436,9 @@ fn collect_generic_operand_sites(expr: &TypedExpr) -> std::collections::HashSet<
             TypedExpr::If { cond, .. } if generic(&cond.ty()) => {
                 out.insert(key(cond.span()));
             }
+            TypedExpr::IntLit(_, ty, span) if generic(ty) => {
+                out.insert(key(*span));
+            }
             _ => {}
         }
         for_each_child(e, &mut |c| walk(c, out));

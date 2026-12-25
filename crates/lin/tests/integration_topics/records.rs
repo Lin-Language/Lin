@@ -17899,6 +17899,76 @@ f(x, false)
     }
 }
 
+/// #1412: the same with a literal above what every numeric type holds, at the types that hold it.
+#[test]
+fn test_a_wide_literal_takes_the_number_type_that_holds_it() {
+    let program = |param: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+val f = (m: {param}, c: Boolean): Null =>
+  val xs = [{{ "a": m }}]
+  xs.push({{ "a": if c then 300 else m }})
+  xs.push({{ "a": if c then m else 400 }})
+  xs.push({{ "a": 500 }})
+  val l = [m]
+  l.push(if c then 600 else m)
+  print("${{xs}} ${{l}}")
+  print(m > 300)
+val x: T = 5
+f(x, true)
+f(x, false)
+"#
+        )
+    };
+    let expected = vec![
+        r#"[{"a": 5}, {"a": 300}, {"a": 5}, {"a": 500}] [5, 600]"#,
+        "false",
+        r#"[{"a": 5}, {"a": 5}, {"a": 400}, {"a": 500}] [5, 5]"#,
+        "false",
+    ];
+    for ty in ["Int16", "UInt32", "UInt64"] {
+        for param in ["Number", ty] {
+            let source = program(param).replace("val x: T", &format!("val x: {ty}"));
+            assert_eq!(run_rc_exact(&source), expected, "{param} at {ty}");
+        }
+    }
+}
+
+/// A literal that takes a `Number` parameter's type has to fit the type the function is called at,
+/// as in the concrete function; one that only widens the result does not.
+#[test]
+fn test_a_literal_the_number_type_cannot_hold_is_refused_where_it_takes_that_type() {
+    let program = |literal: &str, ty: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+val f = (m: Number): Null =>
+  val xs = [{{ "a": m }}]
+  xs.push({{ "a": if m > 0 then {literal} else m }})
+  print(xs)
+val x: {ty} = 5
+f(x)
+"#
+        )
+    };
+    for (literal, ty) in [("300", "UInt8"), ("300", "Int8"), ("-3", "UInt64")] {
+        let out = run_expect_err(&program(literal, ty));
+        assert!(out.contains(&format!("literal {literal} is out of range for type {ty}")), "{out}");
+    }
+    let widens = r#"
+import { print } from "std/io"
+val f = (m: Number): Null =>
+  print({ "a": if m > 0 then 300 else m })
+  print([m, 300])
+val x: UInt8 = 5
+f(x)
+"#;
+    assert_eq!(run(widens), vec![r#"{"a": 300}"#, "[5, 300]"]);
+}
+
 /// A literal that takes a `Number` parameter's type is a float at both float types, so it prints as
 /// the concrete program's does.
 #[test]
