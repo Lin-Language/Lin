@@ -747,14 +747,22 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
     // rely on); with optimisation on it is the optimised IR (so e.g. inlined leaf helpers are gone).
     // Still before `verify` so broken IR can be inspected.
     if opts.emit_ir {
-        let ir_path = opts.output_path.with_extension("ll");
+        let ir_path = beside(&opts.output_path, ".ll");
         cg.emit_llvm_ir(&ir_path).map_err(CompileError::Codegen)?;
     }
 
     cg.verify().map_err(CompileError::Codegen)?;
 
-    // 6. Emit object file
-    let obj_path = opts.output_path.with_extension("o");
+    // 6. Emit object file. Its name is this build's own, so that builds running together never link each
+    // other's. A debug build keeps its object, under the output's name.
+    let obj_path = if opts.debug {
+        beside(&opts.output_path, ".o")
+    } else {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        beside(&opts.output_path, &format!(".{}.{}.o", std::process::id(), seq))
+    };
+    let object = TempFile(obj_path.clone());
     cg.emit_object_file(&obj_path).map_err(CompileError::Codegen)?;
 
     // 7. Collect foreign library paths and validate they exist
@@ -772,16 +780,31 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
     // 8. Link with runtime and any foreign libraries
     link(&obj_path, &opts.output_path, &foreign_libs, opts.coverage, &opts.pgo, opts.debug, spawns_threads)?;
 
-    // Clean up the .o file — but KEEP it for debug builds. On Linux lldb reads DWARF from the linked
-    // binary, but on macOS the debug map points lldb at the individual .o, so removing it breaks
-    // source-line debugging there. Harmless to keep on Linux.
-    if !opts.debug {
-        let _ = std::fs::remove_file(&obj_path);
+    // The .o file is kept for debug builds: on Linux lldb reads DWARF from the linked binary, but on macOS
+    // the debug map points lldb at the individual .o, so removing it breaks source-line debugging there.
+    if opts.debug {
+        std::mem::forget(object);
     }
 
     // A foreign library is found and linked by the system toolchain, from files no key here names.
     keep &= foreign_libs.is_empty();
     Ok(Built { sources, keep })
+}
+
+/// `output` with `suffix` added to its whole name: `x.a` and `x.b` share no file.
+fn beside(output: &Path, suffix: &str) -> PathBuf {
+    let mut name = output.as_os_str().to_os_string();
+    name.push(suffix);
+    name.into()
+}
+
+/// A file removed when this is dropped, however the build ends.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 // -------------------------------------------------------------------------

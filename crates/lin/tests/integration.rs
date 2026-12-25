@@ -371,6 +371,8 @@ mod closures;
 mod record_returns;
 #[path = "integration_topics/function_value_copies.rs"]
 mod function_value_copies;
+#[path = "integration_topics/record_borrows.rs"]
+mod record_borrows;
 #[path = "integration_topics/records.rs"]
 mod records;
 #[path = "integration_topics/record_params.rs"]
@@ -379,6 +381,8 @@ mod record_params;
 mod copy_records;
 #[path = "integration_topics/static_records.rs"]
 mod static_records;
+#[path = "integration_topics/anyval_reads.rs"]
+mod anyval_reads;
 #[path = "integration_topics/anyval_functions.rs"]
 mod anyval_functions;
 #[path = "integration_topics/build_cache.rs"]

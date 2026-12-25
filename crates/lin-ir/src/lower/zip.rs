@@ -409,6 +409,47 @@ pub(crate) fn mark_map_walk(func: &TypedExpr, args: &[TypedExpr], builder: &Func
     }
 }
 
+/// The list `e` reverses, when `e` is a call of `std/array`'s `reverse` on one.
+pub(crate) fn reversed_list<'a>(e: &'a TypedExpr, ctx: &LowerCtx) -> Option<&'a TypedExpr> {
+    let TypedExpr::Call { func, args, partial: false, .. } = e else { return None };
+    let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return None };
+    let is_reverse = ctx.reverse_spec_slots.contains(slot)
+        || ctx.import_fn_slots.get(slot).is_some_and(|(sym, _)| {
+            sym.split('$').next() == Some("std_array_reverse") && !ctx.replaced_syms.contains(sym)
+        });
+    let [list] = args.as_slice() else { return None };
+    (is_reverse && matches!(list.ty(), Type::Array(_))).then_some(list)
+}
+
+/// Let a walk that may stop early read `reverse(list)` out of `list`, when what it runs writes no list.
+/// For a search, the intrinsic that walks it is returned: called through the library function, the
+/// list would be bound first, and so built.
+pub(crate) fn mark_reversed_walk(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    builder: &FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<&'static str> {
+    let name = callee(func, builder, ctx)?;
+    let [source, callback] = args else { return None };
+    if !matches!(name.as_str(), "some" | "every" | "find" | "while")
+        || !matches!(callback, TypedExpr::Function { .. })
+        || reversed_list(source, ctx).is_none()
+        // A search of a number list skips whole blocks of a list in order, which is worth the copy.
+        || (name != "while" && matches!(source.ty(), Type::Array(elem) if FlatElemKind::from_type(&elem).is_some()))
+        || terminal_effects(callback, &[], builder, ctx).writes_lists()
+    {
+        return None;
+    }
+    ctx.reversed_walks.insert(source.span());
+    match name.as_str() {
+        "find" => Some("lin_find"),
+        "some" => Some("lin_some"),
+        "every" => Some("lin_every"),
+        _ => None,
+    }
+}
+
 /// [`mark_map_walk`] for the list a loop walks, `callbacks` being what that loop runs itself.
 pub(crate) fn mark_map_walk_chain<'a>(
     list: &'a TypedExpr,

@@ -60,12 +60,17 @@ pub(crate) fn version_over_packed_source(
     if matches!(&base, TypedExpr::LocalGet { slot, .. } if builder.windows.contains_key(slot)) {
         return None;
     }
+    // Of a reversed walk the list it reads is the one to test.
+    let (base, reversal) = match reversed_list(&base, ctx).filter(|_| ctx.reversed_walks.contains(&base.span())) {
+        Some(list) => (list.clone(), Some(base.clone())),
+        None => (base, None),
+    };
     let Type::Array(elem) = base.ty() else { return None };
     if Type::packed_sealed_elem(&elem).is_some() {
         if size.is_some() {
             return None;
         }
-        return version_over_record_pointers(name, args, result_type, &stages, &base, builder, ctx);
+        return version_over_record_pointers(name, args, result_type, &stages, &base, reversal.as_ref(), builder, ctx);
     }
     FlatElemKind::from_type(&elem)?;
     // A source this rewrite has already named keeps the read chosen for it.
@@ -98,7 +103,8 @@ pub(crate) fn version_over_packed_source(
     };
     let call_over = |slot: usize, func_slot: usize| {
         let depth = stages.len() + usize::from(size.is_some());
-        step_over(args, depth, local(slot, &base_ty), local(func_slot, &Type::Null), result_type, span)
+        let list = walked_as(local(slot, &base_ty), reversal.as_ref());
+        step_over(args, depth, list, local(func_slot, &Type::Null), result_type, span)
     };
 
     let [source, packed_source, is_packed, combinator, test] = std::array::from_fn(|_| ctx.fresh_slot());
@@ -154,6 +160,16 @@ pub(crate) fn version_over_packed_source(
     Some(out)
 }
 
+/// `list` as the step walks it: itself, or through the call that reverses it.
+fn walked_as(list: TypedExpr, reversal: Option<&TypedExpr>) -> TypedExpr {
+    let Some(reversal) = reversal else { return list };
+    let mut call = reversal.clone();
+    if let TypedExpr::Call { args, .. } = &mut call {
+        args[0] = list;
+    }
+    call
+}
+
 /// The step `args` calls, `func` applied again, with the list `depth` calls down replaced by `list`.
 fn step_over(args: &[TypedExpr], depth: usize, list: TypedExpr, func: TypedExpr, result_type: &Type, span: Span) -> TypedExpr {
     let mut args = args.to_vec();
@@ -175,6 +191,7 @@ fn version_over_record_pointers(
     result_type: &Type,
     stages: &[FuseStage],
     base: &TypedExpr,
+    reversal: Option<&TypedExpr>,
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Option<Temp> {
@@ -223,7 +240,8 @@ fn version_over_record_pointers(
     ctx.tagged_source_slots.insert(source);
     ctx.record_pointer_slots.insert(pointers);
     let over = |slot: usize| {
-        step_over(args, stages.len(), local(slot, &base_ty), local(combinator, &Type::Null), result_type, span)
+        let list = walked_as(local(slot, &base_ty), reversal);
+        step_over(args, stages.len(), list, local(combinator, &Type::Null), result_type, span)
     };
     let check = TypedExpr::Call {
         func: Box::new(local(test, &Type::Null)),

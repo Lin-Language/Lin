@@ -4050,3 +4050,58 @@ print("${run(10)}")
         let _ = fs::remove_file(file);
     }
 }
+
+/// Two builds whose output names differ only after a dot share no file, and a build leaves nothing of its
+/// own behind, whether it succeeds or not.
+#[test]
+fn test_builds_beside_each_other_share_no_file() {
+    let dir = scratch("builds_beside");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    for name in ["a", "b"] {
+        let src = format!("import {{ print }} from \"std/io\"\nprint(\"program {name}\")\n");
+        fs::write(dir.join(format!("{name}.lin")), src).unwrap();
+    }
+    fs::write(dir.join("x.o"), "not ours").unwrap();
+    let build = |source: &str, output: &str| {
+        lin_cmd()
+            .args(["build", source, "-o", output])
+            .env("LIN_EMIT_IR", "1")
+            .current_dir(&dir)
+            .spawn()
+            .unwrap()
+    };
+    let says = |output: &str| {
+        let out = Command::new(dir.join(output)).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let names = || {
+        let mut names: Vec<String> =
+            fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.retain(|n| n != ".lin-cache");
+        names.sort();
+        names
+    };
+    let expected = ["a.lin", "b.lin", "x.a", "x.a.ll", "x.b", "x.b.ll", "x.o"];
+    for _ in 0..6 {
+        let mut a = build("a.lin", "x.a");
+        let mut b = build("b.lin", "x.b");
+        assert!(a.wait().unwrap().success());
+        assert!(b.wait().unwrap().success());
+        assert_eq!(says("x.a"), "program a\n");
+        assert_eq!(says("x.b"), "program b\n");
+        assert_eq!(names(), expected);
+    }
+    assert_eq!(fs::read_to_string(dir.join("x.o")).unwrap(), "not ours");
+
+    let first = fs::read(dir.join("x.a")).unwrap();
+    assert!(build("a.lin", "x.a").wait().unwrap().success());
+    assert!(fs::read(dir.join("x.a")).unwrap() == first, "the same build gave a different binary");
+
+    let src = "import foreign \"/nonexistent/libnone.so\"\n  val none: () => Int32\nimport { print } from \"std/io\"\nprint(\"${none()}\")\n";
+    fs::write(dir.join("a.lin"), src).unwrap();
+    assert!(!build("a.lin", "y.a").wait().unwrap().success());
+    assert!(!names().iter().any(|n| n.starts_with("y.a") && n.ends_with(".o")), "{:?}", names());
+    fs::remove_dir_all(&dir).ok();
+}

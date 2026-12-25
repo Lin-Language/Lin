@@ -10,8 +10,8 @@ use crate::liveness::Liveness;
 use crate::liveness::{instr_use_def, terminator_uses};
 use crate::repr::Repr;
 
-/// The destinations of the union-typed list and tuple `Index` instructions, `at` reads and map walk reads of `func` whose box is only read, then
-/// released on every path. The box holds its own reference either way, so whether the list changes in
+/// The destinations of the union-typed list and tuple `Index` instructions, `AnyVal` reads by key or
+/// position, `at` reads and map walk reads of `func` whose box is only read, then released on every path. The box holds its own reference either way, so whether the list changes in
 /// between does not matter.
 pub fn elem_scratch_temps(func: &LinFunction) -> HashSet<Temp> {
     let mut defs: HashMap<Temp, (usize, usize)> = HashMap::new();
@@ -19,6 +19,13 @@ pub fn elem_scratch_temps(func: &LinFunction) -> HashSet<Temp> {
         for (i, instr) in block.instructions.iter().enumerate() {
             let read = match instr {
                 Instruction::Index { dst, obj_ty: Type::Array(_) | Type::FixedArray(_), result_ty, .. } => Some((dst, result_ty)),
+                Instruction::Index { dst, obj_ty, key_ty, result_ty, .. }
+                    if obj_ty.is_any_val()
+                        && result_ty.is_any_val()
+                        && (matches!(key_ty, Type::Str | Type::StrLit(_)) || key_ty.is_integer()) =>
+                {
+                    Some((dst, result_ty))
+                }
                 Instruction::Call { dst, callee: CallTarget::Named(name), ret_ty, .. } if in_registers(name).is_some() => {
                     Some((dst, ret_ty))
                 }
@@ -244,6 +251,74 @@ pub fn borrowed_elem_temps(func: &LinFunction, reads: &HashSet<Temp>, effects: &
         .filter(|&(temp, def)| !moved.contains(&temp) && until_released(func, &at, temp, def, |instr| kept(temp, instr)))
         .map(|(temp, _)| temp)
         .collect()
+}
+
+/// The reads of a whole record out of a list, `list[i]`, whose record needs no reference of its own: it is only
+/// read and handed to functions, and from the read to its release nothing may write or free anything, as for
+/// [`borrowed_elem_temps`].
+pub fn borrowed_record_reads(func: &LinFunction, effects: &HeapEffects) -> HashSet<Temp> {
+    let mut defs: HashMap<Temp, (usize, usize)> = HashMap::new();
+    for (b, block) in func.blocks.iter().enumerate() {
+        for (i, instr) in block.instructions.iter().enumerate() {
+            if let Instruction::Index { dst, object, key_ty, obj_ty: Type::Array(_), result_ty, .. } = instr {
+                if key_ty.is_integer()
+                    && Type::sealed_fields(result_ty).is_some()
+                    && func.repr_of(*object).packed_sealed_array_layout().is_some()
+                    && !func.borrows_record(*object, key_ty, result_ty)
+                {
+                    defs.insert(*dst, (b, i));
+                }
+            }
+        }
+    }
+    for block in &func.blocks {
+        for instr in &block.instructions {
+            for used in instr_use_def(instr).0 {
+                if defs.contains_key(&used) && !reads_record(instr, used) {
+                    defs.remove(&used);
+                }
+            }
+        }
+        for used in terminator_uses(&block.terminator) {
+            defs.remove(&used);
+        }
+    }
+    if defs.is_empty() {
+        return HashSet::new();
+    }
+    let at: HashMap<BlockId, usize> = func.blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
+    // Releasing another borrowed record drops no reference, so the sets stand or fall together.
+    loop {
+        let before = defs.len();
+        let failed: Vec<Temp> = defs
+            .iter()
+            .filter(|&(&temp, &def)| {
+                !until_released(func, &at, temp, def, |instr| match instr {
+                    Instruction::Release { val, ty } => {
+                        *val == temp || defs.contains_key(val) || matches!(ty, Type::Str | Type::StrLit(_))
+                    }
+                    _ => effects.0.call_leaves_heap(&func.temp_types, instr) || !crate::rc_insert::clobbers(&func.temp_types, instr),
+                })
+            })
+            .map(|(&temp, _)| temp)
+            .collect();
+        for temp in failed {
+            defs.remove(&temp);
+        }
+        if defs.len() == before {
+            return defs.into_keys().collect();
+        }
+    }
+}
+
+/// Whether `instr` leaves the record `t` with its holder: it reads it, passes it to a function, or releases it.
+fn reads_record(instr: &Instruction, t: Temp) -> bool {
+    match instr {
+        Instruction::FieldGet { object, .. } => *object == t,
+        Instruction::Call { callee, .. } => !matches!(callee, CallTarget::Indirect(c) if *c == t),
+        Instruction::Release { .. } | Instruction::IsType { .. } | Instruction::DebugDeclare { .. } => true,
+        _ => false,
+    }
 }
 
 /// The reader that returns in registers what the runtime call `name` returns in a box.

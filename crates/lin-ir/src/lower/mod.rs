@@ -36,6 +36,7 @@ mod read_only;
 mod fused_ends;
 mod zip;
 mod find_position;
+pub(crate) mod inline_spec;
 mod from_entries;
 mod block_search;
 mod joined_ranges;
@@ -174,7 +175,7 @@ pub fn lower_entry_module_with_imports(
     for stmt in &module.statements {
         if let TypedStmt::Val {
             slot,
-            value: TypedExpr::Function { name, params, thread_bound, .. },
+            value: TypedExpr::Function { name, params, thread_bound, body, .. },
             ..
         } = stmt
         {
@@ -212,11 +213,17 @@ pub fn lower_entry_module_with_imports(
                 if params.len() == 1 && is_std_spec(n, "std/object", "fromEntries", module.spec_origins.get(slot)) {
                     ctx.from_entries_spec_slots.insert(*slot);
                 }
+                if is_std_spec(n, "std/array", "reverse", module.spec_origins.get(slot)) {
+                    ctx.reverse_spec_slots.insert(*slot);
+                }
                 if is_std_spec(n, "std/array", "at", module.spec_origins.get(slot)) {
                     ctx.at_spec_slots.insert(*slot);
                 }
                 if is_std_spec(n, "std/object", "omit", module.spec_origins.get(slot)) {
                     ctx.omit_spec_slots.insert(*slot);
+                }
+                if inline_spec::INLINED_SPECS.iter().any(|(export, origin)| is_std_spec(n, origin, export, module.spec_origins.get(slot))) {
+                    ctx.inlined_spec_bodies.insert(*slot, (params.clone(), (**body).clone()));
                 }
                 if is_std_spec(n, "std/object", "keys", module.spec_origins.get(slot)) {
                     ctx.keys_spec_slots.insert(*slot);
@@ -835,12 +842,15 @@ pub fn lower_import_module_with_imports(
     for stmt in &module.statements {
         if let TypedStmt::Val {
             slot,
-            value: TypedExpr::Function { name: Some(name), params, .. },
+            value: TypedExpr::Function { name: Some(name), params, body, .. },
             ty,
             ..
         } = stmt
         {
             ctx.global_fn_params.insert(*slot, params.iter().map(|p| p.ty.clone()).collect());
+            if inline_spec::INLINED_SPECS.iter().any(|(export, origin)| is_std_spec(name, origin, export, module.spec_origins.get(slot))) {
+                ctx.inlined_spec_bodies.insert(*slot, (params.clone(), (**body).clone()));
+            }
             // ADR-036: a `replace`d export is NOT emitted here. Route its slot through
             // `import_fn_slots` to the canonical symbol so even THIS module's internal sibling
             // calls become `Named` calls to the symbol the main (test) module will define. The
@@ -890,6 +900,9 @@ pub fn lower_import_module_with_imports(
             }
             if is_std_spec(name, "std/object", "fromEntries", module.spec_origins.get(slot)) {
                 ctx.from_entries_spec_slots.insert(*slot);
+            }
+            if is_std_spec(name, "std/array", "reverse", module.spec_origins.get(slot)) {
+                ctx.reverse_spec_slots.insert(*slot);
             }
             if is_std_spec(name, "std/array", "at", module.spec_origins.get(slot)) {
                 ctx.at_spec_slots.insert(*slot);
@@ -1228,6 +1241,12 @@ pub(crate) struct LowerCtx {
     keys_spec_slots: std::collections::HashSet<usize>,
     omit_spec_slots: std::collections::HashSet<usize>,
     at_spec_slots: std::collections::HashSet<usize>,
+    reverse_spec_slots: std::collections::HashSet<usize>,
+    /// The `reverse(list)` calls, by span, that a walk reads backwards out of `list` without making
+    /// the copy.
+    reversed_walks: std::collections::HashSet<lin_common::Span>,
+    /// Parameters and body of each specialisation [`inline_spec`] may copy into its callers.
+    inlined_spec_bodies: std::collections::HashMap<usize, (Vec<TypedParam>, TypedExpr)>,
     /// The `values(m)` and `keys(m)` calls, by span, whose loop may read `m` itself
     /// ([`mark_map_walk`]).
     map_walks: std::collections::HashSet<lin_common::Span>,
@@ -1390,6 +1409,9 @@ impl LowerCtx {
             keys_spec_slots: Default::default(),
             omit_spec_slots: Default::default(),
             at_spec_slots: Default::default(),
+            reverse_spec_slots: Default::default(),
+            reversed_walks: Default::default(),
+            inlined_spec_bodies: Default::default(),
             map_walks: Default::default(),
             flat_producer_spec_slots: std::collections::HashSet::new(),
             range2_spec_slots: std::collections::HashSet::new(),
