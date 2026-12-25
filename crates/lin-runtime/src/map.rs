@@ -1552,6 +1552,9 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
 #[inline(never)]
 unsafe fn map_store_slow(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if map.is_null() { return; }
+    if (*map).key_kind != KEY_KIND_STRING {
+        recommit_key_kind(map, KEY_KIND_STRING);
+    }
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -1755,6 +1758,9 @@ unsafe fn map_store_int_slow(map: *mut LinMap, key: i64, val: *const TaggedVal) 
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };
     let val_copy: TaggedVal = if val.is_null() { null_tv } else { *val };
     let val_ref: &TaggedVal = &val_copy;
+    if (*map).key_kind == KEY_KIND_STRING {
+        recommit_key_kind(map, KEY_KIND_INT);
+    }
     // Dense path: direct flat-array set (O(1), no hashing) — but only for non-negative keys within
     // the dense capacity ceiling. A negative or large/sparse key would force a pathological flat
     // array, so spill to a SwissTable and fall through to the normal int path.
@@ -1859,6 +1865,26 @@ pub unsafe extern "C" fn lin_map_get_tagged_key_into(
     }
 }
 
+/// Make `map`, allocated for the other kind of key, a map of `kind` keys ([`KEY_KIND_STRING`] or
+/// [`KEY_KIND_INT`]). Only a map with no entries and no storage can be re-keyed, since the tables of
+/// the kinds are not compatible: a type-erased `var m: { K: V } = {}` is allocated String-keyed, and
+/// an empty map passes `is { K: V }` whatever it was allocated for. Any other map faults.
+#[cold]
+unsafe fn recommit_key_kind(map: *mut LinMap, kind: u32) {
+    if (*map).len != 0 || !(*map).ctrl.is_null() || !(*map).slots.is_null() {
+        crate::fault::runtime_fault(if kind == KEY_KIND_STRING {
+            "map key kind mismatch: String key stored into an Int-keyed map"
+        } else {
+            "map key kind mismatch: Int key stored into a String-keyed map"
+        });
+    }
+    // An empty narrow map's `order` is not the generic one.
+    if (*map).key_kind == KEY_KIND_NARROW {
+        narrow_widen(map);
+    }
+    (*map).key_kind = kind;
+}
+
 /// Insert / overwrite with a BOXED generic key (ADR-026; the set twin of `lin_map_get_tagged_key_into`).
 /// A type-erased `var m: { K: V } = {}` is allocated String-keyed; while it is still EMPTY (no
 /// entries and no backing storage yet) it is re-committed to the kind of the first key stored, so an
@@ -1871,35 +1897,17 @@ pub unsafe extern "C-unwind" fn lin_map_set_tagged_key(map: *mut LinMap, key: *c
         crate::view::fault_read_only_map(map);
     }
     if map.is_null() { return; }
-    // Re-committing the kind is only safe before any storage exists: the String / Int SwissTable
-    // and the Dense bitmap use incompatible slot layouts, so require BOTH `len == 0` and no
-    // ctrl/slots storage (checked in release builds too — it is two pointer compares). In the
-    // runtime as it stands, ctrl/slots are allocated lazily on the first insert and there is no
-    // map delete/clear, so an empty map normally has no storage; if some path ever leaves an
-    // empty map WITH storage, a different-kind write faults below rather than reinterpreting it.
-    let recommittable =
-        (*map).len == 0 && (*map).ctrl.is_null() && (*map).slots.is_null();
     let is_int_map = map_is_int_keyed(map);
     match tagged_map_key(key) {
         Some(Ok(i)) => {
             if !is_int_map {
-                if !recommittable {
-                    crate::fault::runtime_fault("map key kind mismatch: Int key stored into a String-keyed map");
-                }
-                (*map).key_kind = KEY_KIND_INT;
+                recommit_key_kind(map, KEY_KIND_INT);
             }
             lin_map_set_int(map, i, val);
         }
         Some(Err(s)) => {
             if is_int_map {
-                if !recommittable {
-                    crate::fault::runtime_fault("map key kind mismatch: String key stored into an Int-keyed map");
-                }
-                // An empty narrow map's `order` is not the generic one.
-                if (*map).key_kind == KEY_KIND_NARROW {
-                    narrow_widen(map);
-                }
-                (*map).key_kind = KEY_KIND_STRING;
+                recommit_key_kind(map, KEY_KIND_STRING);
             }
             lin_map_set(map, s, val);
         }
@@ -1987,6 +1995,9 @@ pub unsafe extern "C-unwind" fn lin_map_set_bytes(
 /// [`lin_map_set_bytes`] without the element type check, as [`map_store`].
 pub(crate) unsafe fn map_store_bytes(map: *mut LinMap, key_ptr: *const u8, key_len: u32, val: *const TaggedVal) {
     if map.is_null() { return; }
+    if (*map).key_kind != KEY_KIND_STRING {
+        recommit_key_kind(map, KEY_KIND_STRING);
+    }
     #[cfg(feature = "shared-rc")]
     store_into_immortal(map, val);
     let null_tv = TaggedVal { tag: TAG_NULL, _pad: [0; 7], payload: 0 };

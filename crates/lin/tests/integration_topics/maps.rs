@@ -5505,3 +5505,52 @@ print(toString(thawed))
         assert_eq!(out, expected);
     }
 }
+
+// An empty map passes `is { K: V }` for either key type, since it holds no key. A map stored into afterwards takes the
+// kind of the key, whichever kind it was allocated with (an `{ Int32: Int32 }` map has its own layout).
+#[test]
+fn test_an_empty_map_of_the_other_key_kind_takes_the_kind_of_its_first_key() {
+    let src = r##"import { print } from "std/io"
+import { toString } from "std/string"
+import { keys } from "std/object"
+import { range, for } from "std/iter"
+
+val by_name = (m: { String: Int32 }): Null =>
+  range(0, 5).for(i => m["k${i}"] = i)
+  m["k3"] = (m["k3"] ?? 0) + 100
+  print(toString(m))
+  print(toString(keys(m)))
+
+val by_number = (m: { Int32: Int32 }): Null =>
+  range(0, 5).for(i => m[i] = i)
+  m[3] = (m[3] ?? 0) + 100
+  print(toString(m))
+  print(toString(keys(m)))
+
+val narrow: { Int32: Int32 } = {}
+val n: AnyVal = narrow
+match n
+  is { String: Int32 } => by_name(n)
+  else => print("not matched")
+print(toString(narrow))
+val dense: { UInt32: Int32 } = {}
+val d: AnyVal = dense
+match d
+  is { String: Int32 } => by_name(d)
+  else => print("not matched")
+
+val named: { String: Int32 } = {}
+val s: AnyVal = named
+match s
+  is { Int32: Int32 } => by_number(s)
+  else => print("not matched")
+print(toString(named))
+"##;
+    let by_name = [r#"{"k0": 0, "k1": 1, "k2": 2, "k3": 103, "k4": 4}"#, r#"["k0", "k1", "k2", "k3", "k4"]"#];
+    let by_number = [r#"{"0": 0, "1": 1, "2": 2, "3": 103, "4": 4}"#, "[0, 1, 2, 3, 4]"];
+    let expected = [by_name[0], by_name[1], by_name[0], by_name[0], by_name[1], by_number[0], by_number[1], by_number[0]];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case_full(src, None, true, true, true) {
+        assert_eq!(out, expected);
+    }
+}
