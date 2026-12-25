@@ -10,8 +10,8 @@ use crate::liveness::Liveness;
 use crate::liveness::{instr_use_def, terminator_uses};
 use crate::repr::Repr;
 
-/// The destinations of the union-typed list and tuple `Index` instructions, `AnyVal` reads by key or position, `at` reads and map walk reads of `func` whose box is only read, then
-/// released on every path. The box holds its own reference either way, so whether the list changes in
+/// The destinations of the union-typed list and tuple `Index` instructions, `AnyVal` reads by key or
+/// position, `at` reads and map walk reads of `func` whose box is only read, then released on every path. The box holds its own reference either way, so whether the list changes in
 /// between does not matter.
 pub fn elem_scratch_temps(func: &LinFunction) -> HashSet<Temp> {
     let mut defs: HashMap<Temp, (usize, usize)> = HashMap::new();

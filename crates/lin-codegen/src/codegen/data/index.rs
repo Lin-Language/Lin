@@ -2281,9 +2281,6 @@ impl<'ctx> Codegen<'ctx> {
         phi.as_basic_value()
     }
 
-    /// Owned `+1` box of field `key` of a boxed `TAG_RECORD` or `TAG_SUMNODE` value `obj` (`tag` is its
-    /// runtime tag, `payload` the unboxed struct / node pointer): the descriptor-driven reader that
-    /// matches the representation.
     /// `value[key]` on an `AnyVal`, into an entry-block slot holding the field's tag and payload: with
     /// a reference of its own, or a view of the container when `borrow_read` (a value the read had to
     /// build is then marked [`lin_common::tags::OWNED_WORD`]).
@@ -2360,6 +2357,9 @@ impl<'ctx> Codegen<'ctx> {
         slot
     }
 
+    /// Owned `+1` box of field `key` of a boxed `TAG_RECORD` or `TAG_SUMNODE` value `obj` (`tag` is its
+    /// runtime tag, `payload` the unboxed struct / node pointer): the descriptor-driven reader that
+    /// matches the representation.
     fn emit_record_or_sumnode_get_field(
         &mut self,
         tag: inkwell::values::IntValue<'ctx>,
