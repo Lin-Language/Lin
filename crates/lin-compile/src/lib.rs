@@ -516,13 +516,14 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
     let mut staged: Vec<(&String, lin_ir::LinModule)> = Vec::new();
     let mut callbacks = lin_ir::closure_spec::Library::default();
     let mut import_errors = Vec::new();
+    let effects = lin_ir::SharedEffects::default();
     for path in &import_order {
         if entry_imported_back && *path == entry_key {
             continue;
         }
         let imp_module = imported_modules.get(path).unwrap();
         let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
-        staged.push((path, cg.lower_import_ir(path, imp_module, &imported_modules, replaced, &replaced_by_path, &mut callbacks)));
+        staged.push((path, cg.lower_import_ir(path, imp_module, &imported_modules, replaced, &replaced_by_path, &mut callbacks, &effects)));
         if let Some((abs, _)) = import_sources.get(path) {
             import_errors.extend(lin_ir::take_lowering_errors().into_iter().map(|d| d.with_file(abs.clone())));
         }
@@ -562,6 +563,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
             &replaced_by_path,
             if entry_imported_back { Some(entry_key.as_str()) } else { None },
             cg.specialises_functions(),
+            &effects,
         );
         // Monomorphization diagnostics: errors (e.g. an uninferrable type parameter) abort the
         // build; warnings (e.g. specialization-budget overflow → boxed fallback) are rendered but

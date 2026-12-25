@@ -14250,3 +14250,169 @@ show(true)
         }
     }
 }
+
+/// A field that can only hold a string is compared, and matched, as a `String`: no box is made of
+/// it, whichever variant of a union it is read from.
+#[test]
+fn test_string_field_of_records_is_compared_without_a_box() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { readJson, writeFile } from "std/fs"
+
+type A = { "kind": "a", "n": Int32, "tag": "x" | "y", "name": String, "odd": Int32 }
+type B = { "kind": "b", "tag": "z", "name": "bee", "odd": String }
+type C = { "kind": "a", "s": String, "tag": String, "name": String }
+type S = A | B | C
+type P = A | B
+type Box = { "v": S }
+
+val third: C = { "kind": "a", "s": "see", "tag": "q", "name": "cat" }
+val items: S[] = [
+  { "kind": "a", "n": 1, "tag": "x", "name": "ann", "odd": 5 },
+  { "kind": "b", "tag": "z", "name": "bee", "odd": "o" },
+  third
+]
+val pair: P[] = [
+  { "kind": "a", "n": 2, "tag": "y", "name": "dan", "odd": 7 },
+  { "kind": "b", "tag": "z", "name": "bee", "odd": "p" }
+]
+
+var calls = 0
+val pick = (i: Int32): S =>
+  calls = calls + 1
+  return items[i]
+
+val word = (s: S): String =>
+  return match s["kind"]
+    is "a" => "A"
+    is "b" => "B"
+
+val tagged = (s: S): String =>
+  return match s["tag"]
+    is "x" => "X"
+    is "z" => "Z"
+    else => "-"
+
+val maybe = (s: S | Null): Boolean => s != null && s["kind"] == "a"
+
+val show = (s: S, wanted: String): String =>
+  val e = s["kind"] == "a"
+  val ne = s["kind"] != "a"
+  val rev = "b" == s["kind"]
+  val absent = s["kind"] == "nothing"
+  val absentNe = s["kind"] != "nothing"
+  val v = s["tag"] == wanted
+  val n = s["name"] == "bee"
+  return "${e} ${ne} ${rev} ${absent} ${absentNe} ${v} ${n}"
+
+range(0, 3).for(r =>
+  items.for(s => print("${show(s, "z")} ${word(s)} ${tagged(s)} ${maybe(s)}"))
+  pair.for(p =>
+    if p["kind"] == "a" then print("n ${p["n"]} ${p["tag"] == p["kind"]} ${p["odd"] == 7}")
+    else print("odd ${p["odd"]} ${p["name"] == p["tag"]} ${p["odd"] == "p"}")))
+print("${maybe(null)}")
+print("${pick(0)["kind"] == "a"} ${calls}")
+print("${pick(1)["kind"] != pick(2)["kind"]} ${calls}")
+val held: Box[] = [{ "v": items[1] }]
+print("${held[0]["v"]["kind"] == "b"} ${held[0]["v"]["tag"] == "z"}")
+
+writeFile("@JSON@", "[{\"kind\":\"a\",\"n\":3,\"tag\":\"x\",\"name\":\"e\",\"odd\":1},{\"kind\":\"b\",\"tag\":\"z\",\"name\":\"bee\",\"odd\":\"k\"}]")
+val loaded: P[] | Error = readJson("@JSON@")
+if loaded is Error then print("load failed") else
+  loaded.for(p => print("${p["kind"] == "a"} ${p["tag"] != "x"} ${word(p)}"))
+val dyn: AnyVal = items
+match dyn
+  is S[] => dyn.for(p => print("${p["kind"] == "a"} ${tagged(p)}"))
+  else => print("not S")
+
+type On = { "id": Int32, "mode": "on" | "off" }
+type Off = { "mode": "off" | "idle", "label": String, "id": Int32 }
+type M = On | Off
+val modes: M[] = [{ "id": 1, "mode": "on" }, { "mode": "idle", "label": "l", "id": 2 }]
+val one: On = { "id": 3, "mode": "off" }
+val power = (o: On): String =>
+  return match o["mode"]
+    is "on" => "up"
+    else => "down"
+modes.for(m => print("${m["mode"] == "on"} ${m["mode"] != "idle"} ${m["mode"] == m["mode"]} ${m["mode"] == one["mode"]}"))
+print("${power(one)} ${one["mode"] == "off"}")
+
+val some = (s: S | Null): String => "${s["kind"] == "a"} ${s["kind"] != "a"} ${s["kind"] == null}"
+print("${some(null)} ${some(items[0])}")
+val anything: AnyVal = "a"
+items.for(s =>
+  if s["kind"] == "b" && s["name"] == "bee" then print("bee ${s["odd"]}")
+  else if s["kind"] != "b" && s["name"] == "ann" then print("ann")
+  else print("other ${s["kind"] == anything}"))
+pair.for(p => if p["kind"] == "a" && p["n"] > 1 then print("big ${p["n"]}") else print("no"))
+
+type Leaf = { "k": "leaf", "v": Int32 }
+type Node = { "k": "node", "l": Tree, "r": Tree }
+type Tree = Leaf | Node
+val leaves = (t: Tree): Int32 =>
+  if t["k"] == "leaf" then return 1
+  return leaves(t["l"]) + leaves(t["r"])
+print("${leaves({ "k": "node", "l": { "k": "leaf", "v": 1 }, "r": { "k": "node", "l": { "k": "leaf", "v": 2 }, "r": { "k": "leaf", "v": 3 } } })}")
+"#;
+    let json = std::env::temp_dir().join(format!("lin_string_read_{}.json", std::process::id()));
+    let src = src.replace("@JSON@", json.to_str().unwrap());
+    let expected = [
+        "true false false false true false false A X true",
+        "false true true false true true true B Z false",
+        "true false false false true false false A - true",
+        "n 2 false true",
+        "odd p false true",
+        "true false false false true false false A X true",
+        "false true true false true true true B Z false",
+        "true false false false true false false A - true",
+        "n 2 false true",
+        "odd p false true",
+        "true false false false true false false A X true",
+        "false true true false true true true B Z false",
+        "true false false false true false false A - true",
+        "n 2 false true",
+        "odd p false true",
+        "false",
+        "true 1",
+        "true 3",
+        "true true",
+        "true false A",
+        "false true B",
+        "true X",
+        "false Z",
+        "true -",
+        "true true true false",
+        "false false true false",
+        "down true",
+        "false true true true false false",
+        "ann",
+        "bee o",
+        "other true",
+        "big 2",
+        "no",
+        "3",
+    ];
+    assert_eq!(run(&src), expected);
+    if let Some(out) = run_asan_case(&src, true, true) {
+        assert_eq!(out, expected);
+    }
+    let _ = std::fs::remove_file(&json);
+
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+type Busy = { "kind": "busy", "job": Int32 }
+type Done = { "kind": "done" }
+type State = Busy | Done
+val over = (s: State, word: String): Boolean =>
+  val named = match s["kind"]
+    is "done" => true
+    else => false
+  return named || s["kind"] == "done" || s["kind"] != word
+print("${over({ "kind": "done" }, "x")}")
+"#,
+    );
+    let body = ir.split("\ndefine ").find(|f| f.split('(').next().unwrap().ends_with("@over")).expect("over is not defined");
+    let body = body.split("\n}").next().unwrap();
+    assert!(!body.contains("@lin_tagged_") && !body.contains("@lin_unbox_"), "the field is boxed: {body}");
+}

@@ -151,10 +151,11 @@ fn bindings(pattern: &TypedPattern, into: &mut HashSet<usize>) {
 }
 
 /// The parameters of `functions` that are only read. `target` names the functions a slot of a
-/// module calls.
+/// module calls, and `settled` holds the answers for those of them not in `functions`.
 pub(crate) fn read_only_params(
     functions: &[((usize, usize), &TypedExpr)],
     target: &dyn Fn(usize, usize) -> Vec<(usize, usize)>,
+    settled: &HashSet<Param>,
 ) -> HashSet<Param> {
     let mut passed: HashMap<Param, Vec<Param>> = HashMap::new();
     for ((module, slot), function) in functions {
@@ -170,7 +171,7 @@ pub(crate) fn read_only_params(
             }
         }
     }
-    closed(passed)
+    closed(passed, settled)
 }
 
 /// What a call of a slot does with a list given to it.
@@ -187,6 +188,7 @@ pub(crate) enum Takes {
 pub(crate) fn list_only_params(
     functions: &[((usize, usize), &TypedExpr)],
     takes: &dyn Fn(usize, usize) -> Takes,
+    settled: &HashSet<Param>,
 ) -> HashSet<Param> {
     let mut passed: HashMap<Param, Vec<Param>> = HashMap::new();
     for ((module, slot), function) in functions {
@@ -198,14 +200,14 @@ pub(crate) fn list_only_params(
             }
         }
     }
-    closed(passed)
+    closed(passed, settled)
 }
 
-/// The parameters of `passed` all of whose onward parameters are among them too.
-fn closed(passed: HashMap<Param, Vec<Param>>) -> HashSet<Param> {
+/// The parameters of `passed` all of whose onward parameters are among them or `settled` too.
+fn closed(passed: HashMap<Param, Vec<Param>>, settled: &HashSet<Param>) -> HashSet<Param> {
     let mut kept: HashSet<Param> = passed.keys().copied().collect();
     loop {
-        let dropped: Vec<Param> = kept.iter().filter(|p| passed[p].iter().any(|q| !kept.contains(q))).copied().collect();
+        let dropped: Vec<Param> = kept.iter().filter(|p| passed[p].iter().any(|q| !kept.contains(q) && !settled.contains(q))).copied().collect();
         if dropped.is_empty() {
             return kept;
         }

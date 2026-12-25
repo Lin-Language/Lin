@@ -1,3 +1,4 @@
+__lin_unwind_release: lin_closure_release=1
 close$Int32_Int32: lin_unbox_handle=1 lin_worker_close=1
 main: lin_args_init=1 lin_box_int32=1 lin_box_str=1 lin_box_tagged=1 lin_closure_release=4 lin_enable_store_sealing=1 lin_global_root=1 lin_immortalize=1 lin_string_release=1 lin_tagged_clone=1 lin_tagged_free_box=1 lin_tagged_release=3
 makeAcc: lin_alloc=1 lin_cell_alloc=1 lin_cell_release=1 lin_cell_retain=1 lin_closure_release=2

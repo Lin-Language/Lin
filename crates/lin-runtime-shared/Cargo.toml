@@ -29,7 +29,8 @@ lin-common = { path = "../lin-common" }
 memchr = "2"
 itoa = "1"
 serde = { version = "1", default-features = false, features = ["std"] }
-serde_json = { version = "1", default-features = false, features = ["std"] }
+# float_roundtrip: a number is read as the double nearest to its text.
+serde_json = { version = "1", default-features = false, features = ["std", "float_roundtrip"] }
 # Jinja-style templating for std/template. default-features off to keep deps minimal;
 # `builtins` re-enables {% for %}/{% if %} control flow and the standard filter set
 # (which `default-features = false` drops). `serde` lets minijinja consume a
@@ -44,10 +45,9 @@ serde_yml = "0.0.13"
 jaq-core = "3.0.0"
 jaq-std = "3.0.0"
 jaq-json = "2.0.0"
-# Streaming gzip/DEFLATE for std/compress. Pure-Rust miniz_oxide backend (no libz C dep) —
-# already in the workspace lockfile via ureq. We use the low-level Compress/Decompress streaming
-# API (not the whole-buffer convenience fns) so the stream adapters work chunk-by-chunk.
-flate2 = "1"
+# Streaming gzip/DEFLATE for std/compress, through the zlib-rs backend (Rust, no libz). The stream
+# adapters feed it chunk by chunk.
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 glob = "0.3"
 tempfile = "3"
 regex = "1"

@@ -580,7 +580,7 @@ impl<'ctx> Codegen<'ctx> {
         Some(records)
     }
 
-    /// `omit(map, keys)`, in `map` itself when `plan` allows and the runtime finds nothing else
+    /// `omit(map, keys)`, where `keys` is a list or one key, in `map` itself when `plan` allows and the runtime finds nothing else
     /// holding it.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn compile_map_omit(
@@ -599,9 +599,10 @@ impl<'ctx> Codegen<'ctx> {
         let (slot, expected) = plan
             .and_then(|p| self.overwritten_slot(func, p, func.temp_types.get(map)?, temps, globals, params))
             .unwrap_or_else(|| (ptr_ty.const_null(), i32_ty.const_zero()));
+        let name = if func.temp_types.get(keys) == Some(&Type::Str) { "lin_map_omit_key" } else { "lin_map_omit" };
         let keys = *temps.get(keys)?;
         let f = self.get_or_declare_fn(
-            "lin_map_omit",
+            name,
             ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i32_ty.into(), ptr_ty.into()], false),
         );
         let call = self.builder.call(f, &[src.into(), keys.into(), expected.into(), slot.into()], "map_omit");

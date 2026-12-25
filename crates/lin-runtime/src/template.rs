@@ -4,8 +4,10 @@ use crate::tagged::{
     alloc_tagged, TaggedVal, TAG_ARRAY, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32, TAG_INT64, TAG_MAP, TAG_NULL,
     TAG_RECORD, TAG_STR, TAG_SUMNODE, TAG_UINT64,
 };
+use minijinja::value::{Enumerator, Object, ObjectExt};
 use minijinja::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 use crate::fs::{make_error_tagged, resolve_lin_str};
 
 /// Bridge a Lin data value to a `serde_json::Value` for use as a minijinja render
@@ -15,30 +17,87 @@ use crate::fs::{make_error_tagged, resolve_lin_str};
 /// pointer. `tagged_to_json` only reads tag+payload — it neither frees nor takes
 /// ownership, so the synthesised stack value is safe.
 unsafe fn data_to_context(data: *const u8) -> Value {
+    let mut shapes = Shapes::default();
     if data.is_null() {
         return Value::from_object(BTreeMap::<Value, Value>::new());
     }
     let tag = *data;
     if tag == TAG_MAP || tag == TAG_STR || tag == TAG_ARRAY || tag == TAG_NULL || tag == TAG_RECORD {
-        context_value(data as *const TaggedVal)
+        context_value(data as *const TaggedVal, &mut shapes)
     } else {
         let tv = TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: data as u64 };
-        context_value(&tv)
+        context_value(&tv, &mut shapes)
     }
 }
 
+/// The field names of one record layout, shared by every record of it in a context.
+struct Shape {
+    /// In the order a map enumerates them.
+    names: Box<[Value]>,
+    /// Where each field, in layout order, goes in that order.
+    places: Box<[usize]>,
+}
+
+/// The layouts met while building one context, by their descriptor.
+type Shapes = HashMap<usize, Arc<Shape>>;
+
+/// A record as a template sees it: a map of its fields, held without a tree of its own.
+struct Record {
+    shape: Arc<Shape>,
+    values: Box<[Value]>,
+}
+
+impl std::fmt::Debug for Record {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_map().entries(self.shape.names.iter().zip(self.values.iter())).finish()
+    }
+}
+
+impl Object for Record {
+    fn get_value(self: &Arc<Self>, key: &Value) -> Option<Value> {
+        let at = self.shape.names.binary_search(key).ok()?;
+        Some(self.values[at].clone())
+    }
+
+    fn get_value_by_str(self: &Arc<Self>, key: &str) -> Option<Value> {
+        let at = self.shape.names.binary_search_by(|name| name.as_str().unwrap_or_default().cmp(key)).ok()?;
+        Some(self.values[at].clone())
+    }
+
+    fn enumerate(self: &Arc<Self>) -> Enumerator {
+        self.mapped_rev_enumerator(|record| Box::new(record.shape.names.iter().cloned()))
+    }
+}
+
+/// The shape of the records `named_desc` describes.
+unsafe fn shape_of(named_desc: *const u8, shapes: &mut Shapes) -> Arc<Shape> {
+    let shape = shapes.entry(named_desc as usize).or_insert_with(|| {
+        let mut fields = Vec::new();
+        crate::sealed::record_walk_fields(named_desc, |name, _, _, _| {
+            fields.push((Value::from(std::str::from_utf8_unchecked(name)), fields.len()));
+        });
+        fields.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut places = vec![0; fields.len()].into_boxed_slice();
+        for (place, (_, field)) in fields.iter().enumerate() {
+            places[*field] = place;
+        }
+        Arc::new(Shape { names: fields.into_iter().map(|(name, _)| name).collect(), places })
+    });
+    shape.clone()
+}
+
 /// The value a template sees for a Lin value: the same as its `toJson` form, built directly.
-unsafe fn context_value(tv: *const TaggedVal) -> Value {
+unsafe fn context_value(tv: *const TaggedVal, shapes: &mut Shapes) -> Value {
     if tv.is_null() {
         return Value::from(());
     }
     if matches!((*tv).tag, TAG_ARRAY | TAG_MAP | TAG_RECORD | TAG_SUMNODE) {
-        return crate::deep::walk_into((*tv).payload as usize, crate::deep::JSON, || compound_value(tv));
+        return crate::deep::walk_into((*tv).payload as usize, crate::deep::JSON, || compound_value(tv, shapes));
     }
-    compound_value(tv)
+    compound_value(tv, shapes)
 }
 
-unsafe fn compound_value(tv: *const TaggedVal) -> Value {
+unsafe fn compound_value(tv: *const TaggedVal, shapes: &mut Shapes) -> Value {
     let payload = (*tv).payload;
     let integer = |v: i64| if v < 0 { Value::from(v) } else { Value::from(v as u64) };
     let number = |v: f64| if v.is_finite() { Value::from(v) } else { Value::from(()) };
@@ -55,7 +114,7 @@ unsafe fn compound_value(tv: *const TaggedVal) -> Value {
             let mut items = Vec::with_capacity((*arr).len as usize);
             for i in 0..(*arr).len as i64 {
                 let elem = crate::array::lin_array_get_tagged(arr, i);
-                items.push(context_value(elem as *const TaggedVal));
+                items.push(context_value(elem as *const TaggedVal, shapes));
                 if !elem.is_null() {
                     crate::tagged::lin_tagged_release(elem as *mut u8);
                 }
@@ -65,7 +124,7 @@ unsafe fn compound_value(tv: *const TaggedVal) -> Value {
         TAG_MAP => Value::from_object(
             crate::json_serialize::map_entries(payload as *const crate::map::LinMap)
                 .into_iter()
-                .map(|(key, val)| (Value::from(&*key), context_value(&val)))
+                .map(|(key, val)| (Value::from(&*key), context_value(&val, shapes)))
                 .collect::<BTreeMap<_, _>>(),
         ),
         TAG_RECORD => {
@@ -74,20 +133,22 @@ unsafe fn compound_value(tv: *const TaggedVal) -> Value {
                 return Value::from(());
             }
             let named_desc = *((record.add(16)) as *const *const u8);
-            let mut fields = BTreeMap::new();
-            crate::sealed::record_walk_fields(named_desc, |name, offset, kind, nested| {
-                let key = Value::from(std::str::from_utf8_unchecked(name));
+            let shape = shape_of(named_desc, shapes);
+            let mut values = vec![Value::UNDEFINED; shape.names.len()].into_boxed_slice();
+            let mut field = 0;
+            crate::sealed::record_walk_fields(named_desc, |_, offset, kind, nested| {
                 let boxed = crate::sealed::box_field_value(record, offset, kind, nested);
-                fields.insert(key, context_value(boxed as *const TaggedVal));
+                values[shape.places[field]] = context_value(boxed as *const TaggedVal, shapes);
+                field += 1;
                 if !boxed.is_null() {
                     crate::tagged::lin_tagged_release(boxed);
                 }
             });
-            Value::from_object(fields)
+            Value::from_object(Record { shape, values })
         }
         TAG_SUMNODE => {
             let map = crate::map::dynamic_to_map(tv);
-            let value = context_value(&TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: map as u64 });
+            let value = context_value(&TaggedVal { tag: TAG_MAP, _pad: [0; 7], payload: map as u64 }, shapes);
             crate::map::lin_map_release(map);
             value
         }

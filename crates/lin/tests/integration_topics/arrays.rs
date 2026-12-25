@@ -13463,3 +13463,188 @@ print("${a[0]} ${b[0]} ${length(a)} ${length(b)} ${last}")
     assert!(total < 200, "a list per step: {total} allocations");
     assert!(live < 20, "{live} allocations live");
 }
+
+/// Two elements changing places through a temporary exchange their slots, whatever the list holds
+/// and wherever the three statements stand.
+#[test]
+fn test_swapping_two_list_elements_through_a_temporary() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { async, await } from "std/async"
+
+type R = { "id": Int32, "name": String }
+type Circle = { "kind": "circle", "r": Int32 }
+type Square = { "kind": "square", "side": Int32 }
+type Shape = Circle | Square
+
+val swap = <T>(xs: T[], i: Int32, j: Int32): Null =>
+  val t = xs[i]
+  xs[i] = xs[j]
+  xs[j] = t
+
+val swapTwo = <T>(xs: T[], i: Int32, j: Int32): Null =>
+  val a = xs[i]
+  val b = xs[j]
+  xs[i] = b
+  xs[j] = a
+
+val reverseInPlace = <T>(xs: T[]): Null =>
+  var lo = 0
+  var hi = xs.length() - 1
+  range(0, xs.length() / 2).for(_ =>
+    val t = xs[lo]
+    xs[lo] = xs[hi]
+    xs[hi] = t
+    lo = lo + 1
+    hi = hi - 1
+  )
+
+val records = (): R[] =>
+  val xs: R[] = []
+  range(0, 6).for(i => xs.push({ "id": i, "name": "n${i}" }))
+  return xs
+
+val recs = records()
+val held = recs[1]
+swap(recs, 1, 4)
+swap(recs, 2, 2)
+swapTwo(recs, 0, 5)
+held["name"] = "changed"
+print("${recs}")
+reverseInPlace(recs)
+print("${recs}")
+
+val ints = [1, 2, 3, 4, 5]
+reverseInPlace(ints)
+print("${ints}")
+val floats = [1.5, 2.5, 3.5]
+swap(floats, 0, 2)
+val words = ["a", "b", "c"]
+swapTwo(words, 0, 1)
+val flags = [true, false, false]
+swap(flags, 0, 2)
+val bytes: UInt8[] = [1, 2, 3]
+swap(bytes, 1, 2)
+print("${floats} ${words} ${flags} ${bytes}")
+val shapes: Shape[] = [{ "kind": "circle", "r": 1 }, { "kind": "square", "side": 2 }]
+swap(shapes, 0, 1)
+val mixed: (Int32 | String | Null)[] = [1, "two", null]
+swap(mixed, 0, 1)
+swap(mixed, 1, 2)
+val nested = [[1], [2, 3]]
+swap(nested, 0, 1)
+print("${shapes} ${mixed} ${nested}")
+val literals: R[] = [{ "id": 7, "name": "g" }, { "id": 8, "name": "h" }]
+swap(literals, 0, 1)
+print("${literals}")
+
+val local = (): String =>
+  val xs = ["x", "y", "z"]
+  val heap = (k: Int32): Null =>
+    val t = xs[2 * k]
+    xs[2 * k] = xs[2 * k + 1]
+    xs[2 * k + 1] = t
+  heap(0)
+  val t = xs[0]
+  xs[0] = xs[2]
+  xs[2] = t
+  return "${xs} ${t}"
+print(local())
+
+val kept = records()
+val first = kept[0]
+val report = (r: Error | Null): String => if r is Error then r["message"] else "swapped"
+val tryAt = (i: Int32, j: Int32): String =>
+  val a = async(() =>
+    val xs = records()
+    swap(xs, i, j)
+    return "${xs[0]["id"]}"
+  )
+  return match await(a)
+    is Error => "fault"
+    else => "${await(a)}"
+print("${tryAt(0, 5)} ${tryAt(0, 6)} ${tryAt(9, 0)} ${tryAt(0 - 1, 0)} ${tryAt(0, 0 - 1)}")
+
+swap(kept, 0, 1)
+print("${first["id"]} ${kept[1]["id"]}")
+
+var total = 0
+range(0, 3000).for(n =>
+  val xs = records()
+  swap(xs, n % 6, (n + 1) % 6)
+  swapTwo(xs, n % 6, (n * 5) % 6)
+  total = total + xs[n % 6]["id"])
+print("${total}")
+"#;
+    let expected = [
+        r#"[{"id": 5, "name": "n5"}, {"id": 4, "name": "n4"}, {"id": 2, "name": "n2"}, {"id": 3, "name": "n3"}, {"id": 1, "name": "changed"}, {"id": 0, "name": "n0"}]"#,
+        r#"[{"id": 0, "name": "n0"}, {"id": 1, "name": "changed"}, {"id": 3, "name": "n3"}, {"id": 2, "name": "n2"}, {"id": 4, "name": "n4"}, {"id": 5, "name": "n5"}]"#,
+        r#"[5, 4, 3, 2, 1]"#,
+        r#"[3.5, 2.5, 1.5] ["b", "a", "c"] [false, false, true] [1, 3, 2]"#,
+        r#"[{"kind": "square", "side": 2}, {"kind": "circle", "r": 1}] ["two", null, 1] [[2, 3], [1]]"#,
+        r#"[{"id": 8, "name": "h"}, {"id": 7, "name": "g"}]"#,
+        r#"["z", "x", "y"] y"#,
+        r#"5 fault fault fault fault"#,
+        r#"0 0"#,
+        r#"8500"#,
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+    assert!(build_ir(src).contains("@lin_list_swap("), "the elements are copied");
+}
+
+const POP_SCALARS: &str = r#"
+import { print } from "std/io"
+import { pop, push, length } from "std/array"
+import { range, for, map, while } from "std/iter"
+import { fromJson } from "std/json"
+
+type Ints = Int32[]
+
+val drain = (xs: Int32[]): String =>
+  var out = ""
+  while(() =>
+    val x = xs.pop()
+    if x == null then return false
+    out = "${out}${x} "
+    return true
+  )
+  return "${out}| ${xs.length()} ${xs.pop()}"
+
+var global: Int32[] = [1, 2, 3]
+
+print(drain([1, 2, 3]))
+print(drain([]))
+print(drain(range(0, 5).map(i => i * 2)))
+val floats = [1.5, 2.5]
+print("${floats.pop()} ${floats}")
+val bytes: UInt8[] = [200, 201]
+print("${bytes.pop()} ${bytes}")
+val longs: Int64[] = [10000000000]
+print("${longs.pop()} ${longs} ${longs.pop()}")
+val flags = [true, false]
+print("${flags.pop()} ${flags}")
+val decoded = Ints.fromJson([4, 5, 6])
+if decoded is Ints then print("${decoded.pop()} ${decoded}")
+print("${global.pop()} ${global}")
+val alias = global
+alias.pop()
+print("${global} ${alias}")
+global.push(9)
+print("${global.pop()} ${alias}")
+val one = [7]
+one.pop()
+one.push(8)
+print("${one}")
+"#;
+
+// A scalar list is popped in place; an empty one gives Null and aliases see the shorter list.
+#[test]
+fn test_pop_of_scalar_lists() {
+    assert_eq!(run(POP_SCALARS), vec![r#"3 2 1 | 0 null"#, r#"| 0 null"#, r#"8 6 4 2 0 | 0 null"#, r#"2.5 [1.5]"#, r#"201 [200]"#, r#"10000000000 [] null"#, r#"false [true]"#, r#"6 [4, 5]"#, r#"3 [1, 2]"#, r#"[1] [1]"#, r#"9 [1]"#, r#"[8]"#]);
+    let ir = build_ir(POP_SCALARS);
+    assert!(ir.contains("pop_store"), "no pop was inlined");
+}

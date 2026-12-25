@@ -898,6 +898,50 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(ok_b);
     }
 
+    /// Remove the last element of a list whose static element type is a number. Where the list holds
+    /// that type flat, is not empty and may be shortened, its length is all there is to change;
+    /// anything else goes to `remove`, which also raises the faults.
+    pub(crate) fn pop_scalar_slot(&mut self, arr: BasicValueEnum<'ctx>, tag: u8, remove: inkwell::values::FunctionValue<'ctx>, idx: inkwell::values::IntValue<'ctx>) {
+        // `LinArray` header offsets, held to the runtime's layout by its own assertions.
+        const ELEM_TAG: u64 = 4;
+        const FLAGS: u64 = 7;
+        const LEN: u64 = 8;
+        let (i8_ty, i64_ty) = (self.context.i8_type(), self.context.i64_type());
+        let arr_ptr = arr.into_pointer_value();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let header_bb = self.context.append_basic_block(llvm_fn, "pop_header");
+        let store_bb = self.context.append_basic_block(llvm_fn, "pop_store");
+        let slow_bb = self.context.append_basic_block(llvm_fn, "pop_slow");
+        let cont_bb = self.context.append_basic_block(llvm_fn, "pop_cont");
+
+        let no_arr = self.builder.build_is_null(arr_ptr, "pop_nullarr").unwrap();
+        self.builder.conditional_branch(no_arr, slow_bb, header_bb);
+
+        self.builder.position_at_end(header_bb);
+        let tag_ptr = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(ELEM_TAG, false)], "pop_tag_p") };
+        let held = self.builder.load(i8_ty, tag_ptr, "pop_tag").into_int_value();
+        let flat = self.builder.int_compare(IntPredicate::EQ, held, i8_ty.const_int(tag as u64, false), "pop_flat");
+        let flags_ptr = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(FLAGS, false)], "pop_flags_p") };
+        let flags = self.builder.load(i8_ty, flags_ptr, "pop_flags").into_int_value();
+        let open = self.builder.int_compare(IntPredicate::EQ, flags, i8_ty.const_zero(), "pop_open");
+        let len_ptr = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(LEN, false)], "pop_len_p") };
+        let len = self.builder.load(i64_ty, len_ptr, "pop_len").into_int_value();
+        let some = self.builder.int_compare(IntPredicate::NE, len, i64_ty.const_zero(), "pop_some");
+        let shape = self.builder.and(flat, open, "pop_shape");
+        let fast = self.builder.and(shape, some, "pop_fast");
+        self.builder.conditional_branch(fast, store_bb, slow_bb);
+
+        self.builder.position_at_end(store_bb);
+        let less = self.builder.int_sub(len, i64_ty.const_int(1, false), "pop_less");
+        self.builder.store(len_ptr, less);
+        self.builder.unconditional_branch(cont_bb);
+
+        self.builder.position_at_end(slow_bb);
+        self.builder.call(remove, &[arr.into(), idx.into()], "");
+        self.builder.unconditional_branch(cont_bb);
+        self.builder.position_at_end(cont_bb);
+    }
+
     /// `arr[i] = record` on a list of record pointers, `idx` already bounds-checked: the slot takes a
     /// reference and gives up the old record's. An immortal, shared or read-only list, and a null list or
     /// record, go to `lin_sealed_ptr_array_set`, which does the same and what those need besides.
