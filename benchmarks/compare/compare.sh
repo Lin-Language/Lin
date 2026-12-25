@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # compare.sh — cross-language benchmark comparison runner.
 #
-# Compiles/runs seventeen identical workloads (dijkstra, interp, parallel, recursion,
+# Compiles/runs eighteen identical workloads (dijkstra, interp, parallel, recursion,
 # pipeline, records, nbody, knucleotide, binarytrees, revcomp, closures, optres,
-# bytecode, analytics, csvparse, hashjoin, lists; async_io is excluded: latency-bound) across Lin, Rust,
+# bytecode, analytics, csvparse, hashjoin, lists, sudoku; async_io is excluded: latency-bound) across Lin, Rust,
 # Go, Java, C#, Nim, Python and Node.js, then prints a single table of min wall-clock ms
 # (lower = faster). Each implementation prints
 # exactly one stdout line "RESULT=<int>"; the runner uses that to verify every
@@ -50,7 +50,7 @@ trap 'rm -rf "$TMPDIR"' EXIT
 mkdir -p "$OUTDIR"
 
 # The fixed workload order (also the row order in the table). Filtered by $1.
-ALL_WORKLOADS=(dijkstra interp parallel recursion pipeline records nbody knucleotide binarytrees revcomp closures optres bytecode analytics csvparse hashjoin lists)
+ALL_WORKLOADS=(dijkstra interp parallel recursion pipeline records nbody knucleotide binarytrees revcomp closures optres bytecode analytics csvparse hashjoin lists sudoku)
 # The fixed language/column order, regardless of LANGS filtering — absent or
 # unselected columns render as "--".
 ALL_LANGS=(lin rs go java cs nim py js)

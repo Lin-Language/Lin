@@ -1,7 +1,7 @@
 # Lin cross-language comparison suite
 
 A self-contained suite that compares **Lin** against **Go, Rust, Java, C#, Nim, Python and
-Node.js** on eighteen identical workloads, and prints a single table of min
+Node.js** on nineteen identical workloads, and prints a single table of min
 wall-clock milliseconds (lower = faster).
 
 The first seven (`dijkstra`…`async_io`) are macro/realistic + concurrency
@@ -18,6 +18,8 @@ integer- plus string-keyed map read-modify-write. A JSON round-trip workload is 
 included because Rust has no JSON in its standard library and the suite uses no
 third-party packages. `lists` is the everyday list and iteration vocabulary over
 numbers, strings and records, including the in-place edits of a list.
+`sudoku` is plain backtracking, the only one with a short loop that is fully unrolled, many bounds checks on one
+list and recursion that undoes its writes.
 
 This is **indicative, not authoritative**. It measures whole-process wall-clock
 on one machine — it is *not* a definitive cross-language ranking. See
@@ -45,9 +47,9 @@ generated per-workload project in the temp directory and timed as the built apph
 (never `dotnet run`). Compilation is always outside the timed region. Python and Node
 run their scripts directly.
 
-## The eighteen workloads
+## The nineteen workloads
 
-`compare.sh` runs seventeen of them: `async_io` is latency-bound (see below) and is not in
+`compare.sh` runs eighteen of them: `async_io` is latency-bound (see below) and is not in
 `ALL_WORKLOADS`; run it directly if wanted.
 
 Every implementation prints **exactly one** stdout line `RESULT=<int>` (all
@@ -75,6 +77,7 @@ all languages and are the single source of truth:
 | `csvparse` | String processing: build a CSV with interpolation + `join`, `split` lines and fields, parse ints, `charCode` scan, build output strings | ROWS=20000, ROUNDS=300 | `79133736` |
 | `hashjoin` | Hash-map heavy: join an event stream against a customer table with an integer-keyed map and string-keyed read-modify-write totals | CUSTOMERS=60000, EVENTS=32000000 | `40288022443` |
 | `lists` | Everyday list and iteration operations over numbers, strings and records, on many short lists and on long ones; stacks, insertion and removal by index, sorted insertion, front removal | REPS=570, SHORTS=1000, NUMBERS=5000, WORDS=2000, ROUNDS=88, PARTICLES=50000, PRODUCTS=20000, SHORT_RECORDS=1000, EDIT_REPS=100, EDITS=4, SORTED=1000, QUEUE=3000 | `171279619` |
+| `sudoku` | Plain backtracking over a flat 81-cell grid: short loops that are fully unrolled, many bounds checks on one list, recursion with undo | REPS=270 over 3 puzzles | `6421` |
 
 Workload sizes are chosen so the Lin build runs roughly 1-2 s (on the reference
 development machine) and the fastest compiled language (Lin, Rust or Go) runs for at
@@ -229,6 +232,12 @@ Per-workload checksum definitions:
   inserted elsewhere, then one more removed; SORTED=1000 numbers are inserted one at a time at
   their place in a sorted list, found by binary search; and QUEUE=3000 numbers are taken off
   the front of a list one by one. → `171279619`.
+- **sudoku**: three puzzles, each parsed into a flat grid of 81 integers (0 empty) and solved
+  by plain backtracking, no bit masks or candidate sets: take the next empty cell, try the
+  digits 1 to 9 that are in none of its row, column and box (one loop of nine steps that stops
+  at the first conflict), recurse, and empty the cell again if that leads nowhere. REPS=270
+  repetitions. `RESULT` = `checksum = (checksum*31 + digest) mod 100003` over the solved grids,
+  where `digest` = the sum of `digit * (cell+1)`, mod 100003 → `6421`.
 
 ## How to run
 
