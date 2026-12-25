@@ -1250,9 +1250,9 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
         let payload = (*val).payload;
         let vk = (*map).value_kind;
         let khash = LinString::load_hash(key);
-        // A string value into a map already committed to strings is as cheap, bar one reference count, as a scalar.
-        let is_str = tag == crate::tagged::TAG_STR;
-        if vk == tag as u32 && khash != 0 && (is_scalar_tag(tag) || is_str) {
+        // A counted value in a fresh slot of a map committed to its tag is as cheap, bar one reference count, as a scalar.
+        let counted = !is_scalar_tag(tag);
+        if vk == tag as u32 && khash != 0 {
             debug_assert_eq!(slot_stride(vk), HOMO_STRIDE);
             let h2 = h2_of(khash);
             let ctrl = (*map).ctrl;
@@ -1264,7 +1264,7 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
                 if c == CTRL_EMPTY {
                     // A store into an immortal map immortalises the value (`store_into_immortal`): leave that to the slow path.
                     #[cfg(feature = "shared-rc")]
-                    if is_str && (*map).refcount >= crate::string::IMMORTAL_RC {
+                    if counted && (*map).refcount >= crate::string::IMMORTAL_RC {
                         break;
                     }
                     if !over_load((*map).len + 1, (*map).cap) && (*map).len < (*map).cap_order {
@@ -1276,8 +1276,8 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
                             crate::frozen::immortalize_stored(crate::tagged::TAG_STR, key as u64);
                         }
                         lin_string_inc_ref(key);
-                        if is_str {
-                            lin_string_inc_ref(payload as *mut LinString);
+                        if counted {
+                            crate::tagged::retain_tagged_payload_pub(&*val);
                         }
                         set_slot_key(slot, key as u64);
                         *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
@@ -1289,8 +1289,8 @@ pub(crate) unsafe fn map_store(map: *mut LinMap, key: *mut LinString, val: *cons
                 if c == h2 {
                     let slot = slot_at(base, idx, HOMO_STRIDE);
                     if string_key_eq(slot_key(slot) as *const LinString, key) {
-                        // Overwriting a string releases the old one: slow path.
-                        if is_str {
+                        // Overwriting a counted value releases the old one: slow path.
+                        if counted {
                             break;
                         }
                         *(slot.add(SLOT_VAL_OFF) as *mut u64) = payload;
@@ -2753,6 +2753,34 @@ mod tests {
         let ptr = str_key(s);
         let tv = TaggedVal { tag: TAG_STR, _pad: [0; 7], payload: ptr as u64 };
         (ptr, tv)
+    }
+
+    /// A list value into a map committed to lists: a fresh insert takes one reference, an overwrite
+    /// releases the replaced list, and releasing the map releases the rest.
+    #[test]
+    fn counted_values_insert_and_overwrite_balance_their_references() {
+        unsafe {
+            let m = lin_map_alloc(4, KEY_KIND_STRING);
+            let keys: Vec<*mut LinString> = (0..6).map(|i| str_key(&format!("k{i}"))).collect();
+            for &k in &keys {
+                hash_string_key(k);
+            }
+            let lists: Vec<_> = (0..6).map(|_| crate::array::lin_array_alloc(1)).collect();
+            let value = |i: usize| TaggedVal { tag: crate::tagged::TAG_ARRAY, _pad: [0; 7], payload: lists[i] as u64 };
+            for (i, &k) in keys.iter().enumerate() {
+                lin_map_set(m, k, &value(i));
+            }
+            assert_eq!((*m).len, 6);
+            assert!(lists.iter().all(|&a| (*a).refcount == 2));
+            lin_map_set(m, keys[2], &value(3));
+            assert_eq!((*lists[2]).refcount, 1);
+            assert_eq!((*lists[3]).refcount, 3);
+            lin_map_release(m);
+            assert!(lists.iter().all(|&a| (*a).refcount == 1));
+            for &a in &lists {
+                crate::array::lin_array_release(a);
+            }
+        }
     }
 
     /// A string value into a map committed to strings: a fresh insert retains the value once, an overwrite
