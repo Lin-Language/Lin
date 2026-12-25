@@ -72,6 +72,9 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     // first and returns before reaching the builder.slots lookup.
                     return;
                 }
+                if matches!(value, TypedExpr::Function { .. }) && super::splice::declare(*slot, value, builder, ctx) {
+                    return;
+                }
                 // CL.4 LSS: if this val is a non-global capturing Function literal, record its
                 // TypedExpr so `inlinable_local_fn` can unwrap a `LocalGet{slot}` back to the
                 // original lambda body when the value is later passed as a combinator callback.

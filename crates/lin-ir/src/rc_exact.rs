@@ -1885,10 +1885,11 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
             | Instruction::Retain { .. } => {}
             // A conversion to `Null` never looks inside its source (the value is the constant null).
             Instruction::Coerce { to_ty: Type::Null, .. } => {}
-            // A `Copy` / `Bind` only names the same pointer again (one class): it touches no memory, and a use of the
-            // new name is checked where it happens. (A dead copy can follow the class's end: `rc_insert` ends a class
-            // after its last real use.)
+            // A rename only names the same pointer again (one class): it touches no memory, and a use of the new name
+            // is checked where it happens. (A dead one can follow the class's end: `rc_insert` ends a class after its
+            // last real use.)
             Instruction::Copy { .. } | Instruction::Bind { .. } => {}
+            Instruction::Coerce { src, from_ty, to_ty, .. } if coerce_is_one_class(cx.func, *src, from_ty, to_ty) => {}
             other => {
                 let (uses, _) = instr_use_def(other);
                 for u in uses {
