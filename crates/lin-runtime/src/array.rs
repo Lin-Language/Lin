@@ -191,6 +191,21 @@ pub unsafe extern "C" fn lin_array_alloc(initial_cap: u64) -> *mut LinArray {
     ptr
 }
 
+/// A list of the `len` strings `next` gives, each with a ref for the list.
+///
+/// # Safety
+/// `next` returns live strings and does not unwind.
+#[inline(always)]
+pub(crate) unsafe fn string_list(len: usize, mut next: impl FnMut() -> *mut crate::string::LinString) -> *mut LinArray {
+    let arr = lin_array_alloc(len as u64);
+    for i in 0..len {
+        let payload = next() as u64;
+        (*arr).data.add(i).write(LinArrayElem { tag: crate::tagged::TAG_STR, _pad: [0; 7], payload });
+    }
+    (*arr).len = len as u64;
+    arr
+}
+
 /// A writable list of the contents of `src`, a constant literal held as static data: its lists are
 /// copied, and its strings, which are immortal, shared.
 #[no_mangle]
@@ -363,8 +378,14 @@ unsafe fn release_elements(arr: *mut LinArray, from: usize, count: usize) {
             let drop_elems: unsafe extern "C-unwind" fn(*const LinArrayElem, u64) = std::mem::transmute((*arr).elem_drop);
             drop_elems(slots, count as u64);
         } else {
+            // A list of strings, the common one, is released without the call and dispatch for each.
             for i in 0..count {
-                release_tagged_elem(slots.add(i));
+                let slot = slots.add(i);
+                if (*slot).tag == crate::tagged::TAG_STR {
+                    crate::string::release_string((*slot).payload as *mut crate::string::LinString);
+                } else {
+                    release_tagged_elem(slot);
+                }
             }
         }
     } else if (*arr).elem_tag == SEALED_ARRAY_TAG {

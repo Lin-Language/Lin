@@ -878,6 +878,12 @@ pub unsafe extern "C" fn lin_string_free(s: *mut LinString) {
 /// Decrement refcount and free if zero.
 #[no_mangle]
 pub unsafe extern "C" fn lin_string_release(s: *mut LinString) {
+    release_string(s)
+}
+
+/// [`lin_string_release`], inline for a loop over many strings.
+#[inline(always)]
+pub(crate) unsafe fn release_string(s: *mut LinString) {
     if s.is_null() {
         return;
     }
@@ -2513,12 +2519,30 @@ pub unsafe extern "C" fn lin_string_field(s: *const LinString, delimiter: *const
     lin_string_from_bytes(part.as_ptr(), part.len() as u32)
 }
 
+/// `split(st, "")`, whose length is known before the first part, so the list is filled where it is.
+#[inline(never)]
+unsafe fn split_chars(st: &str) -> *mut crate::array::LinArray {
+    if st.is_ascii() {
+        let chars = &ASCII_STR_CACHE.get_or_init(|| immortal_scope(build_ascii_str_cache)).0;
+        let mut bytes = st.bytes();
+        return crate::array::string_list(st.len(), || chars[(bytes.next().unwrap_unchecked() & 0x7f) as usize]);
+    }
+    let mut rest = st.char_indices();
+    crate::array::string_list(count_codepoints(st.as_bytes()), || {
+        let (i, c) = rest.next().unwrap_unchecked();
+        text_string(&st.as_bytes()[i..i + c.len_utf8()])
+    })
+}
+
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_split(s: *const LinString, delimiter: *const LinString) -> *mut crate::array::LinArray {
     use crate::array::{lin_array_alloc, lin_array_push};
     use crate::tagged::TAG_STR;
     let st = (*s).as_str();
     let delim = (*delimiter).as_str();
+    if delim.is_empty() {
+        return split_chars(st);
+    }
     let arr = lin_array_alloc(4);
     let push_part = |part: &str| {
         let part_str = text_string(part.as_bytes());
@@ -3074,6 +3098,28 @@ unsafe fn record_key_string(sealed: *const u8, named_desc: *const u8) -> String 
     object_key_string(pairs)
 }
 
+/// Copy `len` bytes, a piece of up to [`SHORT_STRING`] of them by two loads that overlap in the
+/// middle, so that a short piece costs no call. Nothing outside `src..src + len` is read.
+#[inline(always)]
+unsafe fn copy_piece(src: *const u8, dst: *mut u8, len: usize) {
+    if len > SHORT_STRING {
+        std::ptr::copy_nonoverlapping(src, dst, len);
+    } else if len >= 8 {
+        let (a, b) = (src.cast::<u64>().read_unaligned(), src.add(len - 8).cast::<u64>().read_unaligned());
+        dst.cast::<u64>().write_unaligned(a);
+        dst.add(len - 8).cast::<u64>().write_unaligned(b);
+    } else if len >= 4 {
+        let (a, b) = (src.cast::<u32>().read_unaligned(), src.add(len - 4).cast::<u32>().read_unaligned());
+        dst.cast::<u32>().write_unaligned(a);
+        dst.add(len - 4).cast::<u32>().write_unaligned(b);
+    } else if len > 0 {
+        let (a, b, c) = (*src, *src.add(len / 2), *src.add(len - 1));
+        *dst = a;
+        *dst.add(len / 2) = b;
+        *dst.add(len - 1) = c;
+    }
+}
+
 /// Join an array of strings with a separator in a single allocation.
 /// `arr` must be a LinArray* of LinString* elements (TAG_STR).
 #[no_mangle]
@@ -3099,11 +3145,11 @@ pub unsafe extern "C-unwind" fn lin_string_join_arr(arr: *const crate::array::Li
     let mut dst = (*result).data.as_mut_ptr();
     for i in 0..n {
         if i > 0 {
-            std::ptr::copy_nonoverlapping(sep.as_ptr(), dst, sep_len);
+            copy_piece(sep.as_ptr(), dst, sep_len);
             dst = dst.add(sep_len);
         }
         let s = part(i);
-        std::ptr::copy_nonoverlapping(s.as_ptr(), dst, s.len());
+        copy_piece(s.as_ptr(), dst, s.len());
         dst = dst.add(s.len());
     }
     result
@@ -4536,6 +4582,34 @@ mod unchanged_tests {
                 (*r).refcount = 1;
                 lin_string_release(r);
             }
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod copy_piece_tests {
+    use super::copy_piece;
+
+    // The source ends where an unreadable page begins, so a read past it stops the test.
+    #[test]
+    fn copies_every_length_without_reading_past_it() {
+        unsafe {
+            let page = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+            let map = libc::mmap(std::ptr::null_mut(), 2 * page, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0);
+            assert_ne!(map, libc::MAP_FAILED);
+            let end = map.cast::<u8>().add(page);
+            assert_eq!(libc::mprotect(end.cast(), page, libc::PROT_NONE), 0);
+            for len in 0..40usize {
+                let src = end.sub(len);
+                for i in 0..len {
+                    *src.add(i) = i as u8 + 1;
+                }
+                let mut dst = vec![0xEEu8; len + 8];
+                copy_piece(src, dst.as_mut_ptr(), len);
+                assert_eq!(&dst[..len], std::slice::from_raw_parts(src, len));
+                assert!(dst[len..].iter().all(|&b| b == 0xEE), "wrote past {len}");
+            }
+            libc::munmap(map, 2 * page);
         }
     }
 }

@@ -15532,3 +15532,73 @@ export val reads = (xs: Int32[]): Int32 => range(0, 2).reduce(0, (t, i) => t + x
     );
     assert_eq!(out, "1\n62\n[1, 2]\n1\n[60, 2, 3, 4, 9]\n");
 }
+
+// A comparator that asks only for the natural order of strings or integers is sorted by the runtime,
+// however it is written; the elements must come out as the comparator's own merge would give them.
+const NATURAL_SORT: &str = r#"import { print } from "std/io"
+import { sort } from "std/array"
+import { map, for } from "std/iter"
+import { toString, join } from "std/string"
+
+val byName = (a: String, b: String): Int32 =>
+  if a < b then return -1
+  if a > b then return 1
+  return 0
+
+val words = ["pear", "Zoo", "apple", "né", "ne", "", "apple", "z", "éa"]
+val show = (xs: String[]): String => xs.join(",")
+print(show(words.sort((a, b) => if a < b then -1 else if a > b then 1 else 0)))
+print(show(words.sort((a, b) => if a > b then 1 else -1)))
+print(show(words.sort((a, b) => if b <= a then 1 else 0)))
+print(show(words.sort((a, b) => if b < a then -1 else if a != b then 1 else 0)))
+print(show(words.sort((a, b) => if a >= b then -1 else 1)))
+print(show(words.sort(byName)))
+val inside = (xs: String[]): String[] =>
+  val backwards = (a: String, b: String): Int32 => if a < b then 1 else -1
+  return xs.sort(backwards)
+print(show(inside(words)))
+print(show(words))
+
+val small: Int8[] = [5, -128, 127, 0, 5, -1]
+val large: UInt64[] = [18446744073709551615, 0, 9223372036854775808, 1]
+val signed: Int64[] = [9223372036854775807, -9223372036854775808, 0]
+val text = (n: Int64): String => n.toString()
+print(small.sort((a, b) => if a < b then -1 else 1).map(toString).join(","))
+print(large.sort((a, b) => if a > b then -1 else if a < b then 1 else 0))
+print(signed.sort((a, b) => if a <= b then 0 else 1).map(text).join(","))
+
+val floats: Float64[] = [3.0, 0.0 / 0.0, 1.0, 2.0]
+print(floats.sort((a, b) => if a < b then -1 else if a > b then 1 else 0).map(toString).join(","))
+"#;
+
+#[test]
+fn test_natural_order_comparators_sort_as_written() {
+    let up = ",Zoo,apple,apple,ne,né,pear,z,éa";
+    let down = "éa,z,pear,né,ne,apple,apple,Zoo,";
+    let out = run(NATURAL_SORT);
+    assert_eq!(out[..3], [up, up, up]);
+    assert_eq!(out[3..5], [down, down]);
+    assert_eq!(out[5..8], [up, down, "pear,Zoo,apple,né,ne,,apple,z,éa"]);
+    assert_eq!(out[8..11], [
+        "-128,-1,0,5,5,127",
+        "[18446744073709551615, 9223372036854775808, 1, 0]",
+        "-9223372036854775808,0,9223372036854775807",
+    ]);
+}
+
+#[test]
+fn test_natural_order_sorts_use_the_runtime() {
+    let ir = build_ir(NATURAL_SORT);
+    assert!(ir.contains("lin_sort_natural_strings"));
+    assert!(ir.contains("lin_sort_natural_ints"));
+    let other = build_ir(
+        r#"import { print } from "std/io"
+import { sort } from "std/array"
+import { lengthBytes } from "std/string"
+print(["bb", "a"].sort((a, b) => if a.lengthBytes() < b.lengthBytes() then -1 else 1))
+print([2.0, 1.0].sort((a, b) => if a < b then -1 else 1))
+print(["b", "a"].sort((a, b) => if a < b then -1 else if a > b then 1 else if a == b then 1 else 0))
+"#,
+    );
+    assert!(!other.contains("lin_sort_natural_ints"));
+}

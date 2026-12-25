@@ -2211,6 +2211,9 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     // read an `Int32` key list and write `Int32`s into it or into the position list: no reference is taken
     "lin_sort_by_difference",
     "lin_order_by_difference",
+    // order the elements of a list where they are
+    "lin_sort_natural_ints",
+    "lin_sort_natural_strings",
     // `lin_immortalize` (frozen.rs) seals the value's refcount in place (and a closure's captured env): it takes
     // no reference, frees nothing and stores nothing. The sealed count makes every later retain / release of the
     // value a no-op, so the class's own accounting stays balanced whoever placed it.

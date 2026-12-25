@@ -4864,6 +4864,11 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     };
 
     let arr = lower_expr(&args[0], builder, ctx);
+    if let Some(descending) = super::natural_order::of_comparator(&args[1], &ctx.natural_orders) {
+        if let Some(sorted) = sort_natural(arr, &arr_ty, &elem_ty, result_type, descending, builder) {
+            return sorted;
+        }
+    }
     let (lam_params, lam_body) = match inlinable_capturing_lambda(&args[1], builder, ctx) {
         Some((params, body)) => (params.to_vec(), body.clone()),
         None => comparator_as_lambda(&args[1], builder, ctx),
@@ -4938,6 +4943,39 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.switch_to(sorted);
     }
     copy_records(snapshot, result_type, n, &elem_ty, result_type, builder, Some(order.0))
+}
+
+/// A sorted copy of a list of strings or integers in natural order, without calling the comparator:
+/// equal elements cannot be told apart, so any correct sort gives what the merge would have. `None`
+/// for other elements (floats, whose NaN is neither below nor above).
+fn sort_natural(arr: Temp, arr_ty: &Type, elem_ty: &Type, result_type: &Type, descending: bool, builder: &mut FuncBuilder) -> Option<Temp> {
+    let flat = FlatElemKind::from_type(elem_ty);
+    let symbol = match flat {
+        Some(FlatElemKind::F32 | FlatElemKind::F64) => return None,
+        Some(_) => "lin_sort_natural_ints",
+        None if *elem_ty == Type::Str => "lin_sort_natural_strings",
+        None => return None,
+    };
+    let n = emit_iterable_len(arr, arr_ty, builder);
+    let out = match flat {
+        Some(flat) => {
+            let tag = builder.const_temp(Const::Int(flat_array_tag(flat) as i64, Type::UInt8));
+            let start = builder.const_temp(Const::Int(0, Type::Int64));
+            let buf = builder.alloc_temp(result_type.clone());
+            builder.emit(Instruction::Call {
+                dst: buf,
+                callee: CallTarget::Named("lin_array_slice_as".to_string()),
+                args: vec![arr, start, n, tag],
+                ret_ty: result_type.clone(),
+            });
+            buf
+        }
+        None => copy_records(arr, arr_ty, n, elem_ty, result_type, builder, None),
+    };
+    let descending = builder.const_temp(Const::Int(descending as i64, Type::Int32));
+    let done = builder.alloc_temp(Type::Int32);
+    builder.emit(Instruction::Call { dst: done, callee: CallTarget::Named(symbol.to_string()), args: vec![out, descending], ret_ty: Type::Int32 });
+    Some(out)
 }
 
 /// The runtime's element tag for a flat list of `kind`.

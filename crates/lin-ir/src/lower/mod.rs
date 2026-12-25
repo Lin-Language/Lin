@@ -41,6 +41,7 @@ mod find_position;
 mod iter_source;
 pub(crate) mod inline_spec;
 mod from_entries;
+mod natural_order;
 mod block_search;
 mod joined_ranges;
 mod windows;
@@ -172,6 +173,9 @@ pub fn lower_entry_module_with_imports(
     }
     ctx.intrinsics = module.intrinsics.clone();
     ctx.next_slot = crate::monomorphize::max_slot(module) + 1;
+    for stmt in &module.statements {
+        natural_order::note(stmt, &mut ctx.natural_orders);
+    }
 
     // Allocate the main function id FIRST so it is FuncId(0): codegen names the
     // FuncId(0) function "main", and everything else `__lin_fn_<id>` or its own name.
@@ -867,6 +871,12 @@ pub fn lower_import_module_with_imports(
     }
     ctx.intrinsics = module.intrinsics.clone();
     ctx.next_slot = crate::monomorphize::max_slot(module) + 1;
+    for stmt in &module.statements {
+        let mocked = matches!(stmt, TypedStmt::Val { name: Some(name), .. } if replaced_exports.contains(name));
+        if !mocked {
+            natural_order::note(stmt, &mut ctx.natural_orders);
+        }
+    }
 
     // Pre-assign a FuncId + mangled symbol name to every top-level function so sibling
     // Direct calls (and the importer's Named calls) resolve to the same symbol.
@@ -1213,6 +1223,8 @@ pub(crate) struct LowerCtx {
     /// export is mocked by an owned `{sym}__val` wrapper rather than the exporter's module global,
     /// so importers read it owned through that wrapper.
     replaced_syms: std::collections::HashSet<String>,
+    /// Comparators bound to a `val` that sort in natural order, by slot: descending or not.
+    pub(crate) natural_orders: HashMap<usize, bool>,
     /// Imported-module `val` slots whose value is a scalar or string LITERAL. They have no global and
     /// no guard: the `__valref`/`__val` wrappers just return the literal, so LLVM inlines and folds
     /// it into every importer exactly like a local constant.
@@ -1436,6 +1448,7 @@ impl LowerCtx {
             runtime_flat_ret_slots: std::collections::HashSet::new(),
             import_val_slots: HashMap::new(),
             replaced_syms: std::collections::HashSet::new(),
+            natural_orders: HashMap::new(),
             literal_val_slots: std::collections::HashSet::new(),
             mutable_cell_slots: std::collections::HashSet::new(),
             branch_reassigned_var_slots: std::collections::HashSet::new(),

@@ -72,6 +72,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                     // first and returns before reaching the builder.slots lookup.
                     return;
                 }
+                super::natural_order::note(stmt, &mut ctx.natural_orders);
                 if matches!(value, TypedExpr::Function { .. }) && super::splice::declare(*slot, value, builder, ctx) {
                     return;
                 }
