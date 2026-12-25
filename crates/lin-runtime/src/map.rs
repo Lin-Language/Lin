@@ -1443,11 +1443,17 @@ unsafe fn value_in_slot(map: *const LinMap, idx: usize, out: *mut TaggedVal) -> 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if !map.is_null() && !crate::shape::map_shape(map).is_null() {
-        let converted = crate::shape::conform_entry(map, val);
-        map_store_int(map, key, converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal));
+        map_store_int_shaped(map, key, val);
         return;
     }
     map_store_int(map, key, val);
+}
+
+/// Out of line, to keep the frame a conversion needs out of every other store.
+#[inline(never)]
+unsafe fn map_store_int_shaped(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    let converted = crate::shape::conform_entry(map, val);
+    map_store_int(map, key, converted.as_ref().map_or(val, |value| &value.0 as *const TaggedVal));
 }
 
 /// [`lin_map_set_int`] without the element type check, as [`map_store`].
