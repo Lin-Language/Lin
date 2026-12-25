@@ -90,13 +90,18 @@ pub unsafe extern "C" fn lin_tty_raw_mode(on: i32) -> *mut u8 {
 }
 
 /// readKey: () => Int32 | Null. Non-blocking single-byte read from stdin.
-/// 0 bytes available → Null; 1 byte → boxed byte value; would-block → Null.
+/// Nothing readable or end of input → Null; 1 byte → boxed byte value.
 #[no_mangle]
 pub unsafe extern "C" fn lin_pair_tty_read_key() -> crate::pair::Nullable {
     crate::pair::Nullable::from_box(tty_read_key_boxed())
 }
 
 unsafe fn tty_read_key_boxed() -> *mut u8 {
+    // `read` blocks on a pipe, a socket or a cooked-mode terminal with nothing to deliver.
+    let mut stdin = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+    if libc::poll(&mut stdin, 1, 0) <= 0 {
+        return std::ptr::null_mut();
+    }
     let mut byte: u8 = 0;
     let n = libc::read(
         libc::STDIN_FILENO,
