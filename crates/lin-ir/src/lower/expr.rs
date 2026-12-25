@@ -3431,6 +3431,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     }
                 }
             }
+            let record_by_pointer = map_held_field_takes_record(obj_ty, key, &val_ty);
             // Borrow the container (a bare `LocalGet` of a concrete-RC array/object): a store
             // writes THROUGH the container without needing to own it, so skip the retain/release
             // the owning load would emit. The KEY and VALUE are lowered FIRST so the borrowed base
@@ -3588,6 +3589,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                     coerce_to_slot_type(val_temp, &val_ty, &dyn_ty, builder)
                 };
                 (boxed, dyn_ty)
+            } else {
+                (val_temp, val_ty)
+            };
+            // A record stored into a field of a map goes in as the record itself; a raw store would materialise a copy.
+            let (val_temp, val_ty) = if record_by_pointer {
+                let dyn_ty = Type::TypeVar(u32::MAX);
+                (coerce_to_slot_type(val_temp, &val_ty, &dyn_ty, builder), dyn_ty)
             } else {
                 (val_temp, val_ty)
             };
@@ -4155,6 +4163,22 @@ fn slot_type<'a>(container: &'a Type, key: &TypedExpr) -> Option<&'a Type> {
             }
         }
         _ => None,
+    }
+}
+
+/// True when `holder[key]` is a field of a record held as a map (in any member of a union) and that field can hold
+/// the record `val_ty` as it is. A record of another layout is not one: widening copies it.
+fn map_held_field_takes_record(holder: &Type, key: &TypedExpr, val_ty: &Type) -> bool {
+    let Some(fields) = Type::sealed_fields(val_ty) else { return false };
+    let takes = |slot: &Type| slot.is_any_val() || Type::sealed_fields(slot).is_some_and(|slot| Type::same_layout(fields, slot));
+    match holder {
+        Type::Union(members) => members.iter().any(|member| map_held_field_takes_record(member, key, val_ty)),
+        Type::Object { .. } => match slot_type(holder, key) {
+            Some(Type::Union(members)) => members.iter().any(takes),
+            Some(slot) => takes(slot),
+            None => false,
+        },
+        _ => false,
     }
 }
 
