@@ -342,7 +342,7 @@ Expand a shell-glob pattern (`**`/`*`/`?`/`[…]`) to the matching paths, sorted
 to folders, but not into a folder it is already below, so links which loop do not repeat files.
 - **`pattern`** — the glob pattern.
 - **Returns** a sorted String[] of matches (an empty array when nothing matches — not a fault), or
-  an Error only when the pattern is malformed.
+  an Error when the pattern is malformed or a match is not valid UTF-8.
 
 #### `tempFile`
 

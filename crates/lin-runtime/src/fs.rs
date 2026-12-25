@@ -382,6 +382,18 @@ fn name_in<'a>(folder: &Path, name: &'a OsStr) -> Result<&'a str, String> {
         .ok_or_else(|| format!("{}: the name {} is not valid UTF-8", folder.display(), name.to_string_lossy()))
 }
 
+/// Why `path`, which is not UTF-8, cannot be a `String`.
+fn unnameable_path(path: &Path) -> String {
+    let mut folder = PathBuf::new();
+    for part in path.components() {
+        if let Err(message) = name_in(&folder, part.as_os_str()) {
+            return message;
+        }
+        folder.push(part);
+    }
+    format!("{}: the path is not valid UTF-8", path.display())
+}
+
 /// The entries of `folder`, each with whether it is itself a folder, in the order the system gives
 /// them. The folder is closed on return.
 fn read_folder(folder: &Path) -> std::io::Result<Vec<(OsString, bool)>> {
@@ -845,8 +857,11 @@ pub unsafe extern "C-unwind" fn lin_fs_glob(pattern: *const u8) -> *mut u8 {
     };
     let arr = lin_array_alloc(8);
     for path in paths {
-        let name = path.to_string_lossy().to_string();
-        let s = make_string(&name);
+        let Some(name) = path.to_str() else {
+            crate::array::lin_array_release(arr);
+            return make_error_tagged(&unnameable_path(&path));
+        };
+        let s = make_string(name);
         let mut tv: TaggedVal = std::mem::zeroed();
         tv.tag = TAG_STR;
         tv.payload = s as u64;

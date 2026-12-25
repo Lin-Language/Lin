@@ -6325,3 +6325,32 @@ show("{root}/good")
     let bad = "stream did not contain valid UTF-8";
     assert_eq!(out, vec![bad, bad, "h\u{e9} \u{20ac}"]);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_glob_of_a_name_which_is_not_utf8_is_an_error() {
+    use std::os::unix::ffi::OsStrExt;
+    let (_dir, root) = fs_sandbox();
+    let bad = std::path::Path::new(std::ffi::OsStr::from_bytes(b"bad\xff"));
+    let t = std::path::PathBuf::from(format!("{root}/t"));
+    std::fs::create_dir_all(t.join("files")).unwrap();
+    std::fs::create_dir_all(t.join("folders").join(bad)).unwrap();
+    std::fs::write(t.join("files").join(bad), "").unwrap();
+    std::fs::write(t.join("files/ok.lin"), "").unwrap();
+    std::fs::write(t.join("folders").join(bad).join("x.lin"), "").unwrap();
+    let out = run(&format!(
+        r#"import {{ print }} from "std/io"
+import {{ glob }} from "std/fs"
+import {{ join }} from "std/string"
+val show = (found: String[] | Error) =>
+  if found is Error then print(found["message"]) else print(found.join(" "))
+show(glob("{root}/t/files/*"))
+show(glob("{root}/t/**/*.lin"))
+show(glob("{root}/t/folders/*/x.lin"))
+show(glob("{root}/t/files/*.lin"))
+"#
+    ));
+    let file = format!("{root}/t/files: the name bad\u{fffd} is not valid UTF-8");
+    let folder = format!("{root}/t/folders: the name bad\u{fffd} is not valid UTF-8");
+    assert_eq!(out, vec![file, folder.clone(), folder, format!("{root}/t/files/ok.lin")]);
+}
