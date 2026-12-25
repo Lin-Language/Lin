@@ -2523,3 +2523,62 @@ print("[${fromCodePoints([])}] ${fromCodePoints([104, 233, 128512, -1, 55296, 33
 "#);
     assert_eq!(out, ["000f107f80ff", "[]", "Lin\u{0}\u{7f}", "[] hé😀!"]);
 }
+
+/// A `trim`, `replace` or case change that leaves a string as it is gives the same string back. The
+/// result still behaves as its own: appending to it or to its source does not change the other, it
+/// stays when the source is overwritten, and it can be stored and sent to a thread.
+#[test]
+fn test_string_left_unchanged_by_a_transform_is_still_independent() {
+    let out = run_rc_strict(r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { trim, trimStart, trimEnd, replace, replaceAll, toUpper, toLower, join } from "std/string"
+import { async, await } from "std/async"
+
+val kept: String[] = []
+val byName: { String: String } = {}
+
+val step = (i: Int32): String =>
+  var source = "item ${i} of the list"
+  var trimmed = source.trim()
+  val swapped = source.replaceAll("#", "no")
+  val lower = source.toLower()
+  kept.push(source.trimStart())
+  byName["k${i % 3}"] = source.trimEnd()
+  trimmed = "${trimmed}, more"
+  source = "${source}!"
+  val again = source.replace("#", "no")
+  source = "${source.trim()}?"
+  var self = "row ${i}"
+  self = self.trim()
+  self = "${self.replaceAll("#", "")}."
+  self = "${self}${self.trim()}"
+  return "${source}|${trimmed}|${swapped}|${lower}|${again}|${self}"
+
+val lines = range(0, 200).map(i => step(i))
+print(lines[0])
+print(lines[199])
+print("${kept.length()} ${kept[0]} ${kept[199]}")
+print("${byName["k0"] ?? ""} ${byName["k1"] ?? ""}")
+
+var shared = "sent to a thread ${lines.length()}"
+val same = shared.trim()
+val p = async(() => "${same.replaceAll("#", "")} ${same.toLower()}")
+shared = "${shared}!"
+print(await(p))
+print("${shared}|${same}")
+print("[${"".trim()}${"abc".replaceAll("", "")}${"ABC".toUpper()}]")
+"##);
+    assert_eq!(
+        out,
+        [
+            "item 0 of the list!?|item 0 of the list, more|item 0 of the list|item 0 of the list|item 0 of the list!|row 0.row 0.",
+            "item 199 of the list!?|item 199 of the list, more|item 199 of the list|item 199 of the list|item 199 of the list!|row 199.row 199.",
+            "200 item 0 of the list item 199 of the list",
+            "item 198 of the list item 199 of the list",
+            "sent to a thread 200 sent to a thread 200",
+            "sent to a thread 200!|sent to a thread 200",
+            "[abcABC]",
+        ]
+    );
+}

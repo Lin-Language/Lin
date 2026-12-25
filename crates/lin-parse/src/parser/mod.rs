@@ -987,3 +987,35 @@ mod inline_if_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod optional_access_tests {
+    use super::*;
+    use lin_lex::Lexer;
+
+    fn messages(source: &str) -> Vec<String> {
+        let mut parser = Parser::new(Lexer::new(source, 0).tokenize());
+        parser.parse_module();
+        parser.diagnostics.into_iter().map(|d| d.message).collect()
+    }
+
+    /// One diagnostic each, and nothing further from the rest of the line.
+    #[test]
+    fn optional_chaining_is_reported_once() {
+        for (source, written) in [
+            ("val n = user?.name\n", "?."),
+            ("val n = user?.[\"name\"]\n", "?."),
+            ("val n = user?[\"name\"]\n", "?["),
+            ("val n = (a[\"x\"]?.length() ?? 0) + 1\n", "?."),
+            ("print(params[\"id\"]?.length())\n", "?."),
+        ] {
+            let found = messages(source);
+            assert_eq!(found, [format!("Lin has no `{written}`: bracket access is already null-safe")], "{source:?}");
+        }
+    }
+
+    #[test]
+    fn null_coalescing_is_not_optional_access() {
+        assert!(messages("val n = user[\"name\"] ?? [1][0]\n").is_empty());
+    }
+}

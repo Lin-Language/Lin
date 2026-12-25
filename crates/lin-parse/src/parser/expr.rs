@@ -526,6 +526,13 @@ impl Parser {
                     let full_span = callee_start.to(self.prev_span());
                     expr = Expr::Call { func: Box::new(expr), args, partial, span, full_span };
                 }
+                TokenKind::Ident(ref name)
+                    if name == "?"
+                        && !self.at_line_start()
+                        && (self.check_ahead(TokenKind::Dot, 1) || self.check_ahead(TokenKind::LBracket, 1)) =>
+                {
+                    self.reject_optional_access();
+                }
                 TokenKind::Dot => {
                     after_block = false;
                     let span = self.current_span();
@@ -564,6 +571,22 @@ impl Parser {
             }
         }
         expr
+    }
+
+    /// Report `?.` or `?[`, then skip to the access so that the rest of the expression parses.
+    fn reject_optional_access(&mut self) {
+        let dot = self.check_ahead(TokenKind::Dot, 1);
+        let written = if dot { "?." } else { "?[" };
+        let span = self.current_span().to(self.tokens[self.pos + 1].span);
+        self.diagnostics.push(
+            Diagnostic::error(span, format!("Lin has no `{written}`: bracket access is already null-safe")).with_help(
+                "write `value[\"name\"]`, which is `null` when `value` is; before calling a function on the result, give it a default, as in `(value[\"name\"] ?? \"\").length()`",
+            ),
+        );
+        self.advance(); // ?
+        if dot && self.check_ahead(TokenKind::LBracket, 1) {
+            self.advance(); // .
+        }
     }
 
     /// Parses a call argument list. Returns the args and whether the list ended

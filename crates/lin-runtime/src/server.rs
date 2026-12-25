@@ -1,37 +1,36 @@
 use crate::map::{lin_map_alloc, map_store, map_value_bytes, LinMap};
 use crate::tagged::{TaggedVal, TAG_STR, TAG_MAP, TAG_INT32, alloc_tagged};
-use crate::fs::{make_string, resolve_lin_str, make_error_tagged};
+use crate::fs::{borrow_lin_str, make_string, make_error_tagged};
 use crate::string::{LinString, lin_string_release};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 
+/// Whether `path` has as many `/`-separated segments as `pattern`, each equal to its own or standing
+/// for a `:param`.
+fn path_matches(pattern: &str, path: &str) -> bool {
+    let mut segments = path.split('/');
+    pattern.split('/').all(|pp| segments.next().is_some_and(|tp| pp.starts_with(':') || pp == tp))
+        && segments.next().is_none()
+}
+
 /// Match a URL path against a pattern with `:param` segments.
 /// Returns TaggedVal*(Object) with captured params on match, or null on mismatch.
 /// pattern and path may be bare LinString* or TaggedVal*(Str).
 #[no_mangle]
-pub unsafe extern "C" fn lin_server_path_match(
+pub unsafe extern "C-unwind" fn lin_server_path_match(
     pattern: *const u8,
     path: *const u8,
 ) -> *mut u8 {
-    let pat_str = match resolve_lin_str(pattern) {
-        Some(s) => s,
-        None => return std::ptr::null_mut(),
+    let (Some(pattern), Some(path)) = (borrow_lin_str(pattern), borrow_lin_str(path)) else {
+        return std::ptr::null_mut();
     };
-    let path_str = match resolve_lin_str(path) {
-        Some(s) => s,
-        None => return std::ptr::null_mut(),
-    };
-
-    let pat_parts: Vec<&str> = pat_str.split('/').collect();
-    let path_parts: Vec<&str> = path_str.split('/').collect();
-
-    if pat_parts.len() != path_parts.len() {
+    if !path_matches(pattern, path) {
         return std::ptr::null_mut();
     }
 
     let map = lin_map_alloc(4, 0);
-    for (pp, tp) in pat_parts.iter().zip(path_parts.iter()) {
+    for (pp, tp) in pattern.split('/').zip(path.split('/')) {
         if let Some(param_name) = pp.strip_prefix(':') {
             let key = make_string(param_name);
             let val_str = make_string(tp);
@@ -41,9 +40,6 @@ pub unsafe extern "C" fn lin_server_path_match(
             map_store(map, key, &tv);
             lin_string_release(key);
             lin_string_release(val_str);
-        } else if *pp != *tp {
-            crate::map::lin_map_release(map);
-            return std::ptr::null_mut();
         }
     }
 
@@ -496,5 +492,30 @@ mod tests {
         assert!(s.starts_with("HTTP/1.1 200 OK\r\n"));
         assert!(s.contains("Content-Length: 2\r\n"));
         assert!(s.ends_with("\r\nok"));
+    }
+}
+
+#[cfg(test)]
+mod path_match_tests {
+    use super::path_matches;
+
+    #[test]
+    fn segments_match_one_for_one() {
+        for (pattern, path, expected) in [
+            ("/", "/", true),
+            ("", "", true),
+            ("/a", "/a", true),
+            ("/a", "/a/", false),
+            ("/a/", "/a", false),
+            ("/:x", "/", true),
+            ("/:x", "//", false),
+            ("/a/:x/c", "/a//c", true),
+            ("/a/:x", "/a/b/c", false),
+            ("/a/b", "/a", false),
+            ("/*", "/a", false),
+            ("/a%20b", "/a b", false),
+        ] {
+            assert_eq!(path_matches(pattern, path), expected, "{pattern:?} {path:?}");
+        }
     }
 }
