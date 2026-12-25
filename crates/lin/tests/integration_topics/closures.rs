@@ -7138,3 +7138,37 @@ run()
         assert_eq!(out, expected);
     }
 }
+
+#[test]
+fn test_a_search_of_a_reversed_record_or_string_list_makes_no_copy() {
+    let source = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { find, some, every } from "std/iter"
+import { reverse, findIndex } from "std/array"
+
+type P = { "n": Int32 }
+
+val records = (ps: P[], n: Int32): Null =>
+  print(toString(ps.reverse().find(p => p["n"] == n)))
+  print(toString(ps.reverse().some(p => p["n"] == n)))
+  print(toString(ps.reverse().every(p => p["n"] != n)))
+  print(toString(ps.reverse().findIndex(p => p["n"] == n)))
+
+val strings = (ss: String[], want: String): Null =>
+  print(toString(ss.reverse().find(s => s == want)))
+  print(toString(ss.reverse().some(s => s == want)))
+  print(toString(ss.reverse().every(s => s != want)))
+
+records([{ "n": 1 }, { "n": 2 }, { "n": 3 }], 3)
+strings(["a", "b"], "a")
+"#;
+    let expected = vec!["{\"n\": 3}", "true", "false", "0", "a", "true", "false"];
+    assert_eq!(run(source), expected);
+    let ir = build_ir(source);
+    // The closure entry points of `reverse` itself only forward to it.
+    let copies: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.contains("call ptr @\"reverse$") && !l.contains("%tfwd") && !l.contains("%wfwd"))
+        .collect();
+    assert!(copies.is_empty(), "{copies:?}");
+}

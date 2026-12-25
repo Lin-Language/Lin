@@ -295,7 +295,9 @@ pub(crate) fn lower_call(
             return map;
         }
         mark_map_walk(func, args, builder, ctx);
-        mark_reversed_walk(func, args, builder, ctx);
+        if let Some(search) = mark_reversed_walk(func, args, builder, ctx) {
+            return lower_intrinsic_call(search, args, result_type, builder, ctx);
+        }
         if let Some(list) = lower_union_map_values(func, args, result_type, builder, ctx) {
             return list;
         }
