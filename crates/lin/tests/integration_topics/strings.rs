@@ -2588,7 +2588,8 @@ print("[${"".trim()}${"abc".replaceAll("", "")}${"ABC".toUpper()}]")
 #[test]
 fn test_interpolation_written_in_place_matches_to_string() {
     let out = run(r#"import { print } from "std/io"
-import { length, toString } from "std/string"
+import { toString, substring, lengthBytes } from "std/string"
+import { length } from "std/iter"
 
 val a: Int8 = -128
 val b: Int16 = -32768
@@ -2605,7 +2606,7 @@ print("${e} ${f} ${g} ${h}")
 print("${0}${9}${10}${99}${100}${-1}${true}${false}")
 print("${empty}${empty}".length().toString())
 val mixed = "${wide}-${1}-${wide}"
-print("${mixed} ${mixed.length()} ${mixed[1]} ${mixed[mixed.length() - 1]}")
+print("${mixed} ${mixed.length()} ${mixed.lengthBytes()} ${mixed.substring(1, 2)}")
 val half = 0.5
 print("${wide}${half}${true}${d}")
 
@@ -2625,7 +2626,7 @@ print("${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n},${n
             "255 65535 4294967295 18446744073709551615",
             "091099100-1truefalse",
             "0",
-            "né€😀-1-né€😀 11 é 😀",
+            "né€😀-1-né€😀 11 23 é",
             "né€😀0.5true-9223372036854775808",
             "first later first+",
             "7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7",
