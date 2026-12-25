@@ -590,29 +590,26 @@ pub unsafe extern "C" fn lin_fs_write_lines(path: *const u8, arr: *const u8) -> 
 
 /// Expand a shell-glob `pattern` to every matching path, sorted, as a TaggedVal*(Array of Str).
 /// No-match is an ordinary empty array (NOT an error); only a malformed pattern is an Error.
-/// I/O errors during iteration skip the offending entry, matching shell tolerance.
+/// A folder which cannot be read gives nothing, matching shell tolerance.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_fs_glob(pattern: *const u8) -> *mut u8 {
     let pat = match resolve_lin_str(pattern) {
         Some(s) => s,
         None => return make_error_tagged("invalid UTF-8 pattern"),
     };
-    let paths = match glob::glob(&pat) {
+    let paths = match crate::glob_walk::glob_paths(&pat) {
         Ok(p) => p,
         // A malformed pattern (e.g. an unterminated `[`-class) is the only Error outcome.
         Err(e) => return make_error_tagged(&e.to_string()),
     };
     let arr = lin_array_alloc(8);
-    for entry in paths {
-        // I/O errors mid-iteration skip the entry (shell tolerance); only collect matches.
-        if let Ok(path) = entry {
-            let name = path.to_string_lossy().to_string();
-            let s = make_string(&name);
-            let mut tv: TaggedVal = std::mem::zeroed();
-            tv.tag = TAG_STR;
-            tv.payload = s as u64;
-            crate::array::lin_array_push_tagged(arr, &tv as *const TaggedVal as *const u8);
-        }
+    for path in paths {
+        let name = path.to_string_lossy().to_string();
+        let s = make_string(&name);
+        let mut tv: TaggedVal = std::mem::zeroed();
+        tv.tag = TAG_STR;
+        tv.payload = s as u64;
+        crate::array::lin_array_push_tagged(arr, &tv as *const TaggedVal as *const u8);
     }
     alloc_tagged(TAG_ARRAY, arr as u64)
 }

@@ -337,7 +337,8 @@ Write an array of lines to `path` (each followed by a newline), truncating any e
 val glob = (pattern: String): String[] | Error
 ```
 
-Expand a shell-glob pattern (`**`/`*`/`?`/`[…]`) to the matching paths, sorted.
+Expand a shell-glob pattern (`**`/`*`/`?`/`[…]`) to the matching paths, sorted. `**` follows links
+to folders, but not into a folder it is already below, so links which loop do not repeat files.
 - **`pattern`** — the glob pattern.
 - **Returns** a sorted String[] of matches (an empty array when nothing matches — not a fault), or
   an Error only when the pattern is malformed.

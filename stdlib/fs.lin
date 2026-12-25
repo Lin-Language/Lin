@@ -221,7 +221,8 @@ export val writeFileBytes = (path: String, bytes: UInt8[]): Null | Error =>
 export val writeLines = (path: String, lines: String[]): Null | Error =>
   lin_fs_write_lines(path, lines)
 
-// Expand a shell-glob pattern (`**`/`*`/`?`/`[…]`) to the matching paths, sorted.
+// Expand a shell-glob pattern (`**`/`*`/`?`/`[…]`) to the matching paths, sorted. `**` follows links
+// to folders, but not into a folder it is already below, so links which loop do not repeat files.
 // @param pattern  the glob pattern.
 // @returns a sorted String[] of matches (an empty array when nothing matches — not a fault), or
 //   an Error only when the pattern is malformed.

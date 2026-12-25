@@ -6037,3 +6037,29 @@ if text is Error then print(text["message"]) else print("read")
     ));
     assert_eq!(out, vec!["file is larger than 4 GB, the most a String can hold"]);
 }
+
+#[cfg(unix)]
+#[test]
+fn test_glob_ends_on_links_which_loop() {
+    let (_dir, root) = fs_sandbox();
+    let d = format!("{root}/d");
+    std::fs::create_dir(&d).unwrap();
+    std::fs::write(format!("{d}/x.lin"), "").unwrap();
+    std::os::unix::fs::symlink(".", format!("{d}/l1")).unwrap();
+    std::os::unix::fs::symlink(".", format!("{d}/l2")).unwrap();
+    let out = run_with_timeout(
+        &format!(
+            r#"import {{ print }} from "std/io"
+import {{ glob }} from "std/fs"
+import {{ join }} from "std/string"
+val show = (found: String[] | Error) =>
+  if found is Error then print("error") else print(found.join(" "))
+show(glob("{d}/**/*.lin"))
+show(glob("{d}/l1/*.lin"))
+"#
+        ),
+        "glob_loop",
+        60,
+    );
+    assert_eq!(out.trim_end(), format!("{d}/x.lin\n{d}/l1/x.lin"));
+}

@@ -105,6 +105,7 @@ pub mod fault;
 pub mod ffi;
 pub mod frozen;
 pub mod fs;
+mod glob_walk;
 pub mod http;
 mod http_request;
 mod http_serve;
