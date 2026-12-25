@@ -14698,3 +14698,24 @@ print(show(h))
         assert_eq!(run_entry_cycle(tag, main, shape).trim(), want);
     }
 }
+
+/// A list or map a variant holds is the same one in every copy of the variant, so adding to it through
+/// a copy arrives and leaves the union a sum node.
+#[test]
+fn test_adding_to_a_list_or_map_held_by_a_variant_copy_arrives_in_a_packed_union() {
+    let source = r##"import { print } from "std/io"
+import { push } from "std/array"
+type L = { "type": "l", "n": Int32 }
+type R = { "type": "r", "u": "x" | "y", "kids": T[], "by": { String: T }, "next": T | Null }
+type T = L | R
+val h: T = { "type": "r", "u": "x", "kids": [], "by": {}, "next": null }
+if h is R then
+  val e: R[] = [h]
+  e[0]["kids"].push({ "type": "l", "n": 1 })
+  e[0]["by"]["k"] = { "type": "l", "n": 2 }
+print(h)
+"##;
+    let want = r#"{"type": "r", "u": "x", "kids": [{"type": "l", "n": 1}], "by": {"k": {"type": "l", "n": 2}}, "next": null}"#;
+    assert_eq!(run(source), [want]);
+    assert!(!reads_fields_by_name(source));
+}
