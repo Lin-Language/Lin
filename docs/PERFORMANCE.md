@@ -449,6 +449,7 @@ dominate the function's exits (a loop or branch body) is never freed by its crea
 | Technique | Where | Introduced | Effect |
 |---|---|---|---|
 | **mimalloc** is the default allocator; ≤ 8-byte-aligned layouts call `mi_malloc`/`mi_zalloc` directly | `lin-runtime` | `8baa04ca`, #361 | RAPTOR LOAD −42% |
+| **Huge pages only above 16 MB**: mimalloc asks for transparent huge pages over its whole arena, so a small heap was rounded up to 2 MB pages. The runtime hands it a 256 MB first arena flagged only above its first 16 MB | `lin-runtime` | | Peak memory: print one line 6.6 to 2.8 MB, generics 20.5 to 11 MB, numeric 12.3 to 3.5 MB; start-up of a program that allocates 8 to 15% faster. tokens, template, hashjoin and CSA measured 2 to 4% slower. A 1 GB first arena cost 8 allocating threads 50% more CPU |
 | **LLVM-visible raw allocator.** Records and sum nodes are allocated by `lin_obj_alloc` (an LLVM allocation family) with the header written inline, so LLVM forwards the count store and deletes dead constructions | codegen, runtime `sealed.rs` | #734 | binarytrees −17.5% Ir |
 | **No zeroing.** Construction writes every byte itself; map slot tables and slice storage are not zeroed; runtime-built blocks use `alloc_zeroed` | codegen, runtime | #734, `2da467fb`, `73dcc5ca`, #364 | |
 | **Closure and environment in one block** | codegen `call.rs` | `fd9a96c9` | |

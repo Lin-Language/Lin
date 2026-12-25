@@ -13,6 +13,46 @@ static GLOBAL: FastMiMalloc = FastMiMalloc;
 #[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
 struct FastMiMalloc;
 
+/// mimalloc asks for huge pages over its whole arena, which rounds a small heap up to 2 MB pages.
+/// This hands it a first arena that asks for them only above `SMALL_HEAP`. It must run before the
+/// first allocation; if the mapping fails, mimalloc reserves its own as usual.
+#[cfg(all(target_os = "linux", feature = "mimalloc-allocator", not(feature = "leak-count")))]
+pub(crate) fn reserve_small_heap() {
+    const HUGE_PAGE: usize = 2 << 20;
+    const SMALL_HEAP: usize = 16 << 20;
+    // With 1 GiB, mimalloc's own size, eight allocating threads took half as much CPU again.
+    const ARENA: usize = 256 << 20;
+    extern "C" {
+        fn mi_manage_os_memory_ex(
+            start: *mut libc::c_void,
+            size: usize,
+            is_committed: bool,
+            is_pinned: bool,
+            is_zero: bool,
+            numa_node: libc::c_int,
+            exclusive: bool,
+            arena_id: *mut *mut libc::c_void,
+        ) -> bool;
+    }
+    unsafe {
+        let mapped = libc::mmap(
+            std::ptr::null_mut(),
+            ARENA + HUGE_PAGE,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE,
+            -1,
+            0,
+        );
+        if mapped == libc::MAP_FAILED {
+            return;
+        }
+        let mapped = mapped.cast::<u8>();
+        let start = mapped.add(mapped.align_offset(HUGE_PAGE));
+        libc::madvise(start.add(SMALL_HEAP).cast(), ARENA - SMALL_HEAP, libc::MADV_HUGEPAGE);
+        mi_manage_os_memory_ex(start.cast(), ARENA, true, false, true, -1, false, std::ptr::null_mut());
+    }
+}
+
 #[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
 unsafe impl std::alloc::GlobalAlloc for FastMiMalloc {
     #[inline]

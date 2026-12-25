@@ -87,6 +87,8 @@ static ARGV: AtomicPtr<*const c_char> = AtomicPtr::new(std::ptr::null_mut());
 /// glibc alone, from `.init_array`, so it sees none in a static musl program.
 #[no_mangle]
 pub unsafe extern "C" fn lin_args_init(argc: i32, argv: *const *const c_char) {
+    #[cfg(all(target_os = "linux", feature = "mimalloc-allocator", not(feature = "leak-count")))]
+    crate::reserve_small_heap();
     ARGC.store(argc, Ordering::Relaxed);
     ARGV.store(argv.cast_mut(), Ordering::Release);
 }

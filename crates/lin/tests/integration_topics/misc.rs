@@ -4206,3 +4206,39 @@ fn test_a_missing_foreign_symbol_is_reported_as_the_system_linker_reports_it() {
     assert_eq!(report("auto"), system);
     let _ = fs::remove_dir_all(dir);
 }
+
+/// The runtime's first arena asks for huge pages only above its first 16 MB, which the kernel shows
+/// as two adjacent mappings, the second flagged `hg`.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_a_small_heap_is_not_given_huge_pages() {
+    // The ASan runtime has its own allocator.
+    if std::env::var_os("LIN_SANITIZE").is_some() || !std::path::Path::new("/sys/kernel/mm/transparent_hugepage").exists() {
+        return;
+    }
+    let dir = scratch("small_heap_pages");
+    fs::create_dir_all(&dir).unwrap();
+    let src = dir.join("maps.lin");
+    let program = "import { print } from \"std/io\"\nimport { readFile } from \"std/fs\"\nprint(\"${readFile(\"/proc/self/smaps\")}\")\n";
+    fs::write(&src, program).unwrap();
+    let bin = dir.join("maps");
+    let built = lin_cmd().args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let smaps = String::from_utf8(Command::new(&bin).output().unwrap().stdout).unwrap();
+
+    // (start, end, asks for huge pages)
+    let mut mappings: Vec<(u64, u64, bool)> = Vec::new();
+    for line in smaps.lines() {
+        if let Some(flags) = line.strip_prefix("VmFlags:") {
+            mappings.last_mut().unwrap().2 = flags.split_whitespace().any(|f| f == "hg");
+        } else if let Some((start, end)) = line.split_whitespace().next().and_then(|range| range.split_once('-')) {
+            mappings.push((u64::from_str_radix(start, 16).unwrap(), u64::from_str_radix(end, 16).unwrap(), false));
+        }
+    }
+    const MB: u64 = 1 << 20;
+    let above = mappings.iter().position(|m| m.2 && m.1 - m.0 == 256 * MB - 16 * MB);
+    let above = above.unwrap_or_else(|| panic!("no arena flagged for huge pages above 16 MB:\n{smaps}"));
+    let below = mappings[above - 1];
+    assert!(!below.2 && below.1 == mappings[above].0 && below.1 - below.0 >= 16 * MB, "{smaps}");
+    let _ = fs::remove_dir_all(dir);
+}
