@@ -1570,6 +1570,22 @@ pub(crate) fn coerce_if_branch(raw: Temp, value_ty: &Type, result_type: &Type, b
         builder.emit(Instruction::Coerce { dst, src: raw, from_ty: value_ty.clone(), to_ty: result_type.clone() });
         dst
     };
+    // `Null` cannot reach a number or a flag, so such a branch is never taken; the phi still needs a
+    // value of its own representation from it.
+    if matches!(value_ty, Type::Null | Type::Never) {
+        if result_type.is_integer() {
+            return builder.const_temp(Const::Int(0, result_type.clone()));
+        }
+        if result_type.is_float() {
+            return builder.const_temp(Const::Float(0.0, result_type.clone()));
+        }
+        if matches!(result_type, Type::Bool) {
+            return builder.const_temp(Const::Bool(false));
+        }
+        if !is_union_ty(result_type) && is_rc_type(result_type) {
+            return builder.const_temp(Const::Null);
+        }
+    }
     // A union/AnyVal value into a CONCRETE rc merge: unbox it.
     if is_union_ty(value_ty) && !is_union_ty(result_type) && is_rc_type(result_type) {
         return explicit(builder);

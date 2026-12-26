@@ -3047,3 +3047,366 @@ val f = (): A =>
         assert!(!ok && output.contains("got { \"id\": Int32 }"), "{output}");
     }
 }
+
+// A branch that only `Null` takes is never run, and gave the merge a null pointer whatever it carried.
+#[test]
+fn test_a_branch_only_null_takes_joins_a_value_of_every_representation() {
+    let src = r##"import { print } from "std/io"
+type R = { "a": Int32 }
+val l2: (Float64 | String)[] = [0.5]
+val choose = <T>(c: Boolean, a: T, b: T): T => if c then a else b
+val nothing: Null = null
+val x0: Int8 = -5
+val a0: Int8 = null ?? x0
+print(a0)
+val b0: Int8 = nothing ?? x0
+print(b0)
+val f0 = (n: Null) => n ?? x0
+print(f0(null))
+val v0: AnyVal = choose(true, (null ?? x0), l2[0])
+print(v0)
+val g0 = (n: Null): Int8 =>
+  val r: Int8 = match n
+    is Null => x0
+    else => x0
+  return r
+print(g0(null))
+val h0 = (n: Null, c: Boolean): Int8 => if c then (null ?? x0) else x0
+print([h0(null, true), h0(null, false)])
+val x1: Int16 = -300
+val a1: Int16 = null ?? x1
+print(a1)
+val b1: Int16 = nothing ?? x1
+print(b1)
+val f1 = (n: Null) => n ?? x1
+print(f1(null))
+val v1: AnyVal = choose(true, (null ?? x1), l2[0])
+print(v1)
+val g1 = (n: Null): Int16 =>
+  val r: Int16 = match n
+    is Null => x1
+    else => x1
+  return r
+print(g1(null))
+val h1 = (n: Null, c: Boolean): Int16 => if c then (null ?? x1) else x1
+print([h1(null, true), h1(null, false)])
+val x2: Int32 = 7
+val a2: Int32 = null ?? x2
+print(a2)
+val b2: Int32 = nothing ?? x2
+print(b2)
+val f2 = (n: Null) => n ?? x2
+print(f2(null))
+val v2: AnyVal = choose(true, (null ?? x2), l2[0])
+print(v2)
+val g2 = (n: Null): Int32 =>
+  val r: Int32 = match n
+    is Null => x2
+    else => x2
+  return r
+print(g2(null))
+val h2 = (n: Null, c: Boolean): Int32 => if c then (null ?? x2) else x2
+print([h2(null, true), h2(null, false)])
+val x3: Int64 = 9000000000
+val a3: Int64 = null ?? x3
+print(a3)
+val b3: Int64 = nothing ?? x3
+print(b3)
+val f3 = (n: Null) => n ?? x3
+print(f3(null))
+val v3: AnyVal = choose(true, (null ?? x3), l2[0])
+print(v3)
+val g3 = (n: Null): Int64 =>
+  val r: Int64 = match n
+    is Null => x3
+    else => x3
+  return r
+print(g3(null))
+val h3 = (n: Null, c: Boolean): Int64 => if c then (null ?? x3) else x3
+print([h3(null, true), h3(null, false)])
+val x4: UInt8 = 200
+val a4: UInt8 = null ?? x4
+print(a4)
+val b4: UInt8 = nothing ?? x4
+print(b4)
+val f4 = (n: Null) => n ?? x4
+print(f4(null))
+val v4: AnyVal = choose(true, (null ?? x4), l2[0])
+print(v4)
+val g4 = (n: Null): UInt8 =>
+  val r: UInt8 = match n
+    is Null => x4
+    else => x4
+  return r
+print(g4(null))
+val h4 = (n: Null, c: Boolean): UInt8 => if c then (null ?? x4) else x4
+print([h4(null, true), h4(null, false)])
+val x5: UInt16 = 60000
+val a5: UInt16 = null ?? x5
+print(a5)
+val b5: UInt16 = nothing ?? x5
+print(b5)
+val f5 = (n: Null) => n ?? x5
+print(f5(null))
+val v5: AnyVal = choose(true, (null ?? x5), l2[0])
+print(v5)
+val g5 = (n: Null): UInt16 =>
+  val r: UInt16 = match n
+    is Null => x5
+    else => x5
+  return r
+print(g5(null))
+val h5 = (n: Null, c: Boolean): UInt16 => if c then (null ?? x5) else x5
+print([h5(null, true), h5(null, false)])
+val x6: UInt32 = 4000000000
+val a6: UInt32 = null ?? x6
+print(a6)
+val b6: UInt32 = nothing ?? x6
+print(b6)
+val f6 = (n: Null) => n ?? x6
+print(f6(null))
+val v6: AnyVal = choose(true, (null ?? x6), l2[0])
+print(v6)
+val g6 = (n: Null): UInt32 =>
+  val r: UInt32 = match n
+    is Null => x6
+    else => x6
+  return r
+print(g6(null))
+val h6 = (n: Null, c: Boolean): UInt32 => if c then (null ?? x6) else x6
+print([h6(null, true), h6(null, false)])
+val x7: UInt64 = 18446744073709551615
+val a7: UInt64 = null ?? x7
+print(a7)
+val b7: UInt64 = nothing ?? x7
+print(b7)
+val f7 = (n: Null) => n ?? x7
+print(f7(null))
+val v7: AnyVal = choose(true, (null ?? x7), l2[0])
+print(v7)
+val g7 = (n: Null): UInt64 =>
+  val r: UInt64 = match n
+    is Null => x7
+    else => x7
+  return r
+print(g7(null))
+val h7 = (n: Null, c: Boolean): UInt64 => if c then (null ?? x7) else x7
+print([h7(null, true), h7(null, false)])
+val x8: Float32 = 0.5
+val a8: Float32 = null ?? x8
+print(a8)
+val b8: Float32 = nothing ?? x8
+print(b8)
+val f8 = (n: Null) => n ?? x8
+print(f8(null))
+val v8: AnyVal = choose(true, (null ?? x8), l2[0])
+print(v8)
+val g8 = (n: Null): Float32 =>
+  val r: Float32 = match n
+    is Null => x8
+    else => x8
+  return r
+print(g8(null))
+val h8 = (n: Null, c: Boolean): Float32 => if c then (null ?? x8) else x8
+print([h8(null, true), h8(null, false)])
+val x9: Float64 = 2.5
+val a9: Float64 = null ?? x9
+print(a9)
+val b9: Float64 = nothing ?? x9
+print(b9)
+val f9 = (n: Null) => n ?? x9
+print(f9(null))
+val v9: AnyVal = choose(true, (null ?? x9), l2[0])
+print(v9)
+val g9 = (n: Null): Float64 =>
+  val r: Float64 = match n
+    is Null => x9
+    else => x9
+  return r
+print(g9(null))
+val h9 = (n: Null, c: Boolean): Float64 => if c then (null ?? x9) else x9
+print([h9(null, true), h9(null, false)])
+val x10: Boolean = true
+val a10: Boolean = null ?? x10
+print(a10)
+val b10: Boolean = nothing ?? x10
+print(b10)
+val f10 = (n: Null) => n ?? x10
+print(f10(null))
+val v10: AnyVal = choose(true, (null ?? x10), x10)
+print(v10)
+val g10 = (n: Null): Boolean =>
+  val r: Boolean = match n
+    is Null => x10
+    else => x10
+  return r
+print(g10(null))
+val h10 = (n: Null, c: Boolean): Boolean => if c then (null ?? x10) else x10
+print([h10(null, true), h10(null, false)])
+val x11: String = "s"
+val a11: String = null ?? x11
+print(a11)
+val b11: String = nothing ?? x11
+print(b11)
+val f11 = (n: Null) => n ?? x11
+print(f11(null))
+val v11: AnyVal = choose(true, (null ?? x11), x11)
+print(v11)
+val g11 = (n: Null): String =>
+  val r: String = match n
+    is Null => x11
+    else => x11
+  return r
+print(g11(null))
+val h11 = (n: Null, c: Boolean): String => if c then (null ?? x11) else x11
+print([h11(null, true), h11(null, false)])
+val x12: R = { "a": 1 }
+val a12: R = null ?? x12
+print(a12)
+val b12: R = nothing ?? x12
+print(b12)
+val f12 = (n: Null) => n ?? x12
+print(f12(null))
+val v12: AnyVal = choose(true, (null ?? x12), x12)
+print(v12)
+val g12 = (n: Null): R =>
+  val r: R = match n
+    is Null => x12
+    else => x12
+  return r
+print(g12(null))
+val h12 = (n: Null, c: Boolean): R => if c then (null ?? x12) else x12
+print([h12(null, true), h12(null, false)])
+val x13: Int32[] = [1, 2]
+val a13: Int32[] = null ?? x13
+print(a13)
+val b13: Int32[] = nothing ?? x13
+print(b13)
+val f13 = (n: Null) => n ?? x13
+print(f13(null))
+val v13: AnyVal = choose(true, (null ?? x13), x13)
+print(v13)
+val g13 = (n: Null): Int32[] =>
+  val r: Int32[] = match n
+    is Null => x13
+    else => x13
+  return r
+print(g13(null))
+val h13 = (n: Null, c: Boolean): Int32[] => if c then (null ?? x13) else x13
+print([h13(null, true), h13(null, false)])
+val x14: UInt32[] = [4000000000]
+val a14: UInt32[] = null ?? x14
+print(a14)
+val b14: UInt32[] = nothing ?? x14
+print(b14)
+val f14 = (n: Null) => n ?? x14
+print(f14(null))
+val v14: AnyVal = choose(true, (null ?? x14), x14)
+print(v14)
+val g14 = (n: Null): UInt32[] =>
+  val r: UInt32[] = match n
+    is Null => x14
+    else => x14
+  return r
+print(g14(null))
+val h14 = (n: Null, c: Boolean): UInt32[] => if c then (null ?? x14) else x14
+print([h14(null, true), h14(null, false)])
+"##;
+    let want = vec![
+        r#"-5"#,
+        r#"-5"#,
+        r#"-5"#,
+        r#"-5"#,
+        r#"-5"#,
+        r#"[-5, -5]"#,
+        r#"-300"#,
+        r#"-300"#,
+        r#"-300"#,
+        r#"-300"#,
+        r#"-300"#,
+        r#"[-300, -300]"#,
+        r#"7"#,
+        r#"7"#,
+        r#"7"#,
+        r#"7"#,
+        r#"7"#,
+        r#"[7, 7]"#,
+        r#"9000000000"#,
+        r#"9000000000"#,
+        r#"9000000000"#,
+        r#"9000000000"#,
+        r#"9000000000"#,
+        r#"[9000000000, 9000000000]"#,
+        r#"200"#,
+        r#"200"#,
+        r#"200"#,
+        r#"200"#,
+        r#"200"#,
+        r#"[200, 200]"#,
+        r#"60000"#,
+        r#"60000"#,
+        r#"60000"#,
+        r#"60000"#,
+        r#"60000"#,
+        r#"[60000, 60000]"#,
+        r#"4000000000"#,
+        r#"4000000000"#,
+        r#"4000000000"#,
+        r#"4000000000"#,
+        r#"4000000000"#,
+        r#"[4000000000, 4000000000]"#,
+        r#"18446744073709551615"#,
+        r#"18446744073709551615"#,
+        r#"18446744073709551615"#,
+        r#"18446744073709551615"#,
+        r#"18446744073709551615"#,
+        r#"[18446744073709551615, 18446744073709551615]"#,
+        r#"0.5"#,
+        r#"0.5"#,
+        r#"0.5"#,
+        r#"0.5"#,
+        r#"0.5"#,
+        r#"[0.5, 0.5]"#,
+        r#"2.5"#,
+        r#"2.5"#,
+        r#"2.5"#,
+        r#"2.5"#,
+        r#"2.5"#,
+        r#"[2.5, 2.5]"#,
+        r#"true"#,
+        r#"true"#,
+        r#"true"#,
+        r#"true"#,
+        r#"true"#,
+        r#"[true, true]"#,
+        r#"s"#,
+        r#"s"#,
+        r#"s"#,
+        r#"s"#,
+        r#"s"#,
+        r#"["s", "s"]"#,
+        r#"{"a": 1}"#,
+        r#"{"a": 1}"#,
+        r#"{"a": 1}"#,
+        r#"{"a": 1}"#,
+        r#"{"a": 1}"#,
+        r#"[{"a": 1}, {"a": 1}]"#,
+        r#"[1, 2]"#,
+        r#"[1, 2]"#,
+        r#"[1, 2]"#,
+        r#"[1, 2]"#,
+        r#"[1, 2]"#,
+        r#"[[1, 2], [1, 2]]"#,
+        r#"[4000000000]"#,
+        r#"[4000000000]"#,
+        r#"[4000000000]"#,
+        r#"[4000000000]"#,
+        r#"[4000000000]"#,
+        r#"[[4000000000], [4000000000]]"#,
+    ];
+    assert_eq!(run(src), want);
+    assert_eq!(run_env(src, &[("LIN_NO_OPT", "1")]), want);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, want);
+    }
+}
