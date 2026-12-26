@@ -9,7 +9,7 @@ use lin_common::Span;
 
 use super::expr::{expr_mentions, lower_expr};
 use super::{FuncBuilder, LowerCtx};
-use crate::ir::{CallTarget, Instruction, Intrinsic, Temp};
+use crate::ir::{CallTarget, FlatElemKind, Instruction, Intrinsic, Temp};
 
 /// `list[first]` and `list[second]` exchanged by the first `len` statements.
 pub(super) struct Swap<'a> {
@@ -20,11 +20,15 @@ pub(super) struct Swap<'a> {
 }
 
 /// Matches `val t = a[i]; a[i] = a[j]; a[j] = t`, and `val t = a[i]; val u = a[j]; a[i] = u; a[j] = t`,
-/// where `a` is a list, `i` and `j` are names, literals or arithmetic on them, and neither `t` nor `u`
-/// is used afterwards.
+/// where `a` is a list of anything but numbers, `t` and `u` are `val` or `var`, `i` and `j` are names,
+/// literals or arithmetic on them, and neither temporary is used afterwards.
 pub(super) fn swap_at<'a>(stmts: &'a [TypedStmt], block_expr: Option<&TypedExpr>, ctx: &LowerCtx) -> Option<Swap<'a>> {
     let (held, list, i, first_span) = element_binding(stmts.first()?, ctx)?;
     let TypedExpr::LocalGet { slot: a, ty: Type::Array(element), .. } = list else { return None };
+    // Numbers are read and written in place, which the call would only get in the way of.
+    if FlatElemKind::from_type(element).is_some() {
+        return None;
+    }
     let second_held = stmts.get(1).and_then(|s| element_binding(s, ctx));
     let len = if second_held.is_some() { 4 } else { 3 };
     let (first_set, second_set) = (element_store(stmts.get(len - 2)?, *a)?, element_store(stmts.get(len - 1)?, *a)?);
@@ -68,8 +72,9 @@ pub(super) fn swap_at<'a>(stmts: &'a [TypedStmt], block_expr: Option<&TypedExpr>
     Some(Swap { len, list, first: (i, first_span), second: (j, second_span) })
 }
 
-/// A block whose last statements a function body keeps in a block of their own, ahead of its `Null`,
-/// read as one block when a swap runs across the two.
+/// A block whose swap does not lie within its statements, rewritten so that it does: the last write
+/// is the block's value, or a function body keeps its last statements in a block of their own, ahead
+/// of its `Null`.
 pub(super) fn joined_for_swap(
     stmts: &[TypedStmt],
     expr: &TypedExpr,
@@ -77,6 +82,14 @@ pub(super) fn joined_for_swap(
     span: Span,
     ctx: &LowerCtx,
 ) -> Option<TypedExpr> {
+    if let TypedExpr::IndexSet { object, key, value, .. } = expr {
+        let joined: Vec<TypedStmt> = stmts.iter().cloned().chain([TypedStmt::Expr(expr.clone())]).collect();
+        let ends_in_swap = (joined.len().saturating_sub(4)..joined.len())
+            .any(|i| swap_at(&joined[i..], None, ctx).is_some_and(|s| i + s.len == joined.len()));
+        // The value written is the element now in that slot.
+        let written = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: value.ty(), span };
+        return ends_in_swap.then(|| TypedExpr::Block { stmts: joined, expr: Box::new(written), ty: ty.clone(), span });
+    }
     let TypedExpr::Block { stmts: tail, expr: last, ty: Type::Null, .. } = expr else { return None };
     if !matches!(last.as_ref(), TypedExpr::NullLit(_)) || tail.len() > 3 {
         return None;
@@ -118,7 +131,9 @@ fn emit_intrinsic(builder: &mut FuncBuilder, intrinsic: Intrinsic, args: Vec<Tem
 
 /// `val slot = list[key]`, at the element's own type, where nothing outside the block sees `slot`.
 fn element_binding<'a>(stmt: &'a TypedStmt, ctx: &LowerCtx) -> Option<(usize, &'a TypedExpr, &'a TypedExpr, Span)> {
-    let TypedStmt::Val { slot, value: TypedExpr::Index { object, key, result_type, span }, ty, .. } = stmt else {
+    let (TypedStmt::Val { slot, value: TypedExpr::Index { object, key, result_type, span }, ty, .. }
+    | TypedStmt::Var { slot, value: TypedExpr::Index { object, key, result_type, span }, ty, .. }) = stmt
+    else {
         return None;
     };
     let Type::Array(element) = object.ty() else { return None };
@@ -146,6 +161,10 @@ fn is_pure_index(e: &TypedExpr, held: usize) -> bool {
         TypedExpr::LocalGet { slot, ty, .. } => *slot != held && ty.is_integer(),
         TypedExpr::BinaryOp { left, op: BinOp::Add | BinOp::Sub | BinOp::Mul, right, .. } => {
             is_pure_index(left, held) && is_pure_index(right, held)
+        }
+        // A literal divisor other than zero cannot fault.
+        TypedExpr::BinaryOp { left, op: BinOp::Div | BinOp::Mod, right, result_type, .. } => {
+            result_type.is_integer() && matches!(right.as_ref(), TypedExpr::IntLit(d, ..) if *d > 0) && is_pure_index(left, held)
         }
         _ => false,
     }

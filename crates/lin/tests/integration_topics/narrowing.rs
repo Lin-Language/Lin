@@ -1223,7 +1223,8 @@ fn test_a_write_to_a_copied_list_is_never_lost() {
         ("Boolean", "Boolean | String", "true", "false"),
         ("String", "String | Int32", r#""a""#, r#""b""#),
     ] {
-        for write in ["t.push(e)", "t[0] = e", "t.set(0, e)"] {
+        let swap = "val u = t[0]\n  t[0] = t[0]\n  t[0] = u";
+        for write in ["t.push(e)", "t[0] = e", "t.set(0, e)", swap] {
             let err = run_expecting_fault(&format!(
                 r#"
 import {{ push, set }} from "std/array"
