@@ -234,6 +234,24 @@ impl Checker {
     }
 
     fn widen_literal_entry(&mut self, value: TypedExpr, want: &Type) -> TypedExpr {
+        let value = self.retype_numbers(value, want);
+        self.enter_union(value, want)
+    }
+
+    /// A number going into a union that lacks its type, directly or as a member of another union, is
+    /// marked as crossing into it: the crossing converts it.
+    fn enter_union(&self, value: TypedExpr, want: &Type) -> TypedExpr {
+        let want = self.expand_named_aliases(want);
+        let Type::Union(members) = &want else { return value };
+        let have = value.ty();
+        let converts = crate::compat::number_member(&have, members).is_some() || crate::compat::number_retags(&have, &want) != 0;
+        if !converts || matches!(&value, TypedExpr::Coerce { to, .. } if *to == want) {
+            return value;
+        }
+        TypedExpr::Coerce { span: value.span(), from: have, to: want, expr: Box::new(value) }
+    }
+
+    fn retype_numbers(&mut self, value: TypedExpr, want: &Type) -> TypedExpr {
         // A number already boxed into a wider slot is widened before the box.
         if let TypedExpr::Coerce { expr, to, span, .. } = &value {
             if !to.is_numeric() && expr.ty().is_numeric() {
@@ -245,8 +263,8 @@ impl Checker {
         let numeric = self.literal_member(want, |t| t.is_numeric());
         let Some(want_number) = numeric else { return self.widen_literal_result(value, want) };
         let in_union = !self.expand_named_aliases(want).is_numeric();
-        // A union's float member converts no plain value, which keeps the tag it has; the values of
-        // an `if` or `match` are converted, as when they are checked against the union.
+        // A union's float member retypes no plain value, which is converted as it enters; the values
+        // of an `if` or `match` are retyped, as when they are checked against the union.
         if in_union && want_number.is_float() && !matches!(value, TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. }) {
             return value;
         }

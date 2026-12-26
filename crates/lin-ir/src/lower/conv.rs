@@ -229,6 +229,9 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
 /// that the callee only reads is shared wherever this is `None`.
 pub(crate) fn representation(from: &Type, to: &Type) -> Option<ConvKind> {
     use ConvKind::*;
+    if lin_check::compat::number_retags(from, to) != 0 {
+        return Some(NumberRetag);
+    }
     // PERFORMANCE.md § Nullable sums NullableSumNode: `S | Null` is a raw nullable `*SumNode`. Between it and `S` (or
     // another `S | Null`) with the SAME tag assignment, `Null`, or the recursive `Named` alias, the
     // pointer carries unchanged. Anything else (a boxed union / AnyVal, a variant record, a sum with a
@@ -458,9 +461,6 @@ pub fn map_narrowing_is_bare_unbox(from: &Type, to: &Type) -> bool {
 /// The whole matrix: the first family that says the crossing changes representation. The families
 /// are mutually exclusive in practice (numeric vs pointer-ish), the order only matters for naming.
 pub fn plan(from: &Type, to: &Type) -> Option<ConvKind> {
-    if lin_check::compat::number_retags(from, to) != 0 {
-        return Some(ConvKind::NumberRetag);
-    }
     if lin_check::compat::list_slot_for(from, to).is_some() {
         return Some(ConvKind::FlatArrayRestride);
     }
