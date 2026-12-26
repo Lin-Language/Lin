@@ -4620,3 +4620,18 @@ print("${four(4i64, 3i64, 2i64, 1i64)} ${four(1i64, 2i64, 3i64, 4i64)} ${four(9i
         assert_eq!(sanitized, expected);
     }
 }
+
+// Comparing a float with a list or a map panicked in code generation, or failed LLVM's verifier.
+#[test]
+fn test_equality_between_values_of_different_kinds_is_false() {
+    let src = r#"import { print } from "std/io"
+val m: { String: Int32 } = { "p": 1 }
+val xs = [1]
+val f = 2.5
+val s = "a"
+val r = { "a": 1 }
+print("${f == m} ${m == f} ${f != m} ${f == xs} ${xs == f} ${s == m} ${m == s} ${s == xs} ${xs == s}")
+print("${1 == r} ${r != 1} ${true == xs} ${xs == true} ${m == xs} ${xs == m} ${s == 1} ${1 == s}")
+"#;
+    assert_eq!(run(src), ["false false true false false false false false false", "false true false false false false false false"]);
+}

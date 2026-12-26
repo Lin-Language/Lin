@@ -522,7 +522,18 @@ impl<'ctx> Codegen<'ctx> {
         negate: bool,
     ) -> BasicValueEnum<'ctx> {
         let i64_ty = self.context.i64_type();
-        let result = if ty.is_string_ish() {
+        // Values of different kinds are never equal, and have no common representation to compare.
+        let kind = |t: &Type| match t {
+            t if t.is_numeric() => Some(0),
+            t if t.is_string_ish() => Some(1),
+            Type::Bool => Some(2),
+            Type::Object { .. } | Type::Map { .. } => Some(3),
+            Type::Array(_) | Type::FixedArray(_) => Some(4),
+            _ => None,
+        };
+        let result = if matches!((kind(ty), kind(rty)), (Some(l), Some(r)) if l != r) {
+            self.context.bool_type().const_zero()
+        } else if ty.is_string_ish() {
             let lit_of = |this: &Self, v: BasicValueEnum<'ctx>| {
                 v.is_pointer_value()
                     .then(|| this.str_literal_contents.borrow().get(&v.into_pointer_value()).cloned())
