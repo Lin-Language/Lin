@@ -1271,18 +1271,11 @@ fn capture_value_ty(cap: &Capture, builder: &FuncBuilder) -> Type {
 /// call: every entry->exit path passes through it (exit is unreachable from the entry once `cand` is
 /// removed) and it is not on a cycle. A cell created in such a block (e.g. after a top-level
 /// `val x = if … else …`, which opens a merge block) is initialised before the function-exit
-/// `FreeCell`, so freeing it there is sound (#273: `drop`'s `var i` cell leaked 4 B/call). A function
-/// with a tail-call back-edge is excluded (its body re-runs).
+/// `FreeCell`, so freeing it there is sound (#273: `drop`'s `var i` cell leaked 4 B/call). A `TailCall`
+/// has no successor, so in a self-tail-calling function this holds for the blocks of one iteration:
+/// a path that jumps frees its cells ahead of the jump (`free_cells_before_tail_call`), a path that
+/// returns frees them here.
 pub(super) fn block_dominates_exit_acyclic(blocks: &[BasicBlock], cand: BlockId, exit: BlockId) -> bool {
-    if blocks.iter().any(|b| matches!(b.terminator, Terminator::TailCall { .. })) {
-        return false;
-    }
-    block_dominates_exit_ignoring_tail_calls(blocks, cand, exit)
-}
-
-/// `block_dominates_exit_acyclic` without the tail-call exclusion: a `TailCall` has no successor, so
-/// the check holds for the blocks of one iteration of a self-tail-calling function.
-fn block_dominates_exit_ignoring_tail_calls(blocks: &[BasicBlock], cand: BlockId, exit: BlockId) -> bool {
     use std::collections::{HashMap, HashSet};
     let index: HashMap<BlockId, usize> = blocks.iter().enumerate().map(|(i, b)| (b.id, i)).collect();
     let succs = |b: &BasicBlock| -> Vec<BlockId> {
@@ -1359,7 +1352,7 @@ pub(super) fn free_cells_before_tail_call(builder: &mut FuncBuilder) {
     let to_free: Vec<(Temp, Type)> = builder
         .created_cells
         .iter()
-        .filter(|(_, _, blk)| *blk == BlockId(0) || block_dominates_exit_ignoring_tail_calls(&builder.blocks, *blk, current))
+        .filter(|(_, _, blk)| *blk == BlockId(0) || block_dominates_exit_acyclic(&builder.blocks, *blk, current))
         .map(|(c, ty, _)| (*c, ty.clone()))
         .collect();
     for (cell, ty) in to_free {
@@ -1447,11 +1440,11 @@ fn free_cells_on_paths_to_exit(
     }
     for ((_, pred), cells) in incomings.iter().zip(cells_at) {
         for (cell, ty, made_in) in cells {
-            if !block_dominates_exit_ignoring_tail_calls(&builder.blocks, *made_in, *pred) {
+            if !block_dominates_exit_acyclic(&builder.blocks, *made_in, *pred) {
                 continue;
             }
             let tracked = builder.created_cells.iter().any(|(c, _, _)| c == cell);
-            if tracked && block_dominates_exit_ignoring_tail_calls(&builder.blocks, *made_in, exit) {
+            if tracked && block_dominates_exit_acyclic(&builder.blocks, *made_in, exit) {
                 continue;
             }
             if let Some(b) = builder.blocks.iter_mut().find(|b| b.id == *pred) {
