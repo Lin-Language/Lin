@@ -7595,7 +7595,7 @@ print("done")
     let list = "Runtime error: the value stored in the list is not of the list's element type";
     let flat = "Runtime error: cannot store a String into a flat Int32 array";
     let map = "Runtime error: the value stored in the map is not of the map's element type";
-    let field = "Runtime error: the value written to the record field `a` is not of the field's type (it takes Int32, not a String)";
+    let field = "50:4: Runtime error: the value written to the record field `a` is not of the field's type (it takes Int32, not a String)";
     let record = "Runtime error: cannot push a non-record value into a sealed-ptr record array";
     let mut expected: Vec<String> = [
         ("push list", flat),
@@ -7614,7 +7614,8 @@ print("done")
     .map(|(at, message)| format!("{at}: {{\"type\": \"error\", \"message\": \"{message}\"}}"))
     .collect();
     expected.push("done".to_string());
-    assert_eq!(run(src), expected);
+    let got: Vec<String> = run(src).iter().map(|l| without_fault_path(l)).collect();
+    assert_eq!(got, expected);
 }
 
 #[test]
@@ -8518,7 +8519,8 @@ print(records)
     assert!(out[3].contains("an AnyVal value used as String is an array"), "{out:?}");
     assert_eq!(out[4], "[{\"n\": 8}]");
     if let Some(san) = run_asan_case_full(&src, None, true, true, true) {
-        assert_eq!(san, out);
+        let strip = |lines: &[String]| lines.iter().map(|l| without_fault_path(l)).collect::<Vec<_>>();
+        assert_eq!(strip(&san), strip(&out));
     }
 }
 
@@ -16784,4 +16786,16 @@ print("${any[100]} ${any[1]} ${grown.pop()}")
     ];
     assert_eq!(run(src), expected);
     assert_eq!(run_no_opt(src), expected);
+}
+
+/// `line` without the file a fault location names, which differs from build to build; the line and
+/// column stay.
+fn without_fault_path(line: &str) -> String {
+    match line.find(".lin:") {
+        Some(end) => {
+            let start = line[..end].rfind('"').map_or(0, |quote| quote + 1);
+            format!("{}{}", &line[..start], &line[end + ".lin:".len()..])
+        }
+        None => line.to_string(),
+    }
 }

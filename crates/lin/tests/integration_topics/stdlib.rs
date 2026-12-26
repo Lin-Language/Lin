@@ -6141,7 +6141,7 @@ val text = readFile("{root}/big")
 if text is Error then print(text["message"]) else print("read")
 "#
     ));
-    assert_eq!(out, vec!["file is larger than 4 GB, the most a String can hold"]);
+    assert_eq!(out, vec![format!("{root}/big: file is larger than 4 GB, the most a String can hold")]);
 }
 
 #[cfg(unix)]
@@ -6319,7 +6319,7 @@ val badText = readFile("{root}/bad")
 if badText is Error then print(badText["message"]) else print("read")
 "#
     ));
-    assert_eq!(out, vec!["stream did not contain valid UTF-8"; 2]);
+    assert_eq!(out, vec![format!("{root}/bad: stream did not contain valid UTF-8"); 2]);
     let read = |name: &str| std::fs::read(dir.path().join(name)).unwrap();
     let want: String = text.lines().map(|line| format!("{line}\n")).collect();
     assert_eq!(read("lines"), want.as_bytes());

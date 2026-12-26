@@ -5468,9 +5468,14 @@ print("${[1, 2].map(sub)} ${[1, 2].map(dbl)} ${half(3.0)}")
 "#;
     let compile = |name: &str, source: &str| {
         let proj = TempProject::new(name, &[("main.lin", source)]);
-        let main = format!("{}.lin", proj.path("main"));
         let bin = proj.path("bin");
-        let built = lin_cmd().env("LIN_EMIT_IR", "1").args(["build", &main, "-o", &bin]).output().unwrap();
+        // By a relative name: fault locations put the path into the IR.
+        let built = lin_cmd()
+            .env("LIN_EMIT_IR", "1")
+            .current_dir(proj.path(""))
+            .args(["build", "main.lin", "-o", &bin])
+            .output()
+            .unwrap();
         assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
         let out = String::from_utf8(Command::new(&bin).output().unwrap().stdout).unwrap();
         let ir = std::fs::read_to_string(format!("{bin}.ll")).unwrap();

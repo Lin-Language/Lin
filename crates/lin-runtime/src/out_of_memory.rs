@@ -48,7 +48,7 @@ mod hook {
     extern "C" {
         fn mi_option_is_enabled(option: c_int) -> bool;
         fn mi_option_enable(option: c_int);
-        fn mi_register_output(out: unsafe extern "C" fn(*const c_char, *mut c_void), arg: *mut c_void);
+        fn mi_register_output(out: unsafe extern "C-unwind" fn(*const c_char, *mut c_void), arg: *mut c_void);
     }
 
     fn write_err(bytes: &[u8]) {
@@ -67,7 +67,7 @@ mod hook {
     }
 
     /// Everything mimalloc would print comes here. Nothing in it may allocate.
-    unsafe extern "C" fn on_message(message: *const c_char, _: *mut c_void) {
+    unsafe extern "C-unwind" fn on_message(message: *const c_char, _: *mut c_void) {
         let bytes = CStr::from_ptr(message).to_bytes();
         if let Some(size) = size_asked(bytes).filter(|_| !super::RECOVERABLE.get()) {
             // What a fault's `exit` would have written out. Other exit handlers could allocate.
