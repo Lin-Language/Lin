@@ -744,7 +744,16 @@ impl Parser {
                         Some(word) => format!("`{word}` is a keyword and cannot be used as a name"),
                         None => format!("unexpected token {:?}", got),
                     };
-                    self.diagnostics.push(Diagnostic::error(span, message));
+                    let mut diagnostic = Diagnostic::error(span, message);
+                    // `... => x => body`: a lambda without parentheses where it is not an argument.
+                    if let (TokenKind::Arrow, Some(TokenKind::Ident(name))) =
+                        (got, self.pos.checked_sub(1).map(|i| &self.tokens[i].kind))
+                    {
+                        diagnostic = diagnostic.with_help(format!(
+                            "put the parameter in parentheses: `({name}) => ...`. `{name} => ...` is only read as a function when it is an argument of a call"
+                        ));
+                    }
+                    self.diagnostics.push(diagnostic);
                 }
                 self.advance();
                 Expr::NullLit(span)

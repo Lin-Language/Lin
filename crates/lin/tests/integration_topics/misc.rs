@@ -4620,3 +4620,12 @@ print("${four(4i64, 3i64, 2i64, 1i64)} ${four(1i64, 2i64, 3i64, 4i64)} ${four(9i
         assert_eq!(sanitized, expected);
     }
 }
+
+#[test]
+fn test_bare_lambda_outside_an_argument_says_to_parenthesise_the_parameter() {
+    let bare = "val over = (limit: Int32): (Int32) => Boolean => t => t > limit\n";
+    let (ok, out) = check_source(bare);
+    assert!(!ok && out.contains("`(t) => ...`"), "{out}");
+    let (ok, out) = check_source(&bare.replace("t => t >", "(t) => t >"));
+    assert!(ok, "{out}");
+}
