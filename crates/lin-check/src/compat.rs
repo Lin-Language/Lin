@@ -1401,7 +1401,7 @@ fn explain_walk(
                     out.push(format!("a map of `AnyVal` values is not converted to `{v2}` values; {decode}narrow each value (no implicit AnyVal -> concrete container coercion)"));
                 }
                 if number_needs_conversion(v1, v2) {
-                    out.push(format!("a number in a `{{ {k1}: {v1} }}` is not converted where it is, so the map cannot be read as `{{ {k2}: {v2} }}`; make one of the wanted type, e.g. `fromEntries(m.entries().map(([k, v]) => [k, v]))` with `entries` and `fromEntries` from \"std/object\""));
+                    out.push(format!("a number in a `{{ {k1}: {v1} }}` is not converted where it is, so the map cannot be read as `{{ {k2}: {v2} }}`; make one of the wanted type with `fromEntries(m.entries().map(([k, v]): [{k2}, {v2}] => [k, v]))`, with `entries` and `fromEntries` from \"std/object\""));
                 } else if is_compatible_env(v1, v2, env, lenient_json, &mut 0) && !view_is_exact(v1, v2, env, lenient_json, &mut 0) {
                     out.push(shared_view_note(&format!("{{ {k1}: {v1} }}"), &format!("{{ {k2}: {v2} }}"), &v2.to_string()));
                     return;
@@ -1421,7 +1421,7 @@ fn explain_walk(
                 out.push(format!("an `AnyVal` array is not converted to `{b}` elements; {decode}narrow each element (no implicit AnyVal -> concrete container coercion)"));
             }
             if number_needs_conversion(a, b) {
-                out.push(format!("a number in a `{a}[]` is not converted where it is, so the list cannot be read as `({b})[]`; make one of the wanted type, e.g. `xs.map(x => x)` or `[...xs]` where a `({b})[]` is expected"));
+                out.push(format!("a number in a `{a}[]` is not converted where it is, so the list cannot be read as `({b})[]`; make one of the wanted type with `xs.map((x): {b} => x)`, where `xs` is this list"));
             } else if is_compatible_env(a, b, env, lenient_json, &mut 0) && !view_is_exact(a, b, env, lenient_json, &mut 0) {
                 out.push(shared_view_note(&Type::Array(a.clone()).to_string(), &Type::Array(b.clone()).to_string(), &b.to_string()));
                 return;

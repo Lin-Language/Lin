@@ -5328,12 +5328,12 @@ val dict = (m: { String: U }): Null => print(m)
 val ints = [3, 4]
 val m: { String: Int32 } = { "a": 3 }
 "#;
-    for (body, way_out) in [("list(ints)", "xs.map(x => x)"), ("dict(m)", "fromEntries(m.entries().map(")] {
+    for (body, way_out) in [("list(ints)", "xs.map((x): Float64 | String => x)"), ("dict(m)", "fromEntries(m.entries().map(([k, v]): [String, Float64 | String] => [k, v]))")] {
         let (ok, out) = check_source(&format!("{header}{body}\n"));
         assert!(!ok && out.contains(way_out), "{body}: {out}");
     }
     let source = format!(
-        "{header}list(ints.map(x => x))\nlist([...ints])\ndict(fromEntries(m.entries().map(([k, v]) => [k, v])))\n"
+        "{header}list(ints.map((x): Float64 | String => x))\nlist([...ints])\ndict(fromEntries(m.entries().map(([k, v]): [String, Float64 | String] => [k, v])))\n"
     );
     assert_eq!(run(&source), ["[3.0, 4.0]", "[3.0, 4.0]", r#"{"a": 3.0}"#]);
 }
@@ -5461,4 +5461,15 @@ val mapped = <V>(m: { String: V }, f: (V) => String): String[] => m.values().map
         assert_eq!(run(&top), expected, "{held} into {wanted}");
         assert_eq!(run(&local), expected, "{held} into {wanted}, local functions");
     }
+}
+
+/// The refusal of a list says what to write, and that works also where one type parameter is shared
+/// with another list.
+#[test]
+fn test_the_way_out_of_a_refused_list_of_numbers_works() {
+    let head = "import { print } from \"std/io\"\nimport { map } from \"std/iter\"\nval two = <T>(xs: T[], ys: T[]): Null =>\n  print(xs)\n  print(ys)\nval a: Int32[] = [1]\nval c: (Float64 | String)[] = [3.5]\n";
+    let (ok, out) = check_source(&format!("{head}two(a, c)\n"));
+    assert!(!ok && out.contains("xs.map((x): Float64 | String => x)"), "{out}");
+    let fixed = format!("{head}two(a.map((x): Float64 | String => x), c)\n");
+    assert_eq!(run(&fixed), ["[1.0]", "[3.5]"]);
 }
