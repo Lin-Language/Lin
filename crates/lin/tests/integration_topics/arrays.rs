@@ -15721,6 +15721,12 @@ print(short.sortBy(v => v).map(toString).join(","))
 print(ushort.sortBy(v => v).map(toString).join(","))
 print(word.sortBy(v => v).map(toString).join(","))
 print(long.sortBy(v => v).map((v: Int64): String => v.toString()).join(","))
+val wide: UInt64[] = [18000000000000000000u64, 1u64, 9223372036854775808u64, 1u64]
+print(wide.sortBy(v => v).map(toString).join(","))
+// Keys that are not numbers, in lists of one kind and of several.
+print([true, false, true].sortBy(v => v).map(toString).join(","))
+val mixed: AnyVal[] = ["a", 2, null, 1.5, true, -3, false]
+print(mixed.sortBy(v => v).map(toString).join(","))
 print("${toString(failures)} failures in ${toString(checks)}")
 "#;
 
@@ -15736,6 +15742,9 @@ fn test_float_sorts_match_the_merge() {
             "0,7,65535,65535",
             "0,2147483648,4294967295,4294967295",
             "-9223372036854775808,0,5,5,9223372036854775807",
+            "1,1,9223372036854775808,18000000000000000000",
+            "false,true,true",
+            "null,false,true,-3,1.5,2,a",
             "0 failures in 3144",
         ]
     );

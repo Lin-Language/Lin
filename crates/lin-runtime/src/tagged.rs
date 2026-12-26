@@ -1184,7 +1184,12 @@ pub(crate) fn radix_sort<T: Copy + Default>(items: &mut Vec<T>, bits: u32, key: 
 /// place. Same order as `sort_perm_uniform_numeric`: ascending, ties by original index, NaN after every
 /// number. `None` for any other element form.
 unsafe fn sort_perm_flat_numeric(arr: *const crate::array::LinArray, et: u8, n: usize) -> Option<*mut crate::array::LinArray> {
-    if !matches!(et, TAG_INT8..=TAG_UINT32 | TAG_INT64 | TAG_FLOAT32 | TAG_FLOAT64) {
+    // The tags of the number types are not contiguous, so each is named.
+    if !matches!(
+        et,
+        TAG_INT8 | TAG_UINT8 | TAG_INT16 | TAG_UINT16 | TAG_INT32 | TAG_UINT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32
+            | TAG_FLOAT64
+    ) {
         return None;
     }
     unsafe fn keys<'a, T>(arr: *const crate::array::LinArray, n: usize) -> &'a [T] {
@@ -1205,10 +1210,15 @@ unsafe fn sort_perm_flat_numeric(arr: *const crate::array::LinArray, et: u8, n: 
             sort_perm_heads(keys::<f32>(arr, n), |v| crate::sort_columns::float_head(f64::from(v)), od);
             true
         }
-        _ => {
+        TAG_UINT64 => {
+            sort_perm_heads(keys::<u64>(arr, n), |v| v, od);
+            true
+        }
+        TAG_FLOAT64 => {
             sort_perm_heads(keys::<f64>(arr, n), crate::sort_columns::float_head, od);
             true
         }
+        _ => unreachable!("not a number tag"),
     };
     if !packed {
         sort_perm_heads(keys::<i64>(arr, n), |v| v as u64 ^ (1 << 63), od);
