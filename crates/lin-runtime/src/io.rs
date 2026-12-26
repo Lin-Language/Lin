@@ -91,6 +91,7 @@ pub unsafe extern "C" fn lin_args_init(argc: i32, argv: *const *const c_char) {
     ARGC.store(argc, Ordering::Relaxed);
     ARGV.store(argv.cast_mut(), Ordering::Release);
     crate::configure_allocator();
+    crate::stack_guard::guard_main_thread();
 }
 
 /// The command line, program name first. Bytes that are not UTF-8 become U+FFFD.

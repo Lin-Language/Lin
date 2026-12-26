@@ -145,6 +145,7 @@ pub mod pair;
 pub mod path;
 pub mod shared;
 pub mod sort_columns;
+mod stack_guard;
 pub mod process;
 pub mod sealed;
 pub mod shape;
