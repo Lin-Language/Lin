@@ -13576,3 +13576,27 @@ print(n)
     };
     assert_no_per_call_leak(prog, "narrowed_variant_projection");
 }
+
+#[test]
+fn test_merged_string_constants_do_not_leak() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
+
+val word = (i: Int32): String => if i % 3 == 0 then "a" else if i % 3 == 1 then "bb" else "ccc"
+val mixed = (i: Int32): String => if i % 2 == 0 then "even" else "odd ${{i}}"
+
+var last = "none"
+var size = 0
+range(0, {n}).for(i =>
+  last = if i % 5 == 0 then word(i) else mixed(i)
+  size = size + last.length()
+)
+"#
+            )
+        },
+        "merged_string_constants",
+    );
+}

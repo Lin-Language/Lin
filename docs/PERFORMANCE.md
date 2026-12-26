@@ -360,6 +360,11 @@ makes borrowing function-typed parameters sound. A `__valref` read of an importe
 store into a module global consumes. A class the pass cannot model is a compile error, so there is no hand-placed
 fallback. The rule for when a borrowed view stays valid is in `COMPILER.md` § Ownership insertion pass.
 
+**Constants through merges.** A literal is immortal, and so is a temp that holds one on every path: a copy of it, a
+conversion between the string types, or a merge of only constants and `null` (`rc_exact::constant_strings`). No
+retain or release is placed for them, so reading the tag of a union as a string (`s["kind"]`) costs no call. A state
+machine comparing tags: 270 to 242 ms.
+
 **Ownership conventions the pass relies on.**
 - Boxing: `lin_box_str`/`_array`/`_map`/`_function` alias their payload (the box holds no reference of its own),
   `lin_box_record` retains the record, and `lin_box_sumnode` takes over the node's reference.

@@ -2996,3 +2996,65 @@ print("${found == one.reduce(0, (n, c) => if c == 233 then n + 1 else n)}")
     assert_eq!(run(source), vec!["0 true", "true"]);
     assert_eq!(run_no_opt(source), vec!["0 true", "true"]);
 }
+
+// A merge of string constants has no count to manage; a merge of a constant and a built string does.
+const CONSTANT_STRING_PROG: &str = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { join } from "std/string"
+
+type S = { "kind": "idle" } | { "kind": "busy", "n": Int32 }
+
+val changed = (a: S, b: S): Boolean => a["kind"] != b["kind"]
+
+val name = (s: S): String => s["kind"]
+
+val pick = (i: Int32): String => if i % 3 == 0 then "a" else if i % 3 == 1 then "bb" else "ccc"
+
+val mixed = (i: Int32): String => if i % 2 == 0 then "even" else "odd ${i}"
+
+val states: S[] = [{ "kind": "idle" }, { "kind": "busy", "n": 1 }]
+val kept: String[] = []
+val byName: { String: String } = {}
+var last = "none"
+var changes = 0
+var size = 0
+range(0, N).for(i =>
+  val a = states[i % 2]
+  val b = states[(i / 2) % 2]
+  if changed(a, b) then changes = changes + 1
+  val word = pick(i)
+  val other = mixed(i)
+  size = size + word.length() + other.length() + name(a).length()
+  if i % 7 == 0 then
+    kept.push(name(b))
+    kept.push(word)
+    kept.push(other)
+  byName[word] = other
+  last = if i % 5 == 0 then word else other
+)
+print("${changes} ${size} ${last}")
+print(kept.join(","))
+print("${byName}")
+"#;
+
+#[test]
+fn test_merged_string_constants_keep_their_values() {
+    let source = CONSTANT_STRING_PROG.replace('N', "30");
+    let out = run(&source);
+    assert_eq!(out, run_no_opt(&source));
+    assert_eq!(out[0], "15 325 odd 29");
+    assert!(out[1].starts_with("idle,a,even,busy,bb,odd 7,busy,ccc,even"), "{}", out[1]);
+}
+
+#[test]
+fn test_merged_string_constants_are_not_released() {
+    let ir = build_ir(
+        r#"type S = { "kind": "idle" } | { "kind": "busy", "n": Int32 }
+val changed = (a: S, b: S): Boolean => a["kind"] != b["kind"]
+val x = changed({ "kind": "idle" }, { "kind": "busy", "n": 1 })
+"#,
+    );
+    let body = ir_function(&ir, "changed");
+    assert!(!body.contains("lin_string_release"), "{body}");
+}
