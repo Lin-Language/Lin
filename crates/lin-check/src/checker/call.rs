@@ -1114,6 +1114,20 @@ impl Checker {
         partial: bool,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
+        let is_statement = std::mem::take(&mut self.statement_call);
+        let discarded = self.discarded_results.len();
+        let typed = self.infer_call_typed(func, args, partial, span)?;
+        self.settle_discarded_results(discarded, &typed.ty(), is_statement);
+        Ok(typed)
+    }
+
+    fn infer_call_typed(
+        &mut self,
+        func: &Expr,
+        args: &[Expr],
+        partial: bool,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
         // Expected-result-type-driven generic inference (ADR-017). CONSUME the stashed expected
         // result type immediately, so it applies ONLY to this (outermost) call and never leaks into
         // the nested argument inference below (each arg goes through `infer_expr` → `infer_call`,
@@ -2410,6 +2424,9 @@ impl Checker {
                         if let Some(breakdown) = self.explain_mismatch(&arg_ty, param_ty) {
                             msg.push_str(&breakdown);
                         }
+                        if let Some(cast) = self.to_int64_mismatch(func, &arg_ty) {
+                            msg = cast;
+                        }
                         let mut diag = self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty, param_ty);
                         if let Some(help) = self.val_tuple_help(&args[i], param_ty, &arg_ty) {
                             diag = diag.with_help(help);
@@ -2954,6 +2971,24 @@ impl Checker {
             }
             Some(Diagnostic::error(args[j].span(), msg))
         })
+    }
+
+    /// `std/number`'s `toInt64` only reinterprets a `UInt64`, so its parameter type says nothing
+    /// useful about what to do with a value of another number type.
+    fn to_int64_mismatch(&self, func: &Expr, arg_ty: &Type) -> Option<String> {
+        let origin = Self::callee_name(func).and_then(|name| self.import_origins.get(name))?;
+        if origin.0 != "std/number" || origin.1 != "toInt64" {
+            return None;
+        }
+        match arg_ty {
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => Some(format!(
+                "`toInt64` takes a `UInt64` and reinterprets its bits. No call is needed here: this `{arg_ty}` can be used as an `Int64` as it is"
+            )),
+            Type::Float32 | Type::Float64 => Some(format!(
+                "`toInt64` takes a `UInt64` and does not convert a `{arg_ty}`. `toInt32` from `std/number` truncates it toward zero (giving the nearest bound outside the `Int32` range), and the result can be used as an `Int64`"
+            )),
+            _ => None,
+        }
     }
 
     fn callee_is_std_list_writer(&self, func: &Expr) -> bool {

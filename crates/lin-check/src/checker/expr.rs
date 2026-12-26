@@ -4879,10 +4879,45 @@ impl Checker {
         if !fields.iter().any(|f| matches!(f, ObjectField::Spread(_))) {
             return self.infer_expr(expr);
         }
-        let mut targets = self.spread_targets(expected);
+        let targets = self.spread_targets(expected);
         if targets.is_empty() {
             return self.infer_expr(expr);
         }
+        if self.spread_as_tested || !self.spreads_tested_variant(fields) {
+            return self.infer_spread_as(expr, fields, *span, targets);
+        }
+        let snapshot = self.checker_state_snapshot();
+        let typed = self.infer_spread_as(expr, fields, *span, targets.clone())?;
+        if self.expr_types_compatible(expr, &typed.ty(), expected) {
+            return Ok(typed);
+        }
+        // An `if` test leaves a sum variable typed as the whole sum: spread it as the variant the
+        // test named, as a field read or a use as that variant would.
+        self.restore_checker_state(snapshot);
+        self.spread_as_tested = true;
+        let typed = self.infer_spread_as(expr, fields, *span, targets);
+        self.spread_as_tested = false;
+        typed
+    }
+
+    fn spreads_tested_variant(&self, fields: &[ObjectField]) -> bool {
+        fields.iter().any(|field| match field {
+            ObjectField::Spread(Expr::Ident(name, _)) => self.tested_variant(name).is_some(),
+            ObjectField::Spread(Expr::Object(inner, ..)) => self.spreads_tested_variant(inner),
+            _ => false,
+        })
+    }
+
+    fn infer_spread_source(&mut self, expr: &Expr) -> Result<TypedExpr, Diagnostic> {
+        if let (true, Expr::Ident(name, _)) = (self.spread_as_tested, expr) {
+            if let Some(variant) = self.tested_variant(name) {
+                return self.check_proven(expr, variant.clone(), &variant);
+            }
+        }
+        self.infer_expr(expr)
+    }
+
+    fn infer_spread_as(&mut self, expr: &Expr, fields: &[ObjectField], span: Span, mut targets: Vec<Type>) -> Result<TypedExpr, Diagnostic> {
         let mut spreads = Vec::new();
         if targets.len() > 1 {
             spreads = self.type_leading_spreads(fields)?;
@@ -4894,7 +4929,7 @@ impl Checker {
             [Type::Object { fields: wanted, .. }] => Some(wanted),
             _ => None,
         };
-        let typed = self.infer_object_with(fields, *span, wanted.map(|w| &**w), spreads)?;
+        let typed = self.infer_object_with(fields, span, wanted.map(|w| &**w), spreads)?;
         if self.record_expr_types {
             self.expr_type_records.push((expr.span(), expr.full_span(), typed.ty()));
         }
@@ -5021,7 +5056,7 @@ impl Checker {
                         }
                         _ => match typed_spreads.next().flatten() {
                             Some(typed) => typed,
-                            None => self.infer_expr(expr)?,
+                            None => self.infer_spread_source(expr)?,
                         },
                     };
                     entries.push(MapLitEntry::Spread(typed_spread, expr.span()));
@@ -5630,7 +5665,7 @@ impl Checker {
                     }
                     typed.push(None);
                 }
-                ObjectField::Spread(expr) => typed.push(Some(self.infer_expr(expr)?)),
+                ObjectField::Spread(expr) => typed.push(Some(self.infer_spread_source(expr)?)),
             }
         }
         self.in_tail_position = saved_tail;

@@ -12,6 +12,9 @@ pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
     pub diagnostics: Vec<Diagnostic>,
+    warnings: Vec<Diagnostic>,
+    /// Keywords written where a pattern binds a name, which nothing is bound to.
+    ignored_keywords: Vec<&'static str>,
     /// Number of diagnostics at the start of the current statement parse.
     /// Used to detect whether an error occurred during a statement so we can synchronize.
     error_count_at_stmt_start: usize,
@@ -58,7 +61,7 @@ impl Parser {
                 token.kind = TokenKind::IntLit(0, None);
             }
         }
-        Self { tokens, pos: 0, diagnostics, error_count_at_stmt_start: 0, suppress_is_has: false, match_arm_floor: None, in_return_type: false, produced_unparenthesized_logical: false, source: None }
+        Self { tokens, pos: 0, diagnostics, warnings: Vec::new(), ignored_keywords: Vec::new(), error_count_at_stmt_start: 0, suppress_is_has: false, match_arm_floor: None, in_return_type: false, produced_unparenthesized_logical: false, source: None }
     }
 
     /// Attach the source text so diagnostics can quote tokens verbatim (e.g. `is 1.0 =>`).
@@ -97,6 +100,7 @@ impl Parser {
         Module {
             span: Span::dummy(),
             statements,
+            warnings: std::mem::take(&mut self.warnings),
         }
     }
 
@@ -259,7 +263,17 @@ impl Parser {
         matches!(
             self.peek_kind(),
             TokenKind::Ident(_) | TokenKind::LBrace | TokenKind::LBracket
-        )
+        ) || self.peek_kind().keyword().is_some() && (self.check_ahead(TokenKind::Colon, 1) || self.check_ahead(TokenKind::Eq, 1))
+    }
+
+    /// Where a name is wanted and a reserved word stands: report it and take the word as the name, so
+    /// the rest of the declaration parses.
+    pub(crate) fn keyword_as_name(&mut self) -> Option<String> {
+        let word = self.peek_kind().keyword()?;
+        let span = self.current_span();
+        self.diagnostics.push(Diagnostic::error(span, format!("`{word}` is a keyword and cannot be used as a name")));
+        self.advance();
+        Some(word.to_string())
     }
 
     /// Emit the clear, shared "missing name" diagnostic for a `val`/`var` declaration
@@ -273,6 +287,22 @@ impl Parser {
         );
     }
 
+
+    /// A keyword where a pattern binds a name has always matched without binding, so it stays
+    /// accepted, with a warning.
+    pub(crate) fn ignore_keyword(&mut self) -> bool {
+        let Some(word) = self.peek_kind().keyword() else { return false };
+        let span = self.current_span();
+        self.warnings.push(Diagnostic::warning(span, format!("`{word}` is a keyword, so nothing is bound to it; use another name")));
+        self.ignored_keywords.push(word);
+        self.advance();
+        true
+    }
+
+    /// Whether the current token is a keyword some pattern tried to bind.
+    pub(crate) fn at_ignored_keyword(&self) -> Option<&'static str> {
+        self.peek_kind().keyword().filter(|word| self.ignored_keywords.contains(word))
+    }
 
     pub(crate) fn expect_keyword(&mut self, kind: TokenKind) {
         self.expect(kind);
@@ -302,6 +332,8 @@ impl Parser {
         if let TokenKind::Ident(name) = self.peek_kind() {
             self.advance();
             name
+        } else if let Some(word) = self.keyword_as_name() {
+            word
         } else {
             let span = self.current_span();
             let got = self.peek_kind();

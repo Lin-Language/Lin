@@ -3122,6 +3122,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
             }
             let raw = lower_expr(expr, builder, ctx);
+            if let TypedPattern::TypeCheckDeep(target, named_defs, _) = pattern {
+                if builder.temp_types.get(&raw) == Some(&val_ty)
+                    && super::match_::record_test_is_known(&val_ty, target, named_defs, false)
+                {
+                    return builder.const_temp(Const::Bool(true));
+                }
+            }
             // A nullable record or sum is a bare pointer, null for Null: `is Null` and `is` the
             // whole of the rest are pointer tests. Any other target (`(Trip | Null) is Other`) is
             // not decided by the pointer and takes the structural test below.

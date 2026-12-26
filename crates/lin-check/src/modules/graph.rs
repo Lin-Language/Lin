@@ -158,7 +158,7 @@ pub(super) fn build_import_graph(
         // (and does not reload it). `deps` is filled in after the recursive load returns.
         graph.modules.insert(identity.clone(), LoadedModule {
             key: key.clone(),
-            ast: Module { statements: Vec::new(), span: ast.span },
+            ast: Module { statements: Vec::new(), span: ast.span, warnings: Vec::new() },
             src_text,
             base_dir: imported_base.clone(),
             abs_path: abs_path.clone(),
