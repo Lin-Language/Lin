@@ -7,11 +7,11 @@
 // streaming API (`rows`/`recordRows`) is a quote-aware row assembler over a byte stream.
 import { push, length } from "std/array"
 import { for, range, map } from "std/iter"
-import { keys } from "std/object"
 import { join, byteAt, lengthBytes, substringBytes } from "std/string"
 
 import foreign "lin-runtime"
   val lin_csv_write: (String[][], Int32, String) => String
+  val lin_csv_write_records: ({ String: String }[], String[], Int32, String) => String
 
 // ── byte constants ──────────────────────────────────────────────────────────
 val QUOTE = 34 // "
@@ -338,26 +338,6 @@ val delimString = (opts: CsvOptions): String =>
 export val stringify = (csvRows: String[][], opts: CsvOptions = {}): String =>
   lin_csv_write(csvRows, optDelimByte(opts), delimString(opts))
 
-val addKey = (k: String, header: String[], seen: { String: Boolean }): Null =>
-  if seen[k] == null then
-    seen[k] = true
-    push(header, k)
-
-// The union of all record keys, in first-seen order.
-val unionKeys = (records: { String: String }[]): String[] =>
-  val header: String[] = []
-  val seen: { String: Boolean } = {}
-  records.for(rec => keys(rec).for(k => addKey(k, header, seen)))
-  return header
-
-// Build the positional row for one record over the resolved `header` (missing key -> ""). Returns a
-// fresh `String[]` via `map` (no captured push).
-val recordRow = (rec: { String: String }, header: String[]): String[] =>
-  header.map(k =>
-    val v = rec[k]
-    return if v == null then "" else v
-  )
-
 // Serialize keyed records to a CSV document with a header row. A record missing a column emits an
 // empty field.
 // @param records  the records to render.
@@ -370,13 +350,8 @@ export val stringifyRecords = (records: { String: String }[], opts: CsvOptions =
     ""
   else
     val columns = opts["columns"]
-    val header: String[] = if columns == null || length(columns) == 0 then
-      unionKeys(records)
-    else
-      columns
-    val positionalRows: String[][] = [header]
-    records.for(rec => push(positionalRows, recordRow(rec, header)))
-    stringify(positionalRows, opts)
+    val header: String[] = if columns == null then [] else columns
+    lin_csv_write_records(records, header, optDelimByte(opts), delimString(opts))
 
 // ── streaming adapters ────────────────────────────────────────────────────────
 // The streaming row assembler is quote-aware: a single quoted field may contain a newline and span

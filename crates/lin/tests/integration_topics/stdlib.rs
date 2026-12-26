@@ -6761,3 +6761,66 @@ print("${wrong} ${made}")
     assert_eq!(run(source), expected);
     assert_eq!(run_no_opt(source), expected);
 }
+
+#[test]
+fn test_csv_stringify_records_against_positional_rows() {
+    let source = r##"
+import { print } from "std/io"
+import { stringify, stringifyRecords, CsvOptions } from "std/csv"
+import { keys } from "std/object"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+
+var seed = 7
+val next = (n: Int32): Int32 =>
+  seed = (seed * 75 + 74) % 65537
+  return seed % n
+
+val pieces = ["", "a", "b c", "x,y", "q\"q", "line\nbreak", "cr\r", "é", "semi;colon", "t\tab"]
+val piece = (): String => pieces[next(length(pieces))]
+
+val reference = (records: { String: String }[], columns: String[], opts: CsvOptions): String =>
+  if length(records) == 0 then
+    return ""
+  val header: String[] = []
+  val seen: { String: Boolean } = {}
+  if length(columns) == 0 then
+    records.for(rec => keys(rec).for(k =>
+      if seen[k] == null then
+        seen[k] = true
+        push(header, k)
+    ))
+  else
+    columns.for(c => push(header, c))
+  val rows: String[][] = [header]
+  records.for(rec => push(rows, header.map(k => rec[k] ?? "")))
+  return stringify(rows, opts)
+
+var different = 0
+var bytes = 0
+range(0, 600).for(round =>
+  val records: { String: String }[] = []
+  range(0, next(6)).for(r =>
+    val rec: { String: String } = {}
+    range(0, next(7)).for(f => rec[piece()] = piece())
+    if next(4) == 0 then rec[piece()] = piece()
+    push(records, rec)
+  )
+  val columns: String[] = []
+  if next(3) == 0 then
+    range(0, next(4)).for(c => push(columns, piece()))
+  val delimiter = [",", ";", "\t"][next(3)]
+  val opts: CsvOptions = if next(2) == 0 then { "delimiter": delimiter, "columns": columns } else { "delimiter": delimiter }
+  val used: String[] = opts["columns"] ?? []
+  val got = stringifyRecords(records, opts)
+  if got != reference(records, used, opts) then different = different + 1
+  bytes = bytes + length(keys({ "n": got }))
+)
+print("${different} ${bytes}")
+"##;
+    assert_eq!(run(source), vec!["0 600"]);
+    let mut unoptimised = lin_cmd();
+    unoptimised.env("LIN_NO_OPT", "1");
+    let out = Command::new(compiled_ok(unoptimised, source)).output().expect("run the unoptimised build");
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0 600");
+}
