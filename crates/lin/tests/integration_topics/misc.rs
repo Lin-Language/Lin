@@ -4515,3 +4515,43 @@ fn test_compile_time_is_near_linear_in_a_chain_of_union_returns() {
     assert_eq!(out, "{\"id\": 7}");
     eprintln!("a chain of {n} union returns compiled in {elapsed:?}");
 }
+
+/// `if a <= b && a <= c then a else <min of b and c>` is rewritten as two choices between two values;
+/// every spelling gives the smallest (or largest) of the three, ties and signs included.
+#[test]
+fn test_minimum_and_maximum_of_three_written_as_a_chain() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+
+val low = (a: Int32, b: Int32, c: Int32): Int32 => if a <= b && a <= c then a else if b <= c then b else c
+val low2 = (a: Int32, b: Int32, c: Int32): Int32 => if b > a && c >= a then a else if c < b then c else b
+val high = (a: Int32, b: Int32, c: Int32): Int32 => if a >= b && c < a then a else if b >= c then b else c
+val unsigned = (a: UInt32, b: UInt32, c: UInt32): UInt32 => if a < b && a < c then a else if b < c then b else c
+val four = (a: Int64, b: Int64, c: Int64, d: Int64): Int64 =>
+  return if a <= b && a <= c then a else if b <= d && b <= c then b else if c <= d then c else d
+val mixed = (a: Int32, b: Int32, c: Int32): Int32 => if a <= b && a >= c then a else if b <= c then b else c
+
+val values = [-2147483648, -7, -1, 0, 1, 7, 2147483647]
+var wrong = 0
+values.for(a => values.for(b => values.for(c =>
+  val least = if a < b then (if a < c then a else c) else (if b < c then b else c)
+  val most = if a > b then (if a > c then a else c) else (if b > c then b else c)
+  if low(a, b, c) != least then wrong = wrong + 1
+  if low2(a, b, c) != least then wrong = wrong + 1
+  if high(a, b, c) != most then wrong = wrong + 1
+  val x = a <= b
+  val y = a >= c
+  val model = if x && y then a else if b <= c then b else c
+  if mixed(a, b, c) != model then wrong = wrong + 1
+)))
+val big: UInt32 = 4000000000
+print("${wrong} ${unsigned(big, 1, 2)} ${unsigned(3, big, 2)} ${unsigned(1, 1, big)}")
+print("${four(4i64, 3i64, 2i64, 1i64)} ${four(1i64, 2i64, 3i64, 4i64)} ${four(9i64, 5i64, 7i64, 6i64)}")
+"#;
+    let out = run(src);
+    let expected = ["0 1 2 1", "1 1 5"];
+    assert_eq!(out, expected);
+    if let Some(sanitized) = run_asan_case(src, true, true) {
+        assert_eq!(sanitized, expected);
+    }
+}
