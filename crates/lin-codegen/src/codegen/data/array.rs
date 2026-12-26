@@ -1679,12 +1679,14 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(slow_bb);
         self.emit_array_write_bounds_check(arr, idx);
-        let cell = self.build_tagged_val_alloca(&value, &Type::Bool);
-        let set = self.get_or_declare_fn("lin_array_set",
-            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into()], false));
-        let call = self.builder.call(set, &[arr.into(), idx.into(), cell.into()], "");
-        // An `invoke` (inside an unwind pad) takes no tag.
-        if let Some(call) = call.try_as_basic_value().instruction().filter(|c| c.get_opcode() == inkwell::values::InstructionOpcode::Call) {
+        let set = self.get_or_declare_fn("lin_flag_slot_set",
+            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), i8_ty.into()], false));
+        let flag = self.builder.int_z_extend(value.into_int_value(), i8_ty, "bset_value");
+        let call = self.builder.call(set, &[arr.into(), idx.into(), flag.into()], "");
+        // It writes no list header (see the runtime function). An `invoke` takes no tag.
+        if let Some(call) = call.try_as_basic_value().instruction()
+            .filter(|c| c.get_opcode() == inkwell::values::InstructionOpcode::Call)
+        {
             let _ = call.set_metadata(self.tbaa.slot, self.tbaa.kind_id);
         }
         self.builder.unconditional_branch(done_bb);

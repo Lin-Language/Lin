@@ -17103,3 +17103,121 @@ print(kept)
     assert_eq!(run(src), expected);
     assert_eq!(run_rc_exact(src), expected);
 }
+
+/// A list's form can change in the middle of a loop that holds its header: an empty list of flags
+/// becomes a tagged list when an `AnyVal` view of it is tested as another list type.
+#[test]
+fn test_bool_list_retyped_under_a_loop_that_holds_its_header() {
+    let src = r#"
+import { print } from "std/io"
+import { push, pop, length } from "std/array"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+val test = (a: AnyVal): String => "${a is Int32[]} ${a is String[]} ${a is Boolean[]}"
+val run = (f: Boolean[], how: Int32): String =>
+  val a: AnyVal = f
+  var seen = ""
+  val look = () => seen = test(a)
+  range(0, 6).for(i =>
+    if i == 0 then
+      if how == 0 then seen = "${a is Int32[]} ${a is String[]} ${a is Boolean[]}"
+      if how == 1 then seen = test(a)
+      if how == 2 then range(0, 1).for(x => look())
+    f.push(i % 2 == 0)
+    if a is Boolean[] then a.push(true)
+    f[i] = !f[i]
+  )
+  var read = ""
+  range(0, f.length()).for(i => read = "${read}${if f[i] then 1 else 0}")
+  return "${seen} ${read} ${f}"
+val popped = (): Boolean[] =>
+  val f: Boolean[] = [true, false, true]
+  f.pop()
+  f.pop()
+  f.pop()
+  return f
+range(0, 3).for(how =>
+  val empty: Boolean[] = []
+  print(run(empty, how))
+  print(run(popped(), how))
+)
+val emptied: Boolean[] = []
+var out = ""
+range(0, 5).for(i =>
+  emptied.push(i > 1)
+  out = "${out}${emptied[0]} "
+  emptied.pop()
+  val a: AnyVal = emptied
+  out = "${out}${a is Int32[]} "
+)
+print(out)
+"#;
+    let row = "true true true 001000011101 [false, false, true, false, false, false, false, true, true, true, false, true]";
+    let got = run(src);
+    assert_eq!(got[..6], vec![row; 6], "{got:?}");
+    assert_eq!(got[6], "false true false true true true true true true true ", "{got:?}");
+    assert_eq!(run_no_opt(src), got);
+    assert_eq!(run_rc_exact(src), got);
+}
+
+/// Empty lists of flags that another thread can read do not change form, and answer as they do
+/// elsewhere.
+#[test]
+fn test_bool_list_read_by_a_thread_keeps_its_storage() {
+    let src = r#"
+import { print } from "std/io"
+import { push, length } from "std/array"
+import { async, await, shared, get, parallel } from "std/async"
+import { range, for, map } from "std/iter"
+import { toString } from "std/string"
+val none: Boolean[] = []
+val flags = { "f": none }
+val test = (a: AnyVal): String => "${a is Int32[]} ${a is String[]} ${a is Boolean[]}"
+range(0, 50).for(i =>
+  parallel([() => test(none), () => test(flags["f"]), () => test(none), () => "${none.length()}${flags}"])
+)
+print(test(none))
+print("${none.length()}${flags}")
+val box = shared(none)
+val got = box.get()
+print(test(got))
+val sent = await(async(() => test(none)))
+print(sent)
+"#;
+    // A test against `Boolean[]` types the list, so the earlier answers for it go.
+    let expected = ["false true true", "0{\"f\": []}", "true true true", "false true true"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_no_opt(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
+
+/// Stores into a parsed list in a loop, over flags and over what a soundness hole let in, which
+/// the store has to release.
+#[test]
+fn test_bool_list_stores_into_tagged_slots_in_a_loop() {
+    let src = r#"
+import { print } from "std/io"
+import { push, length } from "std/array"
+import { for, range } from "std/iter"
+import { toString } from "std/string"
+range(0, 50).for(round =>
+  val v: AnyVal = [true, false]
+  val w = v
+  if v is Boolean[] then
+    range(0, 8).for(i =>
+      if w is AnyVal[] then w.push("text ${round} ${i}")
+      v[i] = i % 3 == 0
+      v[v.length() - 1] = v[i]
+    )
+    if round == 49 then print("${v} ${w}")
+)
+val made: Boolean[] = [true, false, true]
+range(0, 100).for(i => made[i % 3] = !made[(i + 1) % 3])
+print(made)
+"#;
+    let row = "[true, false, false, true, false, false, true, false, true, false]";
+    let expected = [format!("{row} {row}"), "[true, false, false]".to_string()];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_no_opt(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}

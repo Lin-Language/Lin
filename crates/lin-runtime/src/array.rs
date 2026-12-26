@@ -2318,6 +2318,19 @@ pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagg
     }
 }
 
+/// `arr[idx] = flag` for a `Boolean[]` held as a tagged list, where generated code does not store
+/// the slot itself. Generated code tells LLVM that this writes no list header, so that a loop over
+/// flags keeps the tag, data, length and capacity it has read: a store by index into a tagged list
+/// writes the slot, the list's shape and what the old value counted, and nothing else.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_flag_slot_set(arr: *mut LinArray, idx: i64, flag: u8) {
+    let header = |a: *const LinArray| ((*a).elem_tag, (*a).data, (*a).len, (*a).cap);
+    let held = header(arr);
+    let value = crate::tagged::TaggedVal { tag: crate::tagged::TAG_BOOL, _pad: [0; 7], payload: u64::from(flag != 0) };
+    lin_array_set(arr, idx, &value);
+    assert!(header(arr) == held, "a store by index changed a list header");
+}
+
 /// `lin_array_set`, returning whether the value's reference was taken (moved in or released).
 unsafe fn array_store(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) -> bool {
     use crate::tagged::*;

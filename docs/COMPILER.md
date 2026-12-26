@@ -409,6 +409,8 @@ When the element type of an array is a known concrete scalar (any of `Int8`/`UIn
 
 (8- and 16-bit scalars use the analogous narrower variants.) Flat arrays store raw scalars (1–8 bytes per element) instead of `LinArrayElem` tagged unions (16 bytes each), giving a 5–10× improvement in numeric array access.
 
+`Boolean[]` is flat too where typed code made it, one byte a value (`elem_tag` `TAG_BOOL`), but its static type does not fix the form: a list that began as parsed or `AnyVal` data is tagged and is not converted when typed. Generated code therefore tests `elem_tag` when it reads, writes or pushes a flag (`bool_array_get`, `bool_array_set`, `bool_array_push`), and every runtime operation takes either form. `Boolean` is not a `FlatElemKind`. A flat list keeps the element shape it was given when viewed as `AnyVal`, for one case: an empty one, asked whether it is another list type, becomes a tagged list (`narrow::untype_empty_flags`). That happens only inside runtime calls, so compiled code reads the header again afterwards. A module-level list that another thread reads changes before the thread starts (`lin_mark_thread_visible`, bit `0x80` of the kind for a value holding no other list a test could change), so no two threads do it at once. A store into a tagged list of flags goes through `lin_array_set` or `lin_flag_slot_set`; the second carries the slot TBAA tag, as it writes no tag, data pointer, length or capacity, and checks that.
+
 ---
 
 ## Stage 6 — Runtime Library (`lin-runtime`)
