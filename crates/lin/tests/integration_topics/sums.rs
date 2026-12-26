@@ -15868,3 +15868,31 @@ print(await(far))
         r#"{"k": "v0", "f1": {"t": "s", "v": "s9"}, "f2": {"t": "n", "v": 9}}"#,
     ]);
 }
+
+/// Narrowing a union value held as a map to a variant projects a fresh record, whose sum or Null
+/// fields the record takes over.
+#[test]
+fn test_narrowed_variant_of_a_map_held_union_releases_its_sum_fields() {
+    let got = run(r##"
+import { print } from "std/io"
+type Inner = { "t": "n", "v": Int64 } | { "t": "s", "v": String }
+type R = { "a": String }
+type V = { "k": "v0", "f1": Inner | Null, "r": R | Null, "q": R, "i": Inner, "s": String | Null, "l": Int32[] | Null, "m": { String: Int32 }, "u": R | String }
+type W = { "k": "v1", "f1": Inner }
+type S = V | W
+val mk = (x: Int64): S =>
+  return { "k": "v0", "f1": { "t": "s", "v": "s${x}" }, "r": { "a": "r${x}" }, "q": { "a": "q${x}" }, "i": { "t": "n", "v": x }, "s": "w${x}", "l": [1, 2], "m": { "z": 1 }, "u": "u${x}" }
+val nulls = (x: Int64): S =>
+  return { "k": "v0", "f1": null, "r": null, "q": { "a": "q${x}" }, "i": { "t": "n", "v": x }, "s": null, "l": null, "m": {}, "u": { "a": "uu${x}" } }
+val again = (b: S): S =>
+  return match b
+    is V => { ...b }
+    else => b
+print(again(mk(3i64)))
+print(again(nulls(4i64)))
+"##);
+    assert_eq!(got, vec![
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s3"}, "r": {"a": "r3"}, "q": {"a": "q3"}, "i": {"t": "n", "v": 3}, "s": "w3", "l": [1, 2], "m": {"z": 1}, "u": "u3"}"#,
+        r#"{"k": "v0", "f1": null, "r": null, "q": {"a": "q4"}, "i": {"t": "n", "v": 4}, "s": null, "l": null, "m": {}, "u": {"a": "uu4"}}"#,
+    ]);
+}

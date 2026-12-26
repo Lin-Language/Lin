@@ -2263,11 +2263,11 @@ impl<'ctx> Codegen<'ctx> {
                 } else {
                     self.unbox_tagged_val_to_type(tagged, fty)
                 };
-                // A sum-typed field is read back via `sumnode_project_from_boxed`, which returns a FRESH
-                // +1 `*SumNode` the struct takes verbatim (retaining again leaked the subtree, #159); a
-                // nested packed record is likewise projected fresh.
+                // A sum or nullable sum field is handed back as a FRESH +1 `*SumNode` (or null) the struct takes
+                // verbatim; a nested packed record is likewise projected fresh.
                 let owned = (matches!(fty, Type::Object { .. }) && Self::sealed_fields(fty).is_some())
-                    || Self::is_sum_type(fty);
+                    || Self::is_sum_type(fty)
+                    || Type::nullable_sum(fty).is_some();
                 (v, fty.clone(), owned)
             }
         }
@@ -3452,8 +3452,12 @@ impl<'ctx> Codegen<'ctx> {
                     let s = self.compile_string_lit(&disc_val);
                     (k.clone(), s, fty.clone(), true)
                 } else {
-                    let v = self.sumnode_field_get(node, k, &payload, fty);
-                    (k.clone(), v, fty.clone(), false)
+                    // A field both layouts hold tagged is copied slot to slot; read at its own type, a
+                    // sum in the slot would be a fresh reference.
+                    let tagged = |t: &Type| Self::field_slot(t).is_tagged();
+                    let read_ty = if tagged(fty) && payload.get(k).is_some_and(tagged) { Type::TypeVar(u32::MAX) } else { fty.clone() };
+                    let v = self.sumnode_field_get(node, k, &payload, &read_ty);
+                    (k.clone(), v, read_ty, false)
                 }
             })
             .collect();
