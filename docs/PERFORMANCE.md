@@ -1350,6 +1350,60 @@ original alternating, best and median of 5, ms, the same journeys from both:
 | load the patterns | 40 / 40 | 111 / 125 |
 | 576 plans | 148 / 150 | 243 / 278 |
 
+### Lin and Rust, 2026-12-26
+
+Master `e1c06d01a` (2.2.0 plus the one-byte `Boolean[]`), `RUNS=5`, each cell the lower of two passes, min wall-clock ms, Lin
+and Rust in the same passes with nothing else running (1-minute load 4 to 6). The table is in
+`benchmarks/compare/results/2026-12-26.txt`.
+
+| Workload | Lin | Rust | Lin / Rust |
+|---|---:|---:|---:|
+| dijkstra | 108 | 835 | 0.13 |
+| interp | 698 | 727 | 0.96 |
+| parallel | 543 | 540 | 1.01 |
+| records | 1489 | 1542 | 0.97 |
+| nbody | 718 | 758 | 0.95 |
+| knucleotide | 651 | 1070 | 0.61 |
+| binarytrees | 748 | 1304 | 0.57 |
+| revcomp | 558 | 554 | 1.01 |
+| closures | 642 | 603 | 1.06 |
+| optres | 630 | 602 | 1.05 |
+| bytecode | 946 | 758 | 1.25 |
+| analytics | 456 | 740 | 0.62 |
+| csvparse | 646 | 1026 | 0.63 |
+| hashjoin | 856 | 1090 | 0.79 |
+| lists | 470 | 548 | 0.86 |
+| sudoku | 820 | 978 | 0.84 |
+
+Rust's time divided by Lin's, geometric mean: 1.17 over the 13 workloads the seven-language table uses for its first mean,
+1.17 with `lists` and `sudoku`, 1.32 with `dijkstra` too. `pipeline` (37 against 3872) and `recursion` (59 against 1296) are left out for the
+reason given below.
+
+Do not compare these times with those of other days. The machine ran most workloads about 10% faster than on 25 December: 2.1.1,
+2.2.0 and this master, five interleaved runs each, gave
+
+| Workload | 2.1.1 | 2.2.0 | Master |
+|---|---:|---:|---:|
+| recursion | 59 | 59 | 60 |
+| interp | 648 | 640 | 646 |
+| closures | 631 | 615 | 615 |
+| optres | 647 | 640 | 635 |
+| nbody | 744 | 734 | 738 |
+| dijkstra | 111 | 115 | 113 |
+| csvparse | 815 | 676 | 681 |
+| lists | 482 | 472 | 468 |
+
+RAPTOR, min of eight interleaved runs, ms, the same journeys from all three. The program built on 24 December is the one timed
+that day, when its group queries took 426 ms:
+
+| Phase | Lin | Lin, 24 December | Rust | Lin / Rust |
+|---|---:|---:|---:|---:|
+| load | 548 | 702 | 933 | 0.59 |
+| prepare | 346 | 387 | 469 | 0.74 |
+| group queries | 544 | 554 | 1024 | 0.53 |
+| range queries | 1580 | 1704 | 2897 | 0.55 |
+| whole run | 3062 | 3401 | 5397 | 0.57 |
+
 ### Lin and Rust, 2026-12-24
 
 Lin 2.1.0 (master `6d84c0a34`), `RUNS=5`, each cell the lower of two passes, min wall-clock ms. Lin and Rust ran one after

@@ -1,0 +1,41 @@
+# Lin and Rust, 2026-12-26, master e1c06d01a (2.2.0 plus one-byte Boolean[]), RUNS=5, two passes, lower of the two
+# LANGS="lin rs", both in the same passes on the same machine with nothing else running (1-minute load 4 to 6)
+# min wall-clock ms: workload, lin, rust
+dijkstra         108      835
+interp           698      727
+parallel         543      540
+recursion         59     1296
+pipeline          37     3872
+records         1489     1542
+nbody            718      758
+knucleotide      651     1070
+binarytrees      748     1304
+revcomp          558      554
+closures         642      603
+optres           630      602
+bytecode         946      758
+analytics        456      740
+csvparse         646     1026
+hashjoin         856     1090
+lists            470      548
+sudoku           820      978
+
+# median wall-clock ms (lower of the two passes): workload, lin, rust
+dijkstra         113      843
+interp           705      735
+parallel         544      541
+recursion         60     1307
+pipeline          37     3924
+records         1557     1586
+nbody            729      768
+knucleotide      659     1098
+binarytrees      779     1328
+revcomp          560      584
+closures         653      611
+optres           636      623
+bytecode         953      772
+analytics        463      767
+csvparse         658     1040
+hashjoin         914     1115
+lists            471      555
+sudoku           836      980
