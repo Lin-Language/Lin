@@ -304,7 +304,13 @@ impl Checker {
             self.note_generic_tails(value, &declared);
         }
         let typed = match self.ret_frames.last().and_then(|f| f.result_numbers.clone()) {
-            Some(expected) => self.widen_to_expected(typed, &expected),
+            Some(expected) => {
+                let typed = self.widen_to_expected(typed, &expected);
+                match value {
+                    Some(value) => self.check_result_of_other_literals(typed, value, &expected, value.span()),
+                    None => typed,
+                }
+            }
             None => typed,
         };
         if tail {

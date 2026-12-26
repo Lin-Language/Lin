@@ -7691,6 +7691,96 @@ fn test_nested_callbacks_that_cannot_meet_the_expected_result_are_checked_once()
     assert!(!ok && output.contains("Expected type"), "{output}");
 }
 
+// Literal types in the result a callback's caller fixes reach the literals the callback builds.
+#[test]
+fn test_a_callback_building_a_literal_takes_the_literal_types_of_the_expected_result() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { range, map, flatMap, reduce, findMap, tryMap } from "std/iter"
+import { sortBy } from "std/array"
+type St = { "kind": "idle" } | { "kind": "busy", "n": Int32 }
+type Conn = { "id": Int32, "state": St }
+type Item = { "tag": "a" | "b", "c": 1 | 2 }
+val mine = <T, U>(xs: T[], f: (T) => U): U[] => xs.map(x => f(x))
+val wrap = <T>(x: T) => { "id": 1, "state": x }
+val show = (cs: Conn[]) => print(cs)
+val mk = (): Conn[] => range(3, 4).map(i => { "id": i, "state": { "kind": "idle" } })
+
+show(range(3, 4).map(i => { "id": i, "state": { "kind": "idle" } }))
+print(mk())
+val field: { "cs": Conn[] } = { "cs": range(3, 4).map(i => i + 1).map(i => { "id": i, "state": { "kind": "idle" } }) }
+print(field)
+val deep: { "xs": Item[], "m": { String: St }, "t": [Int32, "a" | "b"] }[] = range(3, 4).map(i => { "xs": [{ "tag": "b", "c": 2 }], "m": { "k": { "kind": "idle" } }, "t": [i, "a"] })
+print(deep)
+val orNull: (Conn | Null)[] = range(3, 5).map(i => if i == 3 then null else { "id": i, "state": { "kind": "idle" } })
+print(orNull)
+val orError: (Conn | Error)[] = range(3, 5).map(i => if i == 3 then { "type": "error", "message": "x" } else { "id": i, "state": { "kind": "idle" } })
+print(orError)
+val returned: Conn[] = range(3, 5).map(i =>
+  if i == 3 then return { "id": i, "state": { "kind": "idle" } }
+  return { "id": i, "state": { "kind": "busy", "n": i } }
+)
+print(returned)
+val called: Conn[] = range(3, 4).map(i => wrap({ "kind": "idle" }))
+print(called)
+val flat: Conn[] = range(3, 4).flatMap(i => [{ "id": i, "state": { "kind": "idle" } }])
+print(flat)
+val folded: Conn = range(3, 4).reduce({ "id": 0, "state": { "kind": "idle" } }, (acc, i) => { "id": i, "state": { "kind": "idle" } })
+print(folded)
+val found: Conn | Null = range(3, 4).findMap(i => { "id": i, "state": { "kind": "idle" } })
+print(found)
+val tried: Conn[] | Error = [3].tryMap(i => { "id": i, "state": { "kind": "idle" } })
+print(tried)
+val own: Conn[] = [3].mine(i => { "id": i, "state": { "kind": "idle" } })
+print(own)
+val sorted: Item[] = range(3, 4).map(i => { "tag": "a", "c": 1 }).sortBy(x => x["c"])
+print(sorted)
+val extra: Item[] = range(3, 4).map(i => { "tag": "a", "c": 1, "more": i })
+print(extra)
+"#,
+    );
+    let idle = |id: i32| format!(r#"{{"id": {id}, "state": {{"kind": "idle"}}}}"#);
+    assert_eq!(out, [
+        format!("[{}]", idle(3)),
+        format!("[{}]", idle(3)),
+        format!(r#"{{"cs": [{}]}}"#, idle(4)),
+        r#"[{"xs": [{"tag": "b", "c": 2}], "m": {"k": {"kind": "idle"}}, "t": [3, "a"]}]"#.to_string(),
+        format!("[null, {}]", idle(4)),
+        format!(r#"[{{"type": "error", "message": "x"}}, {}]"#, idle(4)),
+        format!(r#"[{}, {{"id": 4, "state": {{"kind": "busy", "n": 4}}}}]"#, idle(3)),
+        format!("[{}]", idle(1)),
+        format!("[{}]", idle(3)),
+        idle(3),
+        idle(3),
+        format!("[{}]", idle(3)),
+        format!("[{}]", idle(3)),
+        r#"[{"tag": "a", "c": 1}]"#.to_string(),
+        r#"[{"tag": "a", "c": 1}]"#.to_string(),
+    ]);
+}
+
+#[test]
+fn test_a_callback_result_no_literal_type_takes_is_still_refused() {
+    for body in [r#"{ "tag": "z" }"#, r#"
+  val t = "a"
+  return { "tag": t }
+"#] {
+        let src = format!(
+            "import {{ range, map }} from \"std/iter\"\ntype I = {{ \"tag\": \"a\" | \"b\" }}\nval x: I[] = range(0, 1).map(i => {body})\n"
+        );
+        let (ok, output) = check_source(&src);
+        assert!(!ok && output.contains(r#"got { "tag": String }[]"#), "{output}");
+    }
+}
+
+#[test]
+fn test_nested_callbacks_that_cannot_meet_a_literal_type_are_checked_once() {
+    let body = (0..30).fold(r#"{ "tag": "z" }"#.to_string(), |body, i| format!("range(0, 1).map(i{i} => {body})"));
+    let src = format!("import {{ range, map }} from \"std/iter\"\ntype I = {{ \"tag\": \"a\" }}\nval x: I{} = {body}\n", "[]".repeat(30));
+    let (ok, output) = check_source(&src);
+    assert!(!ok && output.contains("Expected type"), "{output}");
+}
+
 // Where the result type is written, the same widening applies as where the caller fixes it.
 #[test]
 fn test_a_written_result_type_widens_the_numbers_in_a_literal() {
