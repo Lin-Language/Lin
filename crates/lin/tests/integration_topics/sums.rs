@@ -15748,3 +15748,123 @@ range(0, 200).for(i =>
         ]
     );
 }
+
+/// A `S | Null` field of a variant is read out of its slot as a fresh reference, which the reader releases.
+#[test]
+fn test_variant_field_holding_a_sum_or_null_is_read_without_leaking() {
+    let got = run(r##"
+import { toString } from "std/string"
+import { print } from "std/io"
+import { push } from "std/array"
+import { range, for } from "std/iter"
+import { async, await } from "std/async"
+
+type Inner = { "t": "n", "v": Int64 } | { "t": "s", "v": String }
+type V = { "k": "v0", "f1": Inner | Null, "f2": Inner }
+type W = { "k": "v1", "n": Int32 }
+type S = V | W
+
+val mk = (x: Int64): S =>
+  return { "k": "v0", "f1": { "t": "s", "v": "s${x}" }, "f2": { "t": "n", "v": x } }
+val none = (x: Int64): S =>
+  return { "k": "v0", "f1": null, "f2": { "t": "n", "v": x } }
+val show = (i: Inner | Null): String =>
+  return match i
+    is Null => "null"
+    else => toString(i)
+val take = (b: S): Inner | Null =>
+  return match b
+    is V => b["f1"]
+    else => null
+val bound = (b: S): String =>
+  match b
+    is V =>
+      val f = b["f1"]
+      val g = b["f1"]
+      return "${show(f)} ${show(g)}"
+    else => return "w"
+val kept = (b: S): (Inner | Null)[] =>
+  val out: (Inner | Null)[] = []
+  match b
+    is V =>
+      out.push(b["f1"])
+      out.push(b["f1"])
+    else => print("w")
+  return out
+val again = (b: S): S =>
+  return match b
+    is V => { ...b, "k": "v0" }
+    else => b
+val narrowed = (b: S): String =>
+  match b
+    is V =>
+      val f = b["f1"]
+      match f
+        is Null => return "none"
+        else => return "${f["t"]} ${f["v"]}"
+    else => return "w"
+val same = (a: S, b: S): Boolean =>
+  return a == b
+val all: S[] = []
+range(0, 3).for(i =>
+  all.push(mk(i))
+  all.push(none(i))
+)
+all.for(s =>
+  print(show(take(s)))
+  print(bound(s))
+  print(kept(s))
+  print(again(s))
+  print(narrowed(s))
+  print(s)
+  print(same(s, again(s)))
+)
+val far = async(() => again(mk(9)))
+print(await(far))
+"##);
+    assert_eq!(got, vec![
+        r#"{"t": "s", "v": "s0"}"#,
+        r#"{"t": "s", "v": "s0"} {"t": "s", "v": "s0"}"#,
+        r#"[{"t": "s", "v": "s0"}, {"t": "s", "v": "s0"}]"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s0"}, "f2": {"t": "n", "v": 0}}"#,
+        r#"s s0"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s0"}, "f2": {"t": "n", "v": 0}}"#,
+        r#"true"#,
+        r#"null"#,
+        r#"null null"#,
+        r#"[null, null]"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 0}}"#,
+        r#"none"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 0}}"#,
+        r#"true"#,
+        r#"{"t": "s", "v": "s1"}"#,
+        r#"{"t": "s", "v": "s1"} {"t": "s", "v": "s1"}"#,
+        r#"[{"t": "s", "v": "s1"}, {"t": "s", "v": "s1"}]"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s1"}, "f2": {"t": "n", "v": 1}}"#,
+        r#"s s1"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s1"}, "f2": {"t": "n", "v": 1}}"#,
+        r#"true"#,
+        r#"null"#,
+        r#"null null"#,
+        r#"[null, null]"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 1}}"#,
+        r#"none"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 1}}"#,
+        r#"true"#,
+        r#"{"t": "s", "v": "s2"}"#,
+        r#"{"t": "s", "v": "s2"} {"t": "s", "v": "s2"}"#,
+        r#"[{"t": "s", "v": "s2"}, {"t": "s", "v": "s2"}]"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s2"}, "f2": {"t": "n", "v": 2}}"#,
+        r#"s s2"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s2"}, "f2": {"t": "n", "v": 2}}"#,
+        r#"true"#,
+        r#"null"#,
+        r#"null null"#,
+        r#"[null, null]"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 2}}"#,
+        r#"none"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 2}}"#,
+        r#"true"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s9"}, "f2": {"t": "n", "v": 9}}"#,
+    ]);
+}
