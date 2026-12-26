@@ -2083,3 +2083,219 @@ print(toString(g(1)))
     assert!(out.contains("unreachable code: control never gets here"), "{out}");
     assert_eq!(run(&source), vec!["1", "[1, 2]"]);
 }
+
+#[test]
+fn test_a_call_before_the_definition_reads_the_declared_return_type() {
+    let dir = std::env::temp_dir().join(format!("lin_forward_ret_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mod_types.lin"), r##"export type Fail = Error
+export type Pt = { "x": Int32, "y": Int32 }
+export type Wrapped<T> = { "value": T }
+export type Tagged = Error & { "path": String }
+"##).unwrap();
+    let main = r##"import { print } from "std/io"
+import { Fail, Pt, Wrapped, Tagged } from "{dir}/mod_types"
+import { date, Date } from "std/datetime"
+import { async, await } from "std/async"
+import { toString } from "std/string"
+
+val viaAlias = (n: Int32) =>
+  val e = alias2(n)
+  return "${e["message"]} ${e}"
+val viaImported = (n: Int32) =>
+  val e = imported(n)
+  return "${e["message"]} ${e}"
+val viaGeneric = (n: Int32) =>
+  val e = generic(n)
+  return "${e["value"]["message"]} ${e}"
+val viaTagged = (n: Int32) =>
+  val e = tagged(n)
+  return "${e["message"]} ${e["path"]} ${e}"
+val viaLaterType = (n: Int32) =>
+  val e = laterType(n)
+  return "${e["message"]} ${e}"
+val viaDate = () =>
+  val d = aDate()
+  return match d
+    is Error => d["message"]
+    else => "${d["day"]} ${d}"
+val viaInferred = (n: Int32) =>
+  val e = inferred(n)
+  return "${e["message"]} ${e}"
+val viaDefault = (n: Int32) =>
+  val e = withDefault(n)
+  return "${e["message"]} ${e} ${withDefault(n, "q")["message"]}"
+val viaOverload = (n: Int32) => "${over(n)["message"]} ${over("s")["message"]}"
+val viaMutual = (n: Int32) => "${ping(n)["message"]} ${ping(n + 1)}"
+val viaValue = (n: Int32) =>
+  val f = laterValue
+  val rec = { "f": laterValue }
+  val g = rec["f"]
+  val h: (Int32) => Error = laterValue
+  return "${f(n)["message"]} ${g(n)} ${h(n)}"
+val viaTail = (n: Int32): Error => tailTarget(n)
+val viaAsync = (n: Int32) =>
+  val p = async(() => asyncTarget(n))
+  val r = await(p)
+  return "${r}"
+val countdown = (n: Int32): Error =>
+  if n <= 0 then
+    return { "type": "error", "message": "done" }
+  val deeper = countdown(n - 1)
+  return { "type": "error", "message": "${n}>${deeper["message"]}" }
+val outer = (n: Int32) =>
+  val first = (k: Int32) =>
+    val e = second(k)
+    return "${e["message"]} ${e}"
+  val second = (k: Int32): Error =>
+    return { "type": "error", "message": "nested ${k}" }
+  return first(n)
+val viaLambdaParam = (n: Int32) => apply(laterValue, n)
+val apply = (f: (Int32) => Error, n: Int32) => "${f(n)}"
+
+type E1 = Error
+type E2 = E1
+val alias2 = (n: Int32): E2 =>
+  return { "type": "error", "message": "alias ${n}" }
+val imported = (n: Int32): Fail =>
+  return { "type": "error", "message": "imported ${n}" }
+val generic = (n: Int32): Wrapped<Error> =>
+  return { "value": { "type": "error", "message": "generic ${n}" } }
+val tagged = (n: Int32): Tagged =>
+  return { "type": "error", "message": "tagged ${n}", "path": "p" }
+val laterType = (n: Int32): Late =>
+  return { "type": "error", "message": "late ${n}" }
+type Late = Error
+val aDate = (): Date | Error =>
+  return date(2024i64, 1i64, 2i64)
+val inferred = (n: Int32) =>
+  return { "type": "error", "message": "inferred ${n}" }
+val withDefault = (n: Int32, s: String = "d"): Error =>
+  return { "type": "error", "message": "${s}${n}" }
+val over = (n: Int32): Error =>
+  return { "type": "error", "message": "int ${n}" }
+val over = (s: String): Error =>
+  return { "type": "error", "message": "str ${s}" }
+val ping = (n: Int32): Error =>
+  return if n <= 0 then { "type": "error", "message": "ping ${n}" } else pong(n - 1)
+val pong = (n: Int32): Error =>
+  return if n <= 0 then { "type": "error", "message": "pong ${n}" } else ping(n - 1)
+val laterValue = (n: Int32): Error =>
+  return { "type": "error", "message": "value ${n}" }
+val tailTarget = (n: Int32): Error =>
+  return { "type": "error", "message": "tail ${n}" }
+val asyncTarget = (n: Int32): Error =>
+  return { "type": "error", "message": "async ${n}" }
+
+print(viaAlias(1))
+print(viaImported(2))
+print(viaGeneric(3))
+print(viaTagged(4))
+print(viaLaterType(5))
+print(viaDate())
+print(viaInferred(6))
+print(viaDefault(7))
+print(viaOverload(8))
+print(viaMutual(3))
+print(viaValue(9))
+print("${viaTail(10)}")
+print(viaAsync(11))
+print(outer(12))
+print(viaLambdaParam(13))
+print("${countdown(2)}")
+"##.replace("{dir}", dir.to_str().unwrap());
+    let want = [
+        r##"alias 1 {"type": "error", "message": "alias 1"}"##,
+        r##"imported 2 {"type": "error", "message": "imported 2"}"##,
+        r##"generic 3 {"value": {"type": "error", "message": "generic 3"}}"##,
+        r##"tagged 4 p {"type": "error", "message": "tagged 4", "path": "p"}"##,
+        r##"late 5 {"type": "error", "message": "late 5"}"##,
+        r##"2 {"year": 2024, "month": 1, "day": 2}"##,
+        r##"inferred 6 {"type": "error", "message": "inferred 6"}"##,
+        r##"d7 {"type": "error", "message": "d7"} q7"##,
+        r##"int 8 str s"##,
+        r##"pong 0 {"type": "error", "message": "ping 0"}"##,
+        r##"value 9 {"type": "error", "message": "value 9"} {"type": "error", "message": "value 9"}"##,
+        r##"{"type": "error", "message": "tail 10"}"##,
+        r##"{"type": "error", "message": "async 11"}"##,
+        r##"nested 12 {"type": "error", "message": "nested 12"}"##,
+        r##"{"type": "error", "message": "value 13"}"##,
+        r##"{"type": "error", "message": "2>1>done"}"##,
+    ];
+    assert_eq!(run(&main), want);
+    let mut unoptimised = lin_cmd();
+    unoptimised.env("LIN_NO_OPT", "1");
+    let out = Command::new(compiled_ok(unoptimised, &main)).output().expect("run the unoptimised build");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), want);
+}
+
+#[test]
+fn test_a_function_read_before_it_is_defined_returns_what_an_annotated_binding_would() {
+    let source = prog(
+        r##"
+type N = { "type": "error", "message": String }
+val early = () =>
+  val n: N = { "type": "error", "message": "a" }
+  val w = late(n)
+  w["message"] = "changed"
+  return n["message"]
+val late = (e: N): Error =>
+  return e
+val after = () =>
+  val n: N = { "type": "error", "message": "a" }
+  val w = late(n)
+  w["message"] = "changed"
+  return n["message"]
+val bound = () =>
+  val n: N = { "type": "error", "message": "a" }
+  val w: Error = n
+  w["message"] = "changed"
+  return n["message"]
+print("${early()} ${after()} ${bound()}")
+"##,
+    );
+    assert_eq!(run(&source), vec!["a a a"]);
+}
+
+#[test]
+fn test_error_returns_across_an_import_cycle() {
+    let dir = std::env::temp_dir().join(format!("lin_forward_cycle_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.lin"), r##"import { useMk, viaVal } from "./b"
+import { print } from "std/io"
+export val mk = (n: Int32): Error =>
+  return { "type": "error", "message": "a ${n}" }
+export val mk2 = (n: Int32): Int32 | Error =>
+  return if n > 5 then n else mk(n)
+export val go = (): Null =>
+  print(useMk(3))
+  print(viaVal(4))
+"##).unwrap();
+    std::fs::write(dir.join("b.lin"), r##"import { mk, mk2 } from "./a"
+export val useMk = (n: Int32): String =>
+  val e = mk(n)
+  return "${e["message"]} ${e}"
+export val viaVal = (n: Int32): String =>
+  val e = mk2(n)
+  return if e is Error then "err ${e["message"]}" else "ok ${e}"
+"##).unwrap();
+    let from_a = r##"import { go } from "{dir}/a"
+go()
+"##;
+    let from_b = r##"import { useMk, viaVal } from "{dir}/b"
+import { mk } from "{dir}/a"
+import { print } from "std/io"
+print("${useMk(1)} ${viaVal(2)} ${mk(9)}")
+"##;
+    let at = dir.to_str().unwrap();
+    assert_eq!(
+        run(&from_a.replace("{dir}", at)),
+        vec![r#"a 3 {"type": "error", "message": "a 3"}"#, "err a 4"]
+    );
+    assert_eq!(
+        run(&from_b.replace("{dir}", at)),
+        vec![r#"a 1 {"type": "error", "message": "a 1"} err a 2 {"type": "error", "message": "a 9"}"#]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
