@@ -418,11 +418,11 @@ pub struct Checker {
     /// keyed by name. Populated during `forward_declare_types` so error messages can show
     /// the source-level shape of a Named type even before `check_stmt` has resolved it.
     pub(crate) raw_type_decls: std::collections::HashMap<String, lin_parse::ast::TypeExpr>,
-    /// Lambdas whose body did not type towards the result their caller fixes.
     /// Expressions `check_again` could not type.
     failed_checks: std::collections::HashSet<(u32, u32, u32)>,
     /// Set while the branches of an `if` or `match` are each checked against a list type.
     push_lists: bool,
+    /// Lambdas whose body did not type towards the result their caller fixes.
     failed_result_types: std::collections::HashSet<(u32, u32, u32)>,
     /// Expected RESULT type for the IMMEDIATELY-NEXT generic call/dot-call inference (ADR-017).
     /// Set by `check_expr` just before it falls through to `infer_expr` for a `Call`/`DotCall`

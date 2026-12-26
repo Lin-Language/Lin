@@ -62,10 +62,7 @@ impl<'a> Source<'a> {
             }
             Expr::Function { body, .. } => self.expr(body),
             _ => {
-                let mut children = Vec::new();
-                for_each_child(expr, &mut |child| children.push(child as *const Expr));
-                // SAFETY: every child is borrowed from `expr`, which lives for `'a`.
-                children.into_iter().for_each(|child| self.expr(unsafe { &*child }));
+                for_each_child(expr, &mut |child| self.expr(child));
             }
         }
     }
