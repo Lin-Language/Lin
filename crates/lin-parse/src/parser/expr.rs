@@ -780,6 +780,11 @@ impl Parser {
                     // The sub-parser's diagnostics (a bad escape in a nested string, a malformed
                     // expression) must reach the caller; dropping them compiled the expression to `null`.
                     self.diagnostics.append(&mut sub_parser.diagnostics);
+                    for warning in sub_parser.warnings {
+                        if !self.warnings.iter().any(|w| w.span == warning.span) {
+                            self.warnings.push(warning);
+                        }
+                    }
                     string_parts.push(StringPart::Expr(expr));
                 }
             }
