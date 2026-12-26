@@ -3307,7 +3307,19 @@ unsafe fn copy_all_retaining(out: *mut LinArray, src: *const LinArray) {
         SEALED_PTR_ARRAY_TAG if (*out).elem_tag == SEALED_PTR_ARRAY_TAG && crate::sealed::named_desc_same((*out).elem_named_desc, (*src).elem_named_desc) => {
             let len = (*src).len as usize;
             let from = (*src).data as *const *mut u8;
-            for i in 0..len {
+            let mut done = 0;
+            // With room for every slot, each record up to the first empty one needs only its
+            // reference taken.
+            if (*out).len + len as u64 <= (*out).cap {
+                let to = ((*out).data as *mut *mut u8).add((*out).len as usize);
+                done = crate::memory::retain_run(from, to, len);
+                #[cfg(feature = "shared-rc")]
+                for i in 0..done {
+                    seal_shell_if_immortal(out, *to.add(i));
+                }
+                (*out).len += done as u64;
+            }
+            for i in done..len {
                 let sptr = *from.add(i);
                 if sptr.is_null() {
                     let boxed = lin_array_get_tagged(src, i as i64);
