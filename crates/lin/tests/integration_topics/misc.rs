@@ -4784,3 +4784,31 @@ print([s8 == s16, s16 == s8, w8 == w16, w16 == w8, s8 == s32, s32 == s8])
         assert_eq!(sanitized, expected);
     }
 }
+
+// A sanitiser has an allocator of its own, and reports this itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_running_out_of_memory_says_so() {
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let bin_path = compiled_ok(
+        lin_cmd(),
+        r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+var seen: { String: Int32 } = {}
+print("start")
+range(0, 100000000).for(i => seen["k${i}"] = i)
+"#,
+    );
+    let out = std::process::Command::new("bash")
+        .args(["-c", "ulimit -v 300000 && exec \"$0\""])
+        .arg(&bin_path)
+        .output()
+        .expect("failed to run binary");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.starts_with("Runtime error: out of memory ("), "{stderr}");
+    assert!(stderr.ends_with(" bytes asked for)\n"), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "start\n");
+}
