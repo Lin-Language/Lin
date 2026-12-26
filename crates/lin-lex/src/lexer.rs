@@ -604,7 +604,9 @@ impl Lexer {
         let value = if negative { -i128::from(magnitude) } else { i128::from(magnitude) };
         match suffix.and_then(NumSuffix::int_range) {
             Some((name, lo, hi)) => {
-                if value < lo || value > hi {
+                // `-5u64` is the `UInt64` with the bits of -5, as far down as `Int64` goes.
+                let lowest = if suffix == Some(NumSuffix::U64) { i64::MIN.into() } else { lo };
+                if value < lowest || value > hi {
                     return self.bad_number(start, |text| {
                         format!("literal {text} is out of range for type {name} ({lo} to {hi})")
                     });

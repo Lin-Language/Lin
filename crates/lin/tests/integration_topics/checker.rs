@@ -7392,6 +7392,43 @@ print(match a
     assert_eq!(run_no_opt(source), expected);
 }
 
+/// A negated `u64` literal is the `UInt64` with those bits, folded into the literal or not.
+#[test]
+fn test_negated_u64_literals_wrap() {
+    let source = r#"import { print } from "std/io"
+
+print(-5u64)
+print("${-5u64} ${-5000000000u64} ${-0x5u64}")
+print(- 5u64)
+print(-5000000000u64)
+print(-4658895280553007687u64)
+print(-9223372036854775808u64)
+print(-0x8000000000000000u64)
+val a: UInt64 = -5u64
+print(a + 1u64)
+val f = (x: UInt64) => x
+print(f(-5u64))
+print(match a
+  is -5u64 => "matched"
+  else => "missed"
+)
+"#;
+    let expected = vec![
+        "18446744073709551611",
+        "18446744073709551611 18446744068709551616 18446744073709551611",
+        "18446744073709551611",
+        "18446744068709551616",
+        "13787848793156543929",
+        "9223372036854775808",
+        "9223372036854775808",
+        "18446744073709551612",
+        "18446744073709551611",
+        "matched",
+    ];
+    assert_eq!(run(source), expected);
+    assert_eq!(run_no_opt(source), expected);
+}
+
 /// A literal with no value of its type is an error that names it.
 #[test]
 fn test_literals_out_of_range_are_compile_errors() {
@@ -7408,8 +7445,9 @@ fn test_literals_out_of_range_are_compile_errors() {
         ("val a = 0x100u8", "literal 0x100u8 is out of range for type UInt8 (0 to 255)".to_string()),
         ("val a = 0x80i8", "literal 0x80i8 is out of range for type Int8 (-128 to 127)".to_string()),
         ("val a = -129i8", "literal -129i8 is out of range for type Int8".to_string()),
-        ("val a = -1u64", "literal -1u64 is out of range for type UInt64".to_string()),
-        ("val a = -5000000000u64", "literal -5000000000 is out of range for type UInt64".to_string()),
+        ("val a = -1u8", "literal -1u8 is out of range for type UInt8".to_string()),
+        ("val a: UInt64 = -5", "cannot be a UInt64".to_string()),
+        ("val a = -0x8000000000000001u64", "literal -0x8000000000000001u64 is out of range for type UInt64".to_string()),
         ("val a = 0xffffffffffffffffu32", "out of range for type UInt32".to_string()),
         ("val a = 18446744073709551615i64", "out of range for type Int64".to_string()),
         ("val a = -0x8000000000000001", "literal -0x8000000000000001 is out of range for type Int64".to_string()),
