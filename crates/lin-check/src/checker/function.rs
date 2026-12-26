@@ -969,7 +969,7 @@ impl Checker {
             }
         };
         let mut typed_body = match &declared_ret {
-            Some(d) if d.is_integer() => Self::widen_arith_to(typed_body, d),
+            Some(d) => self.widen_to_expected(typed_body, d),
             _ => typed_body,
         };
         if let Some(declared) = &declared_ret {
@@ -1585,7 +1585,7 @@ impl Checker {
         };
         let typed_body_raw = match &result_numbers {
             Some(expected) => {
-                let typed = self.widen_literal_result(typed_body_raw, expected);
+                let typed = self.widen_to_expected(typed_body_raw, expected);
                 self.check_result_of_other_widths(typed, body, expected, span)
             }
             None => typed_body_raw,
@@ -1607,7 +1607,7 @@ impl Checker {
             }
         };
         let mut typed_body = match &declared_ret {
-            Some(d) if d.is_integer() => Self::widen_arith_to(typed_body, d),
+            Some(d) => self.widen_to_expected(typed_body, d),
             None if expected_ret.is_integer() => Self::widen_arith_to(typed_body, expected_ret),
             _ => typed_body,
         };

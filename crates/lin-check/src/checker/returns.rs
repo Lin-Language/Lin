@@ -304,14 +304,14 @@ impl Checker {
             self.note_generic_tails(value, &declared);
         }
         let typed = match self.ret_frames.last().and_then(|f| f.result_numbers.clone()) {
-            Some(expected) => self.widen_literal_result(typed, &expected),
+            Some(expected) => self.widen_to_expected(typed, &expected),
             None => typed,
         };
         if tail {
             return Ok(typed);
         }
         let typed = match self.ret_frames.last().and_then(|f| f.declared.clone().or_else(|| f.hint.clone())) {
-            Some(d) if d.is_integer() => Self::widen_arith_to(typed, &d),
+            Some(d) => self.widen_to_expected(typed, &d),
             _ => typed,
         };
         let ty = typed.ty();

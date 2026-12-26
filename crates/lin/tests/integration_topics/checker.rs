@@ -7662,3 +7662,104 @@ fn test_nested_callbacks_that_cannot_meet_the_expected_result_are_checked_once()
     let (ok, output) = check_source(&src);
     assert!(!ok && output.contains("Expected type"), "{output}");
 }
+
+// Where the result type is written, the same widening applies as where the caller fixes it.
+#[test]
+fn test_a_written_result_type_widens_the_numbers_in_a_literal() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+type S = { "d": Int64 }
+type U = { "d": Int64 | Null }
+type T = { "d": Int64 | String }
+val big = 1000000000
+val i: Int32 = 3
+val a: S = { "d": if i > 1 then i * big else 0 }
+print(a)
+val b: Int64 = if i > 1 then i * big else 0
+print(b)
+val c = range(3, 4).map((q): Int64[] => [if q > 1 then q * big else 0, 1])
+print(c)
+val d = range(3, 4).map((q): S => { "d": match q
+  is 3 => q * big
+  else => 1 })
+print(d)
+val e: U = { "d": 19000i64 + i * big }
+print(e)
+val f: { String: Int64 | Null } = { "a": -(i * big), "b": 1 }
+print(f)
+val g: T = { "d": i * big }
+print(g)
+val h = range(3, 4).map((q): S | Null => if q > 2 then { "d": q * big } else null)
+print(h)
+val j: S | Null = if i > 2 then { "d": i * big } else null
+print(j)
+var v: Int64 = 0
+v = if i > 1 then i * big else 0
+print(v)
+var k: U = { "d": 0 }
+k["d"] = i * big
+print(k)
+val l: (Int64 | String)[][] = range(3, 4).map(q => [q * big, 1])
+print(l)
+val m: (Int64 | Null)[] = range(3, 4).map(q => q * big)
+print(m)
+"#,
+    );
+    assert_eq!(out, [
+        r#"{"d": 3000000000}"#,
+        "3000000000",
+        "[[3000000000, 1]]",
+        r#"[{"d": 3000000000}]"#,
+        r#"{"d": 3000019000}"#,
+        r#"{"a": -3000000000, "b": 1}"#,
+        r#"{"d": 3000000000}"#,
+        r#"[{"d": 3000000000}]"#,
+        r#"{"d": 3000000000}"#,
+        "3000000000",
+        r#"{"d": 3000000000}"#,
+        "[[3000000000, 1]]",
+        "[3000000000]",
+    ]);
+}
+
+// Shapes on which typing a lambda towards its expected result must not be tried, or must end.
+#[test]
+fn test_a_recursive_expected_result_ends_and_a_hidden_record_is_left_alone() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { range, map, for } from "std/iter"
+import { length } from "std/array"
+type N = { "s": String, "ks": (N | Null)[] }
+val ln = (s: String): N => { "s": s, "ks": [] }
+range(0, 1).for(i =>
+  val m: N = { "s": "m", "ks": range(0, 4).map(j => if j == 1 then null else ln("m${j}")) }
+  return print(length(m["ks"]))
+)
+type Tree = { "l": Tree | Null, "v": Int32 }
+val leaf: Tree = { "l": null, "v": 1 }
+val trees: Tree[] = range(0, 1).map(i => { "l": leaf, "v": i })
+print(trees)
+val mk = (o: { "b": Int32 }) =>
+  var g = () => [o]
+  return g
+val mk2 = (o: { "b": Int32 }) => () => () => [o]
+val mk3 = (o: { "b": Int32 }) =>
+  var g = () => [{ "b": 0 }]
+  g = () => [o]
+  return g
+print(mk3({ "b": 3, "a": "s" })()[0]["b"])
+print(mk({ "b": 1, "a": "s" })()[0]["b"])
+print(mk2({ "b": 2, "a": "s" })()()[0]["b"])
+"#,
+    );
+    assert_eq!(out, ["4", r#"[{"l": {"l": null, "v": 1}, "v": 0}]"#, "3", "1", "2"]);
+}
+
+// A suffixed literal keeps its type, so one too wide for its slot is still refused.
+#[test]
+fn test_a_suffixed_literal_is_not_narrowed_by_the_annotation() {
+    for source in ["val x: Int32 = 5i64\n", "val x: { \"d\": Int32 } = { \"d\": 5i64 }\n", "val x: { \"d\": Int32 } | Null = if true then { \"d\": 5i64 } else null\n"] {
+        assert!(!check_source(source).0, "{}", source);
+    }
+}

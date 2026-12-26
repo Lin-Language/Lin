@@ -452,7 +452,7 @@ impl Checker {
         let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, in_fn_ctx);
         // A declared return type inside clears the mark, and an error may leave it cleared.
         let guessed = self.guessed_expectation;
-        let r = self.check_expr_in_context(expr, expected);
+        let r = self.check_expr_in_context(expr, expected).map(|typed| self.widen_to_expected(typed, expected));
         self.guessed_expectation = guessed;
         self.function_typed_context = prev_fn_ctx;
         r
@@ -2030,7 +2030,10 @@ impl Checker {
         // Contextual integer widening (ADR-019): compute integer arithmetic in the wider expected
         // type rather than at the operands' width and widening only the result. Must run BEFORE the
         // compatibility check (a mixed-signedness root like `Int32 + UInt8` infers `Int64`).
-        let inferred = if expected.is_integer()
+        // A number itself is left to the check: only the numbers a literal holds are rewritten here.
+        let inferred = if !expected.is_numeric() {
+            self.widen_to_expected(inferred, expected)
+        } else if expected.is_integer()
             && (inferred.ty().is_integer()
                 || matches!(inferred, TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. }))
         {
@@ -4542,6 +4545,7 @@ impl Checker {
     pub(crate) fn check_branch_against(&mut self, body: &Expr, expected: &Type) -> Result<TypedExpr, Diagnostic> {
         // First try the bidirectional refinement path (object/string-literal/nested if/match).
         let typed = self.check_expr_branch_inner(body, expected)?;
+        let typed = self.widen_to_expected(typed, expected);
         let typed = self.settle_anyval(typed, expected)?;
         let ty = typed.ty();
         let unchecked = self.lenient_json || self.takes_anything(expected) || Self::kind_check_suffices(expected);

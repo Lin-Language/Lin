@@ -65,6 +65,7 @@ impl Checker {
                         }
                     }
                     Some(Type::Map { value: want, .. }) => {
+                        let before: Vec<Type> = fields.iter().map(|(_, v)| v.ty()).chain(computed_fields.iter().map(|(_, v)| v.ty())).collect();
                         let values = fields.iter_mut().map(|(_, v)| v).chain(computed_fields.iter_mut().map(|(_, v)| v));
                         for value in values {
                             let taken = std::mem::replace(value, TypedExpr::NullLit(span));
@@ -72,7 +73,7 @@ impl Checker {
                         }
                         if spreads.is_empty() {
                             let types: Vec<Type> = fields.iter().map(|(_, v)| v.ty()).chain(computed_fields.iter().map(|(_, v)| v.ty())).collect();
-                            if !types.is_empty() && types.iter().all(|t| t == &**want) {
+                            if types != before && types.iter().all(|t| t == &**want) {
                                 match &mut ty {
                                     Type::Map { value, .. } => *value = want.clone(),
                                     Type::Object { fields: have, .. } => have.values_mut().for_each(|t| *t = (**want).clone()),
@@ -89,6 +90,7 @@ impl Checker {
                 let target = self.literal_member(expected, |t| matches!(t, Type::Array(_) | Type::FixedArray(_)));
                 if spreads.is_empty() {
                     let count = elements.len();
+                    let before: Vec<Type> = elements.iter().map(|e| e.ty()).collect();
                     for (i, element) in elements.iter_mut().enumerate() {
                         let want = match &target {
                             Some(Type::Array(want)) => &**want,
@@ -98,11 +100,17 @@ impl Checker {
                         let taken = std::mem::replace(element, TypedExpr::NullLit(span));
                         *element = self.widen_literal_entry(taken, want);
                     }
+                    let changed = elements.iter().map(|e| e.ty()).ne(before);
                     match &mut ty {
+                        _ if !changed => {}
                         Type::Array(have) => {
                             if let Some(first) = elements.first().map(|e| e.ty()) {
                                 if elements.iter().all(|e| e.ty() == first) {
                                     **have = first;
+                                } else if let Some(Type::Array(want)) = &target {
+                                    if elements.iter().all(|e| self.types_compatible(&e.ty(), want)) {
+                                        *have = want.clone();
+                                    }
                                 }
                             }
                         }
@@ -127,7 +135,8 @@ impl Checker {
         attempt: impl FnOnce(&mut Self) -> Result<TypedExpr, Diagnostic>,
     ) -> Option<TypedExpr> {
         let key = (lambda.file_id, lambda.start, lambda.end);
-        if self.failed_result_types.contains(&key) {
+        // Towards a type parameter of an enclosing function there is nothing to aim at.
+        if holds_type_param(expected) || self.failed_result_types.contains(&key) {
             return None;
         }
         let snapshot = self.checker_state_snapshot();
@@ -166,6 +175,7 @@ impl Checker {
             (Type::Never, _) => true,
             (Type::Union(members), w) => members.iter().all(|m| deeper(m, &w)),
             (h, Type::Union(members)) => members.iter().any(|m| deeper(&h, m)),
+            (Type::Object { fields: h, .. }, Type::Map { value: w, .. }) => h.values().all(|h| deeper(h, &w)),
             (h, w) if h.is_numeric() && w.is_numeric() => true,
             (Type::Array(h), Type::Array(w)) => deeper(&h, &w),
             (Type::Map { value: h, .. }, Type::Map { value: w, .. }) => deeper(&h, &w),
@@ -179,15 +189,17 @@ impl Checker {
 
     /// Whether a value of `ty` holds numbers inside it.
     pub(super) fn holds_numbers(&self, ty: &Type) -> bool {
+        // Each alias is walked once, wherever it is met, so a recursive type ends.
         fn walk(checker: &Checker, ty: &Type, seen: &mut std::collections::HashSet<String>) -> bool {
-            if let Type::Named(name) = ty {
-                if !seen.insert(name.clone()) {
-                    return false;
-                }
-            }
             let mut inside = |t: &Type| t.is_numeric() || walk(checker, t, seen);
-            match checker.expand_named_aliases(ty) {
-                Type::Array(t) | Type::Map { value: t, .. } => inside(&t),
+            match ty {
+                Type::Named(name) => {
+                    seen.insert(name.clone()) && {
+                        let resolved = checker.expand_named_aliases(ty);
+                        !matches!(resolved, Type::Named(_)) && walk(checker, &resolved, seen)
+                    }
+                }
+                Type::Array(t) | Type::Map { value: t, .. } => inside(t),
                 Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(inside),
                 Type::Object { fields, .. } => fields.values().any(inside),
                 _ => false,
@@ -212,20 +224,59 @@ impl Checker {
         }
     }
 
+    /// The one widening rule for a value put where `expected` is written or fixed (spec §21): an
+    /// integer expression is computed in the slot's integer type, and so is each one a literal holds.
+    pub(crate) fn widen_to_expected(&mut self, typed: TypedExpr, expected: &Type) -> TypedExpr {
+        if !expected.is_numeric() && !self.holds_numbers(expected) {
+            return typed;
+        }
+        self.widen_literal_entry(typed, expected)
+    }
+
     fn widen_literal_entry(&mut self, value: TypedExpr, want: &Type) -> TypedExpr {
+        // A number already boxed into a wider slot is widened before the box.
+        if let TypedExpr::Coerce { expr, to, span, .. } = &value {
+            if !to.is_numeric() && expr.ty().is_numeric() {
+                let (to, span) = (to.clone(), *span);
+                let inner = self.widen_literal_entry((**expr).clone(), want);
+                return TypedExpr::Coerce { span, from: inner.ty(), to, expr: Box::new(inner) };
+            }
+        }
         let numeric = self.literal_member(want, |t| t.is_numeric());
         let Some(want_number) = numeric else { return self.widen_literal_result(value, want) };
+        let in_union = !self.expand_named_aliases(want).is_numeric();
+        // A union's float member converts no plain value, which keeps the tag it has; the values of
+        // an `if` or `match` are converted, as when they are checked against the union.
+        if in_union && want_number.is_float() && !matches!(value, TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. }) {
+            return value;
+        }
+        if value.ty().is_numeric() && in_union {
+            let before = value.ty();
+            let widened = self.widen_literal_entry(value, &want_number);
+            if widened.ty() == before {
+                return widened;
+            }
+            return TypedExpr::Coerce { span: widened.span(), from: widened.ty(), to: want.clone(), expr: Box::new(widened) };
+        }
         let value = Self::widen_arith_to(value, &want_number);
         let have = value.ty();
         if have == want_number || !have.is_numeric() {
             return value;
         }
+        // `Int32` is what an unsuffixed literal infers as, and such a literal takes the slot's type.
         if let TypedExpr::IntLit(v, _, span) = value {
-            if let Some((lo, hi)) = integer_range(&want_number) {
+            if let Some((lo, hi)) = integer_range(&want_number).filter(|_| have == Type::Int32 || Self::int_widens_into(&have, &want_number)) {
+
                 if (v as i128) >= lo && (v as i128) <= hi {
                     return TypedExpr::IntLit(v, want_number, span);
                 }
                 return value;
+            }
+        }
+        // A float literal takes a `Float32` slot's width, as one written against it does.
+        if let TypedExpr::FloatLit(v, _, span) = value {
+            if matches!(want_number, Type::Float32) && (v as f32).is_finite() {
+                return TypedExpr::FloatLit(v, want_number, span);
             }
         }
         let widens = if want_number.is_integer() {
@@ -238,5 +289,17 @@ impl Checker {
         } else {
             value
         }
+    }
+}
+
+fn holds_type_param(ty: &Type) -> bool {
+    match ty {
+        Type::TypeVar(id) => *id != u32::MAX,
+        Type::Array(t) | Type::Iterator(t) | Type::Shared(t) | Type::Stream(t) | Type::Promise(t) => holds_type_param(t),
+        Type::Map { key, value, .. } => holds_type_param(key) || holds_type_param(value),
+        Type::FixedArray(ts) | Type::Union(ts) | Type::Opaque(_, ts) => ts.iter().any(holds_type_param),
+        Type::Object { fields, .. } => fields.values().any(holds_type_param),
+        Type::Function { params, ret, .. } => params.iter().any(holds_type_param) || holds_type_param(ret),
+        _ => false,
     }
 }
