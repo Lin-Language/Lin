@@ -703,8 +703,7 @@ pub(crate) fn try_lower_sealed_literal(
         .map(|(k, v)| {
             let entered = target_fields.get(k).and_then(|ft| super::expr::literal_entering_slot(v, ft));
             let v = entered.as_ref().unwrap_or(v);
-            let t = lower_expr(v, builder, ctx);
-            let vty = v.ty();
+            let (t, vty) = lower_member(v, target_fields.get(k), builder, ctx);
             let (t, vty) = match target_fields.get(k) {
                 Some(ft) => {
                     let copy = copy_map_record(t, &vty, ft, builder);
@@ -1083,7 +1082,7 @@ pub(crate) fn lower_value_into_slot(
     builder: &mut FuncBuilder,
     ctx: &mut LowerCtx,
 ) -> Temp {
-    if let Some(t) = try_lower_sum_literal(value, slot_ty, builder, ctx) {
+    if let Some(t) = try_lower_node_literal(value, slot_ty, builder, ctx) {
         return t;
     }
     if let Some(t) = try_lower_sealed_literal(value, slot_ty, builder, ctx) {
@@ -1091,6 +1090,42 @@ pub(crate) fn lower_value_into_slot(
     }
     let t = lower_expr(value, builder, ctx);
     coerce_to_slot_type(t, &value.ty(), slot_ty, builder)
+}
+
+/// Whether every value `value` can produce is written as an object literal naming a variant of `sum`.
+fn builds_sum_literal(value: &TypedExpr, sum: &Type) -> bool {
+    match value {
+        TypedExpr::Block { expr, .. } => builds_sum_literal(expr, sum),
+        TypedExpr::If { then_br, else_br, .. } => builds_sum_literal(then_br, sum) && builds_sum_literal(else_br, sum),
+        TypedExpr::Match { arms, .. } => !arms.is_empty() && arms.iter().all(|a| builds_sum_literal(&a.body, sum)),
+        TypedExpr::Coerce { expr, to, .. } => Type::sum_canon(to) == *sum && builds_sum_literal(expr, sum),
+        TypedExpr::MakeObject { fields, spreads, computed_fields, .. } if spreads.is_empty() && computed_fields.is_empty() => {
+            crate::repr::sum_type_discriminant_of(sum).is_some_and(|key| {
+                fields.iter().any(|(k, v)| {
+                    *k == key && matches!(v, TypedExpr::StringLit(s, _, _) if crate::repr::sumnode_variant_by_disc(sum, s).is_some())
+                })
+            })
+        }
+        _ => false,
+    }
+}
+
+/// `value` built straight into the node where it is a literal and `slot_ty` is a sum type, or a
+/// sum type or `Null`.
+pub(crate) fn try_lower_node_literal(value: &TypedExpr, slot_ty: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
+    let target = super::match_::sum_literal_target(&Type::sum_canon(slot_ty))?;
+    let t = try_lower_sum_literal(value, &target, builder, ctx)?;
+    Some(coerce_to_slot_type(t, &target, slot_ty, builder))
+}
+
+/// Lower a value written inside a literal whose slot is `slot_ty`, with the type of the result.
+pub(crate) fn lower_member(value: &TypedExpr, slot_ty: Option<&Type>, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> (Temp, Type) {
+    if let Some(slot) = slot_ty {
+        if let Some(t) = try_lower_node_literal(value, slot, builder, ctx) {
+            return (t, slot.clone());
+        }
+    }
+    (lower_expr(value, builder, ctx), value.ty())
 }
 
 /// UNBOXED SUM TYPE (unboxed-sumtype Stage 1) — direct SumNode construction fast path. When `value`
@@ -1108,16 +1143,26 @@ pub(crate) fn try_lower_sum_literal(
 ) -> Option<Temp> {
     let canon = Type::sum_canon(slot_ty);
     let slot_ty = &canon;
-    if !crate::repr::sum_type_eligible(slot_ty) {
+    if !crate::repr::sum_type_eligible(slot_ty) || !builds_sum_literal(value, slot_ty) {
         return None;
     }
-    let (fields, spreads) = match value {
-        TypedExpr::MakeObject { fields, spreads, .. } => (fields, spreads),
-        _ => return None,
-    };
-    if !spreads.is_empty() {
-        return None;
+    // A literal that ends a block or a branch is built into the node where it is written.
+    match value {
+        TypedExpr::Block { stmts, expr, span, .. } => {
+            let into = TypedExpr::Coerce { from: expr.ty(), to: slot_ty.clone(), expr: expr.clone(), span: expr.span() };
+            let block = TypedExpr::Block { stmts: stmts.clone(), expr: Box::new(into), ty: slot_ty.clone(), span: *span };
+            return Some(lower_expr(&block, builder, ctx));
+        }
+        TypedExpr::If { .. } | TypedExpr::Match { .. } => {
+            let mut joined = value.clone();
+            if let TypedExpr::If { result_type, .. } | TypedExpr::Match { result_type, .. } = &mut joined {
+                *result_type = slot_ty.clone();
+            }
+            return Some(lower_expr(&joined, builder, ctx));
+        }
+        _ => {}
     }
+    let TypedExpr::MakeObject { fields, .. } = value else { return None };
     // The discriminant field's value must be a string literal so codegen can statically pick the
     // variant tag. Codegen reads the disc field TEMP's type as `StrLit` (a string const is otherwise
     // typed plain `Str`), so force the disc temp's recorded type to `StrLit(value)`.
@@ -1133,12 +1178,6 @@ pub(crate) fn try_lower_sum_literal(
             TypedExpr::StringLit(s, _, _) => crate::repr::sumnode_variant_by_disc(slot_ty, s),
             _ => None,
         });
-    // Bail BEFORE lowering any field (a field expression with side effects must not be lowered twice
-    // when the caller falls back to the generic path): the discriminant value must be a string
-    // literal naming a known variant.
-    if variant_fields.is_none() {
-        return None;
-    }
     // The unique recursive self-name: a variant field typed `Named(self_name)` is a recursive child
     // whose CHILD SUM TYPE is `slot_ty` itself (direct self-recursion). Used to push a nested literal
     // into the right child sum slot so it constructs a `SumNode`.
@@ -1225,7 +1264,7 @@ pub(crate) fn try_lower_sum_literal(
                 };
                 coerce_to_slot_type(t_raw, &raw_ty, &child_sum, builder)
             } else {
-                lower_expr(v, builder, ctx)
+                lower_member(v, variant_fields.as_ref().and_then(|vf| vf.get(k)), builder, ctx).0
             };
             if k == &disc_key {
                 if let TypedExpr::StringLit(s, _, _) = v {
