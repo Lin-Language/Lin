@@ -3184,6 +3184,10 @@ impl<'ctx> Codegen<'ctx> {
                                     let at_end = name == "lin_string_ends_with";
                                     self.emit_string_affix_test(arg_vals[0].into_pointer_value(), arg_vals[1].into_pointer_value(), at_end).into()
                                 }
+                                CallTarget::Named(name) if name == "lin_list_swap" && arg_vals.len() == 3 => {
+                                    self.emit_list_swap(&arg_vals);
+                                    ptr_ty.const_null().into()
+                                }
                                 CallTarget::Named(name) if name == "lin_string_byte_length" && arg_vals.len() == 1 && arg_vals[0].is_pointer_value() => {
                                     let i64_ty = self.context.i64_type();
                                     let at = [i64_ty.const_int(4, false)];
