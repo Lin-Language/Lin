@@ -15446,3 +15446,425 @@ print(built(1))
         assert!(!returns(name), "{name} empties a stored box into a pair:\n{ir}");
     }
 }
+
+// An object literal that returns, spreads or nests into a sum type is built as the node, never as a
+// map that is converted afterwards.
+#[test]
+fn test_sum_literals_are_built_as_nodes_wherever_they_are_written() {
+    let src = r##"import { print } from "std/io"
+type Open = { "state": "open", "balance": Int64, "history": Int32 }
+type Closed = { "state": "closed", "history": Int32 }
+type Account = Open | Closed
+type Noted = { "tag": "noted", "note": String | Null } | { "tag": "blank" }
+type Holder = { "tag": "held", "inner": Account } | { "tag": "empty" }
+type Plain = { "balance": Int64, "history": Int32 }
+
+val f_ret = (i: Int64): Account =>
+  return { "state": "open", "balance": i, "history": 0 }
+val f_early = (i: Int64): Account =>
+  if i > 0i64 then
+    return { "state": "open", "balance": i, "history": 1 }
+  return { "state": "closed", "history": 2 }
+val f_orNull = (i: Int64): Account | Null =>
+  if i > 0i64 then
+    return { "state": "open", "balance": i, "history": 1 }
+  return null
+val f_omitted = (i: Int64): Noted =>
+  return { "tag": "noted" }
+val f_nested = (i: Int64): Holder =>
+  return { "tag": "held", "inner": { "state": "open", "balance": i, "history": 0 } }
+val f_list = (i: Int64): Account[] =>
+  return [{ "state": "open", "balance": i, "history": 0 }]
+val f_block = (i: Int64): Account =>
+  return if i > 0i64 then
+    val j = i + 1i64
+    { "state": "open", "balance": j, "history": 0 }
+  else { "state": "closed", "history": 2 }
+val f_spread = (a: Account): Account =>
+  return match a
+    is Open => { ...a, "balance": a["balance"] + 1i64 }
+    is Closed => { ...a, "history": a["history"] + 1 }
+val f_retag = (a: Account): Account =>
+  return match a
+    is Open => { ...a, "state": "closed" }
+    is Closed => a
+val f_plain = (p: Plain): Account =>
+  return { ...p, "state": "open" }
+
+val o: Account = f_ret(5i64)
+print(o)
+print(f_early(1i64))
+print(f_early(0i64))
+print(f_orNull(3i64))
+print(f_orNull(0i64))
+print(f_nested(4i64))
+print(f_omitted(1i64))
+print(f_list(6i64))
+print(f_block(1i64))
+print(f_spread(o))
+print(f_retag(o))
+print(f_plain({ "balance": 9i64, "history": 3 }))
+"##;
+    assert_eq!(
+        run(src),
+        [
+            r#"{"state": "open", "balance": 5, "history": 0}"#,
+            r#"{"state": "open", "balance": 1, "history": 1}"#,
+            r#"{"state": "closed", "history": 2}"#,
+            r#"{"state": "open", "balance": 3, "history": 1}"#,
+            "null",
+            r#"{"tag": "held", "inner": {"state": "open", "balance": 4, "history": 0}}"#,
+            r#"{"tag": "noted", "note": null}"#,
+            r#"[{"state": "open", "balance": 6, "history": 0}]"#,
+            r#"{"state": "open", "balance": 2, "history": 0}"#,
+            r#"{"state": "open", "balance": 6, "history": 0}"#,
+            r#"{"state": "closed", "history": 0}"#,
+            r#"{"state": "open", "balance": 9, "history": 3}"#,
+        ]
+    );
+    let ir = emitted_ir(src, "sumlit");
+    for name in ["ret", "early", "orNull", "omitted", "nested", "list", "block", "spread", "retag", "plain"] {
+        let at = ir.find(&format!("@f_{name}(")).unwrap_or_else(|| panic!("no f_{name}"));
+        let body = &ir[at..];
+        let body = &body[..body.find("\n}").unwrap_or(body.len())];
+        assert!(!body.contains("@lin_map_alloc") && !body.contains("@lin_sumproj"), "f_{name} builds a map:\n{body}");
+    }
+}
+
+// Random variant shapes, each built in return, tail, branch, block, annotated-binding, container and
+// spread forms, against the text the value must print as.
+#[test]
+fn test_sum_literal_forms_agree_on_random_shapes() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut rand = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    // (type, the literal written for the field, the text it prints as); `x` is the argument.
+    fn field(kind: u64, pick: u64, c: u64) -> (&'static str, String, String) {
+        let inner = |c: u64| match c % 2 {
+            0 => (format!(r#"{{ "t": "n", "v": {c} }}"#), format!(r#"{{"t": "n", "v": {c}}}"#)),
+            _ => (format!(r#"{{ "t": "s", "v": "s{c}" }}"#), format!(r#"{{"t": "s", "v": "s{c}"}}"#)),
+        };
+        match kind {
+            0 => ("Int64", format!("x + {c}i64"), (3 + c).to_string()),
+            1 => ("Int32", format!("{c}"), c.to_string()),
+            2 => ("String", format!("\"w{c}\""), format!("\"w{c}\"")),
+            3 => ("Boolean", (c % 2 == 0).to_string(), (c % 2 == 0).to_string()),
+            4 => match pick % 2 {
+                0 => ("String | Null", "null".into(), "null".into()),
+                _ => ("String | Null", format!("\"o{c}\""), format!("\"o{c}\"")),
+            },
+            5 => {
+                let (lit, text) = inner(c);
+                ("Inner", lit, text)
+            }
+            6 => {
+                let ((a, at), (b, bt)) = (inner(c), inner(c + 1));
+                ("Inner[]", format!("[{a}, {b}]"), format!("[{at}, {bt}]"))
+            }
+            7 => {
+                let (lit, text) = inner(c);
+                ("{ String: Inner }", format!(r#"{{ "z": {lit} }}"#), format!(r#"{{"z": {text}}}"#))
+            }
+            _ => match pick % 2 {
+                0 => ("Inner | Null", "null".into(), "null".into()),
+                _ => {
+                    let (lit, text) = inner(c);
+                    ("Inner | Null", lit, text)
+                }
+            },
+        }
+    }
+    let mut src = String::from(
+        "import { print } from \"std/io\"\ntype Inner = { \"t\": \"n\", \"v\": Int64 } | { \"t\": \"s\", \"v\": String }\n",
+    );
+    let mut calls = String::new();
+    let mut expected: Vec<String> = Vec::new();
+    for case in 0..24 {
+        let variants = 2 + rand(2);
+        let mut shapes = Vec::new();
+        for v in 0..variants {
+            let fields: Vec<_> = (0..1 + rand(4)).map(|_| field(rand(9), rand(6), rand(50))).collect();
+            let decl: String = fields.iter().enumerate().map(|(i, f)| format!(", \"f{i}\": {}", f.0)).collect();
+            src.push_str(&format!("type V{case}_{v} = {{ \"k\": \"v{v}\"{decl} }}\n"));
+            shapes.push(fields);
+        }
+        let union: Vec<String> = (0..variants).map(|v| format!("V{case}_{v}")).collect();
+        src.push_str(&format!("type S{case} = {}\n", union.join(" | ")));
+        for (v, fields) in shapes.iter().enumerate() {
+            let entries: String = fields.iter().enumerate().map(|(i, f)| format!(", \"f{i}\": {}", f.1)).collect();
+            let lit = format!("{{ \"k\": \"v{v}\"{entries} }}");
+            let text: String = fields.iter().enumerate().map(|(i, f)| format!(", \"f{i}\": {}", f.2)).collect();
+            let text = format!("{{\"k\": \"v{v}\"{text}}}");
+            let s = format!("S{case}");
+            let n = format!("{case}_{v}");
+            src.push_str(&format!(
+                "val tail{n} = (x: Int64): {s} => {lit}\n\
+                 val ret{n} = (x: Int64): {s} =>\n  return {lit}\n\
+                 val early{n} = (x: Int64): {s} =>\n  if x > 0i64 then\n    return {lit}\n  return {lit}\n\
+                 val cond{n} = (x: Int64): {s} =>\n  return if x > 0i64 then {lit} else {lit}\n\
+                 val block{n} = (x: Int64): {s} =>\n  return if x > 0i64 then\n    val y = x\n    {lit}\n  else {lit}\n\
+                 val arm{n} = (x: Int64): {s} =>\n  match x\n    is 3i64 =>\n      return {lit}\n    else => return {lit}\n\
+                 val bound{n} = (x: Int64): {s} =>\n  val b: {s} = {lit}\n  return b\n\
+                 val orNull{n} = (x: Int64): {s} | Null =>\n  return {lit}\n\
+                 val list{n} = (x: Int64): {s}[] =>\n  return [{lit}]\n\
+                 val spread{n} = (x: Int64): {s} =>\n  val base: V{n} = {lit}\n  return {{ ...base, \"k\": \"v{v}\" }}\n\
+                 val again{n} = (b: {s}): {s} =>\n  return match b\n    is V{n} => {{ ...b, \"k\": \"v{v}\" }}\n    else => b\n",
+            ));
+            for form in ["tail", "ret", "early", "cond", "block", "arm", "bound", "orNull", "spread"] {
+                calls.push_str(&format!("print({form}{n}(3i64))\n"));
+                expected.push(text.clone());
+            }
+            calls.push_str(&format!("print(list{n}(3i64))\nprint(again{n}(ret{n}(3i64)))\n"));
+            expected.push(format!("[{text}]"));
+            expected.push(text.clone());
+        }
+    }
+    src.push_str(&calls);
+    let got = run(&src);
+    assert_eq!(got.len(), expected.len());
+    for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+        assert_eq!(g, e, "line {i}");
+    }
+}
+
+// Replacing the node in a list slot releases the one it held and keeps the list's own checks.
+#[test]
+fn test_sum_node_replaced_in_a_list() {
+    let src = r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type S = { "k": "a", "name": String } | { "k": "b", "n": Int32 }
+var kept: S[] = [{ "k": "b", "n": 0 }, { "k": "b", "n": 1 }]
+range(0, 1000).for(i =>
+  kept[i % 2] = { "k": "a", "name": "n${i}" }
+)
+val held = kept[0]
+kept[0] = held
+kept[1] = held
+print(kept)
+kept[2] = held
+"#;
+    let out = run_expect_err(src);
+    assert!(out.contains("array index 2 out of bounds"), "{out}");
+}
+
+// Every place an object literal can be written, against every kind of slot that holds a sum, with the
+// literal written out, spread from a known variant and chosen by an `if`.
+#[test]
+fn test_sum_literal_positions_by_slot_type() {
+    let plain = r#"{ "state": "closed", "id": 8, "why": "n" }"#;
+    let other = r#"{ "state": "closed", "id": 0, "why": "z" }"#;
+    let v = r#"{"state": "closed", "id": 8, "why": "n"}"#;
+    let slots = [("a", "A"), ("an", "A | Null"), ("as", "A | String"), ("ar", "A | R"), ("ans", "A | Null | String")];
+    let cond = format!("if k > 0 then {plain} else {plain}");
+    let forms = [("plain", plain), ("spread", r#"{ ...c, "id": 8 }"#), ("cond", cond.as_str())];
+    let mut src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+import {{ map }} from "std/iter"
+type C = {{ "state": "closed", "id": Int32, "why": String }}
+type D = {{ "state": "held", "id": Int32 }}
+type A = C | D
+type R = {{ "id": Int32 }}
+val k = 1
+val c: C = {plain}
+"#
+    );
+    let mut calls = String::new();
+    let mut expected: Vec<String> = Vec::new();
+    let mut at: Vec<String> = Vec::new();
+    for (s, t) in slots {
+        src.push_str(&format!(
+            "type W_{s} = {{ \"f\": {t} }}\ntype O_{s} = {{ \"tag\": \"o\", \"inner\": {t} }} | {{ \"tag\": \"e\" }}\nval take_{s} = (v: {t}): Null => print(v)\n"
+        ));
+        for (form, l) in forms {
+            let p = if form == "cond" { format!("({l})") } else { l.to_string() };
+            src.push_str(&format!("val ret_{s}_{form} = (): {t} =>\n  return {l}\n"));
+            let list = format!("[{v}]");
+            let keyed = |key: &str| format!("{{\"{key}\": {v}}}");
+            let positions: [(&str, String, Vec<String>); 14] = [
+                ("listlit", format!("val x: ({t})[] = [{p}]\n  print(x)"), vec![list.clone()]),
+                ("index", format!("val x: ({t})[] = [{other}]\n  x[0] = {l}\n  print(x)"), vec![list.clone()]),
+                ("push", format!("val x: ({t})[] = []\n  push(x, {p})\n  print(x)"), vec![list.clone()]),
+                ("maplit", format!("val x: {{ String: {t} }} = {{ \"k\": {p} }}\n  print(x)"), vec![keyed("k")]),
+                ("mapstore", format!("val x: {{ String: {t} }} = {{}}\n  x[\"k\"] = {l}\n  print(x)"), vec![keyed("k")]),
+                ("reclit", format!("val x: W_{s} = {{ \"f\": {p} }}\n  print(x)"), vec![keyed("f")]),
+                ("recstore", format!("val x: W_{s} = {{ \"f\": {other} }}\n  x[\"f\"] = {l}\n  print(x)"), vec![keyed("f")]),
+                ("var", format!("var x: {t} = {l}\n  print(x)\n  x = {l}\n  print(x)"), vec![v.to_string(), v.to_string()]),
+                ("arg", format!("take_{s}({p})"), vec![v.to_string()]),
+                ("ret", format!("print(ret_{s}_{form}())"), vec![v.to_string()]),
+                ("closure", format!("print([1, 2].map((i: Int32): {t} => {l}))"), vec![format!("[{v}, {v}]")]),
+                ("marm", format!("val x: {t} = match k\n    is 1 => {l}\n    else => {l}\n  print(x)"), vec![v.to_string()]),
+                ("iarm", format!("val x: {t} = if k > 0 then\n    {l}\n  else\n    {l}\n  print(x)"), vec![v.to_string()]),
+                ("nested", format!("val x: O_{s} = {{ \"tag\": \"o\", \"inner\": {p} }}\n  print(x)"), vec![format!("{{\"tag\": \"o\", \"inner\": {v}}}")]),
+            ];
+            for (position, body, prints) in positions {
+                calls.push_str(&format!("val t_{s}_{position}_{form} = (): Null =>\n  {body}\nt_{s}_{position}_{form}()\n"));
+                for line in prints {
+                    at.push(format!("{t} / {position} / {form}"));
+                    expected.push(line);
+                }
+            }
+        }
+    }
+    src.push_str(&calls);
+    let got = run(&src);
+    for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+        assert_eq!(g, e, "{}", at[i]);
+    }
+    assert_eq!(got.len(), expected.len());
+}
+
+// A variant field typed as a sum or `Null` is a whole tagged slot of the node, whether the value is
+// written as a literal or read from somewhere.
+#[test]
+fn test_variant_field_holding_a_sum_or_null_has_room_for_it() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type C = { "state": "closed", "id": Int32, "why": String }
+type D = { "state": "held", "id": Int32 }
+type A = C | D
+type O = { "tag": "o", "inner": A | Null, "after": String } | { "tag": "e" }
+val c: C = { "state": "closed", "id": 8, "why": "n" }
+range(0, 200).for(i =>
+  val x: O = { "tag": "o", "inner": c, "after": "s${i}" }
+  val y: O = { "tag": "o", "inner": { "state": "held", "id": i }, "after": "t${i}" }
+  val z: O = { "tag": "o", "inner": null, "after": "u${i}" }
+  if i == 199 then
+    print(x)
+    print(y)
+    print(z)
+)
+"#);
+    assert_eq!(
+        out,
+        [
+            r#"{"tag": "o", "inner": {"state": "closed", "id": 8, "why": "n"}, "after": "s199"}"#,
+            r#"{"tag": "o", "inner": {"state": "held", "id": 199}, "after": "t199"}"#,
+            r#"{"tag": "o", "inner": null, "after": "u199"}"#,
+        ]
+    );
+}
+
+/// A `S | Null` field of a variant is read out of its slot as a fresh reference, which the reader releases.
+#[test]
+fn test_variant_field_holding_a_sum_or_null_is_read_without_leaking() {
+    let got = run(r##"
+import { toString } from "std/string"
+import { print } from "std/io"
+import { push } from "std/array"
+import { range, for } from "std/iter"
+import { async, await } from "std/async"
+
+type Inner = { "t": "n", "v": Int64 } | { "t": "s", "v": String }
+type V = { "k": "v0", "f1": Inner | Null, "f2": Inner }
+type W = { "k": "v1", "n": Int32 }
+type S = V | W
+
+val mk = (x: Int64): S =>
+  return { "k": "v0", "f1": { "t": "s", "v": "s${x}" }, "f2": { "t": "n", "v": x } }
+val none = (x: Int64): S =>
+  return { "k": "v0", "f1": null, "f2": { "t": "n", "v": x } }
+val show = (i: Inner | Null): String =>
+  return match i
+    is Null => "null"
+    else => toString(i)
+val take = (b: S): Inner | Null =>
+  return match b
+    is V => b["f1"]
+    else => null
+val bound = (b: S): String =>
+  match b
+    is V =>
+      val f = b["f1"]
+      val g = b["f1"]
+      return "${show(f)} ${show(g)}"
+    else => return "w"
+val kept = (b: S): (Inner | Null)[] =>
+  val out: (Inner | Null)[] = []
+  match b
+    is V =>
+      out.push(b["f1"])
+      out.push(b["f1"])
+    else => print("w")
+  return out
+val again = (b: S): S =>
+  return match b
+    is V => { ...b, "k": "v0" }
+    else => b
+val narrowed = (b: S): String =>
+  match b
+    is V =>
+      val f = b["f1"]
+      match f
+        is Null => return "none"
+        else => return "${f["t"]} ${f["v"]}"
+    else => return "w"
+val same = (a: S, b: S): Boolean =>
+  return a == b
+val all: S[] = []
+range(0, 3).for(i =>
+  all.push(mk(i))
+  all.push(none(i))
+)
+all.for(s =>
+  print(show(take(s)))
+  print(bound(s))
+  print(kept(s))
+  print(again(s))
+  print(narrowed(s))
+  print(s)
+  print(same(s, again(s)))
+)
+val far = async(() => again(mk(9)))
+print(await(far))
+"##);
+    assert_eq!(got, vec![
+        r#"{"t": "s", "v": "s0"}"#,
+        r#"{"t": "s", "v": "s0"} {"t": "s", "v": "s0"}"#,
+        r#"[{"t": "s", "v": "s0"}, {"t": "s", "v": "s0"}]"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s0"}, "f2": {"t": "n", "v": 0}}"#,
+        r#"s s0"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s0"}, "f2": {"t": "n", "v": 0}}"#,
+        r#"true"#,
+        r#"null"#,
+        r#"null null"#,
+        r#"[null, null]"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 0}}"#,
+        r#"none"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 0}}"#,
+        r#"true"#,
+        r#"{"t": "s", "v": "s1"}"#,
+        r#"{"t": "s", "v": "s1"} {"t": "s", "v": "s1"}"#,
+        r#"[{"t": "s", "v": "s1"}, {"t": "s", "v": "s1"}]"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s1"}, "f2": {"t": "n", "v": 1}}"#,
+        r#"s s1"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s1"}, "f2": {"t": "n", "v": 1}}"#,
+        r#"true"#,
+        r#"null"#,
+        r#"null null"#,
+        r#"[null, null]"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 1}}"#,
+        r#"none"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 1}}"#,
+        r#"true"#,
+        r#"{"t": "s", "v": "s2"}"#,
+        r#"{"t": "s", "v": "s2"} {"t": "s", "v": "s2"}"#,
+        r#"[{"t": "s", "v": "s2"}, {"t": "s", "v": "s2"}]"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s2"}, "f2": {"t": "n", "v": 2}}"#,
+        r#"s s2"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s2"}, "f2": {"t": "n", "v": 2}}"#,
+        r#"true"#,
+        r#"null"#,
+        r#"null null"#,
+        r#"[null, null]"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 2}}"#,
+        r#"none"#,
+        r#"{"k": "v0", "f1": null, "f2": {"t": "n", "v": 2}}"#,
+        r#"true"#,
+        r#"{"k": "v0", "f1": {"t": "s", "v": "s9"}, "f2": {"t": "n", "v": 9}}"#,
+    ]);
+}

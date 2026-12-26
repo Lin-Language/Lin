@@ -625,19 +625,23 @@ fn is_sum_class(ty: &Type) -> bool {
     matches!(lin_check::classify::classify(ty), lin_check::classify::TypeClass::Sum | lin_check::classify::TypeClass::NullableSum)
 }
 
-/// A read of a sum (or nullable sum) out of a TAGGED slot of a record (or of the records of an array): codegen
-/// projects it out of the slot's box (`tagged_slot_read_as` → `unbox_tagged_val_to_type`: a keep-packed node is
-/// unwrapped and retained, a map is projected into a new node, a null stays null), so the result is a FRESH +1 the
-/// reader owns and the record is only read. A sum held in a RAW slot (an ordinary sealed record field, or a sum node's
-/// child slot) is a borrowed read.
-pub(crate) fn sum_read_out_of_non_sum(result_ty: &Type, container_ty: &Type, field: &str) -> bool {
-    let record = match container_ty {
-        Type::Array(e) => &**e,
-        t => t,
-    };
-    is_sum_class(result_ty)
-        && !is_sum_class(container_ty)
-        && matches!(record, Type::Object { fields, .. } if fields.get(field).is_some_and(|t| t.is_sealed_tagged_field()))
+/// A read of a sum (or nullable sum) out of a TAGGED slot of a record (of the records of an array, or of a sum node's
+/// variant): codegen projects it out of the slot's box (`tagged_slot_read_as` → `unbox_tagged_val_to_type`: a
+/// keep-packed node is unwrapped and retained, a map is projected into a new node, a null stays null), so the result
+/// is a FRESH +1 the reader owns and the container is only read. A sum held in a RAW slot (an ordinary sealed record
+/// field, or a recursive child of a sum node) is a borrowed read.
+pub(crate) fn sum_read_out_of_tagged_slot(result_ty: &Type, container_ty: &Type, field: &str) -> bool {
+    if !is_sum_class(result_ty) {
+        return false;
+    }
+    let tagged = |record: &Type| matches!(record, Type::Object { fields, .. } if fields.get(field).is_some_and(|t| t.is_sealed_tagged_field()));
+    match container_ty {
+        Type::Array(e) if !is_sum_class(container_ty) => tagged(e),
+        Type::Union(members) if is_sum_class(container_ty) => members.iter().any(|m| {
+            matches!(m, Type::Object { fields, .. } if fields.get(field).is_some_and(|t| crate::repr::nullable_sum(t).is_some() && !crate::repr::is_unrolled_sum_child(t)))
+        }),
+        t => !is_sum_class(t) && tagged(t),
+    }
 }
 
 /// A raw nullable sealed record (`R | Null` as one nullable pointer). Only a read out of a container the pass manages is
@@ -2073,7 +2077,7 @@ pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
             if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *object)) {
                 return vec![];
             }
-            if crate::rc_exact::field_get_fresh(func, *object, obj_ty, field) || crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) || sum_read_out_of_non_sum(result_ty, obj_ty, field) {
+            if crate::rc_exact::field_get_fresh(func, *object, obj_ty, field) || crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) || sum_read_out_of_tagged_slot(result_ty, obj_ty, field) {
                 one(*dst, Def::Owned)
             } else if is_rc(func, *object) {
                 one(*dst, Def::View(*object))
@@ -2085,7 +2089,7 @@ pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
             if !managed_ty(result_ty) || (is_nullable_record(result_ty) && !is_rc(func, *array)) {
                 return vec![];
             }
-            if sum_read_out_of_non_sum(result_ty, arr_ty, field) {
+            if sum_read_out_of_tagged_slot(result_ty, arr_ty, field) {
                 one(*dst, Def::Owned)
             } else if is_rc(func, *array) { one(*dst, Def::View(*array)) } else { one(*dst, Def::RetainAtDef) }
         }
@@ -3118,9 +3122,9 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                 {
                     vec![]
                 }
-                // a fresh read (`tagged_open_object_field_read`, `sum_read_out_of_non_sum`) points into nothing
-                Instruction::FieldGet { obj_ty, result_ty, field, .. } if crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) || sum_read_out_of_non_sum(result_ty, obj_ty, field) => vec![],
-                Instruction::SealedArrayFieldGet { arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { arr_ty, result_ty, field, .. } if sum_read_out_of_non_sum(result_ty, arr_ty, field) => vec![],
+                // a fresh read (`tagged_open_object_field_read`, `sum_read_out_of_tagged_slot`) points into nothing
+                Instruction::FieldGet { obj_ty, result_ty, field, .. } if crate::rc_exact::tagged_open_object_field_read(obj_ty, field, result_ty) || sum_read_out_of_tagged_slot(result_ty, obj_ty, field) => vec![],
+                Instruction::SealedArrayFieldGet { arr_ty, result_ty, field, .. } | Instruction::BoxedArrayFieldGet { arr_ty, result_ty, field, .. } if sum_read_out_of_tagged_slot(result_ty, arr_ty, field) => vec![],
                 Instruction::Index { object, result_ty, .. } | Instruction::FieldGet { object, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*object],
                 Instruction::SealedArrayFieldGet { array, result_ty, .. } | Instruction::BoxedArrayFieldGet { array, result_ty, .. } if !managed_ty(result_ty) && !is_value_ty(result_ty) => vec![*array],
                 Instruction::CallIntrinsic { args, ret_ty, .. }
