@@ -39,6 +39,10 @@ pub(crate) fn combinator_read_elem_ty(iterable: &TypedExpr, builder: &FuncBuilde
         // Heap/union element: already read tagged; nothing to gate.
         return static_elem;
     }
+    // A read of a `Boolean[]` tests the list's form itself.
+    if static_elem == Type::Bool && matches!(iterable.ty(), Type::Array(_)) {
+        return static_elem;
+    }
     // A walked map is read by position, at its own key and value types.
     if let Some((_, keys)) = map_walk_source(iterable, ctx).filter(|_| ctx.map_walks.contains(&iterable.span())) {
         if entry_read(keys, &static_elem).is_some() {
@@ -55,7 +59,8 @@ pub(crate) fn combinator_read_elem_ty(iterable: &TypedExpr, builder: &FuncBuilde
 /// element type itself, with each read of `list` testing the buffer's tag.
 pub(crate) fn checked_elem_ty(list: Temp, list_ty: &Type, read_ty: Type, builder: &mut FuncBuilder) -> Type {
     let elem = iter_elem_type(list_ty);
-    if read_ty == elem || !matches!(list_ty, Type::Array(_)) || FlatElemKind::from_type(&elem).is_none() {
+    let flags = elem == Type::Bool;
+    if read_ty == elem || !matches!(list_ty, Type::Array(_)) || FlatElemKind::from_type(&elem).is_none() && !flags {
         return read_ty;
     }
     builder.checked_read_temps.insert(list);

@@ -16799,3 +16799,275 @@ fn without_fault_path(line: &str) -> String {
         None => line.to_string(),
     }
 }
+
+/// The same operations over a `Boolean[]` however it is held: flags typed code made are bytes,
+/// parsed and `AnyVal` data stay tagged slots, and nothing may tell them apart.
+#[test]
+fn test_bool_list_forms_behave_alike() {
+    let src = r#"
+import { print } from "std/io"
+import { push, pop, insertAt, removeAt, set, slice, reverse, unique, indexOf, contains, sortBy, append, length, arrayAllocateFilled } from "std/array"
+import { map, filter, reduce, for, find, some, every, range, concat } from "std/iter"
+import { toString } from "std/string"
+import { toJson } from "std/json"
+import { values, deepClone } from "std/object"
+import { async, await, frozen } from "std/async"
+val id = (b: Boolean): Boolean => b
+val mk = (): Boolean[] => [id(true), id(false), id(true), id(true)]
+val ops = (xs: Boolean[]): String =>
+  val ys = deepClone(xs)
+  ys[0] = false
+  ys.set(1, id(true))
+  ys.push(false)
+  ys.insertAt(1, true)
+  val gone = ys.removeAt(0)
+  val last = ys.pop()
+  val [p, q] = xs
+  val seen = match xs
+    is [true, false, ...rest] => "tf ${rest}"
+    else => "other"
+  val a: AnyVal = xs
+  val kind = match a
+    is Int32[] => "ints"
+    is Boolean[] => "bools"
+    else => "other"
+  return "${xs} ${toJson(xs)} ${xs[0]} ${!xs[1]} ${ys} ${gone} ${last} ${xs.slice(1, 3)} ${[...xs, false]} ${xs.concat(xs)} ${xs.reverse()} ${xs.append(false)} ${xs.unique()} ${xs.indexOf(false)} ${xs.contains(true)} ${xs.sortBy(x => x)} ${xs.map(x => !x)} ${xs.filter(x => x).length()} ${xs.reduce(0, (n, x) => if x then n + 1 else n)} ${xs.find(x => !x)} ${xs.some(x => !x)} ${xs.every(x => x)} ${xs == mk()} ${xs == deepClone(xs)} ${p} ${q} ${seen} ${kind} ${a}"
+
+val parsed: AnyVal = [true, false, true, true]
+val nested: AnyVal = [[true, false, true, true]]
+val held: Boolean[][] = nested
+val filled: Boolean[] = arrayAllocateFilled(4, id(true))
+filled[1] = false
+val built: Boolean[] = []
+built.push(true)
+built.push(false)
+built.push(true)
+built.push(id(true))
+val union: Boolean[] | Null = parsed
+val flags: { String: Boolean } = { "a": true, "b": false, "c": true, "d": true }
+val forms: Boolean[][] = [
+  mk(), [true, false, true, true], filled, built, range(0, 4).map(i => i != 1), values(flags),
+  [false, true, false, true, true].slice(1, 5), frozen(mk()), held[0]
+]
+val sent = await(async(() => mk()))
+if sent is Boolean[] then forms.push(sent)
+if parsed is Boolean[] then forms.push(parsed)
+forms.push(union ?? [])
+val first = ops(forms[0])
+print(first)
+print(forms.map(f => ops(f) == first))
+print(forms.every(f => f == mk()))
+"#;
+    let expected = [
+        "[true, false, true, true] [true,false,true,true] true true [true, true, true, true] false false [false, true] [true, false, true, true, false] [true, false, true, true, true, false, true, true] [true, true, false, true] [true, false, true, true, false] [true, false] 1 true [false, true, true, true] [false, true, false, false] 3 3 false true false true true true false tf [true, true] bools [true, false, true, true]",
+        "[true, true, true, true, true, true, true, true, true, true, true, true]",
+        "true",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_no_opt(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
+
+/// A list typed `Boolean[]` takes nothing but flags through an `AnyVal` view of it, wherever it
+/// came from.
+#[test]
+fn test_bool_list_refuses_other_values_through_anyval() {
+    let holds = "the value stored in the list is not of the list's element type";
+    for (held, stored) in [
+        ("made", "a.push(null)"),
+        ("made", "a.push(\"x\")"),
+        ("made", "a.push(1)"),
+        ("made", "a[0] = null"),
+        ("none", "a.push(\"x\")"),
+        ("frozen(made)", "a.push(null)"),
+        ("frozen(made)", "a.push(1)"),
+        ("await(async(() => made))", "a.push(null)"),
+        ("await(async(() => made))", "a.push(\"x\")"),
+        ("deepClone(made)", "a.push(null)"),
+    ] {
+        let held = held.replace("made", "mk()");
+        let src = format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+import {{ frozen, async, await }} from "std/async"
+import {{ deepClone }} from "std/object"
+val mk = (): Boolean[] => [true, false]
+val none: Boolean[] = []
+val xs = {held}
+val a: AnyVal = xs
+if a is AnyVal[] then {stored}
+print(a)
+"#
+        );
+        let err = run_expect_err(&src);
+        assert!(err.contains(holds), "{held}, {stored}: {err}");
+    }
+}
+
+/// What an empty or parsed list answers to the tests of other list types, and takes afterwards.
+#[test]
+fn test_bool_list_is_tests_on_empty_and_parsed_lists() {
+    let src = r#"
+import { print } from "std/io"
+import { push, length } from "std/array"
+import { toString } from "std/string"
+import { frozen } from "std/async"
+val empty: Boolean[] = []
+val e: AnyVal = empty
+print("${e is Int32[]} ${e is String[]}")
+val none: Boolean[] = []
+val f: AnyVal = frozen(none)
+print("${f is Boolean[]} ${f is UInt8[]} ${f is AnyVal[]} ${f is Int32[]}")
+val typed: Boolean[] = []
+val t: AnyVal = typed
+print("${t is Boolean[]} ${t is UInt8[]} ${t is Int32[]} ${t is String[]}")
+val v: AnyVal = [true, false]
+val w = v
+if v is Boolean[] then v.push(true)
+if w is AnyVal[] then w.push(null)
+print(v)
+val o: AnyVal = { "tags": [] }
+val tags = o["tags"]
+if tags is Boolean[] then print("flags")
+if tags is AnyVal[] then tags.push("x")
+print(o)
+val kind = (x: AnyVal): String =>
+  return match x
+    is Boolean[] => "flags"
+    is String[] => "texts"
+    else => "other"
+val l: AnyVal = []
+print(kind(l))
+if l is AnyVal[] then l.push("x")
+print("${kind(l)} ${l}")
+val b: Boolean[] = [true]
+val lists: Boolean[][] = [[false]]
+val any: AnyVal = b
+if any is Boolean[] then lists.push(any)
+b.push(false)
+print(lists)
+"#;
+    let expected = [
+        "true true",
+        "true true true false",
+        "true false false true",
+        "[true, false, true, null]",
+        "flags",
+        "{\"tags\": [\"x\"]}",
+        "flags",
+        "texts [\"x\"]",
+        "[[false], [true, false]]",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_no_opt(src), expected);
+}
+
+/// Callbacks that change the list being walked.
+#[test]
+fn test_bool_list_changed_by_the_callback_walking_it() {
+    let src = r#"
+import { print } from "std/io"
+import { push, pop } from "std/array"
+import { for, some, every, find } from "std/iter"
+val mk = (): Boolean[] => [true, false, true, false]
+val grow = mk()
+grow.for(x => grow.push(x))
+print(grow)
+val a = mk()
+print(a.some(x => a.pop() == false))
+val b = mk()
+print(b.every(x => b.pop() == true))
+val c = mk()
+print(c.find(x => c.pop() == false))
+"#;
+    let expected = ["[true, false, true, false, true, false, true, false]", "true", "false", "true"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_no_opt(src), expected);
+}
+
+/// Random reads and writes of a `Boolean[]`, typed and parsed, against the same steps on a `UInt8[]`.
+#[test]
+fn test_bool_list_random_steps_match_a_byte_list() {
+    let src = r#"
+import { print } from "std/io"
+import { push, pop, insertAt, removeAt, slice, reverse, length, arrayAllocateFilled } from "std/array"
+import { map, filter, reduce, for, range, concat } from "std/iter"
+val run = (flags: Boolean[], seed: Int32): Boolean =>
+  var xs = flags
+  var model: UInt8[] = flags.map((f): UInt8 => if f then 1u8 else 0u8)
+  var state = seed
+  var same = true
+  val next = (below: Int32): Int32 =>
+    state = (state * 75 + 74) % 65537
+    return state % below
+  range(0, 3000).for(step =>
+    val op = next(9)
+    val flag = next(2) == 1
+    val byte: UInt8 = if flag then 1u8 else 0u8
+    if op == 0 then
+      xs.push(flag)
+      model.push(byte)
+    else if xs.length() == 0 then
+      xs.push(flag)
+      model.push(byte)
+    else
+      val at = next(xs.length())
+      if op == 1 then
+        same = same && xs.pop() == (model.pop() == 1u8)
+      else if op == 2 then
+        xs[at] = flag
+        model[at] = byte
+      else if op == 3 then
+        same = same && xs[at] == (model[at] == 1u8)
+      else if op == 4 then
+        xs.insertAt(at, flag)
+        model.insertAt(at, byte)
+      else if op == 5 then
+        same = same && xs.removeAt(at) == (model.removeAt(at) == 1u8)
+      else if op == 6 && next(20) == 0 then
+        xs = xs.slice(at / 2, xs.length())
+        model = model.slice(at / 2, model.length())
+      else if op == 7 && next(20) == 0 then
+        same = same && xs.filter(x => x).length() == model.filter(x => x == 1u8).length()
+      else if op == 8 && next(40) == 0 then
+        xs = xs.reverse()
+        model = model.reverse()
+  )
+  return same && xs == model.map(b => b == 1u8)
+val parsed: AnyVal = [true, false, true]
+val tagged: Boolean[] = parsed
+range(1, 40).for(seed =>
+  val typed: Boolean[] = [true, false]
+  val other: Boolean[] = [...tagged]
+  if !run(typed, seed) || !run(other, seed) || !run(tagged, seed) then print("differs at ${seed}")
+)
+print("done")
+"#;
+    assert_eq!(run(src), ["done"]);
+    assert_eq!(run_no_opt(src), ["done"]);
+    assert_eq!(run_rc_exact(src), ["done"]);
+}
+
+/// A parsed list tested as a number list is packed as one and keeps that width.
+#[test]
+fn test_parsed_list_tested_as_numbers_takes_only_numbers() {
+    for (list, found, stored, message) in [
+        ("[]", "print(v.length())", "v.push(\"x\")", "cannot store a String into a flat Int32 array"),
+        ("[1, 2]", "v.push(3)", "v.push(null)", "cannot store a Null into a flat Int32 array"),
+    ] {
+        let src = format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ push, length }} from "std/array"
+val v: AnyVal = {list}
+val w = v
+if v is Int32[] then {found}
+if w is AnyVal[] then {stored}
+print(v)
+"#
+        );
+        let err = run_expect_err(&src);
+        assert!(err.contains(message), "{list}: {err}");
+    }
+}

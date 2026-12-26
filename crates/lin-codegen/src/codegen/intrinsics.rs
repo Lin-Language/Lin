@@ -667,6 +667,12 @@ impl<'ctx> Codegen<'ctx> {
                 if let Some(fields) = Self::sealed_array_elem(ret_ty).map(|f| f.clone()) {
                     return self.sealed_ptr_array_alloc(cap, &fields, "ir_sarr_alloc");
                 }
+                // A list of flags is filled by `push`, which takes either form.
+                if matches!(ret_ty, Type::Array(e) if **e == Type::Bool) {
+                    let alloc_fn = self.get_or_declare_fn("lin_flat_array_alloc_bool",
+                        ptr_ty.fn_type(&[self.context.i64_type().into()], false));
+                    return self.builder.call(alloc_fn, &[cap.into()], "ir_balloc").try_as_basic_value().unwrap_basic();
+                }
                 self.tagged_array_alloc(cap, ret_ty, "ir_arr_alloc")
             }
             Intrinsic::FlatArrayAlloc(kind) => {

@@ -166,6 +166,26 @@ unsafe fn fill<T>(data: *mut T, slots: &[LinArrayElem], value: impl Fn(&LinArray
     }
 }
 
+/// An empty list of one-byte flags holds nothing to tell it from any other empty list, so a test
+/// against a list type treats it as one: it becomes a tagged list that still takes only flags, which
+/// the test may pack as numbers.
+pub(crate) unsafe fn untype_empty_flags(arr: *mut LinArray) {
+    if !can_repack(arr)
+        || crate::string::rc_is_frozen(crate::string::rc_peek(&(*arr).refcount))
+        || (*arr)._pad3[2] & !crate::array::FIXED_LENGTH != 0
+    {
+        return;
+    }
+    let cap = 4;
+    let data = alloc(Layout::array::<crate::array::LinArrayElem>(cap).unwrap());
+    crate::array::free_data(arr);
+    (*arr).front = 0;
+    (*arr).data = data as *mut crate::array::LinArrayElem;
+    (*arr).cap = cap as u64;
+    (*arr).elem_tag = 0xFF;
+    (*arr).elem_drop = std::ptr::null();
+}
+
 /// Mark every list inside a module value that another thread reads: it may not be repacked once this
 /// returns.
 /// Called once the value is built, before any thread can reach it. The program may not mutate such
