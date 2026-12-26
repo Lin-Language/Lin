@@ -39,7 +39,7 @@ impl Checker {
             }
             TypedExpr::Coerce { expr, from, to, span } => {
                 let before = expr.ty();
-                let expr = self.widen_literal_result((*expr).clone(), expected);
+                let expr = self.widen_literal_result(*expr, expected);
                 if expr.ty() == before {
                     TypedExpr::Coerce { expr: Box::new(expr), from, to, span }
                 } else {
@@ -227,7 +227,7 @@ impl Checker {
     /// The one widening rule for a value put where `expected` is written or fixed (spec §21): an
     /// integer expression is computed in the slot's integer type, and so is each one a literal holds.
     pub(crate) fn widen_to_expected(&mut self, typed: TypedExpr, expected: &Type) -> TypedExpr {
-        if !expected.is_numeric() && !self.holds_numbers(expected) {
+        if !may_widen(&typed) || !expected.is_numeric() && !self.holds_numbers(expected) {
             return typed;
         }
         self.widen_literal_entry(typed, expected)
@@ -235,13 +235,13 @@ impl Checker {
 
     fn widen_literal_entry(&mut self, value: TypedExpr, want: &Type) -> TypedExpr {
         // A number already boxed into a wider slot is widened before the box.
-        if let TypedExpr::Coerce { expr, to, span, .. } = &value {
-            if !to.is_numeric() && expr.ty().is_numeric() {
-                let (to, span) = (to.clone(), *span);
-                let inner = self.widen_literal_entry((**expr).clone(), want);
+        let value = match value {
+            TypedExpr::Coerce { expr, to, span, .. } if !to.is_numeric() && expr.ty_ref().is_numeric() => {
+                let inner = self.widen_literal_entry(*expr, want);
                 return TypedExpr::Coerce { span, from: inner.ty(), to, expr: Box::new(inner) };
             }
-        }
+            value => value,
+        };
         let numeric = self.literal_member(want, |t| t.is_numeric());
         let Some(want_number) = numeric else { return self.widen_literal_result(value, want) };
         let in_union = !self.expand_named_aliases(want).is_numeric();
@@ -266,7 +266,6 @@ impl Checker {
         // `Int32` is what an unsuffixed literal infers as, and such a literal takes the slot's type.
         if let TypedExpr::IntLit(v, _, span) = value {
             if let Some((lo, hi)) = integer_range(&want_number).filter(|_| have == Type::Int32 || Self::int_widens_into(&have, &want_number)) {
-
                 if (v as i128) >= lo && (v as i128) <= hi {
                     return TypedExpr::IntLit(v, want_number, span);
                 }
@@ -289,6 +288,22 @@ impl Checker {
         } else {
             value
         }
+    }
+}
+
+/// Whether widening could rewrite anything in `typed`: a number, or what builds or chooses a value.
+fn may_widen(typed: &TypedExpr) -> bool {
+    match typed {
+        TypedExpr::IntLit(..)
+        | TypedExpr::FloatLit(..)
+        | TypedExpr::MakeObject { .. }
+        | TypedExpr::MakeArray { .. }
+        | TypedExpr::If { .. }
+        | TypedExpr::Match { .. }
+        | TypedExpr::Block { .. } => true,
+        TypedExpr::Coerce { expr, .. } => may_widen(expr),
+        TypedExpr::Function { .. } => false,
+        other => other.ty_ref().is_numeric(),
     }
 }
 
