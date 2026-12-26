@@ -1210,14 +1210,16 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(ok_b);
     }
 
-    /// Remove the last element of a list whose static element type is a number. Where the list holds
-    /// that type flat, is not empty and may be shortened, its length is all there is to change;
-    /// anything else goes to `remove`, which also raises the faults.
-    pub(crate) fn pop_scalar_slot(&mut self, arr: BasicValueEnum<'ctx>, tag: u8, remove: inkwell::values::FunctionValue<'ctx>, idx: inkwell::values::IntValue<'ctx>) {
+    /// Remove the last element of a list whose static element type is a number or a record. Where the
+    /// list holds it as `tag` says, is not empty and may be shortened, all there is to do is shorten it
+    /// and, for a record (`record` is its layout), give up the slot's reference; anything else goes to
+    /// `remove`, which also raises the faults.
+    pub(crate) fn pop_slot(&mut self, arr: BasicValueEnum<'ctx>, tag: u8, record: Option<&indexmap::IndexMap<String, Type>>, remove: inkwell::values::FunctionValue<'ctx>, idx: inkwell::values::IntValue<'ctx>) {
         // `LinArray` header offsets, held to the runtime's layout by its own assertions.
         const ELEM_TAG: u64 = 4;
         const FLAGS: u64 = 7;
         const LEN: u64 = 8;
+        const DATA: u64 = 24;
         let (i8_ty, i64_ty) = (self.context.i8_type(), self.context.i64_type());
         let arr_ptr = arr.into_pointer_value();
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -1240,12 +1242,26 @@ impl<'ctx> Codegen<'ctx> {
         let len = self.builder.load(i64_ty, len_ptr, "pop_len").into_int_value();
         let some = self.builder.int_compare(IntPredicate::NE, len, i64_ty.const_zero(), "pop_some");
         let shape = self.builder.and(flat, open, "pop_shape");
-        let fast = self.builder.and(shape, some, "pop_fast");
+        let mut fast = self.builder.and(shape, some, "pop_fast");
+        if record.is_some() {
+            let i32_ty = self.context.i32_type();
+            let count = self.builder.load(i32_ty, arr_ptr, "pop_rc").into_int_value();
+            let plain = self.builder.int_compare(IntPredicate::SGE, count, i32_ty.const_zero(), "pop_plain");
+            fast = self.builder.and(fast, plain, "pop_fast_record");
+        }
         self.builder.conditional_branch(fast, store_bb, slow_bb);
 
         self.builder.position_at_end(store_bb);
         let less = self.builder.int_sub(len, i64_ty.const_int(1, false), "pop_less");
         self.builder.store(len_ptr, less);
+        if let Some(fields) = record {
+            let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+            let data_ptr = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(DATA, false)], "pop_data_p") };
+            let data = self.builder.load(ptr_ty, data_ptr, "pop_data").into_pointer_value();
+            let slot = unsafe { self.builder.gep(ptr_ty, data, &[less], "pop_slot") };
+            let old = self.builder.load(ptr_ty, slot, "pop_old").into_pointer_value();
+            self.emit_sealed_release_inline(old, fields);
+        }
         self.builder.unconditional_branch(cont_bb);
 
         self.builder.position_at_end(slow_bb);
