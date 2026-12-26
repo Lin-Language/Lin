@@ -128,7 +128,9 @@ pub fn join_scratch_temps(func: &LinFunction) -> HashSet<Temp> {
                 }
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } => (*dst, Def::Joins(vec![*src])),
                 // The same box under a narrower or wider union.
-                Instruction::Coerce { dst, src, from_ty, to_ty } if is_union(from_ty) && is_union(to_ty) && is_plain_union(to_ty) => {
+                Instruction::Coerce { dst, src, from_ty, to_ty }
+                    if is_union(from_ty) && is_union(to_ty) && is_plain_union(to_ty) && lin_check::compat::number_retags(from_ty, to_ty) == 0 =>
+                {
                     (*dst, Def::Joins(vec![*src]))
                 }
                 Instruction::Const { dst, val: Const::Null } => (*dst, Def::Nothing),

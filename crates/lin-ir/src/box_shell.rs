@@ -149,6 +149,11 @@ fn can_be_shell(ty: &lin_check::types::Type) -> bool {
     !matches!(classify(ty), TypeClass::Scalar | TypeClass::Heap(_))
 }
 
+/// Whether converting a box from `from` to `to` may yield the same box. Retagging a number makes a new one.
+fn hands_on_shell(from: &lin_check::types::Type, to: &lin_check::types::Type) -> bool {
+    can_be_shell(from) && can_be_shell(to) && lin_check::compat::number_retags(from, to) == 0
+}
+
 /// What `Intrinsic::Freeze` hands back, by the argument it is given (codegen, `intrinsics.rs`): an argument that is a boxed
 /// `TaggedVal` union / `AnyVal` is frozen in place and an INDEPENDENT clone of the box is returned (#281); a sum node (a raw
 /// `*SumNode`, also when nullable), a raw nullable record, a packed record and every concrete heap value come back as the SAME
@@ -243,7 +248,7 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
                 // a conversion keeps the caller's shell only between two shell-typed values: out of a shell (a payload pointer: a
                 // record, a string) and into one from a concrete value (`lin_box_*` makes a NEW shell) it cannot hand back the argument
                 Instruction::Coerce { dst, src, from_ty, to_ty } => {
-                    if set.contains(src) && can_be_shell(from_ty) && can_be_shell(to_ty) {
+                    if set.contains(src) && hands_on_shell(from_ty, to_ty) {
                         set.insert(*dst);
                     }
                 }
@@ -307,7 +312,7 @@ fn returns_alias(f: &LinFunction, ret: &HashMap<FuncId, bool>, by_name: &HashMap
                 Instruction::Copy { dst, src } | Instruction::Bind { dst, src, .. } if via_call.contains(src) => {
                     via_call.insert(*dst);
                 }
-                Instruction::Coerce { dst, src, from_ty, to_ty } if via_call.contains(src) && can_be_shell(from_ty) && can_be_shell(to_ty) => {
+                Instruction::Coerce { dst, src, from_ty, to_ty } if via_call.contains(src) && hands_on_shell(from_ty, to_ty) => {
                     via_call.insert(*dst);
                 }
                 // a phi of a forwarded result (`if c then ext(p) else fresh()`), and a clone that forwards the same pointer
