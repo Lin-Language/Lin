@@ -310,7 +310,7 @@ fn poison_byte() -> u8 {
 }
 
 /// Release one owned pointer slot's payload. A NULL payload is a no-op (an unwritten/cleared slot).
-#[inline]
+#[inline(always)]
 unsafe fn release_ptr_slot(kind: PtrKind, payload: *mut u8) {
     if payload.is_null() {
         return;
@@ -1681,6 +1681,7 @@ pub unsafe extern "C" fn lin_named_desc_same(a: *const u8, b: *const u8) -> u8 {
 /// materialising path. Every slot kind is compared exactly as the boxed path does: integers by value (the same
 /// descriptor means the same width on both sides), floats with `==` (so NaN is unequal to itself), strings by
 /// content, nested records recursively, a null heap slot equal only to a null heap slot.
+#[inline(always)]
 pub(crate) unsafe fn records_eq_same_layout(a: *const u8, b: *const u8) -> Option<bool> {
     if a.is_null() || b.is_null() {
         return None;
@@ -1821,6 +1822,7 @@ pub(crate) unsafe fn fields_hash_with_desc(desc: *const u8, rec: *const u8) -> O
 ///
 /// `offset` is struct-relative (includes the SEALED_HEADER), matching the convention of
 /// `lin_record_get_field` and `sealed_elem_payload_to_record_box`.
+#[inline(always)]
 pub(crate) unsafe fn record_walk_fields(
     named_desc: *const u8,
     mut f: impl FnMut(&[u8], u32, u32, *const u8),

@@ -93,9 +93,9 @@ find_sysroot_file() {
 TARGET_ENV="$(printf '%s' "$TARGET" | tr '-' '_')"
 export "CC_${TARGET_ENV}=musl-gcc"
 say "building lin-runtime for $TARGET (release)"
-# codegen-units=1 (env override, so normal dev/release builds are unaffected) lets LLVM dedupe and
-# inline across the whole crate: the archive shrinks ~20% with no behaviour change. Do NOT add
-# `lto` (fat LTO roughly doubles the archive) or `panic=abort` (the runtime unwinds faults to the
+# codegen-units=1 for every crate in the archive (the workspace profile sets it for the two runtime
+# crates only) lets LLVM dedupe and inline across each whole crate, which shrinks the archive. Do NOT
+# add `lto` (fat LTO roughly doubles the archive) or `panic=abort` (the runtime unwinds faults to the
 # async boundary's catch_unwind).
 # `lin-runtime-shared` is the same sources with atomic shared refcounts: `lin build` links it only for
 # programs that spawn threads, so every other program runs on the plain archive unchanged.

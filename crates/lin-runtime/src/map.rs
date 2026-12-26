@@ -314,6 +314,7 @@ unsafe fn slot_value_ptr(vk: u32, s: *mut u8, out: *mut TaggedVal) -> *const Tag
 /// Visit the value of every occupied slot of a hash-table (non-dense) map in SLOT order, borrowed
 /// by value (16 bytes, no retain, no key lookup). Stops at the first `Err`. Slot order is NOT
 /// insertion order; callers that must report the first failure in insertion order re-walk on error.
+#[inline(never)]
 pub(crate) unsafe fn map_try_for_each_value<E>(
     map: *const LinMap,
     mut f: impl FnMut(&TaggedVal) -> Result<(), E>,
@@ -2927,6 +2928,7 @@ pub unsafe extern "C-unwind" fn lin_map_merge(dst: *mut LinMap, src: *const LinM
 /// Fill the fresh map `dst` with a copy of the tables of `src`, so that no key is hashed again.
 /// Only for two plain String-keyed maps; the entries and their order are those an insert per key
 /// would give.
+#[inline]
 unsafe fn copy_tables(dst: *mut LinMap, src: *const LinMap) -> bool {
     if (*dst).len != 0
         || !(*dst).ctrl.is_null()

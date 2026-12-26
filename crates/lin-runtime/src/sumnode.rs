@@ -682,6 +682,7 @@ pub unsafe extern "C" fn lin_sumnode_shared_release(ptr: *mut u8, depth: u32) {
 /// Release one reference to a sum node that sits at drop depth `depth` inside a generated drop walk,
 /// continuing the depth count so a chain alternating records and sum nodes stays bounded.
 #[no_mangle]
+#[inline(never)]
 pub unsafe extern "C" fn lin_sumnode_release_depth(ptr: *mut u8, depth: u32) {
     if ptr.is_null() {
         return;
