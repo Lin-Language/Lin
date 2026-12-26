@@ -6038,6 +6038,90 @@ val case{case} = () =>
     assert_eq!(String::from_utf8_lossy(&out.stdout).lines().collect::<Vec<_>>(), expected);
 }
 
+/// Lists long enough and tables large enough for the lookups' cache hints: Int32, String and UInt32
+/// keys, keys that miss, records put in another order, and a table that grows while it is walked. The
+/// expected values come from the keys by arithmetic, without a map.
+#[test]
+fn test_lookups_over_long_record_lists_into_large_maps() {
+    let source = r#"import { print } from "std/io"
+import { range, map, for } from "std/iter"
+import { length, push, sortBy } from "std/array"
+import { keys } from "std/object"
+import { toInt32, toUInt32 } from "std/number"
+
+type Customer = { "id": Int32, "name": String, "tags": Int32[] }
+type Order = { "id": Int32, "customer": Int32, "key": String, "u": UInt32 }
+type Joined = { "name": String, "tags": Int32[] }
+
+val n = 600000
+val m = 700000
+val customers = range(0, n).map(i =>
+  val c: Customer = { "id": i * 3, "name": "c${i}", "tags": [i % 7] }
+  return c
+)
+val made = range(0, m).map(i =>
+  val k = toInt32((i * 7919i64) % 650000i64)
+  val o: Order = { "id": i, "customer": k * 3, "key": "c${k}", "u": toUInt32(k) }
+  return o
+)
+val orders = made.sortBy(o => (o["id"] * 101) % 9973)
+
+val byId: { Int32: Customer } = {}
+val byName: { String: Customer } = {}
+val byU: { UInt32: Customer } = {}
+customers.for(c =>
+  byId[c["id"]] = c
+  byName[c["name"]] = c
+  byU[toUInt32(c["id"] / 3)] = c
+)
+
+var want = 0i64
+orders.for(o =>
+  val k = o["customer"] / 3
+  if k < n then want = want + k % 7 + length("c${k}")
+)
+
+var byInt = 0i64
+val joined: Joined[] = []
+orders.for(o =>
+  val c = byId[o["customer"]]
+  if c != null then
+    byInt = byInt + c["tags"][0] + length(c["name"])
+    joined.push({ "name": c["name"], "tags": c["tags"] })
+)
+var again = 0i64
+joined.for(j => again = again + j["tags"][0] + length(j["name"]))
+var byString = 0i64
+orders.for(o =>
+  val c = byName[o["key"]]
+  if c != null then byString = byString + c["tags"][0] + length(c["name"])
+)
+var byUnsigned = 0i64
+orders.for(o =>
+  val c = byU[o["u"]]
+  if c != null then byUnsigned = byUnsigned + c["tags"][0] + length(c["name"])
+)
+print("${byInt == want} ${again == want} ${byString == want} ${byUnsigned == want} ${length(joined)}")
+
+var seen = 0
+orders.for(o =>
+  val c = byId[o["customer"]]
+  if c == null then
+    val added: Customer = { "id": o["customer"], "name": "new", "tags": [0] }
+    byId[o["customer"]] = added
+  else
+    seen = seen + 1
+)
+print("${seen} ${length(byId.keys())}")
+"#;
+    let want = run(source);
+    assert!(want[0].starts_with("true true true true "), "{want:?}");
+    assert_eq!(run_no_opt(source), want, "LIN_NO_OPT");
+    if let Some(out) = run_asan_case(source, true, true) {
+        assert_eq!(out, want, "ASan");
+    }
+}
+
 /// Removing keys from the middle of a large map leaves holes in its insertion order. Every way of
 /// reading the map afterwards gives what a plain list of the entries gives.
 #[test]

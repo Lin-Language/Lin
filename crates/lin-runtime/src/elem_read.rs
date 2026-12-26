@@ -27,7 +27,7 @@ unsafe fn element<const BORROW: bool>(arr: *const LinArray, idx: i64) -> crate::
     }
     let len = (*arr).len as i64;
     let at = if idx >= 0 && idx < len { idx as usize } else {
-        crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len));
+        out_of_bounds(idx, len);
     };
     let data = (*arr).data;
     match (*arr).elem_tag {
@@ -52,15 +52,7 @@ unsafe fn element<const BORROW: bool>(arr: *const LinArray, idx: i64) -> crate::
                 set(TAG_RECORD, record as u64)
             }
         }
-        SEALED_ARRAY_TAG => {
-            let boxed = lin_array_get_tagged(arr, idx);
-            let mut words = set((*boxed).tag, (*boxed).payload);
-            crate::tagged::lin_tagged_free_box(boxed as *mut u8);
-            if BORROW {
-                words.tag |= OWNED_WORD;
-            }
-            words
-        }
+        SEALED_ARRAY_TAG => built_element::<BORROW>(arr, idx),
         _ => {
             let elem = &*(data.add(at) as *const TaggedVal);
             if !BORROW {
@@ -69,6 +61,24 @@ unsafe fn element<const BORROW: bool>(arr: *const LinArray, idx: i64) -> crate::
             set(elem.tag, elem.payload)
         }
     }
+}
+
+/// An element of an inline record array, which the read has to build.
+#[inline(never)]
+unsafe fn built_element<const BORROW: bool>(arr: *const LinArray, idx: i64) -> TaggedWords {
+    let boxed = lin_array_get_tagged(arr, idx);
+    let mut words = TaggedWords { tag: (*boxed).tag as u64, payload: (*boxed).payload };
+    crate::tagged::lin_tagged_free_box(boxed as *mut u8);
+    if BORROW {
+        words.tag |= OWNED_WORD;
+    }
+    words
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn out_of_bounds(idx: i64, len: i64) -> ! {
+    crate::fault::runtime_fault(&format!("Runtime error: array index {} out of bounds (len {})", idx, len))
 }
 
 /// `at(list, index)`: element `idx`, counting from the end when negative, or null outside the list.

@@ -117,6 +117,20 @@ unsafe fn array_layout() -> Layout {
     )
 }
 
+/// Faults when `len`, a length a program asked to allocate, is negative.
+#[inline]
+unsafe fn check_length(len: u64) {
+    if (len as i64) < 0 {
+        negative_length(len as i64);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn negative_length(len: i64) -> ! {
+    crate::fault::runtime_fault(&format!("Runtime error: array length {len} is negative"))
+}
+
 /// A new list header: no stride and no free bytes in front of `data`.
 #[inline(always)]
 unsafe fn alloc_header() -> *mut LinArray {
@@ -1041,9 +1055,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_elem_fault(out: *mut LinArray, 
 /// `lin_sealed_ptr_array_alloc` with the heap descriptor supplied by a caller that already has it
 /// (a runtime-built `R[]` FFI result, PERFORMANCE.md § Runtime-built records), skipping the memoised derivation.
 pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *const u8, heap_desc: *const u8) -> *mut LinArray {
-    if (initial_cap as i64) < 0 {
-        crate::fault::runtime_fault(&format!("Runtime error: array length {} is negative", initial_cap as i64));
-    }
+    check_length(initial_cap);
     if initial_cap > (isize::MAX as u64) / 8 {
         crate::fault::runtime_fault(&format!("Runtime error: record array capacity {} is too large", initial_cap));
     }
@@ -1069,6 +1081,7 @@ pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *con
 /// Push a sealed struct pointer into a pointer-backed array, RETAINING the struct (+1 rc).
 /// The caller keeps its own reference; the array gets an independent +1. Grows by doubling.
 #[no_mangle]
+#[inline(always)]
 pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sptr: *mut u8) {
     if sptr.is_null() { return; }
     #[cfg(feature = "shared-rc")]
@@ -3796,7 +3809,8 @@ pub unsafe extern "C" fn lin_array_fill(arr: *mut LinArray, tagged: *const crate
 
 /// All slots are pre-filled; no push calls needed. len is also the capacity.
 #[no_mangle]
-pub unsafe extern "C" fn lin_array_alloc_null(len: u64) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_array_alloc_null(len: u64) -> *mut LinArray {
+    check_length(len);
     let cap = len.max(1);
     let ptr = alloc_header();
     (*ptr).refcount = 1;
@@ -3815,7 +3829,8 @@ pub unsafe extern "C" fn lin_array_alloc_null(len: u64) -> *mut LinArray {
 
 /// Allocate a flat i32 array of `len` elements all set to `val`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_alloc_filled_i32(len: u64, val: i32) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_flat_array_alloc_filled_i32(len: u64, val: i32) -> *mut LinArray {
+    check_length(len);
     let cap = len.max(1);
     let ptr = alloc_header();
     (*ptr).refcount = 1;
@@ -3835,7 +3850,8 @@ pub unsafe extern "C" fn lin_flat_array_alloc_filled_i32(len: u64, val: i32) -> 
 
 /// Allocate a flat i64 array of `len` elements all set to `val`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_alloc_filled_i64(len: u64, val: i64) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_flat_array_alloc_filled_i64(len: u64, val: i64) -> *mut LinArray {
+    check_length(len);
     let cap = len.max(1);
     let ptr = alloc_header();
     (*ptr).refcount = 1;
@@ -3855,7 +3871,8 @@ pub unsafe extern "C" fn lin_flat_array_alloc_filled_i64(len: u64, val: i64) -> 
 
 /// Allocate a flat f32 array of `len` elements all set to `val`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_alloc_filled_f32(len: u64, val: f32) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_flat_array_alloc_filled_f32(len: u64, val: f32) -> *mut LinArray {
+    check_length(len);
     let cap = len.max(1);
     let ptr = alloc_header();
     (*ptr).refcount = 1;
@@ -3875,7 +3892,8 @@ pub unsafe extern "C" fn lin_flat_array_alloc_filled_f32(len: u64, val: f32) -> 
 
 /// Allocate a flat f64 array of `len` elements all set to `val`.
 #[no_mangle]
-pub unsafe extern "C" fn lin_flat_array_alloc_filled_f64(len: u64, val: f64) -> *mut LinArray {
+pub unsafe extern "C-unwind" fn lin_flat_array_alloc_filled_f64(len: u64, val: f64) -> *mut LinArray {
+    check_length(len);
     let cap = len.max(1);
     let ptr = alloc_header();
     (*ptr).refcount = 1;
@@ -4015,7 +4033,8 @@ macro_rules! flat_small_int {
         }
 
         #[no_mangle]
-        pub unsafe extern "C" fn $filled(len: u64, val: $t) -> *mut LinArray {
+        pub unsafe extern "C-unwind" fn $filled(len: u64, val: $t) -> *mut LinArray {
+            check_length(len);
             let cap = len.max(1);
             let ptr = alloc_header();
             (*ptr).refcount = 1;

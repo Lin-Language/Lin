@@ -39,6 +39,12 @@ pub(crate) fn combinator_read_elem_ty(iterable: &TypedExpr, builder: &FuncBuilde
         // Heap/union element: already read tagged; nothing to gate.
         return static_elem;
     }
+    // A walked map is read by position, at its own key and value types.
+    if let Some((_, keys)) = map_walk_source(iterable, ctx).filter(|_| ctx.map_walks.contains(&iterable.span())) {
+        if entry_read(keys, &static_elem).is_some() {
+            return static_elem;
+        }
+    }
     // A window is read out of its source, whose reads test the tag where they have to.
     let checked = matches!(iterable, TypedExpr::LocalGet { slot, .. }
         if ctx.checked_source_slots.contains(slot) || builder.windows.contains_key(slot));
@@ -99,6 +105,12 @@ pub(crate) fn is_provably_flat_producer(expr: &TypedExpr, builder: &FuncBuilder,
         // OR a stdlib export of that name (the importer's `import_fn_slots`).
         TypedExpr::LocalGet { slot, .. } => builder.flat_val_slots.contains(slot),
         TypedExpr::Call { func, .. } => {
+            // `keys` of an integer-keyed map is built flat (`lin_keys_flat`).
+            if let Some((map, true)) = map_walk_source(expr, ctx) {
+                if matches!(map.ty(), Type::Map { key, .. } if key.is_integer()) {
+                    return true;
+                }
+            }
             if let TypedExpr::LocalGet { slot, .. } = func.as_ref() {
                 if ctx.runtime_flat_ret_slots.contains(slot) {
                     return true;

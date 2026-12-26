@@ -699,7 +699,14 @@ fn classify_uses(instr: &Instruction, mark: &mut impl FnMut(Temp, UseKind)) {
             mark(*object, UseKind::Read);
             mark(*key, UseKind::Read);
         }
-        PrefetchElem { array, index, .. } | SealedElemBase { array, index, .. } | SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
+        PrefetchElem { array, index, lookups, .. } => {
+            mark(*array, UseKind::Read);
+            mark(*index, UseKind::Read);
+            for map in lookups.iter().filter_map(|l| l.map_temp()) {
+                mark(map, UseKind::Read);
+            }
+        }
+        SealedElemBase { array, index, .. } | SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
             mark(*array, UseKind::Read);
             mark(*index, UseKind::Read);
         }

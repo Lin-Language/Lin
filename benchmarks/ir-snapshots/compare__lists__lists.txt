@@ -1,8 +1,9 @@
 __dropA_: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1
-__dropA_24_1,32_1: lin_sealed_release_deep=1
+__dropA_24_1,32_1: lin_sealed_release_deep=2
 __drop_24_1,32_1: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1 lin_string_release=2
 __lin_convert: lin_get_tag=4 lin_map_get_into=22 lin_map_release=4 lin_named_desc_same=4 lin_obj_alloc=8 lin_record_read_i64=18 lin_record_read_ptr_retain=4 lin_unbox_bool=2 lin_unbox_int32=16 lin_unbox_ptr=8 lin_union_force_to_map=4
 __lin_fn_120: lin_panic=1
+__lin_prefetch_fields_stub: lin_prefetch_fields=1
 _bisect$Int32__cb675: lin_array_release=1 lin_flat_array_oob_at=1 lin_panic=1
 _sortByFirst$Int32_Int32: lin_array_borrow_value=1 lin_array_release=2 lin_box_int32=3 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=3 lin_flat_array_push_i32=3 lin_push_dyn=3 lin_sort_perm_first=1 lin_tagged_drop_value=1 lin_tagged_release=3 lin_unbox_int32=1
 _sortByFirst$Int32_Int32$cl121: lin_array_borrow_value=1 lin_array_release=2 lin_box_int32=3 lin_flat_array_alloc_i32=2 lin_flat_array_oob_at=3 lin_flat_array_push_i32=3 lin_push_dyn=3 lin_sort_perm_first=1 lin_tagged_drop_value=1 lin_tagged_release=3 lin_unbox_int32=1

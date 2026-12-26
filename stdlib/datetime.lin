@@ -190,23 +190,27 @@ export val time = (hour: Int64, minute: Int64 = 0, second: Int64 = 0, millis: In
 // Build a validated `DateTime` from all fields at once. Trailing time fields default to zero.
 // @returns the `DateTime`, or the first `Error` from validating the date or the time.
 export val dateTime = (year: Int64, month: Int64, day: Int64, hour: Int64 = 0, minute: Int64 = 0, second: Int64 = 0, millis: Int64 = 0): DateTime | Error =>
-  val d = date(year, month, day)
-  return match d
-    is Error => error("${d["message"]}")
-    else =>
-      val t = time(hour, minute, second, millis)
-      match t
-        is Error => error("${t["message"]}")
-        else =>
-          {
-            "year": year,
-            "month": month,
-            "day": day,
-            "hour": hour,
-            "minute": minute,
-            "second": second,
-            "millis": millis
-          }
+  // Valid fields build the one record; `date` and `time` word what is wrong with any other.
+  val onCalendar = month >= 1 && month <= 12 && day >= 1 && (day <= 28 || day <= daysInMonth(year, month))
+  return if onCalendar && _isClockTime(hour, minute, second) && millis >= 0 && millis <= 999 then
+    {
+      "year": year,
+      "month": month,
+      "day": day,
+      "hour": hour,
+      "minute": minute,
+      "second": second,
+      "millis": millis
+    }
+  else
+    val d = date(year, month, day)
+    match d
+      is Error => error("${d["message"]}")
+      else =>
+        val t = time(hour, minute, second, millis)
+        match t
+          is Error => error("${t["message"]}")
+          else => error("invalid DateTime")
 
 // ── Moving between Date / Time / DateTime ────────────────────────────────────────────
 // The date portion of a `DateTime` (drops the time-of-day).

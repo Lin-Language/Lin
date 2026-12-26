@@ -17,7 +17,6 @@ import foreign "lin-runtime"
   val lin_string_slice: (String, Int32, Int32) => String
   val lin_string_byte_slice: (String, Int32, Int32) => String
   val lin_string_find_byte: (String, String) => Int32
-  val lin_string_index_of: (String, String) => Int32
   val lin_string_index_of_from: (String, String, Int32) => Int32
   val lin_string_last_index_of_from: (String, String, Int32) => Int32
   val lin_string_split: (String, String) => String[]
@@ -32,6 +31,7 @@ import foreign "lin-runtime"
   val lin_string_last_index_of: (String, String) => Int32
   val lin_string_join_arr: (String[], String) => String
   val lin_string_replace_all: (String, String, String) => String
+  val lin_string_replace_first: (String, String, String) => String
   val lin_string_starts_with: (String, String) => Boolean
   val lin_string_ends_with: (String, String) => Boolean
   val lin_string_is_blank: (String) => Boolean
@@ -89,7 +89,8 @@ val _substring = (s: String, start: Int32, end: Int32): String =>
   lin_string_slice(s, start, end)
 
 // Substring by UTF-8 BYTE offsets: the byte-view companion to `byteAt` and `lengthBytes`. Offsets
-// must fall on codepoint boundaries (they do when taken from a `byteAt` scan of ASCII delimiters).
+// must fall on codepoint boundaries (they do when taken from a `byteAt` scan of ASCII delimiters);
+// an offset inside a character is a runtime error.
 // Negative offsets count from the byte end; out-of-range offsets clamp.
 // @param s      the source string.
 // @param start  the start byte offset (inclusive).
@@ -175,13 +176,7 @@ export val join = (arr: String[], separator: String): String =>
 // @returns `s` with the first match of `pattern` replaced, or `s` unchanged if `pattern` is absent.
 // @example replace("hello world", "world", "Lin")   // "hello Lin"
 export val replace = (s: String, pattern: String, replacement: String): String =>
-  val idx = lin_string_index_of(s, pattern)
-  return if idx == -1 then
-    s
-  else
-    val before = _substring(s, 0, idx)
-    val after = _substring(s, idx + _length(pattern), _length(s))
-    "${before}${replacement}${after}"
+  lin_string_replace_first(s, pattern, replacement)
 
 // Replace every occurrence of `pattern` in `s` with `replacement`.
 // @param s            the source string.

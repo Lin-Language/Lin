@@ -271,7 +271,7 @@ Constrain `x` to the range [`lo`, `hi`].
 - **`x`** — the value to clamp.
 - **`lo`** — the lower bound.
 - **`hi`** — the upper bound.
-- **Returns** `lo` if `x < lo`, `hi` if `x > hi`, otherwise `x`.
+- **Returns** `lo` if `x < lo`, `hi` if `x > hi`, otherwise `x`. Runtime error if `lo > hi` or a bound is `NaN`.
 
 **Example:**
 
@@ -333,8 +333,8 @@ val toFixed = (x: Float64, decimals: Int64): String
 
 Format `x` with a fixed number of decimal places.
 - **`x`** — the value to format.
-- **`decimals`** — the number of digits after the decimal point.
-- **Returns** the formatted string.
+- **`decimals`** — the number of digits after the decimal point, from 0 to 65535.
+- **Returns** the formatted string. Runtime error if `decimals` is outside that range.
 
 **Example:**
 

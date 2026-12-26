@@ -2771,3 +2771,228 @@ show("£a€b😀b")
         vec!["163,97,8364,98,128512,98,", "a|b||128512|-1|-1", "a€b|b😀b||3|5|é€é£a€b😀b"]
     );
 }
+
+#[test]
+fn test_substring_bytes_offset_inside_a_character_is_an_error() {
+    for (call, offset) in [
+        ("substringBytes(\"é\", 0, 1)", "1"),
+        ("substringBytes(\"é\", 1, 2)", "1"),
+        ("substringBytes(\"a€b\", 2, 2)", "2"),
+        ("substringBytes(\"a😀b\", -3, 6)", "3"),
+    ] {
+        let err = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\nimport {{ substringBytes }} from \"std/string\"\nprint({call})\n"
+        ));
+        assert!(
+            err.contains(&format!("Runtime error: substringBytes: offset {offset} is inside a character")),
+            "{call}: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_substring_bytes_error_is_caught_at_an_async_boundary_and_for_a_map_key() {
+    let source = r#"import { print } from "std/io"
+import { substringBytes } from "std/string"
+import { async, await } from "std/async"
+val whole = (s: String): Int32 =>
+  var seen: { String: Int32 } = {}
+  seen[s.substringBytes(0, 2)] = 1
+  return seen[s.substringBytes(0, 2)] ?? 0
+val split = (s: String): Int32 =>
+  var seen: { String: Int32 } = {}
+  seen[s.substringBytes(0, 1)] = 1
+  return 1
+print("${whole("é")}")
+val made = await(async(() => split("é")))
+if made is Error then print(made["message"]) else print("made")
+val cut = await(async(() => substringBytes("é", 1, 2)))
+if cut is Error then print(cut["message"]) else print("cut")
+"#;
+    let expected = vec![
+        "1",
+        "Runtime error: substringBytes: offset 1 is inside a character (start = 0, end = 1)",
+        "Runtime error: substringBytes: offset 1 is inside a character (start = 1, end = 2)",
+    ];
+    assert_eq!(run(source), expected);
+    assert_eq!(run_no_opt(source), expected);
+}
+
+#[test]
+fn test_substring_bytes_as_a_map_key_counts_negative_offsets_from_the_end() {
+    let source = r#"import { print } from "std/io"
+import { substringBytes } from "std/string"
+val probe = (s: String, start: Int32, end: Int32): Int32 =>
+  var seen: { String: Int32 } = {}
+  seen["llo"] = 1
+  seen["he"] = 2
+  seen[""] = 3
+  return seen[s.substringBytes(start, end)] ?? 0
+print("${probe("hello", -3, 5)} ${probe("hello", 0, -3)} ${probe("hello", -9, 2)} ${probe("hello", 4, -4)}")
+"#;
+    assert_eq!(run(source), vec!["1 2 2 3"]);
+    assert_eq!(run_no_opt(source), vec!["1 2 2 3"]);
+}
+
+/// A fused map key is checked only when its lookup misses or the key is empty. Every offset pair, on
+/// a hit, a miss and an empty slice, against the same operation on a slice made into a string.
+#[test]
+fn test_substring_bytes_as_a_map_key_agrees_with_the_string_for_every_offset_pair() {
+    let source = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { substringBytes } from "std/string"
+import { async, await } from "std/async"
+
+val filled = (): { String: Int32 } =>
+  val m: { String: Int32 } = {}
+  m["a"] = 1
+  m["é"] = 2
+  m["é€"] = 3
+  m["b€"] = 4
+  m[""] = 5
+  return m
+val made = (s: String, a: Int32, b: Int32): String =>
+  val k = substringBytes(s, a, b)
+  return "${k}"
+val read = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  return "${m[made(s, a, b)]}"
+val readFused = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  return "${m[substringBytes(s, a, b)]}"
+val count = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  val k = made(s, a, b)
+  m[k] = (m[k] ?? 0) + 10
+  return "${m}"
+val countFused = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  val k = substringBytes(s, a, b)
+  m[k] = (m[k] ?? 0) + 10
+  return "${m}"
+val write = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  m[made(s, a, b)] = 9
+  return "${m}"
+val writeFused = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  m[substringBytes(s, a, b)] = 9
+  return "${m}"
+
+var bad = 0
+var faults = 0
+for(["aé€b€", "é", "", "a"], s =>
+  range(-12, 13).for(a =>
+    range(-12, 13).for(b =>
+      val results = [
+        await(async(() => read(s, a, b))), await(async(() => readFused(s, a, b))),
+        await(async(() => count(s, a, b))), await(async(() => countFused(s, a, b))),
+        await(async(() => write(s, a, b))), await(async(() => writeFused(s, a, b)))
+      ]
+      if results[0] is Error then faults = faults + 1
+      range(0, 3).for(i =>
+        if "${results[i * 2]}" != "${results[i * 2 + 1]}" then
+          bad = bad + 1
+          print("${s} ${a} ${b}: ${results[i * 2]} / ${results[i * 2 + 1]}")
+      )
+    )
+  )
+)
+print("${faults > 0} ${bad}")
+"#;
+    assert_eq!(run(source), vec!["true 0"]);
+    assert_eq!(run_no_opt(source), vec!["true 0"]);
+}
+
+/// The check of a fused key waits for its lookup only when nothing a program can see comes first.
+#[test]
+fn test_substring_bytes_as_a_map_key_raises_its_error_before_what_follows_it() {
+    for body in [
+        "val k = substringBytes(s, 0, 1)\n  print(\"after\")\n  return m[k] ?? 0",
+        "m[substringBytes(s, 0, 1)] = loud()\n  return 0",
+    ] {
+        let source = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ substringBytes }} from \"std/string\"\n\
+             val loud = (): Int32 =>\n  print(\"after\")\n  return 1\n\
+             val probe = (s: String): Int32 =>\n  val m: {{ String: Int32 }} = {{}}\n  {body}\n\
+             print(\"before\")\nprint(probe(\"é\"))\n"
+        );
+        let err = run_expect_err(&source);
+        assert!(err.contains("offset 1 is inside a character"), "{body}: {err}");
+        assert!(!err.contains("after"), "{body}: {err}");
+    }
+}
+
+/// `indexOf` and `lastIndexOf` with a position, on texts long enough to keep a cursor, against a
+/// search over the array of characters.
+#[test]
+fn test_searching_from_a_position_in_non_ascii_text_agrees_with_an_array_of_characters() {
+    let source = r#"import { print } from "std/io"
+import { for, range, map, reduce } from "std/iter"
+import { length } from "std/array"
+import { indexOf, lastIndexOf, fromCodePoints } from "std/string"
+import { toInt32 } from "std/number"
+
+var seed: Int64 = 12345
+val random = (below: Int32): Int32 =>
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  val bound: Int64 = below
+  return ((seed / 65536) % bound).toInt32()
+
+val alphabet: Int32[] = [97, 233, 8364, 128512]
+val makeCodes = (n: Int32): Int32[] => range(0, n).map(i => alphabet[random(4)])
+
+val matches = (codes: Int32[], at: Int32, wanted: Int32[]): Boolean =>
+  if at + wanted.length() > codes.length() then
+    return false
+  return range(0, wanted.length()).reduce(true, (all, i) => all && codes[at + i] == wanted[i])
+
+val first = (codes: Int32[], wanted: Int32[], asked: Int32): Int32 =>
+  val from = if asked > codes.length() then codes.length() else asked
+  return range(0, codes.length() + 1).reduce(-1, (found, at) =>
+    if found < 0 && at >= from && matches(codes, at, wanted) then at else found
+  )
+
+val last = (codes: Int32[], wanted: Int32[], from: Int32): Int32 =>
+  return range(0, codes.length() + 1).reduce(-1, (found, at) =>
+    if at <= from && matches(codes, at, wanted) then at else found
+  )
+
+val one = makeCodes(150)
+val two = makeCodes(230)
+val texts = [fromCodePoints(one), fromCodePoints(two)]
+val codes = [one, two]
+var wrong = 0
+var sum = 0
+range(0, 900).for(step =>
+  val which = random(2)
+  val have = codes[which]
+  val from = if step < 250 then step - 5 else if step < 500 then 500 - step else random(have.length() + 20) - 10
+  val start = random(have.length())
+  val size = if step % 11 == 0 then 0 else 1 + random(3)
+  val wanted: Int32[] = range(start, if start + size > have.length() then have.length() else start + size).map(i => have[i])
+  val needle = fromCodePoints(wanted)
+  val a = texts[which].indexOf(needle, from)
+  val b = texts[which].lastIndexOf(needle, from)
+  if a != first(have, wanted, from) then wrong = wrong + 1
+  if b != last(have, wanted, from) then wrong = wrong + 1
+  sum = sum + a + b
+)
+print("${wrong} ${sum > 0}")
+
+// A search loop.
+var found = 0
+var at = 0
+range(0, 151).for(i =>
+  val next = texts[0].indexOf("é", at)
+  if next >= 0 then
+    found = found + 1
+    at = next + 1
+  else
+    at = 151
+)
+print("${found == one.reduce(0, (n, c) => if c == 233 then n + 1 else n)}")
+"#;
+    assert_eq!(run(source), vec!["0 true", "true"]);
+    assert_eq!(run_no_opt(source), vec!["0 true", "true"]);
+}

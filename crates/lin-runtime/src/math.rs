@@ -28,7 +28,22 @@ use crate::string::{LinString, lin_string_from_bytes};
 #[no_mangle] pub extern "C" fn lin_math_abs_i64(x: i64) -> i64 { x.abs() }
 #[no_mangle] pub extern "C" fn lin_math_min_f64(a: f64, b: f64) -> f64 { a.min(b) }
 #[no_mangle] pub extern "C" fn lin_math_max_f64(a: f64, b: f64) -> f64 { a.max(b) }
-#[no_mangle] pub extern "C" fn lin_math_clamp(x: f64, lo: f64, hi: f64) -> f64 { x.clamp(lo, hi) }
+#[no_mangle]
+pub extern "C-unwind" fn lin_math_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    // False for a NaN bound too.
+    if !(lo <= hi) {
+        clamp_fault(lo, hi);
+    }
+    x.clamp(lo, hi)
+}
+
+#[cold]
+#[inline(never)]
+fn clamp_fault(lo: f64, hi: f64) -> ! {
+    crate::fault::runtime_fault(&format!(
+        "Runtime error: clamp: lo must not be greater than hi and neither may be NaN (lo = {lo:?}, hi = {hi:?})"
+    ))
+}
 #[no_mangle] pub extern "C" fn lin_math_sign(x: f64) -> i64 { if x < 0.0 { -1 } else if x > 0.0 { 1 } else { 0 } }
 #[no_mangle] pub extern "C" fn lin_math_is_nan(x: f64) -> bool { x.is_nan() }
 #[no_mangle] pub extern "C" fn lin_math_is_finite(x: f64) -> bool { x.is_finite() }
@@ -103,11 +118,26 @@ fn fixed_digits(x: f64, decimals: usize, buf: &mut [u8; 48]) -> Option<usize> {
     Some(len)
 }
 
+/// The most decimals `toFixed` takes: the most `format!` takes, and far past the 1074 places a
+/// `Float64` can have.
+const MAX_DECIMALS: i64 = u16::MAX as i64;
+
+#[cold]
+#[inline(never)]
+fn decimals_fault(decimals: i64) -> ! {
+    crate::fault::runtime_fault(&format!(
+        "Runtime error: toFixed: decimals must be between 0 and {MAX_DECIMALS}, got {decimals}"
+    ))
+}
+
 #[no_mangle]
-pub unsafe extern "C" fn lin_math_to_fixed(x: f64, decimals: i64) -> *mut LinString {
+pub unsafe extern "C-unwind" fn lin_math_to_fixed(x: f64, decimals: i64) -> *mut LinString {
     let mut buf = [0u8; 48];
     if let Some(len) = fixed_digits(x, decimals as usize, &mut buf) {
         return lin_string_from_bytes(buf.as_ptr(), len);
+    }
+    if !(0..=MAX_DECIMALS).contains(&decimals) {
+        decimals_fault(decimals);
     }
     let s = format!("{:.prec$}", x, prec = decimals as usize);
     lin_string_from_bytes(s.as_ptr(), s.len())

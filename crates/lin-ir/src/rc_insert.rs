@@ -2529,7 +2529,12 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
             v.push((*object, Use::Borrow));
             v.push((*value, if crate::lower::field_set_borrows_value(obj_ty) { Use::Borrow } else { Use::Consume }));
         }
-        PrefetchElem { array, index, .. } | SealedElemBase { array, index, .. } | SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
+        PrefetchElem { array, index, lookups, .. } => {
+            v.push((*array, Use::Borrow));
+            v.push((*index, Use::Borrow));
+            v.extend(lookups.iter().filter_map(|l| l.map_temp()).map(|map| (map, Use::Borrow)));
+        }
+        SealedElemBase { array, index, .. } | SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
             v.push((*array, Use::Borrow));
             v.push((*index, Use::Borrow));
         }
