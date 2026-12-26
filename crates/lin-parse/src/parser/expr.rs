@@ -841,7 +841,14 @@ impl Parser {
                 let key = self.parse_expr();
                 self.expect(TokenKind::Colon);
                 self.skip_newlines();
-                let value = self.parse_expr();
+                let mut value = self.parse_expr();
+                // `"f": x => body`: reported once, with the body taken as part of it.
+                if matches!(value, Expr::Ident(..)) && self.check(TokenKind::Arrow) {
+                    value = self.parse_primary_expr();
+                    if !matches!(self.peek_kind(), TokenKind::Indent | TokenKind::Newline) {
+                        self.parse_expr();
+                    }
+                }
                 fields.push(ObjectField::Pair(key, value));
             }
             if self.check(TokenKind::Comma) {

@@ -775,6 +775,13 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
                 }
             }
         }
+        // The passes can crash on a broken module, so it is refused before them.
+        if let Err(e) = cg.verify() {
+            if opts.emit_ir {
+                cg.emit_llvm_ir(&beside(&opts.output_path, ".ll")).map_err(CompileError::Codegen)?;
+            }
+            return Err(CompileError::Codegen(e));
+        }
         cg.run_optimization_passes(&opts.pgo).map_err(CompileError::Codegen)?;
     }
 

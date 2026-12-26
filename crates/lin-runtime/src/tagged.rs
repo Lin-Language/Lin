@@ -648,6 +648,10 @@ pub unsafe extern "C-unwind" fn lin_tagged_eq(a: *const u8, b: *const u8) -> u8 
     let ap = (*av).payload;
     let bp = (*bv).payload;
     // Cross-numeric equality: compare numeric types by value (Int32 == Int64 if same numeric value).
+    // Two integers compare exactly; with a float, both are compared as `f64` (spec §21).
+    if at != bt && is_int_tag(at) && is_int_tag(bt) {
+        return (crate::decode::num_as_i128(at, ap) == crate::decode::num_as_i128(bt, bp)) as u8;
+    }
     let at_is_num = (at >= TAG_INT32 && at <= TAG_FLOAT64) || at == TAG_UINT64;
     let bt_is_num = (bt >= TAG_INT32 && bt <= TAG_FLOAT64) || bt == TAG_UINT64;
     if at_is_num && bt_is_num && at != bt {
@@ -717,6 +721,9 @@ pub unsafe extern "C" fn lin_tagged_cmp(a: *const u8, b: *const u8) -> i32 {
             let af = f64::from_bits(ap);
             let bf = f64::from_bits(bp);
             af.partial_cmp(&bf).map(|o| o as i32).unwrap_or(0)
+        }
+        (a_tag, b_tag) if is_int_tag(a_tag) && is_int_tag(b_tag) => {
+            crate::decode::num_as_i128(a_tag, ap).cmp(&crate::decode::num_as_i128(b_tag, bp)) as i32
         }
         // Mixed numeric: widen to f64
         (a_tag, b_tag)

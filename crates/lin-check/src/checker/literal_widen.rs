@@ -185,6 +185,55 @@ impl Checker {
         self.try_result_type(call.span(), &wanted, |checker| checker.check_expr(call, &wanted))
     }
 
+    /// A one-expression body that cannot be typed by itself is checked against the declared
+    /// return, as the same expression is after `return`.
+    pub(super) fn infer_body(&mut self, body: &Expr, declared: Option<&Type>) -> Result<TypedExpr, Diagnostic> {
+        let Some(declared) = declared else { return self.infer_expr(body) };
+        if matches!(body, Expr::Block(stmts, ..) if !stmts.is_empty()) {
+            return self.infer_expr(body);
+        }
+        let snapshot = self.checker_state_snapshot();
+        match self.infer_expr(body) {
+            Ok(typed) => Ok(typed),
+            Err(error) => {
+                self.restore_checker_state(snapshot);
+                self.check_again(body, error, |checker| checker.check_expr(body, declared), declared)
+            }
+        }
+    }
+
+    /// Try `expr`, which failed with `error`, towards `expected`. The first error is reported where
+    /// that fails too, and an expression is tried only once, so that nests do not multiply the work.
+    pub(super) fn check_again(
+        &mut self,
+        expr: &Expr,
+        error: Diagnostic,
+        attempt: impl FnOnce(&mut Self) -> Result<TypedExpr, Diagnostic>,
+        expected: &Type,
+    ) -> Result<TypedExpr, Diagnostic> {
+        let span = expr.span();
+        let key = (span.file_id, span.start, span.end);
+        if self.failed_checks.contains(&key) {
+            return Err(error);
+        }
+        let errors = |checker: &Self| {
+            checker.diagnostics.iter().filter(|d| d.severity == lin_common::Severity::Error).count()
+        };
+        let snapshot = self.checker_state_snapshot();
+        let before = errors(self);
+        let pushing = std::mem::replace(&mut self.push_lists, true);
+        let attempted = attempt(self);
+        self.push_lists = pushing;
+        match attempted {
+            Ok(typed) if errors(self) == before && self.types_compatible(&typed.ty(), expected) => Ok(typed),
+            _ => {
+                self.restore_checker_state(snapshot);
+                self.failed_checks.insert(key);
+                Err(error)
+            }
+        }
+    }
+
     /// `steps` bounds the walk of recursive types.
     fn differs_only_in_literals(&self, have: &Type, want: &Type, steps: &mut u32) -> bool {
         if have == want {

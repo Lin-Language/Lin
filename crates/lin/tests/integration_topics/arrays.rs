@@ -16610,6 +16610,36 @@ bound(2)
     }
 }
 
+// Reading an element of a walked literal opens blocks, which the loop with a boxed running value did
+// not take as its back edge: the compiler crashed.
+#[test]
+fn test_reduce_over_a_walked_literal_with_a_union_running_value() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+type P = { "n": Int32 }
+val pick = (v: Int32): Int32 => v
+val a = pick(1)
+val b = pick(3)
+val u: Int32 | String = "s"
+val f: Float64 | String = "s"
+val none: Int64 | Null = null
+val p: P | Null = null
+val any: AnyVal = "s"
+print([a].reduce(u, (acc, x) => x))
+print([a, b].reduce(u, (acc, x) => if x > 2 then x else acc))
+print([a, b].reduce(u, (acc, x) => acc))
+print([a, b, a].reduce(f, (acc, x) => x))
+print([a, b].reduce(none, (acc, x) => x))
+print([a, b].reduce(p, (acc, x): P | Null => { "n": x }))
+print([a, b].reduce(any, (acc, x): AnyVal => "v${x}"))
+val last = (acc: Int32 | String, x: Int32): Int32 | String => x
+print([a, b].reduce(u, last))
+"#;
+    let expected = ["1", "3", "s", "1", "3", r#"{"n": 3}"#, "v3", "3"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_no_opt(src), expected);
+}
+
 // A list spread into a literal of another number type (`val ys = [...ints, 2.5]`) copied the source
 // buffer at its own element width, giving wrong values and reads past its end.
 #[test]
@@ -16662,4 +16692,57 @@ print(target)
     if let Some(sanitized) = run_asan_case(&src, true, true) {
         assert_eq!(sanitized, expected);
     }
+}
+
+/// `pop` and `removeAt(-1)` on a list of records: the list's other names see the shorter list, a record
+/// held elsewhere outlives its slot, one that is not is dropped with its fields, and an empty list
+/// behaves as any other.
+#[test]
+fn test_pop_of_a_record_list() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, pop, removeAt, length } from "std/array"
+type R = { "n": Int32, "s": String }
+val make = (i: Int32): R => { "n": i, "s": "s${i}" }
+val xs: R[] = range(0, 6).map(make)
+val alias = xs
+val held = xs[5]
+print("${xs.pop()} ${held["s"]} ${alias.length()}")
+xs.pop()
+xs.removeAt(-1)
+print("${alias}")
+val kept = xs.removeAt(-1)
+print("${kept} ${xs.length()}")
+xs.pop()
+xs.pop()
+print("${xs.pop()} ${xs.removeAt(-1)} ${xs.length()}")
+xs.push(held)
+print("${alias} ${held}")
+"#;
+    let want = "{\"n\": 5, \"s\": \"s5\"} s5 5\n\
+        [{\"n\": 0, \"s\": \"s0\"}, {\"n\": 1, \"s\": \"s1\"}, {\"n\": 2, \"s\": \"s2\"}]\n\
+        {\"n\": 2, \"s\": \"s2\"} 2\n\
+        null null 0\n\
+        [{\"n\": 5, \"s\": \"s5\"}] {\"n\": 5, \"s\": \"s5\"}\n";
+    let want: Vec<&str> = want.lines().collect();
+    assert_eq!(run(src), want);
+    assert_eq!(run_no_opt(src), want);
+
+    let leak = |n: u32| {
+        format!(
+            r#"import {{ range, for }} from "std/iter"
+import {{ push, pop, removeAt }} from "std/array"
+type R = {{ "n": Int32, "s": String }}
+range(0, {n}).for(i =>
+  val xs: R[] = [{{ "n": i, "s": "a${{i}}" }}, {{ "n": i, "s": "b${{i}}" }}, {{ "n": i, "s": "c${{i}}" }}]
+  val top = xs[2]
+  xs.pop()
+  xs.removeAt(-1)
+  xs.push(top)
+  xs.pop()
+)
+"#
+        )
+    };
+    assert_no_per_call_leak(leak, "pop_record_list");
 }

@@ -1821,8 +1821,9 @@ impl Checker {
             let proving = !self.types_compatible(&crate::resolve::any_val_type(), expected)
                 && self.compound_condition_narrowings(condition).iter().any(|f| !f.proves.is_empty());
             if proving
-                || ((expected_pushes_into_branches(expected) || array_literal_tails(expected, expr) || lambda_for_function(expected, expr))
-                    && array_branches_pushable(expected, expr)
+                || ((self.push_lists
+                        || (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr) || lambda_for_function(expected, expr))
+                            && array_branches_pushable(expected, expr))
                     && (!matches!(else_branch.as_ref(), Expr::NullLit(_)) || nullable_map_target
                         || lambda_for_function(expected, expr)
                         || literal_target
@@ -1931,8 +1932,9 @@ impl Checker {
         // arm declared `: R` was inferred independently, unioned into `AnyVal | {concrete}`, and
         // that union rejected against `R`). Each arm is now checked against `R` directly.
         if let Expr::Match { scrutinee, arms, span, .. } = expr {
-            if (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr) || lambda_for_function(expected, expr))
-                && array_branches_pushable(expected, expr)
+            if self.push_lists
+                || (expected_pushes_into_branches(expected) || array_literal_tails(expected, expr) || lambda_for_function(expected, expr))
+                    && array_branches_pushable(expected, expr)
             {
                 return self.check_match(scrutinee, arms, expected, *span);
             }
@@ -1954,7 +1956,8 @@ impl Checker {
         // affected (they still go through `infer_expr`, preserving their existing inference).
         // An expected array type whose block tails are all array literals also pushes
         // (`array_literal_tails`).
-        let block_push = expected_pushes_into_branches(expected)
+        let block_push = self.push_lists
+            || expected_pushes_into_branches(expected)
             || lambda_for_function(expected, expr)
             || array_literal_tails(expected, expr)
             || matches!((expected, final_expr_of_block(expr)), (Type::FixedArray(_), Some(Expr::Array(..))));
@@ -2019,6 +2022,16 @@ impl Checker {
             let r = self.infer_expr(expr);
             self.expected_call_result = saved;
             r?
+        } else if matches!(expected, Type::Array(_)) && matches!(expr, Expr::If { .. } | Expr::Match { .. }) && !self.push_lists {
+            // Branches that cannot be typed by themselves are each checked against the list.
+            let snapshot = self.checker_state_snapshot();
+            match self.infer_spread_literal(expr, expected) {
+                Ok(typed) => typed,
+                Err(error) => {
+                    self.restore_checker_state(snapshot);
+                    return self.check_again(expr, error, |checker| checker.check_expr(expr, expected), expected);
+                }
+            }
         } else {
             self.infer_spread_literal(expr, expected)?
         };
@@ -4597,6 +4610,7 @@ impl Checker {
                 // branch logic via expected_pushes_into_branches).
                 self.check_expr(body, expected)
             }
+            Expr::Call { .. } | Expr::DotCall { .. } if self.push_lists => self.check_expr(body, expected),
             _ => self.infer_expr(body),
         }
     }

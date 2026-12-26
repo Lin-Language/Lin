@@ -255,6 +255,30 @@ pub(crate) unsafe fn rc_retain_inline(ptr: *mut u32) {
     }
 }
 
+/// Copy the pointers at `from` to `to` up to the first null one, taking a reference to each.
+/// Returns how many were copied.
+#[inline]
+pub(crate) unsafe fn retain_run(from: *const *mut u8, to: *mut *mut u8, len: usize) -> usize {
+    let mut done = 0;
+    while done < len {
+        let ptr = *from.add(done);
+        if ptr.is_null() {
+            break;
+        }
+        crate::string::rc_inc!(ptr as *mut u32);
+        *to.add(done) = ptr;
+        done += 1;
+    }
+    if !RC_COUNT_CHECKED.load(Ordering::Relaxed) {
+        RC_COUNT_CHECKED.store(true, Ordering::Relaxed);
+        ensure_rc_count_init();
+    }
+    if RC_COUNT_ENABLED.load(Ordering::Relaxed) {
+        RC_RETAIN_COUNT.fetch_add(done as u64, Ordering::Relaxed);
+    }
+    done
+}
+
 #[no_mangle]
 pub extern "C" fn lin_rc_retain(ptr: *mut u32) {
     // Lazy init: check env var exactly once.

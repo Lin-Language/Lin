@@ -13639,3 +13639,42 @@ range(0, {n}).for(i =>
     };
     assert_no_per_call_leak(prog, "var_cell_tail_recursion");
 }
+
+/// A copied record list holds one reference to each record, whether it is copied by a spread, a
+/// `concat` or an append, with and without room to spare, and across empty slots.
+#[test]
+fn test_copied_record_lists_release_each_record_once() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map, reduce, concat } from "std/iter"
+import { push, append, prepend, length, arrayAllocate } from "std/array"
+
+type P = { "name": String, "n": Int32 }
+val make = (n: Int32): P => { "name": "p${n}", "n": n }
+val total = (xs: P[]): Int32 => xs.reduce(0, (acc, p) => acc + p["n"] + p["name"].length())
+
+var kept: P[] = []
+range(0, 50).for(i =>
+  val base: P[] = range(0, i % 7).map(make)
+  val spread: P[] = [...base, make(i), ...base]
+  val joined = base.concat(spread)
+  val after = base.append(make(1))
+  val before = base.prepend(make(2))
+  push(joined, make(3))
+  if i % 10 == 9 then kept = joined.concat(after).concat(before)
+)
+print(kept.length())
+print(total(kept))
+
+var holes: (P | Null)[] = arrayAllocate(4)
+holes[1] = make(1)
+holes[3] = make(3)
+val copied = holes.concat(holes)
+holes = []
+print(copied)
+"#;
+    let out = run(src);
+    assert_eq!(out.len(), 3, "{out:?}");
+    if let Some(sanitized) = run_asan_case(src, true, true) {
+        assert_eq!(sanitized, out);
+    }
+}

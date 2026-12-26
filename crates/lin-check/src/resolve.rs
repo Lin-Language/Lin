@@ -705,6 +705,15 @@ fn resolve_named_cycle(
                      function parameter or return (e.g. `(x: Number) => …`). Annotate this binding \
                      with a concrete numeric family such as `Int32` or `Float64`."
                     .to_string())
+            } else if name == "true" || name == "false" {
+                Err(format!(
+                    "`{name}` is not a type: only text and whole numbers can be literal types. Use `Boolean`, or a \
+                     text tag such as `\"yes\" | \"no\"`"
+                ))
+            } else if name == "null" {
+                Err("`null` is a value; its type is written `Null`".to_string())
+            } else if name.starts_with(|c: char| c.is_ascii_digit()) {
+                Err(format!("`{name}` is not a type: only text and whole numbers can be literal types. Use `Float64`"))
             } else {
                 Err(format!("Unknown type '{}'", Type::decl_display_name(name)))
             }

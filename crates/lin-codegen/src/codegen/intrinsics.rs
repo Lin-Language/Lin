@@ -1686,13 +1686,15 @@ impl<'ctx> Codegen<'ctx> {
                 } else {
                     let name = if matches!(intrinsic, Intrinsic::ListRemoveAt) { "lin_list_remove_at" } else { "lin_list_move_last" };
                     let f = self.get_or_declare_fn(name, self.context.void_type().fn_type(&params, false));
-                    let scalar = match &list_ty {
+                    let record = Self::sealed_array_elem(&list_ty).cloned();
+                    let tag = match &list_ty {
                         Type::Array(elem) if elem.is_numeric() => Some(self.flat_elem_tag(elem)),
-                        _ => None,
+                        // Pointer-backed: `SEALED_PTR_ARRAY_TAG`.
+                        _ => record.as_ref().map(|_| 0xFD),
                     };
-                    match scalar {
+                    match tag {
                         Some(tag) if matches!(intrinsic, Intrinsic::ListRemoveAt) && idx.get_sign_extended_constant() == Some(-1) => {
-                            self.pop_scalar_slot(list, tag, f, idx);
+                            self.pop_slot(list, tag, record.as_ref(), f, idx);
                         }
                         _ => {
                             self.builder.call(f, &[list.into(), idx.into()], "");

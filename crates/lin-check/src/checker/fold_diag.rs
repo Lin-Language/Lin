@@ -2,9 +2,10 @@
 //! as in `xs.reduce(start, (acc, x) => ...)`: any parameter `(.., T, ..) => T` of a generic function.
 
 use lin_common::{Diagnostic, Span};
-use lin_parse::ast::{ArrayElement, Expr, Param, Pattern};
+use lin_parse::ast::{Expr, Param, Pattern};
 
 use super::helpers::apply_type_subs;
+use super::source_help::literal_text;
 use super::Checker;
 use crate::types::{LambdaSet, Type};
 
@@ -195,6 +196,17 @@ impl Checker {
                 | (Type::Object { .. }, Type::Object { .. })
                 | (Type::Map { .. }, Type::Map { .. })
         );
+        if let (Type::Object { fields: first, .. }, Type::Object { fields: then, .. }) = (start, returned) {
+            if first.len() == then.len() && first.keys().all(|k| then.contains_key(k)) {
+                let mut held = returned.clone();
+                if let Type::Object { fields, .. } = &mut held {
+                    for (key, ty) in fields.iter_mut() {
+                        *ty = self.type_holding_both(&first[key], ty);
+                    }
+                }
+                return held;
+            }
+        }
         if same_shape || self.arg_compatible(start, returned) {
             return returned.clone();
         }
@@ -208,6 +220,8 @@ impl Checker {
                 all.push(t);
             }
         }
+        // `T | Null`, the way it is written.
+        all.sort_by_key(|t| matches!(t, Type::Null));
         Type::Union(all)
     }
 }
@@ -219,23 +233,4 @@ fn result_expr(body: &Expr) -> &Expr {
         Expr::Return(Some(value), _) => result_expr(value),
         other => other,
     }
-}
-
-fn literal_text(expr: &Expr) -> Option<String> {
-    Some(match expr {
-        Expr::IntLit(n, None, _) => n.to_string(),
-        Expr::StringLit(s, _) => format!("{s:?}"),
-        Expr::BoolLit(b, _) => b.to_string(),
-        Expr::Array(elements, ..) => {
-            let items: Option<Vec<String>> = elements
-                .iter()
-                .map(|e| match e {
-                    ArrayElement::Expr(e) => literal_text(e),
-                    _ => None,
-                })
-                .collect();
-            format!("[{}]", items?.join(", "))
-        }
-        _ => return None,
-    })
 }

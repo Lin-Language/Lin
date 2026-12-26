@@ -317,6 +317,18 @@ impl Parser {
                     TypeExpr::Named("Unknown".to_string(), span)
                 }
             }
+            // Values that are not types keep their spelling, for the error to name.
+            TokenKind::True | TokenKind::False | TokenKind::Null | TokenKind::FloatLit(..) => {
+                let span = self.current_span();
+                let written = match self.advance_kind() {
+                    TokenKind::True => "true".to_string(),
+                    TokenKind::False => "false".to_string(),
+                    TokenKind::Null => "null".to_string(),
+                    TokenKind::FloatLit(n, _) => format!("{n:?}"),
+                    _ => unreachable!(),
+                };
+                TypeExpr::Named(written, span)
+            }
             _ => {
                 let span = self.current_span();
                 self.advance();

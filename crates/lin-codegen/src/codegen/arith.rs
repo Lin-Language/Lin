@@ -588,7 +588,9 @@ impl<'ctx> Codegen<'ctx> {
         } else if let Type::Array(elem) = ty {
             let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
             let fn_ty = self.context.i8_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false);
-            let eq_i8 = if Self::is_flat_scalar(elem) {
+            // The flat comparisons read both lists at one element type.
+            let same_elem = matches!(rty, Type::Array(other) if other == elem || matches!(**other, Type::Never));
+            let eq_i8 = if Self::is_flat_scalar(elem) && same_elem {
                 let suffix = Self::flat_suffix(elem);
                 let eq_fn = self.get_or_declare_fn(&format!("lin_flat_array_eq_{}", suffix), fn_ty);
                 self.builder.call(eq_fn, &[lv.into(), rv.into()], "aeq")
@@ -811,6 +813,55 @@ impl<'ctx> Codegen<'ctx> {
                 let lf = if lw < wide.get_bit_width() { self.builder.float_ext(lv.into_float_value(), wide, "ir_fpext").into() } else { lv };
                 let rf = if rw < wide.get_bit_width() { self.builder.float_ext(rv.into_float_value(), wide, "ir_fpext").into() } else { rv };
                 return self.compile_binary_op_values(lf, rf, op, wide_ty, wide_ty, result_ty);
+            }
+        }
+        // A signed and an unsigned integer compare by value (spec §28.10). Where the unsigned side is
+        // at least as wide, neither width holds both, so compare at twice the unsigned width. A wider
+        // signed side holds both and takes the common path below.
+        if lv.is_int_value() && rv.is_int_value() && lty.is_integer() && rty.is_integer() && lty.is_unsigned() != rty.is_unsigned() {
+            let predicates = match op {
+                BinOp::Eq => Some((IntPredicate::EQ, IntPredicate::EQ)),
+                BinOp::NotEq => Some((IntPredicate::NE, IntPredicate::NE)),
+                BinOp::Lt => Some((IntPredicate::SLT, IntPredicate::ULT)),
+                BinOp::LtEq => Some((IntPredicate::SLE, IntPredicate::ULE)),
+                BinOp::Gt => Some((IntPredicate::SGT, IntPredicate::UGT)),
+                BinOp::GtEq => Some((IntPredicate::SGE, IntPredicate::UGE)),
+                _ => None,
+            };
+            let width = |t: &Type| u32::from(t.bit_width().unwrap_or(64));
+            let (unsigned_w, signed_w, signed) = if lty.is_unsigned() {
+                (width(lty), width(rty), rv)
+            } else {
+                (width(rty), width(lty), lv)
+            };
+            if let Some((signed_pred, unsigned_pred)) = predicates.filter(|_| unsigned_w >= signed_w) {
+                // A constant that is not negative (a literal) needs no extra width.
+                let plain = signed.into_int_value().get_sign_extended_constant().is_some_and(|c| c >= 0);
+                let (wide, predicate) = match unsigned_w {
+                    8 if plain => (self.context.i8_type(), unsigned_pred),
+                    16 if plain => (self.context.i16_type(), unsigned_pred),
+                    32 if plain => (self.context.i32_type(), unsigned_pred),
+                    _ if plain => (self.context.i64_type(), unsigned_pred),
+                    8 => (self.context.i16_type(), signed_pred),
+                    16 => (self.context.i32_type(), signed_pred),
+                    32 => (self.context.i64_type(), signed_pred),
+                    _ => (self.context.i128_type(), signed_pred),
+                };
+                let resize = |s: &Self, v: inkwell::values::IntValue<'ctx>, t: &Type| {
+                    let have = v.get_type().get_bit_width();
+                    if have == wide.get_bit_width() {
+                        v
+                    } else if have > wide.get_bit_width() {
+                        s.builder.int_truncate(v, wide, "ir_cmp_trunc")
+                    } else if t.is_unsigned() || plain {
+                        s.builder.int_z_extend(v, wide, "ir_cmp_zext")
+                    } else {
+                        s.builder.int_s_extend(v, wide, "ir_cmp_sext")
+                    }
+                };
+                let l = resize(self, lv.into_int_value(), lty);
+                let r = resize(self, rv.into_int_value(), rty);
+                return self.builder.int_compare(predicate, l, r, "ir_mixed_cmp").into();
             }
         }
         // Reconcile integer operand widths before the op. Both operands must share a width;

@@ -4644,3 +4644,143 @@ print("${1 == r} ${r != 1} ${true == xs} ${xs == true} ${m == xs} ${xs == m} ${s
 "#;
     assert_eq!(run(src), ["false false true false false false false false false", "false true false false false false false false"]);
 }
+
+// A signed operand against an unsigned one at least as wide was compared bit for bit (`-1i8 == 255u8`), and
+// two integers of different types behind `AnyVal` were compared as `f64`. Every pair compares by value;
+// an integer against a float still compares as floats (spec §21).
+#[test]
+fn test_numbers_of_every_pair_of_types_compare_by_value() {
+    #[derive(Clone, Copy)]
+    enum Value {
+        Int(i128),
+        Float(f64),
+    }
+    fn order(a: Value, b: Value) -> std::cmp::Ordering {
+        let float = |v| match v {
+            Value::Int(i) => i as f64,
+            Value::Float(f) => f,
+        };
+        match (a, b) {
+            (Value::Int(a), Value::Int(b)) => a.cmp(&b),
+            _ => float(a).partial_cmp(&float(b)).unwrap(),
+        }
+    }
+    let ints = |name: &'static str, lo: i128, hi: i128| {
+        let mut values = vec![lo, hi, 0, 1];
+        if lo < 0 {
+            values.push(-1);
+        }
+        if hi > 1 << 53 {
+            values.extend([1 << 53, (1 << 53) + 1]);
+        }
+        values.sort();
+        values.dedup();
+        (name, values.into_iter().map(Value::Int).collect::<Vec<_>>())
+    };
+    let floats = |name: &'static str, values: [f64; 5]| (name, values.into_iter().map(Value::Float).collect::<Vec<_>>());
+    let types = [
+        ints("Int8", i8::MIN.into(), i8::MAX.into()),
+        ints("Int16", i16::MIN.into(), i16::MAX.into()),
+        ints("Int32", i32::MIN.into(), i32::MAX.into()),
+        ints("Int64", i64::MIN.into(), i64::MAX.into()),
+        ints("UInt8", 0, u8::MAX.into()),
+        ints("UInt16", 0, u16::MAX.into()),
+        ints("UInt32", 0, u32::MAX.into()),
+        ints("UInt64", 0, u64::MAX.into()),
+        floats("Float32", [-1.0, 0.0, 1.0, 255.0, 16777216.0]),
+        floats("Float64", [-1.0, 0.0, 1.0, 9007199254740992.0, 18446744073709551616.0]),
+    ];
+    let bits = ["==", "!=", "<", "<=", ">", ">="]
+        .map(|op| format!("${{if a {op} b then 1 else 0}}"))
+        .concat();
+    let mut src = String::from("import { print } from \"std/io\"\nimport { map } from \"std/iter\"\nimport { join } from \"std/string\"\n");
+    src += &format!("val any = (a: AnyVal, b: AnyVal) => \"{bits}\"\n");
+    for (name, values) in &types {
+        let literals: Vec<String> = values
+            .iter()
+            .map(|v| match v {
+                Value::Int(i) => i.to_string(),
+                Value::Float(f) => format!("{f:.1}"),
+            })
+            .collect();
+        src += &format!("val of{name}: {name}[] = [{}]\n", literals.join(", "));
+    }
+    let mut expected = Vec::new();
+    for (a, left) in &types {
+        for (b, right) in &types {
+            src += &format!("val typed{a}{b} = (a: {a}, b: {b}) => \"{bits}\"\n");
+            src += &format!("val mixed{a}{b} = (a: {a}, b: AnyVal) => \"{bits}\"\n");
+            src += &format!("val nullable{a}{b} = (a: {a} | Null, b: {b} | Null) => \"{bits}\"\n");
+            src += &format!(
+                "print(of{a}.map((a: {a}) => of{b}.map((b: {b}) => \"${{typed{a}{b}(a, b)}} ${{any(a, b)}} ${{mixed{a}{b}(a, b)}} ${{nullable{a}{b}(a, b)}}\").join(\",\")).join(\",\"))\n"
+            );
+            let row: Vec<String> = left
+                .iter()
+                .flat_map(|&x| {
+                    right.iter().map(move |&y| {
+                        let o = order(x, y);
+                        let bits: String = [o.is_eq(), o.is_ne(), o.is_lt(), o.is_le(), o.is_gt(), o.is_ge()]
+                            .map(|r| if r { '1' } else { '0' })
+                            .iter()
+                            .collect();
+                        [bits.as_str(); 4].join(" ")
+                    })
+                })
+                .collect();
+            expected.push(row.join(","));
+        }
+    }
+    assert_eq!(run(&src), expected);
+}
+
+// Lists were compared at the left list's element type, and integers held as `AnyVal` as `f64`.
+#[test]
+fn test_lists_and_records_of_different_number_types_compare_by_value() {
+    let src = r#"import { print } from "std/io"
+import { indexOf } from "std/array"
+val n: Int64 = -1
+val u: UInt64 = 18446744073709551615
+val i8: Int8 = -1
+val u8: UInt8 = 255
+val a: Int64 = 9007199254740993
+val b: UInt64 = 9007199254740992
+val signed: Int64[] = [n]
+val unsigned: UInt64[] = [u]
+val small: Int8[] = [i8]
+val bytes: UInt8[] = [u8]
+val narrow: Int32[] = [1, 2]
+val wide: Int64[] = [1, 2]
+val floats: Float64[] = [1.0, 2.0]
+val dynamic: AnyVal[] = [n]
+val mixed: (Int64 | String)[] = [n]
+print([signed == unsigned, small == bytes, narrow == wide, wide == narrow, floats == narrow, narrow == floats])
+print([signed == dynamic, dynamic == signed, signed == mixed, mixed == signed, signed == [-1], unsigned == [-1]])
+val x: AnyVal = [a]
+val y: AnyVal = [b]
+val p: AnyVal = { "v": a }
+val q: AnyVal = { "v": b }
+print([x == y, x != y, p == q])
+val both: AnyVal = [a, b]
+if both is AnyVal[] then print(indexOf(both, b))
+val minusOne = (v: UInt64) => [v == -1, v != -1, v > -1, -1 < v]
+print(minusOne(u))
+val s8: Int8[] = [-1]
+val s16: Int16[] = [255]
+val w8: UInt8[] = [1]
+val w16: UInt16[] = [257]
+val s32: Int32[] = [-1]
+print([s8 == s16, s16 == s8, w8 == w16, w16 == w8, s8 == s32, s32 == s8])
+"#;
+    let expected = [
+        "[false, false, true, true, true, true]",
+        "[true, true, true, true, true, false]",
+        "[false, true, false]",
+        "1",
+        "[false, true, true, true]",
+        "[false, false, false, false, true, true]",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(sanitized) = run_asan_case(src, true, true) {
+        assert_eq!(sanitized, expected);
+    }
+}
