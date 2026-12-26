@@ -4210,6 +4210,55 @@ pub unsafe extern "C" fn lin_flat_to_tagged_u64(flat: *const LinArray) -> *mut L
     tagged
 }
 
+/// Distinct elements a set of `unique` has room for before it first grows.
+/// The longest list whose set of integers is sized for all of it at once.
+const SIZED_SET: usize = 1 << 19;
+
+/// Call `first` with each integer of `data` that has not appeared before it, in order.
+fn for_each_distinct<T: Copy + Eq + Default + Into<u64>>(data: &[T], mut first: impl FnMut(T)) {
+    let empty = T::default();
+    let home = |v: T, mask: usize| crate::map::int_key_hash(v.into()) as usize & mask;
+    // Zero marks a free slot, so it is noted apart.
+    let mut zero_seen = false;
+    let largest = (data.len() * 2).next_power_of_two().max(8);
+    let mut table: Vec<T> = vec![empty; if data.len() <= SIZED_SET { largest } else { 1 << 13 }];
+    let mut mask = table.len() - 1;
+    let mut held = 0;
+    for (at, &v) in data.iter().enumerate() {
+        if v == empty {
+            if !std::mem::replace(&mut zero_seen, true) {
+                first(v);
+            }
+            continue;
+        }
+        let mut slot = home(v, mask);
+        while table[slot] != empty && table[slot] != v {
+            slot = (slot + 1) & mask;
+        }
+        if table[slot] == v {
+            continue;
+        }
+        table[slot] = v;
+        held += 1;
+        first(v);
+        // Half full, or seven tenths once the set is large and its size in memory counts. Where nearly
+        // every value so far was new, the rest probably are too.
+        if held * 10 >= table.len() * if table.len() <= SIZED_SET * 2 { 5 } else { 7 } && table.len() < largest {
+            let factor = if held * 10 >= at * 9 { 8 } else { 2 };
+            let larger = vec![empty; (table.len() * factor).min(largest)];
+            let old = std::mem::replace(&mut table, larger);
+            mask = table.len() - 1;
+            for v in old.into_iter().filter(|&v| v != empty) {
+                let mut slot = home(v, mask);
+                while table[slot] != empty {
+                    slot = (slot + 1) & mask;
+                }
+                table[slot] = v;
+            }
+        }
+    }
+}
+
 /// `unique` over a sealed-record array: a structural hash of each record's fields plus the typed
 /// same-layout equality (`records_eq_same_layout`), with no per-element key string or box. Keeps
 /// first-occurrence order. `None` when any element has a slot kind or layout the typed paths cannot
@@ -4285,15 +4334,14 @@ unsafe fn unique_sealed_typed(arr: *const LinArray) -> Option<*mut LinArray> {
 
 /// Return a new array with duplicate elements removed, keeping the first occurrence in source order.
 ///
-/// Flat integer arrays use an int-keyed `LinMap`, record arrays hash their fields
-/// (`unique_sealed_typed`), and everything else goes through `keyset`.
+/// Flat integer arrays use a set of the integers (`for_each_distinct`), record arrays hash their
+/// fields (`unique_sealed_typed`), and everything else goes through `keyset`.
 ///
 /// Called from `std/array.unique` as `(AnyVal) => AnyVal` via a `lin-runtime` FFI import.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 {
     use crate::tagged::*;
-    use crate::map::{lin_map_alloc, map_value_int, map_store_int, lin_map_release, KEY_KIND_INT};
-    
+
     if arr_box.is_null() {
         let out = lin_array_alloc(4);
         return alloc_tagged(TAG_ARRAY, out as u64);
@@ -4314,58 +4362,27 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
     let et = (*arr).elem_tag;
 
     // ── Scalar integer fast path (INT32 / INT64 / UINT32 / UINT64) ──────────────────────────
-    // Key each element directly as i64 in an int-keyed LinMap — no format! alloc per element.
-    let is_int_flat = matches!(et, TAG_INT32 | TAG_INT64 | TAG_UINT32 | TAG_UINT64);
-    if is_int_flat {
-        let seen = lin_map_alloc(len as u32, KEY_KIND_INT);
-        let out = alloc_like(arr, 0);
-        let true_tv = TaggedVal { tag: TAG_BOOL, _pad: [0; 7], payload: 1 };
-
-        match et {
-            TAG_INT32 => {
-                let data = (*arr).data as *const i32;
-                for i in 0..len as usize {
-                    let v = *data.add(i) as i64;
-                    if map_value_int(seen, v).is_none() {
-                        map_store_int(seen, v, &true_tv);
-                        lin_flat_array_push_i32(out, v as i32);
-                    }
-                }
-            }
-            TAG_INT64 => {
-                let data = (*arr).data as *const i64;
-                for i in 0..len as usize {
-                    let v = *data.add(i);
-                    if map_value_int(seen, v).is_none() {
-                        map_store_int(seen, v, &true_tv);
-                        lin_flat_array_push_i64(out, v);
-                    }
-                }
-            }
-            TAG_UINT32 => {
-                let data = (*arr).data as *const u32;
-                for i in 0..len as usize {
-                    let v = *data.add(i) as i64;
-                    if map_value_int(seen, v).is_none() {
-                        map_store_int(seen, v, &true_tv);
-                        lin_flat_array_push_u32(out, v as u32);
-                    }
-                }
-            }
-            TAG_UINT64 => {
-                let data = (*arr).data as *const u64;
-                for i in 0..len as usize {
-                    let v = *data.add(i) as i64;
-                    if map_value_int(seen, v).is_none() {
-                        map_store_int(seen, v, &true_tv);
-                        lin_flat_array_push_u64(out, *data.add(i));
-                    }
-                }
-            }
-            _ => unreachable!(),
+    let count = len as usize;
+    match et {
+        TAG_INT32 | TAG_UINT32 => {
+            let out = alloc_like(arr, 0);
+            let data = std::slice::from_raw_parts((*arr).data as *const u32, count);
+            for_each_distinct(data, |v| match et {
+                TAG_INT32 => lin_flat_array_push_i32(out, v as i32),
+                _ => lin_flat_array_push_u32(out, v),
+            });
+            return alloc_tagged(TAG_ARRAY, out as u64);
         }
-        lin_map_release(seen);
-        return alloc_tagged(TAG_ARRAY, out as u64);
+        TAG_INT64 | TAG_UINT64 => {
+            let out = alloc_like(arr, 0);
+            let data = std::slice::from_raw_parts((*arr).data as *const u64, count);
+            for_each_distinct(data, |v| match et {
+                TAG_INT64 => lin_flat_array_push_i64(out, v as i64),
+                _ => lin_flat_array_push_u64(out, v),
+            });
+            return alloc_tagged(TAG_ARRAY, out as u64);
+        }
+        _ => {}
     }
 
     if et == SEALED_ARRAY_TAG || et == SEALED_PTR_ARRAY_TAG {
@@ -4378,7 +4395,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
     let mut seen = crate::keyset::KeySet::default();
     // The elements the set borrows from, which for a packed record list are boxes made for it.
     let mut kept = Vec::new();
-    for i in 0..len as usize {
+    for i in 0..count {
         let element = crate::keyset::Element::read_element(arr, i);
         if !seen.add_distinct(element.value) {
             continue;

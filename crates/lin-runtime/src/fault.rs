@@ -81,6 +81,7 @@ pub unsafe fn runtime_fault_at(loc: *const crate::string::LinString, message: &s
 /// once-guarded definition's initialiser (begun inside `f`) leaves it Running forever, so such
 /// definitions are poisoned and their waiters woken. Use this instead of a bare
 /// `std::panic::catch_unwind` anywhere in the runtime that catches generated-code unwinds.
+#[inline]
 pub fn catch_fault<F, R>(f: F) -> std::thread::Result<R>
 where
     F: FnOnce() -> R,

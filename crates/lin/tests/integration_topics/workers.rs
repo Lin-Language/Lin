@@ -789,6 +789,48 @@ fn test_worker_private_state_under_asan_and_leak_detector() {
     }
 }
 
+/// Removals from the middle of a large map leave holes in its insertion order, which the first read
+/// past them closes. Many tasks reading one frozen map that still has them see what one reader does.
+#[test]
+fn test_tasks_read_one_frozen_map_with_holes_at_once() {
+    let src = r#"import { print } from "std/io"
+import { range, for, map, filter, reduce, every } from "std/iter"
+import { keys, values, omit } from "std/object"
+import { length, push } from "std/array"
+import { toJson } from "std/json"
+import { async, await, frozen } from "std/async"
+
+val make = (n: Int32): { String: Int32 } =>
+  var m: { String: Int32 } = {}
+  range(0, n).for(i => m["k${i}"] = i)
+  range(0, 900).for(i => m = m.omit(["k${1 + i * 5}"]))
+  return m
+
+val kept = (n: Int32): Int32[] => range(0, n).filter(i => i % 5 != 1 || i >= 4500)
+
+val read = (m: { String: Int32 }, way: Int32, want: Int32[]): Boolean =>
+  if way == 0 then return m.keys() == want.map(i => "k${i}")
+  if way == 1 then return m.values().reduce(0i64, (s: Int64, v) => s + v) == want.reduce(0i64, (s: Int64, i) => s + i)
+  if way == 2 then return m.keys()[0] == "k${want[0]}" && length(m.keys()) == length(want)
+  if way == 3 then return want.every(i => m["k${i}"] == i) && m["k1"] == null
+  if way == 4 then return m.toJson() == { ...m }.toJson()
+  val copy: { String: Int32 } = { ...m }
+  return copy == m && copy.keys() == want.map(i => "k${i}")
+
+val round = (): Boolean =>
+  val cold: { String: Int32 }[] = frozen([make(6000)])
+  val want = kept(6000)
+  val tasks = range(0, 24).map(t => async(() => read(cold[0], t % 6, want)))
+  return tasks.map(t => await(t) == true).every(ok => ok)
+
+print(range(0, 5).map(_i => round()).every(ok => ok))
+"#;
+    assert_eq!(run(src), vec!["true"]);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, vec!["true"]);
+    }
+}
+
 /// A frozen graph created inside a function (string, array of records, bare record, scalar array, sum
 /// node, nullable record) leaves no LeakSanitizer report. `LIN_REQUIRE_ASAN_RUNTIME=1` turns a missing
 /// ASan runtime into a failure instead of a skip.

@@ -1,0 +1,251 @@
+import { print } from "std/io"
+import { range, map, for } from "std/iter"
+import { sort, sortBy, length, push, slice } from "std/array"
+import { toString, join } from "std/string"
+import { toInt32, toInt8, toUInt32, toUInt64, toFloat64 } from "std/number"
+
+type Sub = { "y": Int32 }
+type R = { "id": Int32, "i": Int32, "j": Int32, "l": Int64, "u": UInt64, "w": UInt32, "t": Int8, "f": Float64, "s": String, "on": Boolean, "sub": Sub }
+
+val MAX: Int32 = 2147483647
+val MIN: Int32 = -2147483647 - 1
+val zero = 0.0
+val nan = zero / zero
+val strings = [
+  "",
+  "a",
+  "ab",
+  "abcdefgh",
+  "abcdefghi",
+  "abcdefghj",
+  "b",
+  "B",
+  "é",
+  "z"
+]
+val floats = [
+  0.0,
+  -0.0,
+  1.5,
+  -1.5,
+  1.0 / zero,
+  -1.0 / zero,
+  2.0,
+  100000000000000000.0
+]
+
+val mix = (i: Int64): Int64 =>
+  val x = (i * 48271 + 12345) % 2147483647
+  return (x * x + i * 7919) % 2147483647
+
+val make = (n: Int32, mode: Int32, seed: Int32): R[] =>
+  return range(0, n).map(i =>
+    val r = mix(i + seed * 100003)
+    val q = mix(r)
+    val base: Int64 = if mode == 1 then
+      i / 3
+    else if mode == 2 then
+      (n - i) / 3
+    else if mode == 6 then
+      n - i
+    else
+      r % 7
+    val i32 = toInt32(if mode == 3 then q % 2000000 - 1000000 else base)
+    val j32 = toInt32(if mode == 1 || mode == 6 then i % 3 else q % 5)
+    val extreme = mode == 4
+    val rec: R = {
+      "id": i,
+      "i": if extreme && r % 5 == 0 then
+        MAX
+      else if extreme && r % 5 == 1 then
+        MIN
+      else
+        i32,
+      "j": if extreme && q % 7 == 0 then
+        MIN
+      else if extreme && q % 7 == 1 then
+        MAX
+      else
+        j32,
+      "l": if extreme || mode == 3 then (q - 1000000000) * 4000000000i64 else base,
+      "u": if extreme || mode == 3 then
+        toUInt64(toUInt32(q)) * 8000000000u64
+      else
+        toUInt64(toUInt32(base % 1000)),
+      "w": toUInt32(if extreme then q else q % 3),
+      "t": toInt8(q % 256 - 128),
+      "f": if mode == 5 && r % 11 == 0 then
+        nan
+      else if mode == 3 then
+        toFloat64(toInt32(q - 1000000000))
+      else
+        floats[toInt32(r / 7 % 8)],
+      "s": if mode == 1 then "k${1000000 + i / 4}" else strings[toInt32(q / 11 % 10)],
+      "on": r % 3 == 0,
+      "sub": { "y": toInt32(r / 13 % 4) }
+    }
+    return rec
+  )
+
+val opaque = (c: (R, R) => Int32): (R, R) => Int32 => (a: R, b: R): Int32 => c(a, b)
+val ids = (rs: R[]): String => rs.map(r => toString(r["id"])).join(",")
+val diff2 = (a: R, b: R): Int32 => if a["i"] != b["i"] then a["i"] - b["i"] else a["j"] - b["j"]
+val desc = (a: R, b: R): Int32 => if a["j"] != b["j"] then b["j"] - a["j"] else a["i"] - b["i"]
+val sub = (a: R, b: R): Int32 =>
+  if a["sub"]["y"] != b["sub"]["y"] then
+    a["sub"]["y"] - b["sub"]["y"]
+  else
+    b["j"] - a["j"]
+val lt = (a: R, b: R): Int32 =>
+  if a["i"] < b["i"] then
+    -1
+  else if a["i"] > b["i"] then
+    1
+  else if b["l"] < a["l"] then
+    -1
+  else if b["l"] > a["l"] then
+    1
+  else
+    0
+val str = (a: R, b: R): Int32 => if a["s"] < b["s"] then -1 else if a["s"] > b["s"] then 1 else a["j"] - b["j"]
+val strDesc = (a: R, b: R): Int32 =>
+  if a["j"] != b["j"] then
+    a["j"] - b["j"]
+  else if a["s"] > b["s"] then
+    -1
+  else if a["s"] < b["s"] then
+    1
+  else
+    0
+val float = (a: R, b: R): Int32 => if a["f"] < b["f"] then -1 else if a["f"] > b["f"] then 1 else a["j"] - b["j"]
+val floatNe = (a: R, b: R): Int32 =>
+  if a["j"] != b["j"] then
+    a["j"] - b["j"]
+  else if a["f"] != b["f"] then
+    if a["f"] < b["f"] then 1 else -1
+  else
+    0
+val bool = (a: R, b: R): Int32 => if a["on"] != b["on"] then if a["on"] then -1 else 1 else a["i"] - b["i"]
+val widths = (a: R, b: R): Int32 =>
+  if a["u"] != b["u"] then
+    if a["u"] > b["u"] then 1 else -1
+  else if a["t"] != b["t"] then
+    if a["t"] > b["t"] then -1 else 1
+  else if a["w"] > b["w"] then
+    1
+  else
+    0
+val wide4 = (a: R, b: R): Int32 =>
+  if a["l"] != b["l"] then
+    if a["l"] < b["l"] then -1 else 1
+  else if a["u"] != b["u"] then
+    if a["u"] < b["u"] then -1 else 1
+  else if a["f"] > b["f"] then
+    1
+  else if a["f"] < b["f"] then
+    -1
+  else if a["i"] > b["i"] then
+    1
+  else
+    0
+val five = (a: R, b: R): Int32 =>
+  if a["on"] != b["on"] then
+    if b["on"] then -1 else 1
+  else if a["t"] != b["t"] then
+    if a["t"] < b["t"] then -1 else 1
+  else if a["j"] != b["j"] then
+    a["j"] - b["j"]
+  else if a["w"] != b["w"] then
+    if a["w"] < b["w"] then -1 else 1
+  else
+    a["i"] - b["i"]
+val tiesReversed = (a: R, b: R): Int32 => if a["j"] < b["j"] then -1 else 1
+val uneven = (a: R, b: R): Int32 =>
+  if a["j"] != b["j"] then
+    a["j"] - b["j"]
+  else if a["i"] < b["i"] then
+    -1
+  else
+    1
+val ret = (a: R, b: R): Int32 =>
+  val x = a["i"]
+  val y = b["i"]
+  if x != y then return x - y
+  if a["s"] != b["s"] then
+    return if a["s"] < b["s"] then 1 else -1
+  return a["j"] - b["j"]
+val vals = (a: R, b: R): Int32 =>
+  val d = a["j"] - b["j"]
+  if d != 0 then return d
+  val p = a["sub"]
+  val q = b["sub"]
+  return if p["y"] < q["y"] || p["y"] == q["y"] && a["i"] < b["i"] then
+    -1
+  else if p["y"] == q["y"] && a["i"] == b["i"] then
+    0
+  else
+    1
+val k2 = (p: R) => [p["i"], p["j"]]
+val kneg = (p: R) => [p["j"], -p["i"]]
+val kwide = (p: R) => [p["l"], p["u"]]
+val kfull = (p: R) => [p["l"], p["u"], p["i"], p["f"]]
+val kstr = (p: R) => [p["s"], p["j"]]
+val kintstr = (p: R) => [p["j"], p["s"], p["i"]]
+val kflo = (p: R) => [p["f"], p["on"], p["t"]]
+val ksmall = (p: R) => [p["t"], p["w"], p["on"]]
+
+var checked = 0
+var wrong = 0
+val same = (label: String, got: R[], want: R[]) =>
+  checked = checked + 1
+  if ids(got) != ids(want) then
+    wrong = wrong + 1
+    print("differs: ${label}")
+
+val check = (n: Int32, mode: Int32, seed: Int32) =>
+  val rs = make(n, mode, seed)
+  val at = "n=${n} mode=${mode} seed=${seed}"
+  same("diff2 ${at}", rs.sort(diff2), rs.sort(opaque(diff2)))
+  same("desc ${at}", rs.sort(desc), rs.sort(opaque(desc)))
+  same("sub ${at}", rs.sort(sub), rs.sort(opaque(sub)))
+  same("lt ${at}", rs.sort(lt), rs.sort(opaque(lt)))
+  same("str ${at}", rs.sort(str), rs.sort(opaque(str)))
+  same("strDesc ${at}", rs.sort(strDesc), rs.sort(opaque(strDesc)))
+  same("float ${at}", rs.sort(float), rs.sort(opaque(float)))
+  same("floatNe ${at}", rs.sort(floatNe), rs.sort(opaque(floatNe)))
+  same("bool ${at}", rs.sort(bool), rs.sort(opaque(bool)))
+  same("widths ${at}", rs.sort(widths), rs.sort(opaque(widths)))
+  same("wide4 ${at}", rs.sort(wide4), rs.sort(opaque(wide4)))
+  same("five ${at}", rs.sort(five), rs.sort(opaque(five)))
+  same("tiesReversed ${at}", rs.sort(tiesReversed), rs.sort(opaque(tiesReversed)))
+  same("uneven ${at}", rs.sort(uneven), rs.sort(opaque(uneven)))
+  same("ret ${at}", rs.sort(ret), rs.sort(opaque(ret)))
+  same("vals ${at}", rs.sort(vals), rs.sort(opaque(vals)))
+  same("k2 ${at}", rs.sortBy(p => [p["i"], p["j"]]), rs.sortBy(k2))
+  same("kneg ${at}", rs.sortBy(p => [p["j"], -p["i"]]), rs.sortBy(kneg))
+  same("kwide ${at}", rs.sortBy(p => [p["l"], p["u"]]), rs.sortBy(kwide))
+  same(
+    "kfull ${at}",
+    rs.sortBy(p => [p["l"], p["u"], p["i"], p["f"]]),
+    rs.sortBy(kfull)
+  )
+  same("kstr ${at}", rs.sortBy(p => [p["s"], p["j"]]), rs.sortBy(kstr))
+  same("kintstr ${at}", rs.sortBy(p => [p["j"], p["s"], p["i"]]), rs.sortBy(kintstr))
+  same("kflo ${at}", rs.sortBy(p => [p["f"], p["on"], p["t"]]), rs.sortBy(kflo))
+  same("ksmall ${at}", rs.sortBy(p => [p["t"], p["w"], p["on"]]), rs.sortBy(ksmall))
+
+[
+  0,
+  1,
+  2,
+  63,
+  511,
+  512,
+  700,
+  1600,
+  4096,
+  5000
+].for(n =>
+  range(0, 7).for(mode => check(n, mode, n + mode))
+)
+print("checked ${checked} wrong ${wrong}")

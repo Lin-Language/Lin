@@ -2220,6 +2220,7 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     // read an `Int32` key list and write `Int32`s into it or into the position list: no reference is taken
     "lin_sort_by_difference",
     "lin_order_by_difference",
+    "lin_order_by_keys",
     // order the elements of a list where they are
     "lin_sort_natural_ints",
     "lin_sort_natural_strings",
@@ -2722,7 +2723,7 @@ pub(crate) fn leaf_runtime_call(types: &HashMap<Temp, Type>, instr: &Instruction
         Instruction::Call { callee: CallTarget::Named(n), args, .. } => {
             // Takes a reference to the map in its box, or builds one, and reading an entry of a map
             // changes nothing that exists.
-            n == "lin_map_or_null" || crate::lower::is_map_entry_read(n) || READ_ONLY_OPERATORS.contains(&n.as_str()) || (LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args))
+            n == "lin_map_or_null" || n == crate::map_reuse::MAP_PLAIN || crate::lower::is_map_entry_read(n) || READ_ONLY_OPERATORS.contains(&n.as_str()) || (LEAF_RUNTIME_SYMBOLS.contains(&n.as_str()) && all_args_scalar_or_str(types, args))
         }
         _ => false,
     }
