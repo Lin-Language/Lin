@@ -132,6 +132,10 @@ impl ElemClass {
     }
 }
 
+/// The shortest list whose elements' pointer fields are fetched ahead. Higher than the records' own
+/// hint: this one costs a call for each element, which shorter lists do not earn back.
+const PREFETCH_FIELDS_MIN_LEN: u64 = 512 * 1024;
+
 impl<'ctx> TbaaNodes<'ctx> {
     fn new(context: &'ctx Context) -> Self {
         let i64_ty = context.i64_type();

@@ -935,16 +935,7 @@ impl<'ctx> Codegen<'ctx> {
             .collect();
         let mask = Self::prefetch_field_mask(fields, &heap);
         if mask != 0 {
-            const PREFETCH_MIN_LEN: u64 = 128 * 1024;
-            let long_bb = self.context.append_basic_block(f, "dropA_pf");
-            let read_bb = self.context.append_basic_block(f, "dropA_read");
-            let long = self.builder.int_compare(IntPredicate::UGE, len, i64_ty.const_int(PREFETCH_MIN_LEN, false), "dropA_long");
-            let br = self.builder.conditional_branch(long, long_bb, read_bb);
-            self.set_branch_weights(br, 1, 2000);
-            self.builder.position_at_end(long_bb);
             self.emit_prefetch_fields(slots, i.as_basic_value().into_int_value(), len, mask);
-            self.builder.unconditional_branch(read_bb);
-            self.builder.position_at_end(read_bb);
         }
         let c = self.builder.load(ptr_ty, slot_p, "dropA_c").into_pointer_value();
         self.emit_sealed_child_release_at(f, c, i32_ty.const_zero(), child_fn);

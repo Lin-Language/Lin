@@ -3105,11 +3105,19 @@ impl<'ctx> Codegen<'ctx> {
     ) {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i64_ty = self.context.i64_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let call_b = self.context.append_basic_block(llvm_fn, "pf_fields");
+        let after_b = self.context.append_basic_block(llvm_fn, "pf_fields_done");
+        let long = self.builder.int_compare(IntPredicate::UGE, len, i64_ty.const_int(crate::codegen::PREFETCH_FIELDS_MIN_LEN, false), "pf_fields_long");
+        self.builder.conditional_branch(long, call_b, after_b);
+        self.builder.position_at_end(call_b);
         let fields = self.get_or_declare_fn(
             "lin_prefetch_fields",
             self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), i64_ty.into(), i64_ty.into()], false),
         );
         self.builder.call(fields, &[data.into(), idx.into(), len.into(), i64_ty.const_int(mask, false).into()], "");
+        self.builder.unconditional_branch(after_b);
+        self.builder.position_at_end(after_b);
     }
 
     /// The gate every hint of a record-list walk sits behind: the list is long, holds pointers (0xFD)
