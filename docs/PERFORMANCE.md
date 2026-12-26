@@ -1107,6 +1107,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Nulling a copy's `heap_desc` to skip its drop walk | Rejected on design | A live object's header descriptor must always describe its layout: drop, freeze and transfer trust it. |
 | Stack allocation of non-escaping heap-field records | Fired zero times on interp | The hot records are returned up the parse chain and escape. |
 | `std/arena` bump allocator | ~15–18% of peak memory at best | Saves only the allocator header; representation is the bigger lever, and `frozen()` already removes the RC churn. |
+| Aligning the runtime to 64 bytes (`-falign-functions=64` for mimalloc, `-C llvm-args=-align-all-functions=6` for Rust), to stop `binarytrees` moving 3 to 10% between builds that run the same instructions | `binarytrees` 5.4% slower; the other 16 comparison programs within 2% | Where a runtime function falls in its 64-byte line does matter (Zen 5, four page placements): `lin_obj_alloc` at offset 0 costs 3% against 16, 32 or 48, `mi_malloc_small` at 16 costs 3 to 4% against 0, 32 or 48, `mi_free` at any offset nothing. Offset 0 is not a good one in general, and 64-byte alignment pins every function to it. |
 | Union-narrow project-once; immortality-gated element drop walk | Flat | The copy itself was the cost, not its release walk. |
 | Frozen value-layout for RAPTOR (`Frozen<T>` type) | +12% | |
 | Service/route split of the RAPTOR timetable | Net loss | |
