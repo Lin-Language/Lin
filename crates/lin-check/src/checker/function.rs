@@ -945,7 +945,7 @@ impl Checker {
                 }
                 typed
             }
-            _ => self.infer_expr(body)?,
+            _ => self.infer_body(body, declared_ret.as_ref())?,
         };
         let typed_body_raw = match &declared_ret {
             Some(declared) if declared.is_any_val() => Self::loosen_dynamic_literal(typed_body_raw),
@@ -1577,7 +1577,7 @@ impl Checker {
                     None => self.infer_expr(body)?,
                 }
             }
-            _ => self.infer_expr(body)?,
+            _ => self.infer_body(body, declared_ret.as_ref())?,
         };
         let typed_body_raw = match &declared_ret {
             Some(declared) if declared.is_any_val() => Self::loosen_dynamic_literal(typed_body_raw),

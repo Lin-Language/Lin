@@ -7953,3 +7953,117 @@ print(f())
     let item = r#"[{"id": 0, "tag": "a"}]"#;
     assert_eq!(out, [item, item, item, item, r#"[{"id": 0, "tag": "b"}]"#]);
 }
+
+#[test]
+fn test_declared_return_reaches_a_one_expression_body() {
+    let out = run(r#"import { print } from "std/io"
+import { reduce, map } from "std/iter"
+
+val one = (): Int32[] => [1, 2].reduce([], (acc, x) => [...acc, x])
+val indented = (): Int32[] =>
+  [1, 2].reduce([], (acc, x) => [...acc, x])
+val paren = (): Int32[] => ([1].reduce([], (acc, x) => [...acc, x]))
+val branch = (on: Boolean): Int32[] => if on then [3].reduce([], (acc, x) => [...acc, x]) else []
+val arm = (n: Int32): Int32[] => match n
+  is 1 => [4].reduce([], (acc, x) => [...acc, x])
+  else => [5].reduce([], (acc, x) => [...acc, x])
+val nested = (): Int32[][] => [6].map(i => [i].reduce([], (acc, x) => [...acc, x]))
+export val exported = (): Int32[] => [7].reduce([], (acc, x) => [...acc, x])
+val id = <T>(x: T): T => x
+val through = (): Int32[] => id([8].reduce([], (acc, x) => [...acc, x]))
+
+print(one())
+print(indented())
+print(paren())
+print(branch(true))
+print(branch(false))
+print(arm(1))
+print(arm(2))
+print(nested())
+print(exported())
+print(through())
+"#);
+    assert_eq!(out, ["[1, 2]", "[1, 2]", "[1]", "[3]", "[]", "[4]", "[5]", "[[6]]", "[7]", "[8]"]);
+}
+
+#[track_caller]
+fn refused_with(source: &str, expected: &[&str]) {
+    let (ok, output) = check_source(source);
+    assert!(!ok, "accepted: {source}");
+    for text in expected {
+        assert!(output.contains(text), "missing {text:?} in:\n{output}");
+    }
+}
+
+#[test]
+fn test_nullable_fold_start_field_is_advised_as_nullable() {
+    refused_with(
+        r#"import { reduce } from "std/iter"
+val h = [3, 1].reduce({ "max": null, "n": 0 }, (acc, x) => { "max": x, "n": acc["n"] + 1 })
+"#,
+        &[r#"val start: { "max": Int32 | Null, "n": Int32 } = { "max": null, "n": 0 }"#],
+    );
+}
+
+#[test]
+fn test_values_that_are_not_types_are_named() {
+    refused_with("type T = { \"ok\": true }\n", &["`true` is not a type", "literal types"]);
+    refused_with("type T = Int32 | null\n", &["its type is written `Null`"]);
+    refused_with("type T = 1.5\n", &["`1.5` is not a type"]);
+}
+
+#[test]
+fn test_widened_text_is_advised_an_annotation() {
+    let decls = r#"import { reduce, for } from "std/iter"
+type Msg = { "type": "ping" | "pong" }
+type S = { "mode": "on" | "off" }
+val show = (m: Msg): Int32 => 1
+val dx = (d: "e" | "w"): Int32 => 1
+val step = (s: S, x: Int32): S => s
+"#;
+    refused_with(
+        &format!("{decls}val m = {{ \"type\": \"ping\" }}\nval r = show(m)\n"),
+        &[r#"write `val m: Msg = { "type": "ping" }`"#],
+    );
+    refused_with(
+        &format!("{decls}[\"e\", \"w\"].for(d => dx(d))\n"),
+        &[r#"val items: ("e" | "w")[] = ["e", "w"]"#],
+    );
+    refused_with(
+        &format!("{decls}val u = [1].reduce({{ \"mode\": \"off\" }}, (s, x) => step(s, x))\n"),
+        &[r#"val start: S = { "mode": "off" }"#],
+    );
+    let (ok, output) = check_source(&format!(
+        "{decls}val m: Msg = {{ \"type\": \"ping\" }}\nval r = show(m)\nval items: (\"e\" | \"w\")[] = [\"e\", \"w\"]\n\
+         items.for(d => dx(d))\nval start: S = {{ \"mode\": \"off\" }}\nval u = [1].reduce(start, (s, x) => step(s, x))\n"
+    ));
+    assert!(ok, "{output}");
+}
+
+#[test]
+fn test_untyped_fold_start_is_asked_for_a_type() {
+    refused_with(
+        "import { reduce } from \"std/iter\"\nval a = [1, 2].reduce([], (acc, x) => [...acc, x])\n",
+        &["the `[]` that `reduce` starts from needs a type", "val start: Int32[] = []"],
+    );
+    refused_with(
+        "import { reduce } from \"std/iter\"\nval b = [1, 2].reduce({}, (acc, x) => { ...acc, [\"a\"]: x })\n",
+        &["the `{}` that `reduce` starts from needs a type", "val start: { String: Int32 } = {}"],
+    );
+}
+
+#[test]
+fn test_defaulted_parameter_passed_to_map_is_told_of_the_index() {
+    refused_with(
+        "import { map } from \"std/iter\"\nval label = (n: Int32, prefix: String = \"#\"): String => prefix\nval c = [1, 2].map(label)\n",
+        &["passes the index as the second argument", "`x => label(x)`"],
+    );
+}
+
+#[test]
+fn test_bare_lambda_as_a_field_is_reported_once() {
+    let (ok, output) = check_source("val rec = { \"run\": x => x * 2, \"n\": 1 }\n");
+    assert!(!ok);
+    assert!(output.contains("`(x) => ...`"), "{output}");
+    assert_eq!(output.matches("Error").count(), 1, "{output}");
+}

@@ -34,6 +34,7 @@ mod after_call;
 mod alias_written;
 mod any_widening;
 mod seed_join;
+mod source_help;
 mod stale;
 mod stored_copy;
 mod local_mix;
@@ -418,6 +419,10 @@ pub struct Checker {
     /// the source-level shape of a Named type even before `check_stmt` has resolved it.
     pub(crate) raw_type_decls: std::collections::HashMap<String, lin_parse::ast::TypeExpr>,
     /// Lambdas whose body did not type towards the result their caller fixes.
+    /// Expressions `check_again` could not type.
+    failed_checks: std::collections::HashSet<(u32, u32, u32)>,
+    /// Set while the branches of an `if` or `match` are each checked against a list type.
+    push_lists: bool,
     failed_result_types: std::collections::HashSet<(u32, u32, u32)>,
     /// Expected RESULT type for the IMMEDIATELY-NEXT generic call/dot-call inference (ADR-017).
     /// Set by `check_expr` just before it falls through to `infer_expr` for a `Call`/`DotCall`
@@ -714,6 +719,8 @@ impl Checker {
             coalesced_read: false,
             raw_type_decls: std::collections::HashMap::new(),
             failed_result_types: Default::default(),
+            failed_checks: Default::default(),
+            push_lists: false,
             expected_call_result: None,
             failed_written_fields: Vec::new(),
             written_field_depth: 0,
@@ -985,6 +992,7 @@ impl Checker {
         for d in self.diagnostics.iter_mut() {
             crate::compat::render_diagnostic_type_vars(d);
         }
+        self.add_source_help(module);
 
         if self.diagnostics.iter().any(|d| d.severity == lin_common::Severity::Error) {
             Err(self.diagnostics.clone())
