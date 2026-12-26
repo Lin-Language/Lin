@@ -890,7 +890,7 @@ substring("hello", -3, -1)  // "ll"
 val substringBytes: (s: String, start: Int32, end: Int32) -> String
 ```
 
-Returns the slice of `s` covering UTF-8 **byte** offsets `[start, end)`: the byte-view companion to [`byteAt`](#byteAt) and [`lengthBytes`](#lengthBytes), for scanners that walk a string with `byteAt`. Negative offsets count from the byte end and out-of-range offsets clamp. Offsets must fall on codepoint boundaries (they do when taken from a `byteAt` scan for ASCII delimiters). Unlike `substring`, `substringBytes` is O(1) plus the copy, and a `substringBytes` result used only as a string-keyed map key is not allocated.
+Returns the slice of `s` covering UTF-8 **byte** offsets `[start, end)`: the byte-view companion to [`byteAt`](#byteAt) and [`lengthBytes`](#lengthBytes), for scanners that walk a string with `byteAt`. Negative offsets count from the byte end and out-of-range offsets clamp. Offsets must fall on codepoint boundaries (they do when taken from a `byteAt` scan for ASCII delimiters); an offset inside a character is a runtime error. Unlike `substring`, `substringBytes` is O(1) plus the copy, and a `substringBytes` result used only as a string-keyed map key is not allocated.
 
 ```txt
 substringBytes("café!", 0, 5)   // "café"   (é is two bytes)
@@ -1496,7 +1496,7 @@ append(ss, "hello")  // ["hello"]
 val arrayAllocate: (n: Int32) -> AnyVal[]
 ```
 
-Returns a new array of length `n` with every element initialised to `null`. Useful as a
+Returns a new array of length `n` (a negative `n` is a runtime error) with every element initialised to `null`. Useful as a
 pre-sized buffer to fill by index with [`set`](#set-array).
 
 The result is an `AnyVal[]`. Converting it to a typed array whose elements cannot be `null` (for example `Int32[]`) is a runtime error while any slot is still `null`, and converting it to a record array is a runtime error unless every slot holds a record; use [`arrayAllocateFilled`](#arrayAllocateFilled) to pre-size a buffer of such elements.
@@ -1514,7 +1514,7 @@ set(buf, 0, "a")
 val arrayAllocateFilled: <T>(n: Int32, fill: T) -> T[]
 ```
 
-Returns a new array of length `n` with every element set to `fill`. When `fill` is a heap value (array, object, or string), the elements share the same value (each slot reads it back equal); replace a slot wholesale with [`set`](#set-array) to give it a distinct value.
+Returns a new array of length `n` (a negative `n` is a runtime error) with every element set to `fill`. When `fill` is a heap value (array, object, or string), the elements share the same value (each slot reads it back equal); replace a slot wholesale with [`set`](#set-array) to give it a distinct value.
 
 ```txt
 arrayAllocateFilled(3, 0)        // [0, 0, 0]
@@ -2448,7 +2448,7 @@ ceil(3.0)    // 3.0
 val clamp: (v: Number, lo: Number, hi: Number) -> Number
 ```
 
-Returns `lo` if `v < lo`, `hi` if `v > hi`, otherwise `v`.
+Returns `lo` if `v < lo`, `hi` if `v > hi`, otherwise `v`. It is a runtime error if `lo > hi` or either bound is `NaN`.
 
 ```txt
 clamp(5, 1, 10)    // 5
@@ -2726,7 +2726,7 @@ tan(PI / 4.0)   // 1.0
 val toFixed: (x: Float64, decimals: Int32) -> String
 ```
 
-Formats `x` as a decimal string with exactly `decimals` digits after the decimal point. Rounds using half-up. `decimals` must be `>= 0`.
+Formats `x` as a decimal string with exactly `decimals` digits after the decimal point. Rounds using half-up. `decimals` must be from 0 to 65535 (a `Float64` has at most 1074 decimal places); anything else is a runtime error.
 
 ```txt
 toFixed(3.14159, 2)   // "3.14"

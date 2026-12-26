@@ -76,17 +76,18 @@ export val zero: Decimal = lin_decimal_zero()
 export val one: Decimal = lin_decimal_one()
 
 // ── Arithmetic ────────────────────────────────────────────────────────────────
-// Exact sum. @returns `a + b`.
+// Exact sum. @returns `a + b`. Runtime error if it is outside the `Decimal` range.
 export val add = (a: Decimal, b: Decimal): Decimal => lin_decimal_add(a, b)
-// Exact difference. @returns `a - b`.
+// Exact difference. @returns `a - b`. Runtime error if it is outside the `Decimal` range.
 export val sub = (a: Decimal, b: Decimal): Decimal => lin_decimal_sub(a, b)
-// Exact product. @returns `a * b`.
+// Exact product. @returns `a * b`. Runtime error if it is outside the `Decimal` range.
 export val mul = (a: Decimal, b: Decimal): Decimal => lin_decimal_mul(a, b)
 // Divide `a` by `b`, rounding to `scale` decimal places with `mode`. This is the only rounding
 // arithmetic: division has no exact result in general, so a target scale and mode are required.
 // @param scale  number of decimal places in the result.
 // @param mode  one of the `Round*` constants.
-// @returns `a / b` rounded, or an `Error` if `b` is zero.
+// @returns `a / b` rounded, or an `Error` if `b` is zero. Runtime error if it is outside the `Decimal`
+//   range.
 export val div = (a: Decimal, b: Decimal, scale: Int32, mode: RoundingMode): Decimal | Error =>
   lin_decimal_div(a, b, scale, mode)
 // Raise `a` to a non-negative integer power (exact). @returns `a ** e`.

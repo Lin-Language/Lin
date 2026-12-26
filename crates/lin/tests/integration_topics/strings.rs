@@ -2771,3 +2771,65 @@ show("£a€b😀b")
         vec!["163,97,8364,98,128512,98,", "a|b||128512|-1|-1", "a€b|b😀b||3|5|é€é£a€b😀b"]
     );
 }
+
+#[test]
+fn test_substring_bytes_offset_inside_a_character_is_an_error() {
+    for (call, offset) in [
+        ("substringBytes(\"é\", 0, 1)", "1"),
+        ("substringBytes(\"é\", 1, 2)", "1"),
+        ("substringBytes(\"a€b\", 2, 2)", "2"),
+        ("substringBytes(\"a😀b\", -3, 6)", "3"),
+    ] {
+        let err = run_expect_err(&format!(
+            "import {{ print }} from \"std/io\"\nimport {{ substringBytes }} from \"std/string\"\nprint({call})\n"
+        ));
+        assert!(
+            err.contains(&format!("Runtime error: substringBytes: offset {offset} is inside a character")),
+            "{call}: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_substring_bytes_error_is_caught_at_an_async_boundary_and_for_a_map_key() {
+    let source = r#"import { print } from "std/io"
+import { substringBytes } from "std/string"
+import { async, await } from "std/async"
+val whole = (s: String): Int32 =>
+  var seen: { String: Int32 } = {}
+  seen[s.substringBytes(0, 2)] = 1
+  return seen[s.substringBytes(0, 2)] ?? 0
+val split = (s: String): Int32 =>
+  var seen: { String: Int32 } = {}
+  seen[s.substringBytes(0, 1)] = 1
+  return 1
+print("${whole("é")}")
+val made = await(async(() => split("é")))
+if made is Error then print(made["message"]) else print("made")
+val cut = await(async(() => substringBytes("é", 1, 2)))
+if cut is Error then print(cut["message"]) else print("cut")
+"#;
+    let expected = vec![
+        "1",
+        "Runtime error: substringBytes: offset 1 is inside a character (start = 0, end = 1)",
+        "Runtime error: substringBytes: offset 1 is inside a character (start = 1, end = 2)",
+    ];
+    assert_eq!(run(source), expected);
+    assert_eq!(run_no_opt(source), expected);
+}
+
+#[test]
+fn test_substring_bytes_as_a_map_key_counts_negative_offsets_from_the_end() {
+    let source = r#"import { print } from "std/io"
+import { substringBytes } from "std/string"
+val probe = (s: String, start: Int32, end: Int32): Int32 =>
+  var seen: { String: Int32 } = {}
+  seen["llo"] = 1
+  seen["he"] = 2
+  seen[""] = 3
+  return seen[s.substringBytes(start, end)] ?? 0
+print("${probe("hello", -3, 5)} ${probe("hello", 0, -3)} ${probe("hello", -9, 2)} ${probe("hello", 4, -4)}")
+"#;
+    assert_eq!(run(source), vec!["1 2 2 3"]);
+    assert_eq!(run_no_opt(source), vec!["1 2 2 3"]);
+}

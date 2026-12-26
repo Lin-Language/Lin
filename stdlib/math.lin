@@ -157,7 +157,7 @@ export val max = (a: Float64, b: Float64): Float64 => lin_math_max_f64(a, b)
 // @param x   the value to clamp.
 // @param lo  the lower bound.
 // @param hi  the upper bound.
-// @returns `lo` if `x < lo`, `hi` if `x > hi`, otherwise `x`.
+// @returns `lo` if `x < lo`, `hi` if `x > hi`, otherwise `x`. Runtime error if `lo > hi` or a bound is `NaN`.
 // @example clamp(15, 1, 10)   // 10
 export val clamp = (x: Float64, lo: Float64, hi: Float64): Float64 => lin_math_clamp(x, lo, hi)
 
@@ -184,7 +184,7 @@ export val random = (): Float64 => lin_math_random()
 
 // Format `x` with a fixed number of decimal places.
 // @param x         the value to format.
-// @param decimals  the number of digits after the decimal point.
-// @returns the formatted string.
+// @param decimals  the number of digits after the decimal point, from 0 to 65535.
+// @returns the formatted string. Runtime error if `decimals` is outside that range.
 // @example toFixed(3.14159, 2)   // "3.14"
 export val toFixed = (x: Float64, decimals: Int64): String => lin_math_to_fixed(x, decimals)

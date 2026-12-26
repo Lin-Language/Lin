@@ -6679,3 +6679,52 @@ print("${{pick(true)}} ${{pick(false)}}")
     );
     assert_eq!(run(&src), ["[object]", r#"["a", "b"]"#, r#"["a", "b"] ["a", "b"]"#]);
 }
+
+#[test]
+fn test_numbers_outside_a_functions_domain_are_runtime_errors() {
+    let cases = [
+        ("clamp(1.0, 2.0, 1.0)", "Runtime error: clamp: lo must not be greater than hi and neither may be NaN (lo = 2.0, hi = 1.0)"),
+        ("clamp(1.0, NAN, 1.0)", "Runtime error: clamp: lo must not be greater than hi and neither may be NaN (lo = NaN, hi = 1.0)"),
+        ("clamp(1.0, 0.0, NAN)", "Runtime error: clamp: lo must not be greater than hi and neither may be NaN (lo = 0.0, hi = NaN)"),
+        ("toFixed(1.0, -1)", "Runtime error: toFixed: decimals must be between 0 and 65535, got -1"),
+        ("toFixed(1.0, 65536)", "Runtime error: toFixed: decimals must be between 0 and 65535, got 65536"),
+        ("decimalText(add(fromFloat(7.0e28), fromFloat(7.0e28)))", "Runtime error: decimal add: the result is out of range"),
+        ("decimalText(sub(neg(fromFloat(7.0e28)), fromFloat(7.0e28)))", "Runtime error: decimal sub: the result is out of range"),
+        ("decimalText(mul(fromFloat(7.0e28), fromFloat(7.0e28)))", "Runtime error: decimal mul: the result is out of range"),
+        ("toString(div(fromFloat(7.0e28), fromFloat(0.0000000001), 2, 0))", "Runtime error: decimal div: the result is out of range"),
+        ("length(arrayAllocate(-1))", "Runtime error: array length -1 is negative"),
+        ("length(arrayAllocateFilled(-1, 7))", "Runtime error: array length -1 is negative"),
+        ("length(arrayAllocateFilled(-2, true))", "Runtime error: array length -2 is negative"),
+        ("length(arrayAllocateFilled(-1, \"x\"))", "Runtime error: array length -1 is negative"),
+        ("length(arrayAllocateFilled(-1, 1.5))", "Runtime error: array length -1 is negative"),
+    ];
+    let imports = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { clamp, toFixed, NAN } from "std/math"
+import { fromFloat, add, sub, mul, div, neg, toString as decimalText } from "std/decimal"
+import { length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { async, await } from "std/async"
+"#;
+    for (call, message) in cases {
+        let err = run_expect_err(&format!("{imports}print({call})\n"));
+        assert!(err.contains(message), "{call}: {err}");
+        let caught = run(&format!(
+            "{imports}val made = await(async(() => {call}))\nif made is Error then print(made[\"message\"]) else print(\"made\")\n"
+        ));
+        assert_eq!(caught, vec![message], "{call}");
+    }
+}
+
+#[test]
+fn test_numbers_at_the_edge_of_a_functions_domain() {
+    let out = run(r#"import { print } from "std/io"
+import { toString, lengthBytes } from "std/string"
+import { clamp, toFixed, isNaN, NAN, INFINITY } from "std/math"
+import { elapsed } from "std/time"
+print("${clamp(5.0, 2.0, 2.0)} ${clamp(-1.0, -INFINITY, INFINITY)} ${isNaN(clamp(NAN, 0.0, 1.0))} ${clamp(-0.0, 0.0, 1.0)}")
+print("${toFixed(2.0, 0)} ${lengthBytes(toFixed(1.0, 65535))} ${lengthBytes(toFixed(0.1, 1100))}")
+val ignored = elapsed(-9223372036854775807)
+print("ok")
+"#);
+    assert_eq!(out, vec!["2.0 -1.0 true 0.0", "2 65537 1102", "ok"]);
+}

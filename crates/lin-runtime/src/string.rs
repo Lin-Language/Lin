@@ -1486,15 +1486,29 @@ pub unsafe extern "C" fn lin_string_slice(
 }
 
 /// Substring by UTF-8 BYTE offsets (negative offsets count from the byte end). For byte-oriented
-/// callers that scan with `lin_string_byte_at`; the offsets must fall on codepoint boundaries.
+/// callers that scan with `lin_string_byte_at`; an offset inside a character is an error. Codegen
+/// does the same cut itself for a slice used only as a map key.
 #[no_mangle]
-pub unsafe extern "C" fn lin_string_byte_slice(
+pub unsafe extern "C-unwind" fn lin_string_byte_slice(
     s: *const LinString,
     start: i32,
     end: i32,
 ) -> *mut LinString {
     let (b0, b1) = byte_slice_range((*s).len as i32, start, end);
+    let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
+    let inside = |at: usize| bytes.get(at).is_some_and(|&b| b & 0xC0 == 0x80);
+    if inside(b0) || inside(b1) {
+        offset_inside_a_character(if inside(b0) { b0 } else { b1 }, start, end);
+    }
     byte_slice_alloc(s, b0, b1)
+}
+
+#[cold]
+#[inline(never)]
+fn offset_inside_a_character(at: usize, start: i32, end: i32) -> ! {
+    crate::fault::runtime_fault(&format!(
+        "Runtime error: substringBytes: offset {at} is inside a character (start = {start}, end = {end})"
+    ))
 }
 
 /// The byte at codepoint index `index` when the string is ASCII up to that point (so codepoint
@@ -4090,16 +4104,15 @@ mod byte_slice_tests {
     fn other_slices_are_fresh_strings_with_the_right_bytes() {
         unsafe {
             let s = lin_string_from_bytes("a\u{e9}bcd".as_bytes().as_ptr(), 6);
-            let empty = lin_string_byte_slice(s, 2, 2);
+            let empty = lin_string_byte_slice(s, 3, 3);
             assert_eq!((*empty).len, 0);
             assert_eq!((*empty).refcount, 1);
             let two = lin_string_byte_slice(s, 3, 5);
             assert_eq!(text(two), b"bc");
             assert_eq!((*two).refcount, 1);
-            // one byte of a multi-byte character is not an ASCII string
-            let partial = lin_string_byte_slice(s, 1, 2);
-            assert_eq!((*partial).refcount, 1);
-            assert_eq!(text(partial), vec![0xC3]);
+            let accented = lin_string_byte_slice(s, 1, 3);
+            assert_eq!((*accented).refcount, 1);
+            assert_eq!(text(accented), "\u{e9}".as_bytes());
         }
     }
 }

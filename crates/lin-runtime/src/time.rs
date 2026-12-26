@@ -35,7 +35,7 @@ pub extern "C" fn lin_time_start_timer() -> i64 {
 /// Elapsed milliseconds since timer_start (which is also a ms timestamp).
 #[no_mangle]
 pub extern "C" fn lin_time_elapsed(timer_start: i64) -> i64 {
-    lin_time_now() - timer_start
+    lin_time_now().wrapping_sub(timer_start)
 }
 
 /// Format a Unix ms timestamp as ISO 8601 string: "YYYY-MM-DDTHH:MM:SS.mmmZ".

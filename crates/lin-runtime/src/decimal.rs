@@ -132,37 +132,43 @@ pub unsafe extern "C" fn lin_decimal_one() -> *mut u8 {
 // Arithmetic (exact)
 // ----------------------------------------------------------------------------------------------
 
-unsafe fn binop(a: *const u8, b: *const u8, name: &str, f: impl FnOnce(Decimal, Decimal) -> Decimal) -> *mut u8 {
+#[cold]
+#[inline(never)]
+fn range_fault(name: &str) -> ! {
+    crate::fault::runtime_fault(&format!("Runtime error: decimal {name}: the result is out of range"))
+}
+
+unsafe fn checked_decimal(a: *const u8, b: *const u8, name: &str, f: impl FnOnce(Decimal, Decimal) -> Option<Decimal>) -> *mut u8 {
     match (borrow(a), borrow(b)) {
-        (Some(x), Some(y)) => DecimalBox::new_boxed(f(x, y)),
+        (Some(x), Some(y)) => DecimalBox::new_boxed(f(x, y).unwrap_or_else(|| range_fault(name))),
         _ => make_error_tagged(&format!("{name}: argument is not a Decimal")),
     }
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_decimal_add(a: *const u8, b: *const u8) -> *mut u8 {
-    binop(a, b, "add", |x, y| x + y)
+pub unsafe extern "C-unwind" fn lin_decimal_add(a: *const u8, b: *const u8) -> *mut u8 {
+    checked_decimal(a, b, "add", |x, y| x.checked_add(y))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_decimal_sub(a: *const u8, b: *const u8) -> *mut u8 {
-    binop(a, b, "sub", |x, y| x - y)
+pub unsafe extern "C-unwind" fn lin_decimal_sub(a: *const u8, b: *const u8) -> *mut u8 {
+    checked_decimal(a, b, "sub", |x, y| x.checked_sub(y))
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn lin_decimal_mul(a: *const u8, b: *const u8) -> *mut u8 {
-    binop(a, b, "mul", |x, y| x * y)
+pub unsafe extern "C-unwind" fn lin_decimal_mul(a: *const u8, b: *const u8) -> *mut u8 {
+    checked_decimal(a, b, "mul", |x, y| x.checked_mul(y))
 }
 
 /// `div(a, b, scale, mode)` — the ONLY rounding arithmetic. `Error` on divide-by-zero.
 #[no_mangle]
-pub unsafe extern "C" fn lin_decimal_div(a: *const u8, b: *const u8, scale: i32, mode: i32) -> *mut u8 {
+pub unsafe extern "C-unwind" fn lin_decimal_div(a: *const u8, b: *const u8, scale: i32, mode: i32) -> *mut u8 {
     match (borrow(a), borrow(b)) {
         (Some(x), Some(y)) => {
             if y.is_zero() {
                 return make_error_tagged("div: division by zero");
             }
-            let q = x / y;
+            let q = x.checked_div(y).unwrap_or_else(|| range_fault("div"));
             let scale = scale.max(0) as u32;
             DecimalBox::new_boxed(q.round_dp_with_strategy(scale, strategy(mode)))
         }

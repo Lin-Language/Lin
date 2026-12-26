@@ -1025,6 +1025,44 @@ impl<'ctx> Codegen<'ctx> {
     /// analysis), which in turn lets IRCE drop the per-iteration bounds checks and the loop vectorise.
     /// It is a call-site fact, not an attribute of the allocator, which would also cover arrays that
     /// arrive from elsewhere.
+    /// Raise `lin_string_byte_slice`'s error unless both byte offsets `at` into `string` fall between
+    /// characters. `asked` are the offsets as the program gave them.
+    fn emit_offsets_on_characters(
+        &mut self,
+        string: PointerValue<'ctx>,
+        len: inkwell::values::IntValue<'ctx>,
+        at: [inkwell::values::IntValue<'ctx>; 2],
+        asked: [inkwell::values::IntValue<'ctx>; 2],
+    ) {
+        let i8_ty = self.context.i8_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let fault = self.context.append_basic_block(llvm_fn, "kf_inside");
+        for at in at {
+            // The byte at `len` is the terminator or past the text, so it is read only when `at < len`.
+            let read = self.context.append_basic_block(llvm_fn, "kf_read");
+            let next = self.context.append_basic_block(llvm_fn, "kf_between");
+            let within = self.builder.int_compare(inkwell::IntPredicate::SLT, at, len, "kf_within");
+            self.builder.conditional_branch(within, read, next);
+            self.builder.position_at_end(read);
+            let offset = self.builder.int_s_extend_or_bit_cast(at, self.context.i64_type(), "kf_at64");
+            let data = unsafe { self.builder.gep(i8_ty, string, &[self.context.i64_type().const_int(16, false)], "kf_data") };
+            let byte_p = unsafe { self.builder.in_bounds_gep(i8_ty, data, &[offset], "kf_bytep") };
+            let byte = self.builder.load(i8_ty, byte_p, "kf_byte").into_int_value();
+            // UTF-8 continuation bytes are 0b10xxxxxx: below -64 as signed.
+            let inside = self.builder.int_compare(inkwell::IntPredicate::SLT, byte, i8_ty.const_int(-64i64 as u64, true), "kf_cont");
+            self.builder.conditional_branch(inside, fault, next);
+            self.builder.position_at_end(next);
+        }
+        let go_on = self.builder.get_insert_block().unwrap();
+        self.builder.position_at_end(fault);
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let slice = self.get_or_declare_fn("lin_string_byte_slice", ptr_ty.fn_type(&[ptr_ty.into(), i32_ty.into(), i32_ty.into()], false));
+        self.builder.call(slice, &[string.into(), asked[0].into(), asked[1].into()], "");
+        self.builder.unreachable();
+        self.builder.position_at_end(go_on);
+    }
+
     pub(crate) fn mark_flat_array_alloc_call(&self, arr: BasicValueEnum<'ctx>) {
         use inkwell::values::CallSiteValue;
         let Some(inst) = arr.as_instruction_value() else { return };
@@ -2939,28 +2977,24 @@ impl<'ctx> Codegen<'ctx> {
                                         } else if end.is_pointer_value() {
                                             self.builder.call(self.rt.unbox_int32, &[end.into()], "kf_e_unbox").try_as_basic_value().unwrap_basic().into_int_value()
                                         } else { str_len };
-                                        // clamp to [0, str_len]
+                                        // A negative offset counts from the end; then clamp to [0, str_len].
                                         let zero_i32 = i32_ty.const_zero();
-                                        let s_clamped = {
-                                            let pos = self.builder.int_compare(inkwell::IntPredicate::SGT, zero_i32, start_i32, "kf_s_neg");
-                                            self.builder.select(pos, zero_i32, start_i32, "kf_s0").into_int_value()
+                                        let clamp = |s: &mut Self, at: inkwell::values::IntValue<'ctx>| {
+                                            let neg = s.builder.int_compare(inkwell::IntPredicate::SGT, zero_i32, at, "kf_neg");
+                                            let from_end = s.builder.int_add(at, str_len, "kf_from_end");
+                                            let at = s.builder.select(neg, from_end, at, "kf_resolved").into_int_value();
+                                            let under = s.builder.int_compare(inkwell::IntPredicate::SGT, zero_i32, at, "kf_under");
+                                            let at = s.builder.select(under, zero_i32, at, "kf_floor").into_int_value();
+                                            let over = s.builder.int_compare(inkwell::IntPredicate::SGT, at, str_len, "kf_over");
+                                            s.builder.select(over, str_len, at, "kf_clamped").into_int_value()
                                         };
-                                        let s_clamped2 = {
-                                            let over = self.builder.int_compare(inkwell::IntPredicate::SGT, s_clamped, str_len, "kf_s_over");
-                                            self.builder.select(over, str_len, s_clamped, "kf_sc").into_int_value()
-                                        };
-                                        let e_clamped = {
-                                            let pos = self.builder.int_compare(inkwell::IntPredicate::SGT, zero_i32, end_i32, "kf_e_neg");
-                                            self.builder.select(pos, zero_i32, end_i32, "kf_e0").into_int_value()
-                                        };
-                                        let e_clamped2 = {
-                                            let over = self.builder.int_compare(inkwell::IntPredicate::SGT, e_clamped, str_len, "kf_e_over");
-                                            self.builder.select(over, str_len, e_clamped, "kf_ec").into_int_value()
-                                        };
+                                        let s_clamped2 = clamp(self, start_i32);
+                                        let e_clamped2 = clamp(self, end_i32);
                                         let e_final = {
                                             let lt = self.builder.int_compare(inkwell::IntPredicate::SLT, e_clamped2, s_clamped2, "kf_elt_s");
                                             self.builder.select(lt, s_clamped2, e_clamped2, "kf_ef").into_int_value()
                                         };
+                                        self.emit_offsets_on_characters(sp, str_len, [s_clamped2, e_final], [start_i32, end_i32]);
                                         // slice length = e_final - s_clamped2
                                         let slice_len = self.builder.int_sub(e_final, s_clamped2, "kf_sllen");
                                         // data_ptr = src->data + s_clamped2  (data is at byte offset 16)
