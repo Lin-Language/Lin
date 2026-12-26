@@ -4648,3 +4648,37 @@ fn test_numbers_entering_a_union_are_converted_to_its_member() {
     assert_eq!(out.iter().filter(|line| *line != "ok").collect::<std::collections::BTreeSet<_>>(), Default::default());
     assert_eq!(out.len(), calls);
 }
+
+/// Every number type held in one union entering every union with one number member it widens to
+/// (the box of a small unsigned number carries the `Int64` tag).
+#[test]
+fn test_every_number_in_a_union_is_converted_for_another() {
+    let types = ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64"];
+    let widens = |from: &str, to: &str| {
+        let parts = |t: &str| (t.starts_with("Float"), t.starts_with("UInt"), t.trim_start_matches(|c: char| c.is_alphabetic()).parse::<u32>().unwrap());
+        let ((from_float, from_unsigned, from_bits), (to_float, to_unsigned, to_bits)) = (parts(from), parts(to));
+        match (from_float, to_float) {
+            (true, true) => to_bits >= from_bits,
+            (false, true) => true,
+            (true, false) => false,
+            (false, false) if from_unsigned == to_unsigned => to_bits >= from_bits,
+            (false, false) => from_unsigned && to_bits > from_bits,
+        }
+    };
+    let mut source = String::from("import { print } from \"std/io\"\n");
+    let mut calls = 0;
+    for from in types {
+        for to in types.into_iter().filter(|&to| widens(from, to)) {
+            for other in ["String", "Null"] {
+                let name = format!("f{from}_{to}_{other}");
+                source += &format!(
+                    "val {name} = (x: {from}): Null =>\n  val o: {from} | {other} = x\n  val w: {to} | {other} = o\n  val g = (q: {from} | {other}): {to} | {other} => q\n  print(if w is {to} && g(o) is {to} && w == x && g(x) == x then \"ok\" else \"{from} to {to} beside {other}: ${{w}}\")\n{name}(7)\n"
+                );
+                calls += 1;
+            }
+        }
+    }
+    let out = run(&source);
+    assert_eq!(out.iter().filter(|line| *line != "ok").collect::<Vec<_>>(), Vec::<&String>::new());
+    assert_eq!(out.len(), calls);
+}

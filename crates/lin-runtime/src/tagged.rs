@@ -1871,6 +1871,8 @@ pub unsafe extern "C" fn lin_tagged_retag(p: *const u8, retags: u64) -> *mut u8 
             _ => payload as i64 as f32,
         }),
         TAG_UINT64 => lin_box_uint64(payload),
+        // An unsigned number of up to 32 bits is boxed under the `Int64` tag.
+        TAG_INT32 => lin_box_int32(payload as i32),
         _ => lin_box_int64(if tag == TAG_INT32 { payload as i32 as i64 } else { payload as i64 }),
     }
 }
