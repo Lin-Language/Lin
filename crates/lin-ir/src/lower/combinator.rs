@@ -2314,6 +2314,10 @@ fn call_body_direct(
 
 /// `for(iterable, body)` → index loop calling `body(elem)` for side effects; returns Null.
 pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    if let Some(callback) = args.get(1).and_then(|f| super::swap::discarding_callback(f, ctx)) {
+        let args = [args[0].clone(), callback];
+        return scoped(builder, |b| lower_for_step(&args, b, ctx));
+    }
     scoped(builder, |b| lower_for_step(args, b, ctx))
 }
 
@@ -4876,8 +4880,9 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     };
 
     let arr = lower_expr(&args[0], builder, ctx);
-    if let Some(descending) = super::natural_order::of_comparator(&args[1], &ctx.natural_orders) {
-        if let Some(sorted) = sort_natural(arr, &arr_ty, &elem_ty, result_type, descending, builder) {
+    let natural = super::natural_order::of_comparator(&args[1], &ctx.natural_orders);
+    if let Some(order) = natural {
+        if let Some(sorted) = sort_natural(arr, &arr_ty, &elem_ty, result_type, order.descending, builder) {
             return sorted;
         }
     }
@@ -4891,7 +4896,7 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         // Two copies of the input in the list's own layout, taken whole: the one to sort, and the merge's scratch.
         let tag = builder.const_temp(Const::Int(flat_array_tag(flat) as i64, Type::UInt8));
         let start = builder.const_temp(Const::Int(0, Type::Int64));
-        let [out, work] = std::array::from_fn(|_| {
+        let copy = |builder: &mut FuncBuilder| {
             let buf = builder.alloc_temp(result_type.clone());
             builder.emit(Instruction::Call {
                 dst: buf,
@@ -4900,15 +4905,21 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
                 ret_ty: result_type.clone(),
             });
             buf
-        });
-        let merge = difference_key(&lam_params, &lam_body).filter(|_| elem_ty == Type::Int32).and_then(|key| {
+        };
+        let out = copy(builder);
+        // Floats that the runtime sorts need no scratch copy: it is made only where the merge runs.
+        let floats = natural
+            .filter(|order| order.ties_kept && matches!(flat, FlatElemKind::F32 | FlatElemKind::F64))
+            .map(|order| sort_unless_done("lin_sort_natural_floats", vec![out], order.descending, builder));
+        let work = copy(builder);
+        let merge = difference_key(&lam_params, &lam_body, ctx).filter(|key| key.ty == elem_ty).and_then(|key| {
             matches!(key.of, TypedExpr::LocalGet { .. })
                 .then(|| sort_unless_done("lin_sort_by_difference", vec![out], key.descending, builder))
         });
         emit_merge_sort(n, out, work, result_type, &elem_ty, builder, ctx, |a, b, builder, ctx| {
             inline_lambda_body(&lam_params, &lam_body, &[(a, elem_ty.clone()), (b, elem_ty.clone())], builder, ctx)
         });
-        if let Some(sorted) = merge {
+        for sorted in merge.into_iter().chain(floats) {
             builder.terminate(Terminator::Jump(sorted));
             builder.switch_to(sorted);
         }
@@ -4923,6 +4934,17 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     if is_sealed_scalar_array(result_type) {
         builder.record_pointer_temps.insert(snapshot);
     }
+    // The snapshot of fewer than two elements is sorted already, and needs no positions.
+    let two = builder.const_temp(Const::Int(2, Type::Int64));
+    let short = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Binary { dst: short, op: BinOp::Lt, lhs: n, rhs: two, operand_ty: Type::Int64, ty: Type::Bool });
+    let as_is = builder.alloc_block("sort_as_is");
+    let by_positions = builder.alloc_block("sort_positions");
+    let done = builder.alloc_block("sort_done");
+    builder.terminate(Terminator::CondJump { cond: short, then_block: as_is, else_block: by_positions });
+    builder.switch_to(as_is);
+    builder.terminate(Terminator::Jump(done));
+    builder.switch_to(by_positions);
     let index_ty = Type::Array(Box::new(Type::Int32));
     let [order, work] = std::array::from_fn(|_| alloc_output_array_with_capacity(&Type::Int32, &index_ty, Some(n), builder));
     emit_counted(n, builder, |i, b| {
@@ -4933,14 +4955,14 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     });
     finish_output(order.0, order.1, n, builder);
     finish_output(work.0, work.1, n, builder);
-    let merge = difference_key(&lam_params, &lam_body).map(|key| {
-        let key_ty = Type::Array(Box::new(Type::Int32));
-        let (keys, flat) = alloc_output_array_with_capacity(&Type::Int32, &key_ty, Some(n), builder);
+    let merge = difference_key(&lam_params, &lam_body, ctx).map(|key| {
+        let key_ty = Type::Array(Box::new(key.ty.clone()));
+        let (keys, flat) = alloc_output_array_with_capacity(&key.ty, &key_ty, Some(n), builder);
         emit_counted(n, builder, |position, b| {
             let param = std::slice::from_ref(&lam_params[key.param]);
             let elem = read_in_bounds(snapshot, result_type, &elem_ty, position, b);
             let value = inline_lambda_body(param, key.of, &[(elem, elem_ty.clone())], b, ctx).0;
-            store_output(keys, flat, &Type::Int32, position, value, &Type::Int32, b);
+            store_output(keys, flat, &key.ty, position, value, &key.ty, b);
         });
         finish_output(keys, flat, n, builder);
         sort_unless_done("lin_order_by_difference", vec![keys, order.0], key.descending, builder)
@@ -4958,12 +4980,18 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         builder.terminate(Terminator::Jump(sorted));
         builder.switch_to(sorted);
     }
-    copy_records(snapshot, result_type, n, &elem_ty, result_type, builder, Some(order.0))
+    let sorted = copy_records(snapshot, result_type, n, &elem_ty, result_type, builder, Some(order.0));
+    let from = builder.current_block;
+    builder.terminate(Terminator::Jump(done));
+    builder.switch_to(done);
+    let out = builder.alloc_temp(result_type.clone());
+    builder.emit(Instruction::Phi { dst: out, ty: result_type.clone(), incomings: vec![(snapshot, as_is), (sorted, from)] });
+    out
 }
 
 /// A sorted copy of a list of strings or integers in natural order, without calling the comparator:
 /// equal elements cannot be told apart, so any correct sort gives what the merge would have. `None`
-/// for other elements (floats, whose NaN is neither below nor above).
+/// for other elements (floats, whose equal values and NaN need the care `lower_sort` takes).
 fn sort_natural(arr: Temp, arr_ty: &Type, elem_ty: &Type, result_type: &Type, descending: bool, builder: &mut FuncBuilder) -> Option<Temp> {
     let flat = FlatElemKind::from_type(elem_ty);
     let symbol = match flat {
@@ -5012,26 +5040,48 @@ fn flat_array_tag(kind: FlatElemKind) -> u8 {
 }
 
 /// The key of a comparator that is `key(a) - key(b)`, or `key(b) - key(a)` when `descending`, where
-/// the key is an `Int32` element itself or one of its `Int32` fields.
+/// the key is an element itself or one of its fields: `Int32`, or `Int64` under `toInt32`.
 struct DifferenceKey<'a> {
     /// The parameter `of` reads.
     param: usize,
     of: &'a TypedExpr,
+    ty: Type,
     descending: bool,
 }
 
-fn difference_key<'a>(params: &[TypedParam], body: &'a TypedExpr) -> Option<DifferenceKey<'a>> {
+/// `x` where `body` is `std/number`'s `toInt32(x)` of an `Int32`, which it leaves alone, or of an
+/// `Int64`, of which it keeps the low 32 bits: the sign of a difference that an `Int32` holds.
+fn narrowed_by_to_int32<'a>(body: &'a TypedExpr, ctx: &LowerCtx) -> Option<&'a TypedExpr> {
+    let TypedExpr::Call { func, args, partial: false, .. } = body else { return None };
+    let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return None };
+    let (symbol, params) = ctx.import_fn_slots.get(slot)?;
+    if symbol.split('$').next() != Some("std_number_toInt32") || ctx.replaced_syms.contains(symbol) {
+        return None;
+    }
+    let [arg] = args.as_slice() else { return None };
+    let arg = match arg {
+        TypedExpr::Coerce { expr, .. } if expr.ty() == Type::Int32 => expr.as_ref(),
+        other => other,
+    };
+    (arg.ty() == Type::Int32 || (arg.ty() == Type::Int64 && params.as_slice() == [Type::Int64])).then_some(arg)
+}
+
+fn difference_key<'a>(params: &[TypedParam], body: &'a TypedExpr, ctx: &LowerCtx) -> Option<DifferenceKey<'a>> {
     let body = match body {
         TypedExpr::Block { stmts, expr, .. } if stmts.is_empty() => expr.as_ref(),
         other => other,
     };
-    let TypedExpr::BinaryOp { left, op: lin_parse::ast::BinOp::Sub, right, result_type: Type::Int32, .. } = body else { return None };
+    let body = narrowed_by_to_int32(body, ctx).unwrap_or(body);
+    let TypedExpr::BinaryOp { left, op: lin_parse::ast::BinOp::Sub, right, result_type: ty, .. } = body else { return None };
+    if !matches!(ty, Type::Int32 | Type::Int64) {
+        return None;
+    }
     let [first, second] = params else { return None };
     // What `e` reads of the parameter in `slot`: the element itself (`None`) or a named field.
     let read = |e: &TypedExpr, slot: usize| -> Option<Option<String>> {
         let is_param = |e: &TypedExpr| matches!(e, TypedExpr::LocalGet { slot: s, .. } if *s == slot);
         match e {
-            _ if e.ty() != Type::Int32 => None,
+            _ if e.ty() != *ty => None,
             TypedExpr::LocalGet { .. } => is_param(e).then_some(None),
             TypedExpr::Index { object, key, .. } if is_param(object) => match key.as_ref() {
                 TypedExpr::StringLit(name, ..) => Some(Some(name.clone())),
@@ -5043,9 +5093,9 @@ fn difference_key<'a>(params: &[TypedParam], body: &'a TypedExpr) -> Option<Diff
     };
     let same = |a: Option<Option<String>>, b: Option<Option<String>>| a.is_some() && a == b;
     if same(read(left, first.slot), read(right, second.slot)) {
-        Some(DifferenceKey { param: 0, of: left, descending: false })
+        Some(DifferenceKey { param: 0, of: left, ty: ty.clone(), descending: false })
     } else if same(read(left, second.slot), read(right, first.slot)) {
-        Some(DifferenceKey { param: 0, of: right, descending: true })
+        Some(DifferenceKey { param: 0, of: right, ty: ty.clone(), descending: true })
     } else {
         None
     }

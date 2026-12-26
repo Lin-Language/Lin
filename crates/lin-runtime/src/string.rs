@@ -2082,6 +2082,19 @@ unsafe fn ascii_mapped(st: &str, map: impl Fn(&u8) -> u8) -> *mut LinString {
     out
 }
 
+/// Whether any byte passes `test`, looked for a block at a time: with no exit inside a block, each
+/// one is tested as vectors.
+#[inline]
+fn any_byte(bytes: &[u8], test: impl Fn(&u8) -> bool) -> bool {
+    let mut blocks = bytes.chunks_exact(32);
+    for block in &mut blocks {
+        if block.iter().fold(false, |found, b| found | test(b)) {
+            return true;
+        }
+    }
+    blocks.remainder().iter().any(test)
+}
+
 /// `made` from `s` as an owned string: `s` itself when the two are equal.
 #[inline]
 unsafe fn owned_change(s: *const LinString, made: &str) -> *mut LinString {
@@ -2283,7 +2296,7 @@ pub unsafe extern "C-unwind" fn lin_string_to_upper(s: *const LinString) -> *mut
     if !st.is_ascii() {
         return owned_change(s, &st.to_uppercase());
     }
-    if !st.bytes().any(|b| b.is_ascii_lowercase()) {
+    if !any_byte(st.as_bytes(), u8::is_ascii_lowercase) {
         return share_string(s);
     }
     ascii_mapped(st, u8::to_ascii_uppercase)
@@ -2295,7 +2308,7 @@ pub unsafe extern "C-unwind" fn lin_string_to_lower(s: *const LinString) -> *mut
     if !st.is_ascii() {
         return owned_change(s, &st.to_lowercase());
     }
-    if !st.bytes().any(|b| b.is_ascii_uppercase()) {
+    if !any_byte(st.as_bytes(), u8::is_ascii_uppercase) {
         return share_string(s);
     }
     ascii_mapped(st, u8::to_ascii_lowercase)
@@ -5103,5 +5116,47 @@ mod length_limit_tests {
         assert_eq!(string_len(u32::MAX as usize), Some(u32::MAX));
         assert_eq!(string_len(u32::MAX as usize + 1), None);
         assert_eq!(string_len((4 << 30) + 10), None);
+    }
+}
+
+#[cfg(test)]
+mod case_tests {
+    use super::*;
+
+    #[test]
+    fn a_byte_is_found_wherever_it_lies_in_its_block() {
+        for len in 0..100 {
+            let mut bytes = vec![b'a'; len];
+            assert!(!any_byte(&bytes, u8::is_ascii_uppercase), "{len}");
+            for at in 0..len {
+                bytes[at] = b'A';
+                assert!(any_byte(&bytes, u8::is_ascii_uppercase), "{len} {at}");
+                bytes[at] = b'a';
+            }
+        }
+    }
+
+    #[test]
+    fn case_changes_agree_with_str_around_block_edges() {
+        let pieces = ["a", "Z", "@", "[", "`", "{", "7", "é", "É", "ß", "ẞ", "İ", "ı", "Σ", "e\u{301}", "E\u{301}", "\u{301}"];
+        for filler in ["a", "A", "-"] {
+            for len in [0, 1, 4, 14, 15, 16, 30, 31, 32, 33, 63, 64, 65, 200] {
+                for piece in pieces {
+                    for at in [0, 1, 15, 16, 31, 32, 63, len / 2, len] {
+                        let at = at.min(len);
+                        let text = format!("{}{piece}{}", filler.repeat(at), filler.repeat(len - at));
+                        unsafe {
+                            let s = lin_string_from_bytes(text.as_ptr(), text.len());
+                            for (got, want) in [(lin_string_to_lower(s), text.to_lowercase()), (lin_string_to_upper(s), text.to_uppercase())] {
+                                assert_eq!((*got).as_str(), want, "{text:?}");
+                                assert_eq!(got == s, want == text, "{text:?}");
+                                lin_string_release(got);
+                            }
+                            lin_string_release(s);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

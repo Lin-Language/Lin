@@ -1387,7 +1387,11 @@ impl<'ctx> Codegen<'ctx> {
         if val.is_int_value() && to_ty.is_float() {
             let iv = val.into_int_value();
             let ft = if matches!(to_ty, Type::Float32) { self.context.f32_type().into() } else { self.context.f64_type() };
-            return self.builder.signed_int_to_float(iv, ft, "ir_i2f").into();
+            return if from_ty.is_unsigned() {
+                self.builder.unsigned_int_to_float(iv, ft, "ir_u2f").into()
+            } else {
+                self.builder.signed_int_to_float(iv, ft, "ir_i2f").into()
+            };
         }
         if val.is_float_value() && to_ty.is_integer() {
             let fv = val.into_float_value();

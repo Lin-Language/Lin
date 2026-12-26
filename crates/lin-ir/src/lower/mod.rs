@@ -26,6 +26,7 @@ mod combinator;
 mod packed_source;
 mod string_reads;
 mod splice;
+mod extreme;
 mod conv;
 mod swap;
 pub use conv::{aliases_source, plan_aliases_source, named_record_projection_is_fresh, nullable_record_projection_is_fresh, nullable_record_target_is_identity, repr_box_is_fresh, repr_projection_is_fresh, map_narrowing_is_bare_unbox, coerce_report, contains_sealed, convert, repr_conversions, ReprConv, plan, ConvKind, ConvPlan, Ownership};
@@ -1227,7 +1228,7 @@ pub(crate) struct LowerCtx {
     /// so importers read it owned through that wrapper.
     replaced_syms: std::collections::HashSet<String>,
     /// Comparators bound to a `val` that sort in natural order, by slot: descending or not.
-    pub(crate) natural_orders: HashMap<usize, bool>,
+    pub(crate) natural_orders: HashMap<usize, natural_order::NaturalOrder>,
     pub(crate) sort_keys: HashMap<usize, Vec<sort_keys::SortKey>>,
     /// Imported-module `val` slots whose value is a scalar or string LITERAL. They have no global and
     /// no guard: the `__valref`/`__val` wrappers just return the literal, so LLVM inlines and folds

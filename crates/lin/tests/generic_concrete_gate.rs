@@ -700,6 +700,9 @@ const TIGHTENINGS: &[(&str, &str)] = &[
 const FIXED_ROWS: &[(&str, &str)] = &[
     // An unsigned integer meeting a float literal converted as signed in master's codegen, so
     // `255 + 0.5` at `UInt8` printed `-0.5`; it now converts unsigned, as the concrete program does.
+    // Likewise one returned where the other branch is a float.
+    ("float_branch", "UInt8"),
+    ("float_branch", "UInt32"),
     ("float_op", "UInt8"),
     ("float_op", "UInt32"),
     ("float_op_mul", "UInt8"),

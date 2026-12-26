@@ -9,6 +9,11 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
     // alias can exist), so dynamic non-number stores work.
     // CL.4: a local `AnyVal`-returning function literal has its returned literal retagged BEFORE it
     // is recorded in `local_fn_exprs`, so the inlined copy builds the same tagged array.
+    if let TypedStmt::Expr(e) = stmt {
+        if let Some(statement) = super::swap::discarded(e, ctx) {
+            return lower_stmt_inner(&TypedStmt::Expr(statement), builder, ctx);
+        }
+    }
     if let TypedStmt::Val { value: TypedExpr::Function { body, ret_type, .. }, .. } = stmt {
         if ret_type.is_any_val() || matches!(ret_type, Type::Array(i) if i.is_any_val()) {
             if let Some(nb) = super::coerce::retag_for_slot(body, ret_type) {

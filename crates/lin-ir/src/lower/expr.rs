@@ -1857,6 +1857,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::Coerce { expr, from, to, .. } => {
+            if let Some(statement) = super::swap::discarded(expr, ctx).filter(|_| *to == Type::Null) {
+                return lower_expr(&statement, builder, ctx);
+            }
             super::call::note_widened_params(expr, from, to, builder, ctx);
             // CONSTRUCTION fast path (sealed-records Stage 1): a Coerce of an object LITERAL into a
             // sealed scalar record `{ … }: T` constructs the packed struct DIRECTLY (each scalar
@@ -1933,6 +1936,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
         }
 
         TypedExpr::If { cond, then_br, else_br, result_type, .. } => {
+            if let Some(chain) = super::extreme::chained(expr, ctx) {
+                return lower_expr(&chain, builder, ctx);
+            }
             lower_if(cond, then_br, else_br, result_type, builder, ctx)
         }
 

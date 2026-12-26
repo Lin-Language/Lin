@@ -858,7 +858,8 @@ pub(crate) unsafe fn pack_named_field(dst: *mut u8, nkind: u32, nested: *const u
                 TAG_FLOAT64 => f64::from_bits(payload),
                 TAG_FLOAT32 => f32::from_bits(payload as u32) as f64,
                 TAG_INT32 => payload as i32 as f64,
-                TAG_INT64 | TAG_UINT64 => payload as i64 as f64,
+                TAG_INT64 => payload as i64 as f64,
+                TAG_UINT64 => payload as f64,
                 _ => 0.0,
             };
             *(dst as *mut f64) = v;
@@ -869,7 +870,8 @@ pub(crate) unsafe fn pack_named_field(dst: *mut u8, nkind: u32, nested: *const u
                 TAG_FLOAT64 => f64::from_bits(payload) as f32,
                 TAG_FLOAT32 => f32::from_bits(payload as u32),
                 TAG_INT32 => payload as i32 as f32,
-                TAG_INT64 | TAG_UINT64 => payload as i64 as f32,
+                TAG_INT64 => payload as i64 as f32,
+                TAG_UINT64 => payload as f32,
                 _ => 0.0,
             };
             *(dst as *mut f32) = v;
@@ -1941,13 +1943,14 @@ unsafe fn find_indexed_field(named_desc: *const u8, index: *const u8, key: &[u8]
 /// A scalar field's value, as its slot holds it.
 enum Scalar {
     Int(i64),
+    UInt64(u64),
     Float(f64),
 }
 
 /// The scalar field `key` of the TAG_RECORD struct `sealed`, or `None` when it is missing or holds
 /// no scalar.
 unsafe fn record_scalar(sealed: *const u8, key: *const crate::string::LinString) -> Option<Scalar> {
-    use crate::tagged::{TaggedVal, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32, TAG_NULL};
+    use crate::tagged::{TaggedVal, TAG_BOOL, TAG_FLOAT32, TAG_FLOAT64, TAG_INT32, TAG_NULL, TAG_UINT64};
     if sealed.is_null() || key.is_null() {
         return None;
     }
@@ -1966,13 +1969,14 @@ unsafe fn record_scalar(sealed: *const u8, key: *const crate::string::LinString)
             TAG_BOOL => Scalar::Int((tv.payload != 0) as i64),
             TAG_FLOAT64 => Scalar::Float(f64::from_bits(tv.payload)),
             TAG_FLOAT32 => Scalar::Float(f32::from_bits(tv.payload as u32) as f64),
+            TAG_UINT64 => Scalar::UInt64(tv.payload),
             _ => Scalar::Int(tv.payload as i64),
         });
     }
     Some(match NKind::from_u32(nkind)? {
         NKind::Int32 => Scalar::Int(*(slot as *const i32) as i64),
         NKind::Int64 => Scalar::Int(*(slot as *const i64)),
-        NKind::UInt64 => Scalar::Int(*(slot as *const u64) as i64),
+        NKind::UInt64 => Scalar::UInt64(*(slot as *const u64)),
         NKind::UInt32 => Scalar::Int(*(slot as *const u32) as i64),
         NKind::UInt16 => Scalar::Int(*(slot as *const u16) as i64),
         NKind::UInt8 => Scalar::Int(*(slot as *const u8) as i64),
@@ -1994,6 +1998,7 @@ pub unsafe extern "C" fn lin_record_read_i64(
 ) -> i64 {
     match record_scalar(sealed, key) {
         Some(Scalar::Int(n)) => n,
+        Some(Scalar::UInt64(n)) => n as i64,
         Some(Scalar::Float(f)) if f < 0.0 => f as i64,
         Some(Scalar::Float(f)) => f as u64 as i64,
         None => 0,
@@ -2009,6 +2014,7 @@ pub unsafe extern "C" fn lin_record_read_f64(
 ) -> f64 {
     match record_scalar(sealed, key) {
         Some(Scalar::Int(n)) => n as f64,
+        Some(Scalar::UInt64(n)) => n as f64,
         Some(Scalar::Float(f)) => f,
         None => 0.0,
     }

@@ -15629,6 +15629,128 @@ print(["b", "a"].sort((a, b) => if a < b then -1 else if a > b then 1 else if a 
     assert!(!other.contains("lin_sort_natural_ints"));
 }
 
+// Float lists sorted by a natural-order comparator, and number lists sorted by `sortBy(v => v)`, against
+// a comparator the compiler cannot recognise, which the merge calls. Lists of -0.0, 0.0, NaN, the
+// infinities, repeats, runs in either direction and nearly sorted input. `x.show` tells -0.0 from 0.0.
+const FLOAT_SORT: &str = r#"import { print } from "std/io"
+import { sort, sortBy, push, reverse } from "std/array"
+import { map, for, range } from "std/iter"
+import { toString, join } from "std/string"
+import { toFloat32 } from "std/number"
+
+var seed: Int32 = 7
+val next = (bound: Int32): Int32 =>
+  seed = (seed * 75 + 74) % 65537
+  return seed % bound
+
+val zero = 0.0
+val specials = [0.0, -1.0 * zero, 1.0, -1.0, 1.0 / zero, -1.0 / zero, 2.5, zero / zero]
+val value = (kinds: Int32): Float64 =>
+  val pick = next(kinds)
+  if pick < 7 then return specials[pick]
+  if pick == 7 then return specials[7]
+  return toFloat64(next(2000) - 1000) / 8.0
+
+val toFloat64 = (n: Int32): Float64 => n * 1.0
+val same = (a: Int32): Int32 => a
+val show = (x: Float64): String => if x == 0.0 then toString(1.0 / x) else toString(x)
+val text = (xs: Float64[]): String => xs.map(show).join(",")
+
+var failures = 0
+var checks = 0
+val expect = (name: String, got: String, want: String): Null =>
+  checks = checks + 1
+  if got != want then
+    failures = failures + 1
+    print("${name}: ${got} != ${want}")
+
+val check = (xs: Float64[]): Null =>
+  val before = text(xs)
+  val up = xs.sort((a, b) => same(if a < b then -1 else if a > b then 1 else 0))
+  val down = xs.sort((a, b) => same(if a < b then 1 else if a > b then -1 else 0))
+  expect("up", text(xs.sort((a, b) => if a < b then -1 else if a > b then 1 else 0)), text(up))
+  expect("down", text(xs.sort((a, b) => if b < a then -1 else if b > a then 1 else 0)), text(down))
+  // NaN orders after every number for a key, and -0.0 with 0.0 in input order.
+  val byKey = xs.sort((a, b) =>
+    same(if a != a then (if b != b then 0 else 1) else if b != b then -1 else if a < b then -1 else if a > b then 1 else 0)
+  )
+  expect("sortBy", text(xs.sortBy(v => v)), text(byKey))
+  val narrow: Float32[] = xs.map(x => toFloat32(x))
+  val wide = (ys: Float32[]): String => ys.map(y => show(y * 1.0)).join(",")
+  val narrowUp = narrow.sort((a, b) => same(if a < b then -1 else if a > b then 1 else 0))
+  expect("up32", wide(narrow.sort((a, b) => if a < b then -1 else if a > b then 1 else 0)), wide(narrowUp))
+  val narrowKey = narrow.sort((a, b) =>
+    same(if a != a then (if b != b then 0 else 1) else if b != b then -1 else if a < b then -1 else if a > b then 1 else 0)
+  )
+  expect("sortBy32", wide(narrow.sortBy(v => v)), wide(narrowKey))
+  expect("unchanged", text(xs), before)
+
+range(0, 101).for(n =>
+  // Without NaN (7 kinds and numbers), with it, and with few distinct values.
+  [3, 7, 9, 40].for(kinds =>
+    val xs: Float64[] = []
+    range(0, n).for(_ =>
+      val v = value(kinds)
+      push(xs, if kinds == 40 && v != v then 3.0 else v)
+    )
+    check(xs)
+    if n % 10 == 3 then
+      val up = xs.sortBy(v => v)
+      check(up)
+      check(reverse(up))
+      if n > 4 then
+        up[1] = up[n - 2]
+        check(up)
+  )
+)
+range(0, 4).for(round =>
+  val xs: Float64[] = []
+  range(0, 3000).for(_ => push(xs, value(if round % 2 == 0 then 7 else 30)))
+  check(xs)
+)
+
+val small: Int8[] = [5, -128, 127, 0, 5, -1]
+val bytes: UInt8[] = [200, 0, 255, 200, 1]
+val short: Int16[] = [300, -32768, 32767, 300]
+val ushort: UInt16[] = [65535, 0, 7, 65535]
+val word: UInt32[] = [4294967295, 0, 2147483648, 4294967295]
+val long: Int64[] = [9223372036854775807, -9223372036854775808, 0, 5, 5]
+print(small.sortBy(v => v).map(toString).join(","))
+print(bytes.sortBy(v => v).map(toString).join(","))
+print(short.sortBy(v => v).map(toString).join(","))
+print(ushort.sortBy(v => v).map(toString).join(","))
+print(word.sortBy(v => v).map(toString).join(","))
+print(long.sortBy(v => v).map((v: Int64): String => v.toString()).join(","))
+val wide: UInt64[] = [18000000000000000000u64, 1u64, 9223372036854775808u64, 1u64]
+print(wide.sortBy(v => v).map(toString).join(","))
+// Keys that are not numbers, in lists of one kind and of several.
+print([true, false, true].sortBy(v => v).map(toString).join(","))
+val mixed: AnyVal[] = ["a", 2, null, 1.5, true, -3, false]
+print(mixed.sortBy(v => v).map(toString).join(","))
+print("${toString(failures)} failures in ${toString(checks)}")
+"#;
+
+#[test]
+fn test_float_sorts_match_the_merge() {
+    let out = run(FLOAT_SORT);
+    assert_eq!(
+        out,
+        [
+            "-128,-1,0,5,5,127",
+            "0,1,200,200,255",
+            "-32768,300,300,32767",
+            "0,7,65535,65535",
+            "0,2147483648,4294967295,4294967295",
+            "-9223372036854775808,0,5,5,9223372036854775807",
+            "1,1,9223372036854775808,18000000000000000000",
+            "false,true,true",
+            "null,false,true,-3,1.5,2,a",
+            "0 failures in 3144",
+        ]
+    );
+    assert!(build_ir(FLOAT_SORT).contains("lin_sort_natural_floats"));
+}
+
 /// Reads of a list field held in a `val` while fields of its record are written under one name or another.
 const HELD_LIST_FIELD: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
@@ -16132,4 +16254,205 @@ val showAt = (xs: String[], rs: R[], opts: (String | Null)[], i: Int32) =>
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let out = String::from_utf8_lossy(&out.stdout);
     assert_eq!(lines(out.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()), expected);
+}
+
+/// A `var` temporary, a divided index and a swap that ends an `if` still exchange the slots; a list of
+/// numbers is read and written where it is.
+#[test]
+fn test_swaps_that_end_a_block_exchange_slots_and_number_lists_do_not() {
+    let src = r#"import { print } from "std/io"
+import { push, length } from "std/array"
+import { range, for, while } from "std/iter"
+
+type R = { "id": Int32, "name": String }
+
+val withVar = (xs: R[], i: Int32, j: Int32): Null =>
+  var t = xs[i]
+  xs[i] = xs[j]
+  xs[j] = t
+
+val divided = (xs: String[], n: Int32): Null =>
+  val t = xs[n / 2]
+  xs[n / 2] = xs[n % 3]
+  xs[n % 3] = t
+
+val ifEnds = (xs: String[], i: Int32, c: Boolean): Null =>
+  if c then
+    val t = xs[i]
+    xs[i] = xs[0]
+    xs[0] = t
+
+val elseToo = (xs: R[], i: Int32, c: Boolean): Null =>
+  if c then
+    val t = xs[i]
+    xs[i] = xs[0]
+    xs[0] = t
+  else
+    print("no")
+
+val valueUsed = (xs: R[], i: Int32, c: Boolean): R | Null =>
+  return if c then
+    val t = xs[i]
+    xs[i] = xs[0]
+    xs[0] = t
+  else
+    null
+
+val records = (): R[] =>
+  val xs: R[] = []
+  range(0, 5).for(i => xs.push({ "id": i, "name": "n${i}" }))
+  return xs
+
+val ids = (xs: R[]): String =>
+  var s = ""
+  range(0, xs.length()).for(i =>
+    s = "${s}${xs[i]["id"]}"
+  )
+  return s
+
+val numbers = (xs: Int32[]): Null =>
+  range(0, xs.length()).for(_ =>
+    range(0, xs.length() - 1).for(i =>
+      if xs[i] > xs[i + 1] then
+        val t = xs[i]
+        xs[i] = xs[i + 1]
+        xs[i + 1] = t
+    )
+  )
+
+val pair: [String, String] = ["a", "b"]
+val asList: String[] = pair
+
+var total = 0
+range(0, 500).for(_ =>
+  val rs = records()
+  val ws = ["a", "b", "c", "d"]
+  withVar(rs, 0, 4)
+  divided(ws, 5)
+  ifEnds(ws, 3, true)
+  ifEnds(ws, 9, false)
+  elseToo(rs, 1, true)
+  val got = valueUsed(rs, 2, true)
+  if total == 0 then print("${ids(rs)} ${ws} ${got}")
+  total = total + rs.length())
+
+ifEnds(asList, 1, true)
+val ns = [3, 1, 2]
+numbers(ns)
+print("${total} ${asList} ${ns}")
+"#;
+    let out = run(src);
+    assert_eq!(out.len(), 2, "{out:?}");
+    assert_eq!(out[1], r#"2500 ["b", "a"] [1, 2, 3]"#);
+    if let Some(sanitized) = run_asan_case(src, true, true) {
+        assert_eq!(sanitized, out);
+    }
+    let ir = build_ir(src);
+    let body = |name: &str| {
+        ir.split("\ndefine ")
+            .find(|f| f.lines().next().is_some_and(|l| l.contains(&format!("@{name}("))))
+            .unwrap_or_else(|| panic!("no {name}"))
+            .split("\n}")
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    for name in ["withVar", "divided", "ifEnds", "elseToo"] {
+        assert!(body(name).contains("swap_slot"), "{name} copies its elements:\n{}", body(name));
+    }
+    assert!(!body("numbers").contains("lin_list_swap"), "a number swap takes the call:\n{}", body("numbers"));
+}
+
+/// A comparator of `(a - b).toInt32()` sorts by the key, and calls the comparator where two keys are
+/// further apart than an `Int32` holds, giving what it gives written any other way.
+#[test]
+fn test_narrowed_difference_comparators_sort_as_written() {
+    let src = r#"import { print } from "std/io"
+import { push, sort, length } from "std/array"
+import { range, for, map, every } from "std/iter"
+import { toInt32 } from "std/number"
+
+type R = { "k": Int64, "n": Int32, "id": Int32 }
+
+val make = (keys: Int64[]): R[] =>
+  return range(0, keys.length()).map(i => { "k": keys[i], "n": (keys[i] % 1000i64).toInt32(), "id": i })
+
+val order = (xs: R[]): String =>
+  var s = ""
+  range(0, xs.length()).for(i =>
+    s = "${s} ${xs[i]["id"]}"
+  )
+  return s
+
+val check = (keys: Int64[]): Null =>
+  val xs = make(keys)
+  val up = xs.sort((a, b) => (a["k"] - b["k"]).toInt32())
+  val upModel = xs.sort((a, b) =>
+    val d = (a["k"] - b["k"]).toInt32()
+    return d)
+  val down = xs.sort((a, b) => (b["k"] - a["k"]).toInt32())
+  val downModel = xs.sort((a, b) =>
+    val d = (b["k"] - a["k"]).toInt32()
+    return d)
+  val small = xs.sort((a, b) => (a["n"] - b["n"]).toInt32())
+  val smallModel = xs.sort((a, b) =>
+    val d = a["n"] - b["n"]
+    return d)
+  val flat = keys.sort((a, b) => (a - b).toInt32())
+  val flatModel = keys.sort((a, b) =>
+    val d = (a - b).toInt32()
+    return d)
+  print("${order(up) == order(upModel)} ${order(down) == order(downModel)} ${order(small) == order(smallModel)} ${"${flat}" == "${flatModel}"}")
+  if keys.length() < 8 then print("${order(up)} |${order(down)} | ${flat}")
+
+check([])
+check([5i64])
+check([3i64, 1i64, 3i64, 2i64])
+check([2147483647i64, 0i64, 5i64])
+check([2147483648i64, 0i64, 5i64])
+check([4294967296i64, 1i64, 0i64])
+check([9223372036854775807i64, -9223372036854775807i64, 0i64])
+check(range(0, 3000).map(i => ((i * 7919) % 1009).toInt32() * 1000i64 - 400000i64))
+check(range(0, 3000).map(i => ((i * 7919) % 1009) * 10000000i64))
+"#;
+    let out = run(src);
+    assert!(out.iter().filter(|l| l.starts_with("t") || l.starts_with("f")).all(|l| l == "true true true true"), "{out:?}");
+    assert!(out.contains(&" 1 3 0 2 | 0 2 3 1 | [1, 2, 3, 3]".to_string()), "{out:?}");
+    if let Some(sanitized) = run_asan_case(src, true, true) {
+        assert_eq!(sanitized, out);
+    }
+    let ir = build_ir(src);
+    assert!(ir.contains("@lin_order_by_difference(") && ir.contains("@lin_sort_by_difference("), "the key is not read out");
+}
+
+#[test]
+fn test_sorting_fewer_than_two_strings_or_records() {
+    let src = r#"import { print } from "std/io"
+import { sort, push } from "std/array"
+import { range, for, map } from "std/iter"
+import { charCode } from "std/string"
+
+type R = { "id": Int32, "name": String }
+
+var total = 0
+range(0, 300).for(n =>
+  val words = range(0, n % 3).map(i => "w${2 - i}")
+  val rs: R[] = range(0, n % 3).map(i => { "id": 2 - i, "name": "n${i}" })
+  val a = words.sort((x, y) => x.charCode(1) - y.charCode(1))
+  val b = rs.sort((x, y) => x["name"].charCode(1) - y["name"].charCode(1))
+  words.push("later")
+  if n < 3 then print("${a} ${b}")
+  total = total + 1)
+print("${total}")
+"#;
+    let expected = [
+        r#"[] []"#,
+        r#"["w2"] [{"id": 2, "name": "n0"}]"#,
+        r#"["w1", "w2"] [{"id": 2, "name": "n0"}, {"id": 1, "name": "n1"}]"#,
+        "300",
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(sanitized) = run_asan_case(src, true, true) {
+        assert_eq!(sanitized, expected);
+    }
 }

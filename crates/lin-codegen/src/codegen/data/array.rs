@@ -1,7 +1,7 @@
 use inkwell::values::BasicValue;
 use super::super::builder_ext::BuilderExt;
 use inkwell::types::BasicType;
-use inkwell::values::BasicValueEnum;
+use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum};
 use inkwell::IntPredicate;
 use lin_check::types::Type;
 use lin_common::tags::TAG_FLOAT64;
@@ -1065,6 +1065,81 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.unconditional_branch(cont_b);
 
         self.builder.position_at_end(cont_b);
+    }
+
+    /// `lin_list_swap` inline for a list of record pointers or of tagged slots that is not a
+    /// read-only copy; every other list takes the call. The indices are already checked.
+    pub(crate) fn emit_list_swap(&mut self, args: &[BasicMetadataValueEnum<'ctx>]) {
+        let (i8_ty, i64_ty) = (self.context.i8_type(), self.context.i64_type());
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let arr = args[0].into_pointer_value();
+        let field = |cg: &Self, at: u64, name: &str| unsafe {
+            cg.builder.gep(i8_ty, arr, &[i64_ty.const_int(at, false)], name)
+        };
+        let parent = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let writable = self.context.append_basic_block(parent, "swap_writable");
+        let other = self.context.append_basic_block(parent, "swap_other");
+        let pointers = self.context.append_basic_block(parent, "swap_pointers");
+        let slots = self.context.append_basic_block(parent, "swap_slots");
+        let call = self.context.append_basic_block(parent, "swap_call");
+        let done = self.context.append_basic_block(parent, "swap_done");
+
+        let flags = field(self, 7, "swap_flags_p");
+        let flags = self.builder.load(i8_ty, flags, "swap_flags");
+        self.tbaa_tag_hdr(flags);
+        // A tuple's list takes element writes.
+        let refused = self.builder.and(flags.into_int_value(), i8_ty.const_int(u64::from(!4u8), false), "swap_refused");
+        let open = self.builder.int_compare(IntPredicate::EQ, refused, i8_ty.const_zero(), "swap_open");
+        self.builder.conditional_branch(open, writable, call);
+
+        self.builder.position_at_end(writable);
+        let tag_p = field(self, 4, "swap_tag_p");
+        let tag = self.builder.load(i8_ty, tag_p, "swap_tag").into_int_value();
+        let is_pointers = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(0xFD, false), "swap_is_pointers");
+        self.builder.conditional_branch(is_pointers, pointers, other);
+
+        self.builder.position_at_end(other);
+        let is_tagged = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(0xFF, false), "swap_is_tagged");
+        self.builder.conditional_branch(is_tagged, slots, call);
+
+        for (block, words) in [(pointers, 1u64), (slots, 2)] {
+            self.builder.position_at_end(block);
+            let data_p = field(self, 24, "swap_data_p");
+            let data = self.builder.load(ptr_ty, data_p, "swap_data");
+            self.tbaa_tag_hdr(data);
+            let data = data.into_pointer_value();
+            let slot = |cg: &Self, index: BasicMetadataValueEnum<'ctx>, word: u64| {
+                let at = cg.builder.int_mul(index.into_int_value(), i64_ty.const_int(words, false), "swap_at");
+                let at = cg.builder.int_add(at, i64_ty.const_int(word, false), "swap_word");
+                unsafe { cg.builder.gep(i64_ty, data, &[at], "swap_slot") }
+            };
+            // Unordered atomics are plain moves that LLVM does not merge: neighbouring slots swapped as
+            // one 16-byte pair stall on the pair the previous swap of a sort stored.
+            let unordered = |value: Option<inkwell::values::InstructionValue<'ctx>>| {
+                let access = value.expect("a load or a store");
+                access.set_atomic_ordering(inkwell::AtomicOrdering::Unordered).expect("a load or a store");
+                access.set_alignment(8).expect("a load or a store");
+            };
+            for word in 0..words {
+                let (a, b) = (slot(self, args[1], word), slot(self, args[2], word));
+                let x = self.builder.load(i64_ty, a, "swap_x");
+                let y = self.builder.load(i64_ty, b, "swap_y");
+                unordered(x.as_instruction_value());
+                unordered(y.as_instruction_value());
+                for (at, value) in [(a, y), (b, x)] {
+                    self.builder.store(at, value);
+                    unordered(self.builder.get_insert_block().and_then(|block| block.get_last_instruction()));
+                }
+            }
+            self.builder.unconditional_branch(done);
+        }
+
+        self.builder.position_at_end(call);
+        let signature = self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), i64_ty.into()], false);
+        let runtime = self.get_or_declare_fn("lin_list_swap", signature);
+        self.builder.call(runtime, args, "");
+        self.builder.unconditional_branch(done);
+        self.builder.position_at_end(done);
     }
 
     /// Fault where the flat list about to be written is a read-only copy (`view.rs`). Nothing is

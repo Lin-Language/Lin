@@ -34,6 +34,8 @@ pub(crate) struct RetFrame {
     /// annotated binding).
     pub in_context: bool,
     pub literals: Option<super::literal_tails::LiteralTails>,
+    /// The result type a lambda's caller fixes, for [`Checker::widen_literal_result`].
+    pub result_numbers: Option<Type>,
 }
 
 impl Checker {
@@ -117,7 +119,7 @@ impl Checker {
     }
 
     pub(crate) fn push_ret_frame(&mut self, declared: Option<Type>, hint: Option<Type>, block_body: bool, end_span: Span, in_context: bool) {
-        self.ret_frames.push(RetFrame { declared, hint, returned: Vec::new(), block_body, end_span, in_context, literals: None });
+        self.ret_frames.push(RetFrame { declared, hint, returned: Vec::new(), block_body, end_span, in_context, literals: None, result_numbers: None });
     }
 
     pub(crate) fn pop_ret_frame(&mut self) -> Option<RetFrame> {
@@ -301,11 +303,15 @@ impl Checker {
         if let (Some(value), Some(declared)) = (value, self.ret_frames.last().and_then(|f| f.declared.clone())) {
             self.note_generic_tails(value, &declared);
         }
+        let typed = match self.ret_frames.last().and_then(|f| f.result_numbers.clone()) {
+            Some(expected) => self.widen_to_expected(typed, &expected),
+            None => typed,
+        };
         if tail {
             return Ok(typed);
         }
         let typed = match self.ret_frames.last().and_then(|f| f.declared.clone().or_else(|| f.hint.clone())) {
-            Some(d) if d.is_integer() => Self::widen_arith_to(typed, &d),
+            Some(d) => self.widen_to_expected(typed, &d),
             _ => typed,
         };
         let ty = typed.ty();
