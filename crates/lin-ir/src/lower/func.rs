@@ -588,14 +588,14 @@ pub(crate) fn lower_function_expr_with_id(
     // outer builder and DO need the view to materialize a captured element by value.
     let saved_packed_elem_slots = std::mem::take(&mut ctx.packed_elem_slots);
     begin_ret_exit(&mut inner_builder, ret_type.clone());
-    let body_value = if crate::repr::sum_type_eligible(&effective_ret_pre) {
-        match try_lower_sum_literal(body, &effective_ret_pre, &mut inner_builder, ctx) {
+    let body_value = if super::match_::sum_literal_target(&effective_ret_pre).is_some() {
+        match super::coerce::try_lower_node_literal(body, &effective_ret_pre, &mut inner_builder, ctx) {
             Some(t) => t,
             None => lower_expr(body, &mut inner_builder, ctx),
         }
     } else if crate::repr::sum_type_eligible(ret_type)
         && matches!(effective_ret_pre, Type::TypeVar(u32::MAX))
-        && matches!(body, TypedExpr::MakeObject { .. })
+        && matches!(body, TypedExpr::MakeObject { .. } | TypedExpr::Block { .. })
     {
         // A closure with the uniform boxed-return ABI (`effective_ret_pre` is `TypeVar(MAX)`) whose
         // DECLARED return is an unboxed sum: build the literal straight into a `SumNode` (moving a
@@ -1378,11 +1378,12 @@ pub(crate) fn lower_return(value: &TypedExpr, builder: &mut FuncBuilder, ctx: &m
     } else {
         None
     };
-    let raw = lower_expr(retagged.as_ref().unwrap_or(value), builder, ctx);
+    let value = retagged.as_ref().unwrap_or(value);
+    let (raw, value_ty) = super::coerce::lower_member(value, Some(&exit_ty), builder, ctx);
     if builder.is_current_block_terminated() {
         return raw;
     }
-    let value_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| value.ty());
+    let value_ty = builder.temp_types.get(&raw).cloned().unwrap_or(value_ty);
     let v = super::coerce::coerce_if_branch(raw, &value_ty, &exit_ty, builder);
     let pred = builder.current_block;
     let exit_block = match builder.ret_exits.last().and_then(|e| e.block) {

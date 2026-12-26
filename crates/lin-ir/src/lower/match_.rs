@@ -808,6 +808,30 @@ fn nr_target_is_inner(scrut_ty: &Type, target: &Type, named_defs: &[(String, Typ
     false
 }
 
+/// Whether a record field of type `ty` holds nothing but a value of `ty`, whoever wrote it: the
+/// record's layout gives it a slot of that kind. A literal, list or map field can hold what its
+/// type does not say (#1290, #1310), and the walk gives an unshaped container its shape.
+fn fixed_by_layout(ty: &Type) -> bool {
+    match ty {
+        Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8 | Type::UInt16 | Type::UInt32
+        | Type::UInt64 | Type::Float32 | Type::Float64 | Type::Bool | Type::Str | Type::Null => true,
+        Type::Union(members) => members.len() == 2 && members.contains(&Type::Null) && members.iter().all(fixed_by_layout),
+        Type::Object { fields, sealed: true, .. } => fields.values().all(fixed_by_layout),
+        _ => false,
+    }
+}
+
+/// Whether every value of the sealed record `scrut_ty` passes `is target`, or, with `presence_only`,
+/// `has target`. It holds only for a value held as that record.
+pub(crate) fn record_test_is_known(scrut_ty: &Type, target: &Type, named_defs: &[(String, Type)], presence_only: bool) -> bool {
+    let (Some(held), Some(wanted)) = (Type::sealed_fields(scrut_ty), resolve_object_fields(target, named_defs)) else {
+        return false;
+    };
+    wanted.iter().all(|(key, want)| {
+        held.get(key).is_some_and(|have| presence_only || have == want && fixed_by_layout(have))
+    })
+}
+
 /// The fields of the record `ty` always is when non-null, if a value of `ty` is a bare record pointer:
 /// a sealed record, `R | Null`, or the self-recursive `Named | Null`.
 fn raw_record_fields(ty: &Type) -> Option<indexmap::IndexMap<String, Type>> {
@@ -925,8 +949,12 @@ fn nr_arm_is_raw(pattern: &TypedMatchPattern, scrut_ty: &Type) -> bool {
         TypedMatchPattern::Is(TypedPattern::Binding(_, ty, _)) => ty == scrut_ty,
         TypedMatchPattern::Is(TypedPattern::TypeCheck(Type::Null, _) | TypedPattern::TypeCheckDeep(Type::Null, _, _)) => true,
         TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
-            nr_target_is_inner(scrut_ty, target, named_defs)
+            nr_target_is_inner(scrut_ty, target, named_defs) || record_test_is_known(scrut_ty, target, named_defs, false)
         }
+        TypedMatchPattern::Has(TypedPattern::TypeCheckDeep(target, named_defs, _)) => {
+            record_test_is_known(scrut_ty, target, named_defs, true)
+        }
+        TypedMatchPattern::Has(TypedPattern::TypeCheck(target, _)) => record_test_is_known(scrut_ty, target, &[], true),
         _ => false,
     }
 }
@@ -1401,6 +1429,21 @@ pub(crate) fn lower_match_pattern(
             let dst = builder.alloc_temp(Type::Bool);
             builder.emit(Instruction::IsType { dst, val: scrut, ty: target.clone() });
             PatternTest::Cond(dst)
+        }
+        TypedMatchPattern::Is(TypedPattern::TypeCheckDeep(target, named_defs, _))
+            if builder.temp_types.get(&scrut) == Some(scrut_ty) && record_test_is_known(scrut_ty, target, named_defs, false) =>
+        {
+            PatternTest::Always
+        }
+        TypedMatchPattern::Has(TypedPattern::TypeCheckDeep(target, named_defs, _))
+            if builder.temp_types.get(&scrut) == Some(scrut_ty) && record_test_is_known(scrut_ty, target, named_defs, true) =>
+        {
+            PatternTest::Always
+        }
+        TypedMatchPattern::Has(TypedPattern::TypeCheck(target, _))
+            if builder.temp_types.get(&scrut) == Some(scrut_ty) && record_test_is_known(scrut_ty, target, &[], true) =>
+        {
+            PatternTest::Always
         }
         // `is <Named>` where the name resolves to a non-empty object shape (a user object-type
         // alias like `Person`): a bare tag check (or the mere field-presence the earlier rule

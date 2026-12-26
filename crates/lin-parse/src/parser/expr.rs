@@ -740,10 +740,11 @@ impl Parser {
                 if matches!(got, TokenKind::Indent | TokenKind::Dedent | TokenKind::Newline) {
                     self.error_missing_expression();
                 } else {
-                    self.diagnostics.push(Diagnostic::error(
-                        span,
-                        format!("unexpected token {:?}", got),
-                    ));
+                    let message = match self.at_ignored_keyword() {
+                        Some(word) => format!("`{word}` is a keyword and cannot be used as a name"),
+                        None => format!("unexpected token {:?}", got),
+                    };
+                    self.diagnostics.push(Diagnostic::error(span, message));
                 }
                 self.advance();
                 Expr::NullLit(span)

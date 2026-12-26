@@ -143,14 +143,18 @@ impl Checker {
         }
         let saved = self.in_tail_position;
         self.in_tail_position = false;
+        self.statement_call = matches!(expr, Expr::Call { .. } | Expr::DotCall { .. });
         let typed = self.infer_expr(expr);
         self.in_tail_position = saved;
         let typed = typed?;
-        if self.ret_frames.last().is_some_and(|f| f.declared.is_none()) && Self::probably_forgotten_return(expr, &typed.ty(), self.ret_frames.last().is_some_and(|f| f.in_context)) {
-            self.diagnostics.push(
-                Diagnostic::warning(span, format!("this value of type `{}` is discarded: the function falls off its end and returns `Null`", typed.ty()))
-                    .with_help("a body of several statements returns only through `return`; add `return` in front of it if the value is the result"),
-            );
+        if let Some(frame) = self.ret_frames.last().filter(|f| f.declared.is_none()) {
+            let in_context = frame.in_context;
+            if Self::probably_forgotten_return(expr, &typed.ty(), in_context) {
+                self.diagnostics.push(Self::discarded_value_warning(span, &typed.ty()));
+            } else if in_context && Self::probably_forgotten_return(expr, &typed.ty(), false) {
+                // A callback's last call: whether its value was wanted is for the caller to say.
+                self.discarded_results.push((span, typed.ty()));
+            }
         }
         Ok(TypedExpr::Block {
             stmts: vec![TypedStmt::Expr(typed)],
@@ -158,6 +162,26 @@ impl Checker {
             ty: Type::Null,
             span,
         })
+    }
+
+    fn discarded_value_warning(span: Span, ty: &Type) -> Diagnostic {
+        Diagnostic::warning(span, format!("this value of type `{ty}` is discarded: the function falls off its end and returns `Null`"))
+            .with_help("a body of several statements returns only through `return`; add `return` in front of it if the value is the result")
+    }
+
+    /// Settle the callbacks' discarded final calls recorded since `from`, now that the call taking
+    /// them is typed. A list or map of nothing but `Null` that is put to use shows their values were
+    /// wanted.
+    pub(crate) fn settle_discarded_results(&mut self, from: usize, result: &Type, is_statement: bool) {
+        if self.discarded_results.len() <= from {
+            return;
+        }
+        let nulls = matches!(result, Type::Array(t) | Type::Map { value: t, .. } if **t == Type::Null);
+        for (span, ty) in self.discarded_results.split_off(from) {
+            if nulls && !is_statement && !self.diagnostics.iter().any(|d| d.span == span) {
+                self.diagnostics.push(Self::discarded_value_warning(span, &ty));
+            }
+        }
     }
 
     /// A discarded final expression that computes a value, or calls something and ignores its

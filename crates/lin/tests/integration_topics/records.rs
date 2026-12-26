@@ -18885,3 +18885,73 @@ match decoded
         [r#"all(["1"]) all"#, r#"any(["2"]) any"#, "not(3) other", "4 other", r#"any(["all([])"]) any"#]
     );
 }
+
+#[test]
+fn test_a_record_test_the_static_type_answers_gives_the_same_answer() {
+    let source = r##"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+type In = { "a": Float64, "s": String }
+type R = { "id": Int32, "n": In, "o": Int64 | Null, "m": In | Null }
+type Node = { "v": Int32, "next": Node | Null }
+type Wide = { "id": Int32, "n": In, "o": Int64 | Null, "m": In | Null, "extra": String }
+type S = { "id": Int32, "f": Float32 }
+type T = { "id": Int64 }
+val show = (r: R): Null =>
+  print("${r is R} ${r has R} ${r["n"] is In} ${r["m"] is In}")
+  match r
+    is R => print("R ${r["id"]}")
+    else => print("no")
+val w: Wide = { "id": 1, "n": { "a": 1.5, "s": "q" }, "o": 4i64, "m": null, "extra": "e" }
+show(w)
+show({ "id": 2, "n": { "a": 2.0, "s": "" }, "o": null, "m": { "a": 0.0, "s": "z" } })
+var v: R = w
+v = { "id": 3, "n": { "a": 2.0, "s": "" }, "o": null, "m": null }
+show(v)
+val node: Node = { "v": 1, "next": { "v": 2, "next": null } }
+print("${node is Node} ${node has Node}")
+val s: S = { "id": 1, "f": 2.0f32 }
+print("${s is S} ${s is T} ${s has T}")
+val a: AnyVal = { "id": 9, "n": { "a": 1.0, "s": "s" }, "o": null, "m": null }
+val alias: AnyVal = a
+if a is R then
+  print("${a is R} ${a has R}")
+  alias["id"] = "str"
+  print("${a is R} ${a has R}")
+"##;
+    assert_eq!(
+        run(source),
+        vec![
+            "true true true false",
+            "R 1",
+            "true true true true",
+            "R 2",
+            "true true true false",
+            "R 3",
+            "true true",
+            "true true true",
+            "true true",
+            "false true",
+        ]
+    );
+}
+
+#[test]
+fn test_a_record_test_the_static_type_answers_does_no_work() {
+    let ir = build_ir(
+        r##"
+import { print } from "std/io"
+type In = { "a": Float64 }
+type R = { "id": Int32, "name": String, "n": In, "o": Int64 | Null }
+val f = (r: R): Boolean =>
+  val by_match = match r
+    is R => true
+    else => false
+  return r is R && r has R && by_match
+val make = (id: Int32): R => { "id": id, "name": "x", "n": { "a": 1.0 }, "o": null }
+print("${f(make(1))}")
+"##,
+    );
+    for test in ["@lin_matches_schema(", "@lin_value_has_field("] {
+        assert!(!ir.lines().any(|l| l.contains("call") && l.contains(test)), "{test} is still called");
+    }
+}

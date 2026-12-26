@@ -2925,3 +2925,124 @@ h({ "a": 1, "b": 2 })
 "#);
     assert_eq!(out, ["1", "2", "other", "2", "1", "4", "[1, 2, 7]", "[1, 2, 7]", "2", r#"{"a": 1, "b": 2}"#]);
 }
+
+#[test]
+fn test_a_spread_of_a_variant_an_if_test_named_has_its_fields() {
+    let out = run(
+        r#"import { print } from "std/io"
+type C = { "state": "closed", "id": Int32, "why": String }
+type D = { "state": "held", "id": Int32 }
+type E = { "state": "gone", "n": Int64 }
+type A = C | D
+type B = A | E
+type Box = { "f": A, "g": Int32 }
+
+val c: C = { "state": "closed", "id": 1, "why": "w" }
+val d: D = { "state": "held", "id": 2 }
+val show = (a: A): Null => print("${a}")
+
+val inElse = (a: A): A =>
+  if !(a is C) then return a else return { ...a, "id": 3 }
+val early = (a: A): A =>
+  if a is D then return a
+  return { ...a, "id": 4 }
+val both = (a: A, on: Boolean): A => if on && a is C then { ...a, "id": 5 } else a
+val arg = (a: A): Null =>
+  if a is C then show({ ...a, "id": 6 })
+  if a is C then
+    a.show()
+    show({ ...a })
+val nested = (b: B): B =>
+  if b is C then return { ...b, "id": 7 }
+  if b is E then return { ...b, "n": 8i64 }
+  return b
+val inner = (a: A): Box =>
+  if a is C then return { "f": { ...a, "id": 8 }, "g": 1 }
+  return { "f": a, "g": 0 }
+val two = (a: A): C | Null =>
+  if a is C then
+    val x: C = { ...a }
+    val y: C = { ...{ ...a, "why": "nested" }, "id": 11 }
+    print("${x} ${y}")
+    return y
+  return null
+val list = (a: A): A[] =>
+  if a is C then return [{ ...a, "id": 12 }, { ...a }]
+  return []
+val loose = (a: A): Null =>
+  if a is C then
+    var b = { ...a, "id": 13 }
+    print("${b}")
+    b = { "id": 14 }
+    print("${b}")
+
+print("${inElse(c)} ${inElse(d)}")
+print("${early(c)} ${early(d)}")
+print("${both(c, true)} ${both(c, false)} ${both(d, true)}")
+arg(c)
+arg(d)
+print("${nested(c)} ${nested(d)}")
+print("${inner(c)} ${inner(d)}")
+print("${two(c)} ${two(d)}")
+print("${list(c)} ${list(d)}")
+loose(c)
+val w: C = { "state": "closed", "id": 1, "why": "y" }
+print("${early(w)} ${both(w, true)} ${two(w)}")
+print("${c} ${d}")
+"#,
+    );
+    assert_eq!(
+        out,
+        [
+            r#"{"state": "closed", "id": 3, "why": "w"} {"state": "held", "id": 2}"#,
+            r#"{"state": "closed", "id": 4, "why": "w"} {"state": "held", "id": 2}"#,
+            r#"{"state": "closed", "id": 5, "why": "w"} {"state": "closed", "id": 1, "why": "w"} {"state": "held", "id": 2}"#,
+            r#"{"state": "closed", "id": 6, "why": "w"}"#,
+            r#"{"state": "closed", "id": 1, "why": "w"}"#,
+            r#"{"state": "closed", "id": 1, "why": "w"}"#,
+            r#"{"state": "closed", "id": 7, "why": "w"} {"state": "held", "id": 2}"#,
+            r#"{"f": {"state": "closed", "id": 8, "why": "w"}, "g": 1} {"f": {"state": "held", "id": 2}, "g": 0}"#,
+            r#"{"state": "closed", "id": 1, "why": "w"} {"state": "closed", "id": 11, "why": "nested"}"#,
+            r#"{"state": "closed", "id": 11, "why": "nested"} null"#,
+            r#"[{"state": "closed", "id": 12, "why": "w"}, {"state": "closed", "id": 1, "why": "w"}] []"#,
+            r#"{"state": "closed", "id": 13, "why": "w"}"#,
+            r#"{"id": 14}"#,
+            r#"{"state": "closed", "id": 1, "why": "y"} {"state": "closed", "id": 11, "why": "nested"}"#,
+            r#"{"state": "closed", "id": 4, "why": "y"} {"state": "closed", "id": 5, "why": "y"} {"state": "closed", "id": 11, "why": "nested"}"#,
+            r#"{"state": "closed", "id": 1, "why": "w"} {"state": "held", "id": 2}"#,
+        ]
+    );
+}
+
+#[test]
+fn test_a_spread_after_the_tested_variable_is_reassigned_has_no_narrowed_fields() {
+    for body in [
+        r#"
+type C = { "state": "closed", "id": Int32, "why": String }
+type D = { "state": "held", "id": Int32 }
+type A = C | D
+val d: D = { "state": "held", "id": 2 }
+val f = (x: A): A =>
+  var a = x
+  if a is C then
+    a = d
+    return { ...a, "id": 9 }
+  return a
+"#,
+        r#"
+type C = { "state": "closed", "id": Int32, "why": String }
+type D = { "state": "held", "id": Int32 }
+type A = C | D
+val d: D = { "state": "held", "id": 2 }
+var g: A = d
+val f = (): A =>
+  if g is C then
+    g = d
+    return { ...g, "id": 9 }
+  return g
+"#,
+    ] {
+        let (ok, output) = check_source(body);
+        assert!(!ok && output.contains("got { \"id\": Int32 }"), "{output}");
+    }
+}

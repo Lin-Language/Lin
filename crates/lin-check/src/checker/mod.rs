@@ -273,6 +273,12 @@ pub struct Checker {
     /// The functions, by the start of their span, whose declared record return type is the type of
     /// the hidden record parameter at this index (the body returns only that parameter).
     bound_returns: std::collections::HashMap<u32, crate::compat::BoundReturn>,
+    /// The next call is a whole statement, so nothing reads its result.
+    statement_call: bool,
+    /// Spread a sum variable as the variant an `if` test named.
+    spread_as_tested: bool,
+    /// Calls that end a callback body and whose values are discarded.
+    discarded_results: Vec<(Span, Type)>,
     /// Functions (by the start of their span) whose name is read before their definition is checked,
     /// by an earlier statement or by their own body. Such a reader holds the forward-declared
     /// signature, so the definition returns exactly the declared type.
@@ -651,6 +657,9 @@ impl Checker {
             local_mix: Vec::new(),
             alias_written: false,
             bound_returns: std::collections::HashMap::new(),
+            statement_call: false,
+            spread_as_tested: false,
+            discarded_results: Vec::new(),
             read_early: std::collections::HashSet::new(),
             module_tag: String::new(),
             generic_tv_base: 0,
@@ -831,6 +840,7 @@ impl Checker {
     }
 
     fn check_module_pass(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
+        self.diagnostics.extend(module.warnings.iter().cloned());
         self.diagnostics.extend(lin_parse::return_check::check_return_placement(module));
         self.mocked_exports.extend(same_record::replaced_exports(module));
         crate::compat::reset_type_param_names();

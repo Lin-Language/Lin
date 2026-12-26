@@ -1868,6 +1868,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if let Some(t) = try_lower_sealed_literal(expr, to, builder, ctx) {
                 return t;
             }
+            if let Some(t) = super::coerce::try_lower_node_literal(expr, to, builder, ctx) {
+                return t;
+            }
             // #154: a fresh scalar array literal coerced to `AnyVal` is built tagged (no typed alias
             // can exist), so dynamic non-number stores work.
             let retagged = if to.is_any_val() {
@@ -2130,8 +2133,12 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                             _ => None,
                         };
                         let v = entered.as_ref().unwrap_or(v);
-                        let t = lower_expr(v, builder, ctx);
-                        let vty = v.ty();
+                        let member = match ty {
+                            Type::Map { value, .. } => Some(value.as_ref()),
+                            Type::Object { fields, .. } => fields.get(k),
+                            _ => None,
+                        };
+                        let (t, vty) = super::coerce::lower_member(v, member, builder, ctx);
                         let target = match ty {
                             Type::Object { fields, .. } => fields.get(k),
                             _ => None,
@@ -2348,8 +2355,11 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                         let t = lower_value_into_slot(e, &elem_ty, builder, ctx);
                         return t;
                     }
-                    let t = lower_expr(e, builder, ctx);
-                    let ety = e.ty();
+                    let element = match ty {
+                        Type::Array(element) => Some(element.as_ref()),
+                        _ => position,
+                    };
+                    let (t, ety) = super::coerce::lower_member(e, element, builder, ctx);
                     let slot = match ty {
                         Type::Array(element) if crate::map_copy::sum_relayout(&ety, element) => Some(element.as_ref()),
                         _ => position,
@@ -3122,6 +3132,13 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
                 }
             }
             let raw = lower_expr(expr, builder, ctx);
+            if let TypedPattern::TypeCheckDeep(target, named_defs, _) = pattern {
+                if builder.temp_types.get(&raw) == Some(&val_ty)
+                    && super::match_::record_test_is_known(&val_ty, target, named_defs, false)
+                {
+                    return builder.const_temp(Const::Bool(true));
+                }
+            }
             // A nullable record or sum is a bare pointer, null for Null: `is Null` and `is` the
             // whole of the rest are pointer tests. Any other target (`(Trip | Null) is Other`) is
             // not decided by the pointer and takes the structural test below.

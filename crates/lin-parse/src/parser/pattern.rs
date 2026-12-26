@@ -173,7 +173,9 @@ impl Parser {
                 ) {
                     self.error_missing_expression();
                 }
-                self.advance();
+                if !self.ignore_keyword() {
+                    self.advance();
+                }
                 Pattern::Wildcard(span)
             }
         }
@@ -474,7 +476,9 @@ impl Parser {
             }
             _ => {
                 let span = self.current_span();
-                self.advance();
+                if !self.ignore_keyword() {
+                    self.advance();
+                }
                 Pattern::Wildcard(span)
             }
         }

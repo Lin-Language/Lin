@@ -929,7 +929,7 @@ impl<'ctx> Codegen<'ctx> {
     /// field (String/Array/nested-sealed, Stage 3) occupies an 8-byte owned pointer slot (same as the
     /// recursive child — both are RC heap pointers). Scalars use their natural width.
     pub(crate) fn sumnode_slot_size(fty: &Type) -> u64 {
-        if matches!(fty, Type::Named(_)) || Type::nullable_sum(fty).is_some() || Self::is_nullable_sum_alias_ref(fty) {
+        if matches!(fty, Type::Named(_)) || lin_ir::repr::is_unrolled_sum_child(fty) || Self::is_nullable_sum_alias_ref(fty) {
             // recursive child: owned *SumNode pointer slot. A NULLABLE child (PERFORMANCE.md § Nullable sum children) is the same
             // slot — `Named(self) | Null` (KIND_SEALED below would agree) or, in a narrowed
             // variant whose child the checker unrolled, the `S | Null` union itself.

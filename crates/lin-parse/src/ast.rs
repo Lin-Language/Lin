@@ -4,6 +4,8 @@ use lin_common::{Span, NumSuffix};
 pub struct Module {
     pub statements: Vec<Stmt>,
     pub span: Span,
+    /// Warnings about a source that parses, for the checker to report.
+    pub warnings: Vec<lin_common::Diagnostic>,
 }
 
 #[derive(Debug, Clone)]

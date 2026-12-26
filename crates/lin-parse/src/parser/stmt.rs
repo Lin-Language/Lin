@@ -73,11 +73,13 @@ impl Parser {
         // on the `:`/`=` so the type-annotation + `=` parsing below still consumes
         // `: Type = value` cleanly (no cascade). Without this guard `parse_binding_pattern`
         // would advance past the `:`, desyncing the stream into a misleading "expected Eq".
-        let pattern = if self.is_binding_target_start() {
-            self.parse_binding_pattern()
-        } else {
+        let pattern = if !self.is_binding_target_start() {
             self.missing_binding_name("val", self.current_span());
             Pattern::Wildcard(span_start)
+        } else if let Some(word) = self.keyword_as_name() {
+            Pattern::Ident(word, span_start)
+        } else {
+            self.parse_binding_pattern()
         };
         let type_ann = if self.check(TokenKind::Colon) {
             self.advance();

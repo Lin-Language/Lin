@@ -1114,6 +1114,20 @@ impl Checker {
         partial: bool,
         span: Span,
     ) -> Result<TypedExpr, Diagnostic> {
+        let is_statement = std::mem::take(&mut self.statement_call);
+        let discarded = self.discarded_results.len();
+        let typed = self.infer_call_typed(func, args, partial, span)?;
+        self.settle_discarded_results(discarded, &typed.ty(), is_statement);
+        Ok(typed)
+    }
+
+    fn infer_call_typed(
+        &mut self,
+        func: &Expr,
+        args: &[Expr],
+        partial: bool,
+        span: Span,
+    ) -> Result<TypedExpr, Diagnostic> {
         // Expected-result-type-driven generic inference (ADR-017). CONSUME the stashed expected
         // result type immediately, so it applies ONLY to this (outermost) call and never leaks into
         // the nested argument inference below (each arg goes through `infer_expr` → `infer_call`,
@@ -2133,7 +2147,9 @@ impl Checker {
                             // For an unsigned target, a literal above i64::MAX is stored as a
                             // negative bit pattern — also accept its unsigned reinterpretation.
                             let signed = v as i128;
-                            let fits = (signed >= lo && signed <= hi)
+                            // (never into a signed type, where those bits are another number).
+                            let above_i64 = v < 0 && param_ty.is_signed() && matches!(typed_args[i].ty(), Type::UInt64);
+                            let fits = (!above_i64 && signed >= lo && signed <= hi)
                                 || (!param_ty.is_signed() && {
                                     let unsigned = (v as u64) as i128;
                                     unsigned >= lo && unsigned <= hi
@@ -2148,7 +2164,7 @@ impl Checker {
                     // literal and the parameter is `Float32`, re-type the literal at `Float32` so
                     // it satisfies the parameter (mirrors the integer-literal re-typing above).
                     if let TypedExpr::FloatLit(v, ty, lit_span) = &typed_args[i] {
-                        if matches!(param_ty, Type::Float32) && matches!(ty, Type::Float64) {
+                        if matches!(param_ty, Type::Float32) && matches!(ty, Type::Float64) && (*v as f32).is_finite() {
                             typed_args[i] = TypedExpr::FloatLit(*v, Type::Float32, *lit_span);
                         }
                     }
@@ -2381,6 +2397,14 @@ impl Checker {
                         if let Some(error) = self.later_function_mismatch(i, params, args, &typed_args) {
                             return Err(error);
                         }
+                        // A literal the parameter's type cannot hold is refused by name.
+                        let too_wide = matches!(&args[i], Expr::IntLit(v, Some(lin_common::NumSuffix::U64), _) if *v < 0)
+                            && param_ty.is_signed();
+                        let too_large = matches!(&args[i], Expr::FloatLit(v, None, _) if (*v as f32).is_infinite())
+                            && matches!(param_ty, Type::Float32);
+                        if too_wide || too_large {
+                            self.check_expr(&args[i], param_ty)?;
+                        }
                         let arg_ty = crate::compat::declared_object_type(&arg_ty);
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to
                         // get a contextual type and collapsed to a degenerate `Object{}` /
@@ -2399,6 +2423,9 @@ impl Checker {
                         );
                         if let Some(breakdown) = self.explain_mismatch(&arg_ty, param_ty) {
                             msg.push_str(&breakdown);
+                        }
+                        if let Some(cast) = self.to_int64_mismatch(func, &arg_ty) {
+                            msg = cast;
                         }
                         let mut diag = self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty, param_ty);
                         if let Some(help) = self.val_tuple_help(&args[i], param_ty, &arg_ty) {
@@ -2944,6 +2971,24 @@ impl Checker {
             }
             Some(Diagnostic::error(args[j].span(), msg))
         })
+    }
+
+    /// `std/number`'s `toInt64` only reinterprets a `UInt64`, so its parameter type says nothing
+    /// useful about what to do with a value of another number type.
+    fn to_int64_mismatch(&self, func: &Expr, arg_ty: &Type) -> Option<String> {
+        let origin = Self::callee_name(func).and_then(|name| self.import_origins.get(name))?;
+        if origin.0 != "std/number" || origin.1 != "toInt64" {
+            return None;
+        }
+        match arg_ty {
+            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => Some(format!(
+                "`toInt64` takes a `UInt64` and reinterprets its bits. No call is needed here: this `{arg_ty}` can be used as an `Int64` as it is"
+            )),
+            Type::Float32 | Type::Float64 => Some(format!(
+                "`toInt64` takes a `UInt64` and does not convert a `{arg_ty}`. `toInt32` from `std/number` truncates it toward zero (giving the nearest bound outside the `Int32` range), and the result can be used as an `Int64`"
+            )),
+            _ => None,
+        }
     }
 
     fn callee_is_std_list_writer(&self, func: &Expr) -> bool {

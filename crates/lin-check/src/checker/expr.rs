@@ -3,7 +3,7 @@ use lin_common::{Diagnostic, Span};
 use lin_parse::ast::{ArrayElement, BinOp, Expr, MatchArm, MatchPattern, ObjectField, Pattern, Stmt, StringPart};
 
 use super::Checker;
-use super::helpers::{check_int_literal_fits, check_suffixed_int_literal_fits, default_int_literal_type, suffix_to_type, unify_types};
+use super::helpers::{check_int_literal_fits, check_suffixed_int_literal_fits, default_int_literal_type, integer_range, suffix_to_type, unify_types};
 use crate::resolve::resolve_type;
 use crate::typed_ir::*;
 use crate::types::Type;
@@ -1466,6 +1466,15 @@ impl Checker {
             }
         }
 
+        // A literal above `i64::MAX` is a `UInt64`: against a signed type, name the literal and the range.
+        if let Expr::IntLit(v, Some(lin_common::NumSuffix::U64), span) = expr {
+            if *v < 0 && expected.is_integer() && expected.is_signed() {
+                let (lo, hi) = integer_range(expected).unwrap_or_default();
+                let shown = *v as u64;
+                return Err(Diagnostic::error(*span, format!("literal {shown} is out of range for type {expected} ({lo} to {hi})")));
+            }
+        }
+
         // Integer literal against an expected type. A suffixless literal takes its context
         // type (spec §21), re-typed at that width if the value fits (else a compile error,
         // not a silent truncation). A *suffixed* literal pins its own type (spec §2.6) — it
@@ -1541,6 +1550,9 @@ impl Checker {
         // exact `Float32` context re-types the literal.
         if let Expr::FloatLit(v, None, span) = expr {
             if matches!(expected, Type::Float32) {
+                if (*v as f32).is_infinite() {
+                    return Err(Diagnostic::error(*span, format!("float literal {v:e} is too large for type Float32")));
+                }
                 return Ok(TypedExpr::FloatLit(*v, Type::Float32, *span));
             }
         }
@@ -4867,10 +4879,45 @@ impl Checker {
         if !fields.iter().any(|f| matches!(f, ObjectField::Spread(_))) {
             return self.infer_expr(expr);
         }
-        let mut targets = self.spread_targets(expected);
+        let targets = self.spread_targets(expected);
         if targets.is_empty() {
             return self.infer_expr(expr);
         }
+        if self.spread_as_tested || !self.spreads_tested_variant(fields) {
+            return self.infer_spread_as(expr, fields, *span, targets);
+        }
+        let snapshot = self.checker_state_snapshot();
+        let typed = self.infer_spread_as(expr, fields, *span, targets.clone())?;
+        if self.expr_types_compatible(expr, &typed.ty(), expected) {
+            return Ok(typed);
+        }
+        // An `if` test leaves a sum variable typed as the whole sum: spread it as the variant the
+        // test named, as a field read or a use as that variant would.
+        self.restore_checker_state(snapshot);
+        self.spread_as_tested = true;
+        let typed = self.infer_spread_as(expr, fields, *span, targets);
+        self.spread_as_tested = false;
+        typed
+    }
+
+    fn spreads_tested_variant(&self, fields: &[ObjectField]) -> bool {
+        fields.iter().any(|field| match field {
+            ObjectField::Spread(Expr::Ident(name, _)) => self.tested_variant(name).is_some(),
+            ObjectField::Spread(Expr::Object(inner, ..)) => self.spreads_tested_variant(inner),
+            _ => false,
+        })
+    }
+
+    fn infer_spread_source(&mut self, expr: &Expr) -> Result<TypedExpr, Diagnostic> {
+        if let (true, Expr::Ident(name, _)) = (self.spread_as_tested, expr) {
+            if let Some(variant) = self.tested_variant(name) {
+                return self.check_proven(expr, variant.clone(), &variant);
+            }
+        }
+        self.infer_expr(expr)
+    }
+
+    fn infer_spread_as(&mut self, expr: &Expr, fields: &[ObjectField], span: Span, mut targets: Vec<Type>) -> Result<TypedExpr, Diagnostic> {
         let mut spreads = Vec::new();
         if targets.len() > 1 {
             spreads = self.type_leading_spreads(fields)?;
@@ -4882,7 +4929,7 @@ impl Checker {
             [Type::Object { fields: wanted, .. }] => Some(wanted),
             _ => None,
         };
-        let typed = self.infer_object_with(fields, *span, wanted.map(|w| &**w), spreads)?;
+        let typed = self.infer_object_with(fields, span, wanted.map(|w| &**w), spreads)?;
         if self.record_expr_types {
             self.expr_type_records.push((expr.span(), expr.full_span(), typed.ty()));
         }
@@ -5009,7 +5056,7 @@ impl Checker {
                         }
                         _ => match typed_spreads.next().flatten() {
                             Some(typed) => typed,
-                            None => self.infer_expr(expr)?,
+                            None => self.infer_spread_source(expr)?,
                         },
                     };
                     entries.push(MapLitEntry::Spread(typed_spread, expr.span()));
@@ -5370,7 +5417,13 @@ impl Checker {
                         match field {
                             ObjectField::Pair(key_expr, val_expr) => {
                                 if let Some(key_int) = extract_int_key(key_expr) {
-                                    check_int_literal_fits(key_int, map_key_ty, key_expr.span()).map_err(|_| {
+                                    // A suffixed key, and one above `i64::MAX`, holds its type's bits.
+                                    let fits = if matches!(key_expr, Expr::IntLit(_, Some(_), _)) {
+                                        check_suffixed_int_literal_fits
+                                    } else {
+                                        check_int_literal_fits
+                                    };
+                                    fits(key_int, map_key_ty, key_expr.span()).map_err(|_| {
                                         Diagnostic::error(
                                             key_expr.span(),
                                             format!("integer key {key_int} is out of range for this map's key type `{map_key_ty}`"),
@@ -5612,7 +5665,7 @@ impl Checker {
                     }
                     typed.push(None);
                 }
-                ObjectField::Spread(expr) => typed.push(Some(self.infer_expr(expr)?)),
+                ObjectField::Spread(expr) => typed.push(Some(self.infer_spread_source(expr)?)),
             }
         }
         self.in_tail_position = saved_tail;
@@ -7111,7 +7164,7 @@ fn extract_int_key(expr: &Expr) -> Option<i64> {
     match expr {
         Expr::IntLit(v, _, _) => Some(*v),
         Expr::UnaryOp { op: lin_parse::ast::UnaryOp::Neg, operand, .. } => match operand.as_ref() {
-            Expr::IntLit(v, _, _) => Some(-v),
+            Expr::IntLit(v, _, _) => v.checked_neg(),
             _ => None,
         },
         _ => None,

@@ -366,6 +366,21 @@ pub fn nullable_sum(ty: &Type) -> Option<Type> {
     Type::nullable_sum(ty)
 }
 
+/// Whether a variant field typed `S | Null` is a child the checker unrolled from a recursive
+/// sum, held as a node pointer. The `S | Null` of any other sum is a tagged slot.
+pub fn is_unrolled_sum_child(fty: &Type) -> bool {
+    fn holds_name(ty: &Type) -> bool {
+        match ty {
+            Type::Named(_) => true,
+            Type::Array(t) | Type::Map { value: t, .. } => holds_name(t),
+            Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(holds_name),
+            Type::Object { fields, .. } => fields.values().any(holds_name),
+            _ => false,
+        }
+    }
+    nullable_sum(fty).is_some_and(|sum| holds_name(&sum))
+}
+
 /// Stage-3 NullableRecord gate. Delegates to `Type::nullable_sealed_record`.
 pub fn nullable_sealed_record(ty: &Type) -> Option<&IndexMap<String, Type>> {
     Type::nullable_sealed_record(ty)

@@ -106,6 +106,8 @@ pub enum TokenKind {
     /// A string literal containing an invalid escape sequence (spec 2.5.1); carries the message.
     /// The parser turns it into a diagnostic so the typo never silently alters the string (#197).
     InvalidString(String),
+    /// A number literal that has no value of its type; holds the error message.
+    InvalidNumber(String),
 
     // Indentation
     Newline,
@@ -114,6 +116,34 @@ pub enum TokenKind {
 
     // End of file
     Eof,
+}
+
+impl TokenKind {
+    /// The reserved word this token is, if it is one.
+    pub fn keyword(&self) -> Option<&'static str> {
+        use TokenKind::*;
+        Some(match self {
+            True => "true",
+            False => "false",
+            Null => "null",
+            Val => "val",
+            Var => "var",
+            Type => "type",
+            Export => "export",
+            If => "if",
+            Then => "then",
+            Else => "else",
+            Match => "match",
+            Is => "is",
+            Has => "has",
+            When => "when",
+            Import => "import",
+            As => "as",
+            Foreign => "foreign",
+            Return => "return",
+            _ => return None,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
