@@ -15925,3 +15925,17 @@ val c = concat(a, b)
 "#);
     assert!(err.contains("a function cannot be passed"), "{err}");
 }
+
+/// Sorts by several keys give the order the comparator itself gives, called through a value the
+/// compiler cannot see into, and the order `sortBy` gives for keys built as lists.
+#[test]
+fn test_sort_by_several_keys_matches_the_comparator() {
+    let program = include_str!("../multi_key_sort/random.lin");
+    assert_eq!(run_rc_strict(program), ["checked 1680 wrong 0"]);
+
+    let mut cmd = lin_cmd();
+    cmd.env("LIN_NO_OPT", "1");
+    let bin = compiled(cmd, program).unwrap_or_else(|out| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    let out = Command::new(&bin).output().expect("failed to run binary");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "checked 1680 wrong 0\n");
+}

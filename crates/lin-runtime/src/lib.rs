@@ -143,6 +143,7 @@ pub mod number;
 pub mod pair;
 pub mod path;
 pub mod shared;
+pub mod sort_columns;
 pub mod process;
 pub mod sealed;
 pub mod shape;

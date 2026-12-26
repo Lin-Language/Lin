@@ -4933,6 +4933,10 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         finish_output(keys, flat, n, builder);
         sort_unless_done("lin_order_by_difference", vec![keys, order.0], key.descending, builder)
     });
+    let merge = merge.or_else(|| {
+        let keys = super::sort_keys::of_comparator(&args[1], &ctx.sort_keys)?;
+        Some(sort_by_keys(&keys, snapshot, result_type, &elem_ty, n, order.0, builder, ctx))
+    });
     emit_merge_sort(n, order.0, work.0, &index_ty, &Type::Int32, builder, ctx, |a, b, builder, ctx| {
         let [a, b] = [a, b].map(|position| coerce_scalar_exact(position, &Type::Int32, &Type::Int64, builder));
         let [a, b] = [a, b].map(|position| read_in_bounds(snapshot, result_type, &elem_ty, position, builder));
@@ -5033,6 +5037,77 @@ fn difference_key<'a>(params: &[TypedParam], body: &'a TypedExpr) -> Option<Diff
     } else {
         None
     }
+}
+
+/// Below this many elements the comparator merge is as fast as reading the keys out. A float's bits
+/// rarely pack beside another key, which makes its break-even longer.
+const MIN_KEYED_LEN: i64 = 512;
+const MIN_KEYED_FLOAT_LEN: i64 = 4096;
+
+/// Put each of `keys` of the elements of `snapshot` in a list of its own and have the runtime order
+/// the positions by them. Leaves the builder where the comparator merge starts, for a short list or
+/// where the runtime declines, and returns the block both paths continue in.
+#[allow(clippy::too_many_arguments)]
+fn sort_by_keys(
+    keys: &[super::sort_keys::SortKey],
+    snapshot: Temp,
+    snapshot_ty: &Type,
+    elem_ty: &Type,
+    n: Temp,
+    order: Temp,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> BlockId {
+    let float = keys.iter().any(|k| matches!(k.ty, Type::Float32 | Type::Float64));
+    let min_len = if float { MIN_KEYED_FLOAT_LEN } else { MIN_KEYED_LEN };
+    let min = builder.const_temp(Const::Int(min_len, Type::Int64));
+    let short = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Binary { dst: short, op: BinOp::Lt, lhs: n, rhs: min, operand_ty: Type::Int64, ty: Type::Bool });
+    let merge = builder.alloc_block("sort_by_comparator");
+    let keyed = builder.alloc_block("sort_by_keys");
+    let sorted = builder.alloc_block("sorted");
+    builder.terminate(Terminator::CondJump { cond: short, then_block: merge, else_block: keyed });
+    builder.switch_to(keyed);
+
+    let columns: Vec<(Temp, _)> = keys
+        .iter()
+        .map(|key| {
+            let list_ty = Type::Array(Box::new(key.ty.clone()));
+            alloc_output_array_with_capacity(&key.ty, &list_ty, Some(n), builder)
+        })
+        .collect();
+    emit_counted(n, builder, |position, b| {
+        for (key, (list, flat)) in keys.iter().zip(&columns) {
+            let elem = read_in_bounds(snapshot, snapshot_ty, elem_ty, position, b);
+            let param = std::slice::from_ref(&key.param);
+            let value = inline_lambda_body(param, &key.read, &[(elem, elem_ty.clone())], b, ctx).0;
+            store_output(*list, *flat, &key.ty, position, value, &key.ty, b);
+        }
+    });
+    for (list, flat) in &columns {
+        finish_output(*list, *flat, n, builder);
+    }
+    let mask = |flag: fn(&super::sort_keys::SortKey) -> bool| {
+        keys.iter().enumerate().map(|(i, k)| i64::from(flag(k)) << i).sum::<i64>()
+    };
+    let mut args = vec![order];
+    args.extend((0..super::sort_keys::MAX_KEYS).map(|i| columns[i.min(columns.len() - 1)].0));
+    for value in [keys.len() as i64, mask(|k| k.descending), mask(|k| k.difference)] {
+        args.push(builder.const_temp(Const::Int(value, Type::Int32)));
+    }
+    let done = builder.alloc_temp(Type::Int32);
+    builder.emit(Instruction::Call {
+        dst: done,
+        callee: CallTarget::Named("lin_order_by_keys".to_string()),
+        args,
+        ret_ty: Type::Int32,
+    });
+    let zero = builder.const_temp(Const::Int(0, Type::Int32));
+    let declined = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Binary { dst: declined, op: BinOp::Eq, lhs: done, rhs: zero, operand_ty: Type::Int32, ty: Type::Bool });
+    builder.terminate(Terminator::CondJump { cond: declined, then_block: merge, else_block: sorted });
+    builder.switch_to(merge);
+    sorted
 }
 
 /// Call the runtime sort `symbol`, which declines (returns 0) where a difference of two keys would

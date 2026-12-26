@@ -2220,6 +2220,7 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     // read an `Int32` key list and write `Int32`s into it or into the position list: no reference is taken
     "lin_sort_by_difference",
     "lin_order_by_difference",
+    "lin_order_by_keys",
     // order the elements of a list where they are
     "lin_sort_natural_ints",
     "lin_sort_natural_strings",

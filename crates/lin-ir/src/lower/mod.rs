@@ -42,6 +42,7 @@ mod iter_source;
 pub(crate) mod inline_spec;
 mod from_entries;
 mod natural_order;
+mod sort_keys;
 mod block_search;
 mod joined_ranges;
 mod windows;
@@ -175,6 +176,7 @@ pub fn lower_entry_module_with_imports(
     ctx.next_slot = crate::monomorphize::max_slot(module) + 1;
     for stmt in &module.statements {
         natural_order::note(stmt, &mut ctx.natural_orders);
+        sort_keys::note(stmt, &mut ctx.sort_keys);
     }
 
     // Allocate the main function id FIRST so it is FuncId(0): codegen names the
@@ -875,6 +877,7 @@ pub fn lower_import_module_with_imports(
         let mocked = matches!(stmt, TypedStmt::Val { name: Some(name), .. } if replaced_exports.contains(name));
         if !mocked {
             natural_order::note(stmt, &mut ctx.natural_orders);
+            sort_keys::note(stmt, &mut ctx.sort_keys);
         }
     }
 
@@ -1225,6 +1228,7 @@ pub(crate) struct LowerCtx {
     replaced_syms: std::collections::HashSet<String>,
     /// Comparators bound to a `val` that sort in natural order, by slot: descending or not.
     pub(crate) natural_orders: HashMap<usize, bool>,
+    pub(crate) sort_keys: HashMap<usize, Vec<sort_keys::SortKey>>,
     /// Imported-module `val` slots whose value is a scalar or string LITERAL. They have no global and
     /// no guard: the `__valref`/`__val` wrappers just return the literal, so LLVM inlines and folds
     /// it into every importer exactly like a local constant.
@@ -1449,6 +1453,7 @@ impl LowerCtx {
             import_val_slots: HashMap::new(),
             replaced_syms: std::collections::HashSet::new(),
             natural_orders: HashMap::new(),
+            sort_keys: HashMap::new(),
             literal_val_slots: std::collections::HashSet::new(),
             mutable_cell_slots: std::collections::HashSet::new(),
             branch_reassigned_var_slots: std::collections::HashSet::new(),
