@@ -2424,7 +2424,7 @@ impl Checker {
                         if let Some(breakdown) = self.explain_mismatch(&arg_ty, param_ty) {
                             msg.push_str(&breakdown);
                         }
-                        if let Some(cast) = self.to_int64_mismatch(func, &arg_ty) {
+                        if let Some(cast) = self.number_cast_mismatch(func, &arg_ty) {
                             msg = cast;
                         }
                         let mut diag = self.with_rigid_type_param_help(Diagnostic::error(args[i].span(), msg), &arg_ty, param_ty);
@@ -2973,19 +2973,22 @@ impl Checker {
         })
     }
 
-    /// `std/number`'s `toInt64` only reinterprets a `UInt64`, so its parameter type says nothing
-    /// useful about what to do with a value of another number type.
-    fn to_int64_mismatch(&self, func: &Expr, arg_ty: &Type) -> Option<String> {
+    /// The casts of `std/number` that take one narrow type: what to do with a value of another
+    /// number type, which their parameter does not say.
+    fn number_cast_mismatch(&self, func: &Expr, arg_ty: &Type) -> Option<String> {
         let origin = Self::callee_name(func).and_then(|name| self.import_origins.get(name))?;
-        if origin.0 != "std/number" || origin.1 != "toInt64" {
+        if origin.0 != "std/number" {
             return None;
         }
-        match arg_ty {
-            Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 => Some(format!(
+        match (origin.1.as_str(), arg_ty) {
+            ("toInt64", Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64) => Some(format!(
                 "`toInt64` takes a `UInt64` and reinterprets its bits. No call is needed here: this `{arg_ty}` can be used as an `Int64` as it is"
             )),
-            Type::Float32 | Type::Float64 => Some(format!(
+            ("toInt64", Type::Float32 | Type::Float64) => Some(format!(
                 "`toInt64` takes a `UInt64` and does not convert a `{arg_ty}`. `toInt32` from `std/number` truncates it toward zero (giving the nearest bound outside the `Int32` range), and the result can be used as an `Int64`"
+            )),
+            ("toFloat64", Type::Int64 | Type::Float32 | Type::Float64) => Some(format!(
+                "`toFloat64` takes an `Int32`. No call is needed here: this `{arg_ty}` can be used as a `Float64` as it is"
             )),
             _ => None,
         }

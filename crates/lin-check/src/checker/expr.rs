@@ -4427,6 +4427,15 @@ impl Checker {
         let union_has_null = matches!(&left_ty, Type::Union(vs) if vs.iter().any(|v| *v == Type::Null));
         let left_is_any_val = is_any_val(&left_ty);
         if !is_bare_null && !union_has_null && !left_is_any_val {
+            if reads_from_untyped_empty_object(&typed_left, &left_ty) {
+                return Err(Diagnostic::error(
+                    left.span(),
+                    "cannot infer the value type of the empty `{}` this reads from; add a type annotation to it",
+                )
+                .with_help(
+                    "declare it on its own, e.g. `val counts: { String: Int32 } = {}`, or declare the type of the record that holds it",
+                ));
+            }
             return Err(Diagnostic::error(
                 left.span(),
                 format!("left operand of `??` is never null (its type is {})", left_ty),
@@ -7938,4 +7947,11 @@ fn typed_otherwise_as_function(value: &Type, want: &Type) -> bool {
         return false;
     };
     (have != params || made != ret) && !want.contains_type_var() && !value.contains_type_var()
+}
+
+/// Whether `read`, of type `ty`, is an entry of an empty `{}` that nothing gave a value type.
+fn reads_from_untyped_empty_object(read: &TypedExpr, ty: &Type) -> bool {
+    let (TypedExpr::Index { object, .. } | TypedExpr::FieldGet { object, .. }) = read else { return false };
+    matches!(ty, Type::TypeVar(_)) && !ty.is_any_val()
+        && matches!(&object.ty(), Type::Object { fields, .. } if fields.is_empty())
 }

@@ -7540,3 +7540,31 @@ val y = toInt64(f)
     assert!(!ok && output.contains("No call is needed here") && output.contains("`toInt32` from `std/number`"), "{output}");
     assert!(!output.contains("expected UInt64"), "{output}");
 }
+
+#[test]
+fn test_to_float64_of_a_wider_number_says_no_cast_is_needed() {
+    for ty in ["Int64", "Float32", "Float64"] {
+        let (ok, err) = check_source(&format!(
+            "import {{ toFloat64 }} from \"std/number\"\nval f = (v: {ty}): Float64 => toFloat64(v)\n"
+        ));
+        assert!(!ok && err.contains(&format!("No call is needed here: this `{ty}` can be used as a `Float64` as it is")), "{ty}: {err}");
+        assert!(check_source(&format!("val f = (v: {ty}): Float64 => v\n")).0, "{ty}");
+    }
+}
+
+#[test]
+fn test_coalesce_on_an_entry_of_an_untyped_empty_object_asks_for_its_type() {
+    let message = "cannot infer the value type of the empty `{}` this reads from";
+    let (ok, err) = check_source("val all = { \"n\": 0, \"counts\": {} }\nval x = all[\"counts\"][\"a\"] ?? 0\n");
+    assert!(!ok && err.contains(message), "{err}");
+    assert!(check_source(
+        "val counts: { String: Int32 } = {}\nval all = { \"n\": 0, \"counts\": counts }\nval x = all[\"counts\"][\"a\"] ?? 0\n"
+    )
+    .0);
+    assert!(check_source(
+        "type T = { \"counts\": { String: Int32 } }\nval all: T = { \"counts\": {} }\nval x = all[\"counts\"][\"a\"] ?? 0\n"
+    )
+    .0);
+    let (_, other) = check_source("val x = 1 ?? 2\n");
+    assert!(!other.contains(message), "{other}");
+}
