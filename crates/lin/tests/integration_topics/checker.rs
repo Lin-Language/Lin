@@ -7541,6 +7541,17 @@ val y = toInt64(f)
     assert!(!output.contains("expected UInt64"), "{output}");
 }
 
+#[test]
+fn test_a_keyword_warning_reaches_out_of_string_interpolation_once() {
+    let src = "import { map } from \"std/iter\"\nimport { print } from \"std/io\"\nprint(\"${[4].map((type, i) => i)} and ${\"${[5].map((when, i) => i)}\"}\")\n";
+    let (ok, output) = check_source(src);
+    assert!(ok, "{output}");
+    for word in ["type", "when"] {
+        assert!(output.contains(&format!("`{word}` is a keyword, so nothing is bound to it")), "{output}");
+    }
+    assert_eq!(output.matches("Warning:").count(), 2, "{output}");
+}
+
 // The result a call's expected type fixes reaches the body of the callback that produces it, so
 // arithmetic in the literals it builds is computed at the width they are stored at.
 #[test]
