@@ -1,6 +1,618 @@
 # Changelog
 
 All notable changes to Lin are documented here.
+## [2.2.0](https://github.com/Lin-Language/Lin/compare/v2.1.1...v2.2.0) - 2026-12-26
+
+2.2.0 fixes bugs that could lose files, lose a write or give your program a wrong value, and makes syntax trees, `BigInt`, text and large files faster. Please upgrade.
+
+**New**
+
+- `deepClone` and `shallowClone` in `std/object`.
+
+**Faster**
+
+- Values of a union of records that refers to itself, such as a syntax tree or a set of rules, are held as records. A syntax tree evaluator runs 7 times fewer instructions, and a rules engine takes 116 ms instead of 141 ms. A program with many such unions takes longer to build.
+- `BigInt` arithmetic creates far fewer temporary numbers. Adding up two million invoices takes 597 ms instead of 1,180 ms.
+- On Linux, building a large program takes about a quarter less time (measured on three journey planners). The compiler uses more memory while it does, up to about 330 MB instead of 170 MB.
+- Sorting, splitting, joining and interpolating text.
+- Reading characters from short text that holds letters such as `é` or `£`. Going through an accented line takes 165 ms instead of 617 ms.
+- `parallel` over a million records takes 203 ms instead of 272 ms on one core, and 195 ms instead of 218 ms on eight threads. Programs that pass records between threads take 20 to 40% less time, and some use up to about 20 MB more memory.
+- Functions that return one of several records, maps, lists or strings, such as `Account | Error`. A bank ledger takes 547 ms instead of 657 ms.
+- Records written as a union's value, as in `return { "state": "open", ... }` or `{ ...account, "balance": x }`. A ledger of tagged accounts takes 98 ms instead of 456 ms.
+- Small functions that are called from inside a loop or a callback. The Game of Life takes 368 ms instead of 675 ms.
+- `stringifyRecords` in `std/csv` is about twice as fast.
+- Removing keys from a large map. A cache of a million entries that drops its oldest takes 2.6 s instead of 35.5 s.
+- Sorting records by two to four fields. Sorting 10 million records by two numbers takes 1.0 s instead of 5.4 s, and `sortBy` with a list of keys 0.68 s instead of 3.4 s. A sort with a comparison function uses up to about half as much memory again while it runs.
+- Grouping into lists held in a map, as in `m[k] = m[k] ?? []` followed by `m[k].push(x)`. 20 million items into a million lists takes 2.6 s instead of 3.2 s.
+- Programs that look up many text keys in maps take 8 to 15% less time.
+- `unique` on a long list of whole numbers uses much less memory: 307 MB instead of 801 MB for 20 million.
+- `readFile` of a 500 MB file takes about half the time and half the memory.
+- Looking up a large map for each record of a long list. Joining 5 million orders with a million customers takes 0.70 s instead of 1.34 s.
+- Loops over the keys of a map with integer keys: about 1 ns a key instead of 6.
+- Searching text that holds letters such as `é` from a position, `at` on a list of text, and `dateTime`.
+- Sorting lists of `Float64`. Sorting 300,000 numbers six times takes 45 ms instead of 155 ms.
+- Sorting with a comparison that subtracts, such as `(a, b) => a["at"] - b["at"]` or the same with `.toInt32()`. 2 million records by an `Int64` field takes 108 ms instead of 501 ms.
+- Swapping two items of a list of records or text. Programs built around it, such as a scheduler with a heap, take 5 to 10% less time.
+- Choosing the smallest or largest of three whole numbers with `if a <= b && a <= c then a else ...`. Comparing long texts by edit distance takes 184 ms instead of 355 ms.
+- Going through a short list written in place, such as `[up, down, left, right].for(...)`. A grid search takes 228 ms instead of 290 ms.
+- Comparing a union's tag. A program built from state machines takes 242 ms instead of 270 ms.
+- Building a list of `true` and `false` values with `map`, `filter` or `push`. Turning a list into flags and counting them takes 33 ms instead of 124 ms.
+- `pop` on a list of records. A depth-first search with its own stack takes 225 ms instead of 285 ms.
+- Copying a list of records, as `[...xs, x]`, `append` and `concat` do. An undo history that copies its list on every change takes 304 ms instead of 339 ms.
+- Small programs run up to 10% fewer instructions.
+
+**Changes to know about**
+
+- The number parse functions stop on text that is not a number, as the documentation says. They used to give `0`. This covers `parseInt32` and the seven others, and an empty text too:
+
+  ```
+  orders.lin:9:26: parseInt32: "abc" is not an Int32; tryParseInt32 returns null instead
+  ```
+
+  Where such text is expected, `tryParseInt32(text) ?? 0` gives the old result.
+- A number that goes into a union without a member of its own type is converted, so an `is` test finds it. With `count: Int32` and `type Reading = Float64 | String`:
+
+  ```
+  val r: Reading = count
+  r is Float64    // true, was false
+  print(r)        // 3.0, was 3
+  ```
+
+  A `match` over such a value could end with "non-exhaustive match". A whole number above 2^53 is rounded when it goes into a union that only has `Float64` for it, as in any other conversion to `Float64`.
+- A list or map of numbers is not converted as a whole, so an `Int32[]` is refused where a `(Float64 | String)[]` is expected. The message shows how to make one: `counts.map((x): Float64 | String => x)`.
+- Without a written type, `if a then n else if b then 2.5 else "none"` keeps every number type: with `n: Int32` it is `Int32 | Float64 | String`.
+- For a value of a union of records that refers to itself: a `{ String: AnyVal }` view is a read-only copy, so writing through it is an error and it does not show later writes to the record. Through `AnyVal`, adding a field or storing a value of the wrong type is an error, as on any other record. So is writing a field after `frozen`.
+- File names and text that are not valid UTF-8 are an `Error` instead of being altered. This covers `ls`, `glob`, and the `lines`, `readText` and CSV rows of a stream.
+- CSV streams refuse the delimiters that `parse` refuses.
+- Passing a stream to any function uses it up, so using it again afterwards is a compile error. Before, the second read was silently empty. If the function returns the stream, use what it returns.
+- Storing a value of the wrong type into a map of a tagged union through `AnyVal` is an error.
+- An optional field left out of a record in a map is held as `null`, so it shows when the map is printed or turned into JSON.
+- When a function declared `: Error` is called above its definition, or calls itself, and returns a record of your own type, the caller gets a copy of it, as `val e: Error = x` does.
+- A number that does not fit its type is a compile error: `0x1ffffffffffffffff`, `1e999`, or `1e39` as a `Float32`.
+- A keyword used as a parameter name gives a warning. It never named anything.
+
+**Files that could be lost.** These affect earlier versions too:
+
+- `cp` of a file onto itself, or onto a link to it, emptied the file and reported success. It is now an `Error` and the file is left alone.
+- `rm("link/", { "recursive": true })`, where `link` is a link to a folder, emptied the real folder. It now removes only the link.
+- `mv` of a link onto the file it points to lost the file. It is now an `Error`.
+
+**Wrong values and lost writes**
+
+**Unsigned numbers stored as decimals came out negative.** This happened with a `UInt8` above 127, a `UInt16` above 32,767 and so on, wherever the value went straight into a `Float64` or `Float32`. Every earlier version has this:
+
+```
+val level: UInt8 = 200
+val reading: Float64 = level
+
+print(reading)    // printed -56.0; now prints 200.0
+```
+
+**Spreading a list into a list of another number type** gave wrong values. Every earlier version has this:
+
+```
+val ints = [3, 1, 2]
+val all = [...ints, 2.5]
+
+print(all)    // now prints [3.0, 1.0, 2.0, 2.5]
+```
+
+**Sums inside a callback's record could wrap.** Part of the sum was worked out as `Int32` although the field is an `Int64`. Every earlier version has this:
+
+```
+type Payment = { "id": Int32, "pence": Int64 }
+
+val fee: Int64 = 50
+val pounds = [30000000, 5]
+val payments: Payment[] = pounds.map(p => { "id": 1, "pence": fee + p * 100 })
+
+print(payments[0]["pence"])    // printed -1294967246; now prints 3000000050
+```
+
+Without the `fee`, this used to be refused, and now compiles.
+
+**A crash with nullable unions.** A tagged record crashed the program when one of its fields could be one of several tagged records or null. Every earlier version has this:
+
+```
+type Closed = { "state": "closed", "id": Int32, "why": String }
+type Held = { "state": "held", "id": Int32 }
+type Event = { "tag": "changed", "account": Closed | Held | Null } | { "tag": "none" }
+
+val closed: Closed = { "state": "closed", "id": 8, "why": "moved" }
+
+val show = (i: Int32): Null =>
+  val event: Event = { "tag": "changed", "account": closed }
+  print("${i} ${event}")
+
+show(1)
+show(2)    // could crash
+```
+
+**Large hex, binary and octal numbers became 0.** This affected numbers above the largest `Int64`, in every earlier version. `lin fmt` also wrote the 0 into the source file, so check files with such numbers that you have formatted:
+
+```
+val mask: UInt64 = 0xcbf29ce484222325    // was 0
+```
+
+**Using the result of an assignment.** When a list, map or field can hold more than one type and you stored a record in it, the result of the assignment could be garbage, or crash the program. That includes an assignment on the last line of a function or an `if`, which is its result:
+
+```
+type Card = { "last4": Int32, "name": String }
+type Cash = { "given": Int32 }
+
+val payments: (Card | Cash | Null)[] = [null, null]
+
+val pay = (i: Int32, card: Card, ok: Boolean): Card | Null =>
+  if ok then payments[i] = card else null
+
+print(pay(0, { "last4": 4242, "name": "Ann" }, true))
+// printed garbage such as {"last4": 555941952, "name": null}; now prints {"last4": 4242, "name": "Ann"}, as in 2.0.3
+```
+
+**Comparing whole numbers of different types** could give the wrong answer when one of them was negative or one type could not hold the other's values. Every earlier version has this:
+
+```
+val a: Int8 = -1
+val big: UInt64 = 18446744073709551615
+print(a == big)    // printed true; now prints false
+```
+
+Lists of different whole number types were affected in the same way.
+
+**Reading a field and then writing it.** When a field can hold more than one type, such as `String | Null` or `Int32 | Null`, a value you had read from it through a list could change when the field was written:
+
+```
+type Item = { "id": Int32, "price": Int32 | Null }
+
+val reprice = (items: Item[], i: Int32, price: Int32): String =>
+  val before = items[i]["price"]
+  items[i]["price"] = price
+  return "${before} -> ${price}"
+
+val items: Item[] = [{ "id": 1, "price": 10 }, { "id": 2, "price": null }]
+print(reprice(items, 0, 12))    // printed "12 -> 12"; now prints "10 -> 12", as in 2.0.3
+```
+
+**Very large `UInt64` numbers as text.** Numbers of 2^63 and above were printed as negative when `map` turned them into text and `join` put them together:
+
+```
+val large: UInt64[] = [18446744073709551615, 0]
+print(large.map(toString).join(","))    // printed "-1,0"; now prints "18446744073709551615,0"
+```
+
+**A write that was lost.** Storing a record in a field of a record that is held as a map stored a copy, so later writes through either name did not reach the other. The record itself is now stored.
+
+**A value checked and then changed.** When a program checked a variable and then called a function that changed it, it could go on using the old check and crash:
+
+```
+import { print } from "std/io"
+
+var name: String | Null = "Ann"
+
+val greet = (): String =>
+  if name != null then
+    logOut()
+    return "Goodbye ${name}, ${shout(name)}"
+  return "nobody"
+
+val logOut = (): Null =>
+  name = null
+  return null
+
+val shout = (s: String): String => "${s}!"
+
+print(greet())
+```
+
+This crashed. It now stops with "`name` was tested, then changed by a call, and no longer holds String; bind it to a `val` and test that". The same goes for a change made by a later part of an `&&` or `||` condition. Where the change is certain, it is a compile error.
+
+**Other fixes**
+
+- `val { "a": w }: { "a": Wide } = r` makes a value of the written type, as `val w: Wide = r["a"]` does. It used to share the narrower one, so numbers read through it could be wrong.
+- In a function over any `Number` type, adding a record with a number above 127 or below 0 could go to a copy of the list and be lost.
+- Reading a record two levels down through a list of a named nullable record no longer leaks memory.
+- A function without parameter types, such as `(x) => x`, is checked against the function type it is used as. It used to be accepted as any function type and could crash.
+- `is` finds a list or record type in a union that also holds `AnyVal`.
+- A callback can build records with literal types where the result's type is known, as in `val conns: Conn[] = range(0, 3).map(i => { "id": i, "state": { "kind": "idle" } })`. This used to need a type on the callback.
+- A function that calls itself as its last step, and holds a `var` that a callback uses, frees that `var`. A program that ran for a long time could use more and more memory.
+- Comparing a number with a list or map is `false`. It used to end the compiler with an internal error.
+- A declared return type also types a function written as one expression, so `(): Int32[] => xs.reduce([], (acc, x) => [...acc, x])` compiles.
+- Several error messages now say what to write instead, for example for an untyped `[]` or `{}` start value of `reduce`, or a field that can be null.
+- A generic type can be used above its declaration.
+- Warnings about code inside `${...}` are shown.
+- Reading from an empty `{}` that has no type says to add one.
+- After `if account is Closed`, `{ ...account, "id": 9 }` can be used where the union is wanted, as in a `match`.
+- Copying a record out of a union held in a map no longer leaks memory.
+- `lin fmt` keeps the `_` in numbers such as `1_000_000`.
+- The warning about a write that goes to a copy now also covers a copy handed on through another function.
+- `lin test`, `lin fmt`, `lin migrate-return` and `lin clean` finish when installed packages link back to their `lin_modules` folder. Before, they could run without end.
+- `parse` in `std/csv` keeps text after a closing quote in its field. It used to start a new row.
+- CSV streams honour the `trim` option.
+- `environ` leaves out a variable that is not valid UTF-8. It used to end the program.
+- `glob` finishes on folder links that loop, and `ls` with `recursive` lists very deep folders.
+- Every `std/fs` error about a file names its path: `settings.json: No such file or directory (os error 2)`.
+- Running out of stack, usually from a function that calls itself without end, and running out of memory now end the program with an error message. Before, a stack overflow was a crash without one.
+- Errors for a failed conversion and for a wrong write to a record give the file and line.
+- `null ?? x`, and a branch of `if` or `match` that only `null` takes, no longer end the compiler with an internal error.
+- Text over 4 GB is an error instead of being cut short.
+- Calling a function declared `: Error` that is defined further down the file, or that calls itself, could crash.
+- `substringBytes` with a negative offset, used directly as a map key, counts from the end as it does elsewhere.
+- Wrong arguments to `clamp`, `toFixed`, `substringBytes`, `Decimal` arithmetic and a list's length are errors that `await` returns.
+
+### Bug Fixes
+
+- Give a literal the Number type expected of it
+- **check**: Hold an omitted nullable field as null in map and union slots
+- Filter reserves only for a source in memory and tolerates a refused reservation
+- **ir**: Keep a field read through a list past a write of the element
+- Fault a write through a map view of a record that went through a union
+- Write through an inline record parameter that declares a union of literals
+- An assignment evaluates to the value assigned, not to what its slot holds
+- A store of a node into a sum's field builds, and an unread store value is not converted
+- **ir**: Keep a field read through a list past a write of the element
+- Print a UInt64 in a fused map and join as unsigned
+- The value of a store into a sum's field is read as the sum it is
+- **runtime**: Refuse an Int-keyed headers map in a response, and know every map key kind
+- **map**: Re-key an empty map of the other key kind on every store
+- **map**: Fault on a key of the wrong kind, and keep the generic stores out of the narrow layout
+- **lsp**: Resolve imports as lin check does, import cycles included
+- **ir**: The exact ownership verifier treats writing a value out as text as a read
+- An assignment evaluates to the value assigned, not to what its slot holds
+- A store of a node into a sum's field builds, and an unread store value is not converted
+- Print a UInt64 in a fused map and join as unsigned
+- Cp, rm and mv no longer destroy the file a path resolves to
+- A stream does not write over a file it reads, and temp names stay in the temp folder
+- A String over 4 GB is refused, not cut short
+- Glob ends on symbolic links which loop
+- Keep a record written to a field of a map-held record
+- Name the path in ls and rm errors, list deep trees, and refuse names which are not UTF-8
+- Lines() of a stream fails on text which is not UTF-8
+- CSV rows of a stream fail on text which is not UTF-8
+- ReadText of a stream fails on text which is not UTF-8
+- Read large files in pieces of at most 1 GiB
+- Glob returns an error for a match which is not UTF-8
+- CSV streams refuse the delimiters parse refuses
+- CSV streams trim fields and split on NUL as parse does
+- Environ leaves out a variable which is not UTF-8
+- Parse keeps text after a closing quote in the field, as rows does
+- Commands which take a directory read each real folder once
+- Give a wide literal the Number type expected of it
+- Hold a map of a tagged union written through AnyVal to the union's members
+- Check a function with unannotated parameters against each type it is used as
+- Convert the value of an annotated destructuring as an annotated val does
+- Warn of a write lost through a function argument or a child of a narrowed value
+- **check**: Take two lists whose unions are written in another order as one type (#1433)
+- Read a list of a named nullable record out of a field as itself, not as a copy (#1369)
+- **check**: Passing a stream to any function consumes it (#1368)
+- **check**: Narrow with `is` a union that holds the tested type through its AnyVal member (#1401)
+- **check**: Report the function pushed into a list of another function type (#1393)
+- Allow a generic type before its declaration and name a generic type that refers to itself (#1296)
+- Test a narrowing that a later operand of its condition may have undone
+- Give the AnyVal-union narrowing its unsure flags
+- Test a narrowing that a call after the test may have undone
+- A function called before its definition returns its declared type
+- Report arguments outside a function's domain as runtime errors
+- A number literal keeps its value or is a compile error
+- Write std/random's constants as the UInt64 values they are
+- Keep a negated u64 literal as the wrapped value
+- Say what is wrong with a keyword as a name, a toInt64 argument and a callback's discarded value
+- Spread a sum variable as the variant an if test named
+- Keep accepting a keyword a pattern would bind, with a warning
+- Build a literal for a sum or Null slot as a value of that type, and give a variant's such field a whole slot
+- Release the reference a read of a variant's sum or Null field hands out
+- Take over the sum or Null field a narrowed variant projects from a map, and release the one a variant record copies from a node
+- Derive whether a projected record field is owned from how it is unboxed, and count the references every field type takes
+- SortBy over UInt64 keys read them as floats; UInt8 keys skipped the packed path
+- Widen unsigned integers to floats as unsigned
+- Say to type the empty object a read is from, and that toFloat64 needs no cast here
+- The toFloat64 message covers the unsigned types
+- Widen the numbers in a callback's literals to the result its caller expects
+- Hand on the warnings of an expression inside a string interpolation
+- Widen the numbers a written result type reaches the same way as one the caller fixes
+- Keep a suffixed literal in a callback at the type written
+- Say how to write a bare lambda that is not an argument
+- Check a callback result against the literal types its caller fixes
+- Type a returned value a second time without discarding it
+- Let the members of an expected union that a call can produce fix its result
+- Retry a call against union members only where its literals are what differ
+- Convert each element when a list is spread into one of another number type
+- Compare values of different kinds as unequal instead of panicking in code generation
+- Free a captured var's cell when a self-tail-calling function returns
+- Let a declared return type a one-expression body, and say what to write in six refusals
+- Keep the source walk for error advice free of unsafe code
+- Patch the back edge of the boxed reduce loop, and verify the module before the passes
+- Compare integers of every pair of types by value
+- Give a branch only Null takes a value of the merge's representation
+- Say that a stack overflow is one, on every thread the runtime runs code on
+- Report running out of memory, with the size asked for, in place of a crash
+- Name the file and line of checked conversion and record write faults
+- Write stream output out at out of memory, and leave fallible reads their Error
+- Restore the recoverable-allocation flag when the read unwinds
+- Name the path in every std/fs error about a file
+- Let a filter's optional reservation be refused
+- Convert a number entering a written union without its type
+- Refuse a union with a member the wanted union has no place for
+- Keep a branch's number type in an inferred join
+- Convert a number as it crosses into a union through a function value, generic call, iterator, spread or promise
+- Refuse reading a list or map of numbers as one of a union that lacks their type
+- See a converted function as the function it calls when a thread takes it, and never copy a list for a callback
+- Keep a list's element type where its callback takes a wider union, and convert the items as they reach it
+- Name a way to make a list of a wider union that works in a generic call
+- Raise a runtime error when parse* is given text that is not a number
+- Convert nothing on the way into a union that includes AnyVal
+
+### Documentation
+
+- Why recursive unions with literal-union fields are maps, and the packing that was not sound
+- Record the sort without a second copy as measured
+- Record the heap cut-off measurements
+- Record the one-table replaceAll chain as an idea
+- A replaced string is released in the store
+- Record the sizing of releasing top-level values
+- Record the double index test as not built
+- Link and cycle cache entries; build time left open
+- Record the element tag read, the unchecked union store and the split initialiser
+- Record mimalloc in lin and shared cache types as measured and not adopted
+- Mimalloc in lin is adopted
+- Record interpolation written in place
+- Record interpolation written in place
+- Record the string list and natural-order sort changes
+- Measured figures of the parallel capture copy
+- Measured figures of page reclaim with parallel capture copy, and of the pool watch
+- Regenerate the stdlib pages and the knucleotide IR snapshot (the fused map key's cold error call)
+- Keep the flat-array attribute comment on the function it describes
+- Update the knucleotide IR snapshot for the check on the miss path
+- Note the statically answered record test
+- Sum literals are built as nodes, and replacing a node in a list
+- What a thread pays for transparent huge pages
+
+### Features
+
+- DeepClone and shallowClone in std/object
+
+### Other
+
+- Merge commit 'b7639c45b' into perf/map-value-stack
+- Merge perf/map-value-stack into batch/41
+- Merge perf/loop-element-read into batch/41
+- Merge fix/1412-literal-takes-number into batch/41
+- Merge fix/omitted-null-in-map-slots into batch/41
+- Merge master into batch/41
+- Merge fix/1412-callback-substitution into batch/41
+- Merge feat/deep-clone into batch/41
+- Merge docs/literal-union-negative into batch/41
+- Merge master into batch/41
+- Merge 42b75b6b0463555f9f48a5142093dcdc44832ae1 into batch/42
+- Merge perf/filter-reserve into batch/42
+- Merge docs/small-heap-cutoffs into batch/42
+- Merge perf/slot-args into batch/42
+- Merge 820c0821e77bad7ea7baadaab4ffe0e9801d1186 into batch/42
+- Merge b6d2d30de2bd39480ee4750cbebf3cdcf1e255cd into batch/42
+- Merge fix/shared-clamp into batch/42
+- Merge fix/record-view-through-union into batch/43
+- Add sudoku to the cross-language suite
+- Merge d2ac0165e5aac02e8ad05ae4c4e4412672388add into batch/43
+- Merge abb6de9d8467159f458f5022fbd9999d4045f8fb into batch/43
+- Merge perf/slice-view-callbacks into batch/43
+- Merge perf/fast-builds into batch/43
+- Count instructions against a base compiler, once a batch
+- Merge perf/instruction-check into batch/43
+- Merge perf/interp-direct into batch/43
+- Merge perf/lin-mimalloc into batch/43
+- Merge commit 'ed1597772ab91c5e60aa679cc31bd0266b8c2cc7' into perf/scan-codegen
+
+# Conflicts:
+#	benchmarks/ir-snapshots/micro_map_rmw.txt
+#	benchmarks/ir-snapshots/micro_map_rmw_local.txt
+#	benchmarks/ir-snapshots/multifile_hotloop.txt
+#	crates/lin/tests/integration_topics/misc.rs
+- Merge perf/interp-direct docs into batch/43
+- Merge fix/inline-param-literal-union into batch/43
+- Merge fix/anyval-list-uaf into batch/43
+- Merge UInt64 text fix into batch/43
+- Merge fix for #1431 into batch/43
+- Merge commit '574a6fc84d8df855621f175e0fbd329b5837cc7a' into perf/narrow-int-maps
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__hashjoin__hashjoin.txt
+- Merge f96891845aa51d57195178f773d9bf01bab6502b into batch/43
+- Merge fix/1428-server-cycles into batch/43
+- Merge perf/settled-walk into batch/44
+- Merge perf/string-lists into batch/44
+- Merge perf/small-bigint into batch/44
+- Merge master into batch/44
+- Merge fix/fs-data-loss into batch/44
+- Merge the glob walk into batch/44
+- Merge perf/field-borrow-union-store into batch/44
+- Merge 5affcb8dda45d23c09e8e802c2f7006739fd1254 into batch/45
+- Merge c2c9b831072d71f3d1e722abdaa8890c0f32a325 into batch/45
+- Merge 2b19e299e1f67b17778da22fbe0186aea5fdd0f6 into batch/45
+- Merge fix/test-walk-loops into batch/46
+- Merge master into perf/union-records
+- Merge perf/union-records into batch/46
+- Merge perf/clamp-choice into batch/47
+- Merge perf/bigint-2 into batch/48
+- Merge perf/parallel-emit into batch/48
+- Merge fix/literal-fields into batch/49
+- Merge fix/checker-holes into batch/49
+- Merge fix/everyday-checks into batch/49
+- Merge the #1374 fix into batch/50
+- Merge perf/short-utf8-index into batch/50
+- Merge master into batch/50
+- Merge fix/branch-narrowing into batch/50
+- Merge perf/shared-captures into batch/51
+- Merge commit '89cfeafdd' into perf/thread-costs
+
+# Conflicts:
+#	docs/PERFORMANCE.md
+- Merge perf/thread-costs into batch/51
+- Merge master into batch/51
+- Merge perf/record-union-return into batch/51
+- Merge perf/get-or-insert into batch/52
+- Merge perf/map-lookup into batch/52
+- Merge bfe757c4dc9764be33bd1af76c2a3417398087d7 into batch/52
+- Merge 4e7b34765a86c8be3f448b6d1f30a6bdb1c083a6 into batch/52
+- Merge 6db4c014eaf3f219ca920451c537cae317133037 into batch/52
+- Merge perf/map-remove-amortised into batch/52
+- Merge perf/list-map-functions into batch/53
+- Merge master into batch/53
+- Merge commit '3c8944e3cdcaf7f81c9249a763138cd77cc3b70b' into perf/large-join
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/maps.rs
+- Merge perf/large-join into batch/53
+- Merge perf/runtime-one-codegen-unit into batch/53
+- Merge fix/forward-error-return into batch/53
+- Merge commit '0352a09124aa84fb8504f2990b6d22bf79a46fb6' into fix/string-number-functions
+- Merge fix/string-number-functions into batch/53
+- Merge the knucleotide IR snapshot into batch/53
+- Merge perf/template-and-helpers into batch/54
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/stdlib.rs
+- Merge fix/integer-literals into batch/54
+- Merge master into batch/54
+- Merge perf/internal-closure-wrappers into batch/54
+- Merge fix/known-type-checks into batch/54
+
+# Conflicts:
+#	crates/lin-parse/src/parser/mod.rs
+#	crates/lin/tests/integration_topics/checker.rs
+- Merge perf/union-literal-return into batch/54
+- Merge the union-literal leak fix into batch/54
+- Merge commit '3fb6dd69846b71de82b1a8d0f83a2345db40a410' into perf/float-sort
+- Merge perf/float-sort into batch/55b
+- Merge fix/unsigned-to-float into batch/55b
+- Merge inline swaps and comparator sorts into batch/55b
+
+# Conflicts:
+#	crates/lin-ir/src/lower/combinator.rs
+- Merge docs/map-walk into batch/55b
+- Merge perf/min-max into batch/55b
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/misc.rs
+#	docs/PERFORMANCE.md
+- Merge docs/map-walk into batch/55b
+- Merge the literal widening into batch/55b
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/checker.rs
+- Merge ce69aa5a6 into batch/56c
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/arrays.rs
+#	crates/lin/tests/integration_topics/misc.rs
+- Merge 406b8cd7c into batch/56c
+
+# Conflicts:
+#	crates/lin/tests/integration_topics/rc_leaks.rs
+- Merge the stack overflow message into batch/58
+
+### Performance
+
+- Store a string or list into a map without boxing it
+- **codegen**: Take a record element's address once per pass for inner loops
+- Check a thread copy's depth only when the stack is low
+- Choose a clone's copy mode once, at compile time
+- One copy of the deep part of a thread copy
+- Overwrite a counted map value inline
+- Keep a shaped map's conversion out of the frame of an integer-key store
+- Reserve the result of a filter over a large list
+- **codegen**: Take a record element's address once per pass for inner loops
+- **rc**: A runtime call that only reads is not a write
+- **runtime**: Build a replaced string once
+- Decode into one buffer per stream, without zeroing or regrowing it per chunk
+- Release a string replaced in a list inline
+- Keep a bounds clamp that several compares share
+- View a slice read inside callbacks
+- **link**: Run the bundled linker on one thread
+- **check**: Cache the type check of import cycles
+- **check**: Build the erased types only where an overload is chosen
+- Keep a module value's initialiser out of line
+- Read only the tag of a list element asked for nothing else
+- Store a freshly built union member without the runtime shape check
+- Write interpolated strings from generated code
+- Write up to 32 interpolation parts in place, with a test
+- **lin**: Allocate the compiler from mimalloc, without huge pages
+- **map**: Give { Int32: Int32 } maps 8-byte slots and 4-byte order entries
+- **check**: Share checked modules between resolutions
+- Tell a union member by its fields once its lists and maps have been walked
+- Split a string into characters straight into a presized list
+- Copy short pieces of a join without calling memcpy
+- Free a list of strings without a call per element
+- Sort strings and integers in natural order in the runtime, whatever the comparator is written as
+- **bignum**: Hold a BigInt that fits Int64 without digit storage
+- **ir**: No count on a field read past writes of the record's numbers
+- **runtime**: Store into a list of a union without walking what it takes as is
+- Std/fs reads and writes files with one copy of the content
+- Trim CSV stream fields as records are handed out
+- Hold the records of a recursive union as records
+- Keep compile time of recursive record unions linear
+- Rewrite a bounds clamp only where a loop recomputes it
+- Make std/bignum operators build fewer BigInts
+- Emit a large module's object code on several threads
+- Index short non-ASCII strings by counting character starts
+- Copy the captures of parallel tasks on their own threads
+- Let a free take over a page another thread has given up
+- Watch the pool queue briefly before a pool thread parks
+- Return unions of heap types in registers
+- Find the functions that return boxes with a worklist
+- Look a map entry up once when grouping into a map
+- Test 16 control bytes at once on long string-key probes
+- Inline catch_fault into its callers again
+- Record that 64-byte runtime alignment was measured and dropped
+- Sort records by several keys from extracted keys
+- Keep the key-column sort in its own runtime module
+- Import float_head in its test
+- Performance rows for keyed record sorts
+- Remove a key from a large map in amortised constant time
+- Size the set of unique over integers by what it holds
+- Read a walked map and the keys of an integer-keyed map at their own types
+- Read a borrowed element of a tagged list in place
+- Write a record's CSV fields without copying them
+- Validate a DateTime's fields without building a Date and a Time
+- Record the list and map function timings
+- Bank the map walk's IR snapshot
+- Start later elements' misses in walks of long record lists
+- Leave fields in list order to hardware prefetching
+- Fetch fields ahead only in the longest record lists
+- Record the field hint calls in the IR snapshots
+- Put the walk's hints behind one test and keep their calls out of the loop
+- Build the runtime as one codegen unit in release
+- Search from a position with the string's cursor, and repeat into one allocation
+- Build clamp, sign, isNaN and isFinite inline
+- Trim a number's text only when an end of it can be whitespace
+- Write string results once and search short strings back by their first byte
+- Check the fused map key's two ends in one path when both are inside the string
+- Check a substring map key's character boundaries only when the lookup misses
+- Write CSV records straight into the output
+- Give every function a program's module defines but main internal linkage
+- Answer a record test from the static type
+- Build an object literal in return position straight into its sum type node
+- Build a spread of a known variant into the node from its fields
+- Replace a sum node in a plain list without the general store path
+- Float lists sort in the runtime, and number sort keys without a branch on the keys
+- Keep the merge for nearly sorted floats, count out-of-place elements without a branch; docs
+- Swap record and string list slots inline, leave number lists alone, and sort narrowed difference comparators by key
+- Discard a swapping block's value, keep the two slot moves apart, document
+- Record the map walk measurements
+- Record the binary search and charCode measurements
+- Look for a letter to change a block at a time in toUpper and toLower
+- Choose between two values at each step of a three-way minimum or maximum
+- Record that O3 and loop unswitching are not worth adopting
+- Look at an expression before walking the type it is widened towards, and do not copy what a coercion wraps
+- No retain or release for a string constant that reaches a use through a merge
+- Walk a short list literal of numbers without making the list
+- Record the measured cost of a first string length
+- Shorten a record list inline on pop
+- Take the references of a copied record list in one loop
+- Write flags straight into their slots
+- Release nothing for the scalar slots of a freed tagged list
+
+### Refactor
+
+- **check**: Move import resolution and cycle checking into lin-check
 ## [2.1.1](https://github.com/Lin-Language/Lin/compare/v2.1.0...v2.1.1) - 2026-12-25
 
 2.1.1 fixes crashes and lost writes in 2.1.0, and makes many programs faster. If you use 2.1.0, please upgrade.
