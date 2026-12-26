@@ -79,7 +79,7 @@ impl Checker {
 
     /// Lossless integer widening `from` -> `to` (same signedness and no narrower, or unsigned into a
     /// strictly wider signed type).
-    fn int_widens_into(from: &Type, to: &Type) -> bool {
+    pub(super) fn int_widens_into(from: &Type, to: &Type) -> bool {
         let (Some(fw), Some(tw)) = (from.bit_width(), to.bit_width()) else { return false };
         from.is_integer()
             && to.is_integer()

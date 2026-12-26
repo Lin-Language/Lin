@@ -28,6 +28,7 @@ pub use helpers::{dynamic_container_record_item_bind, integer_range, weak_anyval
 mod intrinsics;
 mod literal_tails;
 mod pair_shape;
+mod literal_widen;
 mod ops;
 mod after_call;
 mod alias_written;
@@ -279,6 +280,8 @@ pub struct Checker {
     spread_as_tested: bool,
     /// Calls that end a callback body and whose values are discarded.
     discarded_results: Vec<(Span, Type)>,
+    /// Literals written with a type suffix, which no context retypes (spec §21).
+    suffixed_literals: std::collections::HashSet<(u32, u32, u32)>,
     /// Functions (by the start of their span) whose name is read before their definition is checked,
     /// by an earlier statement or by their own body. Such a reader holds the forward-declared
     /// signature, so the definition returns exactly the declared type.
@@ -414,6 +417,8 @@ pub struct Checker {
     /// keyed by name. Populated during `forward_declare_types` so error messages can show
     /// the source-level shape of a Named type even before `check_stmt` has resolved it.
     pub(crate) raw_type_decls: std::collections::HashMap<String, lin_parse::ast::TypeExpr>,
+    /// Lambdas whose body did not type towards the result their caller fixes.
+    failed_result_types: std::collections::HashSet<(u32, u32, u32)>,
     /// Expected RESULT type for the IMMEDIATELY-NEXT generic call/dot-call inference (ADR-017).
     /// Set by `check_expr` just before it falls through to `infer_expr` for a `Call`/`DotCall`
     /// whose context supplies an expected type; CONSUMED (taken) at the top of `infer_call`/
@@ -660,6 +665,7 @@ impl Checker {
             statement_call: false,
             spread_as_tested: false,
             discarded_results: Vec::new(),
+            suffixed_literals: Default::default(),
             read_early: std::collections::HashSet::new(),
             module_tag: String::new(),
             generic_tv_base: 0,
@@ -707,6 +713,7 @@ impl Checker {
             plain_sum_field_reads: false,
             coalesced_read: false,
             raw_type_decls: std::collections::HashMap::new(),
+            failed_result_types: Default::default(),
             expected_call_result: None,
             failed_written_fields: Vec::new(),
             written_field_depth: 0,
