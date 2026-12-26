@@ -2987,7 +2987,7 @@ impl Checker {
             ("toInt64", Type::Float32 | Type::Float64) => Some(format!(
                 "`toInt64` takes a `UInt64` and does not convert a `{arg_ty}`. `toInt32` from `std/number` truncates it toward zero (giving the nearest bound outside the `Int32` range), and the result can be used as an `Int64`"
             )),
-            ("toFloat64", Type::Int64 | Type::Float32 | Type::Float64) => Some(format!(
+            ("toFloat64", Type::Int64 | Type::UInt32 | Type::UInt64 | Type::Float32 | Type::Float64) => Some(format!(
                 "`toFloat64` takes an `Int32`. No call is needed here: this `{arg_ty}` can be used as a `Float64` as it is"
             )),
             _ => None,

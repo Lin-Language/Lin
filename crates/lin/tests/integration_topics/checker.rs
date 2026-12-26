@@ -7543,7 +7543,7 @@ val y = toInt64(f)
 
 #[test]
 fn test_to_float64_of_a_wider_number_says_no_cast_is_needed() {
-    for ty in ["Int64", "Float32", "Float64"] {
+    for ty in ["Int64", "UInt32", "UInt64", "Float32", "Float64"] {
         let (ok, err) = check_source(&format!(
             "import {{ toFloat64 }} from \"std/number\"\nval f = (v: {ty}): Float64 => toFloat64(v)\n"
         ));
