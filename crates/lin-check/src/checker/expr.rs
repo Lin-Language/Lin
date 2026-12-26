@@ -4406,10 +4406,12 @@ impl Checker {
         }
 
         // Arm 5 — structural subtype collapse: standard path.
-        if self.types_compatible(&then_ty, &else_ty) {
+        // A branch whose number the other has no place for under its own type stays a member, so that
+        // the value keeps it.
+        if self.types_compatible(&then_ty, &else_ty) && !crate::compat::number_needs_conversion(&then_ty, &else_ty) {
             return else_ty;
         }
-        if self.types_compatible(&else_ty, &then_ty) {
+        if self.types_compatible(&else_ty, &then_ty) && !crate::compat::number_needs_conversion(&else_ty, &then_ty) {
             return then_ty;
         }
 

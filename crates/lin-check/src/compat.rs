@@ -1788,6 +1788,15 @@ pub fn number_member<'a>(from: &Type, members: &'a [Type]) -> Option<&'a Type> {
         .min_by_key(|m| (m.is_float(), if m.is_float() { u8::from(**m != Type::Float64) } else { m.bit_width().unwrap_or(64) }, !m.is_signed()))
 }
 
+/// Whether a number held by a `from` has to be converted to be one of the members of the union `to`.
+pub fn number_needs_conversion(from: &Type, to: &Type) -> bool {
+    let Type::Union(to) = to else { return false };
+    match from {
+        Type::Union(from) => from.iter().any(|m| number_member(m, to).is_some()),
+        other => number_member(other, to).is_some(),
+    }
+}
+
 /// The tag a boxed number of type `ty` carries.
 fn boxed_number_tag(ty: &Type) -> Option<u8> {
     use lin_common::tags::*;
