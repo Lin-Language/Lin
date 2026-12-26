@@ -2263,12 +2263,7 @@ impl<'ctx> Codegen<'ctx> {
                 } else {
                     self.unbox_tagged_val_to_type(tagged, fty)
                 };
-                // A sum or nullable sum field is handed back as a FRESH +1 `*SumNode` (or null) the struct takes
-                // verbatim; a nested packed record is likewise projected fresh.
-                let owned = (matches!(fty, Type::Object { .. }) && Self::sealed_fields(fty).is_some())
-                    || Self::is_sum_type(fty)
-                    || Type::nullable_sum(fty).is_some();
-                (v, fty.clone(), owned)
+                (v, fty.clone(), Self::unbox_is_fresh(fty))
             }
         }
     }

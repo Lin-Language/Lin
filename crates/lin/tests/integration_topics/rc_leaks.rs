@@ -13510,3 +13510,69 @@ val by = (a: R, b: R): Int32 => if a["name"] < b["name"] then -1 else if a["name
 range(0, {n}).for(i => rows.sort(by))
 "#), "multi_key_sort");
 }
+
+/// A union held as a map, narrowed to a variant, projects a record out of the map's boxes. The
+/// references that takes are inside codegen, where the ownership verifiers do not look, so every
+/// field type is run through every use of the narrowed value and counted.
+#[test]
+fn test_no_leak_projecting_a_narrowed_variant_for_every_field_type() {
+    let fields = [
+        ("Inner | Null", r#"{ "t": "s", "v": "s${x}" }"#),
+        ("Inner", r#"{ "t": "s", "v": "s${x}" }"#),
+        ("R | Null", r#"{ "a": "r${x}" }"#),
+        ("R", r#"{ "a": "r${x}" }"#),
+        ("String | Null", r#""w${x}""#),
+        ("String", r#""w${x}""#),
+        ("Int32[] | Null", "[1, 2]"),
+        ("{ String: Int32 }", r#"{ "z": 1 }"#),
+        ("R | String", r#"{ "a": "u${x}" }"#),
+        (r#"{ "b": String }"#, r#"{ "b": "o${x}" }"#),
+        (r#"{ "b": String } | Null"#, r#"{ "b": "o${x}" }"#),
+        ("Inner[]", r#"[{ "t": "s", "v": "l${x}" }]"#),
+        ("R[]", r#"[{ "a": "l${x}" }]"#),
+        ("(Int64) => Int64", "(y: Int64): Int64 => y + x"),
+        ("Float64 | Null", "1.5"),
+        ("Int64 | String", r#""q${x}""#),
+        ("Tree", r#"{ "t": "node", "l": { "t": "leaf" }, "r": { "t": "leaf" } }"#),
+        ("Tree | Null", r#"{ "t": "node", "l": { "t": "leaf" }, "r": { "t": "leaf" } }"#),
+    ];
+    let uses = [
+        ("spread", "S", "  return match b\n    is V => { ...b }\n    else => b"),
+        ("pass", "S", "  match b\n    is V => return use(b)\n    else => return b"),
+        ("bind", "S", "  match b\n    is V =>\n      val c: V = b\n      return c\n    else => return b"),
+        ("read", "S", "  match b\n    is V =>\n      val f = b[\"f\"]\n      return { \"k\": \"v0\", \"f\": f }\n    else => return b"),
+        ("eq", "Boolean", "  match b\n    is V => return b == { ...b }\n    else => return false"),
+    ];
+    let mut types = String::new();
+    let mut calls = String::new();
+    for (i, (ty, literal)) in fields.iter().enumerate() {
+        types.push_str(&format!(
+            "type V{i} = {{ \"k\": \"v0\", \"f\": {ty} }}\ntype S{i} = V{i} | W\nval use{i} = (v: V{i}): V{i} => v\n\
+             val mk{i} = (x: Int64): S{i} =>\n  return {{ \"k\": \"v0\", \"f\": {literal} }}\n"
+        ));
+        for (name, result, body) in uses {
+            let result = if result == "S" { format!("S{i}") } else { result.to_string() };
+            let body = body.replace("is V ", &format!("is V{i} ")).replace("is V\n", &format!("is V{i}\n"));
+            let body = body.replace(": V = ", &format!(": V{i} = ")).replace("use(", &format!("use{i}("));
+            types.push_str(&format!("val {name}{i} = (b: S{i}): {result} =>\n{body}\n"));
+            calls.push_str(&format!("  val r_{name}{i} = {name}{i}(mk{i}(3i64))\n"));
+        }
+    }
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+type Inner = {{ "t": "n", "v": Int64 }} | {{ "t": "s", "v": String }}
+type R = {{ "a": String }}
+type Tree = {{ "t": "leaf" }} | {{ "t": "node", "l": Tree, "r": Tree }}
+type W = {{ "k": "v1", "f": Int32 }}
+{types}var n = 0
+range(0, {n}).for(i =>
+{calls}  n = n + 1
+)
+print(n)
+"#
+        )
+    };
+    assert_no_per_call_leak(prog, "narrowed_variant_projection");
+}
