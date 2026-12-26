@@ -45,6 +45,27 @@ fn sealed_seq_int_key_layout(fields: &indexmap::IndexMap<String, Type>) -> Optio
 /// A record layout's descriptor, and the fields it places.
 pub(crate) type FieldLayout<'ctx> = (inkwell::values::PointerValue<'ctx>, indexmap::IndexMap<String, Type>);
 
+const PREFETCH_DISTANCE: u64 = 16;
+
+/// A map the lookups of a walked list's elements go to, and its hint.
+pub(crate) struct HintedMap<'a, 'ctx> {
+    pub(crate) map: HintedMapValue<'ctx>,
+    pub(crate) hint: &'a lin_ir::ir::LookupHint,
+}
+
+pub(crate) enum HintedMapValue<'ctx> {
+    Value(BasicValueEnum<'ctx>),
+    /// The global the map is bound in, null until the binding is initialised.
+    Global(inkwell::values::PointerValue<'ctx>),
+}
+
+struct PrefetchWalk<'ctx> {
+    data: inkwell::values::PointerValue<'ctx>,
+    idx: inkwell::values::IntValue<'ctx>,
+    len: inkwell::values::IntValue<'ctx>,
+    done: inkwell::basic_block::BasicBlock<'ctx>,
+}
+
 impl<'ctx> Codegen<'ctx> {
 
     /// An array container, also behind a union whose only other member is `Null` (#713): its element
@@ -2975,22 +2996,212 @@ impl<'ctx> Codegen<'ctx> {
     ///   `data + actual*stride + (field_off - SEALED_HEADER)`; stride is loaded from `arr+32`.
     ///
     /// `arr_ty` is `Array(elem)`. LinArray layout: len u64 @ 8, data ptr @ 24, stride u32 @ 32.
-    /// Fetch the record `PREFETCH_DISTANCE` elements after `idx` into cache. Only a pointer-backed
-    /// (0xFD) list has records to fetch; the element pointer is read only inside the list's length.
-    /// A list shorter than `PREFETCH_MIN_LEN` stays in cache, where the hint only costs time.
+    /// Fetch the record `PREFETCH_DISTANCE` elements after `idx` into cache, what the pointer
+    /// `fields` of a nearer one point at, and start the lookups of later elements in `maps`. All of it
+    /// lies behind the test of the list's length.
     pub(crate) fn compile_ir_prefetch_elem(
         &mut self,
         arr: BasicValueEnum<'ctx>,
         idx: BasicValueEnum<'ctx>,
         arr_ty: &Type,
         arr_repr: &lin_ir::repr::Repr,
+        fields: &[String],
+        maps: &[HintedMap<'_, 'ctx>],
     ) {
-        const PREFETCH_DISTANCE: u64 = 16;
+        let Some(walk) = self.begin_prefetch(arr, idx, arr_ty, arr_repr) else { return };
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let ahead = self.builder.int_add(walk.idx, i64_ty.const_int(PREFETCH_DISTANCE, false), "pf_ahead");
+        let off = self.builder.int_mul(ahead, i64_ty.const_int(8, false), "pf_off");
+        let slot = unsafe { self.builder.gep(self.context.i8_type(), walk.data, &[off], "pf_slot") };
+        let record = self.builder.load(ptr_ty, slot, "pf_record");
+        let prefetch = inkwell::intrinsics::Intrinsic::find("llvm.prefetch")
+            .and_then(|i| i.get_declaration(&self.module, &[ptr_ty.into()]))
+            .expect("llvm.prefetch");
+        let i32_ty = self.context.i32_type();
+        // read, keep in all cache levels, data cache
+        self.builder.call(prefetch, &[record.into(), i32_ty.const_zero().into(), i32_ty.const_int(3, false).into(), i32_ty.const_int(1, false).into()], "");
+        if let Some(layout) = arr_repr.packed_sealed_array_layout() {
+            let mask = Self::prefetch_field_mask(layout, fields);
+            if mask != 0 {
+                let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+                let fields_b = self.context.append_basic_block(llvm_fn, "pf_fields");
+                let after_b = self.context.append_basic_block(llvm_fn, "pf_fields_done");
+                let min = i64_ty.const_int(crate::codegen::PREFETCH_FIELDS_MIN_LEN, false);
+                let long = self.builder.int_compare(IntPredicate::UGE, walk.len, min, "pf_fields_long");
+                self.builder.conditional_branch(long, fields_b, after_b);
+                self.builder.position_at_end(fields_b);
+                self.emit_prefetch_fields(walk.data, walk.idx, walk.len, mask);
+                self.builder.unconditional_branch(after_b);
+                self.builder.position_at_end(after_b);
+            }
+            for hinted in maps {
+                self.emit_prefetch_lookup(&walk, layout, hinted);
+            }
+        }
+        self.builder.unconditional_branch(walk.done);
+        self.builder.position_at_end(walk.done);
+    }
+
+    /// Start the lookups later elements of `walk` make in a large enough map.
+    fn emit_prefetch_lookup(
+        &mut self,
+        walk: &PrefetchWalk<'ctx>,
+        layout: &indexmap::IndexMap<String, Type>,
+        hinted: &HintedMap<'_, 'ctx>,
+    ) {
+        // A table with fewer slots than this mostly stays in cache, where the hints only cost time.
+        const PREFETCH_MIN_CAP: u64 = 1024 * 1024;
+        let hint = hinted.hint;
+        // The kind numbers of `lin_prefetch_lookup`.
+        let kind = match layout.get(&hint.key_field) {
+            Some(Type::Int32) => 0,
+            Some(Type::UInt32) => 1,
+            Some(Type::Int64 | Type::UInt64) => 2,
+            Some(Type::Str) => 3,
+            _ => return,
+        };
+        let key_off = Self::sealed_field_layout(layout, &hint.key_field).0;
+        let value_mask = match &hint.map_ty {
+            Type::Map { value, .. } => Type::sealed_array_elem(&Type::Array(value.clone()))
+                .map_or(0, |v| Self::prefetch_field_mask(v, &hint.value_fields)),
+            _ => return,
+        };
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let done_b = self.context.append_basic_block(llvm_fn, "pf_map_done");
+        let map = match hinted.map {
+            HintedMapValue::Value(v) => v,
+            HintedMapValue::Global(global) => self.builder.load(ptr_ty, global, "pf_global"),
+        };
+        if !map.is_pointer_value() {
+            self.builder.unconditional_branch(done_b);
+            self.builder.position_at_end(done_b);
+            return;
+        }
+        let map = map.into_pointer_value();
+        if let HintedMapValue::Global(_) = hinted.map {
+            let set_b = self.context.append_basic_block(llvm_fn, "pf_map_set");
+            let unset = self.builder.build_is_null(map, "pf_unset").unwrap();
+            self.builder.conditional_branch(unset, done_b, set_b);
+            self.builder.position_at_end(set_b);
+        }
+        // `LinMap::cap` is at +8.
+        let cap_p = unsafe { self.builder.gep(self.context.i8_type(), map, &[i64_ty.const_int(8, false)], "pf_cap_p") };
+        let cap = self.builder.load(i32_ty, cap_p, "pf_cap").into_int_value();
+        let large = self.builder.int_compare(IntPredicate::UGE, cap, i32_ty.const_int(PREFETCH_MIN_CAP, false), "pf_large");
+        let lookup_b = self.context.append_basic_block(llvm_fn, "pf_lookup");
+        self.builder.conditional_branch(large, lookup_b, done_b);
+        self.builder.position_at_end(lookup_b);
+        self.call_prefetch_stub(
+            "lin_prefetch_lookup",
+            &[ptr_ty.into(), ptr_ty.into(), i64_ty.into(), i64_ty.into(), i32_ty.into(), i32_ty.into(), i64_ty.into()],
+            &[
+                map.into(),
+                walk.data.into(),
+                walk.idx.into(),
+                walk.len.into(),
+                i32_ty.const_int(key_off, false).into(),
+                i32_ty.const_int(kind, false).into(),
+                i64_ty.const_int(value_mask, false).into(),
+            ],
+        );
+        self.builder.unconditional_branch(done_b);
+        self.builder.position_at_end(done_b);
+    }
+
+    /// Call the runtime hint `name` through a cold stub that preserves the registers, so that a loop
+    /// which never takes the path is allocated as if the call were not there.
+    fn call_prefetch_stub(
+        &mut self,
+        name: &str,
+        params: &[inkwell::types::BasicMetadataTypeEnum<'ctx>],
+        args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+    ) {
+        /// LLVM's `preserve_mostcc`.
+        const PRESERVE_MOST: u32 = 14;
+        let stub_name = format!("__{name}_stub");
+        let stub = match self.module.get_function(&stub_name) {
+            Some(stub) => stub,
+            None => {
+                let fn_ty = self.context.void_type().fn_type(params, false);
+                let target = self.get_or_declare_fn(name, fn_ty);
+                let stub = self.module.add_function(&stub_name, fn_ty, Some(inkwell::module::Linkage::Internal));
+                stub.set_call_conventions(PRESERVE_MOST);
+                self.mark_user_fn_nounwind(stub);
+                for attribute in ["cold", "noinline"] {
+                    let kind = inkwell::attributes::Attribute::get_named_enum_kind_id(attribute);
+                    stub.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(kind, 0));
+                }
+                // It reads and writes nothing the generated code depends on: `memory(read,
+                // inaccessiblemem: readwrite)` in LLVM's packing of two bits for each kind of memory.
+                let memory = inkwell::attributes::Attribute::get_named_enum_kind_id("memory");
+                if memory != 0 {
+                    stub.add_attribute(inkwell::attributes::AttributeLoc::Function, self.context.create_enum_attribute(memory, 1 | 3 << 2 | 1 << 4 | 1 << 6));
+                }
+                let saved_bb = self.builder.get_insert_block();
+                let saved_dbg = self.enter_helper_fn_dbg();
+                let entry = self.context.append_basic_block(stub, "entry");
+                self.builder.position_at_end(entry);
+                let forwarded: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                    stub.get_params().into_iter().map(Into::into).collect();
+                self.builder.call(target, &forwarded, "");
+                self.builder.r#return(None);
+                if let Some(bb) = saved_bb {
+                    self.builder.position_at_end(bb);
+                }
+                self.leave_helper_fn_dbg(saved_dbg);
+                stub
+            }
+        };
+        self.builder.call(stub, args, "").set_call_convention(PRESERVE_MOST);
+    }
+
+    /// Bit `n` set for each of `fields` that lies `8n` bytes into a record of `layout`.
+    pub(crate) fn prefetch_field_mask(layout: &indexmap::IndexMap<String, Type>, fields: &[String]) -> u64 {
+        fields
+            .iter()
+            .filter(|f| layout.contains_key(f.as_str()))
+            .map(|f| Self::sealed_field_layout(layout, f).0 / 8)
+            .filter(|&word| word < 64)
+            .fold(0, |mask, word| mask | 1 << word)
+    }
+
+    /// Fetch ahead what the pointers `mask` names in a record after `idx` point at.
+    pub(crate) fn emit_prefetch_fields(
+        &mut self,
+        data: inkwell::values::PointerValue<'ctx>,
+        idx: inkwell::values::IntValue<'ctx>,
+        len: inkwell::values::IntValue<'ctx>,
+        mask: u64,
+    ) {
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        self.call_prefetch_stub(
+            "lin_prefetch_fields",
+            &[ptr_ty.into(), i64_ty.into(), i64_ty.into(), i64_ty.into()],
+            &[data.into(), idx.into(), len.into(), i64_ty.const_int(mask, false).into()],
+        );
+    }
+
+    /// The gate every hint of a record-list walk sits behind: the list is long, holds pointers (0xFD)
+    /// and has an element `PREFETCH_DISTANCE` after `idx`. Leaves the builder in the block taken then,
+    /// which the caller ends with a branch to `done`. A list shorter than `PREFETCH_MIN_LEN` stays in
+    /// cache, where a hint only costs time.
+    fn begin_prefetch(
+        &mut self,
+        arr: BasicValueEnum<'ctx>,
+        idx: BasicValueEnum<'ctx>,
+        arr_ty: &Type,
+        arr_repr: &lin_ir::repr::Repr,
+    ) -> Option<PrefetchWalk<'ctx>> {
         const PREFETCH_MIN_LEN: u64 = 128 * 1024;
         if !arr.is_pointer_value() || !idx.is_int_value() || Self::sealed_array_elem(arr_ty).is_none()
             || arr_repr.packed_sealed_array_layout().is_none()
         {
-            return;
+            return None;
         }
         let arr_ptr = arr.into_pointer_value();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
@@ -3018,24 +3229,12 @@ impl<'ctx> Codegen<'ctx> {
         let etag = self.builder.load(i8_ty, etag_p, "pf_etag").into_int_value();
         let pointers = self.builder.int_compare(IntPredicate::EQ, etag, i8_ty.const_int(0xFD, false), "pf_fd");
         let go = self.builder.and(inside, pointers, "pf_go");
-
         self.builder.conditional_branch(go, fetch_b, done_b);
 
         self.builder.position_at_end(fetch_b);
         let data_pp = header(self, 24, "pf_data_pp");
         let data = self.builder.load(ptr_ty, data_pp, "pf_data").into_pointer_value();
-        let off = self.builder.int_mul(ahead, i64_ty.const_int(8, false), "pf_off");
-        let slot = unsafe { self.builder.gep(i8_ty, data, &[off], "pf_slot") };
-        let record = self.builder.load(ptr_ty, slot, "pf_record");
-        let prefetch = inkwell::intrinsics::Intrinsic::find("llvm.prefetch")
-            .and_then(|i| i.get_declaration(&self.module, &[ptr_ty.into()]))
-            .expect("llvm.prefetch");
-        let i32_ty = self.context.i32_type();
-        // read, keep in all cache levels, data cache
-        self.builder.call(prefetch, &[record.into(), i32_ty.const_zero().into(), i32_ty.const_int(3, false).into(), i32_ty.const_int(1, false).into()], "");
-        self.builder.unconditional_branch(done_b);
-
-        self.builder.position_at_end(done_b);
+        Some(PrefetchWalk { data, idx, len, done: done_b })
     }
 
     pub(crate) fn compile_ir_sealed_array_field_get(

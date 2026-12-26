@@ -1933,6 +1933,190 @@ pub unsafe extern "C" fn lin_map_get_int_into(map: *const LinMap, key: i64, out:
     value_in_slot(map, find_slot_int(map, key_bits, khash), out)
 }
 
+/// Cache hints for a loop over a list of records that looks each record's key up in `map`: starts, for
+/// records after `i` of the `len` in `data`, the reads their lookups will make. The key is `key_off`
+/// bytes into a record and of `key_kind` 0 `Int32`, 1 `UInt32`, 2 a 64-bit integer or 3 a String.
+/// Bit `n` of `value_mask` names a pointer `8n` bytes into a record found, whose target is read too.
+/// Each step of a lookup reads what the one before it fetched, so the steps run at falling distances.
+/// Reads only.
+///
+/// # Safety
+/// `map` is null or a map, and `data` holds `len` record pointers, each null or live.
+#[no_mangle]
+pub unsafe extern "C" fn lin_prefetch_lookup(
+    map: *const LinMap,
+    data: *const *const u8,
+    i: u64,
+    len: u64,
+    key_off: u32,
+    key_kind: u32,
+    value_mask: u64,
+) {
+    if map.is_null() || (*map).ctrl.is_null() {
+        return;
+    }
+    if (key_kind == 3) != ((*map).key_kind == KEY_KIND_STRING) {
+        return;
+    }
+    let key = |ahead: u64| -> Option<u64> {
+        let j = i.wrapping_add(ahead);
+        if j >= len {
+            return None;
+        }
+        let record = *data.add(j as usize);
+        if record.is_null() {
+            return None;
+        }
+        let at = record.add(key_off as usize);
+        Some(match key_kind {
+            0 => *(at as *const i32) as i64 as u64,
+            1 => *(at as *const u32) as u64,
+            _ => *(at as *const u64),
+        })
+    };
+    // A String key is read through a pointer of its own, fetched ahead with the record's fields.
+    let (table, value, fields) = (if key_kind == 3 { 12 } else { 16 }, 8, 4);
+    if let Some(k) = key(table) {
+        prefetch_home(map, k, key_kind);
+    }
+    if (*map).key_kind == KEY_KIND_NARROW {
+        return;
+    }
+    if let Some((_, found)) = key(value).and_then(|k| likely_value(map, k, key_kind)) {
+        prefetch_read(found);
+    }
+    if value_mask == 0 {
+        return;
+    }
+    let Some((tag, record)) = key(fields).and_then(|k| likely_value(map, k, key_kind)) else { return };
+    if tag != crate::tagged::TAG_RECORD as u32 || record.is_null() {
+        return;
+    }
+    // The record may have another layout than the one the offsets are of.
+    let size = *(record.add(4) as *const u32) as usize;
+    let mut mask = value_mask;
+    while mask != 0 {
+        let at = mask.trailing_zeros() as usize * 8;
+        mask &= mask - 1;
+        if at + 8 <= size {
+            prefetch_read(*(record.add(at) as *const *const u8));
+        }
+    }
+}
+
+/// The value kind and value word of the first entry whose control byte matches `key`'s. The keys are
+/// not compared: a String key's is behind a pointer this would wait on (it is fetched ahead instead),
+/// and a wrong entry only makes a wasted hint.
+#[inline]
+unsafe fn likely_value(map: *const LinMap, key: u64, key_kind: u32) -> Option<(u32, *const u8)> {
+    let vk = (*map).value_kind;
+    if (*map).key_kind == KEY_KIND_DENSE {
+        if key >= (*map).cap as u64 || !dense_is_present((*map).ctrl, key) || vk == VKIND_MIXED {
+            return None;
+        }
+        return Some((vk, *((*map).slots as *const *const u8).add(key as usize)));
+    }
+    let hash = if key_kind == 3 { hash_string_key(key as *const LinString) } else { int_key_hash(key) };
+    let mask = (*map).cap as usize - 1;
+    let h2 = h2_of(hash);
+    for step in 0..16 {
+        let idx = (hash as usize + step) & mask;
+        let ctrl = *(*map).ctrl.add(idx);
+        if ctrl == CTRL_EMPTY {
+            return None;
+        }
+        if ctrl == h2 {
+            let slot = slot_at((*map).slots, idx, slot_stride(vk));
+            if key_kind == 3 {
+                prefetch_read(*(slot as *const *const u8));
+            }
+            if vk == VKIND_MIXED {
+                return None;
+            }
+            return Some((vk, *(slot.add(SLOT_VAL_OFF) as *const *const u8)));
+        }
+    }
+    None
+}
+
+/// Fetch the table entry a lookup of `key` starts at.
+#[inline]
+unsafe fn prefetch_home(map: *const LinMap, key: u64, key_kind: u32) {
+    let cap = (*map).cap as u64;
+    let vk = (*map).value_kind;
+    if (*map).key_kind == KEY_KIND_DENSE {
+        if key < cap {
+            prefetch_read((*map).ctrl.add((key / 64 * 8) as usize));
+            prefetch_read((*map).slots.add(key as usize * value_bytes(vk)));
+        }
+        return;
+    }
+    let hash = if key_kind == 3 { hash_string_key(key as *const LinString) } else { int_key_hash(key) };
+    let idx = (hash & (cap - 1)) as usize;
+    let stride = if (*map).key_kind == KEY_KIND_NARROW { std::mem::size_of::<NarrowSlot>() } else { slot_stride(vk) };
+    prefetch_read((*map).ctrl.add(idx));
+    prefetch_read((*map).slots.add(idx * stride));
+}
+
+/// Fetch the targets of the pointers bit `n` of `mask` names, `8n` bytes into a record some elements
+/// after `i` of the `len` in `data`. Only where the same targets of the record at `i` and the one after
+/// it lie apart: blocks in list order are the processor's own prefetching's to fetch, and even reading
+/// a later record to find them disturbs it.
+///
+/// # Safety
+/// `data` holds `len` record pointers, those from `i` on each null or a live record the named words lie
+/// inside.
+#[no_mangle]
+pub unsafe extern "C" fn lin_prefetch_fields(data: *const *const u8, i: u64, len: u64, mut mask: u64) {
+    const DISTANCE: u64 = 12;
+    const NEAR: usize = 4096;
+    let j = i.wrapping_add(DISTANCE);
+    if i >= len || j >= len {
+        return;
+    }
+    let here = *data.add(i as usize);
+    let next = *data.add(i as usize + 1);
+    if here.is_null() || next.is_null() {
+        return;
+    }
+    let mut apart = 0u64;
+    while mask != 0 {
+        let at = mask.trailing_zeros() as usize * 8;
+        let word = mask & mask.wrapping_neg();
+        mask &= mask - 1;
+        if (*(here.add(at) as *const usize)).abs_diff(*(next.add(at) as *const usize)) > NEAR {
+            apart |= word;
+        }
+    }
+    if apart == 0 {
+        return;
+    }
+    let record = *data.add(j as usize);
+    if record.is_null() {
+        return;
+    }
+    while apart != 0 {
+        let at = apart.trailing_zeros() as usize * 8;
+        apart &= apart - 1;
+        prefetch_read(*(record.add(at) as *const *const u8));
+    }
+}
+
+/// Ask for the line at `p` ahead of a read. Any address is allowed.
+#[inline(always)]
+fn prefetch_read(p: *const u8) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(p as *const i8);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("prfm pldl1keep, [{0}]", in(reg) p, options(nostack, readonly, preserves_flags));
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let _ = p;
+}
+
 /// The value under `key` in an Int or dense map, borrowed by value.
 #[inline]
 pub(crate) unsafe fn map_value_int(map: *const LinMap, key: i64) -> Option<TaggedVal> {
