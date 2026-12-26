@@ -2577,7 +2577,9 @@ impl Checker {
                         // The body's own type parameters are settled types here; unsolved ones are not.
                         if !param.contains_generic_var() || !crate::compat::contains_free_type_var(&param) {
                             let mut value = std::mem::replace(arg, TypedExpr::NullLit(span));
-                            if !generic {
+                            // A generic callee's parameter is written only once its type parameters
+                            // are bound; its literal callbacks were typed against the bound one.
+                            if !generic || !matches!(value, TypedExpr::Function { .. }) && !param.contains_type_var() {
                                 value = self.enter_written_union(value, &param);
                             }
                             *arg = if generic && !self.callee_compares_by_equality(func) && !self.callee_reads_any_kind(func, i, &param) {

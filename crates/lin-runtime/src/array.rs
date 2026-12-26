@@ -2932,6 +2932,21 @@ pub unsafe extern "C-unwind" fn lin_array_slice_tagged(arr: *const LinArray, sta
     out
 }
 
+/// A new list of `arr`'s elements, each retagged by `lin_tagged_retag`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_retag(arr: *const LinArray, retags: u64) -> *mut LinArray {
+    let len = if arr.is_null() { 0 } else { (*arr).len };
+    let out = lin_array_alloc(len.max(1));
+    for i in 0..len as i64 {
+        let held = lin_array_get_tagged(arr, i);
+        let wanted = crate::tagged::lin_tagged_retag(held as *const u8, retags);
+        lin_push_dyn(out, wanted as *const crate::tagged::TaggedVal);
+        crate::tagged::lin_tagged_release(wanted);
+        crate::tagged::lin_tagged_release(held as *mut u8);
+    }
+    out
+}
+
 /// Read element `i` of any numeric-bearing array (flat scalar or tagged) as `(int, float, is_float)`.
 unsafe fn array_elem_num(arr: *const LinArray, i: usize) -> (i128, f64, bool) {
     use crate::tagged::*;

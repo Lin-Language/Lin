@@ -5152,3 +5152,165 @@ fn test_a_union_with_a_member_left_over_is_refused_wherever_it_is_wanted() {
         }
     }
 }
+
+/// A number crossing into a union one value at a time is converted as it crosses: an argument or
+/// result of a function value, a generic call, an iterator's item and a spread element.
+#[test]
+fn test_numbers_are_converted_as_they_cross_into_a_union() {
+    let src = r#"import { print } from "std/io"
+import { map, range, for, filter, reduce, iterOf, iter } from "std/iter"
+import { length } from "std/array"
+import { async, await, parallel, race, timeout } from "std/async"
+
+type U = Float64 | String
+type H = { "f": (Int32) => String }
+val show = (v: U): String => if v is Float64 then "decimal ${v}" else "text ${v.length()}"
+val two = (v: U, n: Int32 = 1): String => show(v)
+val apply = (f: (Int32) => String, n: Int32): String => f(n)
+val again = (f: (Int32) => String, n: Int32): String => if n == 0 then f(7) else again(f, n - 1)
+val result = (f: () => U): String => show(f())
+val pick = <T>(a: T, b: T): T => b
+val second = <T>(a: T[], b: T): T => b
+val make = (): () => U =>
+  val n: Int32 = 4
+  return () => n
+
+val k: Int32 = 3
+val u: U = "s"
+print(apply(show, k))
+print(again(show, 1000))
+val named: (Int32) => String = show
+print(again(named, 3))
+val fewer: (Int32) => String = two
+print(fewer(k))
+val literal: (Int32) => String = (v: U): String => show(v)
+print(literal(k))
+val kept: (Int32) => U = (n: Int32): Int32 =>
+  if n > 0 then return n
+  return k
+print(show(kept(1)))
+print(show(kept(0)))
+val answer = (): Int32 => k
+print(result(answer))
+print(result(() => k))
+print(show(make()()))
+val returned = (): (Int32) => String => show
+print(returned()(k))
+val held: H = { "f": show }
+print(held["f"](k))
+val listed: ((Int32) => String)[] = [show]
+listed.for(f => print(f(k)))
+val maybe: ((Int32) => String) | Null = show
+if maybe != null then print(maybe(k))
+var changed: (Int32) => String = (n: Int32): String => "int ${n}"
+changed = show
+print(changed(k))
+val twice = (n: Int32): Int32 => n * 2
+val mapped: U[] = [1, 2].map(twice)
+mapped.for(v => print(show(v)))
+
+print(show(pick(u, k)))
+print(show(second([u], k)))
+print(show([1].filter(x => x > 9).reduce(k, (a: U, x: Int32): U => a)))
+
+val spread: U[] = [...[k], u]
+spread.for(v => print(show(v)))
+val halves: Float32[] = [1.5]
+val wide: (Float64 | Null)[] = [...halves]
+if wide[0] is Float64 then print("decimal ${wide[0]}")
+val bytes: UInt8[] = [200]
+val mixed: (Int64 | String)[] = [...bytes]
+if mixed[0] is Int64 then print("int ${mixed[0]}")
+
+val items = (xs: Iterator<U>): Null => xs.for(v => print(show(v)))
+val first = (xs: U[]): String => show(xs[0])
+items(range(k, 5))
+print(first(range(k, 5)))
+items(iterOf([k]))
+print(first(iter(() => 0, s => s < 1, s => s + 1, s => s)))
+
+range(0, 200).for(i =>
+  val f: (Int32) => String = show
+  val h: H = { "f": f }
+  val s = h["f"](i)
+  val xs: U[] = [...[i]]
+  if i == 199 then print("${s} ${show(xs[0])}")
+)
+val done = await(async((): String => apply(named, 9)))
+print("${done}")
+val count: Promise<Int32> = async((): Int32 => k)
+val late: Promise<U> = count
+val got = await(late)
+if got is Error then print("error") else print(show(got))
+val both: Promise<U>[] = [count, async((): Int32 => 4)]
+val results: (U | Error)[] = parallel(both)
+results.for(r => if r is Error then print("error") else print(show(r)))
+val first_of: Promise<U> = race([late])
+val won = await(first_of)
+if won is Error then print("error") else print(show(won))
+val timed: Promise<U | Null> = timeout(count, 5000)
+val in_time = await(timed)
+if in_time is Float64 then print("decimal ${in_time}")
+"#;
+    let out = run(src);
+    let expected = [
+        "decimal 3.0", "decimal 7.0", "decimal 7.0", "decimal 3.0", "decimal 3.0", "decimal 1.0", "decimal 3.0",
+        "decimal 3.0", "decimal 3.0", "decimal 4.0", "decimal 3.0", "decimal 3.0", "decimal 3.0", "decimal 3.0",
+        "decimal 3.0", "decimal 2.0", "decimal 4.0",
+        "decimal 3.0", "decimal 3.0", "decimal 3.0",
+        "decimal 3.0", "text 1", "decimal 1.5", "int 200",
+        "decimal 3.0", "decimal 4.0", "decimal 3.0", "decimal 3.0", "decimal 0.0",
+        "decimal 199.0 decimal 199.0", "decimal 9.0",
+        "decimal 3.0", "decimal 3.0", "decimal 4.0", "decimal 3.0", "decimal 3.0",
+    ];
+    assert_eq!(out, expected);
+    if let Some(sanitized) = run_asan_case(src, true, true) {
+        assert_eq!(sanitized, expected);
+    }
+}
+
+/// A union inferred from branches keeps each branch's number, so what its type holds stays as it
+/// is. A variable's type is fixed where it is declared: a number stored later that the type has no
+/// member for is converted, as into a written union; so is one passed where a generic parameter has
+/// been fixed to the union by another argument.
+#[test]
+fn test_numbers_and_the_slots_of_an_inferred_union() {
+    let src = r#"import { print } from "std/io"
+import { map, reduce } from "std/iter"
+import { push } from "std/array"
+
+val pick = (): Int32 => 1
+val k = pick()
+val n: Int64 = 5000000000
+val u = if k == 2 then 2.5 else "s"
+
+val pickOf = <T>(a: T, b: T): T => b
+val early = (j: Int32) =>
+  if j == 1 then return n
+  return u
+print(if k == 1 then n else u)
+print([u, n])
+print({ "a": u, "b": n })
+print(early(1))
+print([1].map(x => if x == 1 then n else u))
+
+print(pickOf(u, n))
+var held = u
+held = n
+print(held)
+val at = [u]
+at[0] = n
+print(at)
+val pushed = [u]
+pushed.push(n)
+print(pushed)
+val field = { "a": u }
+field["a"] = n
+print(field)
+print([1, 2].reduce(u, (acc, x) => if x == 1 then n else acc))
+"#;
+    assert_eq!(run(src), [
+        "5000000000", r#"["s", 5000000000]"#, r#"{"a": "s", "b": 5000000000}"#, "5000000000", "[5000000000]",
+        "5000000000.0", "5000000000.0", "[5000000000.0]", r#"["s", 5000000000.0]"#, r#"{"a": 5000000000.0}"#, "5000000000.0",
+    ]);
+}

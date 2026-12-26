@@ -1636,6 +1636,13 @@ impl Checker {
                                 format!("spread element must be an array, but got `{}`", spread_ty),
                             )),
                         }
+                        let te = match &spread_ty {
+                            Type::Array(item) if crate::compat::list_retags(item, &self.expand_named_aliases(expected_elem)) != 0 => {
+                                let to = Type::Array(Box::new(self.expand_named_aliases(expected_elem)));
+                                TypedExpr::Retag { from: spread_ty.clone(), to, span: te.span(), expr: Box::new(te) }
+                            }
+                            _ => te,
+                        };
                         typed_spreads.push((typed_elements.len(), te));
                     }
                 }

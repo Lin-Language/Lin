@@ -305,6 +305,7 @@ impl Checker {
     /// The one widening rule for a value put where `expected` is written or fixed (spec §21): an
     /// integer expression is computed in the slot's integer type, and so is each one a literal holds.
     pub(crate) fn widen_to_expected(&mut self, typed: TypedExpr, expected: &Type) -> TypedExpr {
+        let typed = self.convert_crossing(typed, expected);
         if !may_widen(&typed) || !expected.is_numeric() && !self.holds_numbers(expected) {
             return typed;
         }
@@ -314,6 +315,7 @@ impl Checker {
     /// Convert the numbers of `value` for a written union `want`. Unlike
     /// [`Self::widen_to_expected`] it leaves the width arithmetic is computed at alone.
     pub(super) fn enter_written_union(&mut self, value: TypedExpr, want: &Type) -> TypedExpr {
+        let value = self.convert_crossing(value, want);
         let value = self.enter_branches(value, want, Self::enter_written_union);
         self.enter_union(value, want)
     }

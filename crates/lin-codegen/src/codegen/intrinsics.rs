@@ -2070,6 +2070,15 @@ impl<'ctx> Codegen<'ctx> {
                     .try_as_basic_value()
                     .unwrap_basic()
             }
+            Intrinsic::RetagList(retags) => {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let i64_ty = self.context.i64_type();
+                let retag = self.get_or_declare_fn("lin_array_retag", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+                self.builder
+                    .call(retag, &[args[0].into(), i64_ty.const_int(*retags, false).into()], "retag_list")
+                    .try_as_basic_value()
+                    .unwrap_basic()
+            }
             Intrinsic::BoxSum => {
                 use lin_ir::repr::{Layout, Repr};
                 let boxer = match arg_reprs.first() {

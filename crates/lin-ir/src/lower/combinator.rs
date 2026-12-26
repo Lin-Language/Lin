@@ -842,6 +842,15 @@ pub(crate) fn coerce_arg_to_param(arg: Temp, arg_ty: &Type, param_ty: Option<&Ty
 /// `value` converted for the union `written`, which the program writes, where a number it is or may
 /// hold has no member of its own type there; `None` where nothing converts.
 pub(crate) fn convert_for_written_union(value: Temp, from: &Type, written: &Type, builder: &mut FuncBuilder) -> Option<Temp> {
+    if let (Type::Array(item) | Type::Iterator(item), Type::Array(wanted)) = (from, written) {
+        let retags = lin_check::compat::list_retags(item, wanted);
+        if retags == 0 {
+            return None;
+        }
+        let dst = builder.alloc_temp(written.clone());
+        builder.emit(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::RetagList(retags), args: vec![value], ret_ty: written.clone() });
+        return Some(dst);
+    }
     let Type::Union(members) = written else { return None };
     if let Some(member) = lin_check::compat::number_member(from, members) {
         let number = builder.alloc_temp(member.clone());

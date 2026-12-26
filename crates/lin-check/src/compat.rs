@@ -1797,6 +1797,32 @@ pub fn number_needs_conversion(from: &Type, to: &Type) -> bool {
     }
 }
 
+/// [`number_retags`] for the items of a list of `from` read as `to`. A list packing numbers narrower
+/// than 32 bits hands each out under the `Int32` tag, whatever a box of its type carries.
+pub fn list_retags(from: &Type, to: &Type) -> u64 {
+    use lin_common::tags::*;
+    let Type::Union(to) = to else { return 0 };
+    let from = match from {
+        Type::Union(members) => members.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let (mut retags, mut kept) = (0u64, 0u64);
+    for held in from {
+        let Some(boxed) = boxed_number_tag(held) else { continue };
+        let listed = match held {
+            Type::UInt8 | Type::UInt16 => TAG_INT32,
+            _ => boxed,
+        };
+        for tag in [boxed, listed] {
+            match number_member(held, to).and_then(boxed_number_tag) {
+                Some(wanted) if wanted != tag => retags |= u64::from(wanted) << (4 * u32::from(tag)),
+                _ => kept |= 0xF << (4 * u32::from(tag)),
+            }
+        }
+    }
+    retags & !kept
+}
+
 /// The tag a boxed number of type `ty` carries.
 fn boxed_number_tag(ty: &Type) -> Option<u8> {
     use lin_common::tags::*;
