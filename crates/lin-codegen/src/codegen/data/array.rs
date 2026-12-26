@@ -105,13 +105,80 @@ impl<'ctx> Codegen<'ctx> {
         };
         let get_value = self.get_or_declare_fn(reader,
             words_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
-        let words = self.builder.call(get_value, &[container.into(), idx.into()], "elem_words").try_as_basic_value().unwrap_basic().into_struct_value();
-        for (i, at) in [(0, 0), (1, 1)] {
-            let word = self.builder.extract_value(words, i, "elem_word");
-            let to = unsafe { self.builder.gep(i64_ty, slot, &[i64_ty.const_int(at, false)], "elem_word_p") };
+        let read = |cg: &mut Self| {
+            let words = cg.builder.call(get_value, &[container.into(), idx.into()], "elem_words").try_as_basic_value().unwrap_basic().into_struct_value();
+            [0, 1].map(|i| cg.builder.extract_value(words, i, "elem_word").into_int_value())
+        };
+        let words = match reader {
+            "lin_array_borrow_value" => self.borrow_tagged_inline(container.into_pointer_value(), idx, false, read),
+            "lin_array_at_borrow" => self.borrow_tagged_inline(container.into_pointer_value(), idx, true, read),
+            _ => read(self),
+        };
+        for (at, word) in words.into_iter().enumerate() {
+            let to = unsafe { self.builder.gep(i64_ty, slot, &[i64_ty.const_int(at as u64, false)], "elem_word_p") };
             self.builder.store(to, word);
         }
         slot
+    }
+
+    /// The words of a borrowed read of element `idx`, taken from the slot where the list is tagged and
+    /// the position is in it; `call` reads every other case. `from_end` counts a negative position
+    /// from the end.
+    fn borrow_tagged_inline(
+        &mut self,
+        arr: inkwell::values::PointerValue<'ctx>,
+        idx: inkwell::values::IntValue<'ctx>,
+        from_end: bool,
+        call: impl FnOnce(&mut Self) -> [inkwell::values::IntValue<'ctx>; 2],
+    ) -> [inkwell::values::IntValue<'ctx>; 2] {
+        let (i8_ty, i64_ty) = (self.context.i8_type(), self.context.i64_type());
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let [list_b, slot_b, call_b, done_b] =
+            ["borrow_list", "borrow_slot", "borrow_call", "borrow_done"].map(|n| self.context.append_basic_block(llvm_fn, n));
+        let is_null = self.builder.build_is_null(arr, "borrow_null").unwrap();
+        self.builder.conditional_branch(is_null, call_b, list_b);
+
+        self.builder.position_at_end(list_b);
+        let field = |cg: &mut Self, at: u64| unsafe { cg.builder.gep(i8_ty, arr, &[i64_ty.const_int(at, false)], "borrow_field_p") };
+        let tag_p = field(self, 4);
+        let tag = self.builder.load(i8_ty, tag_p, "borrow_elem_tag").into_int_value();
+        let len_p = field(self, 8);
+        let len = self.builder.load(i64_ty, len_p, "borrow_len").into_int_value();
+        let pos = if from_end {
+            let negative = self.builder.int_compare(IntPredicate::SLT, idx, i64_ty.const_zero(), "borrow_neg");
+            let wrapped = self.builder.int_add(idx, len, "borrow_wrap");
+            self.builder.select(negative, wrapped, idx, "borrow_at").into_int_value()
+        } else {
+            idx
+        };
+        let tagged = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(0xFF, false), "borrow_tagged");
+        let inside = self.builder.int_compare(IntPredicate::ULT, pos, len, "borrow_inside");
+        let direct = self.builder.and(tagged, inside, "borrow_direct");
+        self.builder.conditional_branch(direct, slot_b, call_b);
+
+        self.builder.position_at_end(slot_b);
+        let data_p = field(self, 24);
+        let data = self.builder.load(ptr_ty, data_p, "borrow_data").into_pointer_value();
+        let at = self.builder.int_mul(pos, i64_ty.const_int(2, false), "borrow_word_at");
+        let tag_word_p = unsafe { self.builder.in_bounds_gep(i64_ty, data, &[at], "borrow_tag_p") };
+        let elem_tag = self.builder.load(i8_ty, tag_word_p, "borrow_tag").into_int_value();
+        let tag_word = self.builder.int_z_extend(elem_tag, i64_ty, "borrow_tag_w");
+        let payload_p = unsafe { self.builder.in_bounds_gep(i64_ty, tag_word_p, &[i64_ty.const_int(1, false)], "borrow_payload_p") };
+        let payload = self.builder.load(i64_ty, payload_p, "borrow_payload").into_int_value();
+        self.builder.unconditional_branch(done_b);
+
+        self.builder.position_at_end(call_b);
+        let called = call(self);
+        let call_end = self.builder.get_insert_block().unwrap();
+        self.builder.unconditional_branch(done_b);
+
+        self.builder.position_at_end(done_b);
+        [(tag_word, called[0]), (payload, called[1])].map(|(here, there)| {
+            let phi = self.builder.phi(i64_ty, "borrow_word");
+            phi.add_incoming(&[(&here, slot_b), (&there, call_end)]);
+            phi.as_basic_value().into_int_value()
+        })
     }
 
     /// Release the payload of a stack-held element. The words are passed by value, so the slot's
