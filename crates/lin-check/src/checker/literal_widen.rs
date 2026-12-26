@@ -264,8 +264,13 @@ impl Checker {
             return value;
         }
         // `Int32` is what an unsuffixed literal infers as, and such a literal takes the slot's type.
+        // A suffixed one keeps the type written and can only widen, as any other value does.
+        let suffixed = {
+            let span = value.span();
+            self.suffixed_literals.contains(&(span.file_id, span.start, span.end))
+        };
         if let TypedExpr::IntLit(v, _, span) = value {
-            if let Some((lo, hi)) = integer_range(&want_number).filter(|_| have == Type::Int32 || Self::int_widens_into(&have, &want_number)) {
+            if let Some((lo, hi)) = integer_range(&want_number).filter(|_| !suffixed && (have == Type::Int32 || Self::int_widens_into(&have, &want_number))) {
                 if (v as i128) >= lo && (v as i128) <= hi {
                     return TypedExpr::IntLit(v, want_number, span);
                 }
@@ -274,7 +279,7 @@ impl Checker {
         }
         // A float literal takes a `Float32` slot's width, as one written against it does.
         if let TypedExpr::FloatLit(v, _, span) = value {
-            if matches!(want_number, Type::Float32) && (v as f32).is_finite() {
+            if !suffixed && matches!(want_number, Type::Float32) && (v as f32).is_finite() {
                 return TypedExpr::FloatLit(v, want_number, span);
             }
         }

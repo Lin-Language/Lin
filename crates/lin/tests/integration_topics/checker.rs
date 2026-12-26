@@ -7763,3 +7763,26 @@ fn test_a_suffixed_literal_is_not_narrowed_by_the_annotation() {
         assert!(!check_source(source).0, "{}", source);
     }
 }
+
+// A callback's literal keeps a written suffix too: it takes a slot only by widening into it.
+#[test]
+fn test_a_suffixed_literal_in_a_callback_is_checked_as_under_an_annotation() {
+    for (slot, literal) in [("Float32", "1.5f64"), ("Int8", "5i32"), ("UInt8", "5i32"), ("Int16", "-5i32"), ("Int8", "5u8"), ("UInt8", "300i32")] {
+        for source in [
+            format!("type C = {{ \"id\": {slot} }}\nval x: C = {{ \"id\": {literal} }}\n"),
+            format!("import {{ map }} from \"std/iter\"\ntype C = {{ \"id\": {slot} }}\nval x: C[] = [1].map(i => {{ \"id\": {literal} }})\n"),
+            format!("import {{ map }} from \"std/iter\"\nval x: {slot}[][] = [1].map(i => [{literal}])\n"),
+        ] {
+            assert!(!check_source(&source).0, "{source}");
+        }
+    }
+    let out = run(
+        r#"import { print } from "std/io"
+import { map } from "std/iter"
+type C = { "a": Float32, "b": Int64, "c": Int16 }
+val x: C[] = [1].map(i => { "a": 1.5, "b": 5i32, "c": 5u8 })
+print(x)
+"#,
+    );
+    assert_eq!(out, [r#"[{"a": 1.5, "b": 5, "c": 5}]"#]);
+}

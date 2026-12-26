@@ -280,6 +280,8 @@ pub struct Checker {
     spread_as_tested: bool,
     /// Calls that end a callback body and whose values are discarded.
     discarded_results: Vec<(Span, Type)>,
+    /// Literals written with a type suffix, which no context retypes (spec §21).
+    suffixed_literals: std::collections::HashSet<(u32, u32, u32)>,
     /// Functions (by the start of their span) whose name is read before their definition is checked,
     /// by an earlier statement or by their own body. Such a reader holds the forward-declared
     /// signature, so the definition returns exactly the declared type.
@@ -663,6 +665,7 @@ impl Checker {
             statement_call: false,
             spread_as_tested: false,
             discarded_results: Vec::new(),
+            suffixed_literals: Default::default(),
             read_early: std::collections::HashSet::new(),
             module_tag: String::new(),
             generic_tv_base: 0,

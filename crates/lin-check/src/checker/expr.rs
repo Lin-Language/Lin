@@ -2225,6 +2225,9 @@ impl Checker {
             // call sites / operators (`call.rs`, `ops.rs`), so e.g. `f(5_000_000_000)` into an
             // Int64 param still works.
             Expr::IntLit(v, suffix, span) => {
+                if suffix.is_some() {
+                    self.suffixed_literals.insert((span.file_id, span.start, span.end));
+                }
                 match suffix {
                     Some(suf) => {
                         let ty = suffix_to_type(*suf);
@@ -2240,6 +2243,9 @@ impl Checker {
                 }
             }
             Expr::FloatLit(v, suffix, span) => {
+                if suffix.is_some() {
+                    self.suffixed_literals.insert((span.file_id, span.start, span.end));
+                }
                 let ty = match suffix {
                     Some(suf) => suffix_to_type(*suf),
                     None => Type::Float64,
