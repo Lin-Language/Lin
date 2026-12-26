@@ -1939,9 +1939,6 @@ pub unsafe extern "C" fn lin_tagged_pin(p: *const u8, out: *mut u8) -> *const u8
     out
 }
 
-/// Clone a boxed TaggedVal*: allocate a FRESH TaggedVal box copying the tag+payload and retain
-/// the inner heap payload (if any). Returns an independently-owned box.
-/// Null-safe. Cached scalar boxes are returned as-is (immutable statics).
 /// A new owned box of the value in `p`, with a number whose tag `retags` names (the tag wanted, in
 /// the four bits at `4 * tag held`) converted to it. Any other value is cloned.
 #[no_mangle]
@@ -1974,6 +1971,9 @@ pub unsafe extern "C" fn lin_tagged_retag(p: *const u8, retags: u64) -> *mut u8 
     }
 }
 
+/// Clone a boxed TaggedVal*: allocate a FRESH TaggedVal box copying the tag+payload and retain
+/// the inner heap payload (if any). Returns an independently-owned box.
+/// Null-safe. Cached scalar boxes are returned as-is (immutable statics).
 #[no_mangle]
 pub unsafe extern "C" fn lin_tagged_clone(p: *const u8) -> *mut u8 {
     if p.is_null() {

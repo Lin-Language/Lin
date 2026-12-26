@@ -842,14 +842,9 @@ pub(crate) fn coerce_arg_to_param(arg: Temp, arg_ty: &Type, param_ty: Option<&Ty
 /// `value` converted for the union `written`, which the program writes, where a number it is or may
 /// hold has no member of its own type there; `None` where nothing converts.
 pub(crate) fn convert_for_written_union(value: Temp, from: &Type, written: &Type, builder: &mut FuncBuilder) -> Option<Temp> {
-    if let (Type::Array(item) | Type::Iterator(item), Type::Array(wanted)) = (from, written) {
-        let retags = lin_check::compat::list_retags(item, wanted);
-        if retags == 0 {
-            return None;
-        }
-        let dst = builder.alloc_temp(written.clone());
-        builder.emit(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::RetagList(retags), args: vec![value], ret_ty: written.clone() });
-        return Some(dst);
+    // A list is never copied here: a write into the copy would be lost.
+    if let (Type::Iterator(item), Type::Array(wanted)) = (from, written) {
+        return retag_list(value, item, wanted, written, builder);
     }
     let Type::Union(members) = written else { return None };
     if let Some(member) = lin_check::compat::number_member(from, members) {
@@ -868,6 +863,18 @@ pub(crate) fn convert_for_written_union(value: Temp, from: &Type, written: &Type
     let boxed = super::coerce::coerce_to_slot_type(value, from, &any, builder);
     let dst = builder.alloc_temp(written.clone());
     builder.emit(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::Retag(retags), args: vec![boxed], ret_ty: written.clone() });
+    Some(dst)
+}
+
+/// A new list of the items of `value`, each number converted for the union `wanted`; `None` where no
+/// item needs it.
+pub(crate) fn retag_list(value: Temp, item: &Type, wanted: &Type, written: &Type, builder: &mut FuncBuilder) -> Option<Temp> {
+    let retags = lin_check::compat::list_retags(item, wanted);
+    if retags == 0 {
+        return None;
+    }
+    let dst = builder.alloc_temp(written.clone());
+    builder.emit(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::RetagList(retags), args: vec![value], ret_ty: written.clone() });
     Some(dst)
 }
 

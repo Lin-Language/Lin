@@ -109,8 +109,22 @@ fn deferrable(ty: &Type) -> bool {
 pub(crate) fn strip_coerce(e: &TypedExpr) -> &TypedExpr {
     match e {
         TypedExpr::Coerce { expr, .. } => strip_coerce(expr),
+        TypedExpr::Block { .. } if adapted_function(e).is_some() => adapted_function(e).map_or(e, strip_coerce),
         other => other,
     }
+}
+
+/// The function a converting adapter calls (`Checker::adapt_function`). The adapter runs on whatever
+/// thread it is handed to and calls that function there, so every question about what a thread
+/// reaches is asked of the function itself. The spans tell an adapter from a block the program wrote.
+fn adapted_function(e: &TypedExpr) -> Option<&TypedExpr> {
+    let TypedExpr::Block { stmts, expr, span, .. } = e else { return None };
+    let ([TypedStmt::Val { name: Some(name), value, span: bound_at, .. }], TypedExpr::Function { span: at, .. }) =
+        (stmts.as_slice(), &**expr)
+    else {
+        return None;
+    };
+    (name == "__adapted" && bound_at == span && at == span && value.span() == *span).then_some(value)
 }
 
 pub fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
@@ -270,6 +284,7 @@ fn returned_functions<'e>(e: &'e TypedExpr, out: &mut Vec<&'e TypedExpr>) {
 /// `if`/`match` branches.
 fn tail_leaves<'a>(e: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
     match e {
+        _ if adapted_function(e).is_some() => tail_leaves(strip_coerce(e), f),
         TypedExpr::Block { expr, .. } => tail_leaves(expr, f),
         TypedExpr::If { then_br, else_br, .. } => {
             tail_leaves(then_br, f);

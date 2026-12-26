@@ -5337,3 +5337,52 @@ val m: { String: Int32 } = { "a": 3 }
     );
     assert_eq!(run(&source), ["[3.0, 4.0]", "[3.0, 4.0]", r#"{"a": 3.0}"#]);
 }
+
+/// A callback whose parameter is a list or map of another number type is refused: a converted copy
+/// would lose what the callback writes into it.
+#[test]
+fn test_a_callback_is_never_given_a_converted_copy_of_a_list() {
+    let head = "import { print } from \"std/io\"\nimport { map, for, filter, reduce } from \"std/iter\"\nimport { push, length } from \"std/array\"\nval rows: Int32[][] = [[1, 2], [3]]\nval w = (row: (Float64 | String)[]): Null => row.push(\"x\")\n";
+    let each = "val each = <T>(xs: T[], g: (T) => Null): Null => xs.for(g)\n";
+    for body in [
+        "rows.map((row: (Float64 | String)[]) => row.length())",
+        "rows.for((row: (Float64 | String)[]) => row.push(\"x\"))",
+        "rows.for(w)",
+        "rows.map(w)",
+        "rows.map(x => x).for(w)",
+        "print(rows.filter((row: (Float64 | String)[]) => true))",
+        "print(rows.reduce(0, (n, row: (Float64 | String)[]) => n))",
+        "w(rows[0])",
+        "val f: (Int32[]) => Null = w",
+        "val held: { \"f\": (Int32[]) => Null } = { \"f\": w }",
+        &format!("{each}each(rows, w)"),
+        "val maps: { String: Int32 }[] = [{ \"a\": 1 }]\nmaps.for((m: { String: Float64 | String }) => m[\"b\"] = \"x\")",
+    ] {
+        let source = format!("{head}{body}\n");
+        let (ok, out) = check_source(&source);
+        assert!(!ok && out.contains("Error"), "accepted:\n{source}\n{out}");
+    }
+}
+
+/// Converting a function for a union signature does not hide what it reaches from a thread: it is
+/// refused exactly as the function is under its own type.
+#[test]
+fn test_a_converted_function_is_refused_on_a_thread_like_the_function() {
+    let head = "import { print } from \"std/io\"\nimport { async, await } from \"std/async\"\nvar n: Int32 = 1\nval f = (): Int32 => n\ntype R = { \"g\": () => U }\n";
+    for body in [
+        "val t: () => U = f\nprint(await(async(t)))",
+        "val t: () => U = f\nval r = { \"g\": t }\nprint(await(async(r[\"g\"])))",
+        "val r: R = { \"g\": f }\nprint(await(async(r[\"g\"])))",
+        "val r: R = { \"g\": f }\nprint(await(async(() => r[\"g\"]())))",
+        "val fs: (() => U)[] = [f]\nprint(await(async(() => fs[0]())))",
+        "val r: R = { \"g\": f }\nval { \"g\": g } = r\nprint(await(async(g)))",
+    ] {
+        let message = |u: &str| {
+            let source = format!("{head}type U = {u}\n{body}\n");
+            let (ok, out) = check_source(&source);
+            assert!(!ok, "accepted:\n{source}\n{out}");
+            out.lines().find(|l| l.contains("another thread")).unwrap_or_else(|| panic!("{source}\n{out}")).to_string()
+        };
+        assert_eq!(message("Float64 | String"), message("Int32"), "{body}");
+    }
+}
