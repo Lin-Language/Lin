@@ -408,6 +408,9 @@ fn compat_inner(
         // Mutable containers are INVARIANT in their numeric element type (ADR-020): a widening
         // `UInt8[] -> Int32[]` would let the receiver write an out-of-range value into the narrow array.
         (Type::Array(a), Type::Array(b)) if numeric_widened(a, b) => false,
+        // A number held in a list or map cannot be converted where it is, so neither is read as one of
+        // a union that lacks its type.
+        (Type::Array(a), Type::Array(b)) if number_needs_conversion(a, b) => false,
         (Type::Array(a), Type::Array(b)) => {
             is_compatible_env(a, b, env, lenient_json, depth) && (view_ok || view_is_exact(a, b, env, lenient_json, depth))
         }
@@ -590,6 +593,7 @@ fn compat_inner(
         // `{ K: AnyVal } -> { K: Concrete }` is rejected (ADR-009): no value conversion happens.
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if anyval_into_concrete(v1, v2, env) => false,
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if numeric_widened(v1, v2) => false,
+        (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if number_needs_conversion(v1, v2) => false,
         // Map values are invariant too (stage 7, decision 4): `{ K: T } -> { K: AnyVal }` is rejected.
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if concrete_into_anyval(v1, v2) => false,
         (Type::Map { key: k1, value: v1, .. }, Type::Map { key: k2, value: v2, .. }) => {
@@ -1396,7 +1400,9 @@ fn explain_walk(
                     let decode = decode_call(target, env).map(|d| format!("{d} or ")).unwrap_or_default();
                     out.push(format!("a map of `AnyVal` values is not converted to `{v2}` values; {decode}narrow each value (no implicit AnyVal -> concrete container coercion)"));
                 }
-                if is_compatible_env(v1, v2, env, lenient_json, &mut 0) && !view_is_exact(v1, v2, env, lenient_json, &mut 0) {
+                if number_needs_conversion(v1, v2) {
+                    out.push(format!("a number in a `{{ {k1}: {v1} }}` is not converted where it is, so the map cannot be read as `{{ {k2}: {v2} }}`; make one of the wanted type, e.g. `fromEntries(m.entries().map(([k, v]) => [k, v]))` with `entries` and `fromEntries` from \"std/object\""));
+                } else if is_compatible_env(v1, v2, env, lenient_json, &mut 0) && !view_is_exact(v1, v2, env, lenient_json, &mut 0) {
                     out.push(shared_view_note(&format!("{{ {k1}: {v1} }}"), &format!("{{ {k2}: {v2} }}"), &v2.to_string()));
                     return;
                 }
@@ -1414,7 +1420,9 @@ fn explain_walk(
                 let decode = decode_call(target, env).map(|d| format!("{d} or ")).unwrap_or_default();
                 out.push(format!("an `AnyVal` array is not converted to `{b}` elements; {decode}narrow each element (no implicit AnyVal -> concrete container coercion)"));
             }
-            if is_compatible_env(a, b, env, lenient_json, &mut 0) && !view_is_exact(a, b, env, lenient_json, &mut 0) {
+            if number_needs_conversion(a, b) {
+                out.push(format!("a number in a `{a}[]` is not converted where it is, so the list cannot be read as `({b})[]`; make one of the wanted type, e.g. `xs.map(x => x)` or `[...xs]` where a `({b})[]` is expected"));
+            } else if is_compatible_env(a, b, env, lenient_json, &mut 0) && !view_is_exact(a, b, env, lenient_json, &mut 0) {
                 out.push(shared_view_note(&Type::Array(a.clone()).to_string(), &Type::Array(b.clone()).to_string(), &b.to_string()));
                 return;
             }

@@ -5314,3 +5314,26 @@ print([1, 2].reduce(u, (acc, x) => if x == 1 then n else acc))
         "5000000000.0", "5000000000.0", "[5000000000.0]", r#"["s", 5000000000.0]"#, r#"{"a": 5000000000.0}"#, "5000000000.0",
     ]);
 }
+
+/// A list or map of numbers is not read as one of a union that lacks their type, and the ways the
+/// error gives of making one compile and convert.
+#[test]
+fn test_a_list_of_numbers_is_not_viewed_as_a_list_of_a_union() {
+    let header = r#"import { print } from "std/io"
+import { map } from "std/iter"
+import { entries, fromEntries } from "std/object"
+type U = Float64 | String
+val list = (xs: U[]): Null => print(xs)
+val dict = (m: { String: U }): Null => print(m)
+val ints = [3, 4]
+val m: { String: Int32 } = { "a": 3 }
+"#;
+    for (body, way_out) in [("list(ints)", "xs.map(x => x)"), ("dict(m)", "fromEntries(m.entries().map(")] {
+        let (ok, out) = check_source(&format!("{header}{body}\n"));
+        assert!(!ok && out.contains(way_out), "{body}: {out}");
+    }
+    let source = format!(
+        "{header}list(ints.map(x => x))\nlist([...ints])\ndict(fromEntries(m.entries().map(([k, v]) => [k, v])))\n"
+    );
+    assert_eq!(run(&source), ["[3.0, 4.0]", "[3.0, 4.0]", r#"{"a": 3.0}"#]);
+}
