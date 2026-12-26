@@ -161,6 +161,32 @@ impl Checker {
         self.try_result_type(lambda, expected, |checker| checker.check_expr(body, expected)).unwrap_or(typed)
     }
 
+    /// Where each case of what `call` produced fits one member of the expected union, but for what
+    /// its literals may be taken as, those members alone fix the call's result.
+    pub(super) fn check_call_against_members(&mut self, call: &Expr, have: &Type, expected: &Type) -> Option<TypedExpr> {
+        let Type::Union(members) = self.expand_named_aliases(expected) else { return None };
+        let cases = match self.expand_named_aliases(have) {
+            Type::Union(cases) => cases,
+            case => vec![case],
+        };
+        let mut wanted = Vec::new();
+        for case in &cases {
+            let mut fitting = members
+                .iter()
+                .filter(|m| self.types_compatible(case, m) || self.differs_only_in_literals(case, m, &mut 1000));
+            let only = fitting.next()?;
+            if fitting.next().is_some() {
+                return None;
+            }
+            wanted.push(only.clone());
+        }
+        let wanted = Type::flatten_union(wanted);
+        if matches!(&wanted, Type::Union(w) if w.len() == members.len()) {
+            return None;
+        }
+        self.try_result_type(call.span(), &wanted, |checker| checker.check_expr(call, &wanted))
+    }
+
     /// `steps` bounds the walk of recursive types.
     fn differs_only_in_literals(&self, have: &Type, want: &Type, steps: &mut u32) -> bool {
         if have == want {

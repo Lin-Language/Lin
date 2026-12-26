@@ -7904,3 +7904,52 @@ print(x)
     );
     assert_eq!(out, [r#"[{"a": 1.5, "b": 5, "c": 5}]"#]);
 }
+
+// Typing a returned value a second time must not throw it away, whatever else the union holds.
+#[test]
+fn test_a_value_returned_from_a_callback_is_kept_under_any_union() {
+    let program = |other: &str, early: &str| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, findMap }} from "std/iter"
+type C = {{ "id": Int8 }}
+val x: C | {other} = range(0, 3).findMap(i =>
+  val k = i + 1000
+  {early}
+  return {{ "id": k }}
+)
+print(x)
+"#
+        )
+    };
+    for early in ["", r#"if i > 5 then return { "id": 1 }"#] {
+        assert_eq!(run(&program("AnyVal | Null", early)), [r#"{"id": 1000}"#], "{early}");
+        for other in ["Null", "Error", "String"] {
+            let (ok, output) = check_source(&program(other, early));
+            assert!(!ok && output.contains("Expected type"), "{other} {early}: {output}");
+        }
+    }
+}
+
+// A union with one member for each case a call produces fixes the literals as that member would.
+#[test]
+fn test_a_union_with_one_list_member_fixes_the_literal_types_of_a_callback() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { range, map, tryMap } from "std/iter"
+type Item = { "id": Int32, "tag": "a" | "b" }
+val a: Item[] | Null = range(0, 1).map(i => { "id": i, "tag": "a" })
+val b: Item[] | String = range(0, 1).map(i => { "id": i, "tag": "a" })
+val c: Item[] | Error = range(0, 1).map(i => { "id": i, "tag": "a" })
+val d: Item[] | Error | Null = [0].tryMap(i => { "id": i, "tag": "a" })
+val f = (): Item[] | Null => range(0, 1).map(i => { "id": i, "tag": "b" })
+print(a)
+print(b)
+print(c)
+print(d)
+print(f())
+"#,
+    );
+    let item = r#"[{"id": 0, "tag": "a"}]"#;
+    assert_eq!(out, [item, item, item, item, r#"[{"id": 0, "tag": "b"}]"#]);
+}

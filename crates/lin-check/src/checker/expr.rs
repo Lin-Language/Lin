@@ -2092,6 +2092,11 @@ impl Checker {
             {
                 return Ok(copied);
             }
+            if set_expected_call_result {
+                if let Some(typed) = self.check_call_against_members(expr, &actual_ty, expected) {
+                    return Ok(typed);
+                }
+            }
             let mut msg = format!("Expected type {}, got {}", expected, actual_ty);
             if let Some(breakdown) = self.explain_mismatch_from(&actual_ty, expected, Self::is_exact_record_literal(expr)) {
                 msg.push_str(&breakdown);
