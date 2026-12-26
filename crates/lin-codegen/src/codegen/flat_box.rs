@@ -178,11 +178,16 @@ impl<'ctx> Codegen<'ctx> {
         let c = |v: u8| i8_ty.const_int(v as u64, false);
         let is_i32 = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, c(TAG_INT32), "fb_n_i32");
         let is_i64 = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, c(TAG_INT64), "fb_n_i64");
-        let is_int = self.builder.or(is_i32, is_i64, "fb_n_int");
+        // A `UInt64` keeps its own tag; its payload is read unsigned.
+        let is_u64 = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, c(TAG_UINT64), "fb_n_u64");
+        let is_signed = self.builder.or(is_i32, is_i64, "fb_n_signed");
+        let is_int = self.builder.or(is_signed, is_u64, "fb_n_int");
         match s {
             Type::Float64 => {
                 let f64_ty = self.context.f64_type();
-                let as_f = self.builder.signed_int_to_float(payload, f64_ty, "fb_n_sitofp");
+                let from_signed = self.builder.signed_int_to_float(payload, f64_ty, "fb_n_sitofp");
+                let from_unsigned = self.builder.unsigned_int_to_float(payload, f64_ty, "fb_n_uitofp");
+                let as_f = self.builder.select(is_u64, from_unsigned, from_signed, "fb_n_itof").into_float_value();
                 let from_int = self.builder.bit_cast(as_f, i64_ty, "fb_n_ibits").into_int_value();
                 let is_f32 = self.builder.int_compare(inkwell::IntPredicate::EQ, tag, c(TAG_FLOAT32), "fb_n_f32");
                 let lo = self.builder.int_truncate_or_bit_cast(payload, self.context.i32_type(), "fb_n_lo");

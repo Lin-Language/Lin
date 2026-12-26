@@ -4515,3 +4515,68 @@ fn test_compile_time_is_near_linear_in_a_chain_of_union_returns() {
     assert_eq!(out, "{\"id\": 7}");
     eprintln!("a chain of {n} union returns compiled in {elapsed:?}");
 }
+
+/// Every way an unsigned integer reaches a float slot reads it as unsigned; signed ones are controls.
+#[test]
+fn test_integers_widen_to_floats_by_their_signedness() {
+    // Each body is given `u: {T}` and `flag: Boolean` (true), and shows a `{F}`.
+    let routes = [
+        "val x: {F} = u\n  show(x)",
+        "var x: {F} = 0.0\n  x = u\n  show(x)",
+        "val g = (a: {F}): {F} => a\n  show(g(u))",
+        "val g = (a: {T}): {F} => a\n  show(g(u))",
+        "val x: {F} = if flag then u else 1.0\n  show(x)",
+        "val x: {F} = match u\n    is {T} => u\n    else => 0.0\n  show(x)",
+        "val x: {F}[] = [u, 1.5]\n  show(x[0])",
+        "val x: {F}[] = []\n  push(x, u)\n  show(x[0])",
+        "val x: {F}[] = [0.0]\n  x[0] = u\n  show(x[0])",
+        "val x: Rec = { \"f\": u }\n  show(x[\"f\"])",
+        "val x: { String: Rec } = {}\n  x[\"k\"] = { \"f\": u }\n  show((x[\"k\"] ?? { \"f\": 0.0 })[\"f\"])",
+        "val x: { String: {F} } = { \"k\": u }\n  show(x[\"k\"] ?? 0.0)",
+        "val x: {F} | Null = u\n  show(x ?? 0.0)",
+        "val o: {T} | Null = if flag then u else null\n  val x: {F} | Null = o\n  show(x ?? 0.0)",
+        "val o: {T} | Null = if flag then u else null\n  if o != null then\n    val x: {F} = o\n    show(x)",
+        "val o: {F} | Null = if !flag then 1.0 else null\n  val x: {F} = o ?? u\n  show(x)",
+        "val x: {F}[] = same(0.0, u)\n  show(x[1])",
+        "val x = [u].map((a: {T}): {F} => a)\n  show(x[0])",
+        "val x: {F}[] = [u]\n  val s = shared(x)\n  show(s.get()[0])",
+        "val p = async((): {F} => u)\n  val r = await(p)\n  if r is {F} then show(r)",
+    ];
+    let values: [(&str, u64); 5] = [
+        ("UInt8", 200),
+        ("UInt16", 60000),
+        ("UInt32", 4000000000),
+        ("UInt64", u64::MAX),
+        ("UInt64", (1 << 53) + 1),
+    ];
+    let signed: [(&str, i64); 4] = [("Int8", -5), ("Int16", -30000), ("Int32", -2000000000), ("Int64", -9000000000000000001)];
+    let mut source = String::from(
+        "import { print } from \"std/io\"\nimport { push } from \"std/array\"\nimport { map } from \"std/iter\"\nimport { shared, get, async, await } from \"std/async\"\n\
+         val same = <T>(a: T, b: T): T[] => [a, b]\n",
+    );
+    let mut calls = 0;
+    let all = values
+        .iter()
+        .map(|&(ty, v)| (ty, format!("{v}{}", ty.replace("UInt", "u")), v as f64, v as f32))
+        .chain(signed.iter().map(|&(ty, v)| (ty, format!("{v}{}", ty.replace("Int", "i")), v as f64, v as f32)));
+    for (n, (ty, literal, wide, narrow)) in all.enumerate() {
+        for (float, want) in [("Float64", format!("{wide:.1}")), ("Float32", format!("{:.1}f32", narrow as f64))] {
+            let tag = format!("{n}{float}");
+            source += &format!("type Rec{tag} = {{ \"f\": {float} }}\nval show{tag} = (x: {float}): Null =>\n  print(if x == {want} then \"ok\" else \"{ty} to {float}: ${{x}}\")\n");
+            for (i, body) in routes.iter().enumerate() {
+                // A generic `T` and `??` take a `Float64` literal beside them.
+                if float == "Float32" && (body.contains("same(0.0") || body.contains("?? u")) {
+                    continue;
+                }
+                let body = body.replace("{T}", ty).replace("{F}", float).replace("Rec", &format!("Rec{tag}")).replace("show(", &format!("show{tag}("));
+                source += &format!("val r{tag}_{i} = (u: {ty}, flag: Boolean): Null =>\n  {body}\n  return null\nr{tag}_{i}({literal}, true)\n");
+                calls += 1;
+            }
+        }
+    }
+    // A number returned as one union and passed on as another is read by its tag.
+    source += "val big = (): UInt64 | Error =>\n  if true then\n    return 18446744073709551615u64\n  return { \"type\": \"error\", \"message\": \"no\" }\nval widened = (): Float64 | Error =>\n  val r = big()\n  return r\nval w = widened()\nif w is Float64 then print(if w == 18446744073709551616.0 then \"ok\" else \"union: ${w}\") else print(\"union: not a float\")\n";
+    let out = run(&source);
+    assert_eq!(out.len(), calls + 1);
+    assert_eq!(out.iter().filter(|line| *line != "ok").collect::<Vec<_>>(), Vec::<&String>::new());
+}
