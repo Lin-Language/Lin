@@ -45,7 +45,9 @@ export val emitRow = (sink: Emitter<Transfer, Transfer[]>, line: String): Boolea
   val origin = f[0]
   val dest = f[1]
   return if origin != dest then
-    send(sink, makeTransfer(origin, dest, f[3].parseInt32()))
+    // min_transfer_time is optional
+    val seconds = if f[3] == "" then 0 else f[3].parseInt32()
+    send(sink, makeTransfer(origin, dest, seconds))
     true
   else
     false

@@ -13,6 +13,6 @@ parseFactor$dps: lin_array_get_tagged=1 lin_flat_array_oob_at=1 lin_get_tag=1 li
 parseTermLoop: lin_array_release=1 lin_obj_alloc=2
 parseTermLoop$dps: lin_array_release=1 lin_obj_alloc=1
 push$Union: lin_array_push_sumnode_owned=1
-scan: lin_array_release=1 lin_obj_alloc=2 lin_parse_int32_range=1 lin_string_release=1 lin_sumnode_free=4 lin_sumnode_release_deep=4
+scan: lin_array_release=1 lin_obj_alloc=2 lin_parse_int32_range_at=1 lin_string_release=1 lin_sumnode_free=4 lin_sumnode_release_deep=4
 scanNumberEnd: lin_string_release=1
 tokenize: lin_array_alloc_d=1 lin_array_release=1 lin_string_length=1

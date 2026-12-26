@@ -4148,7 +4148,7 @@ import { fromIso, parse } from "std/time"
 val texts = ["0", "-0", "+5", "42", " 42 ", "\t-7\n", "007", "255", "256", "65535", "65536", "4294967295", "4294967296", "2147483647", "2147483648", "-2147483648", "9223372036854775807", "-9223372036854775808", "18446744073709551615", "18446744073709551616", "3.5", " -0.25e3 ", "1e400", "-1e400", "nan", "NaN", "inf", " inf ", "-inf", "infinity", "", " ", "abc", "1 2", "12abc", ".5", "5.", "1_0"]
 
 val show = (s: String): String =>
-  "[${s}] ${toString(tryParseInt32(s))} ${toString(tryParseInt64(s))} ${toString(tryParseUInt8(s))} ${toString(tryParseUInt16(s))} ${toString(tryParseUInt32(s))} ${toString(tryParseUInt64(s))} ${toString(tryParseFloat32(s))} ${toString(tryParseFloat64(s))} ${toString(parseFloat64(s))} ${toString(parseFloat32(s))}"
+  "[${s}] ${toString(tryParseInt32(s))} ${toString(tryParseInt64(s))} ${toString(tryParseUInt8(s))} ${toString(tryParseUInt16(s))} ${toString(tryParseUInt32(s))} ${toString(tryParseUInt64(s))} ${toString(tryParseFloat32(s))} ${toString(tryParseFloat64(s))} ${if tryParseFloat64(s) == null then "-" else toString(parseFloat64(s))} ${if tryParseFloat32(s) == null then "-" else toString(parseFloat32(s))}"
 
 texts.for(s => print(show(s)))
 
@@ -4228,14 +4228,14 @@ print(toString(parse("2024-03-04", "%Y-%m-%d")))
         r#"[ inf ] null null null null null null inf inf inf inf"#,
         r#"[-inf] null null null null null null -inf -inf -inf -inf"#,
         r#"[infinity] null null null null null null inf inf inf inf"#,
-        r#"[] null null null null null null null null 0.0 0.0"#,
-        r#"[ ] null null null null null null null null 0.0 0.0"#,
-        r#"[abc] null null null null null null null null 0.0 0.0"#,
-        r#"[1 2] null null null null null null null null 0.0 0.0"#,
-        r#"[12abc] null null null null null null null null 0.0 0.0"#,
+        r#"[] null null null null null null null null - -"#,
+        r#"[ ] null null null null null null null null - -"#,
+        r#"[abc] null null null null null null null null - -"#,
+        r#"[1 2] null null null null null null null null - -"#,
+        r#"[12abc] null null null null null null null null - -"#,
         r#"[.5] null null null null null null 0.5 0.5 0.5 0.5"#,
         r#"[5.] null null null null null null 5.0 5.0 5.0 5.0"#,
-        r#"[1_0] null null null null null null null null 0.0 0.0"#,
+        r#"[1_0] null null null null null null null null - -"#,
         r#"42 [42, null, 9] 42 42 42 {"a": 42.0} 42 true true int some"#,
         r#"null [null, null, 9] null null null {"a": null} 3 false false null none"#,
         r#"-1 [-1, null, 9] -1 -1 -1 {"a": -1.0} 3 false true int none"#,

@@ -3280,6 +3280,21 @@ impl<'ctx> Codegen<'ctx> {
                                         .collect();
                                     self.emit_float_op(op, &args)
                                 }
+                                CallTarget::Named(name) if self.located_parse(name).is_some() => {
+                                    let symbol = self.located_parse(name).unwrap_or_default();
+                                    let loc = self.fault_loc_arg();
+                                    let callee_fn = self.module.get_function(&symbol).unwrap_or_else(|| {
+                                        let mut params: Vec<BasicMetadataTypeEnum> = args
+                                            .iter()
+                                            .map(|a| self.llvm_param_type(func.temp_types.get(a).unwrap_or(&Type::Null)))
+                                            .collect();
+                                        params.push(ptr_ty.into());
+                                        self.module.add_function(&symbol, self.llvm_type(ret_ty).fn_type(&params, false), None)
+                                    });
+                                    let mut located = arg_vals.clone();
+                                    located.push(loc.into());
+                                    self.builder.call(callee_fn, &located, "parsed").try_as_basic_value().unwrap_basic()
+                                }
                                 CallTarget::Named(name) => {
                                     // Resolve the callee; if it's an undeclared runtime symbol
                                     // (e.g. lin_array_slice_tagged), declare it from the actual

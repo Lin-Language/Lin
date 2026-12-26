@@ -182,6 +182,32 @@ impl<'ctx> Codegen<'ctx> {
         self.compile_string_lit(&format!("{name}\0{loc}"))
     }
 
+    /// The runtime parser to call for `name`, a `std/number` `parse*` or one of its fused forms, when
+    /// the call has a location for its fault to name.
+    pub(crate) fn located_parse(&self, name: &str) -> Option<String> {
+        const TYPES: [(&str, &str); 8] = [
+            ("Int32", "int32"),
+            ("Int64", "int64"),
+            ("UInt8", "uint8"),
+            ("UInt16", "uint16"),
+            ("UInt32", "uint32"),
+            ("UInt64", "uint64"),
+            ("Float32", "float32"),
+            ("Float64", "float64"),
+        ];
+        let symbol = if let Some(ty) = name.strip_prefix("std_number_parse") {
+            let (_, ty) = TYPES.iter().find(|(lin, _)| *lin == ty)?;
+            format!("lin_parse_{ty}_at")
+        } else {
+            let (ty, form) = name.strip_prefix("lin_parse_")?.split_once('_')?;
+            if !TYPES.iter().any(|(_, rt)| *rt == ty) || !matches!(form, "range" | "field") {
+                return None;
+            }
+            format!("{name}_at")
+        };
+        (!self.fault_loc_arg().is_null()).then_some(symbol)
+    }
+
     pub(crate) fn emit_int_zero_check(&mut self, val: BasicValueEnum<'ctx>, msg: &str) {
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let zero = val.into_int_value().get_type().const_zero();

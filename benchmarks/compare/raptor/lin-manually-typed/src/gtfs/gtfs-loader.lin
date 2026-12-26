@@ -204,6 +204,11 @@ export val loadGtfs = (path: String): GtfsData =>
     val text = col(row, key)
     return if text == "" then fallback else text.parseTime()
 
+  // min_transfer_time is optional
+  val minTransferTime = (row: Row): String =>
+    val text = col(row, "min_transfer_time")
+    return if text == "" then "0" else text
+
   // transfer_type 3 forbids a change and 5 requires re-boarding, which is what happens with no row at
   // all. 4 couples two trips, which is not a footpath and which this port does not model.
   val addTransfer = (row: Row) =>
@@ -212,17 +217,22 @@ export val loadGtfs = (path: String): GtfsData =>
 
     if transferType != "3" && transferType != "4" && transferType != "5" then
       if origin == col(row, "to_stop_id") then
-        interchange[origin] = col(row, "min_transfer_time").parseUInt32()
+        interchange[origin] = minTransferTime(row).parseUInt32()
       else
         val list = transfers[origin] ?? []
         list.push({
           "origin": origin,
           "destination": col(row, "to_stop_id"),
-          "duration": col(row, "min_transfer_time").parseUInt16(),
+          "duration": minTransferTime(row).parseUInt16(),
           "startTime": timeOr(row, "start_time", 0),
           "endTime": timeOr(row, "end_time", MAX_TIME)
         })
         transfers[origin] = list
+
+  // coordinates are optional for some location types
+  val coordinate = (row: Row, key: String): Float32 =>
+    val text = col(row, key)
+    return if text == "" then 0.0 else text.parseFloat32()
 
   val addStop = (row: Row) =>
     stops[col(row, "stop_id")] = {
@@ -230,8 +240,8 @@ export val loadGtfs = (path: String): GtfsData =>
       "code": col(row, "stop_code"),
       "name": col(row, "stop_name"),
       "description": col(row, "stop_desc"),
-      "latitude": col(row, "stop_lat").parseFloat32(),
-      "longitude": col(row, "stop_lon").parseFloat32(),
+      "latitude": coordinate(row, "stop_lat"),
+      "longitude": coordinate(row, "stop_lon"),
       "timezone": col(row, "zone_id")
     }
 
