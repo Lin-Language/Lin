@@ -1145,7 +1145,15 @@ fn builds_sum_literal(value: &TypedExpr, sum: &Type) -> bool {
 pub(crate) fn try_lower_node_literal(value: &TypedExpr, slot_ty: &Type, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
     let target = super::match_::sum_literal_target(&Type::sum_canon(slot_ty))?;
     let t = try_lower_sum_literal(value, &target, builder, ctx)?;
-    Some(coerce_to_slot_type(t, &target, slot_ty, builder))
+    let slot_ty = Type::sum_canon(slot_ty);
+    if slot_ty == target {
+        return Some(t);
+    }
+    // The pointer is unchanged, but the slot's type has a representation of its own, which the
+    // conversions that follow go by.
+    let dst = builder.alloc_temp(slot_ty.clone());
+    builder.emit(Instruction::Coerce { dst, src: t, from_ty: target, to_ty: slot_ty });
+    Some(dst)
 }
 
 /// Lower a value written inside a literal whose slot is `slot_ty`, with the type of the result.

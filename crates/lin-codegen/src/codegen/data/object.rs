@@ -390,7 +390,7 @@ impl<'ctx> Codegen<'ctx> {
         for (k, fty) in payload.iter() {
             let is_sum_child = self_name.is_some_and(|n| Self::is_sum_recursive_child(fty, n))
                 || matches!(fty, Type::Named(n) if Type::is_sum_alias_name(n))
-                || Type::nullable_sum(fty).is_some()
+                || Self::is_unrolled_sum_child(fty)
                 || Self::is_nullable_sum_alias_ref(fty);
             // A field with no named kind is left out of the table: the runtime reads it through the
             // materialised map and refuses to write it, without affecting the variant's other fields.

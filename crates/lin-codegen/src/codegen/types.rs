@@ -924,12 +924,27 @@ impl<'ctx> Codegen<'ctx> {
         named
     }
 
+    /// Whether a variant field typed `S | Null` is a child the checker unrolled from a recursive
+    /// sum, held as a node pointer. The `S | Null` of any other sum is a tagged slot.
+    pub(crate) fn is_unrolled_sum_child(fty: &Type) -> bool {
+        fn holds_name(ty: &Type) -> bool {
+            match ty {
+                Type::Named(_) => true,
+                Type::Array(t) | Type::Map { value: t, .. } => holds_name(t),
+                Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(holds_name),
+                Type::Object { fields, .. } => fields.values().any(holds_name),
+                _ => false,
+            }
+        }
+        Type::nullable_sum(fty).is_some_and(|sum| holds_name(&sum))
+    }
+
     /// Byte width of one variant-payload field SLOT. A scalar occupies its natural width (1/2/4/8); a
     /// RECURSIVE child (`Type::Named`, Stage 2) occupies an 8-byte `*SumNode` pointer slot. A HEAP
     /// field (String/Array/nested-sealed, Stage 3) occupies an 8-byte owned pointer slot (same as the
     /// recursive child — both are RC heap pointers). Scalars use their natural width.
     pub(crate) fn sumnode_slot_size(fty: &Type) -> u64 {
-        if matches!(fty, Type::Named(_)) || Type::nullable_sum(fty).is_some() || Self::is_nullable_sum_alias_ref(fty) {
+        if matches!(fty, Type::Named(_)) || Self::is_unrolled_sum_child(fty) || Self::is_nullable_sum_alias_ref(fty) {
             // recursive child: owned *SumNode pointer slot. A NULLABLE child (PERFORMANCE.md § Nullable sum children) is the same
             // slot — `Named(self) | Null` (KIND_SEALED below would agree) or, in a narrowed
             // variant whose child the checker unrolled, the `S | Null` union itself.
