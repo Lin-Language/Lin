@@ -165,6 +165,10 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
     if arr.is_null() || already_sealed(crate::string::rc_peek(&(*arr).refcount)) {
         return; // null or already frozen (also breaks any accidental sharing/cycle)
     }
+    // A frozen list cannot be changed later by the `is` test that would need to.
+    if (*arr).len == 0 && (*arr).elem_tag == crate::tagged::TAG_BOOL {
+        crate::narrow::untype_empty_flags(arr);
+    }
     // `frozen()` shares its graph between threads; a module-global walk keeps every layout.
     #[cfg(feature = "shared-rc")]
     if !KEEP_LAYOUT.with(|k| k.get()) {

@@ -4,7 +4,7 @@ use inkwell::types::BasicType;
 use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, PointerValue};
 use inkwell::IntPredicate;
 use lin_check::types::Type;
-use lin_common::tags::TAG_FLOAT64;
+use lin_common::tags::{TAG_BOOL, TAG_FLOAT64};
 use super::super::Codegen;
 
 impl<'ctx> Codegen<'ctx> {
@@ -143,9 +143,14 @@ impl<'ctx> Codegen<'ctx> {
         let field = |cg: &mut Self, at: u64| unsafe { cg.builder.gep(i8_ty, arr, &[i64_ty.const_int(at, false)], "borrow_field_p") };
         let tag_p = field(self, 4);
         let tag = self.builder.load(i8_ty, tag_p, "borrow_elem_tag").into_int_value();
-        let len_p = field(self, 8);
-        let len = self.builder.load(i64_ty, len_p, "borrow_len").into_int_value();
+        // From the end the length is needed first; otherwise each path loads it for itself, as
+        // one load shared by both costs a tagged read two more instructions.
+        let length = |cg: &mut Self| {
+            let len_p = field(cg, 8);
+            cg.builder.load(i64_ty, len_p, "borrow_len").into_int_value()
+        };
         let pos = if from_end {
+            let len = length(self);
             let negative = self.builder.int_compare(IntPredicate::SLT, idx, i64_ty.const_zero(), "borrow_neg");
             let wrapped = self.builder.int_add(idx, len, "borrow_wrap");
             self.builder.select(negative, wrapped, idx, "borrow_at").into_int_value()
@@ -153,9 +158,42 @@ impl<'ctx> Codegen<'ctx> {
             idx
         };
         let tagged = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(0xFF, false), "borrow_tagged");
+        let tagged_b = self.context.append_basic_block(llvm_fn, "borrow_tagged_list");
+        // A list of one-byte flags: the words are the tag and the byte.
+        let other_b = self.context.append_basic_block(llvm_fn, "borrow_other");
+        let flags_b = self.context.append_basic_block(llvm_fn, "borrow_flags_list");
+        let byte_b = self.context.append_basic_block(llvm_fn, "borrow_byte");
+        let form = self.builder.conditional_branch(tagged, tagged_b, other_b);
+        self.set_branch_weights(form, 2000, 1);
+
+        self.builder.position_at_end(tagged_b);
+        let len = length(self);
         let inside = self.builder.int_compare(IntPredicate::ULT, pos, len, "borrow_inside");
-        let direct = self.builder.and(tagged, inside, "borrow_direct");
-        self.builder.conditional_branch(direct, slot_b, call_b);
+        self.builder.conditional_branch(inside, slot_b, call_b);
+
+        self.builder.position_at_end(other_b);
+        // The tag again, as part of its word: one value used twice is loaded into a register, which
+        // costs a tagged read an instruction.
+        let i32_ty = self.context.i32_type();
+        let word = self.builder.load(i32_ty, tag_p, "borrow_tag_word").into_int_value();
+        let tag = self.builder.int_truncate(word, i8_ty, "borrow_other_tag");
+        let bool_tag = i8_ty.const_int(u64::from(TAG_BOOL), false);
+        let flags = self.builder.int_compare(IntPredicate::EQ, tag, bool_tag, "borrow_flags");
+        self.builder.conditional_branch(flags, flags_b, call_b);
+
+        self.builder.position_at_end(flags_b);
+        let len = length(self);
+        let inside = self.builder.int_compare(IntPredicate::ULT, pos, len, "borrow_byte_inside");
+        self.builder.conditional_branch(inside, byte_b, call_b);
+
+        self.builder.position_at_end(byte_b);
+        let data_p = field(self, 24);
+        let data = self.builder.load(ptr_ty, data_p, "borrow_bytes").into_pointer_value();
+        let at = unsafe { self.builder.in_bounds_gep(i8_ty, data, &[pos], "borrow_byte_p") };
+        let byte = self.builder.load(i8_ty, at, "borrow_byte_v").into_int_value();
+        let byte_tag = i64_ty.const_int(u64::from(TAG_BOOL), false);
+        let byte_payload = self.builder.int_z_extend(byte, i64_ty, "borrow_byte_w");
+        self.builder.unconditional_branch(done_b);
 
         self.builder.position_at_end(slot_b);
         let data_p = field(self, 24);
@@ -174,9 +212,9 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.unconditional_branch(done_b);
 
         self.builder.position_at_end(done_b);
-        [(tag_word, called[0]), (payload, called[1])].map(|(here, there)| {
+        [(tag_word, called[0], byte_tag), (payload, called[1], byte_payload)].map(|(here, there, flag)| {
             let phi = self.builder.phi(i64_ty, "borrow_word");
-            phi.add_incoming(&[(&here, slot_b), (&there, call_end)]);
+            phi.add_incoming(&[(&here, slot_b), (&there, call_end), (&flag, byte_b)]);
             phi.as_basic_value().into_int_value()
         })
     }
@@ -264,6 +302,9 @@ impl<'ctx> Codegen<'ctx> {
     /// LinArray layout (repr(C), in sync with `flat_array_get`/lin-runtime): refcount u32 @ byte 0,
     /// elem_tag u8 @ byte 4, len u64 @ byte 8, cap u64 @ byte 16, data ptr @ byte 24.
     pub(crate) fn flat_array_push(&mut self, arr: BasicValueEnum<'ctx>, val: BasicValueEnum<'ctx>, elem_ty: &Type) {
+        if matches!(elem_ty, Type::Bool) {
+            return self.bool_array_push(arr, val.into_int_value());
+        }
         let suffix = Self::flat_suffix(elem_ty);
         let push_name = format!("lin_flat_array_push_{}", suffix);
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
@@ -555,6 +596,134 @@ impl<'ctx> Codegen<'ctx> {
         unsafe { self.builder.in_bounds_gep(i8_ty, data.into_pointer_value(), &[off], "slot") }.into()
     }
 
+    /// `arr[idx]` of a `Boolean[]` or of a tuple's `Boolean` position. The list holds one byte a flag
+    /// where typed code made it and tagged slots where it started as parsed or `AnyVal` data, so the
+    /// element tag is tested.
+    pub(crate) fn bool_array_get(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, proven_inbounds: bool) -> BasicValueEnum<'ctx> {
+        let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let arr_ptr = arr.into_pointer_value();
+        let idx = if idx.get_type().get_bit_width() == 64 { idx } else { self.builder.int_s_extend(idx, i64_ty, "bget_idx") };
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let field = |cg: &mut Self, at: u64| unsafe { cg.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(at, false)], "bget_p") };
+        // The header is read ahead of the bounds check, so that LICM can hoist it out of a loop.
+        let data_p = field(self, 24);
+        let data = self.builder.load(ptr_ty, data_p, "bget_data");
+        self.tbaa_tag_hdr(data);
+        let data = data.into_pointer_value();
+        let tag_p = field(self, 4);
+        let tag = self.builder.load(i8_ty, tag_p, "bget_tag");
+        self.tbaa_tag_hdr(tag);
+        if !proven_inbounds {
+            let len_p = field(self, 8);
+            let len = self.builder.load(i64_ty, len_p, "bget_len");
+            self.tbaa_tag_hdr(len);
+            // One unsigned compare also rejects a negative index.
+            let at = self.unsigned_index(idx);
+            let bound = self.index_bound(idx, len.into_int_value());
+            let oob = self.builder.int_compare(IntPredicate::UGE, at, bound, "bget_oob");
+            let ok_b = self.context.append_basic_block(llvm_fn, "bget_ok");
+            let oob_b = self.context.append_basic_block(llvm_fn, "bget_fault");
+            self.builder.conditional_branch(oob, oob_b, ok_b);
+            self.builder.position_at_end(oob_b);
+            self.builder.call(self.rt.array_get, &[arr.into(), idx.into()], "bget_fault_call");
+            self.builder.unreachable();
+            self.builder.position_at_end(ok_b);
+        }
+        // Two loads and a branch on the form, not a computed address: the form is the same all
+        // through a loop, so the branch can be taken out of it and the byte path vectorised.
+        let tagged = self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(0xFF, false), "bget_tagged");
+        let byte_b = self.context.append_basic_block(llvm_fn, "bget_byte");
+        let slot_b = self.context.append_basic_block(llvm_fn, "bget_slot");
+        let done_b = self.context.append_basic_block(llvm_fn, "bget_done");
+        let br = self.builder.conditional_branch(tagged, slot_b, byte_b);
+        self.set_branch_weights(br, 1, 2000);
+
+        self.builder.position_at_end(byte_b);
+        let at = unsafe { self.builder.in_bounds_gep(i8_ty, data, &[idx], "bget_byte_p") };
+        let byte = self.builder.load(i8_ty, at, "bget_flag");
+        self.tbaa_tag_elem(byte, &Type::Bool);
+        self.builder.unconditional_branch(done_b);
+
+        self.builder.position_at_end(slot_b);
+        let off = self.builder.int_mul(idx, i64_ty.const_int(16, false), "bget_off");
+        let off = self.builder.int_add(off, i64_ty.const_int(8, false), "bget_payload_off");
+        let at = unsafe { self.builder.in_bounds_gep(i8_ty, data, &[off], "bget_slot_p") };
+        let payload = self.builder.load(i8_ty, at, "bget_payload");
+        self.tbaa_tag_slot(payload);
+        self.builder.unconditional_branch(done_b);
+
+        self.builder.position_at_end(done_b);
+        let phi = self.builder.phi(i8_ty, "bget_value");
+        phi.add_incoming(&[(&byte, byte_b), (&payload, slot_b)]);
+        let value = phi.as_basic_value().into_int_value();
+        self.builder.int_compare(IntPredicate::NE, value, i8_ty.const_zero(), "bget").into()
+    }
+
+    /// `push(arr, flag)` on a `Boolean[]` of either form.
+    pub(crate) fn bool_array_push(&mut self, arr: BasicValueEnum<'ctx>, value: inkwell::values::IntValue<'ctx>) {
+        let i8_ty = self.context.i8_type();
+        let i32_ty = self.context.i32_type();
+        let i64_ty = self.context.i64_type();
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let arr_ptr = arr.into_pointer_value();
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let [byte_b, store_b, grow_b, tagged_b, done_b] =
+            ["bpush_byte", "bpush_store", "bpush_grow", "bpush_tagged", "bpush_done"].map(|n| self.context.append_basic_block(llvm_fn, n));
+        let field = |cg: &mut Self, at: u64| unsafe { cg.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(at, false)], "bpush_p") };
+        let byte = self.builder.int_z_extend(value, i8_ty, "bpush_flag");
+
+        // The element tag and the three flag bytes after it, as one word: bytes and nothing else set.
+        let word_p = field(self, 4);
+        let word = self.builder.load(i32_ty, word_p, "bpush_word").into_int_value();
+        let bytes = self.builder.int_compare(IntPredicate::EQ, word, i32_ty.const_int(u64::from(TAG_BOOL), false), "bpush_bytes");
+        self.builder.conditional_branch(bytes, byte_b, tagged_b);
+
+        self.builder.position_at_end(byte_b);
+        let rc = self.builder.load(i32_ty, arr_ptr, "bpush_rc").into_int_value();
+        let counted = self.builder.int_compare(IntPredicate::SGE, rc, i32_ty.const_zero(), "bpush_counted");
+        let len_p = field(self, 8);
+        let len = self.builder.load(i64_ty, len_p, "bpush_len");
+        self.tbaa_tag_hdr(len);
+        let len = len.into_int_value();
+        let cap_p = field(self, 16);
+        let cap = self.builder.load(i64_ty, cap_p, "bpush_cap");
+        self.tbaa_tag_hdr(cap);
+        let room = self.builder.int_compare(IntPredicate::ULT, len, cap.into_int_value(), "bpush_room");
+        let fast = self.builder.and(counted, room, "bpush_fast");
+        self.builder.conditional_branch(fast, store_b, grow_b);
+
+        self.builder.position_at_end(store_b);
+        let data_p = field(self, 24);
+        let data = self.builder.load(ptr_ty, data_p, "bpush_data");
+        self.tbaa_tag_hdr(data);
+        let at = unsafe { self.builder.in_bounds_gep(i8_ty, data.into_pointer_value(), &[len], "bpush_at") };
+        let store = self.builder.store(at, byte);
+        self.tbaa_tag_elem_instr(store, &Type::Bool);
+        let more = self.builder.int_add(len, i64_ty.const_int(1, false), "bpush_more");
+        let store = self.builder.store(len_p, more);
+        self.tbaa_tag_hdr_instr(store);
+        self.builder.unconditional_branch(done_b);
+
+        self.builder.position_at_end(grow_b);
+        let push = self.get_or_declare_fn("lin_flat_array_push_bool",
+            self.context.void_type().fn_type(&[ptr_ty.into(), i8_ty.into()], false));
+        self.builder.call(push, &[arr_ptr.into(), byte.into()], "");
+        self.builder.unconditional_branch(done_b);
+
+        self.builder.position_at_end(tagged_b);
+        let tag = i8_ty.const_int(u64::from(TAG_BOOL), false);
+        let payload = self.builder.int_z_extend(value, i64_ty, "bpush_payload");
+        self.push_scalar_slot(arr_ptr, tag, payload, |cg| {
+            let cell = cg.entry_alloca(cg.context.i64_type(), "arr_cell");
+            cg.builder.store(cell, payload);
+            cg.builder.call(cg.rt.array_push, &[arr.into(), cell.into(), tag.into()], "arr_push");
+        });
+        self.builder.unconditional_branch(done_b);
+        self.builder.position_at_end(done_b);
+    }
+
     /// `unbox_tagged_val_to_type` for a slot from `tagged_array_slot`. Where the value is the payload
     /// pointer itself it is loaded here, tagged as a slot read, so that writes to flat elements
     /// don't stop LLVM holding it across a loop.
@@ -814,15 +983,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::TypeVar(_) | Type::Union(_) | Type::Promise(_) | Type::Shared(_) | Type::Stream(_) | Type::Opaque(..) =>
                 self.push_tagged_val(arr, val, val_ty),
             Type::Named(_) => self.push_tagged_val(arr, val, val_ty),
-            Type::Bool if arr.is_pointer_value() => {
-                let tag = i8_ty.const_int(lin_common::tags::TAG_BOOL as u64, false);
-                let payload = self.tagged_payload_i64(&val, val_ty);
-                self.push_scalar_slot(arr.into_pointer_value(), tag, payload, |cg| {
-                    let cell = cg.entry_alloca(cg.context.i64_type(), "arr_cell");
-                    cg.builder.store(cell, payload);
-                    cg.builder.call(cg.rt.array_push, &[arr.into(), cell.into(), tag.into()], "arr_push");
-                });
-            }
+            Type::Bool if arr.is_pointer_value() => self.bool_array_push(arr, val.into_int_value()),
             _ => {
                 let tag_val = Self::type_tag(val_ty);
                 let tag = i8_ty.const_int(tag_val as u64, false);
@@ -1445,10 +1606,10 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(cont_bb);
     }
 
-    /// `arr[i] = flag` on a `Boolean[]`, which holds tagged slots. Stored inline where `lin_array_set` would
-    /// do no more than that: a plain tagged list with no declared element shape, neither immortal (a
-    /// module value, frozen or shared between threads) nor a read-only copy, an index in bounds and a slot
-    /// that owns nothing. Anything else goes to the runtime.
+    /// `arr[i] = flag` on a `Boolean[]`. Stored inline where `lin_array_set` would do no more than that:
+    /// a list neither immortal (a module value, frozen or shared between threads) nor a read-only copy,
+    /// an index in bounds and, for tagged slots, no declared element shape and a slot that owns nothing.
+    /// Anything else goes to the runtime.
     pub(crate) fn bool_array_set(&mut self, arr: BasicValueEnum<'ctx>, idx: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>) {
         // `LinArray` header offsets, held to the runtime's layout by its own assertions.
         const ELEM_TAG: u64 = 4;
@@ -1469,21 +1630,38 @@ impl<'ctx> Codegen<'ctx> {
         let done_bb = self.context.append_basic_block(llvm_fn, "bset_done");
         let field = |cg: &mut Self, at: u64| unsafe { cg.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(at, false)], "bset_p") };
 
-        let rc = self.builder.load(i32_ty, arr_ptr, "bset_rc").into_int_value();
-        let counted = self.builder.int_compare(IntPredicate::SGE, rc, i32_ty.const_zero(), "bset_counted");
+        // Every block of a loop that writes bytes must leave the headers alone, so that LICM can hold
+        // them: the byte path is a flat list's, whose faults do not return, and the writes and the
+        // call of the tagged path carry the slot tag.
         let tag_p = field(self, ELEM_TAG);
         let tag = self.builder.load(i8_ty, tag_p, "bset_etag");
         self.tbaa_tag_hdr(tag);
-        let tagged = self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(0xFF, false), "bset_tagged");
+        let bytes = self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(u64::from(TAG_BOOL), false), "bset_bytes");
+        let byte_bb = self.context.append_basic_block(llvm_fn, "bset_byte");
+        let other_bb = self.context.append_basic_block(llvm_fn, "bset_other");
+        let form = self.builder.conditional_branch(bytes, byte_bb, other_bb);
+        self.set_branch_weights(form, 2000, 1);
+
+        self.builder.position_at_end(byte_bb);
+        let byte = self.builder.int_z_extend(value.into_int_value(), i8_ty, "bset_flag");
+        self.flat_array_set(arr, idx, byte.into(), &Type::UInt8, false);
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(other_bb);
+        let rc = self.builder.load(i32_ty, arr_ptr, "bset_rc").into_int_value();
         let flag_p = field(self, READ_ONLY);
         let flag = self.builder.load(i8_ty, flag_p, "bset_ro").into_int_value();
-        let writable = self.builder.int_compare(IntPredicate::EQ, flag, i8_ty.const_zero(), "bset_writable");
         let len = self.array_len_inline(arr);
-        let inside = self.builder.int_compare(IntPredicate::ULT, idx, len, "bset_inside");
-        let a = self.builder.and(counted, tagged, "bset_a");
-        let b = self.builder.and(writable, inside, "bset_b");
-        let ok = self.builder.and(a, b, "bset_ok");
-        self.builder.conditional_branch(ok, plain_bb, slow_bb);
+        let counted = self.builder.int_compare(IntPredicate::SGE, rc, i32_ty.const_zero(), "bset_counted");
+        let writable = self.builder.int_compare(IntPredicate::EQ, flag, i8_ty.const_zero(), "bset_writable");
+        let at_u = self.unsigned_index(idx);
+        let bound = self.index_bound(idx, len);
+        let inside = self.builder.int_compare(IntPredicate::ULT, at_u, bound, "bset_inside");
+        let tagged = self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(0xFF, false), "bset_tagged");
+        let ok = self.builder.and(counted, writable, "bset_ok");
+        let ok = self.builder.and(ok, inside, "bset_ok_inside");
+        let plain = self.builder.and(ok, tagged, "bset_plain_list");
+        self.builder.conditional_branch(plain, plain_bb, slow_bb);
 
         // The `SHAPE` word is the element shape only in a tagged list.
         self.builder.position_at_end(plain_bb);
@@ -1511,14 +1689,26 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(owns_nothing, store_bb, slow_bb);
 
         self.builder.position_at_end(store_bb);
-        self.builder.store(slot, i64_ty.const_int(lin_common::tags::TAG_BOOL as u64, false));
+        let store = self.builder.store(slot, i64_ty.const_int(lin_common::tags::TAG_BOOL as u64, false));
+        let _ = store.set_metadata(self.tbaa.slot, self.tbaa.kind_id);
         let payload_p = unsafe { self.builder.gep(i8_ty, slot, &[i64_ty.const_int(SLOT_PAYLOAD, false)], "bset_payload_p") };
         let payload = self.builder.int_z_extend(value.into_int_value(), i64_ty, "bset_payload");
-        self.builder.store(payload_p, payload);
+        let store = self.builder.store(payload_p, payload);
+        let _ = store.set_metadata(self.tbaa.slot, self.tbaa.kind_id);
         self.builder.unconditional_branch(done_bb);
 
         self.builder.position_at_end(slow_bb);
-        self.emit_array_set(arr, idx, value, &Type::Bool);
+        self.emit_array_write_bounds_check(arr, idx);
+        let set = self.get_or_declare_fn("lin_flag_slot_set",
+            self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), i8_ty.into()], false));
+        let flag = self.builder.int_z_extend(value.into_int_value(), i8_ty, "bset_value");
+        let call = self.builder.call(set, &[arr.into(), idx.into(), flag.into()], "");
+        // It writes no list header (see the runtime function). An `invoke` takes no tag.
+        if let Some(call) = call.try_as_basic_value().instruction()
+            .filter(|c| c.get_opcode() == inkwell::values::InstructionOpcode::Call)
+        {
+            let _ = call.set_metadata(self.tbaa.slot, self.tbaa.kind_id);
+        }
         self.builder.unconditional_branch(done_bb);
         self.builder.position_at_end(done_bb);
     }

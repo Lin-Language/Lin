@@ -538,12 +538,27 @@ fn may_hold_dynamic(ty: &Type) -> bool {
     }
 }
 
+/// Whether a value of type `ty` can hold a `Boolean[]`, whose one-byte form, when empty, a test
+/// changes.
+fn may_hold_flags(ty: &Type) -> bool {
+    match ty {
+        Type::Array(e) => **e == Type::Bool || may_hold_flags(e),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(may_hold_flags),
+        Type::Object { fields, .. } => fields.values().any(may_hold_flags),
+        Type::Map { value, .. } => may_hold_flags(value),
+        _ => false,
+    }
+}
+
 /// Tell the runtime a module value is read by another thread, so its lists are never repacked.
 fn mark_thread_visible(slot: usize, t: Temp, ty: &Type, builder: &mut FuncBuilder, ctx: &LowerCtx) {
     let kind = cell_content_kind(ty).code();
-    if !ctx.thread_visible.contains(&slot) || kind == 0 || kind == 6 || !may_hold_dynamic(ty) {
+    let dynamic = may_hold_dynamic(ty);
+    if !ctx.thread_visible.contains(&slot) || kind == 0 || kind == 6 || !(dynamic || may_hold_flags(ty)) {
         return;
     }
+    // 0x80: only empty lists of flags to deal with (`lin_mark_thread_visible`).
+    let kind = if dynamic { kind } else { kind | 0x80 };
     let kind = builder.const_temp(Const::Int(kind as i64, Type::UInt8));
     let dst = builder.alloc_temp(Type::Null);
     builder.emit(Instruction::Call {

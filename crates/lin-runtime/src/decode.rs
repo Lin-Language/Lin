@@ -388,6 +388,9 @@ unsafe fn validate_node(
             let elem_off = desc.u32_at(node + 1) as usize;
             let arr = lin_unbox_ptr(value) as *const LinArray;
             let len = if arr.is_null() { 0 } else { lin_array_length(arr) };
+            if len == 0 && !arr.is_null() && (*arr).elem_tag == TAG_BOOL {
+                crate::narrow::untype_empty_flags(arr as *mut LinArray);
+            }
             if cx.is_mode && !arr.is_null() {
                 if let Some(fits) = packed_fits(desc, elem_off, (*arr).elem_tag) {
                     return if fits { Ok(()) } else { refuse!(cx, "expected another element type at {}", path) };

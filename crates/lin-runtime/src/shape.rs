@@ -457,7 +457,8 @@ pub(crate) unsafe fn clear_shapes(value: &TaggedVal, depth: u32) {
 /// Remember the element shape of a tagged list. The first shape stays: a later, wider view of the
 /// same list must not loosen it. A frozen or read-only list takes no stores and may be rodata.
 unsafe fn set_list_shape(arr: *mut LinArray, shape: *const Shape) {
-    if (*arr).elem_tag == 0xFF
+    // A list of one-byte flags keeps it for when it is empty and becomes a tagged list.
+    if matches!((*arr).elem_tag, 0xFF | crate::tagged::TAG_BOOL)
         && list_slot(arr).load(Ordering::Relaxed).is_null()
         && !crate::string::rc_is_frozen(crate::string::rc_peek(&(*arr).refcount))
         && (*arr)._pad3[2] & !crate::array::FIXED_LENGTH == 0
@@ -642,6 +643,11 @@ unsafe fn conform_list(shape: *const Shape, arr: *mut LinArray) -> Conformed {
     let tag = (*arr).elem_tag;
     let len = (*arr).len as i64;
     if tag == 0xFF && list_shape(arr) == shape {
+        return Ok(None);
+    }
+    // A list of one-byte flags is shared, as a tagged list of them is, wherever each may be read.
+    if tag == TAG_BOOL && !is_tuple(element_shape) && (len == 0 || element_shape.accepts & bits::BOOL != 0) {
+        set_list_shape(arr, shape);
         return Ok(None);
     }
     if is_tuple(element_shape) {
@@ -1145,7 +1151,8 @@ pub(crate) unsafe fn stamp_value(shape: *const Shape, value: &TaggedVal) {
             let element_shape = &*shape.list;
             // A list already stamped has stamped elements. A list of packed numbers is stamped so
             // that what replaces its elements is checked.
-            if (*arr).elem_tag == 0xFF && list_shape(arr).is_null() && !is_record_list(element_shape) {
+            // A list of one-byte flags keeps its shape for when it becomes a tagged list.
+            if matches!((*arr).elem_tag, 0xFF | crate::tagged::TAG_BOOL) && list_shape(arr).is_null() && !is_record_list(element_shape) {
                 set_list_shape(arr, shape.list);
                 if is_tuple(element_shape) {
                     stamp_positions(element_shape, arr);

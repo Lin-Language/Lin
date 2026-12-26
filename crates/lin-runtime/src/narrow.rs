@@ -166,6 +166,29 @@ unsafe fn fill<T>(data: *mut T, slots: &[LinArrayElem], value: impl Fn(&LinArray
     }
 }
 
+/// An empty list of one-byte flags holds nothing to tell it from any other empty list, so a test
+/// against a list type treats it as one: it becomes a tagged list that still takes only flags, which
+/// the test may pack as numbers. Typed code holds no stale tag or data pointer: this runs only inside
+/// runtime calls, after which the header is read again, and never on a list another thread reads.
+pub(crate) unsafe fn untype_empty_flags(arr: *mut LinArray) {
+    if !can_repack(arr) || crate::string::rc_is_frozen(crate::string::rc_peek(&(*arr).refcount)) {
+        return;
+    }
+    let cap = 4;
+    let data = alloc(Layout::array::<crate::array::LinArrayElem>(cap).unwrap());
+    crate::array::free_data(arr);
+    (*arr).front = 0;
+    (*arr).data = data as *mut crate::array::LinArrayElem;
+    (*arr).cap = cap as u64;
+    (*arr).elem_tag = 0xFF;
+    (*arr).elem_drop = std::ptr::null();
+}
+
+/// Added to the kind given to [`lin_mark_thread_visible`] for a value that holds no list a test
+/// could repack, only lists of flags: an empty one is made tagged, and nothing is marked.
+#[cfg(feature = "shared-rc")]
+const FLAGS_ONLY: u8 = 0x80;
+
 /// Mark every list inside a module value that another thread reads: it may not be repacked once this
 /// returns.
 /// Called once the value is built, before any thread can reach it. The program may not mutate such
@@ -178,25 +201,26 @@ pub unsafe extern "C-unwind" fn lin_mark_thread_visible(ptr: *mut u8, kind: u8) 
         if ptr.is_null() {
             return;
         }
-        let tag = match kind {
+        let mark = kind & FLAGS_ONLY == 0;
+        let tag = match kind & !FLAGS_ONLY {
             CAP_ARRAY => TAG_ARRAY,
             CAP_OBJECT => TAG_MAP,
             CAP_SEALED => TAG_RECORD,
             CAP_SUMNODE => TAG_SUMNODE,
             CAP_TAGGED => {
                 let tv = &*(ptr as *const TaggedVal);
-                return mark_visible(tv.tag, tv.payload, 0);
+                return mark_visible(tv.tag, tv.payload, 0, mark);
             }
             _ => return,
         };
-        mark_visible(tag, ptr as u64, 0);
+        mark_visible(tag, ptr as u64, 0, mark);
     }
     #[cfg(not(feature = "shared-rc"))]
     let _ = (ptr, kind);
 }
 
 #[cfg(feature = "shared-rc")]
-unsafe fn mark_visible(tag: u8, payload: u64, depth: u32) {
+unsafe fn mark_visible(tag: u8, payload: u64, depth: u32, mark: bool) {
     // The depth bound ends a value that contains itself.
     if payload == 0 || depth > 256 {
         return;
@@ -209,8 +233,14 @@ unsafe fn mark_visible(tag: u8, payload: u64, depth: u32) {
                 if (*arr)._pad3[1] != 0 {
                     return;
                 }
-                (*arr)._pad3[1] = 1;
-                pack_floats_before_sharing(arr);
+                // Before any thread can read it, so that no two of them do this at once.
+                if (*arr).len == 0 && (*arr).elem_tag == crate::tagged::TAG_BOOL {
+                    untype_empty_flags(arr);
+                }
+                if mark {
+                    (*arr)._pad3[1] = 1;
+                    pack_floats_before_sharing(arr);
+                }
             }
             if !matches!((*arr).elem_tag, 0xFF | 0xFE | 0xFD) {
                 return;
@@ -218,14 +248,14 @@ unsafe fn mark_visible(tag: u8, payload: u64, depth: u32) {
             for i in 0..(*arr).len as i64 {
                 let elem = crate::array::lin_array_get_tagged(arr, i);
                 if !elem.is_null() {
-                    mark_visible((*elem).tag, (*elem).payload, depth + 1);
+                    mark_visible((*elem).tag, (*elem).payload, depth + 1, mark);
                     lin_tagged_release(elem as *mut u8);
                 }
             }
         }
         TAG_MAP => {
             let _ = crate::map::map_try_for_each_value(payload as *const crate::map::LinMap, |v| {
-                mark_visible(v.tag, v.payload, depth + 1);
+                mark_visible(v.tag, v.payload, depth + 1, mark);
                 Ok::<(), ()>(())
             });
         }
@@ -236,7 +266,7 @@ unsafe fn mark_visible(tag: u8, payload: u64, depth: u32) {
                 crate::sealed::record_walk_fields(named, |_, offset, nkind, nested| {
                     let boxed = crate::sealed::box_field_value(rec, offset, nkind, nested) as *mut TaggedVal;
                     if !boxed.is_null() {
-                        mark_visible((*boxed).tag, (*boxed).payload, depth + 1);
+                        mark_visible((*boxed).tag, (*boxed).payload, depth + 1, mark);
                         lin_tagged_release(boxed as *mut u8);
                     }
                 });
@@ -245,7 +275,7 @@ unsafe fn mark_visible(tag: u8, payload: u64, depth: u32) {
         TAG_SUMNODE => {
             let tv = TaggedVal { tag, _pad: [0; 7], payload };
             let map = crate::map::dynamic_to_map(&tv);
-            mark_visible(TAG_MAP, map as u64, depth + 1);
+            mark_visible(TAG_MAP, map as u64, depth + 1, mark);
             crate::map::lin_map_release(map);
         }
         _ => {}

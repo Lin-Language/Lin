@@ -1057,6 +1057,7 @@ impl<'ctx> Codegen<'ctx> {
     /// `lin_flat_array_get_<suffix>` / `lin_array_free` width dispatch (`flat_elem_size_align`).
     pub(crate) fn flat_elem_tag(&self, ty: &Type) -> u8 {
         match ty {
+            Type::Bool => TAG_BOOL,
             Type::Int8 => TAG_INT8,
             Type::UInt8 => TAG_UINT8,
             Type::Int16 => TAG_INT16,
@@ -1084,6 +1085,7 @@ impl<'ctx> Codegen<'ctx> {
             Type::UInt64 => "u64",
             Type::Float32 => "f32",
             Type::Float64 => "f64",
+            Type::Bool => "bool",
             _ => unreachable!("flat_suffix called with non-scalar type"),
         }
     }
