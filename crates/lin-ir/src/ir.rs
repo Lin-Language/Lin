@@ -63,6 +63,9 @@ pub enum JsonSource {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Intrinsic {
     Print,
+    /// A boxed union with some of its numbers held as another type, as a new box; the value is
+    /// `lin_check::compat::number_retags`.
+    Retag(u64),
     ToString,
     Length,
     Push,

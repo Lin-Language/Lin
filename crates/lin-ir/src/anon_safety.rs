@@ -1550,6 +1550,7 @@ impl Walker<'_> {
                 self.copy_use.kept |= self.fn_depth > 0 && contains_copied(&k);
                 Kind::Plain
             }
+            TypedExpr::Retag { expr, .. } => self.eval(expr),
             TypedExpr::Coerce { expr, from, to, .. } => {
                 let k = self.eval(expr);
                 if let Some(roots) = &self.nested {

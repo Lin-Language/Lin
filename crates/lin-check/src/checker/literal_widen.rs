@@ -311,7 +311,78 @@ impl Checker {
         self.widen_literal_entry(typed, expected)
     }
 
+    /// Convert the numbers of `value` for a written union `want`. Unlike
+    /// [`Self::widen_to_expected`] it leaves the width arithmetic is computed at alone.
+    pub(super) fn enter_written_union(&mut self, value: TypedExpr, want: &Type) -> TypedExpr {
+        let value = self.enter_branches(value, want, Self::enter_written_union);
+        self.enter_union(value, want)
+    }
+
     fn widen_literal_entry(&mut self, value: TypedExpr, want: &Type) -> TypedExpr {
+        let value = self.enter_branches(value, want, Self::widen_to_expected);
+        let value = self.retype_numbers(value, want);
+        self.enter_union(value, want)
+    }
+
+    /// The branches of a choice written where a union is are each written there, whatever type the
+    /// choice was given on its own.
+    fn enter_branches(&mut self, value: TypedExpr, want: &Type, leaf: fn(&mut Self, TypedExpr, &Type) -> TypedExpr) -> TypedExpr {
+        if !matches!(value, TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. }) {
+            return value;
+        }
+        let want = self.expand_named_aliases(want);
+        if !matches!(&want, Type::Union(members) if members.iter().any(|m| m.is_numeric())) {
+            return value;
+        }
+        let mut changed = false;
+        let mut enter = |checker: &mut Self, branch: TypedExpr| {
+            let before = branch.ty();
+            let branch = leaf(checker, branch, &want);
+            changed |= branch.ty() != before;
+            branch
+        };
+        match value {
+            TypedExpr::Block { stmts, expr, ty, span } => {
+                let expr = enter(self, *expr);
+                let ty = if changed { expr.ty() } else { ty };
+                TypedExpr::Block { stmts, expr: Box::new(expr), ty, span }
+            }
+            TypedExpr::If { cond, then_br, else_br, result_type, span } => {
+                let then_br = Box::new(enter(self, *then_br));
+                let else_br = Box::new(enter(self, *else_br));
+                let result_type = if changed { want.clone() } else { result_type };
+                TypedExpr::If { cond, then_br, else_br, result_type, span }
+            }
+            TypedExpr::Match { scrutinee, mut arms, result_type, span } => {
+                for arm in &mut arms {
+                    let body = std::mem::replace(&mut arm.body, TypedExpr::NullLit(span));
+                    arm.body = enter(self, body);
+                }
+                let result_type = if changed { want.clone() } else { result_type };
+                TypedExpr::Match { scrutinee, arms, result_type, span }
+            }
+            other => other,
+        }
+    }
+
+    /// A number going into a union that lacks its type, directly or as a member of another union, is
+    /// converted on the way. Only a union the program writes is entered through here.
+    fn enter_union(&self, value: TypedExpr, want: &Type) -> TypedExpr {
+        let want = self.expand_named_aliases(want);
+        let Type::Union(members) = &want else { return value };
+        let have = value.ty();
+        let span = value.span();
+        if let Some(member) = crate::compat::number_member(&have, members) {
+            let number = TypedExpr::Coerce { from: have, to: member.clone(), expr: Box::new(value), span };
+            return TypedExpr::Coerce { from: member.clone(), to: want.clone(), expr: Box::new(number), span };
+        }
+        if crate::compat::number_retags(&have, &want) != 0 {
+            return TypedExpr::Retag { from: have, to: want, expr: Box::new(value), span };
+        }
+        value
+    }
+
+    fn retype_numbers(&mut self, value: TypedExpr, want: &Type) -> TypedExpr {
         // A number already boxed into a wider slot is widened before the box.
         let value = match value {
             TypedExpr::Coerce { expr, to, span, .. } if !to.is_numeric() && expr.ty_ref().is_numeric() => {
@@ -323,8 +394,8 @@ impl Checker {
         let numeric = self.literal_member(want, |t| t.is_numeric());
         let Some(want_number) = numeric else { return self.widen_literal_result(value, want) };
         let in_union = !self.expand_named_aliases(want).is_numeric();
-        // A union's float member converts no plain value, which keeps the tag it has; the values of
-        // an `if` or `match` are converted, as when they are checked against the union.
+        // A union's float member retypes no plain value, which is converted as it enters; the values
+        // of an `if` or `match` are retyped, as when they are checked against the union.
         if in_union && want_number.is_float() && !matches!(value, TypedExpr::If { .. } | TypedExpr::Match { .. } | TypedExpr::Block { .. }) {
             return value;
         }
@@ -386,7 +457,10 @@ fn may_widen(typed: &TypedExpr) -> bool {
         | TypedExpr::Block { .. } => true,
         TypedExpr::Coerce { expr, .. } => may_widen(expr),
         TypedExpr::Function { .. } => false,
-        other => other.ty_ref().is_numeric(),
+        other => match &*other.ty_ref() {
+            Type::Union(members) => members.iter().any(|m| m.is_numeric()),
+            ty => ty.is_numeric(),
+        },
     }
 }
 

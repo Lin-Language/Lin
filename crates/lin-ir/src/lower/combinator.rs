@@ -611,7 +611,7 @@ pub(crate) fn elem_used_only_for_scalar_fields(slot: usize, body: &TypedExpr) ->
             TypedExpr::LocalSet { value, .. } => walk(slot, value),
             TypedExpr::BinaryOp { left, right, .. } => walk(slot, left) && walk(slot, right),
             TypedExpr::UnaryOp { operand, .. } => walk(slot, operand),
-            TypedExpr::Coerce { expr, .. } => walk(slot, expr),
+            TypedExpr::Coerce { expr, .. } | TypedExpr::Retag { expr, .. } => walk(slot, expr),
             TypedExpr::Call { func, args, .. } => walk(slot, func) && args.iter().all(|a| walk(slot, a)),
             TypedExpr::If { cond, then_br, else_br, .. } =>
                 walk(slot, cond) && walk(slot, then_br) && walk(slot, else_br),
@@ -720,6 +720,9 @@ pub(crate) fn coerce_arg_to_param_repr(arg: Temp, arg_ty: &Type, param_ty: &Type
     // the wrong-width value (`shl i32 %x, i64 1` — operand-width mismatch). This fires for a combinator
     // callback whose numeric param widens/narrows the element relative to the source array's element
     // type (`[1,2,3].map((x: Int64) => …)`, or a widening bare-fn callback's eta-expanded inline body).
+    if let Some(converted) = convert_for_written_union(arg, arg_ty, param_ty, builder) {
+        return converted;
+    }
     let numeric_width_differs =
         arg_ty.is_numeric() && param_ty.is_numeric() && arg_ty != param_ty;
     if !type_repr_differs(arg_ty, param_ty) && !numeric_width_differs {
@@ -824,6 +827,9 @@ pub(crate) fn narrow_loop_index(i: Temp, builder: &mut FuncBuilder) -> Temp {
 
 /// Coerce a concrete argument to a union/AnyVal parameter (box it); pass through otherwise.
 pub(crate) fn coerce_arg_to_param(arg: Temp, arg_ty: &Type, param_ty: Option<&Type>, builder: &mut FuncBuilder) -> Temp {
+    if let Some(converted) = param_ty.and_then(|p| convert_for_written_union(arg, arg_ty, p, builder)) {
+        return converted;
+    }
     match param_ty {
         Some(pty) if is_union_ty(pty) && !is_union_ty(arg_ty) => box_to_json(arg, arg_ty, builder),
         // A closure is a boxed-ABI wrapper: a RAW `R | Null` element/arg (`is_union_ty` excludes it) must
@@ -831,6 +837,29 @@ pub(crate) fn coerce_arg_to_param(arg: Temp, arg_ty: &Type, param_ty: Option<&Ty
         Some(_) if is_nullable_sealed_record(arg_ty) => box_to_json(arg, arg_ty, builder),
         _ => arg,
     }
+}
+
+/// `value` converted for the union `written`, which the program writes, where a number it is or may
+/// hold has no member of its own type there; `None` where nothing converts.
+pub(crate) fn convert_for_written_union(value: Temp, from: &Type, written: &Type, builder: &mut FuncBuilder) -> Option<Temp> {
+    let Type::Union(members) = written else { return None };
+    if let Some(member) = lin_check::compat::number_member(from, members) {
+        let number = builder.alloc_temp(member.clone());
+        builder.emit(Instruction::Coerce { dst: number, src: value, from_ty: from.clone(), to_ty: member.clone() });
+        let dst = builder.alloc_temp(written.clone());
+        builder.emit(Instruction::Coerce { dst, src: number, from_ty: member.clone(), to_ty: written.clone() });
+        return Some(dst);
+    }
+    let retags = lin_check::compat::number_retags(from, written);
+    if retags == 0 {
+        return None;
+    }
+    // The runtime reads the tag out of a box, whatever form the value is held in.
+    let any = Type::TypeVar(u32::MAX);
+    let boxed = super::coerce::coerce_to_slot_type(value, from, &any, builder);
+    let dst = builder.alloc_temp(written.clone());
+    builder.emit(Instruction::CallIntrinsic { dst, intrinsic: Intrinsic::Retag(retags), args: vec![boxed], ret_ty: written.clone() });
+    Some(dst)
 }
 
 /// Allocate an output array whose storage matches `elem_ty`: a flat scalar array for
@@ -5641,7 +5670,7 @@ pub(crate) fn expr_uses_slot(slot: usize, expr: &TypedExpr) -> bool {
             stmts.iter().any(|s| stmt_uses_slot(slot, s)) || expr_uses_slot(slot, expr),
         TypedExpr::BinaryOp { left, right, .. } => expr_uses_slot(slot, left) || expr_uses_slot(slot, right),
         TypedExpr::UnaryOp { operand, .. } => expr_uses_slot(slot, operand),
-        TypedExpr::Coerce { expr: e, .. } => expr_uses_slot(slot, e),
+        TypedExpr::Coerce { expr: e, .. } | TypedExpr::Retag { expr: e, .. } => expr_uses_slot(slot, e),
         TypedExpr::Call { func, args, .. } => expr_uses_slot(slot, func) || args.iter().any(|a| expr_uses_slot(slot, a)),
         TypedExpr::If { cond, then_br, else_br, .. } =>
             expr_uses_slot(slot, cond) || expr_uses_slot(slot, then_br) || expr_uses_slot(slot, else_br),

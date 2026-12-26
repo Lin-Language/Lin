@@ -4581,6 +4581,211 @@ fn test_integers_widen_to_floats_by_their_signedness() {
     assert_eq!(out.iter().filter(|line| *line != "ok").collect::<Vec<_>>(), Vec::<&String>::new());
 }
 
+/// A number entering a union without its type is held as the member it widens to, by every route: a
+/// bare number, and one already in another union.
+#[test]
+fn test_numbers_entering_a_union_are_converted_to_its_member() {
+    // Each body is given `u: {S}`, `flag: Boolean` (true) and shows a `{U}`, a union holding `{T}`.
+    let routes = [
+        "val x: {U} = u\n  show(x)",
+        "var x: {U} = \"s\"\n  x = u\n  show(x)",
+        "val g = (a: {U}): {U} => a\n  show(g(u))",
+        "val g = (n: Int32, a: {U} = u): {U} => a\n  show(g(1))",
+        "val g = (a: {S}): {U} => a\n  show(g(u))",
+        "val g = (a: {S}): {U} =>\n    val y = a\n    return y\n  show(g(u))",
+        "val x: {U} = if flag then u else \"s\"\n  show(x)",
+        "val x: {U} = match u\n    is {S} => u\n    else => \"s\"\n  show(x)",
+        "val x: ({U})[] = [u, \"s\"]\n  show(x[0])",
+        "val x: ({U})[] = []\n  push(x, u)\n  show(x[0])",
+        "val x: ({U})[] = [\"s\"]\n  x[0] = u\n  show(x[0])",
+        "val x: Rec = { \"f\": u }\n  show(x[\"f\"])",
+        "val x: Rec = { \"f\": \"s\" }\n  x[\"f\"] = u\n  show(x[\"f\"])",
+        "val x: Rec = { \"f\": u }\n  val y: Rec = { ...x }\n  show(y[\"f\"])",
+        "val x: { String: Rec } = {}\n  x[\"k\"] = { \"f\": u }\n  show((x[\"k\"] ?? { \"f\": \"s\" })[\"f\"])",
+        "val x: { String: {U} } = { \"k\": u }\n  show(x[\"k\"] ?? \"s\")",
+        "val x: { String: {U} } = {}\n  x[\"k\"] = u\n  show(x[\"k\"] ?? \"s\")",
+        "val o: {S} | Null = if flag then u else null\n  val x: {U} = o ?? \"s\"\n  show(x)",
+        "val x: Rec = { \"f\": u }\n  val { \"f\": a } = x\n  show(a)",
+        "val x: ({U})[] = [u]\n  val [a] = x\n  show(a)",
+        "val x = [u].map((a: {S}): {U} => a)\n  show(x[0])",
+        "val x: ({U})[] = [u]\n  val s = shared(x)\n  show(s.get()[0])",
+        "val p = async((): {U} => u)\n  val r = await(p)\n  if r is {T} then show(r)",
+        "val g = (): {U} => u\n  show(g())",
+        "val o: {S} | Boolean = if flag then u else false\n  val x: {U} | Boolean = o\n  match x\n    is Boolean => print(\"boolean\")\n    else => show(x)",
+        "val o: {S} | Boolean = if flag then u else false\n  val g = (a: {U} | Boolean): Null =>\n    match a\n      is Boolean => print(\"boolean\")\n      else => show(a)\n  g(o)",
+        "val o: {S} | Boolean = if flag then u else false\n  val xs: ({U} | Boolean)[] = []\n  push(xs, o)\n  val x = xs[0]\n  match x\n    is Boolean => print(\"boolean\")\n    else => show(x)",
+    ];
+    // Source type, its literal, the union, the member it is held as, and the value shown.
+    let cases = [
+        ("Int32", "7", "Float64 | String", "Float64", "7.0"),
+        ("Int32", "-7", "Int64 | String", "Int64", "-7"),
+        ("Int64", "9i64", "Float64 | String", "Float64", "9.0"),
+        ("UInt64", "18446744073709551615u64", "Float64 | String", "Float64", "18446744073709552000"),
+        ("UInt32", "4000000000u32", "Int64 | String", "Int64", "4000000000"),
+        ("UInt8", "200u8", "Int64 | String", "Int64", "200"),
+        ("Int8", "-5i8", "Float32 | String", "Float32", "-5.0"),
+        ("Float32", "1.5f32", "Float64 | String", "Float64", "1.5"),
+        // The narrowest integer member, before a float one.
+        ("Int32", "7", "Float64 | Int64 | String", "Int64", "7"),
+        ("Int32", "7", "Float32 | Float64 | String", "Float64", "7.0"),
+    ];
+    let mut source = String::from(
+        "import { print } from \"std/io\"\nimport { push } from \"std/array\"\nimport { map } from \"std/iter\"\nimport { shared, get, async, await } from \"std/async\"\n",
+    );
+    let mut calls = 0;
+    for (n, (from, literal, union, member, shown)) in cases.iter().enumerate() {
+        source += &format!(
+            "type Rec{n} = {{ \"f\": {union} }}\nval show{n} = (x: {union}): Null =>\n  match x\n    is {member} => print(if x.toString() == \"{shown}\" then \"ok\" else \"case {n}: ${{x}}\")\n    else => print(\"case {n}: not a {member}\")\n"
+        );
+        for (i, body) in routes.iter().enumerate() {
+            let body = body.replace("{S}", from).replace("{U}", union).replace("{T}", member).replace("Rec", &format!("Rec{n}")).replace("show(", &format!("show{n}("));
+            source += &format!("val r{n}_{i} = (u: {from}, flag: Boolean): Null =>\n  {body}\n  return null\nr{n}_{i}({literal}, true)\n");
+            calls += 1;
+        }
+    }
+    source = source.replace("import { print } from \"std/io\"\n", "import { print } from \"std/io\"\nimport { toString } from \"std/string\"\n");
+    let out = run(&source);
+    assert_eq!(out.iter().filter(|line| *line != "ok").collect::<std::collections::BTreeSet<_>>(), Default::default());
+    assert_eq!(out.len(), calls);
+}
+
+/// Every number type held in one union entering every union with one number member it widens to
+/// (the box of a small unsigned number carries the `Int64` tag).
+#[test]
+fn test_every_number_in_a_union_is_converted_for_another() {
+    let types = ["Int8", "Int16", "Int32", "Int64", "UInt8", "UInt16", "UInt32", "UInt64", "Float32", "Float64"];
+    let widens = |from: &str, to: &str| {
+        let parts = |t: &str| (t.starts_with("Float"), t.starts_with("UInt"), t.trim_start_matches(|c: char| c.is_alphabetic()).parse::<u32>().unwrap());
+        let ((from_float, from_unsigned, from_bits), (to_float, to_unsigned, to_bits)) = (parts(from), parts(to));
+        match (from_float, to_float) {
+            (true, true) => to_bits >= from_bits,
+            (false, true) => true,
+            (true, false) => false,
+            (false, false) if from_unsigned == to_unsigned => to_bits >= from_bits,
+            (false, false) => from_unsigned && to_bits > from_bits,
+        }
+    };
+    let mut source = String::from("import { print } from \"std/io\"\n");
+    let mut calls = 0;
+    for from in types {
+        for to in types.into_iter().filter(|&to| widens(from, to)) {
+            for other in ["String", "Null"] {
+                let name = format!("f{from}_{to}_{other}");
+                source += &format!(
+                    "val {name} = (x: {from}): Null =>\n  val o: {from} | {other} = x\n  val w: {to} | {other} = o\n  val g = (q: {from} | {other}): {to} | {other} => q\n  print(if w is {to} && g(o) is {to} && w == x && g(x) == x then \"ok\" else \"{from} to {to} beside {other}: ${{w}}\")\n{name}(7)\n"
+                );
+                calls += 1;
+            }
+        }
+    }
+    let out = run(&source);
+    assert_eq!(out.iter().filter(|line| *line != "ok").collect::<Vec<_>>(), Vec::<&String>::new());
+    assert_eq!(out.len(), calls);
+}
+
+/// A number keeps no type of its own wherever a value of one type is used as a union: in a binding, a
+/// returned or passed value, a closure over it, and each branch of a choice written there.
+#[test]
+fn test_numbers_are_converted_wherever_a_union_takes_them() {
+    // Each body is given `w: {N}`, `o: {N} | String` holding the same number, `flag` (true) and `i` (1).
+    let routes = [
+        "val x: U = o\n  show(x)",
+        "val x: U = if flag then o else \"s\"\n  show(x)",
+        "val x: U = if flag then w else \"s\"\n  show(x)",
+        "val x: U = match i\n    is 1 => w\n    else => \"s\"\n  show(x)",
+        "val x: Float64 | Null = if flag then w else null\n  show(x ?? \"s\")",
+        "val f = (): U => o\n  show(f())",
+        "val f = (): U => if flag then w else \"s\"\n  show(f())",
+        "val f = (): U =>\n    if flag then return o\n    return \"s\"\n  show(f())",
+        "val f = (n: Int32): U => o\n  show(f(1))",
+        "val g: () => U = () => o\n  show(g())",
+        "show(call(() => o))",
+        "show([1].map((n: Int32): U => o)[0])",
+        "show([1].reduce(keep(\"s\"), (a: U, n: Int32): U => o))",
+        "val p = async((): U => o)\n  val r = await(p)\n  if r is Error then print(\"error\") else show(r)",
+        "val n: Float64 | String | Null = if !flag then \"s\" else null\n  val x: U = n ?? o\n  show(x)",
+        "val x = [keep(\"s\"), o]\n  show(x[1])",
+        "var x: U = \"s\"\n  x = if flag then w else \"s\"\n  show(x)",
+        "show(keep(if flag then w else \"s\"))",
+        "val x: U[] = []\n  push(x, o)\n  show(x[0])",
+        "show([o].map(keep)[0])",
+        "show([o].map((u: U) => u)[0])",
+        "val f: (U) => U = keep\n  show(f(o))",
+    ];
+    let numbers = [("Int32", "7i32"), ("UInt8", "7u8"), ("Int64", "7i64"), ("Float32", "7.0f32")];
+    let mut source = String::from(
+        "import { print } from \"std/io\"\nimport { map, reduce } from \"std/iter\"\nimport { push } from \"std/array\"\nimport { async, await } from \"std/async\"\n\
+         type U = Float64 | String\nval keep = (u: U): U => u\nval call = (f: () => U): U => f()\n\
+         val show = (x: U | Null): Null =>\n  print(if x is Float64 then \"ok\" else \"not a float: ${x}\")\n",
+    );
+    for (n, (ty, literal)) in numbers.iter().enumerate() {
+        for (i, body) in routes.iter().enumerate() {
+            source += &format!("val r{n}_{i} = (w: {ty}, o: {ty} | String, flag: Boolean, i: Int32): Null =>\n  {body}\n  return null\nr{n}_{i}({literal}, {literal}, true, 1)\n");
+        }
+    }
+    let out = run(&source);
+    assert_eq!(out.len(), numbers.len() * routes.len());
+    assert_eq!(out.iter().enumerate().filter(|(_, line)| *line != "ok").collect::<Vec<_>>(), Vec::<(usize, &String)>::new());
+}
+
+/// Choices whose union the program does not write keep each branch's number as it is, also on the
+/// way into `AnyVal`.
+#[test]
+fn test_numbers_at_an_inferred_join_keep_their_type() {
+    let source = r#"import { print } from "std/io"
+import { toJson } from "std/json"
+val c1 = (i: Int32): AnyVal => if i == 1 then 7 else if i == 2 then 2.5 else "str"
+val c2 = (i: Int32): AnyVal => if i == 1 then 7 else 2.5
+val c3 = (i: Int32): AnyVal => if i == 1 then 7 else if i == 2 then 2.5 else null
+val c4 = (i: Int32): AnyVal => if i == 0 then "str" else if i == 1 then 7 else 2.5
+val c5 = (i: Int32): AnyVal => match i
+  is 1 => 7
+  is 2 => 2.5
+  else => "str"
+val c6 = (i: Int32): AnyVal =>
+  if i == 1 then return 7
+  if i == 2 then return 2.5
+  return "str"
+val c7 = (i: Int32) => if i == 1 then 7 else if i == 2 then 2.5 else "str"
+val c8 = (i: Int32) =>
+  if i == 1 then return 7
+  if i == 2 then return 2.5
+  return "str"
+print("anyval chain ${toJson(c1(1))} ${c1(1) is Int32}")
+print("anyval two ${toJson(c2(1))} ${c2(1) is Int32}")
+print("anyval null ${toJson(c3(1))} ${c3(1) is Int32}")
+print("anyval last ${toJson(c4(1))} ${c4(1) is Int32}")
+print("anyval match ${toJson(c5(1))} ${c5(1) is Int32}")
+print("anyval returns ${toJson(c6(1))} ${c6(1) is Int32}")
+val i = 1
+val r: AnyVal = { "x": if i == 1 then 7 else if i == 2 then 2.5 else "str" }
+print("anyval field ${toJson(r)}")
+val v = if i == 1 then 7 else if i == 2 then 2.5 else "str"
+print("inferred ${v} ${v is Float64}")
+print("inferred fn ${c7(1)} ${c8(1)}")
+print("text ${if i == 1 then 7 else if i == 2 then 2.5 else "str"}")
+val l = [if i == 1 then 7 else if i == 2 then 2.5 else "str"]
+print("list ${l}")
+val n: Int64 = 5000000000i64
+val w = if i == 1 then 7 else if i == 2 then n else "str"
+print("ints ${w} ${w is Int64}")
+"#;
+    assert_eq!(run(source), vec![
+        r#"anyval chain 7 true"#,
+        r#"anyval two 7.0 false"#,
+        r#"anyval null 7 true"#,
+        r#"anyval last 7.0 false"#,
+        r#"anyval match 7 true"#,
+        r#"anyval returns 7 true"#,
+        r#"anyval field {"x":7}"#,
+        r#"inferred 7 false"#,
+        r#"inferred fn 7 7"#,
+        r#"text 7"#,
+        r#"list [7]"#,
+        r#"ints 7 false"#,
+    ]);
+}
+
 /// `if a <= b && a <= c then a else <min of b and c>` is rewritten as two choices between two values;
 /// every spelling gives the smallest (or largest) of the three, ties and signs included.
 #[test]

@@ -2060,6 +2060,16 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(unhold_fn, &[args[0].into()], "");
                 ptr_ty.const_null().into()
             }
+            Intrinsic::Retag(retags) => {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let i64_ty = self.context.i64_type();
+                let retag = self.get_or_declare_fn("lin_tagged_retag", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+                let value = if args[0].is_pointer_value() { args[0] } else { self.box_value(args[0], &arg_tys[0]) };
+                self.builder
+                    .call(retag, &[value.into(), i64_ty.const_int(*retags, false).into()], "retag")
+                    .try_as_basic_value()
+                    .unwrap_basic()
+            }
             Intrinsic::BoxSum => {
                 use lin_ir::repr::{Layout, Repr};
                 let boxer = match arg_reprs.first() {

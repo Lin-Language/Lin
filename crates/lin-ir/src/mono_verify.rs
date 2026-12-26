@@ -331,6 +331,7 @@ impl Verifier<'_> {
                     UnaryOp::Neg => {}
                 }
             }
+            TypedExpr::Retag { expr, .. } => self.expr(expr),
             TypedExpr::Coerce { expr, from, to, span } => {
                 self.expr(expr);
                 // A numeric conversion the checker inserted for a type parameter (`(x: Number):

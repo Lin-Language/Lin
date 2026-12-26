@@ -2557,7 +2557,9 @@ impl Checker {
                 if !self.lenient_json && self.callee_is_std_list_writer(func) {
                     if let (Some(arg), Some(param)) = (typed_args.last_mut(), params.last()) {
                         let value = std::mem::replace(arg, TypedExpr::NullLit(span));
-                        *arg = Self::taking_whole_numbers(value, &apply_type_subs(param, &subs));
+                        let element = apply_type_subs(param, &subs);
+                        let value = self.enter_written_union(value, &element);
+                        *arg = Self::taking_whole_numbers(value, &element);
                     }
                 } else if !self.lenient_json {
                     for (i, (arg, param)) in typed_args.iter_mut().zip(params).enumerate() {
@@ -2574,7 +2576,10 @@ impl Checker {
                         let param = crate::compat::with_record_bounds(&param);
                         // The body's own type parameters are settled types here; unsolved ones are not.
                         if !param.contains_generic_var() || !crate::compat::contains_free_type_var(&param) {
-                            let value = std::mem::replace(arg, TypedExpr::NullLit(span));
+                            let mut value = std::mem::replace(arg, TypedExpr::NullLit(span));
+                            if !generic {
+                                value = self.enter_written_union(value, &param);
+                            }
                             *arg = if generic && !self.callee_compares_by_equality(func) && !self.callee_reads_any_kind(func, i, &param) {
                                 self.convert_anyval_argument(value, &param)?
                             } else {

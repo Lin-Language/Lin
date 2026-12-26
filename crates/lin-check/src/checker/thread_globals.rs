@@ -120,7 +120,7 @@ pub fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr))
             f(right);
         }
         TypedExpr::UnaryOp { operand, .. } => f(operand),
-        TypedExpr::Coerce { expr, .. } => f(expr),
+        TypedExpr::Coerce { expr, .. } | TypedExpr::Retag { expr, .. } => f(expr),
         TypedExpr::LocalSet { value, .. } => f(value),
         TypedExpr::Call { func, args, .. } => {
             f(func);

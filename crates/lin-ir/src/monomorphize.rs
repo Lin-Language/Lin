@@ -6054,7 +6054,7 @@ fn subst_expr_inner(expr: &mut TypedExpr, subs: &HashMap<u32, Type>) {
         TypedExpr::BinaryOp { result_type, .. } | TypedExpr::UnaryOp { result_type, .. } => {
             *result_type = subst_type(result_type, subs);
         }
-        TypedExpr::Coerce { from, to, .. } => {
+        TypedExpr::Coerce { from, to, .. } | TypedExpr::Retag { from, to, .. } => {
             *from = subst_type(from, subs);
             *to = subst_type(to, subs);
         }

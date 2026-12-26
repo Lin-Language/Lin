@@ -1856,6 +1856,16 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             dst
         }
 
+        TypedExpr::Retag { expr, from, to, .. } => {
+            let value = lower_expr(expr, builder, ctx);
+            if !builder.is_current_block_terminated() {
+                if let Some(converted) = super::combinator::convert_for_written_union(value, from, to, builder) {
+                    return converted;
+                }
+            }
+            coerce_to_slot_type(value, from, to, builder)
+        }
+
         TypedExpr::Coerce { expr, from, to, .. } => {
             if let Some(statement) = super::swap::discarded(expr, ctx).filter(|_| *to == Type::Null) {
                 return lower_expr(&statement, builder, ctx);
