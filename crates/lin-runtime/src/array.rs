@@ -331,6 +331,11 @@ pub(crate) unsafe fn flat_array_of_keys(len: u64, elem_tag: u8, key: impl Fn(usi
     ptr
 }
 
+/// Free a new list whose data could not be allocated, so is null.
+pub(crate) unsafe fn free_without_data(arr: *mut LinArray) {
+    dealloc(arr as *mut u8, array_layout());
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_free(arr: *mut LinArray) {
     free_data(arr);
@@ -392,12 +397,22 @@ unsafe fn release_elements(arr: *mut LinArray, from: usize, count: usize) {
             let drop_elems: unsafe extern "C-unwind" fn(*const LinArrayElem, u64) = std::mem::transmute((*arr).elem_drop);
             drop_elems(slots, count as u64);
         } else {
+            // The leading scalars, all of a list of them, are passed over eight tags at a time: those
+            // below `TAG_STR` (`Null`, flags, numbers) own nothing. The first is tested alone, so that a
+            // list of anything else reads one tag here.
+            let mut from = 0;
+            while from + 8 <= count
+                && (*slots.add(from)).tag < crate::tagged::TAG_STR
+                && (1..8).fold(0, |most, k| (*slots.add(from + k)).tag.max(most)) < crate::tagged::TAG_STR
+            {
+                from += 8;
+            }
             // A list of strings, the common one, is released without the call and dispatch for each.
-            for i in 0..count {
+            for i in from..count {
                 let slot = slots.add(i);
                 if (*slot).tag == crate::tagged::TAG_STR {
                     crate::string::release_string((*slot).payload as *mut crate::string::LinString);
-                } else {
+                } else if !crate::tagged::is_scalar_tag((*slot).tag) {
                     release_tagged_elem(slot);
                 }
             }
@@ -441,7 +456,7 @@ unsafe fn set_capacity(arr: *mut LinArray, cap: usize) {
     let Some(bytes) = size.checked_mul(cap).filter(|&bytes| bytes <= isize::MAX as usize) else {
         return;
     };
-    let data = realloc((*arr).data as *mut u8, layout, bytes);
+    let data = crate::out_of_memory::recoverable(|| realloc((*arr).data as *mut u8, layout, bytes));
     if data.is_null() {
         return;
     }
@@ -2917,6 +2932,21 @@ pub unsafe extern "C-unwind" fn lin_array_slice_tagged(arr: *const LinArray, sta
     out
 }
 
+/// A new list of `arr`'s elements, each retagged by `lin_tagged_retag`.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_retag(arr: *const LinArray, retags: u64) -> *mut LinArray {
+    let len = if arr.is_null() { 0 } else { (*arr).len };
+    let out = lin_array_alloc(len.max(1));
+    for i in 0..len as i64 {
+        let held = lin_array_get_tagged(arr, i);
+        let wanted = crate::tagged::lin_tagged_retag(held as *const u8, retags);
+        lin_push_dyn(out, wanted as *const crate::tagged::TaggedVal);
+        crate::tagged::lin_tagged_release(wanted);
+        crate::tagged::lin_tagged_release(held as *mut u8);
+    }
+    out
+}
+
 /// Read element `i` of any numeric-bearing array (flat scalar or tagged) as `(int, float, is_float)`.
 unsafe fn array_elem_num(arr: *const LinArray, i: usize) -> (i128, f64, bool) {
     use crate::tagged::*;
@@ -5037,6 +5067,8 @@ mod reserve_tests {
 
     #[test]
     fn a_reservation_that_cannot_be_made_is_not_made() {
+        // With the report of a failed allocation in place, as a compiled program has it.
+        crate::configure_allocator();
         unsafe {
             let arr = lin_array_alloc(4);
             for len in [u64::MAX, u64::MAX / 32, 1 << 50] {

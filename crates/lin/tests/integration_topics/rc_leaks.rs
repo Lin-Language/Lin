@@ -13678,3 +13678,100 @@ print(copied)
         assert_eq!(sanitized, out);
     }
 }
+
+#[test]
+fn test_heap_values_among_the_scalars_of_a_list_are_freed_with_it() {
+    // A freed list tests its slots' tags eight at a time: the text and records must be released at
+    // whichever position of a group they stand.
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for, map }} from "std/iter"
+import {{ length }} from "std/array"
+type R = {{ "n": Int32 }}
+val mix = (at: Int32): Int32 =>
+  val xs: (Int32 | String | R | Null)[] = range(0, 19).map((i): Int32 | String | R | Null =>
+    if i == at then
+      return "s${{i}}"
+    if i == (at + 9) % 19 then
+      return {{ "n": i }}
+    return if i % 2 == 0 then i else null
+  )
+  return xs.length()
+var total = 0
+range(0, {n}).for(i => total = total + mix(i % 19))
+"#), "mixed_scalar_list");
+}
+
+/// Functions converted for a union signature, made afresh in a loop and stored in records and lists,
+/// release the function they call and every converted value.
+#[test]
+fn test_converted_functions_do_not_leak_per_call() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for, map }} from "std/iter"
+import {{ length }} from "std/array"
+type U = Float64 | String
+type H = {{ "f": (Int32) => U }}
+val take = (g: (Int32) => U): U => g(1)
+val text = (v: U): String => "${{v}}"
+range(0, {n}).for(i =>
+  val name = "n${{i}}"
+  val h = (x: Int32): Int32 => x + name.length()
+  take(h)
+  val r: H = {{ "f": h }}
+  r["f"](2)
+  val fs: ((Int32) => U)[] = [h, r["f"]]
+  fs[1](3)
+  val s: (Int32) => String = text
+  s(i)
+  val both: U[] = [1, 2].map(h)
+  val spread: U[] = [...[i], name]
+)
+"#
+        )
+    };
+    assert_no_per_call_leak(prog, "converted_functions");
+}
+
+/// A promise awaited twice as a promise of a union hands out a new value each time, and each is
+/// released; a `T | Error` with a record, list or string in it keeps that value.
+#[test]
+fn test_converted_awaited_values_do_not_leak_per_call() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ async, await, parallel }} from "std/async"
+type Big = {{ "name": String, "tags": String[] }}
+type U = Float64 | Big
+range(0, {n}).for(i =>
+  val count: Promise<Int32> = async((): Int32 => i)
+  val late: Promise<U> = count
+  val first = await(late)
+  val second = await(late)
+  val own = await(count)
+  val big: Promise<Int32 | Big> = async((): Int32 | Big => {{ "name": "n${{i}}", "tags": ["a${{i}}"] }})
+  val wide: Promise<U> = big
+  val one = await(wide)
+  val two = await(wide)
+  val all: (U | Error)[] = parallel([late, wide])
+  val texts: Promise<String> = async((): String => "s${{i}}")
+  val three = await(texts)
+  val four = await(texts)
+  if i == 0 then
+    print("${{first}} ${{second}} ${{own}}")
+    print(one)
+    print(two)
+    print(all)
+    print("${{three}} ${{four}}")
+)
+"#
+        )
+    };
+    let out = run(&prog(1));
+    assert_eq!(out[0], "0.0 0.0 0", "{out:?}");
+    assert_eq!(out.len(), 5, "{out:?}");
+    if let Some(sanitized) = run_asan_case(&prog(20), true, true) {
+        assert_eq!(sanitized[..5], out[..]);
+    }
+    assert_no_per_call_leak(prog, "converted_awaited_values");
+}

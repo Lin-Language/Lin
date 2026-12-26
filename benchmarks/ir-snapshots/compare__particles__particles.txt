@@ -2,7 +2,7 @@ __dropA_: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1
 __lin_convert: lin_get_tag=1 lin_map_get_into=6 lin_map_release=1 lin_named_desc_same=1 lin_obj_alloc=2 lin_record_read_f64=6 lin_unbox_float64=6 lin_unbox_ptr=1 lin_union_force_to_map=1
 buildRecords: lin_obj_alloc=1 lin_sealed_drop_at_zero=1 lin_sealed_free=1 lin_sealed_ptr_array_alloc_d=1
 checksumRecords: lin_sealed_ptr_array_get_ptr=6
-main: lin_args_init=1 lin_array_get=3 lin_array_release=1 lin_box_str=1 lin_closure_release=14 lin_global_root=2 lin_int_format=1 lin_string_alloc_parts=1 lin_string_release=5 lin_tagged_free_box=1
+main: lin_args_init=1 lin_array_get=3 lin_array_release=1 lin_box_str=1 lin_closure_release=14 lin_global_root=2 lin_int_format=1 lin_parse_int32_at=2 lin_string_alloc_parts=1 lin_string_release=5 lin_tagged_free_box=1
 next: lin_panic=1
 pos: lin_panic=1
 push$Float32: lin_box_float32=1 lin_flat_array_push_f32=1 lin_push_dyn=1 lin_tagged_release=1

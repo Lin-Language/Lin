@@ -408,6 +408,9 @@ fn compat_inner(
         // Mutable containers are INVARIANT in their numeric element type (ADR-020): a widening
         // `UInt8[] -> Int32[]` would let the receiver write an out-of-range value into the narrow array.
         (Type::Array(a), Type::Array(b)) if numeric_widened(a, b) => false,
+        // A number held in a list or map cannot be converted where it is, so neither is read as one of
+        // a union that lacks its type.
+        (Type::Array(a), Type::Array(b)) if number_needs_conversion(a, b) => false,
         (Type::Array(a), Type::Array(b)) => {
             is_compatible_env(a, b, env, lenient_json, depth) && (view_ok || view_is_exact(a, b, env, lenient_json, depth))
         }
@@ -590,6 +593,7 @@ fn compat_inner(
         // `{ K: AnyVal } -> { K: Concrete }` is rejected (ADR-009): no value conversion happens.
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if anyval_into_concrete(v1, v2, env) => false,
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if numeric_widened(v1, v2) => false,
+        (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if number_needs_conversion(v1, v2) => false,
         // Map values are invariant too (stage 7, decision 4): `{ K: T } -> { K: AnyVal }` is rejected.
         (Type::Map { value: v1, .. }, Type::Map { value: v2, .. }) if concrete_into_anyval(v1, v2) => false,
         (Type::Map { key: k1, value: v1, .. }, Type::Map { key: k2, value: v2, .. }) => {
@@ -1396,7 +1400,9 @@ fn explain_walk(
                     let decode = decode_call(target, env).map(|d| format!("{d} or ")).unwrap_or_default();
                     out.push(format!("a map of `AnyVal` values is not converted to `{v2}` values; {decode}narrow each value (no implicit AnyVal -> concrete container coercion)"));
                 }
-                if is_compatible_env(v1, v2, env, lenient_json, &mut 0) && !view_is_exact(v1, v2, env, lenient_json, &mut 0) {
+                if number_needs_conversion(v1, v2) {
+                    out.push(format!("a number in a `{{ {k1}: {v1} }}` is not converted where it is, so the map cannot be read as `{{ {k2}: {v2} }}`; make one of the wanted type with `fromEntries(m.entries().map(([k, v]): [{k2}, {v2}] => [k, v]))`, with `entries` and `fromEntries` from \"std/object\""));
+                } else if is_compatible_env(v1, v2, env, lenient_json, &mut 0) && !view_is_exact(v1, v2, env, lenient_json, &mut 0) {
                     out.push(shared_view_note(&format!("{{ {k1}: {v1} }}"), &format!("{{ {k2}: {v2} }}"), &v2.to_string()));
                     return;
                 }
@@ -1414,7 +1420,9 @@ fn explain_walk(
                 let decode = decode_call(target, env).map(|d| format!("{d} or ")).unwrap_or_default();
                 out.push(format!("an `AnyVal` array is not converted to `{b}` elements; {decode}narrow each element (no implicit AnyVal -> concrete container coercion)"));
             }
-            if is_compatible_env(a, b, env, lenient_json, &mut 0) && !view_is_exact(a, b, env, lenient_json, &mut 0) {
+            if number_needs_conversion(a, b) {
+                out.push(format!("a number in a `{a}[]` is not converted where it is, so the list cannot be read as `({b})[]`; make one of the wanted type with `xs.map((x): {b} => x)`, where `xs` is this list"));
+            } else if is_compatible_env(a, b, env, lenient_json, &mut 0) && !view_is_exact(a, b, env, lenient_json, &mut 0) {
                 out.push(shared_view_note(&Type::Array(a.clone()).to_string(), &Type::Array(b.clone()).to_string(), &b.to_string()));
                 return;
             }
@@ -1772,6 +1780,85 @@ pub fn is_numeric_compatible(value: &Type, target: &Type) -> bool {
             }
         }
     }
+}
+
+/// The member of a union that a number of type `from` is converted to on entering it: `None` where
+/// the union has `from` itself, holds `AnyVal`, or has no number it widens to without loss (spec §21). As for a literal,
+/// the narrowest integer member wins, a signed one before an unsigned, then `Float64`.
+pub fn number_member<'a>(from: &Type, members: &'a [Type]) -> Option<&'a Type> {
+    let held = |m: &Type| m == from || (matches!(m, Type::IntLit(_)) && matches!(from, Type::Int32));
+    if !from.is_numeric() || members.iter().any(|m| m.is_any_val() || held(m)) {
+        return None;
+    }
+    members
+        .iter()
+        .filter(|m| m.is_numeric() && is_numeric_compatible(from, m))
+        .min_by_key(|m| (m.is_float(), if m.is_float() { u8::from(**m != Type::Float64) } else { m.bit_width().unwrap_or(64) }, !m.is_signed()))
+}
+
+/// Whether a number held by a `from` has to be converted to be one of the members of the union `to`.
+pub fn number_needs_conversion(from: &Type, to: &Type) -> bool {
+    let Type::Union(to) = to else { return false };
+    match from {
+        Type::Union(from) => from.iter().any(|m| number_member(m, to).is_some()),
+        other => number_member(other, to).is_some(),
+    }
+}
+
+/// [`number_retags`] for the items of a list of `from` read as `to`. A list packing numbers narrower
+/// than 32 bits hands each out under the `Int32` tag, whatever a box of its type carries.
+pub fn list_retags(from: &Type, to: &Type) -> u64 {
+    use lin_common::tags::*;
+    let Type::Union(to) = to else { return 0 };
+    let from = match from {
+        Type::Union(members) => members.as_slice(),
+        other => std::slice::from_ref(other),
+    };
+    let (mut retags, mut kept) = (0u64, 0u64);
+    for held in from {
+        let Some(boxed) = boxed_number_tag(held) else { continue };
+        let listed = match held {
+            Type::UInt8 | Type::UInt16 => TAG_INT32,
+            _ => boxed,
+        };
+        for tag in [boxed, listed] {
+            match number_member(held, to).and_then(boxed_number_tag) {
+                Some(wanted) if wanted != tag => retags |= u64::from(wanted) << (4 * u32::from(tag)),
+                _ => kept |= 0xF << (4 * u32::from(tag)),
+            }
+        }
+    }
+    retags & !kept
+}
+
+/// The tag a boxed number of type `ty` carries.
+fn boxed_number_tag(ty: &Type) -> Option<u8> {
+    use lin_common::tags::*;
+    Some(match ty {
+        Type::Int8 | Type::Int16 | Type::Int32 => TAG_INT32,
+        Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 => TAG_INT64,
+        Type::UInt64 => TAG_UINT64,
+        Type::Float32 => TAG_FLOAT32,
+        Type::Float64 => TAG_FLOAT64,
+        _ => return None,
+    })
+}
+
+/// The numbers a boxed value of the union `from` has to convert on entering the union `to`, as the
+/// tag to convert to in the four bits at `4 * tag held`; zero where nothing converts. A tag that a
+/// member of `from` which `to` takes as it is may carry is left alone: the box does not tell them apart.
+pub fn number_retags(from: &Type, to: &Type) -> u64 {
+    let (Type::Union(from), Type::Union(to)) = (from, to) else { return 0 };
+    let (mut retags, mut kept) = (0u64, 0u64);
+    for held in from {
+        let Some(tag) = boxed_number_tag(held) else { continue };
+        let nibble = 0xF << (4 * u32::from(tag));
+        match number_member(held, to).and_then(boxed_number_tag) {
+            Some(wanted) if wanted != tag => retags |= u64::from(wanted) << (4 * u32::from(tag)),
+            _ => kept |= nibble,
+        }
+    }
+    retags & !kept
 }
 
 // ── Generic-binding rules shared by the checker and the monomorphizer (ADR-017) ────────────────

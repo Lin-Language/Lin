@@ -663,10 +663,11 @@ impl Checker {
                 // (wider) parameter from it through the ordinary slot-store coercion.
                 let abi_slot = self.env.define(format!("__abi{}", i), abi.clone(), false);
                 typed_params.push(TypedParam { slot: abi_slot, name: format!("__abi{}", i), ty: abi.clone(), default: None });
+                let value = TypedExpr::LocalGet { slot: abi_slot, ty: abi, span };
                 param_destr_stmts.push(TypedStmt::Val {
                     slot,
                     name: None,
-                    value: TypedExpr::LocalGet { slot: abi_slot, ty: abi, span },
+                    value: self.enter_written_union(value, &ty),
                     ty: ty.clone(),
                     annotated: false,
                     span,
@@ -976,7 +977,11 @@ impl Checker {
             typed_body = self.settle_anyval(typed_body, declared)?;
             self.tuple_tails_as_list(&mut typed_body, declared);
         }
+        let mut ret_frame = ret_frame;
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
+        if let Some(f) = ret_frame.as_mut().filter(|f| early_returns && declared_ret.is_none()) {
+            self.leave_unfit_results(&mut typed_body, &mut f.returned, f.declared.as_ref().or(f.hint.as_ref()));
+        }
         let body_ty = match &ret_frame {
             Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned, span)?,
             _ => typed_body.ty(),
@@ -1064,6 +1069,17 @@ impl Checker {
         // A literal whose own return type differs (a narrower numeric, a concrete type under a
         // union/AnyVal annotation) is widened by the function's return coercion; one that cannot
         // flow into the annotation is a clean type error.
+        let mut typed_body = typed_body;
+        // The literal declares a result type of its own, so its numbers are converted to the
+        // annotation's where they are returned.
+        if let Some(r) = sig_ret {
+            if crate::compat::number_needs_conversion(&ret_type, &self.expand_named_aliases(r)) {
+                self.enter_returns(&mut typed_body, r);
+                let span = typed_body.span();
+                let body = std::mem::replace(&mut typed_body, TypedExpr::NullLit(span));
+                typed_body = self.enter_written_union(body, r);
+            }
+        }
         let ret_type = match sig_ret {
             Some(r) if &ret_type != r => {
                 if !self.types_compatible(&ret_type, r) {
@@ -1629,7 +1645,11 @@ impl Checker {
             typed_body = self.settle_anyval(typed_body, declared)?;
             self.tuple_tails_as_list(&mut typed_body, declared);
         }
+        let mut ret_frame = ret_frame;
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
+        if let Some(f) = ret_frame.as_mut().filter(|f| early_returns && declared_ret.is_none()) {
+            self.leave_unfit_results(&mut typed_body, &mut f.returned, f.declared.as_ref().or(f.hint.as_ref()));
+        }
         let body_ty = match &ret_frame {
             Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned, span)?,
             _ => typed_body.ty(),
@@ -1770,7 +1790,6 @@ impl Checker {
         };
 
         let lambda_id = self.next_lambda_id();
-        let mut typed_body = typed_body;
         {
             let env = &mut self.env;
             super::join_narrow::narrow_read_only_joins(&mut typed_body, &mut |n, ty| env.define(n.to_string(), ty, false));

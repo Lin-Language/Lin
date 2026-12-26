@@ -2555,11 +2555,15 @@ impl<'ctx> Codegen<'ctx> {
         let materialised = Self::sealed_array_elem(val_ty).is_some() || Self::is_sum_type(val_ty);
         (b, if materialised { Rel::All } else { Rel::Shell })
     };
-    let f = self.get_or_declare_fn(setter,
-        self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
+    let mut args = vec![obj.into(), key_str.into(), val_tagged.into()];
+    if setter == "lin_record_set_field" {
+        args.push(self.fault_loc_arg().into());
+    }
+    let params: Vec<_> = args.iter().map(|_| ptr_ty.into()).collect();
+    let f = self.get_or_declare_fn(setter, self.context.void_type().fn_type(&params, false));
     // The setter faults (a field the record lacks) before it takes anything.
     let boxed = (!matches!(rel, Rel::None)).then_some(val_tagged);
-    self.map_write_boxed(f, &[obj.into(), key_str.into(), val_tagged.into()], boxed, matches!(rel, Rel::All));
+    self.map_write_boxed(f, &args, boxed, matches!(rel, Rel::All));
     if val_tagged.is_pointer_value() {
         match rel {
             Rel::None => {}

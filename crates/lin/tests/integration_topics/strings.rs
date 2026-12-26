@@ -898,7 +898,7 @@ print(toString(big))           // 18446744073709551615 (was -1)
 
 const SUBSTRING_PARSE_SRC: &str = r##"import { print } from "std/io"
 import { substring } from "std/string"
-import { parseInt32, parseInt64, parseUInt8, parseUInt16, parseUInt32, parseUInt64, parseFloat32, parseFloat64 } from "std/number"
+import { parseInt32, parseInt64, parseUInt8, parseUInt16, parseUInt32, parseUInt64, parseFloat32, parseFloat64, tryParseInt32, tryParseInt64, tryParseUInt8, tryParseUInt16, tryParseUInt32, tryParseUInt64, tryParseFloat32, tryParseFloat64 } from "std/number"
 import { for } from "std/iter"
 
 val inputs = ["12345", "-42", "  7  ", "+9", "", "0", "007", "2147483647", "2147483648", "-2147483649", "99999999999", "18446744073709551616", "1.5e3", "x12y", "1 2", "日本123語", "é42é", "255", "256", "65536", "3.14abc", "nan"]
@@ -906,7 +906,15 @@ val bounds = [-9, -3, -1, 0, 1, 2, 3, 5, 8, 100]
 inputs.for(s =>
   bounds.for(i =>
     bounds.for(j =>
-      print("${parseInt32(substring(s, i, j))} ${parseInt64(substring(s, i, j))} ${parseUInt8(substring(s, i, j))} ${parseUInt16(substring(s, i, j))} ${parseUInt32(substring(s, i, j))} ${parseUInt64(substring(s, i, j))} ${parseFloat32(substring(s, i, j))} ${parseFloat64(substring(s, i, j))}")
+      val int32 = if tryParseInt32(substring(s, i, j)) == null then "-" else "${parseInt32(substring(s, i, j))}"
+      val int64 = if tryParseInt64(substring(s, i, j)) == null then "-" else "${parseInt64(substring(s, i, j))}"
+      val uint8 = if tryParseUInt8(substring(s, i, j)) == null then "-" else "${parseUInt8(substring(s, i, j))}"
+      val uint16 = if tryParseUInt16(substring(s, i, j)) == null then "-" else "${parseUInt16(substring(s, i, j))}"
+      val uint32 = if tryParseUInt32(substring(s, i, j)) == null then "-" else "${parseUInt32(substring(s, i, j))}"
+      val uint64 = if tryParseUInt64(substring(s, i, j)) == null then "-" else "${parseUInt64(substring(s, i, j))}"
+      val float32 = if tryParseFloat32(substring(s, i, j)) == null then "-" else "${parseFloat32(substring(s, i, j))}"
+      val float64 = if tryParseFloat64(substring(s, i, j)) == null then "-" else "${parseFloat64(substring(s, i, j))}"
+      print("${int32} ${int64} ${uint8} ${uint16} ${uint32} ${uint64} ${float32} ${float64}")
     )
   )
 )
@@ -918,7 +926,7 @@ fn test_parsing_a_substring_in_place_matches_parsing_the_copy() {
     let copied = run_env(SUBSTRING_PARSE_SRC, &[("LIN_NO_PARSE_RANGE_FUSE", "1")]);
     assert_eq!(fused.len(), 22 * 10 * 10);
     assert_eq!(fused, copied);
-    assert_eq!(fused[3 * 100], "0 0 0 0 0 0 0.0 0.0");
+    assert_eq!(fused[3 * 100], "- - - - - - - -");
     assert!(fused.iter().any(|l| l.starts_with("12345 12345 ")));
 }
 
@@ -1889,7 +1897,7 @@ fn test_a_split_read_only_by_field_gives_what_the_list_gives() {
     let src = r##"import { print } from "std/io"
 import { split, toString, trim, toUpper } from "std/string"
 import { length, push } from "std/array"
-import { parseInt32, parseFloat64 } from "std/number"
+import { parseInt32, parseFloat64, tryParseInt32, tryParseFloat64 } from "std/number"
 import { for, range, map, reduce } from "std/iter"
 import { async, await } from "std/async"
 
@@ -1899,7 +1907,9 @@ val show = (line: String, d: String): Null =>
   if n < 3 then
     print("short ${toString(n)}")
     return null
-  print("${f[0]}|${f[2]}|${toString(n)}|${toString(parseInt32(f[1]))}|${toString(parseFloat64(f[2]))}")
+  val whole = if tryParseInt32(f[1]) == null then 0 else parseInt32(f[1])
+  val real = if tryParseFloat64(f[2]) == null then 0.0 else parseFloat64(f[2])
+  print("${f[0]}|${f[2]}|${toString(n)}|${toString(whole)}|${toString(real)}")
   return null
 
 ["a,1,2.5", "", ",", ",,", "x, 42 ,y,z", "é,7,日本", "a,b"].for(l => show(l, ","))
@@ -2747,7 +2757,7 @@ import { async, await } from "std/async"
 val made = await(async(() => "abc".repeat(2000000000)))
 if made is Error then print(made["message"]) else print("made")
 "#);
-    assert_eq!(out, vec!["string overflow: combined length exceeds 4 GB"]);
+    assert_eq!(out, vec!["Runtime error: string overflow: combined length exceeds 4 GB"]);
 }
 
 #[test]
@@ -3057,4 +3067,226 @@ val x = changed({ "kind": "idle" }, { "kind": "busy", "n": 1 })
     );
     let body = ir_function(&ir, "changed");
     assert!(!body.contains("lin_string_release"), "{body}");
+}
+
+const PARSE_FAULT_SRC: &str = r##"import { print } from "std/io"
+import { parseInt32, parseInt64, parseUInt8, parseUInt16, parseUInt32, parseUInt64, parseFloat32, parseFloat64 } from "std/number"
+import { substring, split, toString, repeat, contains } from "std/string"
+import { map } from "std/iter"
+import { async, await } from "std/async"
+
+val show = (p: Promise<String | Error>): Null =>
+  val r = await(p)
+  match r
+    is Error =>
+      val [path, message] = r["message"].split(": parse")
+      print("${path.contains(".lin:")} parse${message}")
+    else => print(r)
+show(async(() => toString(parseInt32("abc"))))
+show(async(() => toString(parseInt32(substring("<abc>", 1, 4)))))
+show(async(() => toString(parseInt32(split("k,abc", ",")[1]))))
+show(async(() => toString(parseInt32("12x4"))))
+show(async(() => toString(parseInt32(substring("<12x4>", 1, 5)))))
+show(async(() => toString(parseInt32(split("k,12x4", ",")[1]))))
+show(async(() => toString(parseInt32(""))))
+show(async(() => toString(parseInt32(substring("<>", 1, 1)))))
+show(async(() => toString(parseInt32(split("k,", ",")[1]))))
+show(async(() => toString(parseInt32("999999999999999999999"))))
+show(async(() => toString(parseInt32(substring("<999999999999999999999>", 1, 22)))))
+show(async(() => toString(parseInt32(split("k,999999999999999999999", ",")[1]))))
+show(async(() => toString(parseInt64("abc"))))
+show(async(() => toString(parseInt64(substring("<abc>", 1, 4)))))
+show(async(() => toString(parseInt64(split("k,abc", ",")[1]))))
+show(async(() => toString(parseInt64("12x4"))))
+show(async(() => toString(parseInt64(substring("<12x4>", 1, 5)))))
+show(async(() => toString(parseInt64(split("k,12x4", ",")[1]))))
+show(async(() => toString(parseInt64(""))))
+show(async(() => toString(parseInt64(substring("<>", 1, 1)))))
+show(async(() => toString(parseInt64(split("k,", ",")[1]))))
+show(async(() => toString(parseInt64("999999999999999999999"))))
+show(async(() => toString(parseInt64(substring("<999999999999999999999>", 1, 22)))))
+show(async(() => toString(parseInt64(split("k,999999999999999999999", ",")[1]))))
+show(async(() => toString(parseUInt8("abc"))))
+show(async(() => toString(parseUInt8(substring("<abc>", 1, 4)))))
+show(async(() => toString(parseUInt8(split("k,abc", ",")[1]))))
+show(async(() => toString(parseUInt8("12x4"))))
+show(async(() => toString(parseUInt8(substring("<12x4>", 1, 5)))))
+show(async(() => toString(parseUInt8(split("k,12x4", ",")[1]))))
+show(async(() => toString(parseUInt8(""))))
+show(async(() => toString(parseUInt8(substring("<>", 1, 1)))))
+show(async(() => toString(parseUInt8(split("k,", ",")[1]))))
+show(async(() => toString(parseUInt8("999999999999999999999"))))
+show(async(() => toString(parseUInt8(substring("<999999999999999999999>", 1, 22)))))
+show(async(() => toString(parseUInt8(split("k,999999999999999999999", ",")[1]))))
+show(async(() => toString(parseUInt16("abc"))))
+show(async(() => toString(parseUInt16(substring("<abc>", 1, 4)))))
+show(async(() => toString(parseUInt16(split("k,abc", ",")[1]))))
+show(async(() => toString(parseUInt16("12x4"))))
+show(async(() => toString(parseUInt16(substring("<12x4>", 1, 5)))))
+show(async(() => toString(parseUInt16(split("k,12x4", ",")[1]))))
+show(async(() => toString(parseUInt16(""))))
+show(async(() => toString(parseUInt16(substring("<>", 1, 1)))))
+show(async(() => toString(parseUInt16(split("k,", ",")[1]))))
+show(async(() => toString(parseUInt16("999999999999999999999"))))
+show(async(() => toString(parseUInt16(substring("<999999999999999999999>", 1, 22)))))
+show(async(() => toString(parseUInt16(split("k,999999999999999999999", ",")[1]))))
+show(async(() => toString(parseUInt32("abc"))))
+show(async(() => toString(parseUInt32(substring("<abc>", 1, 4)))))
+show(async(() => toString(parseUInt32(split("k,abc", ",")[1]))))
+show(async(() => toString(parseUInt32("12x4"))))
+show(async(() => toString(parseUInt32(substring("<12x4>", 1, 5)))))
+show(async(() => toString(parseUInt32(split("k,12x4", ",")[1]))))
+show(async(() => toString(parseUInt32(""))))
+show(async(() => toString(parseUInt32(substring("<>", 1, 1)))))
+show(async(() => toString(parseUInt32(split("k,", ",")[1]))))
+show(async(() => toString(parseUInt32("999999999999999999999"))))
+show(async(() => toString(parseUInt32(substring("<999999999999999999999>", 1, 22)))))
+show(async(() => toString(parseUInt32(split("k,999999999999999999999", ",")[1]))))
+show(async(() => toString(parseUInt64("abc"))))
+show(async(() => toString(parseUInt64(substring("<abc>", 1, 4)))))
+show(async(() => toString(parseUInt64(split("k,abc", ",")[1]))))
+show(async(() => toString(parseUInt64("12x4"))))
+show(async(() => toString(parseUInt64(substring("<12x4>", 1, 5)))))
+show(async(() => toString(parseUInt64(split("k,12x4", ",")[1]))))
+show(async(() => toString(parseUInt64(""))))
+show(async(() => toString(parseUInt64(substring("<>", 1, 1)))))
+show(async(() => toString(parseUInt64(split("k,", ",")[1]))))
+show(async(() => toString(parseUInt64("999999999999999999999"))))
+show(async(() => toString(parseUInt64(substring("<999999999999999999999>", 1, 22)))))
+show(async(() => toString(parseUInt64(split("k,999999999999999999999", ",")[1]))))
+show(async(() => toString(parseFloat32("abc"))))
+show(async(() => toString(parseFloat32(substring("<abc>", 1, 4)))))
+show(async(() => toString(parseFloat32(split("k,abc", ",")[1]))))
+show(async(() => toString(parseFloat32("12x4"))))
+show(async(() => toString(parseFloat32(substring("<12x4>", 1, 5)))))
+show(async(() => toString(parseFloat32(split("k,12x4", ",")[1]))))
+show(async(() => toString(parseFloat32(""))))
+show(async(() => toString(parseFloat32(substring("<>", 1, 1)))))
+show(async(() => toString(parseFloat32(split("k,", ",")[1]))))
+show(async(() => toString(parseFloat64("abc"))))
+show(async(() => toString(parseFloat64(substring("<abc>", 1, 4)))))
+show(async(() => toString(parseFloat64(split("k,abc", ",")[1]))))
+show(async(() => toString(parseFloat64("12x4"))))
+show(async(() => toString(parseFloat64(substring("<12x4>", 1, 5)))))
+show(async(() => toString(parseFloat64(split("k,12x4", ",")[1]))))
+show(async(() => toString(parseFloat64(""))))
+show(async(() => toString(parseFloat64(substring("<>", 1, 1)))))
+show(async(() => toString(parseFloat64(split("k,", ",")[1]))))
+show(async(() => toString(["1", "x"].map(parseInt32))))
+show(async(() => toString(parseFloat64("ab\n".repeat(30)))))
+show(async(() => toString([parseInt32(" -7 "), parseInt32("+3"), parseInt32("\t007\n")])))
+show(async(() => toString([parseFloat64(" 1e3 "), parseFloat64("1e999"), parseFloat64("-inf"), parseFloat64(".5"), parseFloat64("5.")])))
+"##;
+
+#[test]
+fn test_parsing_text_that_is_not_a_number_is_a_fault_naming_the_text_and_the_call() {
+    let want = vec![
+        "true parseInt32: \"abc\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt32: \"abc\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt32: \"abc\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt32: \"12x4\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt32: \"12x4\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt32: \"12x4\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt32: \"\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt32: \"\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt32: \"\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt32: \"999999999999999999999\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt32: \"999999999999999999999\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt32: \"999999999999999999999\" is not an Int32; tryParseInt32 returns null instead",
+        "true parseInt64: \"abc\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseInt64: \"abc\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseInt64: \"abc\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseInt64: \"12x4\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseInt64: \"12x4\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseInt64: \"12x4\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseInt64: \"\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseInt64: \"\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseInt64: \"\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseInt64: \"999999999999999999999\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseInt64: \"999999999999999999999\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseInt64: \"999999999999999999999\" is not an Int64; tryParseInt64 returns null instead",
+        "true parseUInt8: \"abc\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt8: \"abc\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt8: \"abc\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt8: \"12x4\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt8: \"12x4\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt8: \"12x4\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt8: \"\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt8: \"\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt8: \"\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt8: \"999999999999999999999\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt8: \"999999999999999999999\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt8: \"999999999999999999999\" is not a UInt8; tryParseUInt8 returns null instead",
+        "true parseUInt16: \"abc\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt16: \"abc\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt16: \"abc\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt16: \"12x4\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt16: \"12x4\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt16: \"12x4\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt16: \"\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt16: \"\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt16: \"\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt16: \"999999999999999999999\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt16: \"999999999999999999999\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt16: \"999999999999999999999\" is not a UInt16; tryParseUInt16 returns null instead",
+        "true parseUInt32: \"abc\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt32: \"abc\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt32: \"abc\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt32: \"12x4\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt32: \"12x4\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt32: \"12x4\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt32: \"\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt32: \"\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt32: \"\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt32: \"999999999999999999999\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt32: \"999999999999999999999\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt32: \"999999999999999999999\" is not a UInt32; tryParseUInt32 returns null instead",
+        "true parseUInt64: \"abc\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseUInt64: \"abc\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseUInt64: \"abc\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseUInt64: \"12x4\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseUInt64: \"12x4\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseUInt64: \"12x4\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseUInt64: \"\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseUInt64: \"\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseUInt64: \"\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseUInt64: \"999999999999999999999\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseUInt64: \"999999999999999999999\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseUInt64: \"999999999999999999999\" is not a UInt64; tryParseUInt64 returns null instead",
+        "true parseFloat32: \"abc\" is not a Float32; tryParseFloat32 returns null instead",
+        "true parseFloat32: \"abc\" is not a Float32; tryParseFloat32 returns null instead",
+        "true parseFloat32: \"abc\" is not a Float32; tryParseFloat32 returns null instead",
+        "true parseFloat32: \"12x4\" is not a Float32; tryParseFloat32 returns null instead",
+        "true parseFloat32: \"12x4\" is not a Float32; tryParseFloat32 returns null instead",
+        "true parseFloat32: \"12x4\" is not a Float32; tryParseFloat32 returns null instead",
+        "true parseFloat32: \"\" is not a Float32; tryParseFloat32 returns null instead",
+        "true parseFloat32: \"\" is not a Float32; tryParseFloat32 returns null instead",
+        "true parseFloat32: \"\" is not a Float32; tryParseFloat32 returns null instead",
+        "true parseFloat64: \"abc\" is not a Float64; tryParseFloat64 returns null instead",
+        "true parseFloat64: \"abc\" is not a Float64; tryParseFloat64 returns null instead",
+        "true parseFloat64: \"abc\" is not a Float64; tryParseFloat64 returns null instead",
+        "true parseFloat64: \"12x4\" is not a Float64; tryParseFloat64 returns null instead",
+        "true parseFloat64: \"12x4\" is not a Float64; tryParseFloat64 returns null instead",
+        "true parseFloat64: \"12x4\" is not a Float64; tryParseFloat64 returns null instead",
+        "true parseFloat64: \"\" is not a Float64; tryParseFloat64 returns null instead",
+        "true parseFloat64: \"\" is not a Float64; tryParseFloat64 returns null instead",
+        "true parseFloat64: \"\" is not a Float64; tryParseFloat64 returns null instead",
+        r#"true parseInt32: "x" is not an Int32; tryParseInt32 returns null instead"#,
+        r#"true parseFloat64: "ab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\nab\na"... is not a Float64; tryParseFloat64 returns null instead"#,
+        "[-7, 3, 7]",
+        "[1000.0, inf, -inf, 0.5, 5.0]",
+    ];
+    assert_eq!(run(PARSE_FAULT_SRC), want);
+    assert_eq!(run_env(PARSE_FAULT_SRC, &[("LIN_NO_PARSE_RANGE_FUSE", "1")]), want);
+    if let Some(out) = run_asan_case(PARSE_FAULT_SRC, true, false) {
+        assert_eq!(out, want);
+    }
+}
+
+#[test]
+fn test_a_parse_fault_outside_async_ends_the_program() {
+    let out = run_expecting_fault(
+        "import { print } from \"std/io\"\nimport { parseInt32 } from \"std/number\"\nprint(parseInt32(\"12x4\"))\n",
+    );
+    assert!(out.contains(":3:17: parseInt32: \"12x4\" is not an Int32; tryParseInt32 returns null instead"), "{out}");
 }

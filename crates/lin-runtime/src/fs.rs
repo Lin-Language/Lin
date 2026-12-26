@@ -98,7 +98,7 @@ pub unsafe extern "C" fn lin_fs_read_file(path: *const u8) -> *mut u8 {
     };
     match read_string(Path::new(&path_str)) {
         Ok(text) => alloc_tagged(TAG_STR, text as u64),
-        Err(e) => make_error_tagged(&e),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 
@@ -146,6 +146,10 @@ unsafe fn read_whole<T>(
     // A pipe or a file of `/proc` says it has no bytes.
     if size > 0 {
         let (value, into) = make(size);
+        if into.is_null() {
+            free(value);
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
         let mut more = [0u8];
         let got = read_into(file, into, size);
         let got = match got.and_then(|got| Ok((got, read_into(file, more.as_mut_ptr(), 1)?))) {
@@ -160,7 +164,7 @@ unsafe fn read_whole<T>(
         all.extend_from_slice(&more[..got.1]);
         free(value);
     }
-    file.read_to_end(&mut all)?;
+    crate::out_of_memory::recoverable(|| file.read_to_end(&mut all))?;
     Ok(Content::Other(all))
 }
 
@@ -218,7 +222,7 @@ pub unsafe extern "C" fn lin_fs_write_file(path: *const u8, content: *const u8) 
     };
     match std::fs::write(&path_str, content_str.as_bytes()) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 
@@ -235,11 +239,11 @@ pub unsafe extern "C" fn lin_fs_append_file(path: *const u8, content: *const u8)
     };
     let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(&path_str) {
         Ok(f) => f,
-        Err(e) => return make_error_tagged(&e.to_string()),
+        Err(e) => return make_error_tagged(&path_error(&path_str, e)),
     };
     match file.write_all(content_str.as_bytes()) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 
@@ -323,7 +327,7 @@ pub unsafe extern "C-unwind" fn lin_fs_stat(path: *const u8, named_desc: *const 
         None => return make_error_tagged("invalid path"),
     };
     match std::fs::metadata(&path_str) {
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
         // A following stat resolved the link, so the result describes the target: isSymlink=false.
         Ok(meta) => make_filestat(&meta, false, named_desc, heap_desc),
     }
@@ -338,7 +342,7 @@ pub unsafe extern "C-unwind" fn lin_fs_lstat(path: *const u8, named_desc: *const
         None => return make_error_tagged("invalid path"),
     };
     match std::fs::symlink_metadata(&path_str) {
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
         Ok(meta) => {
             let is_symlink = meta.file_type().is_symlink();
             make_filestat(&meta, is_symlink, named_desc, heap_desc)
@@ -372,8 +376,8 @@ pub unsafe extern "C-unwind" fn lin_fs_list_dir(path: *const u8) -> *mut u8 {
 }
 
 /// `error` with the path it happened at.
-fn path_error(path: &Path, error: std::io::Error) -> String {
-    format!("{}: {error}", path.display())
+pub(crate) fn path_error(path: impl AsRef<Path>, error: impl std::fmt::Display) -> String {
+    format!("{}: {error}", path.as_ref().display())
 }
 
 /// The name of an entry of `folder`. One which is not UTF-8 cannot be a `String` that opens it again.
@@ -426,7 +430,7 @@ pub unsafe extern "C" fn lin_fs_mkdir(path: *const u8) -> *mut u8 {
     };
     match std::fs::create_dir(&path_str) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 
@@ -439,7 +443,7 @@ pub unsafe extern "C" fn lin_fs_mkdir_all(path: *const u8) -> *mut u8 {
     };
     match std::fs::create_dir_all(&path_str) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 
@@ -452,7 +456,7 @@ pub unsafe extern "C" fn lin_fs_delete_file(path: *const u8) -> *mut u8 {
     };
     match std::fs::remove_file(&path_str) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 
@@ -468,11 +472,11 @@ pub unsafe extern "C" fn lin_fs_rename(from: *const u8, to: *const u8) -> *mut u
         None => return make_error_tagged("invalid UTF-8 destination path"),
     };
     if is_link_to(&from_str, &to_str) {
-        return make_error_tagged("source is a link to the destination");
+        return make_error_tagged(&path_error(format!("{from_str} to {to_str}"), "source is a link to the destination"));
     }
     match std::fs::rename(&from_str, &to_str) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(format!("{from_str} to {to_str}"), e)),
     }
 }
 
@@ -488,7 +492,7 @@ pub unsafe extern "C-unwind" fn lin_fs_read_lines(path: *const u8) -> *mut u8 {
         Ok(()) => alloc_tagged(TAG_ARRAY, arr as u64),
         Err(e) => {
             lin_array_release(arr);
-            make_error_tagged(&e)
+            make_error_tagged(&path_error(&path_str, e))
         }
     }
 }
@@ -631,11 +635,11 @@ pub unsafe extern "C" fn lin_fs_cp(src: *const u8, dst: *const u8) -> *mut u8 {
     };
     // `copy` empties the destination before it reads the source.
     if is_same_file(&src_str, &dst_str) {
-        return make_error_tagged("source and destination are the same file");
+        return make_error_tagged(&path_error(format!("{src_str} to {dst_str}"), "source and destination are the same file"));
     }
     match std::fs::copy(&src_str, &dst_str) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(format!("{src_str} to {dst_str}"), e)),
     }
 }
 
@@ -726,7 +730,7 @@ pub unsafe extern "C" fn lin_fs_read_file_bytes(path: *const u8) -> *mut u8 {
     };
     match read_byte_array(Path::new(&path_str)) {
         Ok(arr) => alloc_tagged(TAG_ARRAY, arr as u64),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 
@@ -738,7 +742,16 @@ unsafe fn read_byte_array(path: &Path) -> std::io::Result<*mut LinArray> {
         (arr, (*arr).data as *mut u8)
     };
     let size = usize::try_from(size).map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
-    Ok(match read_whole(&file, size, make, |arr| lin_array_release(arr))? {
+    // This buffer may be refused: the file is then an `Error`, not the end of the program.
+    let may_fail = |size| crate::out_of_memory::recoverable(|| make(size));
+    let free = |arr: *mut LinArray| {
+        if (*arr).data.is_null() {
+            crate::array::free_without_data(arr)
+        } else {
+            lin_array_release(arr)
+        }
+    };
+    Ok(match read_whole(&file, size, may_fail, free)? {
         Content::Whole(arr) => {
             (*arr).len = size as u64;
             arr
@@ -794,7 +807,7 @@ pub unsafe extern "C-unwind" fn lin_fs_write_file_bytes(path: *const u8, arr: *c
     };
     match std::fs::write(&path_str, bytes) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 
@@ -824,7 +837,7 @@ pub unsafe extern "C" fn lin_fs_write_lines(path: *const u8, arr: *const u8) -> 
     };
     match write_each_line(Path::new(&path_str), len, line) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 
@@ -933,7 +946,7 @@ pub unsafe extern "C" fn lin_fs_chmod(path: *const u8, mode: i32) -> *mut u8 {
         let perms = std::fs::Permissions::from_mode(mode as u32);
         match std::fs::set_permissions(&path_str, perms) {
             Ok(_) => std::ptr::null_mut(),
-            Err(e) => make_error_tagged(&e.to_string()),
+            Err(e) => make_error_tagged(&path_error(&path_str, e)),
         }
     }
     #[cfg(not(unix))]
@@ -960,7 +973,7 @@ pub unsafe extern "C" fn lin_fs_symlink(target: *const u8, link_path: *const u8)
     {
         match std::os::unix::fs::symlink(&target_str, &link_str) {
             Ok(_) => std::ptr::null_mut(),
-            Err(e) => make_error_tagged(&e.to_string()),
+            Err(e) => make_error_tagged(&path_error(format!("{link_str} to {target_str}"), e)),
         }
     }
     #[cfg(not(unix))]
@@ -996,7 +1009,7 @@ pub unsafe extern "C" fn lin_fs_readlink(path: *const u8) -> *mut u8 {
     };
     match std::fs::read_link(&path_str) {
         Ok(target) => path_string(&path_str, "the link target", &target),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 
@@ -1026,7 +1039,7 @@ pub unsafe extern "C" fn lin_fs_touch(path: *const u8) -> *mut u8 {
     // truncate (no .truncate(true)), preserving contents. We then set mtime to now.
     match std::fs::OpenOptions::new().create(true).write(true).open(&path_str) {
         Ok(_) => {}
-        Err(e) => return make_error_tagged(&e.to_string()),
+        Err(e) => return make_error_tagged(&path_error(&path_str, e)),
     }
     // Bump mtime to "now" so an existing file is freshened (matches touch(1)).
     let now = std::time::SystemTime::now();
@@ -1035,7 +1048,7 @@ pub unsafe extern "C" fn lin_fs_touch(path: *const u8) -> *mut u8 {
         .and_then(|f| f.set_times(ftime))
     {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 
@@ -1049,7 +1062,7 @@ pub unsafe extern "C" fn lin_fs_realpath(path: *const u8) -> *mut u8 {
     };
     match std::fs::canonicalize(&path_str) {
         Ok(canon) => path_string(&path_str, "the resolved path", &canon),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&path_error(&path_str, e)),
     }
 }
 

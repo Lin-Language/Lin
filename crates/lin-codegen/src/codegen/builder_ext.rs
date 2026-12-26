@@ -784,7 +784,7 @@ mod tests {
 
     #[test]
     fn the_unwinding_list_includes_macro_generated_runtime_functions() {
-        for name in ["lin_flat_array_get_u8", "lin_flat_array_set_u8", "lin_flat_array_get_i32", "lin_flat_array_set_i32", "lin_flat_array_get_f64"] {
+        for name in ["lin_flat_array_get_u8", "lin_flat_array_set_u8", "lin_flat_array_get_i32", "lin_flat_array_set_i32", "lin_flat_array_get_f64", "lin_parse_int32_at", "lin_parse_int32_range", "lin_parse_uint8_field_at"] {
             assert!(UNWINDING_RUNTIME_FNS.binary_search(&name).is_ok(), "{name} can fault but is not in the list");
         }
     }

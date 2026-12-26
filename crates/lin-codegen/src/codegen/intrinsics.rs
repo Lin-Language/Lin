@@ -615,7 +615,12 @@ impl<'ctx> Codegen<'ctx> {
                         } else { elem };
                         let push_dyn_fn = self.get_or_declare_fn("lin_push_dyn",
                             self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                        self.builder.call(push_dyn_fn, &[arr_raw.into(), elem_tagged.into()], "");
+                        let owns_nothing = matches!(&arr_ty, Type::Array(e) if Self::owns_nothing(e));
+                        if owns_nothing && arr_raw.is_pointer_value() && elem_tagged.is_pointer_value() {
+                            self.push_boxed_scalar(arr_raw.into_pointer_value(), elem_tagged.into_pointer_value(), push_dyn_fn);
+                        } else {
+                            self.builder.call(push_dyn_fn, &[arr_raw.into(), elem_tagged.into()], "");
+                        }
                         if elem_is_kp_sum {
                             let free_box = self.get_or_declare_fn("lin_tagged_free_box",
                                 self.context.void_type().fn_type(&[ptr_ty.into()], false));
@@ -2055,6 +2060,25 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(unhold_fn, &[args[0].into()], "");
                 ptr_ty.const_null().into()
             }
+            Intrinsic::Retag(retags) => {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let i64_ty = self.context.i64_type();
+                let retag = self.get_or_declare_fn("lin_tagged_retag", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+                let value = if args[0].is_pointer_value() { args[0] } else { self.box_value(args[0], &arg_tys[0]) };
+                self.builder
+                    .call(retag, &[value.into(), i64_ty.const_int(*retags, false).into()], "retag")
+                    .try_as_basic_value()
+                    .unwrap_basic()
+            }
+            Intrinsic::RetagList(retags) => {
+                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                let i64_ty = self.context.i64_type();
+                let retag = self.get_or_declare_fn("lin_array_retag", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+                self.builder
+                    .call(retag, &[args[0].into(), i64_ty.const_int(*retags, false).into()], "retag_list")
+                    .try_as_basic_value()
+                    .unwrap_basic()
+            }
             Intrinsic::BoxSum => {
                 use lin_ir::repr::{Layout, Repr};
                 let boxer = match arg_reprs.first() {
@@ -2116,7 +2140,7 @@ impl<'ctx> Codegen<'ctx> {
             Intrinsic::CheckShape { target, named_defs } => {
                 if let Some(value) = args.first().copied() {
                     let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
-                    let name = self.compile_string_lit(&target.to_string());
+                    let name = self.fault_named_site(&target.to_string());
                     let check = self.get_or_declare_fn(
                         "lin_anyval_check",
                         self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false),

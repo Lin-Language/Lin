@@ -117,7 +117,7 @@ export val collect = (s: Stream<UInt8[]>): UInt8[] | Error =>
 // @param s  the pipeline to drive.
 // @returns a `T[]` of all items in order, or an `Error` if a read/transform faulted (including a
 //   file that could not be opened).
-// @example readStream("n.txt").lines().map(parseInt32).collect()   // (Int32 | Error)[] | Error
+// @example readStream("n.txt").lines().map(parseInt32).collect()   // Int32[] | Error
 export val collect = <T>(s: Stream<T>): T[] | Error =>
   val out: T[] = []
   val r = for(s, item => lin_push(out, item))

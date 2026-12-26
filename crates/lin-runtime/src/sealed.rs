@@ -2120,7 +2120,12 @@ pub unsafe fn record_get_field_found_desc(sealed: *const u8, named_desc: *const 
 /// slot kind: the old heap value is released, the new one retained (the box keeps its own
 /// reference). An unknown key is a no-op (a record can never gain a field).
 #[no_mangle]
-pub unsafe extern "C-unwind" fn lin_record_set_field(sealed: *mut u8, key: *const crate::string::LinString, val: *const u8) {
+pub unsafe extern "C-unwind" fn lin_record_set_field(
+    sealed: *mut u8,
+    key: *const crate::string::LinString,
+    val: *const u8,
+    loc: *const crate::string::LinString,
+) {
     if sealed.is_null() || key.is_null() {
         return;
     }
@@ -2129,7 +2134,7 @@ pub unsafe extern "C-unwind" fn lin_record_set_field(sealed: *mut u8, key: *cons
         return;
     }
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
-    record_set_field_desc(sealed, named_desc, key_bytes, val);
+    record_set_field_desc(sealed, named_desc, key_bytes, val, loc);
 }
 
 /// A value written into a record sealed because a global holds it is sealed too: every thread can
@@ -2143,13 +2148,19 @@ pub(crate) unsafe fn seal_stored_into_global_record(rec: *const u8, val: *const 
 }
 
 /// [`lin_record_set_field`] over an explicit NamedDesc (see [`record_get_field_found_desc`]).
-pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_bytes: &[u8], val: *const u8) {
+pub unsafe fn record_set_field_desc(
+    sealed: *mut u8,
+    named_desc: *const u8,
+    key_bytes: &[u8],
+    val: *const u8,
+    loc: *const crate::string::LinString,
+) {
     immut_check_desc(named_desc);
     if *((sealed as *const u32).add(1)) & READ_ONLY_BIT != 0 {
         crate::view::fault_read_only_record_at(sealed);
     }
     if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
-        crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
+        crate::fault::runtime_fault_at(loc, "Runtime error: cannot assign a field of a frozen value");
     }
     #[cfg(feature = "shared-rc")]
     seal_stored_into_global_record(sealed, val);
@@ -2158,7 +2169,7 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
         let mut m = String::from("Runtime error: cannot add the field `");
         m.push_str(&String::from_utf8_lossy(key_bytes));
         m.push_str("` to a record: a record has a fixed set of fields. Declare the field in a type and, for parsed data, decode into it with `T.fromJson(value)`");
-        crate::fault::runtime_fault(&m);
+        crate::fault::runtime_fault_at(loc, &m);
     };
     let slot = sealed.add(offset as usize);
     let null = crate::tagged::TaggedVal { tag: crate::tagged::TAG_NULL, _pad: [0; 7], payload: 0 };
@@ -2169,7 +2180,7 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
     let converted = match converted {
         Ok(converted) => converted,
         Err(crate::shape::Misfit::Value(detail) | crate::shape::Misfit::Field(_, detail)) => {
-            crate::shape::Misfit::Field(String::from_utf8_lossy(key_bytes).into_owned(), detail).fault("record")
+            crate::shape::Misfit::Field(String::from_utf8_lossy(key_bytes).into_owned(), detail).fault_at("record", loc)
         }
     };
     let val = converted.as_ref().map_or(val, |c| &c.0 as *const crate::tagged::TaggedVal as *const u8);
@@ -2177,7 +2188,7 @@ pub unsafe fn record_set_field_desc(sealed: *mut u8, named_desc: *const u8, key_
         let mut m = String::from("Runtime error: cannot write null to the sum-typed record field `");
         m.push_str(&String::from_utf8_lossy(key_bytes));
         m.push('`');
-        crate::fault::runtime_fault(&m);
+        crate::fault::runtime_fault_at(loc, &m);
     }
     if nkind == NKIND_TAGGED {
         lin_tagged_slot_set(slot, val);

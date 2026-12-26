@@ -525,7 +525,7 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let f = self.get_or_declare_fn("lin_anyval_whole_int", i64_ty.fn_type(&[ptr_ty.into(), i32_ty.into(), ptr_ty.into()], false));
-        let name = self.compile_string_lit(&to_ty.to_string());
+        let name = self.fault_named_site(&to_ty.to_string());
         let wide = self
             .builder
             .build_call(f, &[val.into(), i32_ty.const_int(kind, false).into(), name.into()], "av_whole")
@@ -727,7 +727,7 @@ impl<'ctx> Codegen<'ctx> {
                 f
             }
         };
-        let name = self.compile_string_lit(&to_ty.to_string());
+        let name = self.fault_named_site(&to_ty.to_string());
         let lit_val = i64_ty.const_int(lit as u64, true);
         self.builder.call(
             f,

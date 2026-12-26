@@ -94,7 +94,7 @@ pub fn intrinsic_conventions(intr: &Intrinsic) -> Option<IntrinsicConv> {
         // lin_record_mark_call_copy(copy, source): sets a flag on the copy and reads the source.
         MarkCallCopy { .. } => IntrinsicConv::new(vec![Borrow, Borrow], Own),
         // lin_sumnode_box_retained(node): retains the node, returns a fresh box.
-        BoxSum => IntrinsicConv::new(vec![Borrow], Own),
+        BoxSum | Retag(_) | RetagList(_) => IntrinsicConv::new(vec![Borrow], Own),
         // lin_sealed_return(record): copies a stack record or retains the record.
         ReturnRecord => IntrinsicConv::new(vec![Borrow], Own),
         // A new box, or the parsed tree; `JsonUnhold` rewrites the box it borrows.

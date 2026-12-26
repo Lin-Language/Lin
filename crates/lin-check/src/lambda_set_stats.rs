@@ -234,7 +234,7 @@ fn walk_expr(expr: &TypedExpr, s: &mut Stats) {
             walk_expr(right, s);
         }
         TypedExpr::UnaryOp { operand, .. } => walk_expr(operand, s),
-        TypedExpr::Coerce { expr, .. } => walk_expr(expr, s),
+        TypedExpr::Coerce { expr, .. } | TypedExpr::Retag { expr, .. } => walk_expr(expr, s),
         TypedExpr::LocalSet { value, .. } => walk_expr(value, s),
         TypedExpr::FromJson { value, .. } => walk_expr(value, s),
         TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {

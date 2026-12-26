@@ -1856,6 +1856,22 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             dst
         }
 
+        TypedExpr::Retag { expr, from, to, .. } => {
+            let value = lower_expr(expr, builder, ctx);
+            if !builder.is_current_block_terminated() {
+                // The checker builds this from one list to another only for a spread and for an iterator's
+                // items, which are not shared with the program as a list.
+                let converted = match (from, to) {
+                    (Type::Array(item), Type::Array(wanted)) => super::combinator::retag_list(value, item, wanted, to, builder),
+                    _ => super::combinator::convert_for_written_union(value, from, to, builder),
+                };
+                if let Some(converted) = converted {
+                    return converted;
+                }
+            }
+            coerce_to_slot_type(value, from, to, builder)
+        }
+
         TypedExpr::Coerce { expr, from, to, .. } => {
             if let Some(statement) = super::swap::discarded(expr, ctx).filter(|_| *to == Type::Null) {
                 return lower_expr(&statement, builder, ctx);

@@ -29,6 +29,7 @@ mod intrinsics;
 mod literal_tails;
 mod pair_shape;
 mod literal_widen;
+mod fn_adapt;
 mod ops;
 mod after_call;
 mod alias_written;

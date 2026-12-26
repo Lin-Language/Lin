@@ -179,6 +179,41 @@ fn arg_satisfies_numeric_bound(arg_ty: &Type) -> bool {
 
 use super::expr::type_mentions_generic_tv;
 
+/// The type parameters that only the items of lists and maps fix, each with what those hold: not one
+/// a plain argument also has, or a callback returns, both of which may be stored among the items.
+/// Lists that disagree fix nothing.
+fn list_item_bindings(params: &[Type], typed: &[Option<TypedExpr>]) -> Vec<(u32, Type)> {
+    fn item_of(ty: &Type) -> Option<&Type> {
+        match ty {
+            Type::Array(item) | Type::Iterator(item) | Type::Stream(item) => Some(item),
+            Type::Map { value, .. } => Some(value),
+            _ => None,
+        }
+    }
+    let mut items: std::collections::HashMap<u32, Option<Type>> = std::collections::HashMap::new();
+    for (param, arg) in params.iter().zip(typed) {
+        let members = match param {
+            Type::Union(members) => members.as_slice(),
+            other => std::slice::from_ref(other),
+        };
+        let Some(Type::TypeVar(id)) = members.iter().find_map(item_of) else { continue };
+        let Some(held) = arg.as_ref().map(TypedExpr::ty) else { continue };
+        let Some(held) = item_of(&held) else { continue };
+        let entry = items.entry(*id).or_insert_with(|| Some(held.clone()));
+        if entry.as_ref() != Some(held) {
+            *entry = None;
+        }
+    }
+    let written = |id: u32| {
+        params.iter().any(|p| match p {
+            Type::TypeVar(other) => *other == id,
+            Type::Function { ret, .. } => super::helpers::occurs_in(id, ret, &Default::default()),
+            _ => false,
+        })
+    };
+    items.into_iter().filter_map(|(id, held)| Some((id, held?))).filter(|(id, _)| !written(*id)).collect()
+}
+
 impl Checker {
     /// The record type shared by the values of a map literal whose values are all names of existing
     /// records of one type, so the literal can be typed as a map of that type.
@@ -958,6 +993,22 @@ impl Checker {
             TypedExpr::Coerce { expr, .. } => self.is_declared_anyval(expr),
             TypedExpr::Call { func, .. } => self.is_declared_anyval(func),
             _ => false,
+        }
+    }
+
+    /// A callback whose parameter is a union lacking the number a list or map holds must not make
+    /// the type parameter that union: nothing converts the items where they are. The parameter stays
+    /// what the list holds, and the function is converted as it is passed (`adapt_function`).
+    fn keep_list_items(&self, items: &[(u32, Type)], subs: &mut std::collections::HashMap<u32, Type>) {
+        for (id, item) in items {
+            let widened = subs.get(id).is_some_and(|bound| {
+                let bound = self.expand_named_aliases(bound);
+                crate::compat::number_needs_conversion(&self.expand_named_aliases(item), &bound)
+                    && self.arg_compatible(item, &bound)
+            });
+            if widened {
+                subs.insert(*id, item.clone());
+            }
         }
     }
 
@@ -1798,6 +1849,8 @@ impl Checker {
                 }
 
                 self.join_seed_with_hidden_elements(params, args, &partially_typed, &mut subs);
+                let items = list_item_bindings(params, &partially_typed);
+                self.keep_list_items(&items, &mut subs);
 
                 // Second pass: infer function arguments with concrete expected types.
                 // Re-apply substitutions before each arg so earlier lambda results inform later ones.
@@ -1912,6 +1965,7 @@ impl Checker {
                         } else {
                             self.collect_and_save_subs_no_clobber(&params[i], &typed.ty(), &mut subs);
                         }
+                        self.keep_list_items(&items, &mut subs);
                     }
                     if let (Some(l), Some((old_subs, snap))) = (widens.first(), before) {
                         let result = subs[&l.id].clone();
@@ -2557,7 +2611,9 @@ impl Checker {
                 if !self.lenient_json && self.callee_is_std_list_writer(func) {
                     if let (Some(arg), Some(param)) = (typed_args.last_mut(), params.last()) {
                         let value = std::mem::replace(arg, TypedExpr::NullLit(span));
-                        *arg = Self::taking_whole_numbers(value, &apply_type_subs(param, &subs));
+                        let element = apply_type_subs(param, &subs);
+                        let value = self.enter_written_union(value, &element);
+                        *arg = Self::taking_whole_numbers(value, &element);
                     }
                 } else if !self.lenient_json {
                     for (i, (arg, param)) in typed_args.iter_mut().zip(params).enumerate() {
@@ -2574,7 +2630,12 @@ impl Checker {
                         let param = crate::compat::with_record_bounds(&param);
                         // The body's own type parameters are settled types here; unsolved ones are not.
                         if !param.contains_generic_var() || !crate::compat::contains_free_type_var(&param) {
-                            let value = std::mem::replace(arg, TypedExpr::NullLit(span));
+                            let mut value = std::mem::replace(arg, TypedExpr::NullLit(span));
+                            // A generic callee's parameter is written only once its type parameters
+                            // are bound; its literal callbacks were typed against the bound one.
+                            if !generic || !matches!(value, TypedExpr::Function { .. }) && !param.contains_type_var() {
+                                value = self.enter_written_union(value, &param);
+                            }
                             *arg = if generic && !self.callee_compares_by_equality(func) && !self.callee_reads_any_kind(func, i, &param) {
                                 self.convert_anyval_argument(value, &param)?
                             } else {

@@ -321,7 +321,7 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
     let nd = variant_named_desc(node);
     match crate::sealed::record_find_field(nd, key_bytes) {
         Some((_, nkind, _)) if nkind != lin_common::tags::NKIND_SUMNODE => {
-            crate::sealed::record_set_field_desc(node, nd, key_bytes, val);
+            crate::sealed::record_set_field_desc(node, nd, key_bytes, val, std::ptr::null());
         }
         _ => set_field_by_rebuild(node, key, val, key_bytes),
     }

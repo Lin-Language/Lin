@@ -50,6 +50,8 @@ pub(crate) fn lower_stmt(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut 
 fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut LowerCtx) {
     match stmt {
         TypedStmt::Val { slot, value, ty, name, span, .. } => {
+            // For the conversion into the binding, emitted after the value's own instructions.
+            builder.set_span(value.span());
             // A top-level function val was pre-assigned a FuncId in `global_fn_slots`
             // during the module pre-scan (so `CallTarget::Direct` references resolve).
             // Reuse that id when lowering the function body, otherwise a fresh id is
@@ -124,6 +126,8 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
             }
         }
         TypedStmt::Var { slot, value, ty, name, span, .. } => {
+            // For the conversion into the binding, emitted after the value's own instructions.
+            builder.set_span(value.span());
             if ctx.slot_is_cell(*slot) {
                 // Mutably captured by a closure, or an owning-typed var reassigned inside a branch:
                 // store in a heap cell shared by reference.

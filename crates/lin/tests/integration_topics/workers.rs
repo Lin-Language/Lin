@@ -5563,3 +5563,62 @@ run()
         r#"[{"n": 1}, {"n": 2}]"#,
     ]);
 }
+
+/// Build and run `source`, expecting a segmentation fault: what it wrote to stderr.
+#[cfg(target_os = "linux")]
+fn segfault_stderr(source: &str) -> String {
+    use std::os::unix::process::ExitStatusExt;
+    let bin_path = compiled_ok(lin_cmd(), source);
+    let out = std::process::Command::new(&bin_path).output().expect("failed to run binary");
+    assert_eq!(out.status.signal(), Some(11), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+// A sanitiser reports faults itself, and the runtime leaves its handler in place.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_stack_overflow_says_so_on_every_kind_of_thread() {
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let decls = r#"import { print } from "std/io"
+import { async, await, threadPool, poolAsync, worker, request } from "std/async"
+val walk = (n: Int32): Int32 =>
+  val a = [n]
+  val below = walk(n + 1)
+  return below + a[0]
+"#;
+    for use_it in [
+        "print(walk(0))",
+        "val first = await(async(() => 1))\nprint(await(async(() => walk(0))))",
+        "print(await(poolAsync(threadPool(2), () => walk(0))))",
+        "val w = worker((n: Int32): Int32 => walk(n), () => null)\nprint(w.request(1))",
+    ] {
+        let stderr = segfault_stderr(&format!("{decls}{use_it}\n"));
+        assert!(stderr.starts_with("Runtime error: stack overflow:"), "{use_it}: {stderr:?}");
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn test_other_segfault_is_not_called_a_stack_overflow() {
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let dir = workspace_root().join("target");
+    let (c, object, lib) =
+        (dir.join("lin_test_wild.c"), dir.join("lin_test_wild.o"), dir.join("lin_test_wild.a"));
+    std::fs::write(&c, "int lin_test_wild(long at) { return *(volatile int *)at; }\n").unwrap();
+    let built = std::process::Command::new("cc").args(["-c", "-fPIC", "-o"]).arg(&object).arg(&c).status();
+    assert!(built.expect("cc").success());
+    let archived = std::process::Command::new("ar").arg("rcs").arg(&lib).arg(&object).status();
+    assert!(archived.expect("ar").success());
+    let decls = format!(
+        "import {{ print }} from \"std/io\"\nimport {{ async, await }} from \"std/async\"\n\
+         import foreign \"{}\"\n  val lin_test_wild: (Int64) => Int32\n",
+        lib.display()
+    );
+    for use_it in ["print(lin_test_wild(16i64))", "print(await(async(() => lin_test_wild(16i64))))"] {
+        assert_eq!(segfault_stderr(&format!("{decls}{use_it}\n")), "", "{use_it}");
+    }
+}

@@ -162,7 +162,7 @@ fn sink_expr(expr: &mut TypedExpr) {
             sink_expr(right);
         }
         TypedExpr::UnaryOp { operand, .. } => sink_expr(operand),
-        TypedExpr::Coerce { expr: e, .. } => sink_expr(e),
+        TypedExpr::Coerce { expr: e, .. } | TypedExpr::Retag { expr: e, .. } => sink_expr(e),
         TypedExpr::LocalSet { value, .. } => sink_expr(value),
         TypedExpr::MakeObject { fields, spreads, computed_fields, .. } => {
             for (_, v) in fields.iter_mut() { sink_expr(v); }
@@ -513,7 +513,7 @@ fn is_pure_expr(expr: &TypedExpr) -> bool {
 
         TypedExpr::BinaryOp { left, right, .. } => is_pure_expr(left) && is_pure_expr(right),
         TypedExpr::UnaryOp { operand, .. } => is_pure_expr(operand),
-        TypedExpr::Coerce { expr: e, .. } => is_pure_expr(e),
+        TypedExpr::Coerce { expr: e, .. } | TypedExpr::Retag { expr: e, .. } => is_pure_expr(e),
         TypedExpr::StringInterp { parts, .. } => parts.iter().all(|p| match p {
             TypedStringPart::Expr(e) => is_pure_expr(e),
             TypedStringPart::Literal(_) => true,
@@ -693,7 +693,7 @@ fn expr_uses_slot(expr: &TypedExpr, slot: usize) -> bool {
         TypedExpr::LocalSet { slot: s, value, .. } => *s == slot || expr_uses_slot(value, slot),
         TypedExpr::BinaryOp { left, right, .. } => expr_uses_slot(left, slot) || expr_uses_slot(right, slot),
         TypedExpr::UnaryOp { operand, .. } => expr_uses_slot(operand, slot),
-        TypedExpr::Coerce { expr: e, .. } => expr_uses_slot(e, slot),
+        TypedExpr::Coerce { expr: e, .. } | TypedExpr::Retag { expr: e, .. } => expr_uses_slot(e, slot),
         TypedExpr::Call { func, args, .. } => {
             expr_uses_slot(func, slot) || args.iter().any(|a| expr_uses_slot(a, slot))
         }

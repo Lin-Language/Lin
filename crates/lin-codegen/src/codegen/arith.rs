@@ -158,15 +158,54 @@ impl<'ctx> Codegen<'ctx> {
     /// constant, or null when the instruction has no tracked source location. Only ever passed to
     /// cold fault calls.
     pub(crate) fn fault_loc_arg(&self) -> inkwell::values::PointerValue<'ctx> {
-        let null = self.context.ptr_type(inkwell::AddressSpace::default()).const_null();
+        match self.fault_loc_text() {
+            Some(loc) => self.compile_string_lit(&loc).into_pointer_value(),
+            None => self.context.ptr_type(inkwell::AddressSpace::default()).const_null(),
+        }
+    }
+
+    fn fault_loc_text(&self) -> Option<String> {
         let (Some((owner, span)), Some((path, text))) = (self.fault_span, self.fault_source.as_ref()) else {
-            return null;
+            return None;
         };
         if self.builder.get_insert_block().and_then(|b| b.get_parent()) != Some(owner) {
-            return null;
+            return None;
         }
         let (line, col) = span.line_col(text);
-        self.compile_string_lit(&format!("{path}:{line}:{col}")).into_pointer_value()
+        Some(format!("{path}:{line}:{col}"))
+    }
+
+    /// The name a checked conversion reports, with this site's location after a NUL: one constant,
+    /// so that naming the site costs the passing path nothing.
+    pub(crate) fn fault_named_site(&mut self, name: &str) -> BasicValueEnum<'ctx> {
+        let loc = self.fault_loc_text().unwrap_or_default();
+        self.compile_string_lit(&format!("{name}\0{loc}"))
+    }
+
+    /// The runtime parser to call for `name`, a `std/number` `parse*` or one of its fused forms, when
+    /// the call has a location for its fault to name.
+    pub(crate) fn located_parse(&self, name: &str) -> Option<String> {
+        const TYPES: [(&str, &str); 8] = [
+            ("Int32", "int32"),
+            ("Int64", "int64"),
+            ("UInt8", "uint8"),
+            ("UInt16", "uint16"),
+            ("UInt32", "uint32"),
+            ("UInt64", "uint64"),
+            ("Float32", "float32"),
+            ("Float64", "float64"),
+        ];
+        let symbol = if let Some(ty) = name.strip_prefix("std_number_parse") {
+            let (_, ty) = TYPES.iter().find(|(lin, _)| *lin == ty)?;
+            format!("lin_parse_{ty}_at")
+        } else {
+            let (ty, form) = name.strip_prefix("lin_parse_")?.split_once('_')?;
+            if !TYPES.iter().any(|(_, rt)| *rt == ty) || !matches!(form, "range" | "field") {
+                return None;
+            }
+            format!("{name}_at")
+        };
+        (!self.fault_loc_arg().is_null()).then_some(symbol)
     }
 
     pub(crate) fn emit_int_zero_check(&mut self, val: BasicValueEnum<'ctx>, msg: &str) {

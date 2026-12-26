@@ -1041,6 +1041,15 @@ impl<'ctx> Codegen<'ctx> {
         )
     }
 
+    /// Whether every value of `ty` is `Null`, a flag or a number: nothing on the heap behind a slot.
+    pub(crate) fn owns_nothing(ty: &Type) -> bool {
+        match ty {
+            Type::Null | Type::Bool => true,
+            Type::Union(members) => members.iter().all(Self::owns_nothing),
+            _ => Self::is_flat_scalar(ty),
+        }
+    }
+
     /// The runtime FLAT-array `elem_tag` byte for a flat scalar element type — the distinct flat
     /// element tag (e.g. UInt8 → TAG_UINT8, UInt32 → TAG_UINT32), NOT the boxed-scalar tag
     /// (`type_tag`, which collapses UInt8/16/32 onto TAG_INT64). Used when building a flat scalar

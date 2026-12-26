@@ -444,7 +444,7 @@ pub unsafe extern "C-unwind" fn lin_fs_write_json(path: *const u8, val: *const u
     let serialized = crate::json_serialize::to_bytes(val, true);
     match std::fs::write(&path_str, &serialized) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&crate::fs::path_error(&path_str, e)),
     }
 }
 
@@ -458,7 +458,7 @@ pub unsafe extern "C-unwind" fn lin_fs_write_json_compact(path: *const u8, val: 
     let serialized = crate::json_serialize::to_bytes(val, false);
     match std::fs::write(&path_str, &serialized) {
         Ok(_) => std::ptr::null_mut(),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&crate::fs::path_error(&path_str, e)),
     }
 }
 
@@ -469,9 +469,9 @@ pub unsafe extern "C-unwind" fn lin_fs_read_json(path: *const u8) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
     };
-    match std::fs::read_to_string(&path_str) {
+    match crate::out_of_memory::recoverable(|| std::fs::read_to_string(&path_str)) {
         Ok(content) => parse_json_document(&content),
-        Err(e) => make_error_tagged(&e.to_string()),
+        Err(e) => make_error_tagged(&crate::fs::path_error(&path_str, e)),
     }
 }
 

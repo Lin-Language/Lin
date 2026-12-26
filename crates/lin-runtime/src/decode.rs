@@ -1889,9 +1889,8 @@ pub unsafe extern "C-unwind" fn lin_anyval_check(value: *const u8, desc: *const 
     let mut path = String::from("$");
     if let Err(problem) = validate(value, &desc, 0, &mut path, cx) {
         drop(path);
-        let name = (*expected).as_str();
-        crate::fault::runtime_fault(&format!(
-            "Runtime error: an AnyVal value used as {name} is wrong: {problem} (check it with `match v is {name}` first)"
-        ));
+        crate::fault::runtime_fault_named(expected, |name| {
+            format!("Runtime error: an AnyVal value used as {name} is wrong: {problem} (check it with `match v is {name}` first)")
+        });
     }
 }

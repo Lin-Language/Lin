@@ -109,6 +109,9 @@ fn deferrable(ty: &Type) -> bool {
 pub(crate) fn strip_coerce(e: &TypedExpr) -> &TypedExpr {
     match e {
         TypedExpr::Coerce { expr, .. } => strip_coerce(expr),
+        // A converting adapter runs on whatever thread it is handed to and calls its function there, so
+        // every question about what a thread reaches is asked of the function itself.
+        TypedExpr::Block { .. } if e.adapted_function().is_some() => e.adapted_function().map_or(e, strip_coerce),
         other => other,
     }
 }
@@ -120,7 +123,7 @@ pub fn for_each_child<'a>(expr: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr))
             f(right);
         }
         TypedExpr::UnaryOp { operand, .. } => f(operand),
-        TypedExpr::Coerce { expr, .. } => f(expr),
+        TypedExpr::Coerce { expr, .. } | TypedExpr::Retag { expr, .. } => f(expr),
         TypedExpr::LocalSet { value, .. } => f(value),
         TypedExpr::Call { func, args, .. } => {
             f(func);
@@ -270,6 +273,7 @@ fn returned_functions<'e>(e: &'e TypedExpr, out: &mut Vec<&'e TypedExpr>) {
 /// `if`/`match` branches.
 fn tail_leaves<'a>(e: &'a TypedExpr, f: &mut dyn FnMut(&'a TypedExpr)) {
     match e {
+        _ if e.adapted_function().is_some() => tail_leaves(strip_coerce(e), f),
         TypedExpr::Block { expr, .. } => tail_leaves(expr, f),
         TypedExpr::If { then_br, else_br, .. } => {
             tail_leaves(then_br, f);

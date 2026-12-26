@@ -35,40 +35,110 @@ unsafe fn digits_of<'a>(s: *const LinString) -> Option<u64> {
     ascii_digits(std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize))
 }
 
-fn parse_i32(st: &str) -> i32 {
-    if let Some(v) = ascii_digits(st.as_bytes()) {
-        if v <= i32::MAX as u64 {
-            return v as i32;
-        }
+/// The text of a failed parse in a fault message, cut short.
+fn quoted(st: &str) -> String {
+    const SHOWN: usize = 40;
+    match st.char_indices().nth(SHOWN) {
+        Some((end, _)) => format!("{:?}...", &st[..end]),
+        None => format!("{st:?}"),
     }
-    parse_trimmed::<i32>(st).unwrap_or(0)
 }
 
-#[no_mangle]
-pub extern "C-unwind" fn lin_parse_int32(s: *const LinString) -> i32 {
-    unsafe { parse_i32((*s).as_str()) }
+#[cold]
+#[inline(never)]
+unsafe fn parse_fault(loc: *const LinString, function: &str, a_type: &str, try_function: &str, st: &str) -> ! {
+    crate::fault::runtime_fault_at(loc, &format!("{function}: {} is not {a_type}; {try_function} returns null instead", quoted(st)))
 }
 
-/// `lin_parse_int32(lin_string_slice(s, start, end))` without building the substring.
-#[no_mangle]
-pub extern "C-unwind" fn lin_parse_int32_range(s: *const LinString, start: i32, end: i32) -> i32 {
-    unsafe { parse_i32(crate::string::codepoint_slice_str(s, start, end)) }
+/// Each type's `lin_parse_<ty>`, its `_range` twin, which parses the codepoint substring `[start, end)`
+/// of a string (as `lin_string_slice` would cut it) without building it, and its `_field` twin, which
+/// parses part `index` of `split(s, delimiter)` without building it, for an index in range. Each form
+/// has an `_at` variant taking the `path:line:col` of the call for the fault message.
+macro_rules! parse_fns {
+    ($parse:ident, $at:ident, $range:ident, $range_at:ident, $field:ident, $field_at:ident, $core:ident, $ty:ty, $name:literal, $a_type:literal, $try_name:literal) => {
+        #[inline(always)]
+        unsafe fn $core(st: &str, loc: *const LinString) -> $ty {
+            match <$ty>::try_parse_text(st) {
+                Some(v) => v,
+                None => parse_fault(loc, $name, $a_type, $try_name, st),
+            }
+        }
+
+        #[no_mangle]
+        pub extern "C-unwind" fn $parse(s: *const LinString) -> $ty {
+            unsafe { $core((*s).as_str(), std::ptr::null()) }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C-unwind" fn $at(s: *const LinString, loc: *const LinString) -> $ty {
+            $core((*s).as_str(), loc)
+        }
+
+        #[no_mangle]
+        pub extern "C-unwind" fn $range(s: *const LinString, start: i32, end: i32) -> $ty {
+            unsafe { $core(crate::string::codepoint_slice_str(s, start, end), std::ptr::null()) }
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C-unwind" fn $range_at(s: *const LinString, start: i32, end: i32, loc: *const LinString) -> $ty {
+            $core(crate::string::codepoint_slice_str(s, start, end), loc)
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C-unwind" fn $field(s: *const LinString, delimiter: *const LinString, index: i64) -> $ty {
+            $core(crate::string::split_field(s, delimiter, index), std::ptr::null())
+        }
+
+        #[no_mangle]
+        pub unsafe extern "C-unwind" fn $field_at(s: *const LinString, delimiter: *const LinString, index: i64, loc: *const LinString) -> $ty {
+            $core(crate::string::split_field(s, delimiter, index), loc)
+        }
+    };
 }
 
-fn parse_f64(st: &str) -> f64 {
-    parse_trimmed::<f64>(st).unwrap_or(0.0)
+trait TryParseText: Sized {
+    fn try_parse_text(st: &str) -> Option<Self>;
 }
 
-#[no_mangle]
-pub extern "C-unwind" fn lin_parse_float64(s: *const LinString) -> f64 {
-    unsafe { parse_f64((*s).as_str()) }
+/// An integer type whose all-digit texts are read directly.
+macro_rules! digits_first {
+    ($($ty:ty),*) => {$(
+        impl TryParseText for $ty {
+            #[inline(always)]
+            fn try_parse_text(st: &str) -> Option<Self> {
+                if let Some(v) = ascii_digits(st.as_bytes()) {
+                    if v <= <$ty>::MAX as u64 {
+                        return Some(v as $ty);
+                    }
+                }
+                parse_trimmed::<$ty>(st).ok()
+            }
+        }
+    )*};
 }
 
-/// `lin_parse_float64(lin_string_slice(s, start, end))` without building the substring.
-#[no_mangle]
-pub extern "C-unwind" fn lin_parse_float64_range(s: *const LinString, start: i32, end: i32) -> f64 {
-    unsafe { parse_f64(crate::string::codepoint_slice_str(s, start, end)) }
+macro_rules! trimmed_only {
+    ($($ty:ty),*) => {$(
+        impl TryParseText for $ty {
+            #[inline(always)]
+            fn try_parse_text(st: &str) -> Option<Self> {
+                parse_trimmed::<$ty>(st).ok()
+            }
+        }
+    )*};
 }
+
+digits_first!(i32, i64, u32, u64);
+trimmed_only!(u8, u16, f32, f64);
+
+parse_fns!(lin_parse_int32, lin_parse_int32_at, lin_parse_int32_range, lin_parse_int32_range_at, lin_parse_int32_field, lin_parse_int32_field_at, parse_i32, i32, "parseInt32", "an Int32", "tryParseInt32");
+parse_fns!(lin_parse_int64, lin_parse_int64_at, lin_parse_int64_range, lin_parse_int64_range_at, lin_parse_int64_field, lin_parse_int64_field_at, parse_i64, i64, "parseInt64", "an Int64", "tryParseInt64");
+parse_fns!(lin_parse_uint8, lin_parse_uint8_at, lin_parse_uint8_range, lin_parse_uint8_range_at, lin_parse_uint8_field, lin_parse_uint8_field_at, parse_u8, u8, "parseUInt8", "a UInt8", "tryParseUInt8");
+parse_fns!(lin_parse_uint16, lin_parse_uint16_at, lin_parse_uint16_range, lin_parse_uint16_range_at, lin_parse_uint16_field, lin_parse_uint16_field_at, parse_u16, u16, "parseUInt16", "a UInt16", "tryParseUInt16");
+parse_fns!(lin_parse_uint32, lin_parse_uint32_at, lin_parse_uint32_range, lin_parse_uint32_range_at, lin_parse_uint32_field, lin_parse_uint32_field_at, parse_u32, u32, "parseUInt32", "a UInt32", "tryParseUInt32");
+parse_fns!(lin_parse_uint64, lin_parse_uint64_at, lin_parse_uint64_range, lin_parse_uint64_range_at, lin_parse_uint64_field, lin_parse_uint64_field_at, parse_u64, u64, "parseUInt64", "a UInt64", "tryParseUInt64");
+parse_fns!(lin_parse_float32, lin_parse_float32_at, lin_parse_float32_range, lin_parse_float32_range_at, lin_parse_float32_field, lin_parse_float32_field_at, parse_f32, f32, "parseFloat32", "a Float32", "tryParseFloat32");
+parse_fns!(lin_parse_float64, lin_parse_float64_at, lin_parse_float64_range, lin_parse_float64_range_at, lin_parse_float64_field, lin_parse_float64_field_at, parse_f64, f64, "parseFloat64", "a Float64", "tryParseFloat64");
 
 #[no_mangle]
 pub extern "C" fn lin_to_int32(v: f64) -> i32 {
@@ -224,80 +294,7 @@ pub unsafe extern "C-unwind" fn lin_is_float64(s: *const LinString) -> bool {
 // Unsigned-integer parse functions.
 // -------------------------------------------------------------------------
 
-fn parse_u8(st: &str) -> u8 {
-    parse_trimmed::<u8>(st).unwrap_or(0)
-}
-
-fn parse_u16(st: &str) -> u16 {
-    parse_trimmed::<u16>(st).unwrap_or(0)
-}
-
-fn parse_u32(st: &str) -> u32 {
-    if let Some(v) = ascii_digits(st.as_bytes()) {
-        if v <= u32::MAX as u64 {
-            return v as u32;
-        }
-    }
-    parse_trimmed::<u32>(st).unwrap_or(0)
-}
-
-fn parse_u64(st: &str) -> u64 {
-    if let Some(v) = ascii_digits(st.as_bytes()) {
-        return v;
-    }
-    parse_trimmed::<u64>(st).unwrap_or(0)
-}
-
-fn parse_i64(st: &str) -> i64 {
-    if let Some(v) = ascii_digits(st.as_bytes()) {
-        return v as i64;
-    }
-    parse_trimmed::<i64>(st).unwrap_or(0)
-}
-
-fn parse_f32(st: &str) -> f32 {
-    parse_trimmed::<f32>(st).unwrap_or(0.0)
-}
-
-/// Each `lin_parse_<ty>` takes a string; its `_range` twin parses the codepoint substring
-/// `[start, end)` of a string (as `lin_string_slice` would cut it) without building it.
-macro_rules! parse_fns {
-    ($($parse:ident, $range:ident, $core:ident, $ty:ty;)*) => {$(
-        #[no_mangle]
-        pub extern "C-unwind" fn $parse(s: *const LinString) -> $ty {
-            unsafe { $core((*s).as_str()) }
-        }
-
-        #[no_mangle]
-        pub extern "C-unwind" fn $range(s: *const LinString, start: i32, end: i32) -> $ty {
-            unsafe { $core(crate::string::codepoint_slice_str(s, start, end)) }
-        }
-    )*};
-}
-
-/// Each `lin_parse_<ty>_field` parses part `index` of `split(s, delimiter)` without building it, for
-/// an index in range.
-macro_rules! parse_field_fns {
-    ($($field:ident, $core:ident, $ty:ty;)*) => {$(
-        #[no_mangle]
-        pub unsafe extern "C" fn $field(s: *const LinString, delimiter: *const LinString, index: i64) -> $ty {
-            $core(crate::string::split_field(s, delimiter, index))
-        }
-    )*};
-}
-
-parse_field_fns! {
-    lin_parse_int32_field, parse_i32, i32;
-    lin_parse_int64_field, parse_i64, i64;
-    lin_parse_uint8_field, parse_u8, u8;
-    lin_parse_uint16_field, parse_u16, u16;
-    lin_parse_uint32_field, parse_u32, u32;
-    lin_parse_uint64_field, parse_u64, u64;
-    lin_parse_float32_field, parse_f32, f32;
-    lin_parse_float64_field, parse_f64, f64;
-}
-
-/// The `tryParse` form of `parse_field_fns`.
+/// The `tryParse` form of the `_field` parsers.
 macro_rules! try_parse_field_fns {
     ($($field:ident, $core:ident;)*) => {$(
         #[no_mangle]
@@ -316,15 +313,6 @@ try_parse_field_fns! {
     lin_pair_try_parse_uint64_field, try_u64;
     lin_pair_try_parse_float32_field, try_f32;
     lin_pair_try_parse_float64_field, try_f64;
-}
-
-parse_fns! {
-    lin_parse_uint8, lin_parse_uint8_range, parse_u8, u8;
-    lin_parse_uint16, lin_parse_uint16_range, parse_u16, u16;
-    lin_parse_uint32, lin_parse_uint32_range, parse_u32, u32;
-    lin_parse_uint64, lin_parse_uint64_range, parse_u64, u64;
-    lin_parse_int64, lin_parse_int64_range, parse_i64, i64;
-    lin_parse_float32, lin_parse_float32_range, parse_f32, f32;
 }
 
 fn try_i32(st: &str) -> Nullable {
@@ -494,14 +482,14 @@ mod range_parse_tests {
         check!(|s| pair(lin_pair_try_parse_uint64(s)), |s, a, b| pair(lin_pair_try_parse_uint64_range(s, a, b)));
         check!(|s| pair(lin_pair_try_parse_int64(s)), |s, a, b| pair(lin_pair_try_parse_int64_range(s, a, b)));
         check!(|s| pair(lin_pair_try_parse_float32(s)), |s, a, b| pair(lin_pair_try_parse_float32_range(s, a, b)));
-        check!(lin_parse_int32, lin_parse_int32_range);
-        check!(lin_parse_int64, lin_parse_int64_range);
-        check!(lin_parse_uint8, lin_parse_uint8_range);
-        check!(lin_parse_uint16, lin_parse_uint16_range);
-        check!(lin_parse_uint32, lin_parse_uint32_range);
-        check!(lin_parse_uint64, lin_parse_uint64_range);
-        check!(|s| lin_parse_float32(s).to_bits(), |s, a, b| lin_parse_float32_range(s, a, b).to_bits());
-        check!(|s| lin_parse_float64(s).to_bits(), |s, a, b| lin_parse_float64_range(s, a, b).to_bits());
+        check!(|s: *mut crate::string::LinString| <i32>::try_parse_text((*s).as_str()).map(i32::to_le_bytes), |s, a, b| <i32>::try_parse_text(crate::string::codepoint_slice_str(s, a, b)).map(i32::to_le_bytes));
+        check!(|s: *mut crate::string::LinString| <i64>::try_parse_text((*s).as_str()).map(i64::to_le_bytes), |s, a, b| <i64>::try_parse_text(crate::string::codepoint_slice_str(s, a, b)).map(i64::to_le_bytes));
+        check!(|s: *mut crate::string::LinString| <u8>::try_parse_text((*s).as_str()).map(u8::to_le_bytes), |s, a, b| <u8>::try_parse_text(crate::string::codepoint_slice_str(s, a, b)).map(u8::to_le_bytes));
+        check!(|s: *mut crate::string::LinString| <u16>::try_parse_text((*s).as_str()).map(u16::to_le_bytes), |s, a, b| <u16>::try_parse_text(crate::string::codepoint_slice_str(s, a, b)).map(u16::to_le_bytes));
+        check!(|s: *mut crate::string::LinString| <u32>::try_parse_text((*s).as_str()).map(u32::to_le_bytes), |s, a, b| <u32>::try_parse_text(crate::string::codepoint_slice_str(s, a, b)).map(u32::to_le_bytes));
+        check!(|s: *mut crate::string::LinString| <u64>::try_parse_text((*s).as_str()).map(u64::to_le_bytes), |s, a, b| <u64>::try_parse_text(crate::string::codepoint_slice_str(s, a, b)).map(u64::to_le_bytes));
+        check!(|s: *mut crate::string::LinString| <f32>::try_parse_text((*s).as_str()).map(f32::to_le_bytes), |s, a, b| <f32>::try_parse_text(crate::string::codepoint_slice_str(s, a, b)).map(f32::to_le_bytes));
+        check!(|s: *mut crate::string::LinString| <f64>::try_parse_text((*s).as_str()).map(f64::to_le_bytes), |s, a, b| <f64>::try_parse_text(crate::string::codepoint_slice_str(s, a, b)).map(f64::to_le_bytes));
     }
 }
 

@@ -505,12 +505,6 @@ pub unsafe extern "C-unwind" fn lin_anyval_expect(p: *const u8, expect: u32, lit
     if ok {
         return;
     }
-    let name = if expected.is_null() {
-        "the expected type"
-    } else {
-        let s = std::slice::from_raw_parts((*expected).data.as_ptr(), (*expected).len as usize);
-        std::str::from_utf8_unchecked(s)
-    };
     let actual = if is_int_tag(tag) && !matches!(expect, ANYVAL_EXPECT_FLOAT | ANYVAL_EXPECT_BOOL | ANYVAL_EXPECT_STRING
         | ANYVAL_EXPECT_ARRAY | ANYVAL_EXPECT_OBJECT | ANYVAL_EXPECT_FUNCTION | ANYVAL_EXPECT_KINDS | ANYVAL_EXPECT_MISMATCH)
     {
@@ -522,9 +516,9 @@ pub unsafe extern "C-unwind" fn lin_anyval_expect(p: *const u8, expect: u32, lit
     } else {
         anyval_kind_name(tag).to_string()
     };
-    crate::fault::runtime_fault(&format!(
-        "Runtime error: an AnyVal value used as {name} is {actual} (check it with `match v is {name}` first)"
-    ));
+    crate::fault::runtime_fault_named(expected, |name| {
+        format!("Runtime error: an AnyVal value used as {name} is {actual} (check it with `match v is {name}` first)")
+    });
 }
 
 /// The integer of an `AnyVal` passed as an integer type: an integer that fits, or a float holding a
@@ -1945,6 +1939,38 @@ pub unsafe extern "C" fn lin_tagged_pin(p: *const u8, out: *mut u8) -> *const u8
     out
 }
 
+/// A new owned box of the value in `p`, with a number whose tag `retags` names (the tag wanted, in
+/// the four bits at `4 * tag held`) converted to it. Any other value is cloned.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_retag(p: *const u8, retags: u64) -> *mut u8 {
+    if p.is_null() {
+        return lin_tagged_clone(p);
+    }
+    let TaggedVal { tag, payload, .. } = *(p as *const TaggedVal);
+    let wanted = if tag < 16 { (retags >> (4 * tag) & 0xF) as u8 } else { 0 };
+    if wanted == 0 {
+        return lin_tagged_clone(p);
+    }
+    let float = |held: u64| match tag {
+        TAG_UINT64 => held as f64,
+        TAG_FLOAT32 => f32::from_bits(held as u32) as f64,
+        TAG_INT32 => held as i32 as f64,
+        _ => held as i64 as f64,
+    };
+    match wanted {
+        TAG_FLOAT64 => lin_box_float64(float(payload)),
+        TAG_FLOAT32 => lin_box_float32(match tag {
+            TAG_UINT64 => payload as f32,
+            TAG_INT32 => payload as i32 as f32,
+            _ => payload as i64 as f32,
+        }),
+        TAG_UINT64 => lin_box_uint64(payload),
+        // An unsigned number of up to 32 bits is boxed under the `Int64` tag.
+        TAG_INT32 => lin_box_int32(payload as i32),
+        _ => lin_box_int64(if tag == TAG_INT32 { payload as i32 as i64 } else { payload as i64 }),
+    }
+}
+
 /// Clone a boxed TaggedVal*: allocate a FRESH TaggedVal box copying the tag+payload and retain
 /// the inner heap payload (if any). Returns an independently-owned box.
 /// Null-safe. Cached scalar boxes are returned as-is (immutable statics).
@@ -2520,7 +2546,7 @@ pub unsafe extern "C-unwind" fn lin_union_set_int(tv: *const u8, idx: i64, value
             }
             let key = Key(crate::string::lin_string_from_bytes(s.as_ptr(), s.len()));
             if tag == TAG_RECORD {
-                crate::sealed::lin_record_set_field(payload as *mut u8, key.0, value.0);
+                crate::sealed::lin_record_set_field(payload as *mut u8, key.0, value.0, std::ptr::null());
             } else {
                 crate::sumnode::lin_sumnode_set_field(payload as *mut u8, key.0, value.0);
             }

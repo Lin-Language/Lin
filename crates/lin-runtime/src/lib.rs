@@ -57,8 +57,11 @@ pub(crate) fn configure_allocator() {
     // SAFETY: sets the default of an option; does not allocate.
     unsafe {
         mi_option_set_default(MI_OPTION_PAGE_RECLAIM_ON_FREE, 1);
+        out_of_memory::report();
     }
 }
+
+mod out_of_memory;
 
 /// A new block for a heap object, aligned to 8 at most. Under mimalloc a small one is taken straight
 /// from its small-block entry point, without the layers `std::alloc::alloc` goes through. Null when
@@ -145,6 +148,7 @@ pub mod pair;
 pub mod path;
 pub mod shared;
 pub mod sort_columns;
+mod stack_guard;
 pub mod process;
 pub mod sealed;
 pub mod shape;

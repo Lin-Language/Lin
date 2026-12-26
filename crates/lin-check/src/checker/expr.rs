@@ -1636,6 +1636,13 @@ impl Checker {
                                 format!("spread element must be an array, but got `{}`", spread_ty),
                             )),
                         }
+                        let te = match &spread_ty {
+                            Type::Array(item) if crate::compat::list_retags(item, &self.expand_named_aliases(expected_elem)) != 0 => {
+                                let to = Type::Array(Box::new(self.expand_named_aliases(expected_elem)));
+                                TypedExpr::Retag { from: spread_ty.clone(), to, span: te.span(), expr: Box::new(te) }
+                            }
+                            _ => te,
+                        };
                         typed_spreads.push((typed_elements.len(), te));
                     }
                 }
@@ -4406,10 +4413,12 @@ impl Checker {
         }
 
         // Arm 5 — structural subtype collapse: standard path.
-        if self.types_compatible(&then_ty, &else_ty) {
+        // A branch whose number the other has no place for under its own type stays a member, so that
+        // the value keeps it.
+        if self.types_compatible(&then_ty, &else_ty) && !crate::compat::number_needs_conversion(&then_ty, &else_ty) {
             return else_ty;
         }
-        if self.types_compatible(&else_ty, &then_ty) {
+        if self.types_compatible(&else_ty, &then_ty) && !crate::compat::number_needs_conversion(&else_ty, &then_ty) {
             return then_ty;
         }
 

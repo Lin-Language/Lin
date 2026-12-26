@@ -219,7 +219,8 @@ val parseFloat32 = (s: String): Float32
 
 Parse `s` as a Float32.
 - **`s`** — the string to parse.
-- **Returns** the parsed floating-point value.
+- **Returns** the parsed floating-point value. Runtime error if unparseable — use `tryParseFloat32`
+  for safe parsing.
 
 **Example:**
 
@@ -235,7 +236,8 @@ val parseFloat64 = (s: String): Float64
 
 Parse `s` as a Float64.
 - **`s`** — the string to parse.
-- **Returns** the parsed floating-point value.
+- **Returns** the parsed floating-point value. Runtime error if unparseable — use `tryParseFloat64`
+  for safe parsing.
 
 **Example:**
 

@@ -295,7 +295,7 @@ fn expr(e: &mut TypedExpr) {
         | TypedExpr::If { result_type, .. }
         | TypedExpr::Index { result_type, .. }
         | TypedExpr::FieldGet { result_type, .. } => set(result_type),
-        TypedExpr::Coerce { from, to, .. } => {
+        TypedExpr::Coerce { from, to, .. } | TypedExpr::Retag { from, to, .. } => {
             set(from);
             set(to);
         }

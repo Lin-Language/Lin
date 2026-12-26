@@ -7595,7 +7595,7 @@ print("done")
     let list = "Runtime error: the value stored in the list is not of the list's element type";
     let flat = "Runtime error: cannot store a String into a flat Int32 array";
     let map = "Runtime error: the value stored in the map is not of the map's element type";
-    let field = "Runtime error: the value written to the record field `a` is not of the field's type (it takes Int32, not a String)";
+    let field = "50:4: Runtime error: the value written to the record field `a` is not of the field's type (it takes Int32, not a String)";
     let record = "Runtime error: cannot push a non-record value into a sealed-ptr record array";
     let mut expected: Vec<String> = [
         ("push list", flat),
@@ -7614,7 +7614,8 @@ print("done")
     .map(|(at, message)| format!("{at}: {{\"type\": \"error\", \"message\": \"{message}\"}}"))
     .collect();
     expected.push("done".to_string());
-    assert_eq!(run(src), expected);
+    let got: Vec<String> = run(src).iter().map(|l| without_fault_path(l)).collect();
+    assert_eq!(got, expected);
 }
 
 #[test]
@@ -8518,7 +8519,8 @@ print(records)
     assert!(out[3].contains("an AnyVal value used as String is an array"), "{out:?}");
     assert_eq!(out[4], "[{\"n\": 8}]");
     if let Some(san) = run_asan_case_full(&src, None, true, true, true) {
-        assert_eq!(san, out);
+        let strip = |lines: &[String]| lines.iter().map(|l| without_fault_path(l)).collect::<Vec<_>>();
+        assert_eq!(strip(&san), strip(&out));
     }
 }
 
@@ -16635,7 +16637,7 @@ print([a, b].reduce(any, (acc, x): AnyVal => "v${x}"))
 val last = (acc: Int32 | String, x: Int32): Int32 | String => x
 print([a, b].reduce(u, last))
 "#;
-    let expected = ["1", "3", "s", "1", "3", r#"{"n": 3}"#, "v3", "3"];
+    let expected = ["1", "3", "s", "1.0", "3", r#"{"n": 3}"#, "v3", "3"];
     assert_eq!(run(src), expected);
     assert_eq!(run_no_opt(src), expected);
 }
@@ -16745,4 +16747,55 @@ range(0, {n}).for(i =>
         )
     };
     assert_no_per_call_leak(leak, "pop_record_list");
+}
+
+#[test]
+fn test_flags_written_into_their_slots_read_back_as_a_list() {
+    let src = r#"import { print } from "std/io"
+import { range, map, filter, reduce, for } from "std/iter"
+import { push, pop, length, arrayAllocateFilled } from "std/array"
+val odd = (i: Int32): Boolean => i % 2 == 1
+val xs = range(0, 7).map(i => odd(i))
+print(xs)
+print(xs.filter(x => x))
+print([odd(1), odd(2), true])
+print([...xs, odd(3), ...xs].filter(x => x).length())
+val filled = arrayAllocateFilled(3, odd(1))
+filled.push(false)
+filled[0] = false
+print(filled)
+var grown: Boolean[] = []
+range(0, 100).for(i => grown.push(odd(i)))
+print(grown.reduce(0, (acc, x) => if x then acc + 1 else acc))
+val maybe: (Int32 | Null)[] = []
+range(0, 20).for(i => maybe.push(if odd(i) then i else null))
+print(maybe.filter(x => x != null))
+val any: AnyVal = grown
+grown.push(true)
+print("${any[100]} ${any[1]} ${grown.pop()}")
+"#;
+    let expected = [
+        "[false, true, false, true, false, true, false]",
+        "[true, true, true]",
+        "[true, false, true]",
+        "7",
+        "[false, true, true, false]",
+        "50",
+        "[1, 3, 5, 7, 9, 11, 13, 15, 17, 19]",
+        "true true true",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_no_opt(src), expected);
+}
+
+/// `line` without the file a fault location names, which differs from build to build; the line and
+/// column stay.
+fn without_fault_path(line: &str) -> String {
+    match line.find(".lin:") {
+        Some(end) => {
+            let start = line[..end].rfind('"').map_or(0, |quote| quote + 1);
+            format!("{}{}", &line[..start], &line[end + ".lin:".len()..])
+        }
+        None => line.to_string(),
+    }
 }

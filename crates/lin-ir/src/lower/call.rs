@@ -974,6 +974,38 @@ pub(crate) fn lower_intrinsic_call(
         args: lowered_args,
         ret_ty: result_type.clone(),
     });
+    match name {
+        "lin_await" | "lin_parallel" if args.first().is_some_and(|a| promises_a_union(&a.ty())) => {
+            convert_awaited(dst, result_type, builder)
+        }
+        _ => dst,
+    }
+}
+
+/// Whether `ty` is a promise of a union, or a list or union holding one.
+fn promises_a_union(ty: &Type) -> bool {
+    match ty {
+        Type::Promise(value) => matches!(**value, Type::Union(_)),
+        Type::Array(item) => promises_a_union(item),
+        Type::Union(members) => members.iter().any(promises_a_union),
+        _ => false,
+    }
+}
+
+/// A promise of one number type may be awaited as a promise of a union that lacks it, so what a
+/// thread hands back is converted here, where its type is wanted.
+fn convert_awaited(value: Temp, wanted: &Type, builder: &mut FuncBuilder) -> Temp {
+    let numbers = Type::Union(vec![
+        Type::Int8, Type::Int16, Type::Int32, Type::Int64, Type::UInt8, Type::UInt16, Type::UInt32,
+        Type::UInt64, Type::Float32, Type::Float64,
+    ]);
+    let intrinsic = match wanted {
+        Type::Array(item) => Some(lin_check::compat::list_retags(&numbers, item)).filter(|r| *r != 0).map(Intrinsic::RetagList),
+        _ => Some(lin_check::compat::number_retags(&numbers, wanted)).filter(|r| *r != 0).map(Intrinsic::Retag),
+    };
+    let Some(intrinsic) = intrinsic else { return value };
+    let dst = builder.alloc_temp(wanted.clone());
+    builder.emit(Instruction::CallIntrinsic { dst, intrinsic, args: vec![value], ret_ty: wanted.clone() });
     dst
 }
 

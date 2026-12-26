@@ -192,7 +192,7 @@ selected for any stream that is not a `Stream<UInt8[]>` (those use the byte over
 **Example:**
 
 ```lin
-readStream("n.txt").lines().map(parseInt32).collect()   // (Int32 | Error)[] | Error
+readStream("n.txt").lines().map(parseInt32).collect()   // Int32[] | Error
 ```
 
 #### `readText`

@@ -295,6 +295,15 @@ pub enum TypedExpr {
         to: Type,
         span: Span,
     },
+    /// A value of one union put where another is written that lacks the type of a number it may
+    /// hold: that number is converted to the member it widens to (spec §21). No other conversion
+    /// between unions changes a number's type.
+    Retag {
+        expr: Box<TypedExpr>,
+        from: Type,
+        to: Type,
+        span: Span,
+    },
     Call {
         func: Box<TypedExpr>,
         args: Vec<TypedExpr>,
@@ -430,6 +439,18 @@ pub enum TypedExpr {
 }
 
 impl TypedExpr {
+    /// The function a converting adapter calls (`Checker::adapt_function`): `self` is the block that
+    /// binds it and makes the adapter. The spans tell such a block from one the program wrote.
+    pub fn adapted_function(&self) -> Option<&TypedExpr> {
+        let TypedExpr::Block { stmts, expr, span, .. } = self else { return None };
+        let ([TypedStmt::Val { name: Some(name), value, span: bound_at, .. }], TypedExpr::Function { span: at, .. }) =
+            (stmts.as_slice(), &**expr)
+        else {
+            return None;
+        };
+        (name == "__adapted" && bound_at == span && at == span && value.span() == *span).then_some(value)
+    }
+
     pub fn ty(&self) -> Type {
         self.ty_ref().into_owned()
     }
@@ -448,7 +469,7 @@ impl TypedExpr {
             TypedExpr::LocalSet { ty, .. } => Cow::Borrowed(ty),
             TypedExpr::BinaryOp { result_type, .. } => Cow::Borrowed(result_type),
             TypedExpr::UnaryOp { result_type, .. } => Cow::Borrowed(result_type),
-            TypedExpr::Coerce { to, .. } => Cow::Borrowed(to),
+            TypedExpr::Coerce { to, .. } | TypedExpr::Retag { to, .. } => Cow::Borrowed(to),
             TypedExpr::Call { result_type, .. } => Cow::Borrowed(result_type),
             TypedExpr::If { result_type, .. } => Cow::Borrowed(result_type),
             TypedExpr::FromJson { result_type, .. } => Cow::Borrowed(result_type),
@@ -496,7 +517,7 @@ impl TypedExpr {
             TypedExpr::LocalSet { span, .. } => *span,
             TypedExpr::BinaryOp { span, .. } => *span,
             TypedExpr::UnaryOp { span, .. } => *span,
-            TypedExpr::Coerce { span, .. } => *span,
+            TypedExpr::Coerce { span, .. } | TypedExpr::Retag { span, .. } => *span,
             TypedExpr::Call { span, .. } => *span,
             TypedExpr::If { span, .. } => *span,
             TypedExpr::FromJson { span, .. } => *span,
@@ -607,7 +628,7 @@ pub fn for_each_child_mut(expr: &mut TypedExpr, f: &mut dyn FnMut(&mut TypedExpr
     match expr {
         TypedExpr::BinaryOp { left, right, .. } => { f(left); f(right); }
         TypedExpr::UnaryOp { operand, .. } => f(operand),
-        TypedExpr::Coerce { expr, .. } => f(expr),
+        TypedExpr::Coerce { expr, .. } | TypedExpr::Retag { expr, .. } => f(expr),
         TypedExpr::LocalSet { value, .. } => f(value),
         TypedExpr::Call { func, args, .. } => { f(func); for a in args { f(a); } }
         TypedExpr::If { cond, then_br, else_br, .. } => { f(cond); f(then_br); f(else_br); }

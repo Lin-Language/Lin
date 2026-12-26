@@ -481,7 +481,7 @@ pub unsafe extern "C" fn lin_fs_open(path: *const u8) -> *mut u8 {
     };
     match std::fs::File::open(&path_str) {
         Ok(file) => StreamBox::new_boxed(Box::new(FileSource { file: Some(file) })),
-        Err(e) => crate::fs::make_error_tagged(&e.to_string()),
+        Err(e) => crate::fs::make_error_tagged(&crate::fs::path_error(&path_str, e)),
     }
 }
 
@@ -2132,7 +2132,7 @@ fn locked_soon<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
 }
 
 /// Run at exit, so that a fault or `exit` on any thread leaves every item taken so far in its file.
-extern "C" fn flush_sinks() {
+pub(crate) extern "C" fn flush_sinks() {
     let Some(sinks) = locked_soon(&BUFFERING) else { return };
     for sink in sinks.iter() {
         if let Some(mut sink) = locked_soon(sink) {

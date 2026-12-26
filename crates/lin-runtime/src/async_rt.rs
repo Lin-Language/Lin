@@ -664,6 +664,7 @@ pub unsafe extern "C-unwind" fn lin_stream_promise(s: *mut u8) -> *mut LinPromis
     }
     let stream_addr = crate::tagged::lin_tagged_clone(s) as usize;
     let handle = std::thread::spawn(move || {
+        let _guard = crate::stack_guard::guard_thread();
         let s = stream_addr as *mut u8;
         let outcome = crate::fault::with_async_boundary(|| {
             // Drive + consume the moved stream on this worker; closes the fd exactly once here.
@@ -1051,7 +1052,10 @@ pub unsafe extern "C" fn lin_thread_pool_new(n: i32) -> *mut LinThreadPool {
     let mut workers = Vec::with_capacity(count);
     for _ in 0..count {
         let q = Arc::clone(&queue);
-        workers.push(std::thread::spawn(move || pool_worker_loop(q)));
+        workers.push(std::thread::spawn(move || {
+            let _guard = crate::stack_guard::guard_thread();
+            pool_worker_loop(q)
+        }));
     }
     let ptr = lin_alloc(std::mem::size_of::<LinThreadPool>()) as *mut LinThreadPool;
     std::ptr::write(ptr, LinThreadPool { kind: HANDLE_KIND_POOL, rc: std::sync::atomic::AtomicU32::new(1), n, queue, workers });
@@ -1225,6 +1229,7 @@ pub unsafe extern "C-unwind" fn lin_worker_new(
     let close_env = if on_close_cls.is_null() { on_close_env as usize } else { close_priv.env as usize };
 
     let handle = std::thread::spawn(move || {
+        let _guard = crate::stack_guard::guard_thread();
         // The private envs are this thread's to release, once the loop is done (see `WorkerEnv`).
         struct ReleaseEnvs(WorkerEnv, WorkerEnv);
         impl Drop for ReleaseEnvs {

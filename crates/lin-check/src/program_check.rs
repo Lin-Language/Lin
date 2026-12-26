@@ -274,7 +274,7 @@ fn base_slot(e: &TypedExpr) -> Option<usize> {
 fn ty_of(e: &TypedExpr) -> Option<&Type> {
     Some(match e {
         TypedExpr::LocalGet { ty, .. } => ty,
-        TypedExpr::Coerce { to, .. } => to,
+        TypedExpr::Coerce { to, .. } | TypedExpr::Retag { to, .. } => to,
         TypedExpr::Call { result_type, .. } => result_type,
         TypedExpr::Index { result_type, .. } | TypedExpr::FieldGet { result_type, .. } => result_type,
         TypedExpr::If { result_type, .. } | TypedExpr::Match { result_type, .. } => result_type,
@@ -725,7 +725,7 @@ impl<'p, 'a> Analysis<'p, 'a> {
                 self.walk(m, operand);
                 Lvl::None
             }
-            TypedExpr::Coerce { expr, .. } => self.walk(m, expr),
+            TypedExpr::Coerce { expr, .. } | TypedExpr::Retag { expr, .. } => self.walk(m, expr),
             TypedExpr::Call { func, args, result_type, .. } => self.walk_call(m, func, args, result_type),
             TypedExpr::If { cond, then_br, else_br, .. } => {
                 self.walk(m, cond);

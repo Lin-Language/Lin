@@ -1121,8 +1121,10 @@ accumulator with a capture-less literal reducer, the accumulator is carried unbo
 [1, 2, 3, 4].reduce(0, (acc, x) => acc + x)   // 10
 val n = readStream("nums.txt")
   .lines()
-  .reduce(0, (acc, line) => acc + line.parseInt32())   // Int32 | Error
+  .reduce(0, (acc, line) => acc + line.parseInt32())   // Int32 | Error: Error is a read fault
 ```
+
+A line that is not an `Int32` is a runtime error, as anywhere else.
 
 ---
 
@@ -2110,7 +2112,7 @@ isInt32("")        // false
 val parseFloat64: (s: String) -> Float64
 ```
 
-Parses `s` as a base-10 floating-point number.
+Parses `s` as a base-10 floating-point number. If `s` cannot be parsed, the result is a runtime error; a magnitude too large for `Float64` gives infinity. Use `isFloat64` to guard untrusted input, or `tryParseFloat64` for a safe alternative.
 
 ```txt
 parseFloat64("3.14")   // 3.14
@@ -4636,8 +4638,10 @@ Either form returns an `Error` instead if a read/transform faults, including a f
 val maybeNums = readStream("input.txt").lines().map(parseInt32).collect()
 match maybeNums
   is Error => print("Could not read input.txt")
-  else     => print(maybeNums)   // (Int32 | Error)[] - one entry per line
+  else     => print(maybeNums)   // Int32[] - one entry per line
 ```
+
+A line that is not an `Int32` is a runtime error. Map with `tryParseInt32` to get `Null` for such a line instead.
 
 ---
 
