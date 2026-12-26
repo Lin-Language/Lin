@@ -273,6 +273,10 @@ pub struct Checker {
     /// The functions, by the start of their span, whose declared record return type is the type of
     /// the hidden record parameter at this index (the body returns only that parameter).
     bound_returns: std::collections::HashMap<u32, crate::compat::BoundReturn>,
+    /// The next call is a whole statement, so nothing reads its result.
+    statement_call: bool,
+    /// Calls that end a callback body and whose values are discarded.
+    discarded_results: Vec<(Span, Type)>,
     /// Functions (by the start of their span) whose name is read before their definition is checked,
     /// by an earlier statement or by their own body. Such a reader holds the forward-declared
     /// signature, so the definition returns exactly the declared type.
@@ -651,6 +655,8 @@ impl Checker {
             local_mix: Vec::new(),
             alias_written: false,
             bound_returns: std::collections::HashMap::new(),
+            statement_call: false,
+            discarded_results: Vec::new(),
             read_early: std::collections::HashSet::new(),
             module_tag: String::new(),
             generic_tv_base: 0,

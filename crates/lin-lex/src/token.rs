@@ -116,6 +116,34 @@ pub enum TokenKind {
     Eof,
 }
 
+impl TokenKind {
+    /// The reserved word this token is, if it is one.
+    pub fn keyword(&self) -> Option<&'static str> {
+        use TokenKind::*;
+        Some(match self {
+            True => "true",
+            False => "false",
+            Null => "null",
+            Val => "val",
+            Var => "var",
+            Type => "type",
+            Export => "export",
+            If => "if",
+            Then => "then",
+            Else => "else",
+            Match => "match",
+            Is => "is",
+            Has => "has",
+            When => "when",
+            Import => "import",
+            As => "as",
+            Foreign => "foreign",
+            Return => "return",
+            _ => return None,
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum InterpPart {
     Literal(String),

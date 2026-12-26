@@ -7344,3 +7344,37 @@ print(1)
         assert!(!output.contains("type argument"), "{output}");
     }
 }
+
+#[test]
+fn test_a_keyword_where_a_name_is_wanted_is_named_as_one() {
+    for (src, word) in [
+        ("val when = 1\n", "when"),
+        ("var is = 2\n", "is"),
+        ("export val as = 1\n", "as"),
+        ("val null = 1\n", "null"),
+        ("val f = (when: Int32) => 1\n", "when"),
+        ("val f = (a: Int32, has: Int32) => a\n", "has"),
+        ("val f = [1].map(when => 1)\n", "when"),
+        ("val match = (x: Int32) => x\n", "match"),
+        ("val { when } = { \"when\": 1 }\n", "when"),
+        ("val { \"a\": then } = { \"a\": 1 }\n", "then"),
+        ("val [type, b] = [1, 2]\n", "type"),
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(!ok && output.contains(&format!("`{word}` is a keyword and cannot be used as a name")), "{src}{output}");
+    }
+}
+
+#[test]
+fn test_to_int64_of_another_number_type_says_what_to_do_instead() {
+    let (ok, output) = check_source(
+        r#"import { toInt64 } from "std/number"
+val a: Int32 = 1
+val x = toInt64(a)
+val f: Float64 = 2.5
+val y = toInt64(f)
+"#,
+    );
+    assert!(!ok && output.contains("No call is needed here") && output.contains("`toInt32` from `std/number`"), "{output}");
+    assert!(!output.contains("expected UInt64"), "{output}");
+}

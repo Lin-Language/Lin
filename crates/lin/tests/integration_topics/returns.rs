@@ -2299,3 +2299,57 @@ print("${useMk(1)} ${viaVal(2)} ${mk(9)}")
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn test_return_warns_when_a_callback_ends_in_a_call_whose_value_is_used() {
+    let (_, out) = check_source(
+        r#"import { print } from "std/io"
+import { map } from "std/iter"
+val double = (x: Int32): Int32 => x * 2
+val xs = [1, 2, 3]
+val ys = xs.map(x =>
+  val y = x + 1
+  double(y))
+print("${ys}")
+print(xs.map(x =>
+  val y = x + 1
+  y.double()))
+"#,
+    );
+    assert_eq!(out.matches("add `return` in front of it").count(), 2, "{out}");
+}
+
+#[test]
+fn test_return_keeps_quiet_about_a_callback_that_ends_in_a_call_made_for_its_effect() {
+    let (ok, out) = check_source(
+        r#"import { print } from "std/io"
+import { map, for } from "std/iter"
+import { push } from "std/array"
+var log: Int32[] = []
+val note = (x: Int32): Int32 =>
+  log.push(x)
+  return x
+val xs = [1, 2, 3]
+xs.for(x =>
+  val y = x + 1
+  note(y))
+xs.map(x =>
+  val y = x + 1
+  note(y))
+val pushed = xs.map(x =>
+  val y = x + 1
+  log.push(y))
+val f = () =>
+  val y = 1
+  xs.map(x =>
+    val z = x + y
+    note(z))
+  return xs.for(x =>
+    val z = x + 1
+    note(z))
+f()
+print("${pushed}")
+"#,
+    );
+    assert!(ok && !out.contains("is discarded"), "{out}");
+}

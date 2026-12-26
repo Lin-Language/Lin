@@ -832,6 +832,7 @@ impl Checker {
                 Ok(TypedStmt::Expr(TypedExpr::NullLit(*span)))
             }
             Stmt::Expr(expr) => {
+                self.statement_call = matches!(expr, Expr::Call { .. } | Expr::DotCall { .. });
                 let typed = self.infer_expr(expr)?;
                 // Must-use WARNING for a dropped Stream (streams brief §7): a `Stream` is an
                 // affine resource — building a pipeline that is discarded as a bare statement (no

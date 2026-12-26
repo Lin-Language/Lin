@@ -474,6 +474,9 @@ impl Parser {
             }
             _ => {
                 let span = self.current_span();
+                if let Some(word) = self.keyword_as_name() {
+                    return Pattern::Ident(word, span);
+                }
                 self.advance();
                 Pattern::Wildcard(span)
             }

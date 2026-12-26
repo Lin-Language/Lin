@@ -251,7 +251,17 @@ impl Parser {
         matches!(
             self.peek_kind(),
             TokenKind::Ident(_) | TokenKind::LBrace | TokenKind::LBracket
-        )
+        ) || self.peek_kind().keyword().is_some() && (self.check_ahead(TokenKind::Colon, 1) || self.check_ahead(TokenKind::Eq, 1))
+    }
+
+    /// Where a name is wanted and a reserved word stands: report it and take the word as the name, so
+    /// the rest of the declaration parses.
+    pub(crate) fn keyword_as_name(&mut self) -> Option<String> {
+        let word = self.peek_kind().keyword()?;
+        let span = self.current_span();
+        self.diagnostics.push(Diagnostic::error(span, format!("`{word}` is a keyword and cannot be used as a name")));
+        self.advance();
+        Some(word.to_string())
     }
 
     /// Emit the clear, shared "missing name" diagnostic for a `val`/`var` declaration
@@ -294,6 +304,8 @@ impl Parser {
         if let TokenKind::Ident(name) = self.peek_kind() {
             self.advance();
             name
+        } else if let Some(word) = self.keyword_as_name() {
+            word
         } else {
             let span = self.current_span();
             let got = self.peek_kind();

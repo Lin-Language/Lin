@@ -117,7 +117,7 @@ impl Parser {
 
     pub(crate) fn is_bare_lambda(&self) -> bool {
         match self.peek_kind() {
-            TokenKind::Ident(_) => {
+            kind if matches!(kind, TokenKind::Ident(_)) || kind.keyword().is_some() => {
                 // Check if next non-newline token after the ident is =>
                 let mut i = self.pos + 1;
                 while i < self.tokens.len() && matches!(self.tokens[i].kind, TokenKind::Newline) {
