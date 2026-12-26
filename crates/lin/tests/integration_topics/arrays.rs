@@ -15982,3 +15982,154 @@ print([900i64, 400000i64, 1000000000i64].every(spread =>
         assert_eq!(out, expected);
     }
 }
+
+#[test]
+fn test_list_and_map_reads_agree_with_a_model() {
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut below = move |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    let mut src = String::from(
+        r#"import { print } from "std/io"
+import { range, for, reduce } from "std/iter"
+import { push, at, compact, length } from "std/array"
+import { keys, values } from "std/object"
+import { stringifyRecords } from "std/csv"
+import { dateTime } from "std/datetime"
+
+type R = { "a": Int32 }
+
+val showAt = (xs: String[], rs: R[], opts: (String | Null)[], i: Int32) =>
+  val s = xs.at(i)
+  val d = xs.at(i, "none")
+  val r = rs.at(i)
+  val o = opts.at(i)
+  print("${s} ${d} ${if r == null then -1 else r["a"]} ${o}")
+"#,
+    );
+    let mut expected: Vec<String> = Vec::new();
+    for case in 0..40 {
+        let n = below(6) as usize;
+        let xs: Vec<String> = (0..n).map(|_| format!("s{}", below(100))).collect();
+        let holes: Vec<bool> = (0..n).map(|_| below(3) == 0).collect();
+        let quoted: Vec<String> = xs.iter().map(|x| format!("\"{x}\"")).collect();
+        let opts: Vec<String> =
+            quoted.iter().zip(&holes).map(|(x, &h)| if h { "null".into() } else { x.clone() }).collect();
+        let records: Vec<String> = (0..n).map(|k| format!("{{ \"a\": {k} }}")).collect();
+        src.push_str(&format!(
+            "\nval case{case} = () =>\n  val xs: String[] = [{}]\n  val opts: (String | Null)[] = [{}]\n  val rs: R[] = [{}]\n",
+            quoted.join(", "),
+            opts.join(", "),
+            records.join(", ")
+        ));
+        for _ in 0..4 {
+            let i = below(2 * n as u64 + 3) as i64 - (n as i64 + 1);
+            src.push_str(&format!("  showAt(xs, rs, opts, {i})\n"));
+            let pos = if i < 0 { i + n as i64 } else { i };
+            let inside = pos >= 0 && pos < n as i64;
+            let at = pos as usize;
+            expected.push(format!(
+                "{} {} {} {}",
+                if inside { &xs[at] } else { "null" },
+                if inside { &xs[at] } else { "none" },
+                if inside { pos } else { -1 },
+                if inside && !holes[at] { &xs[at] } else { "null" },
+            ));
+        }
+        let kept: Vec<&str> = xs.iter().zip(&holes).filter(|(_, &h)| !h).map(|(x, _)| x.as_str()).collect();
+        src.push_str(
+            "  val kept = opts.compact()\n  print(\"${kept.length()} ${kept.reduce(\"\", (a, x) => \"${a}${x}\")}\")\n  var all = \"\"\n  xs.for(x => all = \"${all}${x}\")\n  print(\"[${all}]\")\n",
+        );
+        expected.push(format!("{} {}", kept.len(), kept.concat()).trim_end().to_string());
+        expected.push(format!("[{}]", xs.concat()));
+
+        // A map walked by its keys and values while the body overwrites and adds entries.
+        let mut ks: Vec<i64> = Vec::new();
+        for _ in 0..below(6) {
+            let k = below(20) as i64;
+            if !ks.contains(&k) {
+                ks.push(k);
+            }
+        }
+        src.push_str("  val m: { Int32: Int32 } = {}\n  val f: { String: Float64 } = {}\n");
+        for &k in &ks {
+            src.push_str(&format!("  m[{k}] = {}\n  f[\"k{k}\"] = {k}.5\n", k * 3));
+        }
+        src.push_str(
+            "  var sum = 0\n  keys(m).for(k => sum = sum + k)\n  values(m).for(v => sum = sum + v)\n  var total = 0.0\n  values(f).for(v => total = total + v)\n  var names = \"\"\n  keys(f).for(k => names = \"${names}${k}\")\n  val listed = keys(m)\n  var again = 0\n  listed.for(k => again = again * 31 + k)\n  print(\"${sum} ${total} ${names} ${again}\")\n  var seen = 0\n  keys(m).for(k =>\n    seen = seen * 31 + k\n    m[k] = 0\n    m[k + 100] = k\n  )\n  print(\"${seen} ${keys(m).length()}\")\n",
+        );
+        let sum: i64 = ks.iter().map(|k| k * 4).sum();
+        let total: f64 = ks.iter().map(|&k| k as f64 + 0.5).sum();
+        let names: String = ks.iter().map(|k| format!("k{k}")).collect();
+        let fold = ks.iter().fold(0i64, |a, &k| (a * 31 + k) as i32 as i64);
+        let total = if ks.is_empty() { "0.0".to_string() } else { format!("{total:?}") };
+        expected.push(format!("{sum} {total} {names} {fold}"));
+        expected.push(format!("{fold} {}", ks.len() * 2));
+
+        // CSV records with missing columns and fields that need quoting.
+        let fields = ["plain", "a,b", "say \"hi\"", "two\nlines", ""];
+        let rows: Vec<Vec<Option<&str>>> = (0..1 + below(3))
+            .map(|_| (0..3).map(|_| (below(4) != 0).then(|| fields[below(5) as usize])).collect())
+            .collect();
+        let literal = |s: &str| s.replace('"', "\\\"").replace('\n', "\\n");
+        src.push_str("  val records: { String: String }[] = []\n");
+        for (r, row) in rows.iter().enumerate() {
+            src.push_str(&format!("  val row{r}: {{ String: String }} = {{}}\n"));
+            for (c, field) in row.iter().enumerate() {
+                if let Some(field) = field {
+                    src.push_str(&format!("  row{r}[\"c{c}\"] = \"{}\"\n", literal(field)));
+                }
+            }
+            src.push_str(&format!("  push(records, row{r})\n"));
+        }
+        src.push_str("  print(stringifyRecords(records, { \"columns\": [\"c2\", \"c0\", \"c1\"] }))\n");
+        let quote = |s: &str| {
+            if s.contains([',', '"', '\n', '\r']) {
+                format!("\"{}\"", s.replace('"', "\"\""))
+            } else {
+                s.to_string()
+            }
+        };
+        let mut csv = vec!["c2,c0,c1".to_string()];
+        for row in &rows {
+            csv.push([2, 0, 1].map(|c| quote(row[c].unwrap_or(""))).join(","));
+        }
+        expected.extend(csv.join("\n").lines().map(str::to_string).filter(|l| !l.is_empty()));
+
+        let (y, mo, d, h, ms) =
+            (below(5) as i64 * 400 - 800, below(15) as i64 - 1, below(34) as i64 - 1, below(27) as i64 - 1, below(1100) as i64 - 50);
+        src.push_str(&format!(
+            "  val t = dateTime({y}i64, {mo}i64, {d}i64, {h}i64, 30i64, 0i64, {ms}i64)\n  print(match t\n    is Error => t[\"message\"]\n    else => \"${{t[\"year\"]}} ${{t[\"day\"]}} ${{t[\"millis\"]}}\")\n"
+        ));
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let days = match mo {
+            2 => 28 + leap as i64,
+            4 | 6 | 9 | 11 => 30,
+            _ => 31,
+        };
+        expected.push(if !(1..=12).contains(&mo) {
+            format!("month out of range (1-12): {mo}")
+        } else if d < 1 || d > days {
+            format!("day out of range for {y}-{mo}: {d}")
+        } else if !(0..=23).contains(&h) {
+            format!("hour out of range (0-23): {h}")
+        } else if !(0..=999).contains(&ms) {
+            format!("millis out of range (0-999): {ms}")
+        } else {
+            format!("{y} {d} {ms}")
+        });
+    }
+    for case in 0..40 {
+        src.push_str(&format!("case{case}()\n"));
+    }
+    let lines = |out: Vec<String>| out.iter().map(|l| l.trim_end().to_string()).collect::<Vec<_>>();
+    let expected = lines(expected);
+    assert_eq!(lines(run(&src)), expected);
+    let mut unoptimised = lin_cmd();
+    unoptimised.env("LIN_NO_OPT", "1");
+    let out = Command::new(compiled_ok(unoptimised, &src)).output().expect("run the unoptimised build");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let out = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(lines(out.lines().filter(|l| !l.is_empty()).map(str::to_string).collect()), expected);
+}
