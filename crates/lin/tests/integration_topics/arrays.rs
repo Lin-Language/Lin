@@ -16609,3 +16609,57 @@ bound(2)
         assert!(!body.contains("lin_flat_array_alloc"), "{body}");
     }
 }
+
+// A list spread into a literal of another number type (`val ys = [...ints, 2.5]`) copied the source
+// buffer at its own element width, giving wrong values and reads past its end.
+#[test]
+fn test_spread_of_another_number_type_converts_each_element() {
+    const TYPES: [(&str, &str, &str); 10] = [
+        ("Int8", "-5", "127"),
+        ("Int16", "-300", "30000"),
+        ("Int32", "-70000", "3"),
+        ("Int64", "-5000000000", "4"),
+        ("UInt8", "200", "1"),
+        ("UInt16", "60000", "2"),
+        ("UInt32", "4000000000", "6"),
+        ("UInt64", "18446744073709551615", "9"),
+        ("Float32", "0.1", "2.5"),
+        ("Float64", "0.3", "-1.5"),
+    ];
+    let mut src = String::from("import { print } from \"std/io\"\nimport { toJson } from \"std/json\"\n");
+    for (i, (a, x, y)) in TYPES.iter().enumerate() {
+        for (j, (b, u, v)) in TYPES.iter().enumerate() {
+            src += &format!(
+                "val f{i}_{j} = (): Null =>\n  val a0: {a} = {x}\n  val a1: {a} = {y}\n  val xs: {a}[] = [a0, a1]\n  val none: {a}[] = []\n  val b0: {b} = {u}\n  val b1: {b} = {v}\n  val ws: {b}[] = [b0, b1]\n"
+            );
+            let shapes = [
+                ("[...xs, b0]", "[a0, a1, b0]"),
+                ("[b0, ...xs]", "[b0, a0, a1]"),
+                ("[b0, ...xs, b1]", "[b0, a0, a1, b1]"),
+                ("[...xs, ...ws]", "[a0, a1, b0, b1]"),
+                ("[...ws, ...none, ...xs, b0]", "[b0, b1, a0, a1, b0]"),
+            ];
+            for (k, (spread, written)) in shapes.iter().enumerate() {
+                src += &format!(
+                    "  val s{k} = {spread}\n  val w{k} = {written}\n  if toJson(s{k}) != toJson(w{k}) then\n    print(\"{a} {b} {k}: ${{s{k}}} != ${{w{k}}}\")\n"
+                );
+            }
+            src += &format!("  return null\nf{i}_{j}()\n");
+        }
+    }
+    src += r#"import { range, map, reduce } from "std/iter"
+val ints: Int32[] = range(0, 5000).map(i => i - 2500)
+val long = [0.5, ...ints, ...ints]
+print(long.reduce(0.0, (acc, x) => acc + x))
+print("${long[0]} ${long[1]} ${long[5001]} ${long[10000]}")
+val bytes: UInt8[] = [200, 1]
+val big: UInt64[] = [18446744073709551615]
+val target: Float64[] | String = [...bytes, ...big, 2.5]
+print(target)
+"#;
+    let expected = ["-4999.5", "0.5 -2500.0 -2500.0 2499.0", "[200.0, 1.0, 18446744073709552000, 2.5]"];
+    assert_eq!(run(&src), expected);
+    if let Some(sanitized) = run_asan_case(&src, true, true) {
+        assert_eq!(sanitized, expected);
+    }
+}

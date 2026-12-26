@@ -2918,28 +2918,50 @@ pub unsafe extern "C-unwind" fn lin_array_slice_tagged(arr: *const LinArray, sta
 }
 
 /// Read element `i` of any numeric-bearing array (flat scalar or tagged) as `(int, float, is_float)`.
-unsafe fn array_elem_num(arr: *const LinArray, i: usize) -> (i64, f64, bool) {
+unsafe fn array_elem_num(arr: *const LinArray, i: usize) -> (i128, f64, bool) {
     use crate::tagged::*;
     let d = (*arr).data as *const u8;
     match (*arr).elem_tag {
-        TAG_INT8 => (*(d as *const i8).add(i) as i64, 0.0, false),
-        TAG_UINT8 => (*d.add(i) as i64, 0.0, false),
-        TAG_INT16 => (*(d as *const i16).add(i) as i64, 0.0, false),
-        TAG_UINT16 => (*(d as *const u16).add(i) as i64, 0.0, false),
-        TAG_INT32 => (*(d as *const i32).add(i) as i64, 0.0, false),
-        TAG_UINT32 => (*(d as *const u32).add(i) as i64, 0.0, false),
-        TAG_INT64 => (*(d as *const i64).add(i), 0.0, false),
-        TAG_UINT64 => (*(d as *const u64).add(i) as i64, 0.0, false),
+        TAG_INT8 => (*(d as *const i8).add(i) as i128, 0.0, false),
+        TAG_UINT8 => (*d.add(i) as i128, 0.0, false),
+        TAG_INT16 => (*(d as *const i16).add(i) as i128, 0.0, false),
+        TAG_UINT16 => (*(d as *const u16).add(i) as i128, 0.0, false),
+        TAG_INT32 => (*(d as *const i32).add(i) as i128, 0.0, false),
+        TAG_UINT32 => (*(d as *const u32).add(i) as i128, 0.0, false),
+        TAG_INT64 => (*(d as *const i64).add(i) as i128, 0.0, false),
+        TAG_UINT64 => (*(d as *const u64).add(i) as i128, 0.0, false),
         TAG_FLOAT32 => (0, *(d as *const f32).add(i) as f64, true),
         TAG_FLOAT64 => (0, *(d as *const f64).add(i), true),
         _ => {
             let tv = (*arr).data.add(i) as *const TaggedVal;
             match (*tv).tag {
-                TAG_INT32 => ((*tv).payload as i32 as i64, 0.0, false),
+                TAG_INT32 => ((*tv).payload as i32 as i128, 0.0, false),
                 TAG_FLOAT32 => (0, f32::from_bits((*tv).payload as u32) as f64, true),
                 TAG_FLOAT64 => (0, f64::from_bits((*tv).payload), true),
-                _ => ((*tv).payload as i64, 0.0, false),
+                TAG_UINT64 => ((*tv).payload as i128, 0.0, false),
+                _ => ((*tv).payload as i64 as i128, 0.0, false),
             }
+        }
+    }
+}
+
+/// Appends `src` to the flat number array `dst` whose element type differs, converting each element.
+#[cold]
+unsafe fn append_converted(dst: *mut LinArray, src: *const LinArray) {
+    use crate::tagged::*;
+    for k in 0..(*src).len as usize {
+        let (int, float, is_float) = array_elem_num(src, k);
+        match (*dst).elem_tag {
+            TAG_INT8 => lin_flat_array_push_i8(dst, if is_float { float as i8 } else { int as i8 }),
+            TAG_UINT8 => lin_flat_array_push_u8(dst, if is_float { float as u8 } else { int as u8 }),
+            TAG_INT16 => lin_flat_array_push_i16(dst, if is_float { float as i16 } else { int as i16 }),
+            TAG_UINT16 => lin_flat_array_push_u16(dst, if is_float { float as u16 } else { int as u16 }),
+            TAG_INT32 => lin_flat_array_push_i32(dst, if is_float { float as i32 } else { int as i32 }),
+            TAG_UINT32 => lin_flat_array_push_u32(dst, if is_float { float as u32 } else { int as u32 }),
+            TAG_INT64 => lin_flat_array_push_i64(dst, if is_float { float as i64 } else { int as i64 }),
+            TAG_UINT64 => lin_flat_array_push_u64(dst, if is_float { float as u64 } else { int as u64 }),
+            TAG_FLOAT32 => lin_flat_array_push_f32(dst, if is_float { float as f32 } else { int as f32 }),
+            _ => lin_flat_array_push_f64(dst, if is_float { float } else { int as f64 }),
         }
     }
 }
@@ -2997,7 +3019,7 @@ pub unsafe extern "C-unwind" fn lin_array_slice_as(arr: *const LinArray, start: 
             TAG_UINT16 => *(d as *mut u16).add(k) = if is_f { fv as u16 } else { iv as u16 },
             TAG_INT32 => *(d as *mut i32).add(k) = if is_f { fv as i32 } else { iv as i32 },
             TAG_UINT32 => *(d as *mut u32).add(k) = if is_f { fv as u32 } else { iv as u32 },
-            TAG_INT64 => *(d as *mut i64).add(k) = if is_f { fv as i64 } else { iv },
+            TAG_INT64 => *(d as *mut i64).add(k) = if is_f { fv as i64 } else { iv as i64 },
             TAG_UINT64 => *(d as *mut u64).add(k) = if is_f { fv as u64 } else { iv as u64 },
             TAG_FLOAT32 => *(d as *mut f32).add(k) = if is_f { fv as f32 } else { iv as f32 },
             _ => *(d as *mut f64).add(k) = if is_f { fv } else { iv as f64 },
@@ -3345,6 +3367,9 @@ pub unsafe extern "C-unwind" fn lin_array_prepend_dyn(arr: *const u8, item: *con
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_flat_array_concat_into_i32(dst: *mut LinArray, src: *const LinArray) {
     if src.is_null() { return; }
+    if (*src).elem_tag != crate::tagged::TAG_INT32 {
+        return append_converted(dst, src);
+    }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const i32;
     let len = (*dst).len as usize;
@@ -3362,6 +3387,9 @@ pub unsafe extern "C-unwind" fn lin_flat_array_concat_into_i32(dst: *mut LinArra
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_flat_array_concat_into_i64(dst: *mut LinArray, src: *const LinArray) {
     if src.is_null() { return; }
+    if (*src).elem_tag != crate::tagged::TAG_INT64 {
+        return append_converted(dst, src);
+    }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const i64;
     let len = (*dst).len as usize;
@@ -3379,6 +3407,9 @@ pub unsafe extern "C-unwind" fn lin_flat_array_concat_into_i64(dst: *mut LinArra
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_flat_array_concat_into_f32(dst: *mut LinArray, src: *const LinArray) {
     if src.is_null() { return; }
+    if (*src).elem_tag != crate::tagged::TAG_FLOAT32 {
+        return append_converted(dst, src);
+    }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const f32;
     let len = (*dst).len as usize;
@@ -3396,6 +3427,9 @@ pub unsafe extern "C-unwind" fn lin_flat_array_concat_into_f32(dst: *mut LinArra
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_flat_array_concat_into_f64(dst: *mut LinArray, src: *const LinArray) {
     if src.is_null() { return; }
+    if (*src).elem_tag != crate::tagged::TAG_FLOAT64 {
+        return append_converted(dst, src);
+    }
     let src_len = (*src).len as usize;
     let src_data = (*src).data as *const f64;
     let len = (*dst).len as usize;
@@ -4078,8 +4112,11 @@ macro_rules! flat_small_int {
         }
 
         #[no_mangle]
-        pub unsafe extern "C" fn $concat(dst: *mut LinArray, src: *const LinArray) {
+        pub unsafe extern "C-unwind" fn $concat(dst: *mut LinArray, src: *const LinArray) {
             if src.is_null() { return; }
+            if (*src).elem_tag != $tag {
+                return append_converted(dst, src);
+            }
             let src_len = (*src).len as usize;
             let src_data = (*src).data as *const $t;
             let len = (*dst).len as usize;
