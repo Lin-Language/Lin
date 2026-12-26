@@ -171,9 +171,7 @@ impl Checker {
         };
         let mut wanted = Vec::new();
         for case in &cases {
-            let mut fitting = members
-                .iter()
-                .filter(|m| self.types_compatible(case, m) || self.differs_only_in_literals(case, m, &mut 1000));
+            let mut fitting = members.iter().filter(|m| self.differs_only_in_literals(case, m, &mut 1000));
             let only = fitting.next()?;
             if fitting.next().is_some() {
                 return None;
@@ -212,6 +210,7 @@ impl Checker {
             (Type::Object { fields: h, .. }, Type::Object { fields: w, .. }) => {
                 // A field left out may be an omitted `Null`, and an extra one is dropped, as under an annotation.
                 h.iter().all(|(k, h)| w.get(k).map_or(true, |w| deeper(h, w)))
+                    && w.iter().all(|(k, w)| h.contains_key(k) || self.types_compatible(&Type::Null, w))
             }
             (h, w) => h == w,
         }
