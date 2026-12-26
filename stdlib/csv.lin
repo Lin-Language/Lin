@@ -355,7 +355,7 @@ val unionKeys = (records: { String: String }[]): String[] =>
 val recordRow = (rec: { String: String }, header: String[]): String[] =>
   header.map(k =>
     val v = rec[k]
-    return if v == null then "" else "${v}"
+    return if v == null then "" else v
   )
 
 // Serialize keyed records to a CSV document with a header row. A record missing a column emits an
