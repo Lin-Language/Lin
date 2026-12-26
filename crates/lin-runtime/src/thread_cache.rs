@@ -12,7 +12,10 @@ type Task = Box<dyn FnOnce() -> Result<*mut u8, String> + Send>;
 /// threads depends on timing and each holds allocations.
 #[cfg(feature = "leak-count")]
 pub(crate) fn run(promise: Arc<SharedPromise>, task: Task) -> Option<std::thread::JoinHandle<()>> {
-    Some(std::thread::spawn(move || publish(&promise, task())))
+    Some(std::thread::spawn(move || {
+        let _guard = crate::stack_guard::guard_thread();
+        publish(&promise, task())
+    }))
 }
 
 #[cfg(not(feature = "leak-count"))]
@@ -58,6 +61,7 @@ mod cache {
     }
 
     fn worker(mut job: Job) {
+        let _guard = crate::stack_guard::guard_thread();
         let slot = Arc::new(Slot::default());
         loop {
             let Job { promise, task, signals } = job;
