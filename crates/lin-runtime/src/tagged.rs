@@ -1286,14 +1286,27 @@ pub unsafe extern "C" fn lin_sort_natural_ints(arr: *mut crate::array::LinArray,
 }
 
 /// [`lin_sort_natural_strings`] for a flat list of floats, keeping equal elements (`-0.0` and `0.0`)
-/// in their order. Returns 0 and leaves the list alone where it holds a NaN, which the comparator
-/// calls neither before nor after anything: only the merge gives that order.
+/// in their order. Returns 0, leaving the list alone, where the comparator's merge is to run: a NaN,
+/// which the comparator calls neither before nor after anything, so that only the merge gives its
+/// order; or a few elements out of place, which the merge passes over faster.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sort_natural_floats(arr: *mut crate::array::LinArray, descending: i32) -> i32 {
     unsafe fn sort<T: Copy + PartialOrd>(arr: *mut crate::array::LinArray, descending: i32) -> i32 {
         let items = std::slice::from_raw_parts_mut((*arr).data as *mut T, (*arr).len as usize);
         // A NaN is the only value without an order against itself.
         if items.iter().any(|v| v.partial_cmp(v).is_none()) {
+            return 0;
+        }
+        // Summed without a branch on the values, which would be mispredicted on unordered input.
+        let out_of_place: usize = if descending != 0 {
+            items.windows(2).map(|w| usize::from(w[0] < w[1])).sum()
+        } else {
+            items.windows(2).map(|w| usize::from(w[0] > w[1])).sum()
+        };
+        if out_of_place == 0 {
+            return 1;
+        }
+        if out_of_place <= items.len() / 16 {
             return 0;
         }
         let cmp = |a: &T, b: &T| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
