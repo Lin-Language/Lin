@@ -1957,24 +1957,45 @@ unsafe fn prefetch_home(map: *const LinMap, key: u64, key_kind: u32) {
 }
 
 /// Fetch the targets of the pointers bit `n` of `mask` names, `8n` bytes into a record some elements
-/// after `i` of the `len` in `data`.
+/// after `i` of the `len` in `data`. Only where the same targets of the record at `i` and the one after
+/// it lie apart: blocks in list order are the processor's own prefetching's to fetch, and even reading
+/// a later record to find them disturbs it.
 ///
 /// # Safety
-/// `data` holds `len` record pointers, each null or a live record the named words lie inside.
+/// `data` holds `len` record pointers, those from `i` on each null or a live record the named words lie
+/// inside.
 #[no_mangle]
 pub unsafe extern "C" fn lin_prefetch_fields(data: *const *const u8, i: u64, len: u64, mut mask: u64) {
     const DISTANCE: u64 = 12;
+    const NEAR: usize = 4096;
     let j = i.wrapping_add(DISTANCE);
-    if j >= len {
+    if i >= len || j >= len {
+        return;
+    }
+    let here = *data.add(i as usize);
+    let next = *data.add(i as usize + 1);
+    if here.is_null() || next.is_null() {
+        return;
+    }
+    let mut apart = 0u64;
+    while mask != 0 {
+        let at = mask.trailing_zeros() as usize * 8;
+        let word = mask & mask.wrapping_neg();
+        mask &= mask - 1;
+        if (*(here.add(at) as *const usize)).abs_diff(*(next.add(at) as *const usize)) > NEAR {
+            apart |= word;
+        }
+    }
+    if apart == 0 {
         return;
     }
     let record = *data.add(j as usize);
     if record.is_null() {
         return;
     }
-    while mask != 0 {
-        let at = mask.trailing_zeros() as usize * 8;
-        mask &= mask - 1;
+    while apart != 0 {
+        let at = apart.trailing_zeros() as usize * 8;
+        apart &= apart - 1;
         prefetch_read(*(record.add(at) as *const *const u8));
     }
 }
