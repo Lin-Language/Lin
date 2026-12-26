@@ -1407,6 +1407,11 @@ impl Checker {
         let prev_fn_ctx = std::mem::replace(&mut self.function_typed_context, body_in_fn_ctx);
         let outer_guess = self.guessed_expectation;
         self.guessed_expectation &= declared_ret.is_none();
+        let result_numbers = (declared_ret.is_none() && !crate::compat::contains_free_type_var(expected_ret) && !expected_ret.contains_type_var())
+            .then(|| expected_ret.clone());
+        if let Some(frame) = self.ret_frames.last_mut() {
+            frame.result_numbers = result_numbers.clone();
+        }
         let typed_body_raw = match &declared_ret {
             Some(declared)
                 if super::expr::expected_pushes_into_branches(declared)
@@ -1559,11 +1564,31 @@ impl Checker {
                     }
                 }
             }
+            None if result_numbers.as_ref().is_some_and(|t| self.holds_numbers(t))
+                && matches!(body, Expr::Call { .. } | Expr::DotCall { .. }) =>
+            {
+                match self.try_result_type(span, expected_ret, |checker| {
+                    checker.expected_call_result = Some(expected_ret.clone());
+                    let typed = checker.infer_expr(body);
+                    checker.expected_call_result = None;
+                    typed
+                }) {
+                    Some(typed) => typed,
+                    None => self.infer_expr(body)?,
+                }
+            }
             _ => self.infer_expr(body)?,
         };
         let typed_body_raw = match &declared_ret {
             Some(declared) if declared.is_any_val() => Self::loosen_dynamic_literal(typed_body_raw),
             _ => typed_body_raw,
+        };
+        let typed_body_raw = match &result_numbers {
+            Some(expected) => {
+                let typed = self.widen_literal_result(typed_body_raw, expected);
+                self.check_result_of_other_widths(typed, body, expected, span)
+            }
+            None => typed_body_raw,
         };
         self.guessed_expectation = outer_guess;
         self.function_typed_context = prev_fn_ctx;

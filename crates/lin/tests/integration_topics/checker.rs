@@ -7540,3 +7540,114 @@ val y = toInt64(f)
     assert!(!ok && output.contains("No call is needed here") && output.contains("`toInt32` from `std/number`"), "{output}");
     assert!(!output.contains("expected UInt64"), "{output}");
 }
+
+// The result a call's expected type fixes reaches the body of the callback that produces it, so
+// arithmetic in the literals it builds is computed at the width they are stored at.
+#[test]
+fn test_a_callback_building_a_literal_widens_to_the_expected_result() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { range, map, filter, flatMap, reduce } from "std/iter"
+type S = { "d": Int64 }
+type N = { "s": S, "l": Int64[], "m": { String: Int64 }, "t": [Int64, String] }
+type H = { "xs": S[] }
+val big = 1000000000
+val total = (ss: S[]): Int64 => ss.reduce(0i64, (a, s) => a + s["d"])
+val ap = (f: (Int32) => S): S => f(3)
+val gen = <T>(f: (Int32) => T): T => f(3)
+
+val sum: S[] = range(3, 4).map(i => { "d": 19000i64 + i * big })
+print(sum)
+val f = (): S[] => range(3, 4).map(i => { "d": i * big })
+print(f())
+val chain: S[] = range(3, 4).filter(i => i > 0).map(i => { "d": i * big })
+print(chain)
+val flat: S[] = range(3, 4).flatMap(i => [{ "d": i * big }, { "d": i }])
+print(flat)
+val folded: S = range(3, 4).reduce({ "d": 0i64 }, (acc, i) => { "d": acc["d"] + i * big })
+print(folded)
+val made: S = gen(i => { "d": i * big })
+print(made)
+print(total(range(3, 4).map(i => { "d": i * big })))
+val held: H = { "xs": range(3, 4).map(i => { "d": i * big }) }
+print(held)
+print(ap(i => { "d": i * big }))
+val parts: N[] = range(3, 4).map(i => { "s": { "d": i * big }, "l": [i * big, i], "m": { "a": i * big }, "t": [i * big, "x"] })
+print(parts)
+val nested: S[][] = range(3, 4).map(j => range(3, 4).map(i => { "d": i * big + j }))
+print(nested)
+val inside: H[] = range(3, 4).map(j => { "xs": range(3, 4).map(i => { "d": i * big }) })
+print(inside)
+val early: S[] = range(2, 4).map(i =>
+  if i > 2 then
+    return { "d": i * big }
+  return { "d": i * big + 1 })
+print(early)
+val branch: S[] = range(3, 4).map(i => if i > 1 then { "d": i * big } else { "d": 0 })
+print(branch)
+val arm: S[] = range(3, 4).map(i => match i
+  is 0 => { "d": 0 }
+  else => { "d": i * big })
+print(arm)
+val spread: S[] = range(3, 4).map(i => { ...{ "d": 1i64 }, "d": i * big })
+print(spread)
+val extra: S[] = range(3, 4).map(i => { "d": i * big, "e": i })
+print(extra)
+val free = range(3, 4).map(i => { "d": i * big })
+print(free)
+"#,
+    );
+    assert_eq!(out, [
+        r#"[{"d": 3000019000}]"#,
+        r#"[{"d": 3000000000}]"#,
+        r#"[{"d": 3000000000}]"#,
+        r#"[{"d": 3000000000}, {"d": 3}]"#,
+        r#"{"d": 3000000000}"#,
+        r#"{"d": 3000000000}"#,
+        "3000000000",
+        r#"{"xs": [{"d": 3000000000}]}"#,
+        r#"{"d": 3000000000}"#,
+        r#"[{"s": {"d": 3000000000}, "l": [3000000000, 3], "m": {"a": 3000000000}, "t": [3000000000, "x"]}]"#,
+        r#"[[{"d": 3000000003}]]"#,
+        r#"[{"xs": [{"d": 3000000000}]}]"#,
+        r#"[{"d": 2000000001}, {"d": 3000000000}]"#,
+        r#"[{"d": 3000000000}]"#,
+        r#"[{"d": 3000000000}]"#,
+        r#"[{"d": 3000000000}]"#,
+        r#"[{"d": 3000000000}]"#,
+        r#"[{"d": -1294967296}]"#,
+    ]);
+}
+
+// A callback whose result already fits the expected type, or cannot, keeps the value it built.
+#[test]
+fn test_a_callback_result_that_fits_is_not_rebuilt() {
+    let out = run(
+        r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+import { keys } from "std/object"
+type S = { "d": Int64 }
+type F = { "d": Float64 }
+val src = [{ "d": 1i64, "e": 5 }]
+val same: S[] = src.map(x => x)
+src[0]["d"] = 7i64
+print(same)
+print(keys(same[0]))
+val wider: S[] = range(0, 1).map(i => { "d": 1i64, "e": 2 })
+print(keys(wider[0]))
+val some: (S | Null)[] = range(0, 2).map(i => if i > 0 then { "d": i } else null)
+print(some)
+val asFloat: F[] = range(3, 4).map(i => { "d": i })
+print(asFloat)
+"#,
+    );
+    assert_eq!(out, [r#"[{"d": 1}]"#, r#"["d"]"#, r#"["d"]"#, r#"[null, {"d": 1}]"#, r#"[{"d": 3.0}]"#]);
+}
+
+#[test]
+fn test_nested_callbacks_that_cannot_meet_the_expected_result_are_checked_once() {
+    let body = (0..30).fold(r#"{ "d": "x" }"#.to_string(), |body, i| format!("range(0, 1).map(i{i} => {body})"));
+    let src = format!("import {{ range, map }} from \"std/iter\"\ntype S = {{ \"d\": Int64 }}\nval x: S{} = {body}\n", "[]".repeat(30));
+    let (ok, output) = check_source(&src);
+    assert!(!ok && output.contains("Expected type"), "{output}");
+}
