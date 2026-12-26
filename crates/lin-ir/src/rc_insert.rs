@@ -3188,6 +3188,12 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
             _ => {}
         }
     }
+    let constants = crate::rc_exact::constant_strings(func);
+    for c in classes.iter_mut() {
+        if c.rep.is_some_and(|t| constants.contains(&t)) {
+            c.def = Some(Def::Immortal);
+        }
+    }
     // A cell view is never pinned: it is valid only while the cell is neither assigned nor freed, and the scope-exit `FreeCell`
     // is not a use of it. A CONSUME of it (a return, a phi edge, a store, a capture, a tail argument) would take its clone
     // after that `FreeCell`, so the class stays with the lowerer, which clones at the read. Borrowing uses happen in the

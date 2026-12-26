@@ -686,6 +686,49 @@ fn is_heap(func: &LinFunction, t: Temp) -> bool {
     func.temp_types.get(&t).map(counted_rc_ty).unwrap_or(false)
 }
 
+/// The temps that hold one of the program's string constants (or `null`) on every path that reaches
+/// them: a literal, a copy of one, a conversion between the string types, or a merge of only these.
+/// A constant is immortal, so there is no count to manage for them.
+pub(crate) fn constant_strings(func: &LinFunction) -> HashSet<Temp> {
+    let string = |ty: &Type| matches!(ty, Type::Str | Type::StrLit(_) | Type::Null) || crate::lit_erase::is_str_lit_enum(ty);
+    // Start from every temp that could be one, then strike those with a definition that is not.
+    let mut found: HashSet<Temp> = HashSet::new();
+    let mut struck: HashSet<Temp> = func.params.iter().map(|(t, _)| *t).collect();
+    let mut sources: Vec<(Temp, Vec<Temp>)> = Vec::new();
+    for i in func.blocks.iter().flat_map(|b| &b.instructions) {
+        let from = match i {
+            Instruction::Const { val: crate::ir::Const::Str(_) | crate::ir::Const::Null, .. } => Some(vec![]),
+            Instruction::Copy { src, .. } | Instruction::Bind { src, .. } => Some(vec![*src]),
+            Instruction::Coerce { src, from_ty, to_ty, .. } if string(from_ty) && string(to_ty) => Some(vec![*src]),
+            Instruction::Phi { ty, incomings, .. } if string(ty) => Some(incomings.iter().map(|(t, _)| *t).collect()),
+            _ => None,
+        };
+        for d in crate::liveness::instr_use_def(i).1 {
+            match &from {
+                Some(from) => {
+                    found.insert(d);
+                    sources.push((d, from.clone()));
+                }
+                None => {
+                    struck.insert(d);
+                }
+            }
+        }
+    }
+    found.retain(|t| !struck.contains(t));
+    loop {
+        let before = found.len();
+        for (d, from) in &sources {
+            if found.contains(d) && !from.iter().all(|t| found.contains(t)) {
+                found.remove(d);
+            }
+        }
+        if found.len() == before {
+            return found;
+        }
+    }
+}
+
 // ---- alias classes ----------------------------------------------------------------------------
 
 struct Classes {

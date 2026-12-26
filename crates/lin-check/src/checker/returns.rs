@@ -281,6 +281,17 @@ impl Checker {
             (Some(v), Some(t)) => self.check_expr(v, t),
             (Some(v), None) => self.infer_expr(v),
         };
+        // Before the tail flags are restored: a second typing of the value must not discard it.
+        let typed = typed.map(|typed| match self.ret_frames.last().and_then(|f| f.result_numbers.clone()) {
+            Some(expected) => {
+                let typed = self.widen_to_expected(typed, &expected);
+                match value {
+                    Some(value) => self.check_result_of_other_literals(typed, value, &expected, value.span()),
+                    None => typed,
+                }
+            }
+            None => typed,
+        });
         self.guessed_expectation = outer_guess;
         self.in_tail_position = saved_tail;
         self.discard_tail = saved_discard;
@@ -303,10 +314,6 @@ impl Checker {
         if let (Some(value), Some(declared)) = (value, self.ret_frames.last().and_then(|f| f.declared.clone())) {
             self.note_generic_tails(value, &declared);
         }
-        let typed = match self.ret_frames.last().and_then(|f| f.result_numbers.clone()) {
-            Some(expected) => self.widen_to_expected(typed, &expected),
-            None => typed,
-        };
         if tail {
             return Ok(typed);
         }

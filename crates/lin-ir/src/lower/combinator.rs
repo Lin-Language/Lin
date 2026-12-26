@@ -1095,6 +1095,8 @@ pub(crate) enum LoopSource {
     Windows(usize),
     /// One window itself: `len` elements of the source list from `from`.
     Range { list: Temp, from: Temp, len: Temp },
+    /// A short list literal of numbers that is never made (`FuncBuilder::literals`).
+    Literal(usize),
 }
 
 impl LoopSource {
@@ -1105,6 +1107,9 @@ impl LoopSource {
                 let len = emit_iterable_len(list, &source.ty(), builder);
                 return LoopSource::Reversed { list, len };
             }
+        }
+        if let Some(source) = literal_source(expr, builder, ctx) {
+            return source;
         }
         match range_counter_source(expr, builder, ctx) {
             Some((start, len)) => LoopSource::Counter { start, len },
@@ -1123,7 +1128,8 @@ impl LoopSource {
             | LoopSource::Reversed { .. }
             | LoopSource::MapWalk { .. }
             | LoopSource::Windows(_)
-            | LoopSource::Range { .. } => None,
+            | LoopSource::Range { .. }
+            | LoopSource::Literal(_) => None,
         }
     }
 
@@ -1134,6 +1140,10 @@ impl LoopSource {
             LoopSource::Counter { len, .. } | LoopSource::Reversed { len, .. } => len,
             LoopSource::Windows(id) => builder.window_loops[id].count,
             LoopSource::Range { len, .. } => len,
+            LoopSource::Literal(id) => {
+                let len = builder.literals[id].0.len();
+                builder.const_temp(Const::Int(len as i64, Type::Int64))
+            }
             LoopSource::MapWalk { map, .. } => {
                 let len = builder.alloc_temp(Type::Int64);
                 builder.emit(Instruction::Call {
@@ -1153,7 +1163,7 @@ impl LoopSource {
         match self {
             LoopSource::Values(_) | LoopSource::Reversed { .. } | LoopSource::MapWalk { .. } => len,
             LoopSource::Counter { .. } => emit_clamp_nonneg_i64(len, builder),
-            LoopSource::Windows(_) | LoopSource::Range { .. } => len,
+            LoopSource::Windows(_) | LoopSource::Range { .. } | LoopSource::Literal(_) => len,
         }
     }
 
@@ -1178,8 +1188,134 @@ impl LoopSource {
             }
             LoopSource::Windows(id) => enter_window(id, i, builder),
             LoopSource::Range { list, from, .. } => range_element(list, from, iterable_ty, elem_ty, i, builder),
+            LoopSource::Literal(id) => {
+                let (items, item_ty) = builder.literals[id].clone();
+                let elem = literal_element(&items, &item_ty, i, builder);
+                if elem_ty == &item_ty { elem } else { coerce_to_slot_type(elem, &item_ty, elem_ty, builder) }
+            }
         }
     }
+}
+
+/// The longest list literal a loop walks without making it: each element is one more test per read.
+const LITERAL_WALK_MAX: usize = 8;
+
+/// `[a, b, c]` of numbers as the source of a loop: the elements are computed, in order, before the
+/// loop starts, and no list holds them (the callback has no way to name one). A literal of constants
+/// only is already a static list.
+fn literal_source(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<LoopSource> {
+    let (elements, item_ty) = walkable_literal(expr)?;
+    let item_ty = item_ty.clone();
+    let items = elements
+        .iter()
+        .map(|e| {
+            let v = lower_expr(e, builder, ctx);
+            coerce_to_slot_type(v, &e.ty(), &item_ty, builder)
+        })
+        .collect();
+    builder.literals.push((items, item_ty));
+    Some(LoopSource::Literal(builder.literals.len() - 1))
+}
+
+/// The elements and element type of a list literal [`literal_source`] takes.
+fn walkable_literal(expr: &TypedExpr) -> Option<(&[TypedExpr], &Type)> {
+    let TypedExpr::MakeArray { elements, spreads, ty: Type::Array(item_ty), .. } = expr else { return None };
+    let walkable = spreads.is_empty()
+        && (1..=LITERAL_WALK_MAX).contains(&elements.len())
+        && FlatElemKind::from_type(item_ty).is_some()
+        && !elements.iter().all(|e| matches!(e, TypedExpr::IntLit(..) | TypedExpr::FloatLit(..)));
+    walkable.then_some((elements.as_slice(), item_ty.as_ref()))
+}
+
+/// `val ns = [a, b]` followed by the only use of `ns`, as the list a std loop walks, is that loop
+/// over the literal: the block with the literal written there, which [`literal_source`] then takes.
+pub(super) fn literal_into_loop(stmts: &[TypedStmt], expr: &TypedExpr, ty: &Type, span: Span, builder: &FuncBuilder, ctx: &LowerCtx) -> Option<TypedExpr> {
+    (0..stmts.len()).find_map(|at| {
+        let TypedStmt::Val { slot, value, ty: bound, .. } = &stmts[at] else { return None };
+        if walkable_literal(value).is_none() || *bound != value.ty() || ctx.global_val_slots.contains_key(slot) {
+            return None;
+        }
+        let mut rest = stmts.to_vec();
+        rest.remove(at);
+        let mut last = expr.clone();
+        let next = match rest.get_mut(at) {
+            Some(TypedStmt::Expr(next)) => next,
+            Some(TypedStmt::Val { value: next, .. } | TypedStmt::Var { value: next, .. }) => next,
+            Some(_) => return None,
+            None => &mut last,
+        };
+        if !into_receiver(evaluated_first(next), *slot, value, builder, ctx) {
+            return None;
+        }
+        let mut mentioned = std::collections::HashSet::new();
+        for stmt in &rest[at..] {
+            match stmt {
+                TypedStmt::Expr(e) => super::expr::expr_mentions(e, &mut mentioned),
+                TypedStmt::Val { value, .. }
+                | TypedStmt::Var { value, .. }
+                | TypedStmt::Destructure { value, .. }
+                | TypedStmt::ArrayDestructure { value, .. } => super::expr::expr_mentions(value, &mut mentioned),
+                TypedStmt::Import { .. } | TypedStmt::ForeignImport { .. } => {}
+            }
+        }
+        super::expr::expr_mentions(&last, &mut mentioned);
+        (!mentioned.contains(slot)).then(|| TypedExpr::Block { stmts: rest, expr: Box::new(last), ty: ty.clone(), span })
+    })
+}
+
+/// What `expr` evaluates first: `expr` itself, or that of a block's first statement.
+fn evaluated_first(expr: &mut TypedExpr) -> &mut TypedExpr {
+    if !matches!(expr, TypedExpr::Block { .. }) {
+        return expr;
+    }
+    let TypedExpr::Block { stmts, expr: last, .. } = expr else { unreachable!() };
+    match stmts.first_mut() {
+        Some(TypedStmt::Expr(first)) => evaluated_first(first),
+        Some(TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. }) => evaluated_first(value),
+        _ => evaluated_first(last),
+    }
+}
+
+/// Put `value` where the chain of std calls `expr` reads `slot` as its innermost receiver.
+fn into_receiver(expr: &mut TypedExpr, slot: usize, value: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    let TypedExpr::Call { func, args, .. } = expr else { return false };
+    let TypedExpr::LocalGet { slot: callee, .. } = func.as_ref() else { return false };
+    let std = builder.intrinsic_slots.contains_key(callee)
+        || ctx.import_fn_slots.get(callee).is_some_and(|(sym, _)| sym.starts_with("std_iter_") || sym.starts_with("std_array_"));
+    match args.first_mut() {
+        Some(receiver) if std => match receiver {
+            TypedExpr::LocalGet { slot: s, .. } if *s == slot => {
+                *receiver = value.clone();
+                true
+            }
+            other => into_receiver(other, slot, value, builder, ctx),
+        },
+        _ => false,
+    }
+}
+
+/// `items[i]`, for an `i` below their number.
+fn literal_element(items: &[Temp], item_ty: &Type, i: Temp, builder: &mut FuncBuilder) -> Temp {
+    let join = builder.alloc_block("literal_elem");
+    let mut incomings = Vec::with_capacity(items.len());
+    for (k, item) in items.iter().enumerate().take(items.len() - 1) {
+        let at = builder.const_temp(Const::Int(k as i64, Type::Int64));
+        let here = builder.alloc_temp(Type::Bool);
+        builder.emit(Instruction::Binary { dst: here, op: BinOp::Eq, lhs: i, rhs: at, operand_ty: Type::Int64, ty: Type::Bool });
+        let found = builder.alloc_block("literal_found");
+        let next = builder.alloc_block("literal_next");
+        builder.terminate(Terminator::CondJump { cond: here, then_block: found, else_block: next });
+        builder.switch_to(found);
+        builder.terminate(Terminator::Jump(join));
+        incomings.push((*item, found));
+        builder.switch_to(next);
+    }
+    incomings.push((items[items.len() - 1], builder.current_block));
+    builder.terminate(Terminator::Jump(join));
+    builder.switch_to(join);
+    let elem = builder.alloc_temp(item_ty.clone());
+    builder.emit(Instruction::Phi { dst: elem, ty: item_ty.clone(), incomings });
+    elem
 }
 
 /// `iterable[i]` as a combinator loop reads it.

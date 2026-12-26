@@ -1560,6 +1560,8 @@ pub(crate) struct FuncBuilder {
     record_pointer_temps: std::collections::HashSet<Temp>,
     /// The window loops of the function, and the windows bound now (`windows`).
     window_loops: Vec<WindowLoop>,
+    /// The elements and element type of each list literal walked without being made.
+    literals: Vec<(Vec<Temp>, Type)>,
     windows: HashMap<usize, Window>,
     /// The positions written in window reads, by the slot standing for each, and the temps holding
     /// the positions in the source.
@@ -1708,6 +1710,7 @@ impl FuncBuilder {
             checked_read_temps: Default::default(),
             record_pointer_temps: Default::default(),
             window_loops: Vec::new(),
+            literals: Vec::new(),
             windows: Default::default(),
             window_keys: Default::default(),
             inbounds_keys: Default::default(),

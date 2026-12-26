@@ -150,18 +150,43 @@ impl Checker {
         }
     }
 
-    /// A result that differs from the expected one only in the widths of its numbers is checked
-    /// against it, which reaches the calls inside it that no literal rewrite can.
-    pub(super) fn check_result_of_other_widths(&mut self, typed: TypedExpr, body: &Expr, expected: &Type, lambda: Span) -> TypedExpr {
+    /// A result that differs from the expected one only in what its literals may be taken as (the
+    /// widths of numbers, the literal type of a string) is checked against it, which reaches what no
+    /// rewrite can.
+    pub(super) fn check_result_of_other_literals(&mut self, typed: TypedExpr, body: &Expr, expected: &Type, lambda: Span) -> TypedExpr {
         let have = typed.ty();
-        if matches!(have, Type::Never) || self.types_compatible(&have, expected) || !self.differs_only_in_widths(&have, expected, &mut 1000) {
+        if matches!(have, Type::Never) || self.types_compatible(&have, expected) || !self.differs_only_in_literals(&have, expected, &mut 1000) {
             return typed;
         }
         self.try_result_type(lambda, expected, |checker| checker.check_expr(body, expected)).unwrap_or(typed)
     }
 
+    /// Where each case of what `call` produced fits one member of the expected union, but for what
+    /// its literals may be taken as, those members alone fix the call's result.
+    pub(super) fn check_call_against_members(&mut self, call: &Expr, have: &Type, expected: &Type) -> Option<TypedExpr> {
+        let Type::Union(members) = self.expand_named_aliases(expected) else { return None };
+        let cases = match self.expand_named_aliases(have) {
+            Type::Union(cases) => cases,
+            case => vec![case],
+        };
+        let mut wanted = Vec::new();
+        for case in &cases {
+            let mut fitting = members.iter().filter(|m| self.differs_only_in_literals(case, m, &mut 1000));
+            let only = fitting.next()?;
+            if fitting.next().is_some() {
+                return None;
+            }
+            wanted.push(only.clone());
+        }
+        let wanted = Type::flatten_union(wanted);
+        if matches!(&wanted, Type::Union(w) if w.len() == members.len()) {
+            return None;
+        }
+        self.try_result_type(call.span(), &wanted, |checker| checker.check_expr(call, &wanted))
+    }
+
     /// `steps` bounds the walk of recursive types.
-    fn differs_only_in_widths(&self, have: &Type, want: &Type, steps: &mut u32) -> bool {
+    fn differs_only_in_literals(&self, have: &Type, want: &Type, steps: &mut u32) -> bool {
         if have == want {
             return true;
         }
@@ -169,7 +194,7 @@ impl Checker {
             return false;
         }
         *steps -= 1;
-        let mut deeper = |h: &Type, w: &Type| self.differs_only_in_widths(h, w, steps);
+        let mut deeper = |h: &Type, w: &Type| self.differs_only_in_literals(h, w, steps);
         match (self.expand_named_aliases(have), self.expand_named_aliases(want)) {
             // The element of an empty literal.
             (Type::Never, _) => true,
@@ -177,11 +202,15 @@ impl Checker {
             (h, Type::Union(members)) => members.iter().any(|m| deeper(&h, m)),
             (Type::Object { fields: h, .. }, Type::Map { value: w, .. }) => h.values().all(|h| deeper(h, &w)),
             (h, w) if h.is_numeric() && w.is_numeric() => true,
+            (Type::Str, Type::StrLit(_)) => true,
+            (h, Type::IntLit(_)) if h.is_integer() => true,
             (Type::Array(h), Type::Array(w)) => deeper(&h, &w),
             (Type::Map { value: h, .. }, Type::Map { value: w, .. }) => deeper(&h, &w),
             (Type::FixedArray(h), Type::FixedArray(w)) => h.len() == w.len() && h.iter().zip(&w).all(|(h, w)| deeper(h, w)),
             (Type::Object { fields: h, .. }, Type::Object { fields: w, .. }) => {
-                h.len() == w.len() && h.iter().all(|(k, h)| w.get(k).is_some_and(|w| deeper(h, w)))
+                // A field left out may be an omitted `Null`, and an extra one is dropped, as under an annotation.
+                h.iter().all(|(k, h)| w.get(k).map_or(true, |w| deeper(h, w)))
+                    && w.iter().all(|(k, w)| h.contains_key(k) || self.types_compatible(&Type::Null, w))
             }
             (h, w) => h == w,
         }

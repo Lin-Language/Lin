@@ -16456,3 +16456,210 @@ print("${total}")
         assert_eq!(sanitized, expected);
     }
 }
+
+// A short list literal that is only walked is never made: its elements are still computed, in order,
+// before the loop, and the callbacks see the same values.
+const WALKED_LITERAL_PROG: &str = r#"import { print } from "std/io"
+import { range, for, map, filter, reduce, some, every, find, while } from "std/iter"
+import { push, length, findIndex, indexOf, sum } from "std/array"
+import { join } from "std/string"
+
+var calls = 0
+val tick = (n: Int32): Int32 =>
+  calls = calls + 1
+  print("make ${n}")
+  return n
+
+val small = (a: Int32): UInt8 => if a > 0 then 200 else 7
+
+val run = (a: Int32, b: Float64): Null =>
+  [tick(a), tick(a + 1), tick(a + 2)].for((x, i) => print("for ${x} ${i}"))
+  print("${[tick(a), a * 2].map(x => x + calls)}")
+  print("${[a, b, 2.5].filter(x => x > 1.0)}")
+  print("${[a - 1, a + 1, a - 10, a + 10].filter((to, i) => to >= 0 && i < 3)}")
+  print("${[a, a, a, a, a, a, a, a].reduce(0, (acc, x, i) => acc * 2 + x + i)}")
+  print("${[a, tick(9)].some(x => x == a)} ${[a, tick(8)].every(x => x == a)} ${[a, a + 1].find(x => x > a)}")
+  print("${[a, small(a)].map(x => x)} ${[small(a), small(-a)].reduce(0, (s, x) => s + x)}")
+  print("${[a].map(x => "n${x}")}")
+  [a, a + 1].for(x =>
+    [x, x * 10].for(y =>
+      print("${x} ${y}")
+    )
+  )
+
+var total = 0
+range(0, 3).for(r => run(r, r + 0.5))
+range(0, 50).for(r =>
+  [r, r + 1, r + 2, r + 3].for(to =>
+    if to % 3 == 0 then total = total + to
+  )
+)
+print("${total} ${calls}")
+
+val bound = (a: Int32): Int32 =>
+  val ns = [tick(a), tick(a + 1)]
+  ns.for(n => print("bound ${n}"))
+  val ms = [a, a * 3]
+  val s = ms.map(m => m + 1).reduce(0, (acc, m) => acc + m)
+  val kept = [a, a + 1]
+  kept.for(k => print("kept ${k}"))
+  val zs = [a, a + 2]
+  return s + zs.reduce(0, (acc, z) => acc + z + zs[0]) + kept[0]
+
+print("${bound(4)} ${calls}")
+
+print("${[tick(1), tick(2)].reduce(tick(100), (acc, x) => acc + x)}")
+"#;
+
+#[test]
+fn test_walked_list_literal_behaves_as_the_list() {
+    let expected = vec![
+        "make 0",
+        "make 1",
+        "make 2",
+        "for 0 0",
+        "for 1 1",
+        "for 2 2",
+        "make 0",
+        "[4, 4]",
+        "[2.5]",
+        "[1]",
+        "247",
+        "make 9",
+        "make 8",
+        "true false 1",
+        "[0, 7] 14",
+        "[\"n0\"]",
+        "0 0",
+        "0 0",
+        "1 1",
+        "1 10",
+        "make 1",
+        "make 2",
+        "make 3",
+        "for 1 0",
+        "for 2 1",
+        "for 3 2",
+        "make 1",
+        "[11, 12]",
+        "[1.5, 2.5]",
+        "[0, 2]",
+        "502",
+        "make 9",
+        "make 8",
+        "true false 2",
+        "[1, 200] 207",
+        "[\"n1\"]",
+        "1 1",
+        "1 10",
+        "2 2",
+        "2 20",
+        "make 2",
+        "make 3",
+        "make 4",
+        "for 2 0",
+        "for 3 1",
+        "for 4 2",
+        "make 2",
+        "[18, 20]",
+        "[2.0, 2.5, 2.5]",
+        "[1, 3]",
+        "757",
+        "make 9",
+        "make 8",
+        "true false 3",
+        "[2, 200] 207",
+        "[\"n2\"]",
+        "2 2",
+        "2 20",
+        "3 3",
+        "3 30",
+        "1734 18",
+        "make 4",
+        "make 5",
+        "bound 4",
+        "bound 5",
+        "kept 4",
+        "kept 5",
+        "40 20",
+        "make 1",
+        "make 2",
+        "make 100",
+        "103",
+    ];
+    assert_eq!(run(WALKED_LITERAL_PROG), expected);
+    assert_eq!(run_no_opt(WALKED_LITERAL_PROG), expected);
+}
+
+#[test]
+fn test_walked_list_literal_allocates_no_list() {
+    let ir = build_ir(
+        r#"import { for, range } from "std/iter"
+var total = 0
+val direct = (a: Int32): Null => [a, a + 1].for(x => total = total + x)
+val bound = (a: Int32): Null =>
+  val ns = [a, a + 1]
+  ns.for(x => total = total + x)
+direct(1)
+bound(2)
+"#,
+    );
+    for name in ["direct", "bound"] {
+        let body = ir_function(&ir, name);
+        assert!(!body.contains("lin_flat_array_alloc"), "{body}");
+    }
+}
+
+// A list spread into a literal of another number type (`val ys = [...ints, 2.5]`) copied the source
+// buffer at its own element width, giving wrong values and reads past its end.
+#[test]
+fn test_spread_of_another_number_type_converts_each_element() {
+    const TYPES: [(&str, &str, &str); 10] = [
+        ("Int8", "-5", "127"),
+        ("Int16", "-300", "30000"),
+        ("Int32", "-70000", "3"),
+        ("Int64", "-5000000000", "4"),
+        ("UInt8", "200", "1"),
+        ("UInt16", "60000", "2"),
+        ("UInt32", "4000000000", "6"),
+        ("UInt64", "18446744073709551615", "9"),
+        ("Float32", "0.1", "2.5"),
+        ("Float64", "0.3", "-1.5"),
+    ];
+    let mut src = String::from("import { print } from \"std/io\"\nimport { toJson } from \"std/json\"\n");
+    for (i, (a, x, y)) in TYPES.iter().enumerate() {
+        for (j, (b, u, v)) in TYPES.iter().enumerate() {
+            src += &format!(
+                "val f{i}_{j} = (): Null =>\n  val a0: {a} = {x}\n  val a1: {a} = {y}\n  val xs: {a}[] = [a0, a1]\n  val none: {a}[] = []\n  val b0: {b} = {u}\n  val b1: {b} = {v}\n  val ws: {b}[] = [b0, b1]\n"
+            );
+            let shapes = [
+                ("[...xs, b0]", "[a0, a1, b0]"),
+                ("[b0, ...xs]", "[b0, a0, a1]"),
+                ("[b0, ...xs, b1]", "[b0, a0, a1, b1]"),
+                ("[...xs, ...ws]", "[a0, a1, b0, b1]"),
+                ("[...ws, ...none, ...xs, b0]", "[b0, b1, a0, a1, b0]"),
+            ];
+            for (k, (spread, written)) in shapes.iter().enumerate() {
+                src += &format!(
+                    "  val s{k} = {spread}\n  val w{k} = {written}\n  if toJson(s{k}) != toJson(w{k}) then\n    print(\"{a} {b} {k}: ${{s{k}}} != ${{w{k}}}\")\n"
+                );
+            }
+            src += &format!("  return null\nf{i}_{j}()\n");
+        }
+    }
+    src += r#"import { range, map, reduce } from "std/iter"
+val ints: Int32[] = range(0, 5000).map(i => i - 2500)
+val long = [0.5, ...ints, ...ints]
+print(long.reduce(0.0, (acc, x) => acc + x))
+print("${long[0]} ${long[1]} ${long[5001]} ${long[10000]}")
+val bytes: UInt8[] = [200, 1]
+val big: UInt64[] = [18446744073709551615]
+val target: Float64[] | String = [...bytes, ...big, 2.5]
+print(target)
+"#;
+    let expected = ["-4999.5", "0.5 -2500.0 -2500.0 2499.0", "[200.0, 1.0, 18446744073709552000, 2.5]"];
+    assert_eq!(run(&src), expected);
+    if let Some(sanitized) = run_asan_case(&src, true, true) {
+        assert_eq!(sanitized, expected);
+    }
+}

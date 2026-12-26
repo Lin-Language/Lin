@@ -13576,3 +13576,66 @@ print(n)
     };
     assert_no_per_call_leak(prog, "narrowed_variant_projection");
 }
+
+#[test]
+fn test_merged_string_constants_do_not_leak() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ range, for }} from "std/iter"
+import {{ length }} from "std/array"
+
+val word = (i: Int32): String => if i % 3 == 0 then "a" else if i % 3 == 1 then "bb" else "ccc"
+val mixed = (i: Int32): String => if i % 2 == 0 then "even" else "odd ${{i}}"
+
+var last = "none"
+var size = 0
+range(0, {n}).for(i =>
+  last = if i % 5 == 0 then word(i) else mixed(i)
+  size = size + last.length()
+)
+"#
+            )
+        },
+        "merged_string_constants",
+    );
+}
+
+/// A captured `var` declared after a branch, in a function that tail-calls itself, is freed on the
+/// path that returns, for any union and wherever the tail call sits.
+#[test]
+fn test_var_cell_behind_merge_in_tail_recursion_does_not_leak() {
+    let prog = |n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+
+val leaf = (d: Int32, s: String): Null =>
+  val k = if s == "" then "red" else "w${{s}}"
+  var v: String | Null = k
+  var u: String | Int32 = k
+  range(0, 3).for(j =>
+    v = if j == 2 then k else "j${{j}}"
+    u = if j == 2 then j else "u${{j}}"
+  )
+  if d == 100 then print("${{v}}${{u}}")
+  return if d == 0 then null else leaf(d - 1, s)
+
+val early = (d: Int32, s: String): Null =>
+  if d > 100 then return early(d - 1, s)
+  if d % 2 == 0 then
+    val k = if d > 2 then "red" else "w${{s}}"
+    var v = k
+    range(0, 3).for(j => v = "j${{j}}${{v}}")
+    if v == "" then print(v)
+  return if d == 0 then null else early(d - 1, s)
+
+range(0, {n}).for(i =>
+  leaf(3, "a${{i}}")
+  early(5, "b${{i}}")
+)
+"#
+        )
+    };
+    assert_no_per_call_leak(prog, "var_cell_tail_recursion");
+}

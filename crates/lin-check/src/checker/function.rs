@@ -1586,7 +1586,7 @@ impl Checker {
         let typed_body_raw = match &result_numbers {
             Some(expected) => {
                 let typed = self.widen_to_expected(typed_body_raw, expected);
-                self.check_result_of_other_widths(typed, body, expected, span)
+                self.check_result_of_other_literals(typed, body, expected, span)
             }
             None => typed_body_raw,
         };
