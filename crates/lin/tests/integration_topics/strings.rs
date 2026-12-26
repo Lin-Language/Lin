@@ -2834,6 +2834,95 @@ print("${probe("hello", -3, 5)} ${probe("hello", 0, -3)} ${probe("hello", -9, 2)
     assert_eq!(run_no_opt(source), vec!["1 2 2 3"]);
 }
 
+/// A fused map key is checked only when its lookup misses or the key is empty. Every offset pair, on
+/// a hit, a miss and an empty slice, against the same operation on a slice made into a string.
+#[test]
+fn test_substring_bytes_as_a_map_key_agrees_with_the_string_for_every_offset_pair() {
+    let source = r#"import { print } from "std/io"
+import { for, range } from "std/iter"
+import { substringBytes } from "std/string"
+import { async, await } from "std/async"
+
+val filled = (): { String: Int32 } =>
+  val m: { String: Int32 } = {}
+  m["a"] = 1
+  m["é"] = 2
+  m["é€"] = 3
+  m["b€"] = 4
+  m[""] = 5
+  return m
+val made = (s: String, a: Int32, b: Int32): String =>
+  val k = substringBytes(s, a, b)
+  return "${k}"
+val read = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  return "${m[made(s, a, b)]}"
+val readFused = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  return "${m[substringBytes(s, a, b)]}"
+val count = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  val k = made(s, a, b)
+  m[k] = (m[k] ?? 0) + 10
+  return "${m}"
+val countFused = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  val k = substringBytes(s, a, b)
+  m[k] = (m[k] ?? 0) + 10
+  return "${m}"
+val write = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  m[made(s, a, b)] = 9
+  return "${m}"
+val writeFused = (s: String, a: Int32, b: Int32): String =>
+  val m = filled()
+  m[substringBytes(s, a, b)] = 9
+  return "${m}"
+
+var bad = 0
+var faults = 0
+for(["aé€b€", "é", "", "a"], s =>
+  range(-12, 13).for(a =>
+    range(-12, 13).for(b =>
+      val results = [
+        await(async(() => read(s, a, b))), await(async(() => readFused(s, a, b))),
+        await(async(() => count(s, a, b))), await(async(() => countFused(s, a, b))),
+        await(async(() => write(s, a, b))), await(async(() => writeFused(s, a, b)))
+      ]
+      if results[0] is Error then faults = faults + 1
+      range(0, 3).for(i =>
+        if "${results[i * 2]}" != "${results[i * 2 + 1]}" then
+          bad = bad + 1
+          print("${s} ${a} ${b}: ${results[i * 2]} / ${results[i * 2 + 1]}")
+      )
+    )
+  )
+)
+print("${faults > 0} ${bad}")
+"#;
+    assert_eq!(run(source), vec!["true 0"]);
+    assert_eq!(run_no_opt(source), vec!["true 0"]);
+}
+
+/// The check of a fused key waits for its lookup only when nothing a program can see comes first.
+#[test]
+fn test_substring_bytes_as_a_map_key_raises_its_error_before_what_follows_it() {
+    for body in [
+        "val k = substringBytes(s, 0, 1)\n  print(\"after\")\n  return m[k] ?? 0",
+        "m[substringBytes(s, 0, 1)] = loud()\n  return 0",
+    ] {
+        let source = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ substringBytes }} from \"std/string\"\n\
+             val loud = (): Int32 =>\n  print(\"after\")\n  return 1\n\
+             val probe = (s: String): Int32 =>\n  val m: {{ String: Int32 }} = {{}}\n  {body}\n\
+             print(\"before\")\nprint(probe(\"é\"))\n"
+        );
+        let err = run_expect_err(&source);
+        assert!(err.contains("offset 1 is inside a character"), "{body}: {err}");
+        assert!(!err.contains("after"), "{body}: {err}");
+    }
+}
+
 /// `indexOf` and `lastIndexOf` with a position, on texts long enough to keep a cursor, against a
 /// search over the array of characters.
 #[test]

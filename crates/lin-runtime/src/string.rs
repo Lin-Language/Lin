@@ -1507,13 +1507,26 @@ pub unsafe extern "C-unwind" fn lin_string_byte_slice(
     start: i32,
     end: i32,
 ) -> *mut LinString {
+    let (b0, b1) = checked_byte_range(s, start, end);
+    byte_slice_alloc(s, b0, b1)
+}
+
+/// The errors of [`lin_string_byte_slice`] without its String, for a map key codegen cut itself
+/// and did not find.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_string_check_slice(s: *const LinString, start: i32, end: i32) {
+    checked_byte_range(s, start, end);
+}
+
+/// The bytes `lin_string_byte_slice` takes, both ends between characters.
+unsafe fn checked_byte_range(s: *const LinString, start: i32, end: i32) -> (usize, usize) {
     let (b0, b1) = byte_slice_range((*s).len as i32, start, end);
     let bytes = std::slice::from_raw_parts((*s).data.as_ptr(), (*s).len as usize);
     let inside = |at: usize| bytes.get(at).is_some_and(|&b| b & 0xC0 == 0x80);
     if inside(b0) || inside(b1) {
         offset_inside_a_character(if inside(b0) { b0 } else { b1 }, start, end);
     }
-    byte_slice_alloc(s, b0, b1)
+    (b0, b1)
 }
 
 #[cold]

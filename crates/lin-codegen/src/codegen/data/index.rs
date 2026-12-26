@@ -1610,7 +1610,7 @@ impl<'ctx> Codegen<'ctx> {
         // Emit the single probe.
         let tag_v = i8_ty.const_int(value_tag as u64, false);
         let mut slot_ptr = match key {
-            UpsertKey::Bytes(data_ptr, key_len) => self.builder.call(
+            UpsertKey::Bytes(data_ptr, key_len, _) => self.builder.call(
                 self.rt.map_upsert_slot_bytes,
                 &[map_ptr.into(), data_ptr.into(), key_len.into(), tag_v.into(), is_new_alloca.into()],
                 "gs_slot",
@@ -1665,10 +1665,14 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(slow_b);
         let got = match key {
-            UpsertKey::Bytes(data_ptr, key_len) => self.emit_map_get_bytes(map_ptr, data_ptr, key_len, "gs_plain_get"),
+            UpsertKey::Bytes(data_ptr, key_len, _) => self.emit_map_get_bytes(map_ptr, data_ptr, key_len, "gs_plain_get"),
             UpsertKey::Str(key_ptr) => self.emit_map_get(map_ptr, key_ptr, "gs_plain_get"),
             UpsertKey::Int(key_i64) => self.emit_map_get_int(map_ptr, key_i64, "gs_plain_get"),
         }.try_as_basic_value().unwrap_basic().into_pointer_value();
+        // The runtime declines a slot for an empty key and for a new one that is not UTF-8.
+        if let UpsertKey::Bytes(_, key_len, Some(check)) = key {
+            self.check_slice_unless_found(check, got, key_len);
+        }
         let got_i = self.builder.ptr_to_int(got, i64_ty, "gs_got_i");
         let got_null = self.builder.int_compare(IntPredicate::EQ, got_i, i64_ty.const_zero(), "gs_got_null");
         self.builder.conditional_branch(got_null, slow_none_b, slow_has_b);
@@ -3995,6 +3999,7 @@ impl<'ctx> Codegen<'ctx> {
         key_len: inkwell::values::IntValue<'ctx>,
         obj_ty: &lin_check::types::Type,
         result_ty: &lin_check::types::Type,
+        check: Option<SliceCheck<'ctx>>,
     ) -> inkwell::values::BasicValueEnum<'ctx> {
         // Unbox the map pointer if needed (union container).
         let container = if Self::is_union_type(obj_ty) {
@@ -4003,6 +4008,9 @@ impl<'ctx> Codegen<'ctx> {
             map_v
         };
         let tagged = self.emit_map_get_bytes(container, data_ptr, key_len, "kf_get").try_as_basic_value().unwrap_basic();
+        if let Some(check) = check {
+            self.check_slice_unless_found(check, tagged.into_pointer_value(), key_len);
+        }
         if Self::is_union_type(result_ty) {
             tagged
         } else {
@@ -4077,10 +4085,23 @@ pub(crate) struct UpsertSlot<'ctx> {
     width_flag: Option<inkwell::values::PointerValue<'ctx>>,
 }
 
+/// The character-boundary check of a fused substring key, left for the lookup to make only when it
+/// misses. A map's keys are UTF-8 and the source is, so a key found by a non-empty slice proves that
+/// both its ends fall between characters.
+#[derive(Clone, Copy)]
+pub(crate) struct SliceCheck<'ctx> {
+    pub(crate) string: inkwell::values::PointerValue<'ctx>,
+    pub(crate) len: inkwell::values::IntValue<'ctx>,
+    /// The offsets resolved into `0..=len`, in order.
+    pub(crate) at: [inkwell::values::IntValue<'ctx>; 2],
+    /// The offsets as the program gave them.
+    pub(crate) asked: [inkwell::values::IntValue<'ctx>; 2],
+}
+
 /// The key of a fused get-set pair: raw substring bytes, or a `LinString*`.
 #[derive(Clone, Copy)]
 pub(crate) enum UpsertKey<'ctx> {
-    Bytes(BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>),
+    Bytes(BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>, Option<SliceCheck<'ctx>>),
     Str(BasicValueEnum<'ctx>),
     Int(inkwell::values::IntValue<'ctx>),
 }

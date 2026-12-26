@@ -39,7 +39,7 @@ mod math;
 mod arith;
 mod call;
 mod data;
-use data::{UpsertKey, UpsertSlot};
+use data::{SliceCheck, UpsertKey, UpsertSlot};
 mod intrinsics;
 mod spread_reuse;
 mod string_append;
@@ -1037,15 +1037,45 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
-    /// Raise `lin_string_byte_slice`'s error unless both byte offsets `at` into `string`, which are in
-    /// order and at most `len`, fall between characters. `asked` are the offsets as the program gave them.
-    fn emit_offsets_on_characters(
-        &mut self,
-        string: PointerValue<'ctx>,
-        len: inkwell::values::IntValue<'ctx>,
-        at: [inkwell::values::IntValue<'ctx>; 2],
-        asked: [inkwell::values::IntValue<'ctx>; 2],
-    ) {
+    /// Whether `key` is looked up in a map before anything a program can see happens, so that its
+    /// check can wait for the lookup. A write without a read first is not such a lookup: the value
+    /// it stores is worked out in between.
+    fn read_at_once(rest: &[lir::Instruction], key: lir::Temp) -> bool {
+        use lir::Instruction as I;
+        for instruction in rest {
+            match instruction {
+                I::Index { key: k, .. } => return *k == key,
+                I::Const { .. } | I::Copy { .. } | I::Bind { .. } | I::GlobalValGet { .. } | I::CellGet { .. }
+                | I::EnvCapture { .. } | I::Retain { .. } | I::Release { .. } | I::DebugDeclare { .. } => {}
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Raise `lin_string_byte_slice`'s errors for a fused key whose lookup found nothing (`found` is
+    /// null), or which is empty: an empty slice inside a character finds the key "".
+    pub(crate) fn check_slice_unless_found(&mut self, check: SliceCheck<'ctx>, found: PointerValue<'ctx>, key_len: inkwell::values::IntValue<'ctx>) {
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let look = self.context.append_basic_block(llvm_fn, "kf_look");
+        let done = self.context.append_basic_block(llvm_fn, "kf_done");
+        let missed = self.builder.build_is_null(found, "kf_missed").unwrap();
+        let empty = self.builder.int_compare(inkwell::IntPredicate::EQ, key_len, key_len.get_type().const_zero(), "kf_empty");
+        let either = self.builder.or(missed, empty, "kf_unproven");
+        self.builder.conditional_branch(either, look, done);
+        self.builder.position_at_end(look);
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        let i32_ty = self.context.i32_type();
+        let fn_ty = self.context.void_type().fn_type(&[ptr_ty.into(), i32_ty.into(), i32_ty.into()], false);
+        let checker = self.get_or_declare_fn("lin_string_check_slice", fn_ty);
+        self.builder.call(checker, &[check.string.into(), check.asked[0].into(), check.asked[1].into()], "");
+        self.builder.unconditional_branch(done);
+        self.builder.position_at_end(done);
+    }
+
+    /// Raise `lin_string_byte_slice`'s error unless both offsets of a fused key fall between characters.
+    fn emit_offsets_on_characters(&mut self, check: SliceCheck<'ctx>) {
+        let SliceCheck { string, len, at, asked } = check;
         let i8_ty = self.context.i8_type();
         let i64_ty = self.context.i64_type();
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -1958,6 +1988,7 @@ impl<'ctx> Codegen<'ctx> {
             // the (data_ptr, key_len_i32) LLVM values produced inline from the source string,
             // skipping the actual lin_string_byte_slice heap allocation.
             let mut slice_byte_map: StdMap<lir::Temp, (BasicValueEnum<'ctx>, inkwell::values::IntValue<'ctx>)> = StdMap::new();
+            let mut slice_checks: StdMap<lir::Temp, SliceCheck<'ctx>> = StdMap::new();
             let interp_scalar = intrinsics::interp_scalar_parts(func);
             let string_appends = string_append::plans(func, &interp_scalar);
             let appended: std::collections::HashSet<lir::Temp> =
@@ -3009,7 +3040,12 @@ impl<'ctx> Codegen<'ctx> {
                                             let lt = self.builder.int_compare(inkwell::IntPredicate::SLT, e_clamped2, s_clamped2, "kf_elt_s");
                                             self.builder.select(lt, s_clamped2, e_clamped2, "kf_ef").into_int_value()
                                         };
-                                        self.emit_offsets_on_characters(sp, str_len, [s_clamped2, e_final], [start_i32, end_i32]);
+                                        let check = SliceCheck { string: sp, len: str_len, at: [s_clamped2, e_final], asked: [start_i32, end_i32] };
+                                        if Self::read_at_once(&block.instructions[instr_idx + 1..], *dst) {
+                                            slice_checks.insert(*dst, check);
+                                        } else {
+                                            self.emit_offsets_on_characters(check);
+                                        }
                                         // slice length = e_final - s_clamped2
                                         let slice_len = self.builder.int_sub(e_final, s_clamped2, "kf_sllen");
                                         // data_ptr = src->data + s_clamped2  (data is at byte offset 16)
@@ -4476,7 +4512,7 @@ impl<'ctx> Codegen<'ctx> {
                                 let may_fault = func.getset_fuse.get(dst).copied();
                                 let upsert_key = if may_fault.is_some() {
                                     if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
-                                        Some(UpsertKey::Bytes(data_ptr, key_len))
+                                        Some(UpsertKey::Bytes(data_ptr, key_len, slice_checks.remove(key)))
                                     } else if key_ty.is_integer() {
                                         temp_map.get(key).map(|&k| UpsertKey::Int(self.int_map_key_to_i64(k, key_ty)))
                                     } else {
@@ -4494,7 +4530,7 @@ impl<'ctx> Codegen<'ctx> {
                                 // Substring-key fusion (non-getset): if key is a fused slice temp, use the
                                 // byte-keyed map get (lin_map_get_bytes_into) instead of the normal string path.
                                 else if let Some(&(data_ptr, key_len)) = slice_byte_map.get(key) {
-                                    result = Some(self.emit_map_get_bytes_fused(obj_v, data_ptr, key_len, obj_ty, result_ty));
+                                    result = Some(self.emit_map_get_bytes_fused(obj_v, data_ptr, key_len, obj_ty, result_ty, slice_checks.remove(key)));
                                 } else if let Some(&key_v) = temp_map.get(key) {
                                     let obj_repr = func.repr_of(*object);
                                     // An element read whose only use is the snapshot into a by-value temp (then its
