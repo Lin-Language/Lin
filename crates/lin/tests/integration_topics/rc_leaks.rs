@@ -13499,3 +13499,14 @@ print(toString(t))
     }
     assert_no_per_call_leak(prog, "named_nullable_list_read");
 }
+
+#[test]
+fn test_sort_by_several_keys_does_not_leak_its_key_lists() {
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for, map }} from "std/iter"
+import {{ sort }} from "std/array"
+type R = {{ "name": String, "score": Int32 }}
+val rows: R[] = range(0, 100).map(i => {{ "name": "row${{i % 7}}", "score": i % 3 }})
+val by = (a: R, b: R): Int32 => if a["name"] < b["name"] then -1 else if a["name"] > b["name"] then 1 else a["score"] - b["score"]
+range(0, {n}).for(i => rows.sort(by))
+"#), "multi_key_sort");
+}

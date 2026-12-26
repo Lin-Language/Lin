@@ -835,7 +835,7 @@ unsafe fn validate_map_values(
     }
     let len = (*map).len as usize;
     for i in 0..len {
-        let key = *(*map).order.add(i) as *const crate::string::LinString;
+        let key = crate::map::order_key(map, i) as *const crate::string::LinString;
         let Some(v) = crate::map::map_value(map, key) else {
             continue;
         };
@@ -1140,7 +1140,7 @@ unsafe fn decode_map(
     let len = (*src).len as usize;
     let mut out: *mut LinMap = std::ptr::null_mut();
     for i in 0..len {
-        let key = *(*src).order.add(i) as *mut crate::string::LinString;
+        let key = crate::map::order_key(src, i) as *mut crate::string::LinString;
         let Some(v) = crate::map::map_value(src, key) else {
             continue;
         };
@@ -1160,7 +1160,7 @@ unsafe fn decode_map(
                 if out.is_null() {
                     out = crate::map::lin_map_alloc(len as u32, KEY_KIND_STRING);
                     for j in 0..i {
-                        let kj = *(*src).order.add(j) as *mut crate::string::LinString;
+                        let kj = crate::map::order_key(src, j) as *mut crate::string::LinString;
                         if let Some(vj) = crate::map::map_value(src, kj) {
                             crate::map::map_store(out, kj, &vj);
                         }
@@ -1222,7 +1222,7 @@ unsafe fn validate_int_map(
     let mut result: Result<(), String> = Ok(());
     let len = if src.is_null() { 0 } else { (*src).len as usize };
     for i in 0..len {
-        let key = *(*src).order.add(i) as *mut crate::string::LinString;
+        let key = crate::map::order_key(src, i) as *mut crate::string::LinString;
         let Some(v) = crate::map::map_value(src, key) else {
             continue;
         };
@@ -1342,7 +1342,7 @@ unsafe fn decode_int_map(
     let out = crate::map::lin_map_alloc(len as u32, kind_flags);
     let mut result: Result<(), String> = Ok(());
     for i in 0..len {
-        let key = *(*src).order.add(i) as *mut crate::string::LinString;
+        let key = crate::map::order_key(src, i) as *mut crate::string::LinString;
         let Some(v) = crate::map::map_value(src, key) else {
             continue;
         };

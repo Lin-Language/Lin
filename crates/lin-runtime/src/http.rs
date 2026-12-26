@@ -170,7 +170,7 @@ unsafe fn opts_headers(opts: *const TaggedVal) -> Result<Vec<(String, String)>, 
                     err = Some("options.headers must be a { String: String } map".to_string());
                 } else if !(*hmap).order.is_null() {
                     for i in 0..(*hmap).len as usize {
-                        let key = *(*hmap).order.add(i) as *const crate::string::LinString;
+                        let key = crate::map::order_key(hmap, i) as *const crate::string::LinString;
                         if key.is_null() {
                             continue;
                         }

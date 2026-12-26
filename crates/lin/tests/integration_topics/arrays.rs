@@ -15925,3 +15925,60 @@ val c = concat(a, b)
 "#);
     assert!(err.contains("a function cannot be passed"), "{err}");
 }
+
+/// Sorts by several keys give the order the comparator itself gives, called through a value the
+/// compiler cannot see into, and the order `sortBy` gives for keys built as lists.
+#[test]
+fn test_sort_by_several_keys_matches_the_comparator() {
+    let program = include_str!("../multi_key_sort/random.lin");
+    assert_eq!(run_rc_strict(program), ["checked 1680 wrong 0"]);
+
+    let mut cmd = lin_cmd();
+    cmd.env("LIN_NO_OPT", "1");
+    let bin = compiled(cmd, program).unwrap_or_else(|out| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+    let out = Command::new(&bin).output().expect("failed to run binary");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "checked 1680 wrong 0\n");
+}
+
+/// `unique` of integer lists long enough to grow its set, with zero and negative numbers, against a
+/// map of what has been seen.
+#[test]
+fn test_unique_over_integer_lists_that_grow_the_set() {
+    let src = r#"import { print } from "std/io"
+import { range, map, for, every } from "std/iter"
+import { unique, length, push } from "std/array"
+import { toInt32 } from "std/number"
+
+val model = <T>(xs: T[]): String =>
+  val seen: { String: Boolean } = {}
+  val out: T[] = []
+  xs.for(x =>
+    val k = "${x}"
+    if seen[k] == null then
+      seen[k] = true
+      out.push(x)
+  )
+  return "${out}"
+
+val check = <T>(xs: T[]): Boolean => "${xs.unique()}" == model(xs)
+
+val sizes = [0, 1, 2, 7, 5000, 30000]
+val spreads = [1, 2, 900, 6000, 1000000]
+print(sizes.every(n => spreads.every(spread =>
+  val small: Int32[] = range(0, n).map(i => (i * 7919 + i / 3) % spread - spread / 2)
+  val wide: Int64[] = range(0, n).map(i => 4294967296i64 * ((i * 31) % spread - spread / 3))
+  return check(small) && check(wide)
+)))
+val u: UInt32[] = [4294967295u32, 0u32, 1u32, 4294967295u32, 0u32]
+val v: UInt64[] = [18446744073709551615u64, 0u64, 18446744073709551615u64, 7u64]
+print("${u.unique()} ${v.unique()}")
+print([900i64, 400000i64, 1000000000i64].every(spread =>
+  check(range(0, 600000).map(i => (i * 48271i64 + 12345i64) % 2147483647i64 % spread))
+))
+"#;
+    let expected = ["true", "[4294967295, 0, 1] [18446744073709551615, 0, 7]", "true"];
+    assert_eq!(run(src), expected);
+    if let Some(out) = run_asan_case(src, true, true) {
+        assert_eq!(out, expected);
+    }
+}
