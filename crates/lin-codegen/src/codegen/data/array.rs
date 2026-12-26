@@ -143,9 +143,14 @@ impl<'ctx> Codegen<'ctx> {
         let field = |cg: &mut Self, at: u64| unsafe { cg.builder.gep(i8_ty, arr, &[i64_ty.const_int(at, false)], "borrow_field_p") };
         let tag_p = field(self, 4);
         let tag = self.builder.load(i8_ty, tag_p, "borrow_elem_tag").into_int_value();
-        let len_p = field(self, 8);
-        let len = self.builder.load(i64_ty, len_p, "borrow_len").into_int_value();
+        // From the end the length is needed first; otherwise each path loads it for itself, as
+        // one load shared by both costs a tagged read two more instructions.
+        let length = |cg: &mut Self| {
+            let len_p = field(cg, 8);
+            cg.builder.load(i64_ty, len_p, "borrow_len").into_int_value()
+        };
         let pos = if from_end {
+            let len = length(self);
             let negative = self.builder.int_compare(IntPredicate::SLT, idx, i64_ty.const_zero(), "borrow_neg");
             let wrapped = self.builder.int_add(idx, len, "borrow_wrap");
             self.builder.select(negative, wrapped, idx, "borrow_at").into_int_value()
@@ -153,18 +158,33 @@ impl<'ctx> Codegen<'ctx> {
             idx
         };
         let tagged = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(0xFF, false), "borrow_tagged");
-        let inside = self.builder.int_compare(IntPredicate::ULT, pos, len, "borrow_inside");
-        let direct = self.builder.and(tagged, inside, "borrow_direct");
+        let tagged_b = self.context.append_basic_block(llvm_fn, "borrow_tagged_list");
         // A list of one-byte flags: the words are the tag and the byte.
         let other_b = self.context.append_basic_block(llvm_fn, "borrow_other");
+        let flags_b = self.context.append_basic_block(llvm_fn, "borrow_flags_list");
         let byte_b = self.context.append_basic_block(llvm_fn, "borrow_byte");
-        self.builder.conditional_branch(direct, slot_b, other_b);
+        let form = self.builder.conditional_branch(tagged, tagged_b, other_b);
+        self.set_branch_weights(form, 2000, 1);
+
+        self.builder.position_at_end(tagged_b);
+        let len = length(self);
+        let inside = self.builder.int_compare(IntPredicate::ULT, pos, len, "borrow_inside");
+        self.builder.conditional_branch(inside, slot_b, call_b);
 
         self.builder.position_at_end(other_b);
+        // The tag again, as part of its word: one value used twice is loaded into a register, which
+        // costs a tagged read an instruction.
+        let i32_ty = self.context.i32_type();
+        let word = self.builder.load(i32_ty, tag_p, "borrow_tag_word").into_int_value();
+        let tag = self.builder.int_truncate(word, i8_ty, "borrow_other_tag");
         let bool_tag = i8_ty.const_int(u64::from(TAG_BOOL), false);
         let flags = self.builder.int_compare(IntPredicate::EQ, tag, bool_tag, "borrow_flags");
-        let flag = self.builder.and(flags, inside, "borrow_flag");
-        self.builder.conditional_branch(flag, byte_b, call_b);
+        self.builder.conditional_branch(flags, flags_b, call_b);
+
+        self.builder.position_at_end(flags_b);
+        let len = length(self);
+        let inside = self.builder.int_compare(IntPredicate::ULT, pos, len, "borrow_byte_inside");
+        self.builder.conditional_branch(inside, byte_b, call_b);
 
         self.builder.position_at_end(byte_b);
         let data_p = field(self, 24);
