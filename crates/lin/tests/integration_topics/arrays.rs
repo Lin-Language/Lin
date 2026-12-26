@@ -16610,6 +16610,36 @@ bound(2)
     }
 }
 
+// Reading an element of a walked literal opens blocks, which the loop with a boxed running value did
+// not take as its back edge: the compiler crashed.
+#[test]
+fn test_reduce_over_a_walked_literal_with_a_union_running_value() {
+    let src = r#"import { print } from "std/io"
+import { reduce } from "std/iter"
+type P = { "n": Int32 }
+val pick = (v: Int32): Int32 => v
+val a = pick(1)
+val b = pick(3)
+val u: Int32 | String = "s"
+val f: Float64 | String = "s"
+val none: Int64 | Null = null
+val p: P | Null = null
+val any: AnyVal = "s"
+print([a].reduce(u, (acc, x) => x))
+print([a, b].reduce(u, (acc, x) => if x > 2 then x else acc))
+print([a, b].reduce(u, (acc, x) => acc))
+print([a, b, a].reduce(f, (acc, x) => x))
+print([a, b].reduce(none, (acc, x) => x))
+print([a, b].reduce(p, (acc, x): P | Null => { "n": x }))
+print([a, b].reduce(any, (acc, x): AnyVal => "v${x}"))
+val last = (acc: Int32 | String, x: Int32): Int32 | String => x
+print([a, b].reduce(u, last))
+"#;
+    let expected = ["1", "3", "s", "1", "3", r#"{"n": 3}"#, "v3", "3"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_no_opt(src), expected);
+}
+
 // A list spread into a literal of another number type (`val ys = [...ints, 2.5]`) copied the source
 // buffer at its own element width, giving wrong values and reads past its end.
 #[test]

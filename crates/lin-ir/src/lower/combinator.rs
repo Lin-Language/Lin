@@ -4960,7 +4960,11 @@ fn lower_reduce_step(args: &[TypedExpr], result_type: &Type, builder: &mut FuncB
     builder.emit(Instruction::Binary {
         dst: i_next, op: BinOp::Add, lhs: i, rhs: one, operand_ty: Type::Int64, ty: Type::Int64,
     });
+    // Reading an element may have switched blocks.
+    let back_block = builder.current_block;
     builder.terminate(Terminator::Jump(header));
+    builder.patch_phi_incoming(header, i, body, back_block);
+    builder.patch_phi_incoming(header, acc, body, back_block);
 
     builder.switch_to(exit);
     // Coerce the AnyVal accumulator back to the declared result type. A sum-eligible union is
