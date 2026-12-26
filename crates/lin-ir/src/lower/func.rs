@@ -368,6 +368,8 @@ pub(crate) fn lower_function_expr_with_id(
     let body = retagged_body.as_ref().unwrap_or(body);
     let collapsed_body = super::coerce::collapse_alias_union_tail(body, ret_type);
     let body = collapsed_body.as_ref().unwrap_or(body);
+    let statement = super::swap::discarded(body, ctx).filter(|_| *ret_type == Type::Null);
+    let body = statement.as_ref().unwrap_or(body);
     let fid = group.as_ref().map(|g| g.1).or(forced_fid).unwrap_or_else(|| ctx.alloc_func_id());
 
     // Build param temps for the inner function.

@@ -9,7 +9,7 @@ use lin_common::Span;
 
 use super::expr::{expr_mentions, lower_expr};
 use super::{FuncBuilder, LowerCtx};
-use crate::ir::{CallTarget, Instruction, Intrinsic, Temp};
+use crate::ir::{CallTarget, FlatElemKind, Instruction, Intrinsic, Temp};
 
 /// `list[first]` and `list[second]` exchanged by the first `len` statements.
 pub(super) struct Swap<'a> {
@@ -20,11 +20,15 @@ pub(super) struct Swap<'a> {
 }
 
 /// Matches `val t = a[i]; a[i] = a[j]; a[j] = t`, and `val t = a[i]; val u = a[j]; a[i] = u; a[j] = t`,
-/// where `a` is a list, `i` and `j` are names, literals or arithmetic on them, and neither `t` nor `u`
-/// is used afterwards.
+/// where `a` is a list of anything but numbers, `t` and `u` are `val` or `var`, `i` and `j` are names,
+/// literals or arithmetic on them, and neither temporary is used afterwards.
 pub(super) fn swap_at<'a>(stmts: &'a [TypedStmt], block_expr: Option<&TypedExpr>, ctx: &LowerCtx) -> Option<Swap<'a>> {
     let (held, list, i, first_span) = element_binding(stmts.first()?, ctx)?;
     let TypedExpr::LocalGet { slot: a, ty: Type::Array(element), .. } = list else { return None };
+    // Numbers are read and written in place, which the call would only get in the way of.
+    if FlatElemKind::from_type(element).is_some() {
+        return None;
+    }
     let second_held = stmts.get(1).and_then(|s| element_binding(s, ctx));
     let len = if second_held.is_some() { 4 } else { 3 };
     let (first_set, second_set) = (element_store(stmts.get(len - 2)?, *a)?, element_store(stmts.get(len - 1)?, *a)?);
@@ -87,6 +91,60 @@ pub(super) fn joined_for_swap(
     across.then(|| TypedExpr::Block { stmts: joined, expr: last.clone(), ty: ty.clone(), span })
 }
 
+/// `e`, whose value nobody reads, rewritten to yield `Null` where one of its blocks ends in a swap
+/// whose last write is the block's value.
+pub(super) fn discarded(e: &TypedExpr, ctx: &LowerCtx) -> Option<TypedExpr> {
+    match e {
+        TypedExpr::Coerce { expr, to: Type::Null, .. } => discarded(expr, ctx),
+        TypedExpr::Block { stmts, expr, span, .. } => {
+            let (stmts, expr) = if matches!(expr.as_ref(), TypedExpr::IndexSet { .. }) {
+                let joined: Vec<TypedStmt> = stmts.iter().cloned().chain([TypedStmt::Expr((**expr).clone())]).collect();
+                let ends_in_swap = (joined.len().saturating_sub(4)..joined.len())
+                    .any(|i| swap_at(&joined[i..], None, ctx).is_some_and(|s| i + s.len == joined.len()));
+                if !ends_in_swap {
+                    return None;
+                }
+                (joined, TypedExpr::NullLit(*span))
+            } else {
+                (stmts.clone(), discarded(expr, ctx)?)
+            };
+            Some(TypedExpr::Block { stmts, expr: Box::new(expr), ty: Type::Null, span: *span })
+        }
+        TypedExpr::If { cond, then_br, else_br, span, .. } => {
+            let (then, other) = (discarded(then_br, ctx), discarded(else_br, ctx));
+            if then.is_none() && other.is_none() {
+                return None;
+            }
+            let null = |branch: TypedExpr| match branch.ty() {
+                Type::Null | Type::Never => branch,
+                _ => TypedExpr::Block {
+                    stmts: vec![TypedStmt::Expr(branch)],
+                    expr: Box::new(TypedExpr::NullLit(*span)),
+                    ty: Type::Null,
+                    span: *span,
+                },
+            };
+            Some(TypedExpr::If {
+                cond: cond.clone(),
+                then_br: Box::new(null(then.unwrap_or_else(|| (**then_br).clone()))),
+                else_br: Box::new(null(other.unwrap_or_else(|| (**else_br).clone()))),
+                result_type: Type::Null,
+                span: *span,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// [`discarded`] of the body of a callback written where its result is ignored.
+pub(super) fn discarding_callback(f: &TypedExpr, ctx: &LowerCtx) -> Option<TypedExpr> {
+    let mut f = f.clone();
+    let TypedExpr::Function { body, ret_type, .. } = &mut f else { return None };
+    **body = discarded(body, ctx)?;
+    *ret_type = Type::Null;
+    Some(f)
+}
+
 /// Both indices are checked, each where its element was read, and the slots exchanged.
 pub(super) fn lower_swap(swap: &Swap, builder: &mut FuncBuilder, ctx: &mut LowerCtx) {
     let list = lower_expr(swap.list, builder, ctx);
@@ -118,7 +176,9 @@ fn emit_intrinsic(builder: &mut FuncBuilder, intrinsic: Intrinsic, args: Vec<Tem
 
 /// `val slot = list[key]`, at the element's own type, where nothing outside the block sees `slot`.
 fn element_binding<'a>(stmt: &'a TypedStmt, ctx: &LowerCtx) -> Option<(usize, &'a TypedExpr, &'a TypedExpr, Span)> {
-    let TypedStmt::Val { slot, value: TypedExpr::Index { object, key, result_type, span }, ty, .. } = stmt else {
+    let (TypedStmt::Val { slot, value: TypedExpr::Index { object, key, result_type, span }, ty, .. }
+    | TypedStmt::Var { slot, value: TypedExpr::Index { object, key, result_type, span }, ty, .. }) = stmt
+    else {
         return None;
     };
     let Type::Array(element) = object.ty() else { return None };
@@ -146,6 +206,10 @@ fn is_pure_index(e: &TypedExpr, held: usize) -> bool {
         TypedExpr::LocalGet { slot, ty, .. } => *slot != held && ty.is_integer(),
         TypedExpr::BinaryOp { left, op: BinOp::Add | BinOp::Sub | BinOp::Mul, right, .. } => {
             is_pure_index(left, held) && is_pure_index(right, held)
+        }
+        // A literal divisor other than zero cannot fault.
+        TypedExpr::BinaryOp { left, op: BinOp::Div | BinOp::Mod, right, result_type, .. } => {
+            result_type.is_integer() && matches!(right.as_ref(), TypedExpr::IntLit(d, ..) if *d > 0) && is_pure_index(left, held)
         }
         _ => false,
     }

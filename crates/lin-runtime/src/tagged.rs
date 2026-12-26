@@ -1227,31 +1227,39 @@ unsafe fn sort_perm_flat_numeric(arr: *const crate::array::LinArray, et: u8, n: 
     Some(out)
 }
 
-/// The keys of a comparator sort that is a difference of `Int32` keys, or `None` where two of them
-/// differ by more than an `Int32` holds: the comparator then wraps, and only it gives its order.
+/// Whether a comparator that subtracts two of `keys` orders them: not where two differ by more than
+/// an `Int32` holds, as the comparator then wraps, and only it gives its order.
+fn differences_order<T: Copy + Ord + Into<i64>>(keys: &[T]) -> bool {
+    let range = keys.iter().copied().min().zip(keys.iter().copied().max());
+    range.is_none_or(|(min, max)| max.into().checked_sub(min.into()).is_some_and(|d| d <= i32::MAX as i64))
+}
+
+/// The `Int32` keys of a comparator that subtracts them, where that orders them.
 pub(crate) unsafe fn difference_keys<'a>(arr: *const crate::array::LinArray) -> Option<&'a [i32]> {
     if (*arr).elem_tag != TAG_INT32 {
         return None;
     }
     let keys = std::slice::from_raw_parts((*arr).data as *const i32, (*arr).len as usize);
-    let (min, max) = keys.iter().fold((i32::MAX, i32::MIN), |(lo, hi), &k| (lo.min(k), hi.max(k)));
-    (keys.is_empty() || max as i64 - min as i64 <= i32::MAX as i64).then_some(keys)
+    differences_order(keys).then_some(keys)
 }
 
-/// A comparator sort by `a - b` (`b - a` when `descending`) of a flat `Int32` list, in place. Returns
-/// 0 and leaves the list alone where the comparator would overflow.
+/// A comparator sort by `a - b` (`b - a` when `descending`) of a flat `Int32` or `Int64` list, in
+/// place. Returns 0 and leaves the list alone where the comparator would not give that order.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sort_by_difference(arr: *mut crate::array::LinArray, descending: i32) -> i32 {
-    if difference_keys(arr).is_none() {
-        return 0;
+    unsafe fn sort<T: Copy + Ord + Into<i64>>(arr: *mut crate::array::LinArray, descending: i32) -> i32 {
+        let keys = std::slice::from_raw_parts_mut((*arr).data as *mut T, (*arr).len as usize);
+        if !differences_order(keys) {
+            return 0;
+        }
+        sort_in_order(keys, descending, T::cmp);
+        1
     }
-    let keys = std::slice::from_raw_parts_mut((*arr).data as *mut i32, (*arr).len as usize);
-    if descending != 0 {
-        keys.sort_unstable_by(|a, b| b.cmp(a));
-    } else {
-        keys.sort_unstable();
+    match (*arr).elem_tag {
+        TAG_INT32 => sort::<i32>(arr, descending),
+        TAG_INT64 => sort::<i64>(arr, descending),
+        _ => 0,
     }
-    1
 }
 
 fn sort_in_order<T>(items: &mut [T], descending: i32, cmp: impl Fn(&T, &T) -> std::cmp::Ordering) {
@@ -1342,15 +1350,28 @@ pub unsafe extern "C" fn lin_order_by_difference(
     order: *mut crate::array::LinArray,
     descending: i32,
 ) -> i32 {
-    let Some(keys) = difference_keys(keys) else { return 0 };
+    unsafe fn place<T>(keys: *const crate::array::LinArray, out: *mut i32, descending: i32) -> i32
+    where
+        T: Copy + Ord + Into<i64> + std::ops::Not<Output = T>,
+    {
+        let keys = std::slice::from_raw_parts((*keys).data as *const T, (*keys).len as usize);
+        if !differences_order(keys) {
+            return 0;
+        }
+        // `!k` reverses the order of every integer and keeps equal keys equal.
+        let packed = if descending != 0 {
+            sort_perm_int_keys(&keys.iter().map(|&k| !k).collect::<Vec<T>>(), out)
+        } else {
+            sort_perm_int_keys(keys, out)
+        };
+        packed as i32
+    }
     let out = (*order).data as *mut i32;
-    // `!k` reverses the order of every `Int32` and keeps equal keys equal.
-    let packed = if descending != 0 {
-        sort_perm_int_keys(&keys.iter().map(|&k| !k).collect::<Vec<i32>>(), out)
-    } else {
-        sort_perm_int_keys(keys, out)
-    };
-    packed as i32
+    match (*keys).elem_tag {
+        TAG_INT32 => place::<i32>(keys, out, descending),
+        TAG_INT64 => place::<i64>(keys, out, descending),
+        _ => 0,
+    }
 }
 
 /// `sortBy` permutation (std/array, via a `lin-runtime` FFI import): the stable ascending order of the
