@@ -1039,7 +1039,8 @@ impl Checker {
             // `types_compatible`). This lets a function declared as `: Cursor` that actually
             // returns a sealed struct propagate the sealed repr through recursive calls and if
             // merges instead of degrading every phi to a boxed TAG_MAP.
-            let promote_to_sealed = matches!((&declared, &body_ty),
+            // Not where the forward-declared signature has a reader, which holds the declared type.
+            let promote_to_sealed = !self.read_early.contains(&span.start) && matches!((&declared, &body_ty),
                 (Type::Object { fields: df, sealed: false, .. }, Type::Object { fields: bf, sealed: true, .. })
                 if df == bf);
             if promote_to_sealed { body_ty } else { declared }

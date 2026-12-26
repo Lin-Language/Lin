@@ -273,6 +273,10 @@ pub struct Checker {
     /// The functions, by the start of their span, whose declared record return type is the type of
     /// the hidden record parameter at this index (the body returns only that parameter).
     bound_returns: std::collections::HashMap<u32, crate::compat::BoundReturn>,
+    /// Functions (by the start of their span) whose name is read before their definition is checked,
+    /// by an earlier statement or by their own body. Such a reader holds the forward-declared
+    /// signature, so the definition returns exactly the declared type.
+    read_early: std::collections::HashSet<u32>,
     /// This module's identity tag (hash of its source). Every `type` declaration it makes gets the
     /// module-qualified id `Name@<tag>`, which is what `Type::Named` cycle references carry
     /// (simplification stage 3). Empty for tag-less checkers (unit tests, the LSP): ids are then
@@ -647,6 +651,7 @@ impl Checker {
             local_mix: Vec::new(),
             alias_written: false,
             bound_returns: std::collections::HashMap::new(),
+            read_early: std::collections::HashSet::new(),
             module_tag: String::new(),
             generic_tv_base: 0,
             import_module_tags: std::collections::HashMap::new(),
@@ -1832,6 +1837,46 @@ impl Checker {
         }
     }
 
+    /// Record in `read_early` the functions of `stmts` with a written return type whose name is read
+    /// no later than their definition, in one walk over the block.
+    fn note_early_reads(&mut self, stmts: &[lin_parse::ast::Stmt]) {
+        use std::collections::HashSet;
+        use lin_parse::ast::{Pattern, Stmt};
+        fn declared(stmt: &Stmt) -> Option<(&str, u32)> {
+            match stmt {
+                Stmt::Val { pattern: Pattern::Ident(name, _), value: Expr::Function { return_type: Some(_), span, .. }, .. } => {
+                    Some((name, span.start))
+                }
+                _ => None,
+            }
+        }
+        fn walk<'a>(e: &Expr, names: &HashSet<&'a str>, read: &mut HashSet<&'a str>) {
+            if let Expr::Ident(n, _) | Expr::DotCall { method: n, .. } = e {
+                if let Some(&name) = names.get(n.as_str()) {
+                    read.insert(name);
+                }
+            }
+            lin_parse::return_check::for_each_child(e, &mut |c| walk(c, names, read));
+        }
+        let names: HashSet<&str> = stmts.iter().filter_map(declared).map(|(name, _)| name).collect();
+        if names.is_empty() {
+            return;
+        }
+        let mut read = HashSet::new();
+        for stmt in stmts {
+            match stmt {
+                Stmt::Val { value, .. } | Stmt::Var { value, .. } | Stmt::Replace { value, .. } => walk(value, &names, &mut read),
+                Stmt::Expr(e) => walk(e, &names, &mut read),
+                _ => {}
+            }
+            if let Some((name, start)) = declared(stmt) {
+                if read.contains(name) {
+                    self.read_early.insert(start);
+                }
+            }
+        }
+    }
+
     /// Forward-declare `val name = (...) => ...` functions in `stmts` so that
     /// they can call each other (mutual recursion, ADR-024 equivalent).
     /// Called for module-level statements and for every block body, enabling
@@ -1839,6 +1884,7 @@ impl Checker {
     pub(crate) fn forward_declare_functions_in(&mut self, stmts: &[lin_parse::ast::Stmt]) {
         let plan = self.plan_record_params(stmts);
         self.bound_returns.extend(plan.bound_returns.iter().map(|(k, v)| (*k, v.clone())));
+        self.note_early_reads(stmts);
         for stmt in stmts {
             if let Stmt::Val { pattern, value, type_ann, .. } = stmt {
                 if let Expr::Function { type_params, params, return_type, span: fn_span, .. } = value {
