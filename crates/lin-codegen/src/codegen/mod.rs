@@ -1025,8 +1025,8 @@ impl<'ctx> Codegen<'ctx> {
     /// analysis), which in turn lets IRCE drop the per-iteration bounds checks and the loop vectorise.
     /// It is a call-site fact, not an attribute of the allocator, which would also cover arrays that
     /// arrive from elsewhere.
-    /// Raise `lin_string_byte_slice`'s error unless both byte offsets `at` into `string` fall between
-    /// characters. `asked` are the offsets as the program gave them.
+    /// Raise `lin_string_byte_slice`'s error unless both byte offsets `at` into `string`, which are in
+    /// order and at most `len`, fall between characters. `asked` are the offsets as the program gave them.
     fn emit_offsets_on_characters(
         &mut self,
         string: PointerValue<'ctx>,
@@ -1035,25 +1035,40 @@ impl<'ctx> Codegen<'ctx> {
         asked: [inkwell::values::IntValue<'ctx>; 2],
     ) {
         let i8_ty = self.context.i8_type();
+        let i64_ty = self.context.i64_type();
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let both = self.context.append_basic_block(llvm_fn, "kf_both");
+        let at_end = self.context.append_basic_block(llvm_fn, "kf_at_end");
+        let start_only = self.context.append_basic_block(llvm_fn, "kf_start_only");
         let fault = self.context.append_basic_block(llvm_fn, "kf_inside");
-        for at in at {
-            // The byte at `len` is the terminator or past the text, so it is read only when `at < len`.
-            let read = self.context.append_basic_block(llvm_fn, "kf_read");
-            let next = self.context.append_basic_block(llvm_fn, "kf_between");
-            let within = self.builder.int_compare(inkwell::IntPredicate::SLT, at, len, "kf_within");
-            self.builder.conditional_branch(within, read, next);
-            self.builder.position_at_end(read);
-            let offset = self.builder.int_s_extend_or_bit_cast(at, self.context.i64_type(), "kf_at64");
-            let data = unsafe { self.builder.gep(i8_ty, string, &[self.context.i64_type().const_int(16, false)], "kf_data") };
-            let byte_p = unsafe { self.builder.in_bounds_gep(i8_ty, data, &[offset], "kf_bytep") };
-            let byte = self.builder.load(i8_ty, byte_p, "kf_byte").into_int_value();
-            // UTF-8 continuation bytes are 0b10xxxxxx: below -64 as signed.
-            let inside = self.builder.int_compare(inkwell::IntPredicate::SLT, byte, i8_ty.const_int(-64i64 as u64, true), "kf_cont");
-            self.builder.conditional_branch(inside, fault, next);
-            self.builder.position_at_end(next);
-        }
-        let go_on = self.builder.get_insert_block().unwrap();
+        let go_on = self.context.append_basic_block(llvm_fn, "kf_between");
+        let [start, end] = at;
+        // Whether the byte at `offset < len` is a UTF-8 continuation byte, 0b10xxxxxx: below -64 as signed.
+        let inside = |s: &mut Self, offset: inkwell::values::IntValue<'ctx>| {
+            let offset = s.builder.int_s_extend_or_bit_cast(offset, i64_ty, "kf_at64");
+            let data = unsafe { s.builder.gep(i8_ty, string, &[i64_ty.const_int(16, false)], "kf_data") };
+            let byte_p = unsafe { s.builder.in_bounds_gep(i8_ty, data, &[offset], "kf_bytep") };
+            let byte = s.builder.load(i8_ty, byte_p, "kf_byte").into_int_value();
+            s.builder.int_compare(inkwell::IntPredicate::SLT, byte, i8_ty.const_int(-64i64 as u64, true), "kf_cont")
+        };
+        let end_within = self.builder.int_compare(inkwell::IntPredicate::SLT, end, len, "kf_end_within");
+        self.builder.conditional_branch(end_within, both, at_end);
+        self.builder.position_at_end(both);
+        // A branch each, weighted: merged into one test they cost more instructions.
+        let next = self.context.append_basic_block(llvm_fn, "kf_second");
+        let first = inside(self, start);
+        let br = self.builder.conditional_branch(first, fault, next);
+        self.set_branch_weights(br, 1, 2000);
+        self.builder.position_at_end(next);
+        let second = inside(self, end);
+        let br = self.builder.conditional_branch(second, fault, go_on);
+        self.set_branch_weights(br, 1, 2000);
+        self.builder.position_at_end(at_end);
+        let start_within = self.builder.int_compare(inkwell::IntPredicate::SLT, start, len, "kf_start_within");
+        self.builder.conditional_branch(start_within, start_only, go_on);
+        self.builder.position_at_end(start_only);
+        let first = inside(self, start);
+        self.builder.conditional_branch(first, fault, go_on);
         self.builder.position_at_end(fault);
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
