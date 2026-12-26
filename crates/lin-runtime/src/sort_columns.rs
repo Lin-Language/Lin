@@ -161,7 +161,7 @@ impl<'a> Column<'a> {
 }
 
 /// A float's bits, ordered as `sort_cmp_floats` orders the floats.
-fn float_head(v: f64) -> u64 {
+pub(crate) fn float_head(v: f64) -> u64 {
     if v.is_nan() {
         return u64::MAX;
     }

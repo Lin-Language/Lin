@@ -2743,6 +2743,7 @@ mod sort_order_tests {
 
     #[test]
     fn float_heads_order_as_the_floats() {
+        use crate::sort_columns::float_head;
         let floats = [f64::NEG_INFINITY, -1.5, -0.0, 0.0, f64::MIN_POSITIVE, 1.5, f64::INFINITY, f64::NAN, -f64::NAN];
         for a in floats {
             for b in floats {
