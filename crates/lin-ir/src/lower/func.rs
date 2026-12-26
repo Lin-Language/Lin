@@ -431,6 +431,7 @@ pub(crate) fn lower_function_expr_with_id(
         checked_read_temps: Default::default(),
         record_pointer_temps: Default::default(),
         window_loops: Vec::new(),
+        literals: Vec::new(),
         windows: Default::default(),
         window_keys: Default::default(),
         inbounds_keys: Default::default(),

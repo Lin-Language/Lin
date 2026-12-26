@@ -2003,6 +2003,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if let Some(branched) = branch_before_field_read(stmts, expr, ty, *span) {
                 return lower_expr(&branched, builder, ctx);
             }
+            if let Some(walked) = super::combinator::literal_into_loop(stmts, expr, ty, *span, builder, ctx) {
+                return lower_expr(&walked, builder, ctx);
+            }
             if let Some(joined) = super::swap::joined_for_swap(stmts, expr, ty, *span, ctx) {
                 return lower_expr(&joined, builder, ctx);
             }
