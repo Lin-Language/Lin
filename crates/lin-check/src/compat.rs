@@ -1783,11 +1783,11 @@ pub fn is_numeric_compatible(value: &Type, target: &Type) -> bool {
 }
 
 /// The member of a union that a number of type `from` is converted to on entering it: `None` where
-/// the union has `from` itself or no number it widens to without loss (spec §21). As for a literal,
+/// the union has `from` itself, holds `AnyVal`, or has no number it widens to without loss (spec §21). As for a literal,
 /// the narrowest integer member wins, a signed one before an unsigned, then `Float64`.
 pub fn number_member<'a>(from: &Type, members: &'a [Type]) -> Option<&'a Type> {
     let held = |m: &Type| m == from || (matches!(m, Type::IntLit(_)) && matches!(from, Type::Int32));
-    if !from.is_numeric() || members.iter().any(held) {
+    if !from.is_numeric() || members.iter().any(|m| m.is_any_val() || held(m)) {
         return None;
     }
     members

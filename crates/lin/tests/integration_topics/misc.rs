@@ -5473,3 +5473,44 @@ fn test_the_way_out_of_a_refused_list_of_numbers_works() {
     let fixed = format!("{head}two(a.map((x): Float64 | String => x), c)\n");
     assert_eq!(run(&fixed), ["[1.0]", "[3.5]"]);
 }
+
+/// A union that includes `AnyVal` has a place for every number: nothing is converted on the way in,
+/// and a join with one adds no number type to it.
+#[test]
+fn test_a_number_enters_a_union_with_any_val_as_it_is() {
+    let cases = [
+        "print(i8s.reduce(s, (acc, x) => if x == 1 then x else acc))",
+        "print(xs.reduce(s, (acc, x) => x))",
+        "print(pick(true, xs[0], s))",
+        "var v = s\n  v = xs[0]\n  print(v)",
+        "val l = [s]\n  l.push(xs[0])\n  print(l[1])",
+        "val f = (a: U): U => a\n  print(f(xs[0]))",
+        "xs.map((x): U => x).for(x => print(x))",
+        "val g = (a: U): Null => print(a)\n  xs.for(g)",
+        "val r: { \"a\": U } = { \"a\": xs[0] }\n  print(r[\"a\"])",
+        "val h: U = i8s[0]\n  print(h)",
+    ];
+    let printed = ["4.0", "1", "1", "1", "1", "1", "1", "1", "1", "-5"];
+    for union in [
+        "AnyVal",
+        "AnyVal | Null",
+        "AnyVal | Error",
+        "AnyVal | String",
+        "Float64 | AnyVal",
+        "Int64 | AnyVal",
+        "Float64[] | Int64 | AnyVal",
+        "Loose | Float64",
+    ] {
+        let number = if union == "Int64 | AnyVal" { "4i64" } else { "4.0" };
+        let mut source = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ reduce, map, for }} from \"std/iter\"\nimport {{ push }} from \"std/array\"\ntype Loose = AnyVal\ntype U = {union}\nval xs: Int32[] = [1]\nval i8s: Int8[] = [-5, 127]\nval pick = <T>(c: Boolean, a: T, b: T): T => if c then a else b\nval mk = (): U => {number}\n"
+        );
+        let mut expected: Vec<String> = Vec::new();
+        for (n, (case, out)) in cases.iter().zip(printed).enumerate() {
+            source.push_str(&format!("val case{n} = (s: U): Null =>\n  {case}\ncase{n}(mk())\n"));
+            let out = if n == 0 && number == "4i64" { "4" } else { out };
+            expected.push(out.to_string());
+        }
+        assert_eq!(run(&source), expected, "{union}");
+    }
+}
