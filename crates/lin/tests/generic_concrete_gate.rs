@@ -698,6 +698,11 @@ const TIGHTENINGS: &[(&str, &str)] = &[
 /// Fixes outside literal typing: master's specialisation printed a wrong value, this branch prints
 /// the concrete program's (the int x Float32 arithmetic fix, a concretely declared return).
 const FIXED_ROWS: &[(&str, &str)] = &[
+    // An `Int32` record field compared with a `UInt32` was compared bit for bit in master's codegen, so
+    // `-5 >= n` held; the two now compare by value, as in the concrete program.
+    ("rec_closure", "UInt32"),
+    ("rec_groupby", "UInt32"),
+    ("rec_partition", "UInt32"),
     // An unsigned integer meeting a float literal converted as signed in master's codegen, so
     // `255 + 0.5` at `UInt8` printed `-0.5`; it now converts unsigned, as the concrete program does.
     // Likewise one returned where the other branch is a float.
