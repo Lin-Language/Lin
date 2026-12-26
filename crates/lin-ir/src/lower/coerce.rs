@@ -742,18 +742,16 @@ fn merged_then_converted(value: &TypedExpr, slot_ty: &Type, builder: &mut FuncBu
     Some(lower_expr(&converted, builder, ctx))
 }
 
-/// A literal that spreads records, such as `{ ...p, "x": 1 }`, rewritten to name every field of
-/// the sealed record it builds: the fields taken from a spread are read at the spread's place in
-/// the literal, so a later entry that writes to the source does not change them. `None` unless
-/// every spread is a sealed record and every field has an entry that provides it, at a type the
-/// field stores as it is.
-fn spread_as_fields(
-    value: &TypedExpr,
-    slot_ty: &Type,
-    target_fields: &indexmap::IndexMap<String, Type>,
-    ctx: &mut LowerCtx,
-) -> Option<TypedExpr> {
-    let TypedExpr::MakeObject { fields, spreads, computed_fields, order, span, .. } = value else { return None };
+struct SpreadPlan {
+    sources: Vec<indexmap::IndexMap<String, Type>>,
+    order: Vec<ObjEntry>,
+    /// The entry, by position in `order`, that each key's value comes from.
+    provider: std::collections::HashMap<String, usize>,
+}
+
+/// Where each field of a spread literal comes from, if `spread_as_fields` can build it.
+fn spread_plan(value: &TypedExpr, target_fields: &indexmap::IndexMap<String, Type>) -> Option<SpreadPlan> {
+    let TypedExpr::MakeObject { fields, spreads, computed_fields, order, .. } = value else { return None };
     if !computed_fields.is_empty() {
         return None;
     }
@@ -778,17 +776,48 @@ fn spread_as_fields(
             ObjEntry::Computed(_) => return None,
         }
     }
-    // Each value goes into its field as it is: nothing here converts one.
+    // Each value goes into its field as it is: nothing here converts one. A string literal type is
+    // stored as a string.
+    let as_is = |target: &Type, have: &Type| target.stores_as_is(have) || matches!((target, have), (Type::Str, Type::StrLit(_)));
     let typed_as_target = target_fields.iter().all(|(key, target)| {
         provider.get(key).is_some_and(|&at| match order[at] {
-            ObjEntry::Field(i) => target.stores_as_is(&fields[i].1.ty()),
-            ObjEntry::Spread(i) => target.stores_as_is(&sources[i][key]),
+            ObjEntry::Field(i) => as_is(target, &fields[i].1.ty()),
+            ObjEntry::Spread(i) => as_is(target, &sources[i][key]),
             ObjEntry::Computed(_) => false,
         })
     });
     if !typed_as_target {
         return None;
     }
+    Some(SpreadPlan { sources, order, provider })
+}
+
+/// The variant of `sum` that a spread literal builds, as its discriminant and fields.
+fn spread_variant(value: &TypedExpr, sum: &Type) -> Option<(String, String, indexmap::IndexMap<String, Type>)> {
+    let TypedExpr::MakeObject { spreads, ty, .. } = value else { return None };
+    if spreads.is_empty() {
+        return None;
+    }
+    let key = crate::repr::sum_type_discriminant_of(sum)?;
+    let Type::Object { fields: built, .. } = ty else { return None };
+    let Some(Type::StrLit(disc)) = built.get(&key) else { return None };
+    let fields = crate::repr::sumnode_variant_by_disc(sum, disc)?;
+    Some((key, disc.clone(), fields))
+}
+
+/// A literal that spreads records, such as `{ ...p, "x": 1 }`, rewritten to name every field of
+/// the sealed record it builds: the fields taken from a spread are read at the spread's place in
+/// the literal, so a later entry that writes to the source does not change them. `None` unless
+/// every spread is a sealed record and every field has an entry that provides it, at a type the
+/// field stores as it is.
+fn spread_as_fields(
+    value: &TypedExpr,
+    slot_ty: &Type,
+    target_fields: &indexmap::IndexMap<String, Type>,
+    ctx: &mut LowerCtx,
+) -> Option<TypedExpr> {
+    let SpreadPlan { sources, order, provider } = spread_plan(value, target_fields)?;
+    let TypedExpr::MakeObject { fields, spreads, span, .. } = value else { return None };
 
     let mut stmts = Vec::new();
     let mut built = Vec::new();
@@ -1106,6 +1135,7 @@ fn builds_sum_literal(value: &TypedExpr, sum: &Type) -> bool {
                 })
             })
         }
+        TypedExpr::MakeObject { .. } => spread_variant(value, sum).is_some_and(|(_, _, variant)| spread_plan(value, &variant).is_some()),
         _ => false,
     }
 }
@@ -1145,6 +1175,19 @@ pub(crate) fn try_lower_sum_literal(
     let slot_ty = &canon;
     if !crate::repr::sum_type_eligible(slot_ty) || !builds_sum_literal(value, slot_ty) {
         return None;
+    }
+    // A spread literal of a known variant names every field, so it is built like any other.
+    if let Some((key, disc, variant)) = spread_variant(value, slot_ty) {
+        let record = Type::sealed_object(variant.clone());
+        let mut fieldwise = spread_as_fields(value, &record, &variant, ctx)?;
+        if let TypedExpr::Block { expr, .. } = &mut fieldwise {
+            if let TypedExpr::MakeObject { fields, .. } = expr.as_mut() {
+                for (_, v) in fields.iter_mut().filter(|(k, _)| *k == key) {
+                    *v = TypedExpr::StringLit(disc.clone(), Type::StrLit(disc.clone()), v.span());
+                }
+            }
+        }
+        return try_lower_sum_literal(&fieldwise, slot_ty, builder, ctx);
     }
     // A literal that ends a block or a branch is built into the node where it is written.
     match value {
