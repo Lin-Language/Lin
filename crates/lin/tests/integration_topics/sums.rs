@@ -15650,3 +15650,101 @@ kept[2] = held
     let out = run_expect_err(src);
     assert!(out.contains("array index 2 out of bounds"), "{out}");
 }
+
+// Every place an object literal can be written, against every kind of slot that holds a sum, with the
+// literal written out, spread from a known variant and chosen by an `if`.
+#[test]
+fn test_sum_literal_positions_by_slot_type() {
+    let plain = r#"{ "state": "closed", "id": 8, "why": "n" }"#;
+    let other = r#"{ "state": "closed", "id": 0, "why": "z" }"#;
+    let v = r#"{"state": "closed", "id": 8, "why": "n"}"#;
+    let slots = [("a", "A"), ("an", "A | Null"), ("as", "A | String"), ("ar", "A | R"), ("ans", "A | Null | String")];
+    let cond = format!("if k > 0 then {plain} else {plain}");
+    let forms = [("plain", plain), ("spread", r#"{ ...c, "id": 8 }"#), ("cond", cond.as_str())];
+    let mut src = format!(
+        r#"import {{ print }} from "std/io"
+import {{ push }} from "std/array"
+import {{ map }} from "std/iter"
+type C = {{ "state": "closed", "id": Int32, "why": String }}
+type D = {{ "state": "held", "id": Int32 }}
+type A = C | D
+type R = {{ "id": Int32 }}
+val k = 1
+val c: C = {plain}
+"#
+    );
+    let mut calls = String::new();
+    let mut expected: Vec<String> = Vec::new();
+    let mut at: Vec<String> = Vec::new();
+    for (s, t) in slots {
+        src.push_str(&format!(
+            "type W_{s} = {{ \"f\": {t} }}\ntype O_{s} = {{ \"tag\": \"o\", \"inner\": {t} }} | {{ \"tag\": \"e\" }}\nval take_{s} = (v: {t}): Null => print(v)\n"
+        ));
+        for (form, l) in forms {
+            let p = if form == "cond" { format!("({l})") } else { l.to_string() };
+            src.push_str(&format!("val ret_{s}_{form} = (): {t} =>\n  return {l}\n"));
+            let list = format!("[{v}]");
+            let keyed = |key: &str| format!("{{\"{key}\": {v}}}");
+            let positions: [(&str, String, Vec<String>); 14] = [
+                ("listlit", format!("val x: ({t})[] = [{p}]\n  print(x)"), vec![list.clone()]),
+                ("index", format!("val x: ({t})[] = [{other}]\n  x[0] = {l}\n  print(x)"), vec![list.clone()]),
+                ("push", format!("val x: ({t})[] = []\n  push(x, {p})\n  print(x)"), vec![list.clone()]),
+                ("maplit", format!("val x: {{ String: {t} }} = {{ \"k\": {p} }}\n  print(x)"), vec![keyed("k")]),
+                ("mapstore", format!("val x: {{ String: {t} }} = {{}}\n  x[\"k\"] = {l}\n  print(x)"), vec![keyed("k")]),
+                ("reclit", format!("val x: W_{s} = {{ \"f\": {p} }}\n  print(x)"), vec![keyed("f")]),
+                ("recstore", format!("val x: W_{s} = {{ \"f\": {other} }}\n  x[\"f\"] = {l}\n  print(x)"), vec![keyed("f")]),
+                ("var", format!("var x: {t} = {l}\n  print(x)\n  x = {l}\n  print(x)"), vec![v.to_string(), v.to_string()]),
+                ("arg", format!("take_{s}({p})"), vec![v.to_string()]),
+                ("ret", format!("print(ret_{s}_{form}())"), vec![v.to_string()]),
+                ("closure", format!("print([1, 2].map((i: Int32): {t} => {l}))"), vec![format!("[{v}, {v}]")]),
+                ("marm", format!("val x: {t} = match k\n    is 1 => {l}\n    else => {l}\n  print(x)"), vec![v.to_string()]),
+                ("iarm", format!("val x: {t} = if k > 0 then\n    {l}\n  else\n    {l}\n  print(x)"), vec![v.to_string()]),
+                ("nested", format!("val x: O_{s} = {{ \"tag\": \"o\", \"inner\": {p} }}\n  print(x)"), vec![format!("{{\"tag\": \"o\", \"inner\": {v}}}")]),
+            ];
+            for (position, body, prints) in positions {
+                calls.push_str(&format!("val t_{s}_{position}_{form} = (): Null =>\n  {body}\nt_{s}_{position}_{form}()\n"));
+                for line in prints {
+                    at.push(format!("{t} / {position} / {form}"));
+                    expected.push(line);
+                }
+            }
+        }
+    }
+    src.push_str(&calls);
+    let got = run(&src);
+    for (i, (g, e)) in got.iter().zip(&expected).enumerate() {
+        assert_eq!(g, e, "{}", at[i]);
+    }
+    assert_eq!(got.len(), expected.len());
+}
+
+// A variant field typed as a sum or `Null` is a whole tagged slot of the node, whether the value is
+// written as a literal or read from somewhere.
+#[test]
+fn test_variant_field_holding_a_sum_or_null_has_room_for_it() {
+    let out = run(r#"import { print } from "std/io"
+import { range, for } from "std/iter"
+type C = { "state": "closed", "id": Int32, "why": String }
+type D = { "state": "held", "id": Int32 }
+type A = C | D
+type O = { "tag": "o", "inner": A | Null, "after": String } | { "tag": "e" }
+val c: C = { "state": "closed", "id": 8, "why": "n" }
+range(0, 200).for(i =>
+  val x: O = { "tag": "o", "inner": c, "after": "s${i}" }
+  val y: O = { "tag": "o", "inner": { "state": "held", "id": i }, "after": "t${i}" }
+  val z: O = { "tag": "o", "inner": null, "after": "u${i}" }
+  if i == 199 then
+    print(x)
+    print(y)
+    print(z)
+)
+"#);
+    assert_eq!(
+        out,
+        [
+            r#"{"tag": "o", "inner": {"state": "closed", "id": 8, "why": "n"}, "after": "s199"}"#,
+            r#"{"tag": "o", "inner": {"state": "held", "id": 199}, "after": "t199"}"#,
+            r#"{"tag": "o", "inner": null, "after": "u199"}"#,
+        ]
+    );
+}
