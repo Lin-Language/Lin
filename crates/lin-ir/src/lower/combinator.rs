@@ -2314,6 +2314,10 @@ fn call_body_direct(
 
 /// `for(iterable, body)` → index loop calling `body(elem)` for side effects; returns Null.
 pub(crate) fn lower_for(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    if let Some(callback) = args.get(1).and_then(|f| super::swap::discarding_callback(f, ctx)) {
+        let args = [args[0].clone(), callback];
+        return scoped(builder, |b| lower_for_step(&args, b, ctx));
+    }
     scoped(builder, |b| lower_for_step(args, b, ctx))
 }
 

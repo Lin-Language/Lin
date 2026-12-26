@@ -1113,12 +1113,23 @@ impl<'ctx> Codegen<'ctx> {
                 let at = cg.builder.int_add(at, i64_ty.const_int(word, false), "swap_word");
                 unsafe { cg.builder.gep(i64_ty, data, &[at], "swap_slot") }
             };
+            // Unordered atomics are plain moves that LLVM does not merge: neighbouring slots swapped as
+            // one 16-byte pair stall on the pair the previous swap of a sort stored.
+            let unordered = |value: Option<inkwell::values::InstructionValue<'ctx>>| {
+                let access = value.expect("a load or a store");
+                access.set_atomic_ordering(inkwell::AtomicOrdering::Unordered).expect("a load or a store");
+                access.set_alignment(8).expect("a load or a store");
+            };
             for word in 0..words {
                 let (a, b) = (slot(self, args[1], word), slot(self, args[2], word));
                 let x = self.builder.load(i64_ty, a, "swap_x");
                 let y = self.builder.load(i64_ty, b, "swap_y");
-                self.builder.store(a, y);
-                self.builder.store(b, x);
+                unordered(x.as_instruction_value());
+                unordered(y.as_instruction_value());
+                for (at, value) in [(a, y), (b, x)] {
+                    self.builder.store(at, value);
+                    unordered(self.builder.get_insert_block().and_then(|block| block.get_last_instruction()));
+                }
             }
             self.builder.unconditional_branch(done);
         }

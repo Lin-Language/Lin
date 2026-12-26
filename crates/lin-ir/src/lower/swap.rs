@@ -72,9 +72,8 @@ pub(super) fn swap_at<'a>(stmts: &'a [TypedStmt], block_expr: Option<&TypedExpr>
     Some(Swap { len, list, first: (i, first_span), second: (j, second_span) })
 }
 
-/// A block whose swap does not lie within its statements, rewritten so that it does: the last write
-/// is the block's value, or a function body keeps its last statements in a block of their own, ahead
-/// of its `Null`.
+/// A block whose last statements a function body keeps in a block of their own, ahead of its `Null`,
+/// read as one block when a swap runs across the two.
 pub(super) fn joined_for_swap(
     stmts: &[TypedStmt],
     expr: &TypedExpr,
@@ -82,14 +81,6 @@ pub(super) fn joined_for_swap(
     span: Span,
     ctx: &LowerCtx,
 ) -> Option<TypedExpr> {
-    if let TypedExpr::IndexSet { object, key, value, .. } = expr {
-        let joined: Vec<TypedStmt> = stmts.iter().cloned().chain([TypedStmt::Expr(expr.clone())]).collect();
-        let ends_in_swap = (joined.len().saturating_sub(4)..joined.len())
-            .any(|i| swap_at(&joined[i..], None, ctx).is_some_and(|s| i + s.len == joined.len()));
-        // The value written is the element now in that slot.
-        let written = TypedExpr::Index { object: object.clone(), key: key.clone(), result_type: value.ty(), span };
-        return ends_in_swap.then(|| TypedExpr::Block { stmts: joined, expr: Box::new(written), ty: ty.clone(), span });
-    }
     let TypedExpr::Block { stmts: tail, expr: last, ty: Type::Null, .. } = expr else { return None };
     if !matches!(last.as_ref(), TypedExpr::NullLit(_)) || tail.len() > 3 {
         return None;
@@ -98,6 +89,60 @@ pub(super) fn joined_for_swap(
     let across = (stmts.len().saturating_sub(3)..stmts.len())
         .any(|i| swap_at(&joined[i..], Some(last), ctx).is_some_and(|s| i + s.len > stmts.len()));
     across.then(|| TypedExpr::Block { stmts: joined, expr: last.clone(), ty: ty.clone(), span })
+}
+
+/// `e`, whose value nobody reads, rewritten to yield `Null` where one of its blocks ends in a swap
+/// whose last write is the block's value.
+pub(super) fn discarded(e: &TypedExpr, ctx: &LowerCtx) -> Option<TypedExpr> {
+    match e {
+        TypedExpr::Coerce { expr, to: Type::Null, .. } => discarded(expr, ctx),
+        TypedExpr::Block { stmts, expr, span, .. } => {
+            let (stmts, expr) = if matches!(expr.as_ref(), TypedExpr::IndexSet { .. }) {
+                let joined: Vec<TypedStmt> = stmts.iter().cloned().chain([TypedStmt::Expr((**expr).clone())]).collect();
+                let ends_in_swap = (joined.len().saturating_sub(4)..joined.len())
+                    .any(|i| swap_at(&joined[i..], None, ctx).is_some_and(|s| i + s.len == joined.len()));
+                if !ends_in_swap {
+                    return None;
+                }
+                (joined, TypedExpr::NullLit(*span))
+            } else {
+                (stmts.clone(), discarded(expr, ctx)?)
+            };
+            Some(TypedExpr::Block { stmts, expr: Box::new(expr), ty: Type::Null, span: *span })
+        }
+        TypedExpr::If { cond, then_br, else_br, span, .. } => {
+            let (then, other) = (discarded(then_br, ctx), discarded(else_br, ctx));
+            if then.is_none() && other.is_none() {
+                return None;
+            }
+            let null = |branch: TypedExpr| match branch.ty() {
+                Type::Null | Type::Never => branch,
+                _ => TypedExpr::Block {
+                    stmts: vec![TypedStmt::Expr(branch)],
+                    expr: Box::new(TypedExpr::NullLit(*span)),
+                    ty: Type::Null,
+                    span: *span,
+                },
+            };
+            Some(TypedExpr::If {
+                cond: cond.clone(),
+                then_br: Box::new(null(then.unwrap_or_else(|| (**then_br).clone()))),
+                else_br: Box::new(null(other.unwrap_or_else(|| (**else_br).clone()))),
+                result_type: Type::Null,
+                span: *span,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// [`discarded`] of the body of a callback written where its result is ignored.
+pub(super) fn discarding_callback(f: &TypedExpr, ctx: &LowerCtx) -> Option<TypedExpr> {
+    let mut f = f.clone();
+    let TypedExpr::Function { body, ret_type, .. } = &mut f else { return None };
+    **body = discarded(body, ctx)?;
+    *ret_type = Type::Null;
+    Some(f)
 }
 
 /// Both indices are checked, each where its element was read, and the slots exchanged.

@@ -16235,7 +16235,7 @@ print("${total} ${asList} ${ns}")
             .unwrap()
             .to_string()
     };
-    for name in ["withVar", "divided", "ifEnds", "elseToo", "valueUsed"] {
+    for name in ["withVar", "divided", "ifEnds", "elseToo"] {
         assert!(body(name).contains("swap_slot"), "{name} copies its elements:\n{}", body(name));
     }
     assert!(!body("numbers").contains("lin_list_swap"), "a number swap takes the call:\n{}", body("numbers"));
