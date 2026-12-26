@@ -840,6 +840,7 @@ impl Checker {
     }
 
     fn check_module_pass(&mut self, module: &Module) -> Result<TypedModule, Vec<Diagnostic>> {
+        self.diagnostics.extend(module.warnings.iter().cloned());
         self.diagnostics.extend(lin_parse::return_check::check_return_placement(module));
         self.mocked_exports.extend(same_record::replaced_exports(module));
         crate::compat::reset_type_param_names();

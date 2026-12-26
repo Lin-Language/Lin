@@ -7346,23 +7346,48 @@ print(1)
 }
 
 #[test]
-fn test_a_keyword_where_a_name_is_wanted_is_named_as_one() {
+fn test_a_keyword_where_a_declaration_needs_a_name_is_named_as_one() {
     for (src, word) in [
         ("val when = 1\n", "when"),
         ("var is = 2\n", "is"),
         ("export val as = 1\n", "as"),
         ("val null = 1\n", "null"),
-        ("val f = (when: Int32) => 1\n", "when"),
-        ("val f = (a: Int32, has: Int32) => a\n", "has"),
         ("val f = [1].map(when => 1)\n", "when"),
         ("val match = (x: Int32) => x\n", "match"),
         ("val { when } = { \"when\": 1 }\n", "when"),
-        ("val { \"a\": then } = { \"a\": 1 }\n", "then"),
-        ("val [type, b] = [1, 2]\n", "type"),
     ] {
         let (ok, output) = check_source(src);
         assert!(!ok && output.contains(&format!("`{word}` is a keyword and cannot be used as a name")), "{src}{output}");
     }
+}
+
+#[test]
+fn test_a_keyword_a_pattern_would_bind_is_accepted_with_a_warning() {
+    for (src, word) in [
+        ("val f = (when: Int32) => 1\n", "when"),
+        ("val f = (type: Int32): Int32 => 1\n", "type"),
+        ("val f = (a: Int32, has: Int32) => a\n", "has"),
+        ("val { \"a\": else } = { \"a\": 1 }\n", "else"),
+        ("val [is, b] = [1, 2]\n", "is"),
+        ("val f = (x: Int32) =>\n  match x\n    is then => 1\n", "then"),
+    ] {
+        let (ok, output) = check_source(src);
+        assert!(ok && output.contains(&format!("`{word}` is a keyword, so nothing is bound to it")), "{src}{output}");
+    }
+    let out = run(
+        r#"import { print } from "std/io"
+import { map } from "std/iter"
+print("${[4, 5].map((type, i) => i)}")
+"#,
+    );
+    assert_eq!(out, ["[0, 1]"]);
+}
+
+#[test]
+fn test_a_use_of_an_ignored_keyword_says_it_is_one() {
+    let (ok, output) = check_source("val f = (type: Int32): Int32 => type\n");
+    assert!(!ok && output.contains("`type` is a keyword and cannot be used as a name"), "{output}");
+    assert!(!output.contains("unexpected token"), "{output}");
 }
 
 #[test]
