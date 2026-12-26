@@ -116,7 +116,8 @@ val substringBytes = (s: String, start: Int32, end: Int32): String
 ```
 
 Substring by UTF-8 BYTE offsets: the byte-view companion to `byteAt` and `lengthBytes`. Offsets
-must fall on codepoint boundaries (they do when taken from a `byteAt` scan of ASCII delimiters).
+must fall on codepoint boundaries (they do when taken from a `byteAt` scan of ASCII delimiters);
+an offset inside a character is a runtime error.
 Negative offsets count from the byte end; out-of-range offsets clamp.
 - **`s`** — the source string.
 - **`start`** — the start byte offset (inclusive).
