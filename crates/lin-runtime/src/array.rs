@@ -140,6 +140,8 @@ unsafe fn alloc_header() -> *mut LinArray {
     }
     (*arr).elem_stride = 0;
     (*arr).front = 0;
+    // A list of one-byte flags keeps its shape here, and becomes a tagged list that reads it.
+    (*arr).elem_named_desc = std::ptr::null();
     arr
 }
 

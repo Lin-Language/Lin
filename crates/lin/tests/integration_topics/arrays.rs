@@ -17071,3 +17071,35 @@ print(v)
         assert!(err.contains(message), "{list}: {err}");
     }
 }
+
+/// Emptied lists of flags become tagged lists when a list type is tested, and take flags again, in
+/// memory other lists have just used.
+#[test]
+fn test_bool_list_emptied_and_tested_takes_flags_again() {
+    let src = r#"
+import { print } from "std/io"
+import { push, pop, length, slice } from "std/array"
+import { for, range, map } from "std/iter"
+var kept = 0
+range(0, 2000).for(i =>
+  val noise = ["${i}, false, ", "x", "y", "z"]
+  val made: Boolean[] = range(0, 3).map(j => j == 0)
+  val cut = made.slice(1, 1)
+  made.pop()
+  made.pop()
+  made.pop()
+  val lists: Boolean[][] = [made, cut]
+  lists.for(l =>
+    val a: AnyVal = l
+    if a is String[] then kept = kept + 1
+    l.push(true)
+    l.push(noise.length() == 4)
+    kept = kept + l.length()
+  )
+)
+print(kept)
+"#;
+    let expected = ["12000"];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_rc_exact(src), expected);
+}
