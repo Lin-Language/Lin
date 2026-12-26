@@ -34,6 +34,7 @@ unsafe fn element<const BORROW: bool>(arr: *const LinArray, idx: i64) -> crate::
         TAG_INT32 => set(TAG_INT32, *(data as *const i32).add(at) as i64 as u64),
         TAG_INT64 => set(TAG_INT64, *(data as *const i64).add(at) as u64),
         TAG_UINT8 => set(TAG_INT32, *(data as *const u8).add(at) as u64),
+        TAG_BOOL => set(TAG_BOOL, *(data as *const u8).add(at) as u64),
         TAG_INT8 => set(TAG_INT32, *(data as *const i8).add(at) as i64 as u64),
         TAG_UINT16 => set(TAG_INT32, *(data as *const u16).add(at) as u64),
         TAG_INT16 => set(TAG_INT32, *(data as *const i16).add(at) as i64 as u64),

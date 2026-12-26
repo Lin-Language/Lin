@@ -990,6 +990,9 @@ impl<'ctx> Codegen<'ctx> {
             if Self::is_flat_scalar(result_ty) && matches!(obj_ty, Type::FixedArray(_)) {
                 return self.tuple_scalar_get(container, idx, result_ty, proven_inbounds);
             }
+            if matches!(result_ty, Type::Bool) {
+                return self.bool_array_get(container, idx, proven_inbounds);
+            }
             let slot = self.tagged_array_slot(container, idx);
             return self.unbox_slot_to_type(slot, result_ty);
         }

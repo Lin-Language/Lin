@@ -1893,10 +1893,17 @@ impl<'ctx> Codegen<'ctx> {
                     self.builder.position_at_end(exit);
                     return arr;
                 }
-                if Self::is_flat_scalar(&fill_ty) {
+                if Self::is_flat_scalar(&fill_ty) || matches!(fill_ty, Type::Bool) && matches!(ret_ty, Type::Array(e) if **e == Type::Bool) {
                     let suffix = Self::flat_suffix(&fill_ty);
                     let fn_name = format!("lin_flat_array_alloc_filled_{}", suffix);
-                    let llvm_elem_ty = self.llvm_type(&fill_ty);
+                    // The runtime takes a flag as a byte.
+                    let (llvm_elem_ty, fill_val) = if matches!(fill_ty, Type::Bool) {
+                        let i8_ty = self.context.i8_type();
+                        let byte = self.builder.int_z_extend(fill_val.into_int_value(), i8_ty, "ir_fill_flag");
+                        (i8_ty.into(), byte.into())
+                    } else {
+                        (self.llvm_type(&fill_ty), fill_val)
+                    };
                     let alloc_fn = self.get_or_declare_fn(&fn_name,
                         ptr_ty.fn_type(&[i64_ty.into(), llvm_elem_ty.into()], false));
                     let arr = self.builder.call(alloc_fn, &[n_i64.into(), fill_val.into()], "ir_fillflat").try_as_basic_value().unwrap_basic();

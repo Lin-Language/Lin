@@ -4235,7 +4235,7 @@ impl<'ctx> Codegen<'ctx> {
                                 }
                                 spread_here(self, usize::MAX, &mut spread_idx);
                                 arr_v
-                            } else if Self::is_flat_scalar(elem_ty) {
+                            } else if Self::is_flat_scalar(elem_ty) || matches!(elem_ty, Type::Bool) {
                                 let suffix = Self::flat_suffix(elem_ty);
                                 let alloc_fn = self.get_or_declare_fn(
                                     &format!("lin_flat_array_alloc_{}", suffix),

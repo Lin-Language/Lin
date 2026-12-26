@@ -1931,6 +1931,7 @@ pub unsafe extern "C-unwind" fn lin_push_dyn(arr: *mut LinArray, tagged: *const 
         let tag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
         let payload = if tagged.is_null() { 0u64 } else { (*tagged).payload };
         match elem_tag {
+            TAG_BOOL => lin_flat_array_push_bool(arr, payload as u8),
             TAG_INT32 => {
                 let v = match tag {
                     TAG_INT32 => payload as i32,
@@ -2131,6 +2132,7 @@ unsafe fn check_flat_value(elem_tag: u8, tagged: *const crate::tagged::TaggedVal
     let vtag = if tagged.is_null() { TAG_NULL } else { (*tagged).tag };
     let range: (i128, i128) = match elem_tag {
         TAG_BOOL if vtag == TAG_BOOL => return None,
+        TAG_BOOL => crate::shape::Misfit::Value(None).fault("list"),
         TAG_FLOAT32 | TAG_FLOAT64 if matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64 | TAG_INT32) => return None,
         TAG_FLOAT32 | TAG_FLOAT64 if is_number_tag(vtag) => {
             let number = crate::decode::exact_int(vtag, (*tagged).payload).unwrap_or(0) as f64;
@@ -2144,7 +2146,7 @@ unsafe fn check_flat_value(elem_tag: u8, tagged: *const crate::tagged::TaggedVal
         TAG_UINT16 => (0, u16::MAX as i128),
         TAG_UINT32 => (0, u32::MAX as i128),
         TAG_UINT64 => (0, u64::MAX as i128),
-        TAG_BOOL | TAG_FLOAT32 | TAG_FLOAT64 => (0, -1),
+        TAG_FLOAT32 | TAG_FLOAT64 => (0, -1),
         _ => return None,
     };
     if matches!(vtag, TAG_FLOAT32 | TAG_FLOAT64) && range.0 <= range.1 {
@@ -2637,6 +2639,10 @@ pub unsafe extern "C-unwind" fn lin_array_get_tagged(arr: *const LinArray, idx: 
             );
             return out_tv;
         }
+        TAG_BOOL => {
+            let v = *((*arr).data as *const u8).add(idx as usize);
+            return crate::tagged::lin_box_bool(u8::from(v != 0)) as *mut TaggedVal;
+        }
         _ => {}
     }
     // Remaining arms allocate a fresh box (floats / UInt64 / tagged copy).
@@ -2879,9 +2885,15 @@ pub unsafe extern "C-unwind" fn lin_list_joined(
             out
         } else {
             let rest = copy(parts[1]);
-            let out = if want_tag == 0xFF {
+            let out = if want_tag == 0xFF && (*out).elem_tag == 0xFF {
                 append_tagged(out, rest);
                 out
+            } else if want_tag == 0xFF {
+                let both = lin_array_alloc(((*out).len + (*rest).len).max(4));
+                append_tagged(both, out);
+                append_tagged(both, rest);
+                lin_array_release(out);
+                both
             } else {
                 // Both copies are flat now.
                 let joined = lin_list_joined(out, 0, 0, 0, rest, 0, 0, 0, 0, want_tag);
@@ -2979,6 +2991,16 @@ unsafe fn array_elem_num(arr: *const LinArray, i: usize) -> (i128, f64, bool) {
 #[cold]
 unsafe fn append_converted(dst: *mut LinArray, src: *const LinArray) {
     use crate::tagged::*;
+    if (*dst).elem_tag == TAG_BOOL {
+        for k in 0..(*src).len as usize {
+            let elem = array_elem_as_tagged(src, k);
+            if elem.tag != TAG_BOOL {
+                crate::shape::Misfit::Value(None).fault("list");
+            }
+            lin_flat_array_push_bool(dst, elem.payload as u8);
+        }
+        return;
+    }
     for k in 0..(*src).len as usize {
         let (int, float, is_float) = array_elem_num(src, k);
         match (*dst).elem_tag {
@@ -3094,6 +3116,7 @@ pub unsafe extern "C-unwind" fn lin_array_slice_dyn(arr: *const u8, start: i64, 
         TAG_INT16 => lin_flat_array_slice_i16(lin_arr, start, end),
         TAG_UINT32 => lin_flat_array_slice_u32(lin_arr, start, end),
         TAG_UINT64 => lin_flat_array_slice_u64(lin_arr, start, end),
+        TAG_BOOL => lin_flat_array_slice_bool(lin_arr, start, end),
         // Unknown tag: fall back to a tagged slice (treats elements as 16-byte TaggedVals).
         _ => lin_array_slice_tagged(lin_arr, start, end),
     };
@@ -3170,6 +3193,7 @@ unsafe fn append_tagged(out: *mut LinArray, src: *const LinArray) {
         TAG_INT16   => lin_flat_to_tagged_i16(src),
         TAG_UINT32  => lin_flat_to_tagged_u32(src),
         TAG_UINT64  => lin_flat_to_tagged_u64(src),
+        TAG_BOOL    => lin_flat_to_tagged_bool(src),
         _ => { lin_array_concat_into_retaining(out, src); return; }
     };
     // `widened` is a fresh +1 temp whose boxed scalars are MOVED into `out`; freeing it
@@ -3217,6 +3241,7 @@ pub unsafe extern "C-unwind" fn lin_array_concat_dyn(a: *const u8, b: *const u8)
             TAG_INT16   => flat_cat!(lin_flat_array_alloc_i16, lin_flat_array_concat_into_i16),
             TAG_UINT32  => flat_cat!(lin_flat_array_alloc_u32, lin_flat_array_concat_into_u32),
             TAG_UINT64  => flat_cat!(lin_flat_array_alloc_u64, lin_flat_array_concat_into_u64),
+            TAG_BOOL    => flat_cat!(lin_flat_array_alloc_bool, lin_flat_array_concat_into_bool),
             _ => {} // unknown flat tag: fall through to the tagged path
         }
     }
@@ -3306,6 +3331,7 @@ unsafe fn alloc_like(src: *const LinArray, extra: u64) -> *mut LinArray {
         TAG_INT16   => lin_flat_array_alloc_i16(cap.max(1)),
         TAG_UINT32  => lin_flat_array_alloc_u32(cap.max(1)),
         TAG_UINT64  => lin_flat_array_alloc_u64(cap.max(1)),
+        TAG_BOOL    => lin_flat_array_alloc_bool(cap.max(1)),
         _           => {
             let out = lin_array_alloc(cap.max(4));
             if et == 0xFF && !src.is_null() {
@@ -3334,6 +3360,7 @@ unsafe fn copy_all_retaining(out: *mut LinArray, src: *const LinArray) {
         TAG_INT16   => lin_flat_array_concat_into_i16(out, src),
         TAG_UINT32  => lin_flat_array_concat_into_u32(out, src),
         TAG_UINT64  => lin_flat_array_concat_into_u64(out, src),
+        TAG_BOOL    => lin_flat_array_concat_into_bool(out, src),
         SEALED_PTR_ARRAY_TAG if (*out).elem_tag == SEALED_PTR_ARRAY_TAG && crate::sealed::named_desc_same((*out).elem_named_desc, (*src).elem_named_desc) => {
             let len = (*src).len as usize;
             let from = (*src).data as *const *mut u8;
@@ -4209,6 +4236,12 @@ flat_small_int!(u8, crate::tagged::TAG_UINT8,
     lin_flat_array_set_u8, lin_flat_array_free_u8, lin_flat_array_alloc_filled_u8,
     lin_flat_array_concat_into_u8, lin_flat_array_eq_u8, lin_flat_array_slice_u8);
 
+// One byte a `Boolean`, 0 or 1. A `Boolean[]` that started as parsed or `AnyVal` data stays tagged.
+flat_small_int!(u8, crate::tagged::TAG_BOOL,
+    lin_flat_array_alloc_bool, lin_flat_array_push_bool, lin_flat_array_get_bool,
+    lin_flat_array_set_bool, lin_flat_array_free_bool, lin_flat_array_alloc_filled_bool,
+    lin_flat_array_concat_into_bool, lin_flat_array_eq_bool, lin_flat_array_slice_bool);
+
 flat_small_int!(i8, crate::tagged::TAG_INT8,
     lin_flat_array_alloc_i8, lin_flat_array_push_i8, lin_flat_array_get_i8,
     lin_flat_array_set_i8, lin_flat_array_free_i8, lin_flat_array_alloc_filled_i8,
@@ -4238,6 +4271,21 @@ flat_small_int!(u64, crate::tagged::TAG_UINT64,
     lin_flat_array_alloc_u64, lin_flat_array_push_u64, lin_flat_array_get_u64,
     lin_flat_array_set_u64, lin_flat_array_free_u64, lin_flat_array_alloc_filled_u64,
     lin_flat_array_concat_into_u64, lin_flat_array_eq_u64, lin_flat_array_slice_u64);
+
+/// Convert a flat `Boolean` array to a tagged LinArray.
+#[no_mangle]
+pub unsafe extern "C" fn lin_flat_to_tagged_bool(flat: *const LinArray) -> *mut LinArray {
+    let len = (*flat).len;
+    let tagged = lin_array_alloc(len.max(4));
+    let src = (*flat).data as *const u8;
+    for i in 0..len as usize {
+        let slot = (*tagged).data.add(i);
+        (*slot).tag = crate::tagged::TAG_BOOL;
+        (*slot).payload = u64::from(*src.add(i));
+    }
+    (*tagged).len = len;
+    tagged
+}
 
 /// Convert a flat u8 array to a tagged LinArray (each element tagged as TAG_INT32).
 /// Small integers widen to Int32 in the tagged (AnyVal) representation.
@@ -4532,7 +4580,7 @@ pub unsafe extern "C-unwind" fn lin_array_unique(arr_box: *const u8) -> *mut u8 
             TAG_INT8 => lin_flat_array_push_i8(out, *((*arr).data as *const i8).add(i)),
             TAG_UINT16 => lin_flat_array_push_u16(out, *((*arr).data as *const u16).add(i)),
             TAG_INT16 => lin_flat_array_push_i16(out, *((*arr).data as *const i16).add(i)),
-            TAG_BOOL => lin_flat_array_push_u8(out, *((*arr).data as *const u8).add(i)),
+            TAG_BOOL => lin_flat_array_push_bool(out, *((*arr).data as *const u8).add(i)),
             _ => {}
         }
         kept.push(element);
