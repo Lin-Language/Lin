@@ -13,15 +13,15 @@ enum Step {
 }
 
 /// Note `stmt` in `orders`, by slot, when it binds an immutable name to such a comparator.
-pub(crate) fn note(stmt: &TypedStmt, orders: &mut HashMap<usize, bool>) {
+pub(crate) fn note(stmt: &TypedStmt, orders: &mut HashMap<usize, NaturalOrder>) {
     let TypedStmt::Val { slot, value: TypedExpr::Function { params, body, .. }, .. } = stmt else { return };
-    if let Some(descending) = natural_order(params, body) {
-        orders.insert(*slot, descending);
+    if let Some(order) = natural_order(params, body) {
+        orders.insert(*slot, order);
     }
 }
 
 /// [`natural_order`] of a comparator written at the call, or named by a `val` that [`note`] saw.
-pub(crate) fn of_comparator(cmp: &TypedExpr, orders: &HashMap<usize, bool>) -> Option<bool> {
+pub(crate) fn of_comparator(cmp: &TypedExpr, orders: &HashMap<usize, NaturalOrder>) -> Option<NaturalOrder> {
     match cmp {
         TypedExpr::Function { params, body, .. } => natural_order(params, body),
         TypedExpr::LocalGet { slot, .. } => orders.get(slot).copied(),
@@ -36,11 +36,18 @@ struct Case {
     order: Ordering,
 }
 
-/// `Some(descending)` when a comparator over `params` with this `body` sorts as the natural order of
-/// its elements does: a merge sort asks only whether the result is positive, which here holds for
-/// `a > b` and not for `a < b` (the other way about when descending). Equal elements may give
-/// anything, so this is only for types whose equal values cannot be told apart.
-pub(crate) fn natural_order(params: &[TypedParam], body: &TypedExpr) -> Option<bool> {
+/// What a natural-order comparator asks for.
+#[derive(Clone, Copy)]
+pub(crate) struct NaturalOrder {
+    pub(crate) descending: bool,
+    /// Its result for equal elements is not positive, so a merge leaves them in their order.
+    pub(crate) ties_kept: bool,
+}
+
+/// `Some` when a comparator over `params` with this `body` sorts as the natural order of its elements
+/// does: a merge sort asks only whether the result is positive, which here holds for `a > b` and not
+/// for `a < b` (the other way about when descending).
+pub(crate) fn natural_order(params: &[TypedParam], body: &TypedExpr) -> Option<NaturalOrder> {
     let [a, b] = params else { return None };
     let positive = |order| {
         let case = Case { a: a.slot, b: b.slot, order };
@@ -49,10 +56,10 @@ pub(crate) fn natural_order(params: &[TypedParam], body: &TypedExpr) -> Option<b
             Step::Value(None) => None,
         }
     };
-    positive(Ordering::Equal)?;
+    let ties_kept = !positive(Ordering::Equal)?;
     match (positive(Ordering::Less)?, positive(Ordering::Greater)?) {
-        (false, true) => Some(false),
-        (true, false) => Some(true),
+        (false, true) => Some(NaturalOrder { descending: false, ties_kept }),
+        (true, false) => Some(NaturalOrder { descending: true, ties_kept }),
         _ => None,
     }
 }

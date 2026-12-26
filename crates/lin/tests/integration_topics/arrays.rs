@@ -15629,6 +15629,128 @@ print(["b", "a"].sort((a, b) => if a < b then -1 else if a > b then 1 else if a 
     assert!(!other.contains("lin_sort_natural_ints"));
 }
 
+// Float lists sorted by a natural-order comparator, and number lists sorted by `sortBy(v => v)`, against
+// a comparator the compiler cannot recognise, which the merge calls. Lists of -0.0, 0.0, NaN, the
+// infinities, repeats, runs in either direction and nearly sorted input. `x.show` tells -0.0 from 0.0.
+const FLOAT_SORT: &str = r#"import { print } from "std/io"
+import { sort, sortBy, push, reverse } from "std/array"
+import { map, for, range } from "std/iter"
+import { toString, join } from "std/string"
+import { toFloat32 } from "std/number"
+
+var seed: Int32 = 7
+val next = (bound: Int32): Int32 =>
+  seed = (seed * 75 + 74) % 65537
+  return seed % bound
+
+val zero = 0.0
+val specials = [0.0, -1.0 * zero, 1.0, -1.0, 1.0 / zero, -1.0 / zero, 2.5, zero / zero]
+val value = (kinds: Int32): Float64 =>
+  val pick = next(kinds)
+  if pick < 7 then return specials[pick]
+  if pick == 7 then return specials[7]
+  return toFloat64(next(2000) - 1000) / 8.0
+
+val toFloat64 = (n: Int32): Float64 => n * 1.0
+val same = (a: Int32): Int32 => a
+val show = (x: Float64): String => if x == 0.0 then toString(1.0 / x) else toString(x)
+val text = (xs: Float64[]): String => xs.map(show).join(",")
+
+var failures = 0
+var checks = 0
+val expect = (name: String, got: String, want: String): Null =>
+  checks = checks + 1
+  if got != want then
+    failures = failures + 1
+    print("${name}: ${got} != ${want}")
+
+val check = (xs: Float64[]): Null =>
+  val before = text(xs)
+  val up = xs.sort((a, b) => same(if a < b then -1 else if a > b then 1 else 0))
+  val down = xs.sort((a, b) => same(if a < b then 1 else if a > b then -1 else 0))
+  expect("up", text(xs.sort((a, b) => if a < b then -1 else if a > b then 1 else 0)), text(up))
+  expect("down", text(xs.sort((a, b) => if b < a then -1 else if b > a then 1 else 0)), text(down))
+  // NaN orders after every number for a key, and -0.0 with 0.0 in input order.
+  val byKey = xs.sort((a, b) =>
+    same(if a != a then (if b != b then 0 else 1) else if b != b then -1 else if a < b then -1 else if a > b then 1 else 0)
+  )
+  expect("sortBy", text(xs.sortBy(v => v)), text(byKey))
+  val narrow: Float32[] = xs.map(x => toFloat32(x))
+  val wide = (ys: Float32[]): String => ys.map(y => show(y * 1.0)).join(",")
+  val narrowUp = narrow.sort((a, b) => same(if a < b then -1 else if a > b then 1 else 0))
+  expect("up32", wide(narrow.sort((a, b) => if a < b then -1 else if a > b then 1 else 0)), wide(narrowUp))
+  val narrowKey = narrow.sort((a, b) =>
+    same(if a != a then (if b != b then 0 else 1) else if b != b then -1 else if a < b then -1 else if a > b then 1 else 0)
+  )
+  expect("sortBy32", wide(narrow.sortBy(v => v)), wide(narrowKey))
+  expect("unchanged", text(xs), before)
+
+range(0, 101).for(n =>
+  // Without NaN (7 kinds and numbers), with it, and with few distinct values.
+  [3, 7, 9, 40].for(kinds =>
+    val xs: Float64[] = []
+    range(0, n).for(_ =>
+      val v = value(kinds)
+      push(xs, if kinds == 40 && v != v then 3.0 else v)
+    )
+    check(xs)
+    if n % 10 == 3 then
+      val up = xs.sortBy(v => v)
+      check(up)
+      check(reverse(up))
+      if n > 4 then
+        up[1] = up[n - 2]
+        check(up)
+  )
+)
+range(0, 4).for(round =>
+  val xs: Float64[] = []
+  range(0, 3000).for(_ => push(xs, value(if round % 2 == 0 then 7 else 30)))
+  check(xs)
+)
+
+val small: Int8[] = [5, -128, 127, 0, 5, -1]
+val bytes: UInt8[] = [200, 0, 255, 200, 1]
+val short: Int16[] = [300, -32768, 32767, 300]
+val ushort: UInt16[] = [65535, 0, 7, 65535]
+val word: UInt32[] = [4294967295, 0, 2147483648, 4294967295]
+val long: Int64[] = [9223372036854775807, -9223372036854775808, 0, 5, 5]
+print(small.sortBy(v => v).map(toString).join(","))
+print(bytes.sortBy(v => v).map(toString).join(","))
+print(short.sortBy(v => v).map(toString).join(","))
+print(ushort.sortBy(v => v).map(toString).join(","))
+print(word.sortBy(v => v).map(toString).join(","))
+print(long.sortBy(v => v).map((v: Int64): String => v.toString()).join(","))
+val wide: UInt64[] = [18000000000000000000u64, 1u64, 9223372036854775808u64, 1u64]
+print(wide.sortBy(v => v).map(toString).join(","))
+// Keys that are not numbers, in lists of one kind and of several.
+print([true, false, true].sortBy(v => v).map(toString).join(","))
+val mixed: AnyVal[] = ["a", 2, null, 1.5, true, -3, false]
+print(mixed.sortBy(v => v).map(toString).join(","))
+print("${toString(failures)} failures in ${toString(checks)}")
+"#;
+
+#[test]
+fn test_float_sorts_match_the_merge() {
+    let out = run(FLOAT_SORT);
+    assert_eq!(
+        out,
+        [
+            "-128,-1,0,5,5,127",
+            "0,1,200,200,255",
+            "-32768,300,300,32767",
+            "0,7,65535,65535",
+            "0,2147483648,4294967295,4294967295",
+            "-9223372036854775808,0,5,5,9223372036854775807",
+            "1,1,9223372036854775808,18000000000000000000",
+            "false,true,true",
+            "null,false,true,-3,1.5,2,a",
+            "0 failures in 3144",
+        ]
+    );
+    assert!(build_ir(FLOAT_SORT).contains("lin_sort_natural_floats"));
+}
+
 /// Reads of a list field held in a `val` while fields of its record are written under one name or another.
 const HELD_LIST_FIELD: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"

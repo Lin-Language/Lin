@@ -1118,6 +1118,32 @@ unsafe fn sort_perm_int_keys<K: Copy + Into<i64>>(keys: &[K], out: *mut i32) -> 
     true
 }
 
+/// Writes the stable ascending permutation of `keys` by `head`, a number that orders as the keys do
+/// and is equal for equal keys, to `out`. Head and position are compared as one integer, without a
+/// branch on the keys.
+///
+/// # Safety
+/// `out` must be valid for `keys.len()` writes, and `keys` at most `u32::MAX` long.
+unsafe fn sort_perm_heads<K: Copy>(keys: &[K], head: impl Fn(K) -> u64, out: *mut i32) {
+    let n = keys.len();
+    if keys.windows(2).all(|w| head(w[0]) <= head(w[1])) {
+        for i in 0..n {
+            *out.add(i) = i as i32;
+        }
+    } else if keys.windows(2).all(|w| head(w[0]) > head(w[1])) {
+        for i in 0..n {
+            *out.add(i) = (n - 1 - i) as i32;
+        }
+    } else {
+        let mut words: Vec<u128> =
+            keys.iter().enumerate().map(|(i, &k)| (u128::from(head(k)) << 32) | i as u128).collect();
+        words.sort_unstable();
+        for (j, &w) in words.iter().enumerate() {
+            *out.add(j) = w as u32 as i32;
+        }
+    }
+}
+
 /// Stable LSD radix sort of `words` by the `bits` bits starting at bit `low`.
 pub(crate) fn radix_sort_high_bits(words: &mut Vec<u64>, low: u32, bits: u32) {
     radix_sort(words, bits, |w, shift| w >> (low + shift));
@@ -1158,34 +1184,44 @@ pub(crate) fn radix_sort<T: Copy + Default>(items: &mut Vec<T>, bits: u32, key: 
 /// place. Same order as `sort_perm_uniform_numeric`: ascending, ties by original index, NaN after every
 /// number. `None` for any other element form.
 unsafe fn sort_perm_flat_numeric(arr: *const crate::array::LinArray, et: u8, n: usize) -> Option<*mut crate::array::LinArray> {
-    let out = match et {
-        TAG_INT32 | TAG_INT64 | TAG_FLOAT64 => crate::array::lin_flat_array_alloc_i32(n as u64),
-        _ => return None,
-    };
+    // The tags of the number types are not contiguous, so each is named.
+    if !matches!(
+        et,
+        TAG_INT8 | TAG_UINT8 | TAG_INT16 | TAG_UINT16 | TAG_INT32 | TAG_UINT32 | TAG_INT64 | TAG_UINT64 | TAG_FLOAT32
+            | TAG_FLOAT64
+    ) {
+        return None;
+    }
+    unsafe fn keys<'a, T>(arr: *const crate::array::LinArray, n: usize) -> &'a [T] {
+        std::slice::from_raw_parts((*arr).data as *const T, n)
+    }
+    let out = crate::array::lin_flat_array_alloc_i32(n as u64);
     let od = (*out).data as *mut i32;
-    match et {
-        TAG_INT32 => {
-            // An `Int32` key range and an index below 2^31 always pack into one word.
-            let packed = sort_perm_int_keys(std::slice::from_raw_parts((*arr).data as *const i32, n), od);
-            debug_assert!(packed);
+    // A key of at most 32 bits and an index below 2^31 always pack into one word.
+    let packed = match et {
+        TAG_INT8 => sort_perm_int_keys(keys::<i8>(arr, n), od),
+        TAG_UINT8 => sort_perm_int_keys(keys::<u8>(arr, n), od),
+        TAG_INT16 => sort_perm_int_keys(keys::<i16>(arr, n), od),
+        TAG_UINT16 => sort_perm_int_keys(keys::<u16>(arr, n), od),
+        TAG_INT32 => sort_perm_int_keys(keys::<i32>(arr, n), od),
+        TAG_UINT32 => sort_perm_int_keys(keys::<u32>(arr, n), od),
+        TAG_INT64 => sort_perm_int_keys(keys::<i64>(arr, n), od),
+        TAG_FLOAT32 => {
+            sort_perm_heads(keys::<f32>(arr, n), |v| crate::sort_columns::float_head(f64::from(v)), od);
+            true
         }
-        TAG_INT64 if sort_perm_int_keys(std::slice::from_raw_parts((*arr).data as *const i64, n), od) => {}
-        TAG_INT64 => {
-            let d = (*arr).data as *const i64;
-            let mut keyed: Vec<(i64, u32)> = (0..n).map(|i| (*d.add(i), i as u32)).collect();
-            keyed.sort_unstable();
-            for (j, &(_, i)) in keyed.iter().enumerate() {
-                *od.add(j) = i as i32;
-            }
+        TAG_UINT64 => {
+            sort_perm_heads(keys::<u64>(arr, n), |v| v, od);
+            true
         }
-        _ => {
-            let d = (*arr).data as *const f64;
-            let mut keyed: Vec<(f64, u32)> = (0..n).map(|i| (*d.add(i), i as u32)).collect();
-            keyed.sort_unstable_by(|a, b| sort_cmp_floats(a.0, b.0).then(a.1.cmp(&b.1)));
-            for (j, &(_, i)) in keyed.iter().enumerate() {
-                *od.add(j) = i as i32;
-            }
+        TAG_FLOAT64 => {
+            sort_perm_heads(keys::<f64>(arr, n), crate::sort_columns::float_head, od);
+            true
         }
+        _ => unreachable!("not a number tag"),
+    };
+    if !packed {
+        sort_perm_heads(keys::<i64>(arr, n), |v| v as u64 ^ (1 << 63), od);
     }
     (*out).len = n as _;
     Some(out)
@@ -1257,6 +1293,45 @@ pub unsafe extern "C" fn lin_sort_natural_ints(arr: *mut crate::array::LinArray,
         _ => return 0,
     }
     1
+}
+
+/// [`lin_sort_natural_strings`] for a flat list of floats, keeping equal elements (`-0.0` and `0.0`)
+/// in their order. Returns 0, leaving the list alone, where the comparator's merge is to run: a NaN,
+/// which the comparator calls neither before nor after anything, so that only the merge gives its
+/// order; or a few elements out of place, which the merge passes over faster.
+#[no_mangle]
+pub unsafe extern "C" fn lin_sort_natural_floats(arr: *mut crate::array::LinArray, descending: i32) -> i32 {
+    unsafe fn sort<T: Copy + PartialOrd>(arr: *mut crate::array::LinArray, descending: i32) -> i32 {
+        let items = std::slice::from_raw_parts_mut((*arr).data as *mut T, (*arr).len as usize);
+        // A NaN is the only value without an order against itself.
+        if items.iter().any(|v| v.partial_cmp(v).is_none()) {
+            return 0;
+        }
+        // Summed without a branch on the values, which would be mispredicted on unordered input.
+        let out_of_place: usize = if descending != 0 {
+            items.windows(2).map(|w| usize::from(w[0] < w[1])).sum()
+        } else {
+            items.windows(2).map(|w| usize::from(w[0] > w[1])).sum()
+        };
+        if out_of_place == 0 {
+            return 1;
+        }
+        if out_of_place <= items.len() / 16 {
+            return 0;
+        }
+        let cmp = |a: &T, b: &T| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal);
+        if descending != 0 {
+            items.sort_by(|a, b| cmp(b, a));
+        } else {
+            items.sort_by(cmp);
+        }
+        1
+    }
+    match (*arr).elem_tag {
+        TAG_FLOAT32 => sort::<f32>(arr, descending),
+        TAG_FLOAT64 => sort::<f64>(arr, descending),
+        _ => 0,
+    }
 }
 
 /// [`lin_sort_by_difference`] for elements ordered by a key each: writes into `order`, a flat `Int32`

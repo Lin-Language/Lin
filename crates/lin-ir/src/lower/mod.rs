@@ -1227,7 +1227,7 @@ pub(crate) struct LowerCtx {
     /// so importers read it owned through that wrapper.
     replaced_syms: std::collections::HashSet<String>,
     /// Comparators bound to a `val` that sort in natural order, by slot: descending or not.
-    pub(crate) natural_orders: HashMap<usize, bool>,
+    pub(crate) natural_orders: HashMap<usize, natural_order::NaturalOrder>,
     pub(crate) sort_keys: HashMap<usize, Vec<sort_keys::SortKey>>,
     /// Imported-module `val` slots whose value is a scalar or string LITERAL. They have no global and
     /// no guard: the `__valref`/`__val` wrappers just return the literal, so LLVM inlines and folds
