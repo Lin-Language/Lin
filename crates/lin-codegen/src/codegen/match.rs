@@ -596,6 +596,17 @@ impl<'ctx> Codegen<'ctx> {
         {
             return self.context.ptr_type(AddressSpace::default()).const_null().into();
         }
+        let retags = lin_check::compat::number_retags(from_ty, to_ty);
+        if retags != 0 && val.is_pointer_value() {
+            let ptr_ty = self.context.ptr_type(AddressSpace::default());
+            let i64_ty = self.context.i64_type();
+            let retag = self.get_or_declare_fn("lin_tagged_retag", ptr_ty.fn_type(&[ptr_ty.into(), i64_ty.into()], false));
+            return self
+                .builder
+                .call(retag, &[val.into(), i64_ty.const_int(retags, false).into()], "retag")
+                .try_as_basic_value()
+                .unwrap_basic();
+        }
         if let Some(graph) = lin_ir::map_copy::map_record_copy(from_ty, to_ty) {
             return self.compile_map_copy(val, from_ty, to_ty, &graph);
         }
@@ -1506,6 +1517,13 @@ impl<'ctx> Codegen<'ctx> {
         // a sum-typed `from_ty` value reaching `compile_ir_coerce` may be a RAW `*SumNode` (not a box),
         // so a `get_tag` probe would misread it; the repr-aware `compile_ir_coerce_with_repr` already
         // handles a Packed(SumNode) source's sum→AnyVal materialize before delegating here.
+        // A number entering a union that lacks its type is held as the member it widens to.
+        if let Type::Union(members) = to_ty {
+            if let Some(member) = lin_check::compat::number_member(from_ty, members) {
+                let widened = self.compile_numeric_convert(val, from_ty, member);
+                return self.compile_ir_coerce(widened, member, to_ty);
+            }
+        }
         // Numeric widening.
         if from_ty.is_numeric() && to_ty.is_numeric() {
             return self.compile_numeric_convert(val, from_ty, to_ty);

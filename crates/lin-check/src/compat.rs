@@ -1774,6 +1774,50 @@ pub fn is_numeric_compatible(value: &Type, target: &Type) -> bool {
     }
 }
 
+/// The member of a union that a number of type `from` is converted to on entering it: `None` where
+/// the union has `from` itself or no number it widens to without loss (spec §21). As for a literal,
+/// the narrowest integer member wins, a signed one before an unsigned, then `Float64`.
+pub fn number_member<'a>(from: &Type, members: &'a [Type]) -> Option<&'a Type> {
+    let held = |m: &Type| m == from || (matches!(m, Type::IntLit(_)) && matches!(from, Type::Int32));
+    if !from.is_numeric() || members.iter().any(held) {
+        return None;
+    }
+    members
+        .iter()
+        .filter(|m| m.is_numeric() && is_numeric_compatible(from, m))
+        .min_by_key(|m| (m.is_float(), if m.is_float() { u8::from(**m != Type::Float64) } else { m.bit_width().unwrap_or(64) }, !m.is_signed()))
+}
+
+/// The tag a boxed number of type `ty` carries.
+fn boxed_number_tag(ty: &Type) -> Option<u8> {
+    use lin_common::tags::*;
+    Some(match ty {
+        Type::Int8 | Type::Int16 | Type::Int32 => TAG_INT32,
+        Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::Int64 => TAG_INT64,
+        Type::UInt64 => TAG_UINT64,
+        Type::Float32 => TAG_FLOAT32,
+        Type::Float64 => TAG_FLOAT64,
+        _ => return None,
+    })
+}
+
+/// The numbers a boxed value of the union `from` has to convert on entering the union `to`, as the
+/// tag to convert to in the four bits at `4 * tag held`; zero where nothing converts. A tag that a
+/// member of `from` which `to` takes as it is may carry is left alone: the box does not tell them apart.
+pub fn number_retags(from: &Type, to: &Type) -> u64 {
+    let (Type::Union(from), Type::Union(to)) = (from, to) else { return 0 };
+    let (mut retags, mut kept) = (0u64, 0u64);
+    for held in from {
+        let Some(tag) = boxed_number_tag(held) else { continue };
+        let nibble = 0xF << (4 * u32::from(tag));
+        match number_member(held, to).and_then(boxed_number_tag) {
+            Some(wanted) if wanted != tag => retags |= u64::from(wanted) << (4 * u32::from(tag)),
+            _ => kept |= nibble,
+        }
+    }
+    retags & !kept
+}
+
 // ── Generic-binding rules shared by the checker and the monomorphizer (ADR-017) ────────────────
 // Both passes bind a generic `T` from the call's arguments and MUST agree on the result, or the
 // monomorphizer specialises at one type while the typed arguments carry another (silent

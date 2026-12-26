@@ -69,6 +69,8 @@ pub enum ConvKind {
     FlatUnionUnbox,
     /// Concrete -> `TaggedVal*` (union / AnyVal / generic): O(1) for every kind. A fresh box.
     Box,
+    /// Boxed union -> boxed union holding some of its numbers as another type: a new box.
+    NumberRetag,
     /// `TaggedVal*` (union / AnyVal / generic) -> concrete: checked unbox / projection. What the
     /// result owns depends on the target (see [`Ownership`]).
     Unbox,
@@ -227,6 +229,9 @@ pub(crate) fn boundary(from: &Type, to: &Type) -> Option<ConvKind> {
 /// that the callee only reads is shared wherever this is `None`.
 pub(crate) fn representation(from: &Type, to: &Type) -> Option<ConvKind> {
     use ConvKind::*;
+    if lin_check::compat::number_retags(from, to) != 0 {
+        return Some(NumberRetag);
+    }
     // PERFORMANCE.md § Nullable sums NullableSumNode: `S | Null` is a raw nullable `*SumNode`. Between it and `S` (or
     // another `S | Null`) with the SAME tag assignment, `Null`, or the recursive `Named` alias, the
     // pointer carries unchanged. Anything else (a boxed union / AnyVal, a variant record, a sum with a

@@ -1941,6 +1941,38 @@ pub unsafe extern "C" fn lin_tagged_pin(p: *const u8, out: *mut u8) -> *const u8
 /// Clone a boxed TaggedVal*: allocate a FRESH TaggedVal box copying the tag+payload and retain
 /// the inner heap payload (if any). Returns an independently-owned box.
 /// Null-safe. Cached scalar boxes are returned as-is (immutable statics).
+/// A new owned box of the value in `p`, with a number whose tag `retags` names (the tag wanted, in
+/// the four bits at `4 * tag held`) converted to it. Any other value is cloned.
+#[no_mangle]
+pub unsafe extern "C" fn lin_tagged_retag(p: *const u8, retags: u64) -> *mut u8 {
+    if p.is_null() {
+        return lin_tagged_clone(p);
+    }
+    let TaggedVal { tag, payload, .. } = *(p as *const TaggedVal);
+    let wanted = if tag < 16 { (retags >> (4 * tag) & 0xF) as u8 } else { 0 };
+    if wanted == 0 {
+        return lin_tagged_clone(p);
+    }
+    let float = |held: u64| match tag {
+        TAG_UINT64 => held as f64,
+        TAG_FLOAT32 => f32::from_bits(held as u32) as f64,
+        TAG_INT32 => held as i32 as f64,
+        _ => held as i64 as f64,
+    };
+    match wanted {
+        TAG_FLOAT64 => lin_box_float64(float(payload)),
+        TAG_FLOAT32 => lin_box_float32(match tag {
+            TAG_UINT64 => payload as f32,
+            TAG_INT32 => payload as i32 as f32,
+            _ => payload as i64 as f32,
+        }),
+        TAG_UINT64 => lin_box_uint64(payload),
+        // An unsigned number of up to 32 bits is boxed under the `Int64` tag.
+        TAG_INT32 => lin_box_int32(payload as i32),
+        _ => lin_box_int64(if tag == TAG_INT32 { payload as i32 as i64 } else { payload as i64 }),
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_tagged_clone(p: *const u8) -> *mut u8 {
     if p.is_null() {

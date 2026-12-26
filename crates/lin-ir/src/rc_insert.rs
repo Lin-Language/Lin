@@ -867,7 +867,7 @@ fn conv_def(cx: &Cx, dst: &Temp, src: Temp, src_repr: &crate::repr::Repr, src_is
         return Some(Def::Owned);
     }
     let p = cx.plans.convert(dst, from, to)?;
-    if matches!(p.kind, MapCopy | FunctionCopy) {
+    if matches!(p.kind, MapCopy | FunctionCopy | NumberRetag) {
         return Some(Def::Owned);
     }
     if !managed_ty(to) {
@@ -1882,7 +1882,7 @@ fn union_def(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Def {
         Phi { .. } => Def::Phi,
         Coerce { dst, src, from_ty, to_ty } => match cx.plans.kind(dst, from_ty, to_ty) {
             None if is_union(func, *src) => Def::Alias,
-            Some(conv::ConvKind::MapCopy | conv::ConvKind::FunctionCopy) => Def::Owned,
+            Some(conv::ConvKind::MapCopy | conv::ConvKind::FunctionCopy | conv::ConvKind::NumberRetag) => Def::Owned,
             // a boxed `Scalar | Null` into a wider boxed union is the same box; a flat one is boxed into a new box (or a
             // cached small-int / null box, whose release is a no-op)
             Some(conv::ConvKind::FlatUnionBox) if crate::rc_exact::boxed_flat_union_crossing(func, *dst, *src, from_ty, to_ty) => Def::Alias,
@@ -2394,7 +2394,7 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         Coerce { dst, src, from_ty, to_ty } => {
             if !cx.plans.is_alias_coerce(func, dst, *src, from_ty, to_ty) {
                 let modelled = cx.box_parent.contains_key(dst)
-                    || matches!(cx.plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::MapCopy | conv::ConvKind::FunctionCopy))
+                    || matches!(cx.plans.kind(dst, from_ty, to_ty), Some(conv::ConvKind::MapCopy | conv::ConvKind::FunctionCopy | conv::ConvKind::NumberRetag))
                     || cx.ubox_payload.contains_key(dst)
                     || conv_def(cx, dst, *src, &func.repr_of(*src), is_class_temp(func, *src), is_union(func, *src), from_ty, to_ty).is_some()
                     // `lin_box_record` retains the sealed record it boxes (the box is an owner, `union_def`): the record is only read
