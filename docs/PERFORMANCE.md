@@ -65,6 +65,8 @@ contents, which the digest does not; run it as well.
   memory compaction when memory is fragmented, and Rust or Go beside it does not (#1345). A run that was hit
   has a `sys` time many times that of the program's other runs (`/usr/bin/time`, or `ru_stime`), and
   `compact_stall` in `/proc/vmstat` rises across it. Record both with the timings, and discard such runs.
+  Threads pay for them too: each thread's first touch of a page commits a whole 2 MB, about 2 to 4 MB a
+  thread (64 file-counting tasks: 230 MB at the peak, 20 MB with `MIMALLOC_ALLOW_THP=0`).
 - **Instruction counts.** `valgrind --tool=callgrind` on a binary built with `LIN_NO_AVX512=1` (valgrind
   cannot decode AVX-512; `LIN_NO_OPT=1` would change what is measured). Ir is deterministic and is the
   right signal on a loaded machine, but it cannot see branch mispredictions or cache misses, so a change
