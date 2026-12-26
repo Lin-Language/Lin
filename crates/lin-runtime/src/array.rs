@@ -1476,6 +1476,15 @@ impl Drop for ReleasePayloadOnUnwind {
     }
 }
 
+/// Whether `arr` is a module global's container, whose stored values are immortalised.
+#[inline]
+unsafe fn is_immortal(_arr: *const LinArray) -> bool {
+    #[cfg(feature = "shared-rc")]
+    return (*_arr).refcount >= crate::string::IMMORTAL_RC;
+    #[cfg(not(feature = "shared-rc"))]
+    false
+}
+
 /// Whether a store into `arr` has a shape or a record layout to check the value against.
 #[inline]
 unsafe fn needs_conforming(arr: *const LinArray) -> bool {
@@ -2227,6 +2236,22 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
 /// reference is released afterwards.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, idx: i64, node: *mut u8) {
+    // A writable, unshaped tagged list replacing one node with another has nothing to check.
+    if !arr.is_null()
+        && (*arr)._pad3[2] & !FIXED_LENGTH == 0
+        && (*arr).elem_tag == 0xFF
+        && (idx as u64) < (*arr).len
+        && !needs_conforming(arr)
+        && !is_immortal(arr)
+    {
+        let slot = (*arr).data.add(idx as usize);
+        if (*slot).tag == crate::tagged::TAG_SUMNODE {
+            let old = (*slot).payload as *mut u8;
+            (*slot).payload = node as u64;
+            crate::sumnode::lin_sumnode_release_self(old);
+            return;
+        }
+    }
     struct ReleaseOnUnwind(*mut u8);
     impl Drop for ReleaseOnUnwind {
         fn drop(&mut self) {
