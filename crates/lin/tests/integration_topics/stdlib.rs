@@ -6728,3 +6728,36 @@ print("ok")
 "#);
     assert_eq!(out, vec!["2.0 -1.0 true 0.0", "2 65537 1102", "ok"]);
 }
+
+/// The `std/math` functions built inline, against the same functions written in Lin.
+#[test]
+fn test_inline_math_functions_agree_with_their_definitions() {
+    let source = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { clamp, sign, isNaN, isFinite, NAN, INFINITY } from "std/math"
+
+val values = [0.0, -0.0, 1.0, -1.0, 2.5, -2.5, 1.0e308, -1.0e308, 5.0e-324, INFINITY, -INFINITY, NAN]
+var wrong = 0
+var made = 0
+values.for(x =>
+  val nan = x != x
+  if isNaN(x) != nan then wrong = wrong + 1
+  if isFinite(x) != (!nan && x != INFINITY && x != -INFINITY) then wrong = wrong + 1
+  val s = if x > 0.0 then 1 else if x < 0.0 then -1 else 0
+  if sign(x) != s then wrong = wrong + 1
+  values.for(lo =>
+    values.for(hi =>
+      if lo <= hi then
+        made = made + 1
+        val got = clamp(x, lo, hi)
+        val want = if x < lo then lo else if x > hi then hi else x
+        if "${got}" != "${want}" then wrong = wrong + 1
+    )
+  )
+)
+print("${wrong} ${made}")
+"#;
+    let expected = vec!["0 804"];
+    assert_eq!(run(source), expected);
+    assert_eq!(run_no_opt(source), expected);
+}
