@@ -1,11 +1,14 @@
 use crate::pair::Nullable;
 use crate::string::LinString;
 
-/// `st.trim().parse()`, with the trim run only for a text that does not parse as it stands. A float
-/// with whitespace around it never does, so the value is the same either way.
+/// `st.trim().parse()`, with the trim run only when an end of the text can be whitespace.
 #[inline(always)]
 fn parse_trimmed<T: std::str::FromStr>(st: &str) -> Result<T, T::Err> {
-    st.parse::<T>().or_else(|_| st.trim().parse::<T>())
+    let b = st.as_bytes();
+    // ASCII whitespace, or a byte of a longer character.
+    let may_be_blank = |c: &u8| matches!(c, b'\t'..=b'\r' | b' ' | 0x80..);
+    let trim = b.first().is_some_and(may_be_blank) || b.last().is_some_and(may_be_blank);
+    if trim { st.trim() } else { st }.parse::<T>()
 }
 
 /// Value of an all-ASCII-digit byte string of 1..=18 digits (no sign, no whitespace), which is the
@@ -38,7 +41,7 @@ fn parse_i32(st: &str) -> i32 {
             return v as i32;
         }
     }
-    st.trim().parse::<i32>().unwrap_or(0)
+    parse_trimmed::<i32>(st).unwrap_or(0)
 }
 
 #[no_mangle]
@@ -207,14 +210,14 @@ pub extern "C" fn lin_f64_from_bits(u: u64) -> f64 {
 pub extern "C-unwind" fn lin_is_int32(s: *const LinString) -> bool {
     unsafe {
         let st = (*s).as_str();
-        st.trim().parse::<i32>().is_ok()
+        parse_trimmed::<i32>(st).is_ok()
     }
 }
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_is_float64(s: *const LinString) -> bool {
     let st = (*s).as_str();
-    st.trim().parse::<f64>().is_ok()
+    parse_trimmed::<f64>(st).is_ok()
 }
 
 // -------------------------------------------------------------------------
@@ -222,11 +225,11 @@ pub unsafe extern "C-unwind" fn lin_is_float64(s: *const LinString) -> bool {
 // -------------------------------------------------------------------------
 
 fn parse_u8(st: &str) -> u8 {
-    st.trim().parse::<u8>().unwrap_or(0)
+    parse_trimmed::<u8>(st).unwrap_or(0)
 }
 
 fn parse_u16(st: &str) -> u16 {
-    st.trim().parse::<u16>().unwrap_or(0)
+    parse_trimmed::<u16>(st).unwrap_or(0)
 }
 
 fn parse_u32(st: &str) -> u32 {
@@ -235,21 +238,21 @@ fn parse_u32(st: &str) -> u32 {
             return v as u32;
         }
     }
-    st.trim().parse::<u32>().unwrap_or(0)
+    parse_trimmed::<u32>(st).unwrap_or(0)
 }
 
 fn parse_u64(st: &str) -> u64 {
     if let Some(v) = ascii_digits(st.as_bytes()) {
         return v;
     }
-    st.trim().parse::<u64>().unwrap_or(0)
+    parse_trimmed::<u64>(st).unwrap_or(0)
 }
 
 fn parse_i64(st: &str) -> i64 {
     if let Some(v) = ascii_digits(st.as_bytes()) {
         return v as i64;
     }
-    st.trim().parse::<i64>().unwrap_or(0)
+    parse_trimmed::<i64>(st).unwrap_or(0)
 }
 
 fn parse_f32(st: &str) -> f32 {
@@ -330,7 +333,7 @@ fn try_i32(st: &str) -> Nullable {
             return Nullable::some(v);
         }
     }
-    match st.trim().parse::<i32>() {
+    match parse_trimmed::<i32>(st) {
         Ok(n) => Nullable::some(n as i64 as u64),
         Err(_) => Nullable::NULL,
     }
@@ -344,21 +347,21 @@ fn try_f64(st: &str) -> Nullable {
 }
 
 fn try_u8(st: &str) -> Nullable {
-    match st.trim().parse::<u8>() {
+    match parse_trimmed::<u8>(st) {
         Ok(n) => Nullable::some(n as u64),
         Err(_) => Nullable::NULL,
     }
 }
 
 fn try_u16(st: &str) -> Nullable {
-    match st.trim().parse::<u16>() {
+    match parse_trimmed::<u16>(st) {
         Ok(n) => Nullable::some(n as u64),
         Err(_) => Nullable::NULL,
     }
 }
 
 fn try_u32(st: &str) -> Nullable {
-    match st.trim().parse::<u32>() {
+    match parse_trimmed::<u32>(st) {
         Ok(n) => Nullable::some(n as u64),
         Err(_) => Nullable::NULL,
     }
@@ -368,7 +371,7 @@ fn try_u64(st: &str) -> Nullable {
     if let Some(v) = ascii_digits(st.as_bytes()) {
         return Nullable::some(v);
     }
-    match st.trim().parse::<u64>() {
+    match parse_trimmed::<u64>(st) {
         Ok(n) => Nullable::some(n),
         Err(_) => Nullable::NULL,
     }
@@ -378,7 +381,7 @@ fn try_i64(st: &str) -> Nullable {
     if let Some(v) = ascii_digits(st.as_bytes()) {
         return Nullable::some(v);
     }
-    match st.trim().parse::<i64>() {
+    match parse_trimmed::<i64>(st) {
         Ok(n) => Nullable::some(n as u64),
         Err(_) => Nullable::NULL,
     }
@@ -499,5 +502,25 @@ mod range_parse_tests {
         check!(lin_parse_uint64, lin_parse_uint64_range);
         check!(|s| lin_parse_float32(s).to_bits(), |s, a, b| lin_parse_float32_range(s, a, b).to_bits());
         check!(|s| lin_parse_float64(s).to_bits(), |s, a, b| lin_parse_float64_range(s, a, b).to_bits());
+    }
+}
+
+#[cfg(test)]
+mod parse_trimmed_tests {
+    use super::parse_trimmed;
+
+    #[test]
+    fn agrees_with_trimming_first() {
+        let blanks = ["", " ", "\t", "\n", "\u{b}", "\u{c}", "\r", "\u{1c}", "\u{85}", "\u{a0}", "\u{2003}", "\u{3000}", "x", "\u{e9}"];
+        for body in ["", "0", "42", "-7", "+3", "1.5", "inf", "NaN", "1 2", "abc", "99999999999999999999"] {
+            for before in blanks {
+                for after in blanks {
+                    let st = format!("{before}{body}{after}");
+                    assert_eq!(parse_trimmed::<i64>(&st).ok(), st.trim().parse::<i64>().ok(), "{st:?}");
+                    assert_eq!(parse_trimmed::<u8>(&st).ok(), st.trim().parse::<u8>().ok(), "{st:?}");
+                    assert_eq!(parse_trimmed::<f64>(&st).ok().map(f64::to_bits), st.trim().parse::<f64>().ok().map(f64::to_bits), "{st:?}");
+                }
+            }
+        }
     }
 }

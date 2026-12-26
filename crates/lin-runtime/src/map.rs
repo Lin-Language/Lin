@@ -2342,7 +2342,8 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
         return std::ptr::null_mut();
     }
     normalize_float_kind(map, value_tag);
-    if !upsert_slot_usable(map, KEY_KIND_STRING, value_tag) {
+    // The key "" also matches an empty slice inside a character, which the caller has to check.
+    if key_len == 0 || !upsert_slot_usable(map, KEY_KIND_STRING, value_tag) {
         *is_new_out = 0;
         return std::ptr::null_mut();
     }
@@ -2360,6 +2361,11 @@ pub unsafe extern "C" fn lin_map_upsert_slot_bytes(
     if *ctrl_byte != CTRL_EMPTY {
         *is_new_out = 0;
         return slot;
+    }
+    // A slice cut inside a character is not UTF-8 and is never stored: the caller raises its error.
+    if std::str::from_utf8(bytes).is_err() {
+        *is_new_out = 0;
+        return std::ptr::null_mut();
     }
     // New key: materialise the LinString, insert the slot.
     let key_str = crate::string::lin_string_from_bytes(key_ptr, key_len as usize);
@@ -4494,7 +4500,8 @@ mod tests {
                         }
                         3 | 4 => {
                             let mut is_new = 9u8;
-                            let slot = if step % 2 == 0 {
+                            // The byte form declines "".
+                            let slot = if step % 2 == 0 || text.is_empty() {
                                 lin_map_upsert_slot(map, key, TAG_INT32, &mut is_new)
                             } else {
                                 lin_map_upsert_slot_bytes(map, text.as_ptr(), text.len() as u32, TAG_INT32, &mut is_new)

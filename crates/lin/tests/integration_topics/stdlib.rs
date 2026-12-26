@@ -6679,3 +6679,85 @@ print("${{pick(true)}} ${{pick(false)}}")
     );
     assert_eq!(run(&src), ["[object]", r#"["a", "b"]"#, r#"["a", "b"] ["a", "b"]"#]);
 }
+
+#[test]
+fn test_numbers_outside_a_functions_domain_are_runtime_errors() {
+    let cases = [
+        ("clamp(1.0, 2.0, 1.0)", "Runtime error: clamp: lo must not be greater than hi and neither may be NaN (lo = 2.0, hi = 1.0)"),
+        ("clamp(1.0, NAN, 1.0)", "Runtime error: clamp: lo must not be greater than hi and neither may be NaN (lo = NaN, hi = 1.0)"),
+        ("clamp(1.0, 0.0, NAN)", "Runtime error: clamp: lo must not be greater than hi and neither may be NaN (lo = 0.0, hi = NaN)"),
+        ("toFixed(1.0, -1)", "Runtime error: toFixed: decimals must be between 0 and 65535, got -1"),
+        ("toFixed(1.0, 65536)", "Runtime error: toFixed: decimals must be between 0 and 65535, got 65536"),
+        ("decimalText(add(fromFloat(7.0e28), fromFloat(7.0e28)))", "Runtime error: decimal add: the result is out of range"),
+        ("decimalText(sub(neg(fromFloat(7.0e28)), fromFloat(7.0e28)))", "Runtime error: decimal sub: the result is out of range"),
+        ("decimalText(mul(fromFloat(7.0e28), fromFloat(7.0e28)))", "Runtime error: decimal mul: the result is out of range"),
+        ("toString(div(fromFloat(7.0e28), fromFloat(0.0000000001), 2, 0))", "Runtime error: decimal div: the result is out of range"),
+        ("length(arrayAllocate(-1))", "Runtime error: array length -1 is negative"),
+        ("length(arrayAllocateFilled(-1, 7))", "Runtime error: array length -1 is negative"),
+        ("length(arrayAllocateFilled(-2, true))", "Runtime error: array length -2 is negative"),
+        ("length(arrayAllocateFilled(-1, \"x\"))", "Runtime error: array length -1 is negative"),
+        ("length(arrayAllocateFilled(-1, 1.5))", "Runtime error: array length -1 is negative"),
+    ];
+    let imports = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { clamp, toFixed, NAN } from "std/math"
+import { fromFloat, add, sub, mul, div, neg, toString as decimalText } from "std/decimal"
+import { length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { async, await } from "std/async"
+"#;
+    for (call, message) in cases {
+        let err = run_expect_err(&format!("{imports}print({call})\n"));
+        assert!(err.contains(message), "{call}: {err}");
+        let caught = run(&format!(
+            "{imports}val made = await(async(() => {call}))\nif made is Error then print(made[\"message\"]) else print(\"made\")\n"
+        ));
+        assert_eq!(caught, vec![message], "{call}");
+    }
+}
+
+#[test]
+fn test_numbers_at_the_edge_of_a_functions_domain() {
+    let out = run(r#"import { print } from "std/io"
+import { toString, lengthBytes } from "std/string"
+import { clamp, toFixed, isNaN, NAN, INFINITY } from "std/math"
+import { elapsed } from "std/time"
+print("${clamp(5.0, 2.0, 2.0)} ${clamp(-1.0, -INFINITY, INFINITY)} ${isNaN(clamp(NAN, 0.0, 1.0))} ${clamp(-0.0, 0.0, 1.0)}")
+print("${toFixed(2.0, 0)} ${lengthBytes(toFixed(1.0, 65535))} ${lengthBytes(toFixed(0.1, 1100))}")
+val ignored = elapsed(-9223372036854775807)
+print("ok")
+"#);
+    assert_eq!(out, vec!["2.0 -1.0 true 0.0", "2 65537 1102", "ok"]);
+}
+
+/// The `std/math` functions built inline, against the same functions written in Lin.
+#[test]
+fn test_inline_math_functions_agree_with_their_definitions() {
+    let source = r#"import { print } from "std/io"
+import { for } from "std/iter"
+import { clamp, sign, isNaN, isFinite, NAN, INFINITY } from "std/math"
+
+val values = [0.0, -0.0, 1.0, -1.0, 2.5, -2.5, 1.0e308, -1.0e308, 5.0e-324, INFINITY, -INFINITY, NAN]
+var wrong = 0
+var made = 0
+values.for(x =>
+  val nan = x != x
+  if isNaN(x) != nan then wrong = wrong + 1
+  if isFinite(x) != (!nan && x != INFINITY && x != -INFINITY) then wrong = wrong + 1
+  val s = if x > 0.0 then 1 else if x < 0.0 then -1 else 0
+  if sign(x) != s then wrong = wrong + 1
+  values.for(lo =>
+    values.for(hi =>
+      if lo <= hi then
+        made = made + 1
+        val got = clamp(x, lo, hi)
+        val want = if x < lo then lo else if x > hi then hi else x
+        if "${got}" != "${want}" then wrong = wrong + 1
+    )
+  )
+)
+print("${wrong} ${made}")
+"#;
+    let expected = vec!["0 804"];
+    assert_eq!(run(source), expected);
+    assert_eq!(run_no_opt(source), expected);
+}

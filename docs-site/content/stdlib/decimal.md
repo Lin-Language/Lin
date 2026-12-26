@@ -134,7 +134,7 @@ val add = (a: Decimal, b: Decimal): Decimal
 ```
 
 Exact sum.
-- **Returns** `a + b`.
+- **Returns** `a + b`. Runtime error if it is outside the `Decimal` range.
 
 #### `sub`
 
@@ -143,7 +143,7 @@ val sub = (a: Decimal, b: Decimal): Decimal
 ```
 
 Exact difference.
-- **Returns** `a - b`.
+- **Returns** `a - b`. Runtime error if it is outside the `Decimal` range.
 
 #### `mul`
 
@@ -152,7 +152,7 @@ val mul = (a: Decimal, b: Decimal): Decimal
 ```
 
 Exact product.
-- **Returns** `a * b`.
+- **Returns** `a * b`. Runtime error if it is outside the `Decimal` range.
 
 #### `div`
 
@@ -164,7 +164,8 @@ Divide `a` by `b`, rounding to `scale` decimal places with `mode`. This is the o
 arithmetic: division has no exact result in general, so a target scale and mode are required.
 - **`scale`** — number of decimal places in the result.
 - **`mode`** — one of the `Round*` constants.
-- **Returns** `a / b` rounded, or an `Error` if `b` is zero.
+- **Returns** `a / b` rounded, or an `Error` if `b` is zero. Runtime error if it is outside the `Decimal`
+  range.
 
 #### `pow`
 
