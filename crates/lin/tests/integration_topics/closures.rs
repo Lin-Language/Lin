@@ -8017,7 +8017,7 @@ import { add } from "./leaf"
 
 val once = (x: Int32): Int32 => x * 3
 val apply = (f: (Int32) => Int32, x: Int32): Int32 => f(x)
-val addTen = add(10, _)
+val addTen = add(10,)
 val held: ((Int32) => Int32)[] = [once, addTen]
 held.for(f => print(apply(f, 4)))
 print([1, 2, 3].map(once).reduce(0, add))
