@@ -2121,7 +2121,7 @@ impl<'ctx> Codegen<'ctx> {
             Intrinsic::CheckShape { target, named_defs } => {
                 if let Some(value) = args.first().copied() {
                     let desc_ptr = self.emit_from_json_descriptor(target, named_defs);
-                    let name = self.compile_string_lit(&target.to_string());
+                    let name = self.fault_named_site(&target.to_string());
                     let check = self.get_or_declare_fn(
                         "lin_anyval_check",
                         self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), ptr_ty.into()], false),

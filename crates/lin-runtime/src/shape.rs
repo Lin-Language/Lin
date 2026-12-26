@@ -47,6 +47,11 @@ pub(crate) enum Misfit {
 impl Misfit {
     /// The fault message for a store into `what` (a list or a map).
     pub(crate) fn fault(self, what: &str) -> ! {
+        unsafe { self.fault_at(what, std::ptr::null()) }
+    }
+
+    /// [`Self::fault`] at the source location `loc`, null where there is none.
+    pub(crate) unsafe fn fault_at(self, what: &str, loc: *const crate::string::LinString) -> ! {
         let message = match self {
             Misfit::Value(detail) => format!(
                 "Runtime error: the value stored in the {what} is not of the {what}'s element type{}",
@@ -57,7 +62,7 @@ impl Misfit {
                 detail.map(|d| format!(" ({d})")).unwrap_or_default()
             ),
         };
-        crate::fault::runtime_fault(&message)
+        crate::fault::runtime_fault_at(loc, &message)
     }
 }
 

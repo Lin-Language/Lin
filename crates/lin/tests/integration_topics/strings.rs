@@ -2747,7 +2747,7 @@ import { async, await } from "std/async"
 val made = await(async(() => "abc".repeat(2000000000)))
 if made is Error then print(made["message"]) else print("made")
 "#);
-    assert_eq!(out, vec!["string overflow: combined length exceeds 4 GB"]);
+    assert_eq!(out, vec!["Runtime error: string overflow: combined length exceeds 4 GB"]);
 }
 
 #[test]

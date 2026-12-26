@@ -77,6 +77,19 @@ pub unsafe fn runtime_fault_at(loc: *const crate::string::LinString, message: &s
     }
 }
 
+/// Fault for a checked conversion, whose `site` is the target type's name and then, after a NUL, its
+/// location; `message` is given the name. Code in the runtime passes the name alone, or nothing.
+#[cold]
+#[inline(never)]
+pub unsafe fn runtime_fault_named(site: *const crate::string::LinString, message: impl FnOnce(&str) -> String) -> ! {
+    let site = if site.is_null() { "the expected type" } else { (*site).as_str() };
+    match site.rsplit_once('\0') {
+        Some((name, "")) => runtime_fault(&message(name)),
+        Some((name, loc)) => runtime_fault(&format!("{loc}: {}", message(name))),
+        None => runtime_fault(&message(site)),
+    }
+}
+
 /// `catch_unwind` for every site that intercepts a runtime fault. A fault that unwinds out of a
 /// once-guarded definition's initialiser (begun inside `f`) leaves it Running forever, so such
 /// definitions are poisoned and their waiters woken. Use this instead of a bare

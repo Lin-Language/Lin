@@ -505,12 +505,6 @@ pub unsafe extern "C-unwind" fn lin_anyval_expect(p: *const u8, expect: u32, lit
     if ok {
         return;
     }
-    let name = if expected.is_null() {
-        "the expected type"
-    } else {
-        let s = std::slice::from_raw_parts((*expected).data.as_ptr(), (*expected).len as usize);
-        std::str::from_utf8_unchecked(s)
-    };
     let actual = if is_int_tag(tag) && !matches!(expect, ANYVAL_EXPECT_FLOAT | ANYVAL_EXPECT_BOOL | ANYVAL_EXPECT_STRING
         | ANYVAL_EXPECT_ARRAY | ANYVAL_EXPECT_OBJECT | ANYVAL_EXPECT_FUNCTION | ANYVAL_EXPECT_KINDS | ANYVAL_EXPECT_MISMATCH)
     {
@@ -522,9 +516,9 @@ pub unsafe extern "C-unwind" fn lin_anyval_expect(p: *const u8, expect: u32, lit
     } else {
         anyval_kind_name(tag).to_string()
     };
-    crate::fault::runtime_fault(&format!(
-        "Runtime error: an AnyVal value used as {name} is {actual} (check it with `match v is {name}` first)"
-    ));
+    crate::fault::runtime_fault_named(expected, |name| {
+        format!("Runtime error: an AnyVal value used as {name} is {actual} (check it with `match v is {name}` first)")
+    });
 }
 
 /// The integer of an `AnyVal` passed as an integer type: an integer that fits, or a float holding a
@@ -2520,7 +2514,7 @@ pub unsafe extern "C-unwind" fn lin_union_set_int(tv: *const u8, idx: i64, value
             }
             let key = Key(crate::string::lin_string_from_bytes(s.as_ptr(), s.len()));
             if tag == TAG_RECORD {
-                crate::sealed::lin_record_set_field(payload as *mut u8, key.0, value.0);
+                crate::sealed::lin_record_set_field(payload as *mut u8, key.0, value.0, std::ptr::null());
             } else {
                 crate::sumnode::lin_sumnode_set_field(payload as *mut u8, key.0, value.0);
             }

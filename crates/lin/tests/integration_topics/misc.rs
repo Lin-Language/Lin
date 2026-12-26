@@ -4812,3 +4812,33 @@ range(0, 100000000).for(i => seen["k${i}"] = i)
     assert!(stderr.ends_with(" bytes asked for)\n"), "{stderr}");
     assert_eq!(String::from_utf8_lossy(&out.stdout), "start\n");
 }
+
+#[test]
+fn test_conversion_and_record_write_faults_name_their_line() {
+    for (source, at, what) in [
+        (
+            "val data: AnyVal = { \"name\": \"x\" }\nval n: Int32 = data[\"age\"]\nprint(n)\n",
+            ".lin:3:",
+            "an AnyVal value used as Int32 is Null",
+        ),
+        (
+            "type K = \"a\" | \"b\"\nval load = (s: AnyVal): K => s\nprint(load(\"zzz\"))\n",
+            ".lin:3:",
+            "got \"zzz\"",
+        ),
+        (
+            "type A = { \"n\": Int32 }\nval items: { String: A } = { \"x\": { \"n\": 1 } }\nval view: AnyVal = items[\"x\"]\nview[\"n\"] = \"two\"\n",
+            ".lin:5:",
+            "the value written to the record field `n`",
+        ),
+        (
+            "type A = { \"n\": Int32 }\nval items: { String: A } = { \"x\": { \"n\": 1 } }\nval view: AnyVal = items[\"x\"]\nview[\"m\"] = 2\n",
+            ".lin:5:",
+            "cannot add the field `m`",
+        ),
+    ] {
+        let err = run_expect_err(&format!("import {{ print }} from \"std/io\"\n{source}"));
+        let line = err.lines().find(|l| l.contains("Runtime error:")).unwrap_or_else(|| panic!("{err}"));
+        assert!(line.contains(at) && line.contains(what), "{err}");
+    }
+}

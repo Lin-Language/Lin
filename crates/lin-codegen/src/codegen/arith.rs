@@ -158,15 +158,28 @@ impl<'ctx> Codegen<'ctx> {
     /// constant, or null when the instruction has no tracked source location. Only ever passed to
     /// cold fault calls.
     pub(crate) fn fault_loc_arg(&self) -> inkwell::values::PointerValue<'ctx> {
-        let null = self.context.ptr_type(inkwell::AddressSpace::default()).const_null();
+        match self.fault_loc_text() {
+            Some(loc) => self.compile_string_lit(&loc).into_pointer_value(),
+            None => self.context.ptr_type(inkwell::AddressSpace::default()).const_null(),
+        }
+    }
+
+    fn fault_loc_text(&self) -> Option<String> {
         let (Some((owner, span)), Some((path, text))) = (self.fault_span, self.fault_source.as_ref()) else {
-            return null;
+            return None;
         };
         if self.builder.get_insert_block().and_then(|b| b.get_parent()) != Some(owner) {
-            return null;
+            return None;
         }
         let (line, col) = span.line_col(text);
-        self.compile_string_lit(&format!("{path}:{line}:{col}")).into_pointer_value()
+        Some(format!("{path}:{line}:{col}"))
+    }
+
+    /// The name a checked conversion reports, with this site's location after a NUL: one constant,
+    /// so that naming the site costs the passing path nothing.
+    pub(crate) fn fault_named_site(&mut self, name: &str) -> BasicValueEnum<'ctx> {
+        let loc = self.fault_loc_text().unwrap_or_default();
+        self.compile_string_lit(&format!("{name}\0{loc}"))
     }
 
     pub(crate) fn emit_int_zero_check(&mut self, val: BasicValueEnum<'ctx>, msg: &str) {

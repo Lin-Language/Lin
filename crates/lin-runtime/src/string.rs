@@ -860,7 +860,7 @@ pub(crate) const HEADER_SIZE: usize = std::mem::size_of::<LinString>();
 const HEADER_ALIGN: usize = std::mem::align_of::<u64>();
 
 /// The message of every `String` which would be longer than its header's `u32` can say.
-pub(crate) const TOO_LONG: &str = "string overflow: combined length exceeds 4 GB";
+pub(crate) const TOO_LONG: &str = "Runtime error: string overflow: combined length exceeds 4 GB";
 
 /// `len` bytes as a `String`'s length, `None` past the limit.
 #[inline]
@@ -969,7 +969,7 @@ pub unsafe extern "C-unwind" fn lin_string_concat(a: *const LinString, b: *const
     let a_len = (*a).len;
     let b_len = (*b).len;
     let new_len = a_len.checked_add(b_len).unwrap_or_else(|| {
-        crate::fault::runtime_fault("string concatenation overflow: combined length exceeds 4 GB")
+        crate::fault::runtime_fault("Runtime error: string concatenation overflow: combined length exceeds 4 GB")
     });
     let ptr = lin_string_alloc(new_len as usize);
     let dst = (*ptr).data.as_mut_ptr();
@@ -984,7 +984,7 @@ pub unsafe extern "C-unwind" fn lin_string_concat(a: *const LinString, b: *const
 pub unsafe extern "C-unwind" fn lin_string_build_n(parts: *const *const LinString, n: u32) -> *mut LinString {
     let parts = std::slice::from_raw_parts(parts, n as usize);
     let total_len: u32 = parts.iter().try_fold(0u32, |acc, &s| acc.checked_add((*s).len)).unwrap_or_else(|| {
-        crate::fault::runtime_fault("string build_n overflow: combined length exceeds 4 GB")
+        crate::fault::runtime_fault("Runtime error: string build_n overflow: combined length exceeds 4 GB")
     });
     let ptr = string_alloc_uninit(total_len as usize);
     let mut dst = (*ptr).data.as_mut_ptr();
@@ -1124,7 +1124,7 @@ pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *
     let n = n as usize;
     with_parts(kinds, vals, n, |slots, total| {
         let total_len = u32::try_from(total).unwrap_or_else(|_| {
-            crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
+            crate::fault::runtime_fault("Runtime error: string build_parts overflow: combined length exceeds 4 GB")
         });
         let ptr = string_alloc_uninit(total_len as usize);
         write_parts((*ptr).data.as_mut_ptr(), kinds, vals, slots, 0, n);
@@ -1137,7 +1137,7 @@ pub unsafe extern "C-unwind" fn lin_string_build_parts(kinds: *const u8, vals: *
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_alloc_parts(len: u64) -> *mut LinString {
     let len = u32::try_from(len).unwrap_or_else(|_| {
-        crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
+        crate::fault::runtime_fault("Runtime error: string build_parts overflow: combined length exceeds 4 GB")
     });
     string_alloc_uninit(len as usize)
 }
@@ -1184,7 +1184,7 @@ pub unsafe extern "C-unwind" fn lin_string_append(
     }
     with_parts(kinds, vals, n, |slots, total| {
         let new_len = u32::try_from(total).unwrap_or_else(|_| {
-            crate::fault::runtime_fault("string build_parts overflow: combined length exceeds 4 GB")
+            crate::fault::runtime_fault("Runtime error: string build_parts overflow: combined length exceeds 4 GB")
         });
         let s = string_reserve(first, new_len);
         write_parts((*s).data.as_mut_ptr().add(old_len as usize), kinds, vals, slots, 1, n);
