@@ -1,7 +1,7 @@
 use inkwell::values::BasicValue;
 use super::super::builder_ext::BuilderExt;
 use inkwell::types::BasicType;
-use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum};
+use inkwell::values::{BasicMetadataValueEnum, BasicValueEnum, FunctionValue, PointerValue};
 use inkwell::IntPredicate;
 use lin_check::types::Type;
 use lin_common::tags::TAG_FLOAT64;
@@ -814,6 +814,15 @@ impl<'ctx> Codegen<'ctx> {
             Type::TypeVar(_) | Type::Union(_) | Type::Promise(_) | Type::Shared(_) | Type::Stream(_) | Type::Opaque(..) =>
                 self.push_tagged_val(arr, val, val_ty),
             Type::Named(_) => self.push_tagged_val(arr, val, val_ty),
+            Type::Bool if arr.is_pointer_value() => {
+                let tag = i8_ty.const_int(lin_common::tags::TAG_BOOL as u64, false);
+                let payload = self.tagged_payload_i64(&val, val_ty);
+                self.push_scalar_slot(arr.into_pointer_value(), tag, payload, |cg| {
+                    let cell = cg.entry_alloca(cg.context.i64_type(), "arr_cell");
+                    cg.builder.store(cell, payload);
+                    cg.builder.call(cg.rt.array_push, &[arr.into(), cell.into(), tag.into()], "arr_push");
+                });
+            }
             _ => {
                 let tag_val = Self::type_tag(val_ty);
                 let tag = i8_ty.const_int(tag_val as u64, false);
@@ -842,6 +851,117 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.call(self.rt.array_push, &[arr.into(), cell.into(), tag.into()], "arr_push");
             }
         }
+    }
+
+    /// Push a value that owns nothing on the heap (`tag`, `payload`) onto a list of tagged slots. Stored
+    /// inline where the list is one of its own, writable, with no declared element shape and room to
+    /// spare; anything else goes to `slow`.
+    pub(crate) fn push_scalar_slot(
+        &mut self,
+        arr: PointerValue<'ctx>,
+        tag: inkwell::values::IntValue<'ctx>,
+        payload: inkwell::values::IntValue<'ctx>,
+        slow: impl FnOnce(&mut Self),
+    ) {
+        // `LinArray` header offsets, held to the runtime's layout by its own assertions.
+        const TAG_AND_FLAGS: u64 = 4;
+        const LEN: u64 = 8;
+        const CAP: u64 = 16;
+        const DATA: u64 = 24;
+        const SHAPE: u64 = 48;
+        const SLOT_SIZE: u64 = 16;
+        const SLOT_PAYLOAD: u64 = 8;
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let (i8_ty, i32_ty, i64_ty) = (self.context.i8_type(), self.context.i32_type(), self.context.i64_type());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let header_bb = self.context.append_basic_block(llvm_fn, "spush_header");
+        let room_bb = self.context.append_basic_block(llvm_fn, "spush_room");
+        let store_bb = self.context.append_basic_block(llvm_fn, "spush_store");
+        let slow_bb = self.context.append_basic_block(llvm_fn, "spush_slow");
+        let done_bb = self.context.append_basic_block(llvm_fn, "spush_done");
+        let field = |cg: &mut Self, at: u64| unsafe { cg.builder.gep(i8_ty, arr, &[i64_ty.const_int(at, false)], "spush_p") };
+
+        let no_arr = self.builder.build_is_null(arr, "spush_nullarr").unwrap();
+        self.builder.conditional_branch(no_arr, slow_bb, header_bb);
+
+        self.builder.position_at_end(header_bb);
+        let count = self.builder.load(i32_ty, arr, "spush_rc").into_int_value();
+        let counted = self.builder.int_compare(IntPredicate::SGE, count, i32_ty.const_zero(), "spush_counted");
+        // The element tag and the three flag bytes after it, as one word.
+        let word_p = field(self, TAG_AND_FLAGS);
+        let word = self.builder.load(i32_ty, word_p, "spush_word").into_int_value();
+        let plain = self.builder.int_compare(IntPredicate::EQ, word, i32_ty.const_int(0xFF, false), "spush_plain");
+        let usable = self.builder.and(counted, plain, "spush_usable");
+        self.builder.conditional_branch(usable, room_bb, slow_bb);
+
+        self.builder.position_at_end(room_bb);
+        let len_p = field(self, LEN);
+        let len = self.builder.load(i64_ty, len_p, "spush_len").into_int_value();
+        let cap_p = field(self, CAP);
+        let cap = self.builder.load(i64_ty, cap_p, "spush_cap").into_int_value();
+        let room = self.builder.int_compare(IntPredicate::ULT, len, cap, "spush_has_room");
+        let shape_p = field(self, SHAPE);
+        let shape = self.builder.load(ptr_ty, shape_p, "spush_shape").into_pointer_value();
+        let shapeless = self.builder.build_is_null(shape, "spush_shapeless").unwrap();
+        let fast = self.builder.and(room, shapeless, "spush_fast");
+        self.builder.conditional_branch(fast, store_bb, slow_bb);
+
+        self.builder.position_at_end(store_bb);
+        let data_p = field(self, DATA);
+        let data = self.builder.load(ptr_ty, data_p, "spush_data").into_pointer_value();
+        let at = self.builder.int_mul(len, i64_ty.const_int(SLOT_SIZE, false), "spush_at");
+        let slot = unsafe { self.builder.gep(i8_ty, data, &[at], "spush_slot") };
+        let wide_tag = self.builder.int_z_extend(tag, i64_ty, "spush_tag");
+        self.builder.store(slot, wide_tag);
+        let payload_p = unsafe { self.builder.gep(i8_ty, slot, &[i64_ty.const_int(SLOT_PAYLOAD, false)], "spush_payload_p") };
+        self.builder.store(payload_p, payload);
+        let more = self.builder.int_add(len, i64_ty.const_int(1, false), "spush_more");
+        self.builder.store(len_p, more);
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(slow_bb);
+        slow(self);
+        self.builder.unconditional_branch(done_bb);
+        self.builder.position_at_end(done_bb);
+    }
+
+    /// Push the boxed value `tagged` onto a list whose element type owns nothing on the heap: inline
+    /// where the box holds such a value, and by `lin_push_dyn` for anything else.
+    pub(crate) fn push_boxed_scalar(&mut self, arr: PointerValue<'ctx>, tagged: PointerValue<'ctx>, push_dyn: FunctionValue<'ctx>) {
+        use lin_common::tags::*;
+        let (i8_ty, i32_ty, i64_ty) = (self.context.i8_type(), self.context.i32_type(), self.context.i64_type());
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let tag_bb = self.context.append_basic_block(llvm_fn, "bpush_tag");
+        let scalar_bb = self.context.append_basic_block(llvm_fn, "bpush_scalar");
+        let other_bb = self.context.append_basic_block(llvm_fn, "bpush_other");
+        let done_bb = self.context.append_basic_block(llvm_fn, "bpush_done");
+        let null = self.builder.build_is_null(tagged, "bpush_null").unwrap();
+        self.builder.conditional_branch(null, other_bb, tag_bb);
+
+        self.builder.position_at_end(tag_bb);
+        let tag = self.builder.load(i8_ty, tagged, "bpush_t").into_int_value();
+        let scalars = [TAG_NULL, TAG_BOOL, TAG_INT32, TAG_INT64, TAG_FLOAT32, TAG_FLOAT64, TAG_UINT8, TAG_INT8, TAG_UINT16, TAG_INT16, TAG_UINT64, TAG_UINT32]
+            .iter()
+            .fold(0u64, |set, t| set | 1 << t);
+        let wide = self.builder.int_z_extend(tag, i32_ty, "bpush_wide");
+        let low = self.builder.int_compare(IntPredicate::ULT, wide, i32_ty.const_int(32, false), "bpush_low");
+        let bit = self.builder.build_right_shift(i32_ty.const_int(scalars, false), wide, false, "bpush_bit").unwrap();
+        let bit = self.builder.build_int_truncate(bit, self.context.bool_type(), "bpush_is").unwrap();
+        let scalar = self.builder.and(low, bit, "bpush_scalar_tag");
+        self.builder.conditional_branch(scalar, scalar_bb, other_bb);
+
+        self.builder.position_at_end(scalar_bb);
+        let payload_p = unsafe { self.builder.gep(i8_ty, tagged, &[i64_ty.const_int(8, false)], "bpush_payload_p") };
+        let payload = self.builder.load(i64_ty, payload_p, "bpush_payload").into_int_value();
+        self.push_scalar_slot(arr, tag, payload, |cg| {
+            cg.builder.call(push_dyn, &[arr.into(), tagged.into()], "");
+        });
+        self.builder.unconditional_branch(done_bb);
+
+        self.builder.position_at_end(other_bb);
+        self.builder.call(push_dyn, &[arr.into(), tagged.into()], "");
+        self.builder.unconditional_branch(done_bb);
+        self.builder.position_at_end(done_bb);
     }
 
     /// `arr[i] = value` on a list of tagged slots, for a string, a list or a boxed union value. Stored inline

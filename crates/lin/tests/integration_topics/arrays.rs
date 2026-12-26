@@ -16746,3 +16746,42 @@ range(0, {n}).for(i =>
     };
     assert_no_per_call_leak(leak, "pop_record_list");
 }
+
+#[test]
+fn test_flags_written_into_their_slots_read_back_as_a_list() {
+    let src = r#"import { print } from "std/io"
+import { range, map, filter, reduce, for } from "std/iter"
+import { push, pop, length, arrayAllocateFilled } from "std/array"
+val odd = (i: Int32): Boolean => i % 2 == 1
+val xs = range(0, 7).map(i => odd(i))
+print(xs)
+print(xs.filter(x => x))
+print([odd(1), odd(2), true])
+print([...xs, odd(3), ...xs].filter(x => x).length())
+val filled = arrayAllocateFilled(3, odd(1))
+filled.push(false)
+filled[0] = false
+print(filled)
+var grown: Boolean[] = []
+range(0, 100).for(i => grown.push(odd(i)))
+print(grown.reduce(0, (acc, x) => if x then acc + 1 else acc))
+val maybe: (Int32 | Null)[] = []
+range(0, 20).for(i => maybe.push(if odd(i) then i else null))
+print(maybe.filter(x => x != null))
+val any: AnyVal = grown
+grown.push(true)
+print("${any[100]} ${any[1]} ${grown.pop()}")
+"#;
+    let expected = [
+        "[false, true, false, true, false, true, false]",
+        "[true, true, true]",
+        "[true, false, true]",
+        "7",
+        "[false, true, true, false]",
+        "50",
+        "[1, 3, 5, 7, 9, 11, 13, 15, 17, 19]",
+        "true true true",
+    ];
+    assert_eq!(run(src), expected);
+    assert_eq!(run_no_opt(src), expected);
+}

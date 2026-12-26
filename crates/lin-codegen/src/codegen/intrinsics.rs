@@ -615,7 +615,12 @@ impl<'ctx> Codegen<'ctx> {
                         } else { elem };
                         let push_dyn_fn = self.get_or_declare_fn("lin_push_dyn",
                             self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                        self.builder.call(push_dyn_fn, &[arr_raw.into(), elem_tagged.into()], "");
+                        let owns_nothing = matches!(&arr_ty, Type::Array(e) if Self::owns_nothing(e));
+                        if owns_nothing && arr_raw.is_pointer_value() && elem_tagged.is_pointer_value() {
+                            self.push_boxed_scalar(arr_raw.into_pointer_value(), elem_tagged.into_pointer_value(), push_dyn_fn);
+                        } else {
+                            self.builder.call(push_dyn_fn, &[arr_raw.into(), elem_tagged.into()], "");
+                        }
                         if elem_is_kp_sum {
                             let free_box = self.get_or_declare_fn("lin_tagged_free_box",
                                 self.context.void_type().fn_type(&[ptr_ty.into()], false));
