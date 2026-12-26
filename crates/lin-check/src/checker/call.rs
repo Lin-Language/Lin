@@ -2133,7 +2133,9 @@ impl Checker {
                             // For an unsigned target, a literal above i64::MAX is stored as a
                             // negative bit pattern — also accept its unsigned reinterpretation.
                             let signed = v as i128;
-                            let fits = (signed >= lo && signed <= hi)
+                            // (never into a signed type, where those bits are another number).
+                            let above_i64 = v < 0 && param_ty.is_signed() && matches!(typed_args[i].ty(), Type::UInt64);
+                            let fits = (!above_i64 && signed >= lo && signed <= hi)
                                 || (!param_ty.is_signed() && {
                                     let unsigned = (v as u64) as i128;
                                     unsigned >= lo && unsigned <= hi
@@ -2148,7 +2150,7 @@ impl Checker {
                     // literal and the parameter is `Float32`, re-type the literal at `Float32` so
                     // it satisfies the parameter (mirrors the integer-literal re-typing above).
                     if let TypedExpr::FloatLit(v, ty, lit_span) = &typed_args[i] {
-                        if matches!(param_ty, Type::Float32) && matches!(ty, Type::Float64) {
+                        if matches!(param_ty, Type::Float32) && matches!(ty, Type::Float64) && (*v as f32).is_finite() {
                             typed_args[i] = TypedExpr::FloatLit(*v, Type::Float32, *lit_span);
                         }
                     }
@@ -2380,6 +2382,14 @@ impl Checker {
                         }
                         if let Some(error) = self.later_function_mismatch(i, params, args, &typed_args) {
                             return Err(error);
+                        }
+                        // A literal the parameter's type cannot hold is refused by name.
+                        let too_wide = matches!(&args[i], Expr::IntLit(v, Some(lin_common::NumSuffix::U64), _) if *v < 0)
+                            && param_ty.is_signed();
+                        let too_large = matches!(&args[i], Expr::FloatLit(v, None, _) if (*v as f32).is_infinite())
+                            && matches!(param_ty, Type::Float32);
+                        if too_wide || too_large {
+                            self.check_expr(&args[i], param_ty)?;
                         }
                         let arg_ty = crate::compat::declared_object_type(&arg_ty);
                         // When the argument is a bare empty literal (`{}` / `[]`) that failed to

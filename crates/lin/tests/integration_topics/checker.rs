@@ -7344,3 +7344,102 @@ print(1)
         assert!(!output.contains("type argument"), "{output}");
     }
 }
+
+/// Every literal that fits `UInt64` or `Int64` has its value, in each radix and position.
+#[test]
+fn test_wide_integer_literals_keep_their_values() {
+    let source = r#"import { print } from "std/io"
+
+val a: UInt64 = 0x8000000000000000
+print(a)
+print(0x8000000000000000u64)
+print(0xffffffffffffffffu64)
+print(0o1777777777777777777777)
+print(0b1111111111111111111111111111111111111111111111111111111111111111u64)
+print("${18446744073709551615u64} ${0xffff_ffff_ffff_fffe}")
+print(-0x8000000000000000)
+print(-0b1000000000000000000000000000000000000000000000000000000000000000)
+print(-9223372036854775808i64)
+print("${-128i8} ${0xffu8} ${0x7fi8} ${-0u8}")
+val m: { UInt64: Int32 } = { 18446744073709551615: 1, 0xfffffffffffffffe: 2 }
+print(m)
+val byDefault = (x: UInt64 = 0xffffffffffffffff) => x
+print(byDefault())
+val twice = (x: Number) => x + x
+print(twice(0x8000000000000001u64))
+print(match a
+  is 0x8000000000000000 => "matched"
+  else => "missed"
+)
+"#;
+    let expected = vec![
+        "9223372036854775808",
+        "9223372036854775808",
+        "18446744073709551615",
+        "18446744073709551615",
+        "18446744073709551615",
+        "18446744073709551615 18446744073709551614",
+        "-9223372036854775808",
+        "-9223372036854775808",
+        "-9223372036854775808",
+        "-128 255 127 0",
+        "{\"18446744073709551615\": 1, \"18446744073709551614\": 2}",
+        "18446744073709551615",
+        "2",
+        "matched",
+    ];
+    assert_eq!(run(source), expected);
+    assert_eq!(run_no_opt(source), expected);
+}
+
+/// A literal with no value of its type is an error that names it.
+#[test]
+fn test_literals_out_of_range_are_compile_errors() {
+    let large = "is too large: the largest integer is 18446744073709551615";
+    for (source, message) in [
+        ("val a = 99999999999999999999", format!("integer literal 99999999999999999999 {large}")),
+        ("val a = -99999999999999999999", format!("integer literal 99999999999999999999 {large}")),
+        ("val a = 0x10000000000000000", format!("integer literal 0x10000000000000000 {large}")),
+        ("val a = 18446744073709551616u64", large.to_string()),
+        ("val a = \"${0o2000000000000000000000}\"", large.to_string()),
+        ("type A = 99999999999999999999", large.to_string()),
+        ("val v = 1\nval a = match v\n  is 99999999999999999999 => 1\n  else => 2", large.to_string()),
+        ("val a = 0x", "integer literal 0x has no digits".to_string()),
+        ("val a = 0x100u8", "literal 0x100u8 is out of range for type UInt8 (0 to 255)".to_string()),
+        ("val a = 0x80i8", "literal 0x80i8 is out of range for type Int8 (-128 to 127)".to_string()),
+        ("val a = -129i8", "literal -129i8 is out of range for type Int8".to_string()),
+        ("val a = -1u64", "literal -1u64 is out of range for type UInt64".to_string()),
+        ("val a = -5000000000u64", "literal -5000000000 is out of range for type UInt64".to_string()),
+        ("val a = 0xffffffffffffffffu32", "out of range for type UInt32".to_string()),
+        ("val a = 18446744073709551615i64", "out of range for type Int64".to_string()),
+        ("val a = -0x8000000000000001", "literal -0x8000000000000001 is out of range for type Int64".to_string()),
+        ("val a: Int64 = 18446744073709551615", "literal 18446744073709551615 is out of range for type Int64".to_string()),
+        (
+            "val f = (x: Int64) => x\nval a = f(0xffffffffffffffff)",
+            "literal 18446744073709551615 is out of range for type Int64".to_string(),
+        ),
+        ("val a: UInt8 = 300", "literal 300 is out of range for type UInt8 (0 to 255)".to_string()),
+        ("val a = 1e999", "float literal 1e999 is too large for type Float64".to_string()),
+        ("val a = -1e999", "is too large for type Float64".to_string()),
+        ("val a = 1e39f32", "float literal 1e39f32 is too large for type Float32".to_string()),
+        ("val a: Float32 = 1e39", "is too large for type Float32".to_string()),
+        ("val f = (x: Float32) => x\nval a = f(1e39)", "is too large for type Float32".to_string()),
+    ] {
+        let err = run_expect_err(&format!("{source}\n"));
+        assert!(err.contains(&message), "{source}: {err}");
+    }
+}
+
+/// `lin fmt` writes each number as the source did.
+#[test]
+fn test_fmt_keeps_number_literals_as_written() {
+    let source = "val a = 1_000_000\nval b = 0x0000_00FF\nval c = 0xFFFF_FFFF_FFFF_FFFFu64\n\
+                  val d = 18_446_744_073_709_551_615\nval e = -0x8000000000000000\nval g = 1e10\n\
+                  val h = 2.50\n\ntype T = 0xff | 1_000 | -5\n";
+    let dir = TempDirGuard::new("fmt_numbers");
+    let file = dir.0.join("numbers.lin");
+    std::fs::write(&file, source).unwrap();
+    let out = lin_cmd().arg("fmt").arg(&file).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), source);
+}

@@ -106,6 +106,8 @@ pub enum TokenKind {
     /// A string literal containing an invalid escape sequence (spec 2.5.1); carries the message.
     /// The parser turns it into a diagnostic so the typo never silently alters the string (#197).
     InvalidString(String),
+    /// A number literal that has no value of its type; holds the error message.
+    InvalidNumber(String),
 
     // Indentation
     Newline,

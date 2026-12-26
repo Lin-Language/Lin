@@ -13,7 +13,7 @@
 
 use crate::ast::*;
 use lin_common::{NumSuffix, Span};
-use lin_lex::Comment;
+use lin_lex::{Comment, TokenKind};
 use std::collections::HashMap;
 use std::cell::RefCell;
 
@@ -1556,112 +1556,27 @@ fn format_float(f: f64) -> String {
     }
 }
 
-/// The source spelling of a numeric type suffix, for round-tripping in the formatter.
-/// Render an integer literal, PRESERVING a radix-prefixed source spelling (`0xFF`, `0b1010`,
-/// `0o17`) so the author's intent isn't flattened to decimal (e.g. `0x0F` must not become `15`).
-/// The lexer discards the radix (it stores only the value), so we recover the spelling from the
-/// original source at the literal's span. We use the source spelling only when it is genuinely a
-/// radix-prefixed literal whose value matches `n` — this guards against synthetic IntLit nodes
-/// (e.g. the `0` in unary-minus desugaring, whose span points at `-`) and any value mismatch,
-/// falling back to plain decimal. Decimal literals are always rendered as decimal.
+/// A number literal as the source wrote it: radix, leading zeros, `_` separators, exponent and suffix.
+/// `None` unless the text at `span` is one literal token that `is_it` accepts, which rules out nodes
+/// the parser made up (the `0` of a unary minus, whose span is the `-`).
+fn spelled_number(span: &Span, is_it: impl Fn(&TokenKind) -> bool) -> Option<String> {
+    let text: String = SOURCE_CHARS.with(|source| {
+        source.borrow().get(span.start as usize..span.end as usize).map(|chars| chars.iter().collect())
+    })?;
+    let text = text.trim();
+    let tokens = lin_lex::Lexer::new(text, 0).tokenize();
+    let alone = tokens.iter().skip(1).all(|t| matches!(t.kind, TokenKind::Newline | TokenKind::Eof));
+    (alone && tokens.first().is_some_and(|t| is_it(&t.kind))).then(|| text.to_string())
+}
+
 fn fmt_int_lit(n: i64, suffix: &Option<NumSuffix>, span: &Span) -> String {
-    if let Some(spelled) = radix_spelling_at(span, n) {
-        format!("{}{}", spelled, suffix_str(suffix))
-    } else if let Some((spelled, spelled_suffix)) = big_unsigned_decimal_at(span, n) {
-        // A decimal literal above i64::MAX (e.g. `18446744073709551615` for UInt64) is stored as a
-        // negative i64 bit pattern; rendering `{n}` would flatten it to a misleading negative (the
-        // u64::MAX literal would print as `-1`). Recover the author's positive decimal spelling.
-        format!("{}{}", spelled, if spelled_suffix { suffix_str(suffix) } else { "" })
-    } else {
-        format!("{}{}", n, suffix_str(suffix))
-    }
+    spelled_number(span, |t| matches!(t, TokenKind::IntLit(v, s) if *v == n && s == suffix))
+        .unwrap_or_else(|| format!("{}{}", n, suffix_str(suffix)))
 }
 
-/// If the source at `span` is a plain (non-radix, unsigned) decimal literal above `i64::MAX` whose
-/// u64 value reinterprets to the stored bit pattern `n`, return its digit spelling. Restricted to
-/// `n < 0` so in-range decimals stay on the normal `{n}` path (preserving their existing rendering,
-/// e.g. underscore stripping) and synthetic nodes don't match.
-fn big_unsigned_decimal_at(span: &Span, n: i64) -> Option<(String, bool)> {
-    if n >= 0 {
-        return None;
-    }
-    SOURCE_CHARS.with(|src_c| {
-        let src = src_c.borrow();
-        if src.is_empty() {
-            return None;
-        }
-        let (s, e) = (span.start as usize, span.end as usize);
-        if e > src.len() || s >= e {
-            return None;
-        }
-        let text: String = src[s..e].iter().collect();
-        let body = text.trim();
-        // Must be a positive decimal — no leading `-`, no radix prefix.
-        if body.starts_with('-') {
-            return None;
-        }
-        let core = body.split(|c: char| c == 'i' || c == 'u').next().unwrap_or(body);
-        let lower = core.to_ascii_lowercase();
-        if lower.starts_with("0x") || lower.starts_with("0b") || lower.starts_with("0o") {
-            return None;
-        }
-        let cleaned = core.trim().replace('_', "");
-        if cleaned.is_empty() {
-            return None;
-        }
-        let parsed = cleaned.parse::<u64>().ok()?;
-        if parsed as i64 != n {
-            return None;
-        }
-        Some((cleaned, core.len() != body.len()))
-    })
-}
-
-/// If the source text at `span` is a radix-prefixed integer literal (`0x`/`0b`/`0o`, optional
-/// leading `-`, optional `_` digit separators, optional type suffix) whose value equals `n`,
-/// return its digit spelling INCLUDING the prefix (and sign), without the type suffix. Else None.
-fn radix_spelling_at(span: &Span, n: i64) -> Option<String> {
-    SOURCE_CHARS.with(|src_c| {
-        let src = src_c.borrow();
-        if src.is_empty() {
-            return None;
-        }
-        let (s, e) = (span.start as usize, span.end as usize);
-        if e > src.len() || s >= e {
-            return None;
-        }
-        let text: String = src[s..e].iter().collect();
-        let body = text.trim();
-        let (neg, digits) = match body.strip_prefix('-') {
-            Some(rest) => (true, rest.trim_start()),
-            None => (false, body),
-        };
-        // Strip an optional type suffix (i8/u32/…) so just the numeric part remains.
-        let core = digits.split(|c: char| c == 'i' || c == 'u').next().unwrap_or(digits);
-        let lower = core.to_ascii_lowercase();
-        let (radix, rest) = if let Some(r) = lower.strip_prefix("0x") {
-            (16u32, r)
-        } else if let Some(r) = lower.strip_prefix("0b") {
-            (2, r)
-        } else if let Some(r) = lower.strip_prefix("0o") {
-            (8, r)
-        } else {
-            return None; // decimal — render as decimal
-        };
-        let cleaned = rest.replace('_', "");
-        if cleaned.is_empty() {
-            return None;
-        }
-        // Verify the spelling actually denotes `n` (using the original-case core digits).
-        let parsed = i64::from_str_radix(&cleaned, radix).ok()?;
-        let value = if neg { parsed.checked_neg()? } else { parsed };
-        if value != n {
-            return None;
-        }
-        // Re-emit the prefix + original digits (preserve author case, drop `_`? keep them).
-        let core_digits = core.trim();
-        Some(if neg { format!("-{}", core_digits) } else { core_digits.to_string() })
-    })
+fn fmt_float_lit(f: f64, suffix: &Option<NumSuffix>, span: &Span) -> String {
+    spelled_number(span, |t| matches!(t, TokenKind::FloatLit(v, s) if v.to_bits() == f.to_bits() && s == suffix))
+        .unwrap_or_else(|| format!("{}{}", format_float(f), suffix_str(suffix)))
 }
 
 fn suffix_str(suffix: &Option<NumSuffix>) -> &'static str {
@@ -1775,7 +1690,8 @@ fn fmt_type_in(ty: &TypeExpr, open_end: bool) -> String {
         }
         TypeExpr::IndexSig(key, value, _) => format!("{{ {}: {} }}", fmt_type(key), fmt_type(value)),
         TypeExpr::StringLit(s, _) => format!("\"{}\"", escape_string(s)),
-        TypeExpr::IntLit(n, _) => format!("{}", n),
+        TypeExpr::IntLit(n, span) => spelled_number(span, |t| matches!(t, TokenKind::IntLit(v, _) if v == n))
+            .unwrap_or_else(|| n.to_string()),
         TypeExpr::KeyOf(inner, _) => match inner.as_ref() {
             TypeExpr::Union(..)
             | TypeExpr::TaggedUnion(..)
@@ -1954,7 +1870,7 @@ fn fmt_inline(expr: &Expr) -> String {
     }
     match expr {
         Expr::IntLit(n, suffix, span) => fmt_int_lit(*n, suffix, span),
-        Expr::FloatLit(f, suffix, _) => format!("{}{}", format_float(*f), suffix_str(suffix)),
+        Expr::FloatLit(f, suffix, span) => fmt_float_lit(*f, suffix, span),
         Expr::StringLit(s, span) => fmt_string_lit(s, *span),
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::NullLit(_) => "null".to_string(),
@@ -2276,7 +2192,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
     match expr {
         // ── atomics ───────────────────────────────────────────────────────────
         Expr::IntLit(n, suffix, span) => fmt_int_lit(*n, suffix, span),
-        Expr::FloatLit(f, suffix, _) => format!("{}{}", format_float(*f), suffix_str(suffix)),
+        Expr::FloatLit(f, suffix, span) => fmt_float_lit(*f, suffix, span),
         Expr::StringLit(s, span) => fmt_string_lit(s, *span),
         Expr::BoolLit(b, _) => b.to_string(),
         Expr::NullLit(_) => "null".to_string(),

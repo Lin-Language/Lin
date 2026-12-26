@@ -417,7 +417,10 @@ impl Lexer {
                     if self.source[self.pos] == '{' {
                         depth += 1;
                     }
-                    let inner_tok = self.lex_inner_token();
+                    let inner_tok = match self.lex_signed_minimum(&expr_tokens) {
+                        Some(token) => token,
+                        None => self.lex_inner_token(),
+                    };
                     expr_tokens.push(inner_tok);
                 }
                 // Add EOF to expr tokens so parser knows when to stop
@@ -448,6 +451,32 @@ impl Lexer {
         } else {
             Token::new(TokenKind::StringLit(current_lit), self.span(start, self.pos))
         }
+    }
+
+    /// Inside `${ }` a minus is not folded into the literal after it, which leaves the smallest
+    /// value of a signed type (`-128i8`) as the negation of a number the type cannot hold. Where no
+    /// expression precedes it, fold that one.
+    fn lex_signed_minimum(&mut self, before: &[Token]) -> Option<Token> {
+        let follows_expression = before.last().is_some_and(|t| {
+            matches!(
+                t.kind,
+                TokenKind::Ident(_) | TokenKind::IntLit(..) | TokenKind::FloatLit(..) | TokenKind::StringLit(_)
+                    | TokenKind::InterpString(_) | TokenKind::True | TokenKind::False | TokenKind::Null
+                    | TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+            )
+        });
+        if follows_expression || self.source[self.pos] != '-' || !self.peek_at(1).is_some_and(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let mark = self.pos;
+        let token = self.lex_number();
+        let minimum = matches!(token.kind, TokenKind::IntLit(v, Some(suffix))
+            if suffix.int_range().is_some_and(|(_, lo, _)| lo < 0 && i128::from(v) == lo));
+        if minimum {
+            return Some(token);
+        }
+        self.pos = mark;
+        None
     }
 
     fn lex_inner_token(&mut self) -> Token {
@@ -481,9 +510,9 @@ impl Lexer {
 
         if self.source[self.pos] == '0' && self.pos + 1 < self.source.len() {
             match self.source[self.pos + 1] {
-                'x' | 'X' => return self.lex_hex(start, negative),
-                'b' | 'B' => return self.lex_binary(start, negative),
-                'o' | 'O' => return self.lex_octal(start, negative),
+                'x' | 'X' => return self.lex_radix(start, negative, 16),
+                'b' | 'B' => return self.lex_radix(start, negative, 2),
+                'o' | 'O' => return self.lex_radix(start, negative, 8),
                 _ => {}
             }
         }
@@ -544,51 +573,73 @@ impl Lexer {
             is_float = true;
         }
 
-        let span = self.span(start, self.pos);
         if is_float {
-            let val: f64 = num_str.parse().unwrap_or(0.0);
+            let val: f64 = num_str.parse().unwrap_or(f64::INFINITY);
+            let single = suffix == Some(NumSuffix::F32);
+            if val.is_infinite() || (single && (val as f32).is_infinite()) {
+                let ty = if single { "Float32" } else { "Float64" };
+                return self.bad_number(start, |text| format!("float literal {text} is too large for type {ty}"));
+            }
             let val = if negative { -val } else { val };
-            Token::new(TokenKind::FloatLit(val, suffix), span)
+            Token::new(TokenKind::FloatLit(val, suffix), self.span(start, self.pos))
         } else {
-            // Parse as i64 when in range; otherwise fall back to u64 and store its bit
-            // pattern (so UInt64 literals > i64::MAX, e.g. 18446744073709551615, survive into
-            // codegen — they are re-read as u64 via the UInt64 tag).
-            let mut suffix = suffix;
-            let val: i64 = match num_str.parse::<i64>() {
-                Ok(v) => v,
-                Err(_) => match num_str.parse::<u64>() {
-                    Ok(u) => {
-                        // A decimal above `i64::MAX` is a `UInt64`. Pinning that type keeps its bit
-                        // pattern from being mistaken for a genuine negative literal such as `-1`.
-                        if !negative && suffix.is_none() {
-                            suffix = Some(NumSuffix::U64);
-                        }
-                        u as i64
-                    }
-                    Err(_) => 0,
-                },
-            };
-            // wrapping_neg so -9223372036854775808 (i64::MIN) lexes correctly:
-            // its magnitude overflows i64, but the bit pattern is already i64::MIN
-            // and wrapping_neg(-i64::MIN) == i64::MIN.
-            let val = if negative { val.wrapping_neg() } else { val };
-            Token::new(TokenKind::IntLit(val, suffix), span)
+            self.int_token(start, negative, num_str.parse().ok(), suffix)
         }
     }
 
-    fn lex_hex(&mut self, start: usize, negative: bool) -> Token {
-        self.pos += 2; // skip 0x
-        let mut num_str = String::new();
-        while self.pos < self.source.len() && (self.source[self.pos].is_ascii_hexdigit() || self.source[self.pos] == '_') {
+    fn bad_number(&self, start: usize, message: impl FnOnce(&str) -> String) -> Token {
+        let text: String = self.source[start..self.pos].iter().collect();
+        Token::new(TokenKind::InvalidNumber(message(&text)), self.span(start, self.pos))
+    }
+
+    /// An integer literal of `magnitude` (`None` when above `u64::MAX`). The token holds the value's
+    /// 64 bits. A literal above `i64::MAX` is a `UInt64`, so it is given that suffix, which keeps its
+    /// bits from being read as a negative number.
+    fn int_token(&self, start: usize, negative: bool, magnitude: Option<u64>, mut suffix: Option<NumSuffix>) -> Token {
+        let Some(magnitude) = magnitude else {
+            return self.bad_number(start, |text| {
+                format!("integer literal {text} is too large: the largest integer is {} (UInt64)", u64::MAX)
+            });
+        };
+        let value = if negative { -i128::from(magnitude) } else { i128::from(magnitude) };
+        match suffix.and_then(NumSuffix::int_range) {
+            Some((name, lo, hi)) => {
+                if value < lo || value > hi {
+                    return self.bad_number(start, |text| {
+                        format!("literal {text} is out of range for type {name} ({lo} to {hi})")
+                    });
+                }
+            }
+            None => {
+                if value < i128::from(i64::MIN) {
+                    return self.bad_number(start, |text| {
+                        format!("literal {text} is out of range for type Int64 ({} to {})", i64::MIN, i64::MAX)
+                    });
+                }
+                if value > i128::from(i64::MAX) {
+                    suffix = Some(NumSuffix::U64);
+                }
+            }
+        }
+        Token::new(TokenKind::IntLit(value as i64, suffix), self.span(start, self.pos))
+    }
+
+    /// The rest of a hex, binary or octal literal, after its prefix.
+    fn lex_radix(&mut self, start: usize, negative: bool, radix: u32) -> Token {
+        self.pos += 2;
+        let mut digits = String::new();
+        while self.pos < self.source.len() && (self.source[self.pos].is_digit(radix) || self.source[self.pos] == '_') {
             if self.source[self.pos] != '_' {
-                num_str.push(self.source[self.pos]);
+                digits.push(self.source[self.pos]);
             }
             self.pos += 1;
         }
-        let val = i64::from_str_radix(&num_str, 16).unwrap_or(0);
-        let val = if negative { val.wrapping_neg() } else { val };
+        if digits.is_empty() {
+            return self.bad_number(start, |text| format!("integer literal {text} has no digits"));
+        }
+        let magnitude = u64::from_str_radix(&digits, radix).ok();
         let suffix = self.lex_int_suffix();
-        Token::new(TokenKind::IntLit(val, suffix), self.span(start, self.pos))
+        self.int_token(start, negative, magnitude, suffix)
     }
 
     /// Consume an integer type suffix (i8/u32/...) following a hex/binary/octal literal, if
@@ -618,36 +669,6 @@ impl Lexer {
                 None
             }
         }
-    }
-
-    fn lex_binary(&mut self, start: usize, negative: bool) -> Token {
-        self.pos += 2; // skip 0b
-        let mut num_str = String::new();
-        while self.pos < self.source.len() && (self.source[self.pos] == '0' || self.source[self.pos] == '1' || self.source[self.pos] == '_') {
-            if self.source[self.pos] != '_' {
-                num_str.push(self.source[self.pos]);
-            }
-            self.pos += 1;
-        }
-        let val = i64::from_str_radix(&num_str, 2).unwrap_or(0);
-        let val = if negative { val.wrapping_neg() } else { val };
-        let suffix = self.lex_int_suffix();
-        Token::new(TokenKind::IntLit(val, suffix), self.span(start, self.pos))
-    }
-
-    fn lex_octal(&mut self, start: usize, negative: bool) -> Token {
-        self.pos += 2; // skip 0o
-        let mut num_str = String::new();
-        while self.pos < self.source.len() && ((self.source[self.pos] >= '0' && self.source[self.pos] <= '7') || self.source[self.pos] == '_') {
-            if self.source[self.pos] != '_' {
-                num_str.push(self.source[self.pos]);
-            }
-            self.pos += 1;
-        }
-        let val = i64::from_str_radix(&num_str, 8).unwrap_or(0);
-        let val = if negative { val.wrapping_neg() } else { val };
-        let suffix = self.lex_int_suffix();
-        Token::new(TokenKind::IntLit(val, suffix), self.span(start, self.pos))
     }
 
     fn lex_ident_or_keyword(&mut self) -> Token {

@@ -69,7 +69,7 @@ pub(crate) fn union_numeric_literal(expr: &lin_parse::ast::Expr, expected: &Type
             let f = if *v < i32::MIN as i64 { (*v as u64) as f64 } else { *v as f64 };
             Some(TypedExpr::FloatLit(f, t, *span))
         }
-        Expr::FloatLit(v, None, span) if !has(&Type::Float64) && has(&Type::Float32) => {
+        Expr::FloatLit(v, None, span) if !has(&Type::Float64) && has(&Type::Float32) && (*v as f32).is_finite() => {
             Some(TypedExpr::FloatLit(*v, Type::Float32, *span))
         }
         _ => None,
@@ -86,7 +86,7 @@ pub(crate) fn check_int_literal_fits(v: i64, ty: &Type, span: Span) -> Result<()
             let msg = if v < 0 && !ty.is_signed() {
                 format!("negative literal {} cannot be a {}: it is an unsigned type", v, ty)
             } else {
-                format!("literal {} is out of range for type {}", v, ty)
+                format!("literal {} is out of range for type {} ({} to {})", v, ty, lo, hi)
             };
             return Err(Diagnostic::error(span, msg));
         }
@@ -107,7 +107,7 @@ pub(crate) fn check_suffixed_int_literal_fits(v: i64, ty: &Type, span: Span) -> 
             });
         if !fits {
             let shown = if !ty.is_signed() && v < 0 { format!("{}", v as u64) } else { format!("{}", v) };
-            return Err(Diagnostic::error(span, format!("literal {} is out of range for type {}", shown, ty)));
+            return Err(Diagnostic::error(span, format!("literal {} is out of range for type {} ({} to {})", shown, ty, lo, hi)));
         }
     }
     Ok(())

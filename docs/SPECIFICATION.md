@@ -215,6 +215,8 @@ A literal may carry an explicit type suffix to override default inference:
 
 Without a suffix, integer literals default to `Int32` and floating-point literals default to `Float64`, subject to context-driven inference (see §21).
 
+A literal must have a value of its type, or it is a compile-time error that names the literal and, for an integer type, its range. No literal is truncated or wrapped. This holds in every radix: `0x100u8`, `128i8`, `-1u64` and an integer above 18446744073709551615 are errors, as is a floating-point literal too large for its type (`1e999`). An integer literal above the largest `Int64` is a `UInt64`.
+
 ### 2.7 Negative Literals and Leading `-`
 
 A leading `-` is part of a numeric literal when:

@@ -52,7 +52,7 @@ impl Checker {
                     let _ = op_span;
                     return Err(Diagnostic::error(
                         lit_span,
-                        format!("literal {} is out of range for type {}", v, target),
+                        format!("literal {} is out of range for type {} ({} to {})", v, target, lo, hi),
                     ));
                 }
                 *cand = TypedExpr::IntLit(v, target, lit_span);
@@ -601,6 +601,14 @@ impl Checker {
                 }
                 if *v < 0 {
                     return Err(Diagnostic::error(span, format!("integer literal `-{}` does not fit in `Int64`", *v as u64)));
+                }
+            }
+            // `-5u8` with the minus folded in is refused by the lexer; so is this unfolded form.
+            if let Expr::IntLit(v, Some(suffix), _) = operand {
+                if let Some((name, 0, hi)) = suffix.int_range() {
+                    if *v != 0 {
+                        return Err(Diagnostic::error(span, format!("literal -{v} is out of range for type {name} (0 to {hi})")));
+                    }
                 }
             }
             return self.infer_binary_op(&Expr::IntLit(0, None, span), BinOp::Sub, operand, span);

@@ -84,6 +84,21 @@ pub enum NumSuffix {
 }
 
 impl NumSuffix {
+    /// The type an integer suffix names, with its smallest and largest values.
+    pub fn int_range(self) -> Option<(&'static str, i128, i128)> {
+        Some(match self {
+            NumSuffix::I8 => ("Int8", i8::MIN.into(), i8::MAX.into()),
+            NumSuffix::I16 => ("Int16", i16::MIN.into(), i16::MAX.into()),
+            NumSuffix::I32 => ("Int32", i32::MIN.into(), i32::MAX.into()),
+            NumSuffix::I64 => ("Int64", i64::MIN.into(), i64::MAX.into()),
+            NumSuffix::U8 => ("UInt8", 0, u8::MAX.into()),
+            NumSuffix::U16 => ("UInt16", 0, u16::MAX.into()),
+            NumSuffix::U32 => ("UInt32", 0, u32::MAX.into()),
+            NumSuffix::U64 => ("UInt64", 0, u64::MAX.into()),
+            NumSuffix::F32 | NumSuffix::F64 => return None,
+        })
+    }
+
     /// Parse the suffix letters after the digits (e.g. "i64", "u8", "f32").
     /// Returns `None` for an unrecognised suffix.
     pub fn parse(s: &str) -> Option<NumSuffix> {
