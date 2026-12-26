@@ -543,6 +543,34 @@ impl FlatElemKind {
     }
 }
 
+/// A lookup a walked list's elements make: in `map`, keyed by their `key_field`.
+#[derive(Debug, Clone)]
+pub struct LookupHint {
+    pub map: HintMap,
+    pub map_ty: Type,
+    pub key_field: String,
+    /// The pointer fields read from the value found.
+    pub value_fields: Vec<String>,
+}
+
+/// Where a [`LookupHint`] finds its map in front of the element read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HintMap {
+    /// A temp whose definition dominates the read.
+    Temp(Temp),
+    /// A top-level binding, read from its global: null before the binding is initialised.
+    Global(usize),
+}
+
+impl LookupHint {
+    pub fn map_temp(&self) -> Option<Temp> {
+        match self.map {
+            HintMap::Temp(t) => Some(t),
+            HintMap::Global(_) => None,
+        }
+    }
+}
+
 /// A single 3-address instruction. Each instruction produces at most one result.
 #[derive(Debug, Clone)]
 pub enum Instruction {
@@ -655,12 +683,9 @@ pub enum Instruction {
     },
     /// Cache hint in front of an element read in a loop over a record list: fetch the record some elements ahead of
     /// `index`. `fields` are the element's pointer fields the loop reads; what they point at is fetched
-    /// ahead too. Reads inside the list's bounds, writes nothing and cannot fault.
-    PrefetchElem { array: Temp, index: Temp, arr_ty: Type, fields: Vec<String> },
-    /// Cache hint in front of a lookup in `map` keyed by `key_field` of the element of `array` at
-    /// `index`: fetch ahead what the lookups for later elements will read. `value_fields` are the
-    /// pointer fields read from the value found. Reads only and cannot fault.
-    PrefetchLookup { array: Temp, index: Temp, map: Temp, arr_ty: Type, map_ty: Type, key_field: String, value_fields: Vec<String> },
+    /// ahead too, and the lookups in `lookups` that later elements will make are started. Reads inside
+    /// the list's bounds, writes nothing and cannot fault.
+    PrefetchElem { array: Temp, index: Temp, arr_ty: Type, fields: Vec<String>, lookups: Vec<LookupHint> },
     /// result = (BOXED `Object[]` array)[index][field] — a single field read of one element of a
     /// BOXED array whose element is a sealed/typed record stored as a heap `LinObject` (the boxed
     /// `Token[]` representation: a record with heap fields, NOT a packed sealed-scalar array).

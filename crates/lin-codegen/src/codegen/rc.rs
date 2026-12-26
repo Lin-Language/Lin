@@ -914,35 +914,50 @@ impl<'ctx> Codegen<'ctx> {
         let child_fn = self.sealed_drop_fn(fields);
 
         let entry = self.context.append_basic_block(f, "entry");
-        let head_bb = self.context.append_basic_block(f, "dropA_head");
-        let body_bb = self.context.append_basic_block(f, "dropA_body");
         let exit_bb = self.context.append_basic_block(f, "dropA_exit");
         let slots = f.get_nth_param(0).unwrap().into_pointer_value();
         let len = f.get_nth_param(1).unwrap().into_int_value();
         self.builder.position_at_end(entry);
-        self.builder.unconditional_branch(head_bb);
-        self.builder.position_at_end(head_bb);
-        let i = self.builder.phi(i64_ty, "dropA_i");
-        let more = self.builder.int_compare(IntPredicate::ULT, i.as_basic_value().into_int_value(), len, "dropA_more");
-        self.builder.conditional_branch(more, body_bb, exit_bb);
-        self.builder.position_at_end(body_bb);
-        let slot_p = unsafe { self.builder.gep(ptr_ty, slots, &[i.as_basic_value().into_int_value()], "dropA_slot") };
-        // A long list's strings, lists, maps and records are freed with it: fetch them ahead.
+        // A long list's strings, lists, maps and records are freed with it, and are fetched ahead. A
+        // loop of its own does that, so that freeing a shorter list runs no test for each element.
         let heap: Vec<String> = fields
             .iter()
             .filter(|(_, ty)| matches!(ty, Type::Str | Type::Array(_) | Type::Map { .. } | Type::Object { sealed: true, .. }))
             .map(|(name, _)| name.clone())
             .collect();
         let mask = Self::prefetch_field_mask(fields, &heap);
+        let mut loops = vec![(0, "dropA_loop")];
         if mask != 0 {
-            self.emit_prefetch_fields(slots, i.as_basic_value().into_int_value(), len, mask);
+            loops.push((mask, "dropA_long_loop"));
         }
-        let c = self.builder.load(ptr_ty, slot_p, "dropA_c").into_pointer_value();
-        self.emit_sealed_child_release_at(f, c, i32_ty.const_zero(), child_fn);
-        let next = self.builder.int_add(i.as_basic_value().into_int_value(), i64_ty.const_int(1, false), "dropA_next");
-        let latch = self.builder.get_insert_block().unwrap();
-        self.builder.unconditional_branch(head_bb);
-        i.add_incoming(&[(&i64_ty.const_zero(), entry), (&next, latch)]);
+        let heads: Vec<_> = loops.iter().map(|(_, name)| self.context.append_basic_block(f, name)).collect();
+        match heads[..] {
+            [short, long] => {
+                let is_long = self.builder.int_compare(IntPredicate::UGE, len, i64_ty.const_int(crate::codegen::PREFETCH_FIELDS_MIN_LEN, false), "dropA_is_long");
+                self.builder.conditional_branch(is_long, long, short);
+            }
+            _ => {
+                self.builder.unconditional_branch(heads[0]);
+            }
+        }
+        for ((mask, _), head_bb) in loops.into_iter().zip(heads) {
+            let body_bb = self.context.append_basic_block(f, "dropA_body");
+            self.builder.position_at_end(head_bb);
+            let i = self.builder.phi(i64_ty, "dropA_i");
+            let more = self.builder.int_compare(IntPredicate::ULT, i.as_basic_value().into_int_value(), len, "dropA_more");
+            self.builder.conditional_branch(more, body_bb, exit_bb);
+            self.builder.position_at_end(body_bb);
+            let slot_p = unsafe { self.builder.gep(ptr_ty, slots, &[i.as_basic_value().into_int_value()], "dropA_slot") };
+            if mask != 0 {
+                self.emit_prefetch_fields(slots, i.as_basic_value().into_int_value(), len, mask);
+            }
+            let c = self.builder.load(ptr_ty, slot_p, "dropA_c").into_pointer_value();
+            self.emit_sealed_child_release_at(f, c, i32_ty.const_zero(), child_fn);
+            let next = self.builder.int_add(i.as_basic_value().into_int_value(), i64_ty.const_int(1, false), "dropA_next");
+            let latch = self.builder.get_insert_block().unwrap();
+            self.builder.unconditional_branch(head_bb);
+            i.add_incoming(&[(&i64_ty.const_zero(), entry), (&next, latch)]);
+        }
         self.builder.position_at_end(exit_bb);
         self.builder.r#return(None);
 

@@ -1,11 +1,12 @@
 __dropA_: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1
-__dropA_32_1: lin_prefetch_fields=1 lin_sealed_release_deep=1
+__dropA_32_1: lin_sealed_release_deep=2
 __dropS_H_|24_1: lin_string_release=1 lin_sumnode_free=1 lin_sumnode_release_deep=1
 __drop_32_1: lin_sealed_drop_at_zero_depth=1 lin_sealed_free=1 lin_string_release=1
 __eqA_1: lin_array_eq=1
 __eqS_2: lin_string_eq=1
 __eq_0: lin_string_eq=1
 __lin_convert: lin_get_tag=2 lin_map_get_into=4 lin_map_release=2 lin_named_desc_same=2 lin_obj_alloc=4 lin_record_read_i64=3 lin_record_read_ptr_retain=1 lin_unbox_int64=3 lin_unbox_ptr=3 lin_union_force_to_map=2
+__lin_prefetch_fields_stub: lin_prefetch_fields=1
 main: lin_args_init=1 lin_array_alloc=1 lin_array_borrow_value=1 lin_array_push_tagged=5 lin_array_release=4 lin_box_null=1 lin_box_str=5 lin_closure_release=3 lin_dec_len_i64=2 lin_dec_write_i64=2 lin_global_root=5 lin_int_format=1 lin_obj_alloc=4 lin_panic=1 lin_sealed_alloc=4 lin_sealed_array_elem_ptr=4 lin_sealed_drop_at_zero=4 lin_sealed_free=4 lin_sealed_ptr_array_alloc_d=4 lin_sealed_ptr_array_get_ptr=4 lin_string_alloc_parts=2 lin_string_release=1 lin_tagged_drop_value=1 lin_tagged_free_box=6 lin_tagged_retain=4
 mkShape: lin_obj_alloc=2 lin_panic=1
 push$SObj_a_Int64_b_Int64: lin_sealed_ptr_array_push_owned=1

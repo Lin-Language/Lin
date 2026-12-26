@@ -11345,10 +11345,10 @@ fixed(rows, m, 1)
 "#,
     );
     let join = ir_function(&ir, "join");
-    assert!(join.contains("@lin_prefetch_lookup"), "no lookup hint:\n{join}");
-    assert!(join.contains("@lin_prefetch_fields"), "no field hint:\n{join}");
+    assert!(join.contains("@__lin_prefetch_lookup_stub"), "no lookup hint:\n{join}");
+    assert!(join.contains("@__lin_prefetch_fields_stub"), "no field hint:\n{join}");
     let fixed = ir_function(&ir, "fixed");
-    assert!(!fixed.contains("@lin_prefetch_lookup"), "lookup hint for a key that is not the element's:\n{fixed}");
+    assert!(!fixed.contains("@__lin_prefetch_lookup_stub"), "lookup hint for a key that is not the element's:\n{fixed}");
 }
 
 #[test]

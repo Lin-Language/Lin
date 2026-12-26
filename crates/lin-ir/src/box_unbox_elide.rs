@@ -148,9 +148,10 @@ fn uses_of(instr: &Instruction, t: Temp) -> usize {
         }
         Instruction::FieldGet { object, .. } => usize::from(*object == t),
         Instruction::FieldSet { object, value, .. } => usize::from(*object == t) + usize::from(*value == t),
-        Instruction::PrefetchElem { array, index, .. } => usize::from(*array == t) + usize::from(*index == t),
-        Instruction::PrefetchLookup { array, index, map, .. } => {
-            usize::from(*array == t) + usize::from(*index == t) + usize::from(*map == t)
+        Instruction::PrefetchElem { array, index, lookups, .. } => {
+            usize::from(*array == t)
+                + usize::from(*index == t)
+                + lookups.iter().filter(|l| l.map_temp() == Some(t)).count()
         }
         Instruction::SealedElemBase { array, index, .. } => usize::from(*array == t) + usize::from(*index == t),
         Instruction::SealedArrayFieldGet { array, index, base, .. } => {
@@ -344,8 +345,11 @@ fn all_uses(instr: &Instruction) -> Vec<Temp> {
         }
         Instruction::FieldGet { object, .. } => uses.push(*object),
         Instruction::FieldSet { object, value, .. } => { uses.push(*object); uses.push(*value); }
-        Instruction::PrefetchLookup { array, index, map, .. } => uses.extend([*array, *index, *map]),
-        Instruction::PrefetchElem { array, index, .. } | Instruction::SealedElemBase { array, index, .. } => { uses.push(*array); uses.push(*index); }
+        Instruction::PrefetchElem { array, index, lookups, .. } => {
+            uses.extend([*array, *index]);
+            uses.extend(lookups.iter().filter_map(|l| l.map_temp()));
+        }
+        Instruction::SealedElemBase { array, index, .. } => { uses.push(*array); uses.push(*index); }
         Instruction::SealedArrayFieldGet { array, index, base, .. } => { uses.push(*array); uses.push(*index); uses.extend(*base); }
         Instruction::BoxedArrayFieldGet { array, index, .. } => { uses.push(*array); uses.push(*index); }
         Instruction::EnvCapture { env, .. } => uses.push(*env),

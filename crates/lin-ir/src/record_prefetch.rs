@@ -5,13 +5,14 @@
 //! and the strings, lists, maps and records its fields point at that the loop reads.
 //!
 //! A map lookup keyed by a field of that element is a chain of dependent misses (element, table,
-//! value, the value's fields), which the processor cannot overlap across iterations. A
-//! `PrefetchLookup` in front of it starts the chain for later elements.
+//! value, the value's fields), which the processor cannot overlap across iterations. The element's
+//! hint starts the chain for later elements. It lies behind the same test of the list's length as the
+//! record's, so a short list runs nothing more.
 //!
 //! The hints are bounds checked, write nothing and cannot fault, so a counter recognised wrongly
 //! costs a few instructions and nothing else.
 
-use crate::ir::{BlockId, Const, Instruction, LinFunction, LinModule, Temp};
+use crate::ir::{BlockId, Const, HintMap, Instruction, LinFunction, LinModule, LookupHint, Temp};
 use lin_check::types::Type;
 use std::collections::{HashMap, HashSet};
 
@@ -33,17 +34,14 @@ fn run_function(func: &mut LinFunction) {
     let mut hints: Vec<(usize, usize, Instruction)> = Vec::new();
     for (b, block) in func.blocks.iter().enumerate() {
         for (k, instr) in block.instructions.iter().enumerate() {
-            if let Some((array, index, arr_ty)) = element_read(instr) {
-                if counters.contains(&index)
-                    && walks_one_list(func, &successors, block.id, array)
-                    && hinted.insert((array, index))
-                {
-                    let fields = reads.element_fields.get(&(array, index)).cloned().unwrap_or_default();
-                    hints.push((b, k, Instruction::PrefetchElem { array, index, arr_ty: arr_ty.clone(), fields }));
-                }
-            }
-            if let Some(hint) = reads.lookup_hint(instr) {
-                hints.push((b, k, hint));
+            let Some((array, index, arr_ty)) = element_read(instr) else { continue };
+            if counters.contains(&index)
+                && walks_one_list(func, &successors, block.id, array)
+                && hinted.insert((array, index))
+            {
+                let fields = reads.element_fields.get(&(array, index)).cloned().unwrap_or_default();
+                let lookups = reads.lookups_of(func, &successors, (array, index), (b, k));
+                hints.push((b, k, Instruction::PrefetchElem { array, index, arr_ty: arr_ty.clone(), fields, lookups }));
             }
         }
     }
@@ -139,24 +137,85 @@ impl<'a> Reads<'a> {
         t
     }
 
-    fn lookup_hint(&self, instr: &Instruction) -> Option<Instruction> {
-        let Instruction::Index { dst, object: map, key, obj_ty: map_ty, .. } = instr else { return None };
-        let (map, key) = (*map, *key);
-        if !matches!(map_ty, Type::Map { .. }) {
-            return None;
+    /// The lookups keyed by a field of the element at `(list, index)`, whose hint goes at `at`
+    /// (block and instruction position).
+    fn lookups_of(
+        &self,
+        func: &LinFunction,
+        successors: &HashMap<BlockId, Vec<BlockId>>,
+        element: (Temp, Temp),
+        at: (usize, usize),
+    ) -> Vec<LookupHint> {
+        let mut hints: Vec<LookupHint> = Vec::new();
+        for instr in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let Instruction::Index { dst, object, key, obj_ty, .. } = instr else { continue };
+            if !matches!(obj_ty, Type::Map { .. }) {
+                continue;
+            }
+            let Some(&(array, index, _, key_field)) = self.field_of.get(&self.origin(*key)) else { continue };
+            if (array, index) != element {
+                continue;
+            }
+            let Some(map) = map_at(func, successors, *object, at) else { continue };
+            if !hints.iter().any(|h| h.map == map && h.key_field == key_field) {
+                hints.push(LookupHint {
+                    map,
+                    map_ty: obj_ty.clone(),
+                    key_field: key_field.to_string(),
+                    value_fields: self.value_fields.get(dst).cloned().unwrap_or_default(),
+                });
+            }
         }
-        let &(array, index, arr_ty, key_field) = self.field_of.get(&self.origin(key))?;
-        let value_fields = self.value_fields.get(dst).cloned().unwrap_or_default();
-        Some(Instruction::PrefetchLookup {
-            array,
-            index,
-            map,
-            arr_ty: arr_ty.clone(),
-            map_ty: map_ty.clone(),
-            key_field: key_field.to_string(),
-            value_fields,
-        })
+        hints
     }
+}
+
+/// How `map` can be had in front of the instruction at `at`: the temp itself where its definition
+/// dominates it, and otherwise the global it is read from, if it is a top-level binding.
+fn map_at(
+    func: &LinFunction,
+    successors: &HashMap<BlockId, Vec<BlockId>>,
+    map: Temp,
+    at: (usize, usize),
+) -> Option<HintMap> {
+    let definition = func.blocks.iter().enumerate().find_map(|(b, block)| {
+        let k = block.instructions.iter().position(|i| crate::liveness::instr_use_def(i).1.contains(&map))?;
+        Some((b, k))
+    });
+    // A temp no instruction defines is a parameter.
+    let Some((def_block, def_at)) = definition else { return Some(HintMap::Temp(map)) };
+    if def_block == at.0 {
+        if def_at < at.1 {
+            return Some(HintMap::Temp(map));
+        }
+    } else if !reachable_avoiding(func, successors, func.blocks[at.0].id, func.blocks[def_block].id) {
+        return Some(HintMap::Temp(map));
+    }
+    match func.blocks[def_block].instructions[def_at] {
+        Instruction::GlobalValGet { slot, .. } => Some(HintMap::Global(slot)),
+        _ => None,
+    }
+}
+
+/// Whether a path from the entry reaches `target` without passing through `avoided`.
+fn reachable_avoiding(
+    func: &LinFunction,
+    successors: &HashMap<BlockId, Vec<BlockId>>,
+    target: BlockId,
+    avoided: BlockId,
+) -> bool {
+    let mut seen: HashSet<BlockId> = HashSet::from([avoided]);
+    let mut work: Vec<BlockId> = func.blocks.first().map(|b| b.id).into_iter().collect();
+    while let Some(next) = work.pop() {
+        if !seen.insert(next) {
+            continue;
+        }
+        if next == target {
+            return true;
+        }
+        work.extend(successors.get(&next).into_iter().flatten().copied());
+    }
+    false
 }
 
 fn add(fields: &mut Vec<String>, field: &str) {

@@ -307,8 +307,9 @@ pub fn instr_use_def(instr: &Instruction) -> (Vec<Temp>, Vec<Temp>) {
         Instruction::FieldSet { object, value, .. } => (vec![*object, *value], vec![]),
         Instruction::SealedElemBase { dst, array, index, .. } => (vec![*array, *index], vec![*dst]),
         Instruction::SealedArrayFieldGet { dst, array, index, base, .. } => ([*array, *index].into_iter().chain(*base).collect(), vec![*dst]),
-        Instruction::PrefetchElem { array, index, .. } => (vec![*array, *index], vec![]),
-        Instruction::PrefetchLookup { array, index, map, .. } => (vec![*array, *index, *map], vec![]),
+        Instruction::PrefetchElem { array, index, lookups, .. } => {
+            ([*array, *index].into_iter().chain(lookups.iter().filter_map(|l| l.map_temp())).collect(), vec![])
+        }
         Instruction::BoxedArrayFieldGet { dst, array, index, .. } => (vec![*array, *index], vec![*dst]),
         Instruction::EnvCapture { dst, env, .. } => (vec![*env], vec![*dst]),
         Instruction::ArrayLenCheck { dst, val, .. } => (vec![*val], vec![*dst]),

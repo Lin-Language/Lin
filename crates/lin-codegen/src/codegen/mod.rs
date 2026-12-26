@@ -1552,7 +1552,8 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     pub fn compile_module_from_ir(&mut self, module: &lir::LinModule) {
-        use lir::{Instruction, Const, CallTarget, Terminator};
+        use lir::{Instruction, Const, CallTarget, Terminator, HintMap};
+        use data::index::{HintedMap, HintedMapValue};
         debug_assert!(
             {
                 let mut seen = std::collections::HashSet::new();
@@ -4613,18 +4614,26 @@ impl<'ctx> Codegen<'ctx> {
                                 temp_map.insert(*dst, result);
                             }
                         }
-                        Instruction::PrefetchElem { array, index, arr_ty, fields } => {
+                        Instruction::PrefetchElem { array, index, arr_ty, fields, lookups } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
-                                self.compile_ir_prefetch_elem(arr_v, idx_v, arr_ty, &func.repr_of(*array), fields);
-                            }
-                        }
-                        Instruction::PrefetchLookup { array, index, map, arr_ty, map_ty, key_field, value_fields } => {
-                            if let (Some(&arr_v), Some(&idx_v), Some(&map_v)) =
-                                (temp_map.get(array), temp_map.get(index), temp_map.get(map))
-                            {
-                                self.compile_ir_prefetch_lookup(
-                                    arr_v, idx_v, map_v, arr_ty, &func.repr_of(*array), map_ty, key_field, value_fields,
-                                );
+                                let ptr_ty = self.context.ptr_type(AddressSpace::default());
+                                let maps: Vec<HintedMap> = lookups
+                                    .iter()
+                                    .filter_map(|hint| {
+                                        let map = match hint.map {
+                                            HintMap::Temp(t) => HintedMapValue::Value(*temp_map.get(&t)?),
+                                            HintMap::Global(slot) => {
+                                                let debug = self.debug;
+                                                let glob = *ir_global_vals.entry(slot).or_insert_with(|| {
+                                                    Self::add_module_global(&self.module, ptr_ty.into(), slot, true, debug)
+                                                });
+                                                HintedMapValue::Global(glob.as_pointer_value())
+                                            }
+                                        };
+                                        Some(HintedMap { map, hint })
+                                    })
+                                    .collect();
+                                self.compile_ir_prefetch_elem(arr_v, idx_v, arr_ty, &func.repr_of(*array), fields, &maps);
                             }
                         }
                         Instruction::BoxedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
