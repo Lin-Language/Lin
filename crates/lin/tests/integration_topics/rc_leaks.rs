@@ -13678,3 +13678,24 @@ print(copied)
         assert_eq!(sanitized, out);
     }
 }
+
+#[test]
+fn test_heap_values_among_the_scalars_of_a_list_are_freed_with_it() {
+    // A freed list tests its slots' tags eight at a time: the text and records must be released at
+    // whichever position of a group they stand.
+    assert_no_per_call_leak(|n| format!(r#"import {{ range, for, map }} from "std/iter"
+import {{ length }} from "std/array"
+type R = {{ "n": Int32 }}
+val mix = (at: Int32): Int32 =>
+  val xs: (Int32 | String | R | Null)[] = range(0, 19).map((i): Int32 | String | R | Null =>
+    if i == at then
+      return "s${{i}}"
+    if i == (at + 9) % 19 then
+      return {{ "n": i }}
+    return if i % 2 == 0 then i else null
+  )
+  return xs.length()
+var total = 0
+range(0, {n}).for(i => total = total + mix(i % 19))
+"#), "mixed_scalar_list");
+}

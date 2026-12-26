@@ -392,12 +392,22 @@ unsafe fn release_elements(arr: *mut LinArray, from: usize, count: usize) {
             let drop_elems: unsafe extern "C-unwind" fn(*const LinArrayElem, u64) = std::mem::transmute((*arr).elem_drop);
             drop_elems(slots, count as u64);
         } else {
+            // The leading scalars, all of a list of them, are passed over eight tags at a time: those
+            // below `TAG_STR` (`Null`, flags, numbers) own nothing. The first is tested alone, so that a
+            // list of anything else reads one tag here.
+            let mut from = 0;
+            while from + 8 <= count
+                && (*slots.add(from)).tag < crate::tagged::TAG_STR
+                && (1..8).fold(0, |most, k| (*slots.add(from + k)).tag.max(most)) < crate::tagged::TAG_STR
+            {
+                from += 8;
+            }
             // A list of strings, the common one, is released without the call and dispatch for each.
-            for i in 0..count {
+            for i in from..count {
                 let slot = slots.add(i);
                 if (*slot).tag == crate::tagged::TAG_STR {
                     crate::string::release_string((*slot).payload as *mut crate::string::LinString);
-                } else {
+                } else if !crate::tagged::is_scalar_tag((*slot).tag) {
                     release_tagged_elem(slot);
                 }
             }
