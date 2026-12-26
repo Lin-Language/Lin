@@ -2833,3 +2833,77 @@ print("${probe("hello", -3, 5)} ${probe("hello", 0, -3)} ${probe("hello", -9, 2)
     assert_eq!(run(source), vec!["1 2 2 3"]);
     assert_eq!(run_no_opt(source), vec!["1 2 2 3"]);
 }
+
+/// `indexOf` and `lastIndexOf` with a position, on texts long enough to keep a cursor, against a
+/// search over the array of characters.
+#[test]
+fn test_searching_from_a_position_in_non_ascii_text_agrees_with_an_array_of_characters() {
+    let source = r#"import { print } from "std/io"
+import { for, range, map, reduce } from "std/iter"
+import { length } from "std/array"
+import { indexOf, lastIndexOf, fromCodePoints } from "std/string"
+import { toInt32 } from "std/number"
+
+var seed: Int64 = 12345
+val random = (below: Int32): Int32 =>
+  seed = (seed * 1103515245 + 12345) % 2147483648
+  val bound: Int64 = below
+  return ((seed / 65536) % bound).toInt32()
+
+val alphabet: Int32[] = [97, 233, 8364, 128512]
+val makeCodes = (n: Int32): Int32[] => range(0, n).map(i => alphabet[random(4)])
+
+val matches = (codes: Int32[], at: Int32, wanted: Int32[]): Boolean =>
+  if at + wanted.length() > codes.length() then
+    return false
+  return range(0, wanted.length()).reduce(true, (all, i) => all && codes[at + i] == wanted[i])
+
+val first = (codes: Int32[], wanted: Int32[], asked: Int32): Int32 =>
+  val from = if asked > codes.length() then codes.length() else asked
+  return range(0, codes.length() + 1).reduce(-1, (found, at) =>
+    if found < 0 && at >= from && matches(codes, at, wanted) then at else found
+  )
+
+val last = (codes: Int32[], wanted: Int32[], from: Int32): Int32 =>
+  return range(0, codes.length() + 1).reduce(-1, (found, at) =>
+    if at <= from && matches(codes, at, wanted) then at else found
+  )
+
+val one = makeCodes(150)
+val two = makeCodes(230)
+val texts = [fromCodePoints(one), fromCodePoints(two)]
+val codes = [one, two]
+var wrong = 0
+var sum = 0
+range(0, 900).for(step =>
+  val which = random(2)
+  val have = codes[which]
+  val from = if step < 250 then step - 5 else if step < 500 then 500 - step else random(have.length() + 20) - 10
+  val start = random(have.length())
+  val size = if step % 11 == 0 then 0 else 1 + random(3)
+  val wanted: Int32[] = range(start, if start + size > have.length() then have.length() else start + size).map(i => have[i])
+  val needle = fromCodePoints(wanted)
+  val a = texts[which].indexOf(needle, from)
+  val b = texts[which].lastIndexOf(needle, from)
+  if a != first(have, wanted, from) then wrong = wrong + 1
+  if b != last(have, wanted, from) then wrong = wrong + 1
+  sum = sum + a + b
+)
+print("${wrong} ${sum > 0}")
+
+// A search loop.
+var found = 0
+var at = 0
+range(0, 151).for(i =>
+  val next = texts[0].indexOf("é", at)
+  if next >= 0 then
+    found = found + 1
+    at = next + 1
+  else
+    at = 151
+)
+print("${found == one.reduce(0, (n, c) => if c == 233 then n + 1 else n)}")
+"#;
+    assert_eq!(run(source), vec!["0 true", "true"]);
+    assert_eq!(run_no_opt(source), vec!["0 true", "true"]);
+}

@@ -745,6 +745,19 @@ impl Cursor {
         (self.cp, self.byte) = (cp, byte as u32);
         byte
     }
+
+    /// The codepoint index of the character at byte offset `at`, counted from the cursor's position,
+    /// which must be a `seek`'s and moves to `at`.
+    fn index_of_byte(&mut self, bytes: &[u8], at: usize) -> u32 {
+        let from = self.byte as usize;
+        let cp = if at >= from {
+            self.cp.saturating_add(count_codepoints(&bytes[from..at]) as u32)
+        } else {
+            self.cp.saturating_sub(count_codepoints(&bytes[at..from]) as u32)
+        };
+        (self.cp, self.byte) = (cp, at as u32);
+        cp
+    }
 }
 
 /// The codepoint at `index` when it is the one the most recent cursor stands on, or the next one: the
@@ -2461,7 +2474,11 @@ unsafe fn cp_to_byte(s: *const LinString, st: &str, cp: usize) -> usize {
 pub unsafe extern "C" fn lin_string_index_of_from(s: *const LinString, needle: *const LinString, from: i32) -> i32 {
     let st = (*s).as_str();
     let nd = (*needle).as_str();
-    let from_byte = cp_to_byte(s, st, from.max(0) as usize);
+    let from = from.max(0) as usize;
+    if st.len() > CURSOR_MIN_LEN && uses_cursor(s, from.min(st.len())) {
+        return cursor_index_of(s, nd, from as u32);
+    }
+    let from_byte = cp_to_byte(s, st, from);
     match find_bytes(&st[from_byte..], nd) {
         Some(i) => byte_to_cp(s, st, from_byte + i),
         None => -1,
@@ -2475,13 +2492,49 @@ pub unsafe extern "C" fn lin_string_last_index_of_from(s: *const LinString, need
     let st = (*s).as_str();
     let nd = (*needle).as_str();
     if before < 0 { return -1; }
-    // A match may START at <= before, so search the prefix ending at before + needle.len().
-    let mut end = cp_to_byte(s, st, before as usize).saturating_add(nd.len()).min(st.len());
-    while !st.is_char_boundary(end) { end -= 1; }
-    match rfind_bytes(&st[..end], nd) {
+    if st.len() > CURSOR_MIN_LEN && uses_cursor(s, (before as usize).min(st.len())) {
+        return cursor_last_index_of(s, nd, before as u32);
+    }
+    match rfind_from(st, nd, cp_to_byte(s, st, before as usize)) {
         Some(byte_pos) => byte_to_cp(s, st, byte_pos),
         None => -1,
     }
+}
+
+/// The byte offset of the last occurrence of `needle` in `st` that starts at or before byte `from`.
+#[inline]
+fn rfind_from(st: &str, needle: &str, from: usize) -> Option<usize> {
+    // A match may start at <= from, so search the prefix ending at from + needle.len().
+    let mut end = from.saturating_add(needle.len()).min(st.len());
+    while !st.is_char_boundary(end) { end -= 1; }
+    rfind_bytes(&st[..end], needle)
+}
+
+/// `lin_string_index_of_from` for a string with a cursor: a search loop costs the distance it moves.
+#[inline(never)]
+unsafe fn cursor_index_of(s: *const LinString, needle: &str, from: u32) -> i32 {
+    with_cursor(s, |bytes, cursor| {
+        let from_byte = cursor.seek(bytes, from);
+        // A cursor's offset is on a character boundary of these bytes.
+        let st = std::str::from_utf8_unchecked(bytes);
+        match find_bytes(&st[from_byte..], needle) {
+            Some(i) => cursor.index_of_byte(bytes, from_byte + i) as i32,
+            None => -1,
+        }
+    })
+}
+
+/// `lin_string_last_index_of_from` for a string with a cursor.
+#[inline(never)]
+unsafe fn cursor_last_index_of(s: *const LinString, needle: &str, before: u32) -> i32 {
+    with_cursor(s, |bytes, cursor| {
+        let before_byte = cursor.seek(bytes, before);
+        let st = std::str::from_utf8_unchecked(bytes);
+        match rfind_from(st, needle, before_byte) {
+            Some(at) => cursor.index_of_byte(bytes, at) as i32,
+            None => -1,
+        }
+    })
 }
 
 /// Returns true if the string is empty or contains only whitespace. No allocation.
@@ -2530,10 +2583,21 @@ pub unsafe extern "C-unwind" fn lin_string_replace(s: *const LinString, pattern:
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_repeat(s: *const LinString, count: i32) -> *mut LinString {
     let st = (*s).as_str();
-    let n = count.max(0) as usize;
-    checked_len(st.len().saturating_mul(n));
-    let result = st.repeat(n);
-    lin_string_from_bytes(result.as_ptr(), result.len())
+    let total = st.len().saturating_mul(count.max(0) as usize);
+    checked_len(total);
+    let out = string_alloc_uninit(total);
+    if total > 0 {
+        let to = (*out).data.as_mut_ptr();
+        std::ptr::copy_nonoverlapping(st.as_ptr(), to, st.len());
+        // Each copy doubles what is written.
+        let mut written = st.len();
+        while written < total {
+            let more = written.min(total - written);
+            std::ptr::copy_nonoverlapping(to, to.add(written), more);
+            written += more;
+        }
+    }
+    out
 }
 
 /// `s` with `needed` code points of the repeated `pad` before it, or after it when `at_end`.
@@ -4375,6 +4439,62 @@ mod char_index_tests {
             let starts: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
             for n in (0..starts.len() + 20).chain([usize::MAX]) {
                 assert_eq!(byte_of_char(text.as_bytes(), n), starts.get(n).copied().unwrap_or(text.len()), "{n} of {text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn searching_from_a_position_agrees_with_a_list_of_characters() {
+        let mut random = generator(0x8C3F_1A77_05D9_B261);
+        for _ in 0..40 {
+            // Two strings used in turn, so that each search finds the other's cursor in front.
+            let size = 70 + random(300);
+            let texts: Vec<String> = (0..2).map(|_| text(&mut random, size, 0)).collect();
+            let chars: Vec<Vec<char>> = texts.iter().map(|t| t.chars().collect()).collect();
+            unsafe {
+                let strings: Vec<_> = texts.iter().map(|t| lin(t, false)).collect();
+                for step in 0..600i32 {
+                    let which = random(2);
+                    let (s, have) = (strings[which], &chars[which]);
+                    let n = have.len() as i32;
+                    let from = match step / 200 {
+                        0 => step - 3,
+                        1 => n + 3 - (step - 200),
+                        _ => random(n as usize + 40) as i32 - 20,
+                    };
+                    let wanted: String = match random(6) {
+                        0 => String::new(),
+                        1 => "no such text".into(),
+                        _ => {
+                            let at = random(have.len());
+                            have[at..(at + 1 + random(3)).min(have.len())].iter().collect()
+                        }
+                    };
+                    let w: Vec<char> = wanted.chars().collect();
+                    let found = |i: &usize| have[*i..].starts_with(&w);
+                    let first = (from.clamp(0, n) as usize..=have.len()).find(found);
+                    let last = (from >= 0).then(|| (0..=(from.min(n)) as usize).rev().find(found)).flatten();
+                    let needle = lin(&wanted, false);
+                    assert_eq!(lin_string_index_of_from(s, needle, from), first.map_or(-1, |i| i as i32), "{wanted:?} from {from} in {have:?}");
+                    assert_eq!(lin_string_last_index_of_from(s, needle, from), last.map_or(-1, |i| i as i32), "{wanted:?} back from {from} in {have:?}");
+                    lin_string_release(needle);
+                }
+                for s in strings {
+                    lin_string_release(s);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn repeating_writes_every_copy() {
+        for text in ["", "a", "ab\u{e9}", "0123456789"] {
+            for count in [-1, 0, 1, 2, 3, 7, 8, 100] {
+                unsafe {
+                    let s = lin(text, false);
+                    assert_eq!(taken(lin_string_repeat(s, count)), text.repeat(count.max(0) as usize));
+                    lin_string_release(s);
+                }
             }
         }
     }
