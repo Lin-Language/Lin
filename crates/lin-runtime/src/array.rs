@@ -1069,6 +1069,7 @@ pub unsafe fn lin_sealed_ptr_array_alloc_with(initial_cap: u64, named_desc: *con
 /// Push a sealed struct pointer into a pointer-backed array, RETAINING the struct (+1 rc).
 /// The caller keeps its own reference; the array gets an independent +1. Grows by doubling.
 #[no_mangle]
+#[inline(always)]
 pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_push(arr: *mut LinArray, sptr: *mut u8) {
     if sptr.is_null() { return; }
     #[cfg(feature = "shared-rc")]

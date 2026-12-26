@@ -57,6 +57,7 @@ pub(crate) unsafe fn key_bytes<'a>(key: *const LinString) -> &'a [u8] {
 }
 
 /// An owned box holding `value` in the storage `layout` describes. `value` is borrowed.
+#[inline]
 pub(crate) unsafe fn typed_value(value: *const TaggedVal, layout: *const Layout) -> *mut u8 {
     if value.is_null() || layout.is_null() {
         return lin_tagged_clone(value as *const u8);

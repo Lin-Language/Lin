@@ -33,3 +33,11 @@ rayon = "1"
 notify = "6"
 glob = "0.3"
 tempfile = "3"
+
+# The runtime is linked into every program `lin` builds. Split into several units, what gets inlined
+# into what depends on where the split falls, so an unrelated change could cost a program 10%.
+[profile.release.package.lin-runtime]
+codegen-units = 1
+
+[profile.release.package.lin-runtime-shared]
+codegen-units = 1
