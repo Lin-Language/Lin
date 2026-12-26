@@ -1025,6 +1025,18 @@ impl<'ctx> Codegen<'ctx> {
     /// analysis), which in turn lets IRCE drop the per-iteration bounds checks and the loop vectorise.
     /// It is a call-site fact, not an attribute of the allocator, which would also cover arrays that
     /// arrive from elsewhere.
+    pub(crate) fn mark_flat_array_alloc_call(&self, arr: BasicValueEnum<'ctx>) {
+        use inkwell::values::CallSiteValue;
+        let Some(inst) = arr.as_instruction_value() else { return };
+        let Ok(call) = CallSiteValue::try_from(inst) else { return };
+        for (name, v) in [("nonnull", 0u64), ("dereferenceable", 32), ("align", 8)] {
+            let id = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
+            if id != 0 {
+                call.add_attribute(AttributeLoc::Return, self.context.create_enum_attribute(id, v));
+            }
+        }
+    }
+
     /// Raise `lin_string_byte_slice`'s error unless both byte offsets `at` into `string`, which are in
     /// order and at most `len`, fall between characters. `asked` are the offsets as the program gave them.
     fn emit_offsets_on_characters(
@@ -1076,18 +1088,6 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(slice, &[string.into(), asked[0].into(), asked[1].into()], "");
         self.builder.unreachable();
         self.builder.position_at_end(go_on);
-    }
-
-    pub(crate) fn mark_flat_array_alloc_call(&self, arr: BasicValueEnum<'ctx>) {
-        use inkwell::values::CallSiteValue;
-        let Some(inst) = arr.as_instruction_value() else { return };
-        let Ok(call) = CallSiteValue::try_from(inst) else { return };
-        for (name, v) in [("nonnull", 0u64), ("dereferenceable", 32), ("align", 8)] {
-            let id = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
-            if id != 0 {
-                call.add_attribute(AttributeLoc::Return, self.context.create_enum_attribute(id, v));
-            }
-        }
     }
 
     pub fn run_optimization_passes(&self, pgo: &crate::PgoMode) -> Result<(), String> {
