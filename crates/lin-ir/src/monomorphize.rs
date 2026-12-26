@@ -3251,6 +3251,7 @@ fn copy_tuple_stored_by_library(origin: Option<&str>, name: &str, args: &mut [Ty
 }
 
 fn rewrite_expr(expr: &mut TypedExpr, state: &mut MonoState<'_>) {
+    call_adapted_directly(expr, state);
     // A generic function named where the context fixes its type: the value of an assignment to an annotated
     // `var`, and the tail of a function whose return type is (an array of, a nullable) function type.
     match expr {
@@ -4946,6 +4947,34 @@ fn eta_expand_named_arg(arg: &mut TypedExpr, supplied: &[Option<Type>], state: &
 }
 
 
+/// A converting adapter over a module function names that function itself: the adapter is then a
+/// capture-less lambda, which a combinator inlines with a direct call to the function.
+fn call_adapted_directly(expr: &mut TypedExpr, state: &MonoState<'_>) {
+    let Some(TypedExpr::LocalGet { slot: function, .. }) = expr.adapted_function() else { return };
+    let function = *function;
+    if !state.direct_callable_fn_slots.contains(&function) {
+        return;
+    }
+    let TypedExpr::Block { stmts, expr: adapter, .. } = expr else { return };
+    let Some(TypedStmt::Val { slot: bound, .. }) = stmts.first() else { return };
+    let bound = *bound;
+    let mut adapter = std::mem::replace(&mut **adapter, TypedExpr::NullLit(Span::dummy()));
+    if let TypedExpr::Function { body, captures, .. } = &mut adapter {
+        captures.retain(|c| c.outer_slot != bound);
+        retarget_local(body, bound, function);
+    }
+    *expr = adapter;
+}
+
+fn retarget_local(expr: &mut TypedExpr, from: usize, to: usize) {
+    if let TypedExpr::LocalGet { slot, .. } = expr {
+        if *slot == from {
+            *slot = to;
+        }
+    }
+    lin_check::typed_ir::for_each_child_mut(expr, &mut |c| retarget_local(c, from, to));
+}
+
 /// The parameter types the callee will call its function-typed argument `i` with, as far as the
 /// call fixes them (a generic callee's type parameters are bound from its other arguments).
 fn expected_callback_params(
@@ -5083,6 +5112,10 @@ fn try_inline_combinator_wrapper(
                 callback_args += 1;
             }
             TypedExpr::LocalGet { .. } if matches!(a.ty(), Type::Function { .. }) => {
+                callback_args += 1;
+            }
+            // Inlined where the lowerer can splice the function behind the adapter.
+            _ if matches!(a.adapted_function(), Some(TypedExpr::LocalGet { .. })) => {
                 callback_args += 1;
             }
             _ => {}

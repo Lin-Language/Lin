@@ -16637,7 +16637,7 @@ print([a, b].reduce(any, (acc, x): AnyVal => "v${x}"))
 val last = (acc: Int32 | String, x: Int32): Int32 | String => x
 print([a, b].reduce(u, last))
 "#;
-    let expected = ["1", "3", "s", "1", "3", r#"{"n": 3}"#, "v3", "3"];
+    let expected = ["1", "3", "s", "1.0", "3", r#"{"n": 3}"#, "v3", "3"];
     assert_eq!(run(src), expected);
     assert_eq!(run_no_opt(src), expected);
 }

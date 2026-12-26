@@ -439,6 +439,18 @@ pub enum TypedExpr {
 }
 
 impl TypedExpr {
+    /// The function a converting adapter calls (`Checker::adapt_function`): `self` is the block that
+    /// binds it and makes the adapter. The spans tell such a block from one the program wrote.
+    pub fn adapted_function(&self) -> Option<&TypedExpr> {
+        let TypedExpr::Block { stmts, expr, span, .. } = self else { return None };
+        let ([TypedStmt::Val { name: Some(name), value, span: bound_at, .. }], TypedExpr::Function { span: at, .. }) =
+            (stmts.as_slice(), &**expr)
+        else {
+            return None;
+        };
+        (name == "__adapted" && bound_at == span && at == span && value.span() == *span).then_some(value)
+    }
+
     pub fn ty(&self) -> Type {
         self.ty_ref().into_owned()
     }

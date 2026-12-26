@@ -292,6 +292,17 @@ pub(crate) fn inlinable_local_fn(
     if let Some((params, body)) = inlinable_capturing_lambda(expr, builder, ctx) {
         return Some((params.to_vec(), body.clone()));
     }
+    // A converting adapter over a stored lambda: the loop converts each item as it binds it to the
+    // lambda's parameter, so the lambda itself is spliced. A closure call converts nothing, so where
+    // the lambda is not spliced the adapter is what is called.
+    if let Some(function @ TypedExpr::LocalGet { .. }) = expr.adapted_function() {
+        let TypedExpr::Block { expr: adapter, .. } = expr else { return None };
+        let TypedExpr::Function { body, .. } = &**adapter else { return None };
+        return match **body {
+            TypedExpr::Call { .. } => inlinable_local_fn(function, builder, ctx),
+            _ => None,
+        };
+    }
     // CL.4: for a LocalGet, look up the stored lambda expression.
     if let TypedExpr::LocalGet { slot, .. } = expr {
         if let Some(fn_expr) = builder.local_fn_exprs.get(slot) {

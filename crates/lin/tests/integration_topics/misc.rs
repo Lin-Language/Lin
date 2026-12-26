@@ -5386,3 +5386,79 @@ fn test_a_converted_function_is_refused_on_a_thread_like_the_function() {
         assert_eq!(message("Float64 | String"), message("Int32"), "{body}");
     }
 }
+
+/// A list function given a callback whose parameter is a union the items are not converted to yet:
+/// the list keeps its type, and the items are converted as they reach the callback.
+#[test]
+fn test_list_functions_take_callbacks_over_a_wider_union() {
+    let defs = r#"val show = (v: U): String => if v is String then "s" else "n${v}"
+val keep = (v: U): Boolean => !(v is String)
+val many = (v: U): String[] => [show(v)]
+val say = (v: U): Null => print(show(v))
+val join = (a: String, v: U): String => "${a}${show(v)}"
+val pre = (p: String, v: U): String => "${p}${show(v)}"
+val preKeep = (n: Int32, v: U): Boolean => !(v is String)
+val preMany = (n: Int32, v: U): String[] => [show(v)]
+val preSay = (p: String, v: U): Null => print("${p}${show(v)}")
+val preJoin = (p: String, a: String, v: U): String => "${a}${p}${show(v)}"
+val xs: N[] = [1, 2]
+val one: { String: N } = { "a": 1 }
+val handed = (f: (U) => String): String[] => xs.map(f)
+"#;
+    let calls = r#"print(xs.map(show))
+print(xs.map(x => show(x)))
+print(xs.map(pre("p",)))
+print(map(xs, show))
+print(xs.filter(keep))
+print(xs.filter(preKeep(0,)))
+print(xs.some(keep))
+print(xs.every(preKeep(0,)))
+print(xs.find(keep))
+print(xs.findMap(show))
+print(xs.findMap(pre("p",)))
+print(xs.flatMap(many))
+print(xs.flatMap(preMany(0,)))
+xs.for(say)
+xs.for(preSay("p",))
+print(xs.sortBy(show))
+print(xs.sortBy(pre("p",)))
+print(xs.groupBy(show))
+print(xs.reduce("", join))
+print(xs.reduce("", preJoin("p",)))
+print(each(xs, show))
+print(first(show, xs))
+print(both(xs, show, keep))
+print(iterOf(xs).map(show))
+print(mapped(one, show))
+print(handed(show))
+"#;
+    let head = r#"import { print } from "std/io"
+import { map, for, reduce, filter, find, some, every, findMap, flatMap, iterOf } from "std/iter"
+import { sortBy, groupBy } from "std/array"
+import { values } from "std/object"
+type U = W | String
+val each = <T>(ys: T[], f: (T) => String): String[] => ys.map(f)
+val first = <T>(f: (T) => String, ys: T[]): String => f(ys[0])
+val both = <T>(ys: T[], f: (T) => String, g: (T) => Boolean): String[] => ys.filter(g).map(f)
+val mapped = <V>(m: { String: V }, f: (V) => String): String[] => m.values().map(f)
+"#;
+    for (held, wanted, one, two) in [("Int32", "Float64", "1.0", "2.0"), ("UInt8", "Int64", "1", "2"), ("Int32", "Float64 | Null", "1.0", "2.0")] {
+        let list = format!(r#"["n{one}", "n{two}"]"#);
+        let prefixed = format!(r#"["pn{one}", "pn{two}"]"#);
+        let expected: Vec<String> = [
+            &list, &list, &prefixed, &list, "[1, 2]", "[1, 2]", "true", "true", "1", &format!("n{one}"), &format!("pn{one}"),
+            &list, &list, &format!("n{one}"), &format!("n{two}"), &format!("pn{one}"), &format!("pn{two}"), "[1, 2]", "[1, 2]",
+            &format!(r#"{{"n{one}": [1], "n{two}": [2]}}"#), &format!("n{one}n{two}"), &format!("pn{one}pn{two}"),
+            &list, &format!("n{one}"), &list, &list, &format!(r#"["n{one}"]"#), &list,
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let fill = |s: &str| s.replace("W | String", &format!("{wanted} | String")).replace("N[]", &format!("{held}[]")).replace(": N }", &format!(": {held} }}"));
+        let indent = |s: &str| s.lines().map(|l| format!("  {l}\n")).collect::<String>();
+        let top = fill(&format!("{head}{defs}{calls}"));
+        let local = fill(&format!("{head}val run = (): Null =>\n{}{}run()\n", indent(defs), indent(calls)));
+        assert_eq!(run(&top), expected, "{held} into {wanted}");
+        assert_eq!(run(&local), expected, "{held} into {wanted}, local functions");
+    }
+}
