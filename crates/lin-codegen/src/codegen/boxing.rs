@@ -1174,6 +1174,12 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.call(f, &[boxed.into()], "");
     }
 
+    /// Whether `unbox_tagged_val_to_type` hands back a reference its caller owns: a record or a sum
+    /// node projected out of the box, or retained from it. Every other payload is borrowed.
+    pub(crate) fn unbox_is_fresh(ty: &Type) -> bool {
+        matches!(ty, Type::Object { .. }) || Self::is_sum_type(ty) || Self::nullable_sum_type(ty).is_some()
+    }
+
     /// Unbox a tagged union value to a concrete type.
     pub(crate) fn unbox_tagged_val_to_type(&mut self, tagged: BasicValueEnum<'ctx>, ty: &Type) -> BasicValueEnum<'ctx> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
