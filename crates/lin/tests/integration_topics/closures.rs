@@ -7997,3 +7997,51 @@ print("${apply({ "run": (x) => x + 1 }, 2)}")
 "#);
     assert!(ir.contains("clsrel_imm"), "{ir}");
 }
+
+/// Every function a program defines is local to its object but `main`, so a helper made for a
+/// function's value does not keep it from being inlined.
+#[test]
+fn test_functions_a_program_defines_are_local_to_its_object() {
+    let ws = workspace_root().join("target").join(format!("internal_fns_{}", std::process::id()));
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(
+        ws.join("leaf.lin"),
+        "export val add = (a: Int32, b: Int32 = 2): Int32 => a + b\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("main.lin"),
+        r#"import { print } from "std/io"
+import { map, reduce, for } from "std/iter"
+import { add } from "./leaf"
+
+val once = (x: Int32): Int32 => x * 3
+val apply = (f: (Int32) => Int32, x: Int32): Int32 => f(x)
+val addTen = add(10, _)
+val held: ((Int32) => Int32)[] = [once, addTen]
+held.for(f => print(apply(f, 4)))
+print([1, 2, 3].map(once).reduce(0, add))
+val byDefault = add
+print(byDefault(5))
+"#,
+    )
+    .unwrap();
+    let out = lin_cmd()
+        .args(["build", "main.lin", "-o", "main_bin"])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = fs::read_to_string(ws.join("main_bin.ll")).expect("IR not emitted");
+    let exported: Vec<&str> = ir
+        .lines()
+        .filter(|l| l.starts_with("define ") && !["define internal ", "define private ", "define available_externally "]
+            .iter()
+            .any(|local| l.starts_with(local)))
+        .collect();
+    assert!(exported.len() == 1 && exported[0].contains("@main("), "{exported:#?}");
+    let run = Command::new(ws.join("main_bin")).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "12\n14\n18\n7\n");
+    let _ = fs::remove_dir_all(&ws);
+}

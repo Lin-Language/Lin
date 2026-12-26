@@ -1124,6 +1124,22 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(go_on);
     }
 
+    /// Make every function the program defines local, `main` apart. The object holds the whole
+    /// program and nothing outside it names one of them (the runtime and foreign code are given
+    /// pointers), so this lets the optimiser drop an unused helper and inline a function whose one
+    /// call is direct. A module emitted in parts shares its local symbols again afterwards.
+    fn internalise_functions(&self) {
+        use inkwell::module::Linkage;
+        for function in self.module.get_functions() {
+            if function.count_basic_blocks() > 0
+                && function.get_linkage() == Linkage::External
+                && function.get_name().to_bytes() != b"main"
+            {
+                function.set_linkage(Linkage::Internal);
+            }
+        }
+    }
+
     pub fn run_optimization_passes(&self, pgo: &crate::PgoMode) -> Result<(), String> {
         Target::initialize_all(&InitializationConfig::default());
         let triple = TargetMachine::get_default_triple();
@@ -1140,6 +1156,8 @@ impl<'ctx> Codegen<'ctx> {
                 CodeModel::Default,
             )
             .ok_or("Failed to create target machine for optimization")?;
+
+        self.internalise_functions();
 
         // CK.1b: append IRCE (Inductive Range Check Elimination, experimental — not in default<O2>)
         // + an extra LICM round after the standard O2 pipeline. IRCE recognises the canonical
