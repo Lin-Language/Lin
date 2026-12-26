@@ -654,8 +654,13 @@ pub enum Instruction {
         arr_ty: Type,
     },
     /// Cache hint in front of an element read in a loop over a record list: fetch the record some elements ahead of
-    /// `index`. Reads one element pointer inside the list's bounds, writes nothing and cannot fault.
-    PrefetchElem { array: Temp, index: Temp, arr_ty: Type },
+    /// `index`. `fields` are the element's pointer fields the loop reads; what they point at is fetched
+    /// ahead too. Reads inside the list's bounds, writes nothing and cannot fault.
+    PrefetchElem { array: Temp, index: Temp, arr_ty: Type, fields: Vec<String> },
+    /// Cache hint in front of a lookup in `map` keyed by `key_field` of the element of `array` at
+    /// `index`: fetch ahead what the lookups for later elements will read. `value_fields` are the
+    /// pointer fields read from the value found. Reads only and cannot fault.
+    PrefetchLookup { array: Temp, index: Temp, map: Temp, arr_ty: Type, map_ty: Type, key_field: String, value_fields: Vec<String> },
     /// result = (BOXED `Object[]` array)[index][field] — a single field read of one element of a
     /// BOXED array whose element is a sealed/typed record stored as a heap `LinObject` (the boxed
     /// `Token[]` representation: a record with heap fields, NOT a packed sealed-scalar array).

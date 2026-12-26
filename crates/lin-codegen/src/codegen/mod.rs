@@ -4609,9 +4609,18 @@ impl<'ctx> Codegen<'ctx> {
                                 temp_map.insert(*dst, result);
                             }
                         }
-                        Instruction::PrefetchElem { array, index, arr_ty } => {
+                        Instruction::PrefetchElem { array, index, arr_ty, fields } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
-                                self.compile_ir_prefetch_elem(arr_v, idx_v, arr_ty, &func.repr_of(*array));
+                                self.compile_ir_prefetch_elem(arr_v, idx_v, arr_ty, &func.repr_of(*array), fields);
+                            }
+                        }
+                        Instruction::PrefetchLookup { array, index, map, arr_ty, map_ty, key_field, value_fields } => {
+                            if let (Some(&arr_v), Some(&idx_v), Some(&map_v)) =
+                                (temp_map.get(array), temp_map.get(index), temp_map.get(map))
+                            {
+                                self.compile_ir_prefetch_lookup(
+                                    arr_v, idx_v, map_v, arr_ty, &func.repr_of(*array), map_ty, key_field, value_fields,
+                                );
                             }
                         }
                         Instruction::BoxedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {

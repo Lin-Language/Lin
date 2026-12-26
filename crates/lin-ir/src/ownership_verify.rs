@@ -699,6 +699,11 @@ fn classify_uses(instr: &Instruction, mark: &mut impl FnMut(Temp, UseKind)) {
             mark(*object, UseKind::Read);
             mark(*key, UseKind::Read);
         }
+        PrefetchLookup { array, index, map, .. } => {
+            mark(*array, UseKind::Read);
+            mark(*index, UseKind::Read);
+            mark(*map, UseKind::Read);
+        }
         PrefetchElem { array, index, .. } | SealedElemBase { array, index, .. } | SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
             mark(*array, UseKind::Read);
             mark(*index, UseKind::Read);

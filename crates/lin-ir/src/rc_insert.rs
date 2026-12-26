@@ -2109,7 +2109,7 @@ pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
         CellGet { dst, ty, .. } => {
             if managed_ty(ty) { one(*dst, Def::RetainAtDef) } else { vec![] }
         }
-        CellSet { .. } | FreeCell { .. } | IndexSet { .. } | FieldSet { .. } | PrefetchElem { .. } => vec![],
+        CellSet { .. } | FreeCell { .. } | IndexSet { .. } | FieldSet { .. } | PrefetchElem { .. } | PrefetchLookup { .. } => vec![],
         SealedElemBase { .. } => vec![],
         Retain { .. } | Release { .. } | FreeBoxShell { .. } | FreeBoxShellIfDistinct { .. } | ReleaseIfDistinct { .. } | ReleaseRawIfDistinct { .. } => vec![],
         CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => one(*dst, Def::Alias),
@@ -2527,6 +2527,11 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         FieldSet { object, value, obj_ty, .. } => {
             v.push((*object, Use::Borrow));
             v.push((*value, if crate::lower::field_set_borrows_value(obj_ty) { Use::Borrow } else { Use::Consume }));
+        }
+        PrefetchLookup { array, index, map, .. } => {
+            v.push((*array, Use::Borrow));
+            v.push((*index, Use::Borrow));
+            v.push((*map, Use::Borrow));
         }
         PrefetchElem { array, index, .. } | SealedElemBase { array, index, .. } | SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
             v.push((*array, Use::Borrow));

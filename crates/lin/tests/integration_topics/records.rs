@@ -11321,6 +11321,37 @@ print("${reduced(rows)} ${ranged(rows)} ${looped(rows)} ${random(rows, 1)} ${num
     }
 }
 #[test]
+fn test_a_walk_looking_records_up_in_a_map_starts_later_lookups() {
+    let ir = build_ir(
+        r#"import { print } from "std/io"
+import { for } from "std/iter"
+type O = { "k": Int32, "name": String }
+type C = { "label": String }
+val join = (os: O[], m: { Int32: C }) =>
+  os.for(o =>
+    val c = m[o["k"]]
+    if c != null then print("${c["label"]} ${o["name"]}")
+  )
+val fixed = (os: O[], m: { Int32: C }, k: Int32) =>
+  os.for(o =>
+    val c = m[k]
+    if c != null then print("${c["label"]} ${o["name"]}")
+  )
+val rows: O[] = [{ "k": 1, "name": "a" }]
+val m: { Int32: C } = {}
+m[1] = { "label": "x" }
+join(rows, m)
+fixed(rows, m, 1)
+"#,
+    );
+    let join = ir_function(&ir, "join");
+    assert!(join.contains("@lin_prefetch_lookup"), "no lookup hint:\n{join}");
+    assert!(join.contains("@lin_prefetch_fields"), "no field hint:\n{join}");
+    let fixed = ir_function(&ir, "fixed");
+    assert!(!fixed.contains("@lin_prefetch_lookup"), "lookup hint for a key that is not the element's:\n{fixed}");
+}
+
+#[test]
 fn test_a_record_put_into_a_union_with_error_is_shared() {
     let out = run(r#"
 import { print } from "std/io"

@@ -1,10 +1,15 @@
 //! Cache hints for walks of record lists. A `R[]` holds pointers to separately allocated records, and
 //! a list whose order differs from the allocation order (after `sortBy`, a shuffle, churn) takes a
 //! cache miss per element that the hardware cannot predict. Where an element is read at a counter
-//! that steps by one, a `PrefetchElem` in front of the read fetches a later element's record early.
+//! that steps by one, a `PrefetchElem` in front of the read fetches a later element's record early,
+//! and the strings, lists, maps and records its fields point at that the loop reads.
 //!
-//! The hint is bounds checked, writes nothing and cannot fault, so a counter recognised wrongly costs
-//! a few instructions and nothing else.
+//! A map lookup keyed by a field of that element is a chain of dependent misses (element, table,
+//! value, the value's fields), which the processor cannot overlap across iterations. A
+//! `PrefetchLookup` in front of it starts the chain for later elements.
+//!
+//! The hints are bounds checked, write nothing and cannot fault, so a counter recognised wrongly
+//! costs a few instructions and nothing else.
 
 use crate::ir::{BlockId, Const, Instruction, LinFunction, LinModule, Temp};
 use lin_check::types::Type;
@@ -21,21 +26,30 @@ fn run_function(func: &mut LinFunction) {
         return;
     }
     let counters = counters(func);
+    let successors: HashMap<BlockId, Vec<BlockId>> =
+        func.blocks.iter().map(|b| (b.id, crate::rc_exact::successors(&b.terminator))).collect();
+    let reads = Reads::of(func, &counters);
     let mut hinted: HashSet<(Temp, Temp)> = HashSet::new();
-    let mut hints: Vec<(usize, usize)> = Vec::new();
+    let mut hints: Vec<(usize, usize, Instruction)> = Vec::new();
     for (b, block) in func.blocks.iter().enumerate() {
         for (k, instr) in block.instructions.iter().enumerate() {
-            let Some((array, index, _)) = element_read(instr) else { continue };
-            if counters.contains(&index) && walks_one_list(func, block.id, array) && hinted.insert((array, index)) {
-                hints.push((b, k));
+            if let Some((array, index, arr_ty)) = element_read(instr) {
+                if counters.contains(&index)
+                    && walks_one_list(func, &successors, block.id, array)
+                    && hinted.insert((array, index))
+                {
+                    let fields = reads.element_fields.get(&(array, index)).cloned().unwrap_or_default();
+                    hints.push((b, k, Instruction::PrefetchElem { array, index, arr_ty: arr_ty.clone(), fields }));
+                }
+            }
+            if let Some(hint) = reads.lookup_hint(instr) {
+                hints.push((b, k, hint));
             }
         }
     }
     // From the back, so that the positions still to be filled stay where they are.
-    for &(b, k) in hints.iter().rev() {
+    for (b, k, hint) in hints.into_iter().rev() {
         let block = &mut func.blocks[b];
-        let Some((array, index, arr_ty)) = element_read(&block.instructions[k]) else { continue };
-        let hint = Instruction::PrefetchElem { array, index, arr_ty: arr_ty.clone() };
         if block.instr_spans.len() == block.instructions.len() {
             let span = block.instr_spans[k];
             block.instr_spans.insert(k, span);
@@ -44,17 +58,127 @@ fn run_function(func: &mut LinFunction) {
     }
 }
 
+/// What the loops read from the elements they walk, and from the values looked up by them.
+struct Reads<'a> {
+    source: HashMap<Temp, Temp>,
+    /// The `(list, index)` an element temp was read from.
+    element_of: HashMap<Temp, (Temp, Temp)>,
+    /// The `(list, index, list type, field)` a field value was read from.
+    field_of: HashMap<Temp, (Temp, Temp, &'a Type, &'a str)>,
+    element_fields: HashMap<(Temp, Temp), Vec<String>>,
+    /// The pointer fields read from a lookup's result, by that result.
+    value_fields: HashMap<Temp, Vec<String>>,
+}
+
+impl<'a> Reads<'a> {
+    fn of(func: &'a LinFunction, counters: &HashSet<Temp>) -> Self {
+        let instructions = || func.blocks.iter().flat_map(|b| &b.instructions);
+        let mut reads = Reads {
+            source: HashMap::new(),
+            element_of: HashMap::new(),
+            field_of: HashMap::new(),
+            element_fields: HashMap::new(),
+            value_fields: HashMap::new(),
+        };
+        let mut lookups: HashSet<Temp> = HashSet::new();
+        let mut list_types: HashMap<(Temp, Temp), &Type> = HashMap::new();
+        for instr in instructions() {
+            match instr {
+                Instruction::Copy { dst, src }
+                | Instruction::Bind { dst, src, .. }
+                | Instruction::Coerce { dst, src, .. } => {
+                    reads.source.insert(*dst, *src);
+                }
+                Instruction::Index { dst, object, key, obj_ty, .. } => {
+                    if Type::sealed_array_elem(obj_ty).is_some() && counters.contains(key) {
+                        reads.element_of.insert(*dst, (*object, *key));
+                        list_types.insert((*object, *key), obj_ty);
+                    } else if matches!(obj_ty, Type::Map { .. }) {
+                        lookups.insert(*dst);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for instr in instructions() {
+            match instr {
+                Instruction::SealedArrayFieldGet { dst, array, index, field, arr_ty, result_ty, .. }
+                    if counters.contains(index) =>
+                {
+                    reads.field_of.insert(*dst, (*array, *index, arr_ty, field));
+                    if is_pointer(result_ty) {
+                        add(reads.element_fields.entry((*array, *index)).or_default(), field);
+                    }
+                }
+                Instruction::FieldGet { dst, object, field, result_ty, .. } => {
+                    let object = reads.origin(*object);
+                    if let Some(&(array, index)) = reads.element_of.get(&object) {
+                        reads.field_of.insert(*dst, (array, index, list_types[&(array, index)], field));
+                        if is_pointer(result_ty) {
+                            add(reads.element_fields.entry((array, index)).or_default(), field);
+                        }
+                    } else if lookups.contains(&object) && is_pointer(result_ty) {
+                        add(reads.value_fields.entry(object).or_default(), field);
+                    }
+                }
+                _ => {}
+            }
+        }
+        reads
+    }
+
+    fn origin(&self, mut t: Temp) -> Temp {
+        let mut steps = 0;
+        while let Some(&s) = self.source.get(&t) {
+            t = s;
+            steps += 1;
+            if steps > 8 {
+                break;
+            }
+        }
+        t
+    }
+
+    fn lookup_hint(&self, instr: &Instruction) -> Option<Instruction> {
+        let Instruction::Index { dst, object: map, key, obj_ty: map_ty, .. } = instr else { return None };
+        let (map, key) = (*map, *key);
+        if !matches!(map_ty, Type::Map { .. }) {
+            return None;
+        }
+        let &(array, index, arr_ty, key_field) = self.field_of.get(&self.origin(key))?;
+        let value_fields = self.value_fields.get(dst).cloned().unwrap_or_default();
+        Some(Instruction::PrefetchLookup {
+            array,
+            index,
+            map,
+            arr_ty: arr_ty.clone(),
+            map_ty: map_ty.clone(),
+            key_field: key_field.to_string(),
+            value_fields,
+        })
+    }
+}
+
+fn add(fields: &mut Vec<String>, field: &str) {
+    if !fields.iter().any(|f| f == field) {
+        fields.push(field.to_string());
+    }
+}
+
+/// Whether a field of this type holds a pointer to a separate block.
+fn is_pointer(ty: &Type) -> bool {
+    matches!(ty, Type::Str | Type::Array(_) | Type::Map { .. } | Type::Object { sealed: true, .. })
+}
+
 /// Whether some cycle through `block` avoids the block that defines `array`, so the loop around the
 /// read holds one list throughout. A list read again on every iteration (`rows[i]` where `rows` is a
 /// top-level binding) keeps the hint's checks in the loop, where a short list pays for them.
-fn walks_one_list(func: &LinFunction, block: BlockId, array: Temp) -> bool {
+fn walks_one_list(func: &LinFunction, successors: &HashMap<BlockId, Vec<BlockId>>, block: BlockId, array: Temp) -> bool {
     let defined_in = func
         .blocks
         .iter()
         .find(|b| b.instructions.iter().any(|i| defines_list(i) == Some(array)))
         .map(|b| b.id);
-    let successors: HashMap<BlockId, Vec<BlockId>> =
-        func.blocks.iter().map(|b| (b.id, crate::rc_exact::successors(&b.terminator))).collect();
     let mut seen: HashSet<BlockId> = defined_in.into_iter().collect();
     let mut work = successors.get(&block).cloned().unwrap_or_default();
     while let Some(next) = work.pop() {
