@@ -5114,3 +5114,41 @@ report(touch("no/n"))
         assert!(line.starts_with(&format!("{path}: ")), "{line}");
     }
 }
+
+/// A value with a member the wanted union has no place for is refused, although its number members
+/// could be converted.
+#[test]
+fn test_a_union_with_a_member_left_over_is_refused_wherever_it_is_wanted() {
+    let left_over = [
+        ("Int32 | Null", "if k == 1 then k else null"),
+        ("Int32 | { \"q\": Int32 }", "if k == 1 then k else { \"q\": 1 }"),
+        ("Int32 | Error", "if k == 1 then k else { \"type\": \"error\", \"message\": \"m\" }"),
+        ("Int32 | Int32[]", "if k == 1 then k else [k]"),
+        ("Int32 | Boolean", "if k == 1 then k else true"),
+    ];
+    let positions = [
+        "val x: {W} = v",
+        "val f = (): {W} => v",
+        "val f = (): {W} =>\n  if k == 5 then return v\n  return v",
+        "val f = (x: {W}): Int32 => 1\nval y = f(v)",
+        "val x: { \"a\": {W} } = { \"a\": v }",
+        "val x: ({W})[] = [v]",
+        "val x: { String: {W} } = { \"a\": v }",
+        "val x: ({W})[] = []\npush(x, v)",
+        "val f = (x: {W} = v): Int32 => 1",
+        "val x: {W} = if k == 1 then v else 3",
+        "val x: {W} = match k\n  is 1 => 3\n  else => v",
+        "val f = (): {W} =>\n  val z = 1\n  return if k == z then k else v",
+        "val x: ({W})[] = [1].map(i => v)",
+    ];
+    for (ty, value) in left_over {
+        for position in positions {
+            let source = format!(
+                "import {{ map }} from \"std/iter\"\nimport {{ push }} from \"std/array\"\nval pick = (): Int32 => 1\nval k = pick()\nval v: {ty} = {value}\n{}\n",
+                position.replace("{W}", "Float64 | String")
+            );
+            let (ok, out) = check_source(&source);
+            assert!(!ok && out.contains("Error"), "accepted:\n{source}\n{out}");
+        }
+    }
+}

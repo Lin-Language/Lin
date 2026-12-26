@@ -976,7 +976,11 @@ impl Checker {
             typed_body = self.settle_anyval(typed_body, declared)?;
             self.tuple_tails_as_list(&mut typed_body, declared);
         }
+        let mut ret_frame = ret_frame;
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
+        if let Some(f) = ret_frame.as_mut().filter(|f| early_returns && declared_ret.is_none()) {
+            self.leave_unfit_results(&mut typed_body, &mut f.returned, f.declared.as_ref().or(f.hint.as_ref()));
+        }
         let body_ty = match &ret_frame {
             Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned, span)?,
             _ => typed_body.ty(),
@@ -1629,7 +1633,11 @@ impl Checker {
             typed_body = self.settle_anyval(typed_body, declared)?;
             self.tuple_tails_as_list(&mut typed_body, declared);
         }
+        let mut ret_frame = ret_frame;
         let early_returns = ret_frame.as_ref().is_some_and(|f| !f.returned.is_empty());
+        if let Some(f) = ret_frame.as_mut().filter(|f| early_returns && declared_ret.is_none()) {
+            self.leave_unfit_results(&mut typed_body, &mut f.returned, f.declared.as_ref().or(f.hint.as_ref()));
+        }
         let body_ty = match &ret_frame {
             Some(f) if early_returns => self.join_returned(typed_body.ty(), &f.returned, span)?,
             _ => typed_body.ty(),

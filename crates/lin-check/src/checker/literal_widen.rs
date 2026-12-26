@@ -350,7 +350,8 @@ impl Checker {
             TypedExpr::If { cond, then_br, else_br, result_type, span } => {
                 let then_br = Box::new(enter(self, *then_br));
                 let else_br = Box::new(enter(self, *else_br));
-                let result_type = if changed { want.clone() } else { result_type };
+                let fits = self.takes_every_member(&then_br.ty(), &want) && self.takes_every_member(&else_br.ty(), &want);
+                let result_type = if changed && fits { want.clone() } else { result_type };
                 TypedExpr::If { cond, then_br, else_br, result_type, span }
             }
             TypedExpr::Match { scrutinee, mut arms, result_type, span } => {
@@ -358,7 +359,8 @@ impl Checker {
                     let body = std::mem::replace(&mut arm.body, TypedExpr::NullLit(span));
                     arm.body = enter(self, body);
                 }
-                let result_type = if changed { want.clone() } else { result_type };
+                let fits = arms.iter().all(|arm| self.takes_every_member(&arm.body.ty(), &want));
+                let result_type = if changed && fits { want.clone() } else { result_type };
                 TypedExpr::Match { scrutinee, arms, result_type, span }
             }
             other => other,
@@ -376,10 +378,37 @@ impl Checker {
             let number = TypedExpr::Coerce { from: have, to: member.clone(), expr: Box::new(value), span };
             return TypedExpr::Coerce { from: member.clone(), to: want.clone(), expr: Box::new(number), span };
         }
-        if crate::compat::number_retags(&have, &want) != 0 {
+        if crate::compat::number_retags(&have, &want) != 0 && self.takes_every_member(&have, &want) {
             return TypedExpr::Retag { from: have, to: want, expr: Box::new(value), span };
         }
         value
+    }
+
+    /// A function's results are converted together: where one of them, returned early or falling off
+    /// the end, has no place in the union `want`, none is, and the function is refused as it is.
+    pub(super) fn leave_unfit_results(&mut self, body: &mut TypedExpr, returned: &mut Vec<Type>, want: Option<&Type>) {
+        let Some(want) = want.map(|w| self.expand_named_aliases(w)) else { return };
+        if !matches!(&want, Type::Union(members) if members.iter().any(|m| m.is_numeric())) {
+            return;
+        }
+        let tail = body.ty();
+        let fits = |t: &Type| matches!(t, Type::Never) || self.takes_every_member(t, &want);
+        if fits(&tail) && returned.iter().all(fits) {
+            return;
+        }
+        unconvert(body);
+        returned.clear();
+        unconvert_returns(body, returned);
+    }
+
+    /// Whether the union `want` has a place for every member of `have`, as it is or as the number it
+    /// is converted to. A value with a member it has none for is left as it is, to be refused.
+    fn takes_every_member(&self, have: &Type, want: &Type) -> bool {
+        let Type::Union(members) = want else { return false };
+        match self.expand_named_aliases(have) {
+            Type::Union(held) => held.iter().all(|m| self.takes_every_member(m, want)),
+            held => crate::compat::number_member(&held, members).is_some() || self.types_compatible(&held, want),
+        }
     }
 
     fn retype_numbers(&mut self, value: TypedExpr, want: &Type) -> TypedExpr {
@@ -473,5 +502,45 @@ fn holds_type_param(ty: &Type) -> bool {
         Type::Object { fields, .. } => fields.values().any(holds_type_param),
         Type::Function { params, ret, .. } => params.iter().any(holds_type_param) || holds_type_param(ret),
         _ => false,
+    }
+}
+
+/// Takes off the conversion into a union that was put on the value `expr` ends in.
+fn unconvert(expr: &mut TypedExpr) {
+    match expr {
+        TypedExpr::Coerce { expr: inner, from, to: Type::Union(_), .. } if from.is_numeric() => {
+            if let TypedExpr::Coerce { expr: value, to, .. } = &mut **inner {
+                if to == from {
+                    let span = value.span();
+                    let value = std::mem::replace(&mut **value, TypedExpr::NullLit(span));
+                    *expr = value;
+                }
+            }
+        }
+        TypedExpr::Retag { expr: value, span, .. } => {
+            let value = std::mem::replace(&mut **value, TypedExpr::NullLit(*span));
+            *expr = value;
+        }
+        TypedExpr::Block { expr: tail, ty, .. } => {
+            unconvert(tail);
+            *ty = tail.ty();
+        }
+        TypedExpr::If { then_br, else_br, .. } => {
+            unconvert(then_br);
+            unconvert(else_br);
+        }
+        TypedExpr::Match { arms, .. } => arms.iter_mut().for_each(|arm| unconvert(&mut arm.body)),
+        _ => {}
+    }
+}
+
+fn unconvert_returns(expr: &mut TypedExpr, returned: &mut Vec<Type>) {
+    if matches!(expr, TypedExpr::Function { .. }) {
+        return;
+    }
+    crate::typed_ir::for_each_child_mut(expr, &mut |child| unconvert_returns(child, returned));
+    if let TypedExpr::Return { value, .. } = expr {
+        unconvert(value);
+        returned.push(value.ty());
     }
 }
