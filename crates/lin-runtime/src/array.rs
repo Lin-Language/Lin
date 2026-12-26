@@ -456,7 +456,7 @@ unsafe fn set_capacity(arr: *mut LinArray, cap: usize) {
     let Some(bytes) = size.checked_mul(cap).filter(|&bytes| bytes <= isize::MAX as usize) else {
         return;
     };
-    let data = realloc((*arr).data as *mut u8, layout, bytes);
+    let data = crate::out_of_memory::recoverable(|| realloc((*arr).data as *mut u8, layout, bytes));
     if data.is_null() {
         return;
     }
@@ -5052,6 +5052,8 @@ mod reserve_tests {
 
     #[test]
     fn a_reservation_that_cannot_be_made_is_not_made() {
+        // With the report of a failed allocation in place, as a compiled program has it.
+        crate::configure_allocator();
         unsafe {
             let arr = lin_array_alloc(4);
             for len in [u64::MAX, u64::MAX / 32, 1 << 50] {
