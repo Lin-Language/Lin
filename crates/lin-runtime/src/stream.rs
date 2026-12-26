@@ -2132,7 +2132,7 @@ fn locked_soon<T>(m: &Mutex<T>) -> Option<std::sync::MutexGuard<'_, T>> {
 }
 
 /// Run at exit, so that a fault or `exit` on any thread leaves every item taken so far in its file.
-extern "C" fn flush_sinks() {
+pub(crate) extern "C" fn flush_sinks() {
     let Some(sinks) = locked_soon(&BUFFERING) else { return };
     for sink in sinks.iter() {
         if let Some(mut sink) = locked_soon(sink) {

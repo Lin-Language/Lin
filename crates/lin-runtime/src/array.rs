@@ -331,6 +331,11 @@ pub(crate) unsafe fn flat_array_of_keys(len: u64, elem_tag: u8, key: impl Fn(usi
     ptr
 }
 
+/// Free a new list whose data could not be allocated, so is null.
+pub(crate) unsafe fn free_without_data(arr: *mut LinArray) {
+    dealloc(arr as *mut u8, array_layout());
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn lin_array_free(arr: *mut LinArray) {
     free_data(arr);

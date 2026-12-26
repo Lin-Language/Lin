@@ -56,9 +56,8 @@ unsafe fn response_headers(headers: &[(String, String)], body_len: Option<usize>
 fn read_body(reader: impl std::io::Read, limit: u64) -> Result<String, String> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    reader
-        .take(limit + 1)
-        .read_to_end(&mut bytes)
+    let mut reader = reader.take(limit + 1);
+    crate::out_of_memory::recoverable(|| reader.read_to_end(&mut bytes))
         .map_err(|e| format!("failed to read the response body: {e}"))?;
     if bytes.len() as u64 > limit {
         return Err(format!("response body is larger than {limit} bytes"));

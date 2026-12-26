@@ -4842,3 +4842,45 @@ fn test_conversion_and_record_write_faults_name_their_line() {
         assert!(line.contains(at) && line.contains(what), "{err}");
     }
 }
+
+// A sanitiser has an allocator of its own, and reports this itself.
+#[cfg(target_os = "linux")]
+#[test]
+fn test_running_out_of_memory_keeps_output_and_leaves_fallible_reads_an_error() {
+    if std::env::var_os("LIN_SANITIZE").is_some() {
+        return;
+    }
+    let bin_path = compiled_ok(
+        lin_cmd(),
+        r#"import { print } from "std/io"
+import { writeFile, readJson, readFileBytes } from "std/fs"
+import { readStream, lines, writeLines, drain } from "std/stream"
+import { map } from "std/iter"
+import { arrayAllocateFilled, length } from "std/array"
+val big = readJson("big")
+print(if big is Error then "readJson: Error" else "read")
+val bytes = readFileBytes("big")
+print(if bytes is Error then "readFileBytes: Error" else "read")
+writeFile("in", "a\nb\nc\n")
+lines(readStream("in")).map(l =>
+  return if l == "c" then "${length(arrayAllocateFilled(2000000000, 7))}" else l
+).writeLines("out").drain()
+"#,
+    );
+    let dir = std::path::PathBuf::from(format!("{}.dir", bin_path.display()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::File::create(dir.join("big")).unwrap().set_len(3 << 30).unwrap();
+    let out = std::process::Command::new("bash")
+        .args(["-c", "ulimit -v 1000000 && exec \"$0\""])
+        .arg(std::env::current_dir().unwrap().join(&bin_path))
+        .current_dir(&dir)
+        .output()
+        .expect("failed to run binary");
+    let written = std::fs::read_to_string(dir.join("out")).unwrap_or_default();
+    std::fs::remove_dir_all(&dir).unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.starts_with("Runtime error: out of memory ("), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "readJson: Error\nreadFileBytes: Error\n");
+    assert_eq!(written, "a\nb\n");
+}

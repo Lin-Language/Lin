@@ -61,7 +61,6 @@ pub(crate) fn configure_allocator() {
     }
 }
 
-#[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
 mod out_of_memory;
 
 /// A new block for a heap object, aligned to 8 at most. Under mimalloc a small one is taken straight

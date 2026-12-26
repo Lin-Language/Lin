@@ -146,6 +146,10 @@ unsafe fn read_whole<T>(
     // A pipe or a file of `/proc` says it has no bytes.
     if size > 0 {
         let (value, into) = make(size);
+        if into.is_null() {
+            free(value);
+            return Err(std::io::ErrorKind::OutOfMemory.into());
+        }
         let mut more = [0u8];
         let got = read_into(file, into, size);
         let got = match got.and_then(|got| Ok((got, read_into(file, more.as_mut_ptr(), 1)?))) {
@@ -160,7 +164,7 @@ unsafe fn read_whole<T>(
         all.extend_from_slice(&more[..got.1]);
         free(value);
     }
-    file.read_to_end(&mut all)?;
+    crate::out_of_memory::recoverable(|| file.read_to_end(&mut all))?;
     Ok(Content::Other(all))
 }
 
@@ -738,7 +742,16 @@ unsafe fn read_byte_array(path: &Path) -> std::io::Result<*mut LinArray> {
         (arr, (*arr).data as *mut u8)
     };
     let size = usize::try_from(size).map_err(|_| std::io::Error::from(std::io::ErrorKind::OutOfMemory))?;
-    Ok(match read_whole(&file, size, make, |arr| lin_array_release(arr))? {
+    // This buffer may be refused: the file is then an `Error`, not the end of the program.
+    let may_fail = |size| crate::out_of_memory::recoverable(|| make(size));
+    let free = |arr: *mut LinArray| {
+        if (*arr).data.is_null() {
+            crate::array::free_without_data(arr)
+        } else {
+            lin_array_release(arr)
+        }
+    };
+    Ok(match read_whole(&file, size, may_fail, free)? {
         Content::Whole(arr) => {
             (*arr).len = size as u64;
             arr

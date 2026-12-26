@@ -763,7 +763,7 @@ pub unsafe extern "C-unwind" fn lin_parse_json_typed(text: *const u8, desc: *con
 /// `lin_from_json_typed(lin_fs_read_json(path), desc, layout)`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_read_json_typed(path: *const u8, desc: *const u8, layout: *const Layout) -> *mut u8 {
-    let content = crate::fs::resolve_lin_str(path).and_then(|p| std::fs::read_to_string(p).ok());
+    let content = crate::fs::resolve_lin_str(path).and_then(|p| crate::out_of_memory::recoverable(|| std::fs::read_to_string(p)).ok());
     let tree = match content {
         Some(content) => {
             if let Some(value) = parse(&content, desc, layout) {

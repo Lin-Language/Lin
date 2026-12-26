@@ -260,7 +260,8 @@ unsafe fn held_text(value: *const u8) -> Option<*const LinString> {
 /// `lin_fs_read_json(path)`, held.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_json_hold_file(path: *const u8, names: *const u8, len: usize) -> *mut u8 {
-    match crate::fs::resolve_lin_str(path).and_then(|p| std::fs::read_to_string(p).ok()) {
+    let content = crate::fs::resolve_lin_str(path).and_then(|p| crate::out_of_memory::recoverable(|| std::fs::read_to_string(p)).ok());
+    match content {
         Some(content) => held_box(&content, std::slice::from_raw_parts(names, len)),
         None => crate::json::lin_fs_read_json(path),
     }

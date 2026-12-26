@@ -469,7 +469,7 @@ pub unsafe extern "C-unwind" fn lin_fs_read_json(path: *const u8) -> *mut u8 {
         Some(s) => s,
         None => return make_error_tagged("invalid path"),
     };
-    match std::fs::read_to_string(&path_str) {
+    match crate::out_of_memory::recoverable(|| std::fs::read_to_string(&path_str)) {
         Ok(content) => parse_json_document(&content),
         Err(e) => make_error_tagged(&e.to_string()),
     }
