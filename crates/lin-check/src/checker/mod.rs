@@ -275,6 +275,8 @@ pub struct Checker {
     bound_returns: std::collections::HashMap<u32, crate::compat::BoundReturn>,
     /// The next call is a whole statement, so nothing reads its result.
     statement_call: bool,
+    /// Spread a sum variable as the variant an `if` test named.
+    spread_as_tested: bool,
     /// Calls that end a callback body and whose values are discarded.
     discarded_results: Vec<(Span, Type)>,
     /// Functions (by the start of their span) whose name is read before their definition is checked,
@@ -656,6 +658,7 @@ impl Checker {
             alias_written: false,
             bound_returns: std::collections::HashMap::new(),
             statement_call: false,
+            spread_as_tested: false,
             discarded_results: Vec::new(),
             read_early: std::collections::HashSet::new(),
             module_tag: String::new(),
