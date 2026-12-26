@@ -3338,7 +3338,7 @@ print(["a", "bb"].findMap(x => if x == "bb" then 2 else null))
 "#));
     assert_eq!(out, [
         "2", "ccc@2", "null", r#"{"s": "ccc"}"#,
-        r#"{"type": "error", "message": "No such file or directory (os error 2)"}"#, "2",
+        r#"{"type": "error", "message": "no-such-file: No such file or directory (os error 2)"}"#, "2",
     ]);
 }
 

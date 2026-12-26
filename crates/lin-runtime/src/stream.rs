@@ -481,7 +481,7 @@ pub unsafe extern "C" fn lin_fs_open(path: *const u8) -> *mut u8 {
     };
     match std::fs::File::open(&path_str) {
         Ok(file) => StreamBox::new_boxed(Box::new(FileSource { file: Some(file) })),
-        Err(e) => crate::fs::make_error_tagged(&e.to_string()),
+        Err(e) => crate::fs::make_error_tagged(&crate::fs::path_error(&path_str, e)),
     }
 }
 

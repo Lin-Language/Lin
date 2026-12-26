@@ -4884,3 +4884,28 @@ lines(readStream("in")).map(l =>
     assert_eq!(String::from_utf8_lossy(&out.stdout), "readJson: Error\nreadFileBytes: Error\n");
     assert_eq!(written, "a\nb\n");
 }
+
+#[test]
+fn test_file_errors_name_the_path() {
+    let out = run(r#"import { print } from "std/io"
+import { readFile, writeFile, appendFile, readFileBytes, readLines, readJson, stat, mkdir, rm, mv, cp, touch } from "std/fs"
+val report = (r: AnyVal | Error): Null => if r is Error then print(r["message"]) else print("no error")
+report(readFile("no/a"))
+report(writeFile("no/b", ""))
+report(appendFile("no/c", ""))
+report(readFileBytes("no/d"))
+report(readLines("no/e"))
+report(readJson("no/f"))
+report(stat("no/g"))
+report(mkdir("no/h", null))
+report(rm("no/i", null))
+report(mv("no/j", "no/k"))
+report(cp("no/l", "no/m"))
+report(touch("no/n"))
+"#);
+    let paths = ["no/a", "no/b", "no/c", "no/d", "no/e", "no/f", "no/g", "no/h", "no/i", "no/j to no/k", "no/l to no/m", "no/n"];
+    assert_eq!(out.len(), paths.len(), "{out:?}");
+    for (line, path) in out.iter().zip(paths) {
+        assert!(line.starts_with(&format!("{path}: ")), "{line}");
+    }
+}
