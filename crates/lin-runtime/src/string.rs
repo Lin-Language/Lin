@@ -2058,6 +2058,17 @@ unsafe fn owned_part(s: *const LinString, part: &str) -> *mut LinString {
     }
 }
 
+/// A new string of `map` over each byte of the ASCII `st`, written once.
+#[inline(always)]
+unsafe fn ascii_mapped(st: &str, map: impl Fn(&u8) -> u8) -> *mut LinString {
+    let out = string_alloc_uninit(st.len());
+    let to = std::slice::from_raw_parts_mut((*out).data.as_mut_ptr().cast::<std::mem::MaybeUninit<u8>>(), st.len());
+    for (to, from) in to.iter_mut().zip(st.as_bytes()) {
+        to.write(map(from));
+    }
+    out
+}
+
 /// `made` from `s` as an owned string: `s` itself when the two are equal.
 #[inline]
 unsafe fn owned_change(s: *const LinString, made: &str) -> *mut LinString {
@@ -2255,12 +2266,26 @@ pub unsafe extern "C-unwind" fn lin_json_escape(s: *const LinString) -> *mut Lin
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_to_upper(s: *const LinString) -> *mut LinString {
-    owned_change(s, &(*s).as_str().to_uppercase())
+    let st = (*s).as_str();
+    if !st.is_ascii() {
+        return owned_change(s, &st.to_uppercase());
+    }
+    if !st.bytes().any(|b| b.is_ascii_lowercase()) {
+        return share_string(s);
+    }
+    ascii_mapped(st, u8::to_ascii_uppercase)
 }
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_string_to_lower(s: *const LinString) -> *mut LinString {
-    owned_change(s, &(*s).as_str().to_lowercase())
+    let st = (*s).as_str();
+    if !st.is_ascii() {
+        return owned_change(s, &st.to_lowercase());
+    }
+    if !st.bytes().any(|b| b.is_ascii_uppercase()) {
+        return share_string(s);
+    }
+    ascii_mapped(st, u8::to_ascii_lowercase)
 }
 
 /// Codepoint index of the first occurrence of `needle` in `s`, or -1.
@@ -2366,7 +2391,18 @@ fn rfind_bytes(haystack: &str, needle: &str) -> Option<usize> {
     match needle.as_bytes() {
         [byte] => memchr::memrchr(*byte, haystack.as_bytes()),
         [] => Some(haystack.len()),
-        n if haystack.len() <= SHORT_REPLACE => haystack.as_bytes().windows(n.len()).rposition(|w| w == n),
+        n if haystack.len() <= SHORT_REPLACE => {
+            let h = haystack.as_bytes();
+            // Positions where a match can start, narrowed to those with the first byte.
+            let mut end = h.len().checked_sub(n.len())? + 1;
+            while let Some(at) = h[..end].iter().rposition(|&b| b == n[0]) {
+                if &h[at + 1..at + n.len()] == &n[1..] {
+                    return Some(at);
+                }
+                end = at;
+            }
+            None
+        }
         n => memchr::memmem::rfind(haystack.as_bytes(), n),
     }
 }
@@ -2578,6 +2614,29 @@ pub unsafe extern "C-unwind" fn lin_string_replace(s: *const LinString, pattern:
         return owned_change(s, &(*s).as_str().replace(pat, rep));
     }
     replace_matches(s, pat, rep)
+}
+
+/// `std/string.replace`: `s` with the first occurrence of `pattern` replaced, `s` itself when there is
+/// none.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_string_replace_first(
+    s: *const LinString,
+    pattern: *const LinString,
+    replacement: *const LinString,
+) -> *mut LinString {
+    let (st, pat, rep) = ((*s).as_str(), (*pattern).as_str(), (*replacement).as_str());
+    let Some(at) = find_bytes(st, pat) else {
+        return share_string(s);
+    };
+    let after = at + pat.len();
+    let total = (st.len() - pat.len()).saturating_add(rep.len());
+    checked_len(total);
+    let out = string_alloc_uninit(total);
+    let to = (*out).data.as_mut_ptr();
+    std::ptr::copy_nonoverlapping(st.as_ptr(), to, at);
+    std::ptr::copy_nonoverlapping(rep.as_ptr(), to.add(at), rep.len());
+    std::ptr::copy_nonoverlapping(st.as_ptr().add(after), to.add(at + rep.len()), st.len() - after);
+    out
 }
 
 #[no_mangle]
@@ -4481,6 +4540,26 @@ mod char_index_tests {
                 }
                 for s in strings {
                     lin_string_release(s);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn replacing_one_match_changing_case_and_searching_back_agree_with_std() {
+        let mut random = generator(0x6A09_E667_F3BC_C908);
+        let pieces = ["a", "B", "c", "ab", " ", "1", "\u{e9}", "\u{df}", "\u{130}", "\u{1f600}"];
+        for _ in 0..20_000 {
+            let mut make = |most: usize| (0..random(most)).map(|_| pieces[random(pieces.len())]).collect::<String>();
+            let (text, pattern, with) = (make(60), make(3), make(3));
+            unsafe {
+                let (s, p, w) = (lin(&text, false), lin(&pattern, false), lin(&with, false));
+                assert_eq!(taken(lin_string_replace_first(s, p, w)), text.replacen(&pattern, &with, 1), "{text:?} {pattern:?} {with:?}");
+                assert_eq!(taken(lin_string_to_upper(s)), text.to_uppercase(), "{text:?}");
+                assert_eq!(taken(lin_string_to_lower(s)), text.to_lowercase(), "{text:?}");
+                assert_eq!(rfind_bytes(&text, &pattern), text.rfind(&pattern), "{text:?} {pattern:?}");
+                for held in [s, p, w] {
+                    lin_string_release(held);
                 }
             }
         }
