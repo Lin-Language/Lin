@@ -49,8 +49,16 @@ pub struct Parser {
 }
 
 impl Parser {
-    pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0, diagnostics: Vec::new(), error_count_at_stmt_start: 0, suppress_is_has: false, match_arm_floor: None, in_return_type: false, produced_unparenthesized_logical: false, source: None }
+    pub fn new(mut tokens: Vec<Token>) -> Self {
+        // A literal with no value is reported here, once, and parsed on as a zero.
+        let mut diagnostics = Vec::new();
+        for token in &mut tokens {
+            if let TokenKind::InvalidNumber(message) = &token.kind {
+                diagnostics.push(Diagnostic::error(token.span, message.clone()));
+                token.kind = TokenKind::IntLit(0, None);
+            }
+        }
+        Self { tokens, pos: 0, diagnostics, error_count_at_stmt_start: 0, suppress_is_has: false, match_arm_floor: None, in_return_type: false, produced_unparenthesized_logical: false, source: None }
     }
 
     /// Attach the source text so diagnostics can quote tokens verbatim (e.g. `is 1.0 =>`).

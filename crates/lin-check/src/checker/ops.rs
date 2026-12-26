@@ -52,7 +52,7 @@ impl Checker {
                     let _ = op_span;
                     return Err(Diagnostic::error(
                         lit_span,
-                        format!("literal {} is out of range for type {}", v, target),
+                        format!("literal {} is out of range for type {} ({} to {})", v, target, lo, hi),
                     ));
                 }
                 *cand = TypedExpr::IntLit(v, target, lit_span);
