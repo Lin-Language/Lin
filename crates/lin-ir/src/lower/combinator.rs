@@ -4876,8 +4876,9 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
     };
 
     let arr = lower_expr(&args[0], builder, ctx);
-    if let Some(descending) = super::natural_order::of_comparator(&args[1], &ctx.natural_orders) {
-        if let Some(sorted) = sort_natural(arr, &arr_ty, &elem_ty, result_type, descending, builder) {
+    let natural = super::natural_order::of_comparator(&args[1], &ctx.natural_orders);
+    if let Some(order) = natural {
+        if let Some(sorted) = sort_natural(arr, &arr_ty, &elem_ty, result_type, order.descending, builder) {
             return sorted;
         }
     }
@@ -4891,7 +4892,7 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         // Two copies of the input in the list's own layout, taken whole: the one to sort, and the merge's scratch.
         let tag = builder.const_temp(Const::Int(flat_array_tag(flat) as i64, Type::UInt8));
         let start = builder.const_temp(Const::Int(0, Type::Int64));
-        let [out, work] = std::array::from_fn(|_| {
+        let copy = |builder: &mut FuncBuilder| {
             let buf = builder.alloc_temp(result_type.clone());
             builder.emit(Instruction::Call {
                 dst: buf,
@@ -4900,7 +4901,13 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
                 ret_ty: result_type.clone(),
             });
             buf
-        });
+        };
+        let out = copy(builder);
+        // Floats that the runtime sorts need no scratch copy: it is made only where the merge runs.
+        let floats = natural
+            .filter(|order| order.ties_kept && matches!(flat, FlatElemKind::F32 | FlatElemKind::F64))
+            .map(|order| sort_unless_done("lin_sort_natural_floats", vec![out], order.descending, builder));
+        let work = copy(builder);
         let merge = difference_key(&lam_params, &lam_body).filter(|_| elem_ty == Type::Int32).and_then(|key| {
             matches!(key.of, TypedExpr::LocalGet { .. })
                 .then(|| sort_unless_done("lin_sort_by_difference", vec![out], key.descending, builder))
@@ -4908,7 +4915,7 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
         emit_merge_sort(n, out, work, result_type, &elem_ty, builder, ctx, |a, b, builder, ctx| {
             inline_lambda_body(&lam_params, &lam_body, &[(a, elem_ty.clone()), (b, elem_ty.clone())], builder, ctx)
         });
-        if let Some(sorted) = merge {
+        for sorted in merge.into_iter().chain(floats) {
             builder.terminate(Terminator::Jump(sorted));
             builder.switch_to(sorted);
         }
@@ -4963,7 +4970,7 @@ pub(crate) fn lower_sort(args: &[TypedExpr], result_type: &Type, builder: &mut F
 
 /// A sorted copy of a list of strings or integers in natural order, without calling the comparator:
 /// equal elements cannot be told apart, so any correct sort gives what the merge would have. `None`
-/// for other elements (floats, whose NaN is neither below nor above).
+/// for other elements (floats, whose equal values and NaN need the care `lower_sort` takes).
 fn sort_natural(arr: Temp, arr_ty: &Type, elem_ty: &Type, result_type: &Type, descending: bool, builder: &mut FuncBuilder) -> Option<Temp> {
     let flat = FlatElemKind::from_type(elem_ty);
     let symbol = match flat {

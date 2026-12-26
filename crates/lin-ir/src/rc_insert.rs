@@ -2227,6 +2227,7 @@ const RUNTIME_BORROWS_UNION_ARGS: &[&str] = &[
     "lin_order_by_keys",
     // order the elements of a list where they are
     "lin_sort_natural_ints",
+    "lin_sort_natural_floats",
     "lin_sort_natural_strings",
     // `lin_immortalize` (frozen.rs) seals the value's refcount in place (and a closure's captured env): it takes
     // no reference, frees nothing and stores nothing. The sealed count makes every later retain / release of the
