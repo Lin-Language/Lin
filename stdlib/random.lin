@@ -64,10 +64,10 @@ val LOW32: UInt64 = 4294967295u64 // 0xFFFFFFFF — mask to 32 bits
 // Returns the mixed value AND the bumped accumulator so the caller can mix twice from one seed.
 type Mix = { "out": UInt64, "acc": UInt64 }
 val splitmix64 = (acc: UInt64): Mix =>
-  val a = acc + -7046029254386353131u64 // 0x9E3779B97F4A7C15
+  val a = acc + 0x9E3779B97F4A7C15u64
   var z = a
-  z = (z ^ (z >> 30)) * -4658895280553007687u64 // 0xBF58476D1CE4E5B9
-  z = (z ^ (z >> 27)) * -7723592293110705685u64 // 0x94D049BB133111EB
+  z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9u64
+  z = (z ^ (z >> 27)) * 0x94D049BB133111EBu64
   return { "out": z ^ (z >> 31), "acc": a }
 
 // Rotate a 32-bit value right by `rot` (0..31). `& 31` makes the zero-rotation case well defined
