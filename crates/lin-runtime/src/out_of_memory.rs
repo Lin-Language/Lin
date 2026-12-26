@@ -9,10 +9,26 @@ thread_local! {
 
 /// Run `f`, whose allocations are allowed to fail: it gets null or `OutOfMemory` and answers for it.
 pub(crate) fn recoverable<T>(f: impl FnOnce() -> T) -> T {
-    let before = RECOVERABLE.replace(true);
-    let out = f();
-    RECOVERABLE.set(before);
-    out
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            RECOVERABLE.set(self.0);
+        }
+    }
+    let _restore = Restore(RECOVERABLE.replace(true));
+    f()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_leaves_allocations_as_fatal_as_before() {
+        let caught = std::panic::catch_unwind(|| recoverable(|| panic!("in a recoverable read")));
+        assert!(caught.is_err());
+        assert!(!RECOVERABLE.get());
+    }
 }
 
 #[cfg(all(feature = "mimalloc-allocator", not(feature = "leak-count")))]
