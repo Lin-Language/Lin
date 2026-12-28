@@ -12,6 +12,7 @@ pub mod fn_alias;
 pub mod stdlib;
 pub mod typed_ir;
 pub mod types;
+mod identity;
 pub mod widen;
 pub mod zonk;
 
