@@ -27,7 +27,7 @@ val push = <T>(arr: T[], item: T): Null
 Append `item` to the end of `arr`, mutating it in place. The primitive for building up an
 accumulator (`val acc: Int32[] = []; xs.for(x => acc.push(x))`).
 - **`arr`** — the array to mutate; its element type pins `T` for element checking.
-- **`item`** — the element to append; must be assignable to `T` (`push(intArr, "s")` is a compile error).
+- **`item`** — the element to append; must be assignable to `T` (`push(intArr, "s")` is a compile error), and may be `null` only if `T` holds `null`.
 - **Returns** `null`.
 
 **Example:**
@@ -174,7 +174,7 @@ val set = <T>(arr: T[], idx: Int32, item: T): Null
 Write `item` into `arr` at index `idx`, mutating in place.
 - **`arr`** — the array to mutate.
 - **`idx`** — the slot to write, counted from 0; a negative index is out of bounds.
-- **`item`** — the element to store; must be assignable to `T`.
+- **`item`** — the element to store; must be assignable to `T`, and may be `null` only if `T` holds `null`.
 - **Returns** `null`.
 
 #### `at`

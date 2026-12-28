@@ -7825,8 +7825,47 @@ fn test_user_generic_that_only_reads_accepts_a_wider_value() {
     assert_eq!(run(&src), vec!["2".to_string()]);
 }
 
+/// #1122: a value that may be null is not stored in a list or map that cannot hold null.
 #[test]
-fn test_optional_and_narrowed_values_are_accepted_by_a_list_of_their_type() {
+fn test_a_possibly_null_value_stored_in_a_list_that_cannot_hold_null_is_refused() {
+    let types = [("Int32", "1"), ("String", "\"s\""), ("R", "{ \"n\": 1 }"), ("S", "{ \"k\": \"c\", \"r\": 1 }")];
+    for (ty, value) in types {
+        let head = format!(
+            "type R = {{ \"n\": Int32 }}\ntype S = {{ \"k\": \"c\", \"r\": Int32 }} | {{ \"k\": \"r\", \"w\": Int32 }}\n\
+             val m: {{ String: {ty} }} = {{ \"a\": {value} }}\nval out: {ty}[] = [{value}]\nval x = m[\"a\"]\n"
+        );
+        for store in [
+            "push(out, x)\n",
+            "out.push(x)\n",
+            "set(out, 0, x)\n",
+            "out.set(0, x)\n",
+            "push(out, m[\"a\"])\n",
+            "val add = <V>(l: V[], v: V): Null => push(l, v)\nadd(out, x)\n",
+            "val add = <V>(l: V[], v: V): Null => push(l, v)\nval pass = <V>(l: V[], v: V): Null => add(l, v)\npass(out, x)\n",
+        ] {
+            let held = format!("`out` as `({ty} | Null)[]`");
+            let shown = if ty == "S" { "which cannot hold null" } else { held.as_str() };
+            assert_view_refused(&format!("{head}{store}"), &["this value is a", "| Null", "check for null first", shown]);
+        }
+    }
+    let ints = "val m: { String: Int32 } = {}\nval out: Int32[] = []\n";
+    for store in [
+        "val f = (l: Int32[], v: Int32 | Null): Null => push(l, v)\n",
+        "type M = Int32 | Null\nval f = (l: Int32[], v: M): Null => push(l, v)\n",
+        "val g = <T>(l: T[], n: { String: T }): Null => push(l, n[\"k\"])\ng(out, m)\n",
+        "val extend = <V>(l: V[], xs: V[]): Null => xs.for(x => l.push(x))\nval o: (Int32 | Null)[] = [null]\nextend(out, o)\n",
+        "val put = <V>(n: { String: V }, v: V): Null =>\n  n[\"k\"] = v\nput(m, m[\"a\"])\n",
+    ] {
+        assert_view_refused(&format!("{ints}{store}"), &["cannot hold null"]);
+    }
+    assert_view_refused(
+        "import { shared, set as replaceShared } from \"std/async\"\nval m: { String: Int32 } = {}\nval s = shared(1)\nreplaceShared(s, m[\"a\"])\n",
+        &["Shared<Int32>, which cannot hold null"],
+    );
+}
+
+#[test]
+fn test_narrowed_values_and_lists_that_hold_null_still_compile() {
     let src = r#"import { print } from "std/io"
 import { push, set } from "std/array"
 type R = { "n": Int32 }
@@ -7836,56 +7875,75 @@ val add = <V>(xs: V[], v: V): Null => push(xs, v)
 val ints = (m: { String: Int32 }): Null =>
   val out: Int32[] = [0]
   val x = m["a"]
-  push(out, x)
-  set(out, 0, x)
-  add(out, x)
   if x != null then push(out, x)
   if x is Int32 then set(out, 0, x)
-  add(out, m["zz"] ?? 9)
+  push(out, x ?? 2)
+  match x
+    is Int32 => add(out, x)
+    else => print("none")
+  m["w"] = 3
+  push(out, m["w"])
   print(out)
 
 val strings = (m: { String: String }): Null =>
-  val out: String[] = [""]
+  val out: String[] = []
   val x = m["a"]
-  push(out, x)
-  set(out, 0, x)
-  add(out, x)
-  if x != null then push(out, x)
-  if x is String then set(out, 0, x)
-  add(out, m["zz"] ?? "d")
+  if x != null then add(out, x)
+  push(out, m["zz"] ?? "d")
   print(out)
 
 val records = (m: { String: R }): Null =>
-  val out: R[] = [{ "n": 0 }]
+  val out: R[] = []
   val x = m["a"]
   if x != null then push(out, x)
-  if x is R then set(out, 0, x)
-  add(out, m["zz"] ?? { "n": 9 })
+  if x is R then add(out, x)
   print(out)
 
 val sums = (m: { String: S }): Null =>
-  val out: S[] = [{ "k": "r", "w": 0 }]
+  val out: S[] = []
   val x = m["a"]
-  push(out, x)
-  set(out, 0, x)
-  add(out, x)
   if x != null then push(out, x)
-  if x is S then set(out, 0, x)
   add(out, m["zz"] ?? { "k": "r", "w": 9 })
   print(out)
+
+val holders = (m: { String: R }): Null =>
+  val a: (R | Null)[] = []
+  push(a, m["zz"])
+  add(a, m["zz"])
+  set(a, 0, m["a"])
+  val b: Null[] = []
+  push(b, null)
+  val c: AnyVal[] = []
+  push(c, m["zz"])
+  val d: AnyVal = []
+  push(d, m["zz"])
+  val lists: { String: R[] } = {}
+  lists["a"] = lists["a"] ?? []
+  lists["a"].push({ "n": 4 })
+  print(a)
+  print(b)
+  print(c)
+  print(d)
+  print(lists)
 
 ints({ "a": 1 })
 strings({ "a": "s" })
 records({ "a": { "n": 1 } })
 sums({ "a": { "k": "c", "r": 1 } })
+holders({ "a": { "n": 1 } })
 "#;
-    let c = r#"{"k": "c", "r": 1}"#;
-    let want = vec![
-        "[1, 1, 1, 1, 9]".to_string(),
-        r#"["s", "s", "s", "s", "d"]"#.to_string(),
-        r#"[{"n": 1}, {"n": 1}, {"n": 9}]"#.to_string(),
-        format!(r#"[{c}, {c}, {c}, {c}, {{"k": "r", "w": 9}}]"#),
-    ];
+    let want: Vec<String> = [
+        "[1, 1, 2, 1, 3]".to_string(),
+        r#"["s", "d"]"#.to_string(),
+        r#"[{"n": 1}, {"n": 1}]"#.to_string(),
+        r#"[{"k": "c", "r": 1}, {"k": "r", "w": 9}]"#.to_string(),
+        r#"[{"n": 1}, null]"#.to_string(),
+        "[null]".to_string(),
+        "[null]".to_string(),
+        "[null]".to_string(),
+        r#"{"a": [{"n": 4}]}"#.to_string(),
+    ]
+    .to_vec();
     assert_eq!(run(src), want);
     if let Some(out) = run_asan_case(src, true, true) {
         assert_eq!(out, want);
