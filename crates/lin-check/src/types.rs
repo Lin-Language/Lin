@@ -1716,6 +1716,20 @@ impl Type {
     /// variants sharing a distinct `StrLit` discriminant and all other fields are sealed-eligible
     /// or a recursive self-child. Any violation → `None` → boxed union (fail-safe).
     pub fn sum_type_discriminant(ty: &Type) -> Option<String> {
+        let answer = Type::sum_type_discriminant_inner(ty);
+        static OUT: std::sync::OnceLock<Option<std::sync::Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+        let out = OUT.get_or_init(|| {
+            std::env::var("LIN_SUMSET").ok().map(|p| std::sync::Mutex::new(std::fs::OpenOptions::new().create(true).append(true).open(p).unwrap()))
+        });
+        if let (Some(out), true) = (out, answer.is_some()) {
+            use std::io::Write;
+            let line = format!("{:016x} {ty}\n", ty.identity());
+            out.lock().unwrap().write_all(line.as_bytes()).unwrap();
+        }
+        answer
+    }
+
+    fn sum_type_discriminant_inner(ty: &Type) -> Option<String> {
         let Type::Union(variants) = ty else { return None };
         // Only a union of two or more non-empty records can be a sum; most unions asked about are `T | Null`.
         if variants.len() < 2 || !variants.iter().all(|v| matches!(v, Type::Object { fields, .. } if !fields.is_empty())) {
