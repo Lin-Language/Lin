@@ -1,0 +1,51 @@
+# Lin cross-language comparison
+# label:    dec26-2
+# runs:     5
+# runtime:  6ee24b4a4fa363fcfe9bbfd504486b43
+# versions: toolchains: lin=ok rust=1.100.0 go=1.27.5 java=25.0.5.1 csharp=10.0.405 nim=2.4.4 python=3.11.2 node=v26.15.1 hyperfine=MISSING
+# skipped:  go (not selected (LANGS)), java (not selected (LANGS)), cs (not selected (LANGS)), nim (not selected (LANGS)), py (not selected (LANGS)), js (not selected (LANGS))
+# timer:    bash EPOCHREALTIME
+# cells:    min wall-clock ms (lower=faster); -- = skipped/absent, BUILD_FAIL, MISMATCH = wrong answer; a median table follows
+workload            lin       rust         go       java     csharp        nim     python       node
+------------ ---------- ---------- ---------- ---------- ---------- ---------- ---------- ----------
+dijkstra            108        842         --         --         --         --         --         --
+interp              702        727         --         --         --         --         --         --
+parallel            543        540         --         --         --         --         --         --
+recursion            59       1300         --         --         --         --         --         --
+pipeline             37       3955         --         --         --         --         --         --
+records            1607       1619         --         --         --         --         --         --
+nbody               749        805         --         --         --         --         --         --
+knucleotide         688       1179         --         --         --         --         --         --
+binarytrees         824       1386         --         --         --         --         --         --
+revcomp             580        578         --         --         --         --         --         --
+closures            667        648         --         --         --         --         --         --
+optres              662        636         --         --         --         --         --         --
+bytecode            978        758         --         --         --         --         --         --
+analytics           456        763         --         --         --         --         --         --
+csvparse            669       1055         --         --         --         --         --         --
+hashjoin            896       1160         --         --         --         --         --         --
+lists               470        550         --         --         --         --         --         --
+sudoku              822        978         --         --         --         --         --         --
+
+# median wall-clock ms over the timed runs (same layout as the min table above)
+workload            lin       rust         go       java     csharp        nim     python       node
+------------ ---------- ---------- ---------- ---------- ---------- ---------- ---------- ----------
+dijkstra            113        850         --         --         --         --         --         --
+interp              710        735         --         --         --         --         --         --
+parallel            544        541         --         --         --         --         --         --
+recursion            60       1314         --         --         --         --         --         --
+pipeline             37       3969         --         --         --         --         --         --
+records            1611       1620         --         --         --         --         --         --
+nbody               751        808         --         --         --         --         --         --
+knucleotide         707       1214         --         --         --         --         --         --
+binarytrees         831       1406         --         --         --         --         --         --
+revcomp             584        591         --         --         --         --         --         --
+closures            681        652         --         --         --         --         --         --
+optres              683        651         --         --         --         --         --         --
+bytecode            995        772         --         --         --         --         --         --
+analytics           472        770         --         --         --         --         --         --
+csvparse            679       1067         --         --         --         --         --         --
+hashjoin            914       1187         --         --         --         --         --         --
+lists               471        557         --         --         --         --         --         --
+sudoku              836        980         --         --         --         --         --         --
+# correctness: all languages agreed ✓

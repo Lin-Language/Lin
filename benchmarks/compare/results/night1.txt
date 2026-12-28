@@ -1,0 +1,47 @@
+# Lin cross-language comparison
+# label:    night1
+# runs:     5
+# runtime:  223bc9a60e5ecaa5ded0d3cc2c17c5cd
+# versions: toolchains: lin=ok rust=1.100.0 go=1.27.5 java=25.0.5.1 csharp=10.0.405 nim=2.4.4 python=3.11.2 node=v26.15.1 hyperfine=MISSING
+# skipped:  py (not selected (LANGS))
+# timer:    bash EPOCHREALTIME
+# cells:    min wall-clock ms (lower=faster); -- = skipped/absent, BUILD_FAIL, MISMATCH = wrong answer; a median table follows
+workload            lin       rust         go       java     csharp        nim     python       node
+------------ ---------- ---------- ---------- ---------- ---------- ---------- ---------- ----------
+dijkstra            126        951       1578       1222       1261       1925         --       1250
+interp              967        832       2891        820        669        700         --       1165
+parallel            549        546        975       1075        973       1362         --      24369
+recursion          1263       1177       2259       1631       1530       1432         --       4285
+pipeline             43       3663       2413       1987       2135       1443         --      10046
+records            1398       1693       4187       3055       1538       3478         --       8149
+nbody               869        856       1430       1158       1553       1310         --       1857
+knucleotide         750       1323        835       2154       1346       1686         --       6004
+binarytrees        1163       1443       2038        658       1297       1084         --       1703
+revcomp             517        677        747        714        779        696         --       3525
+closures            785        742        799        919        804        715         --       3138
+optres              777        749       1574       1548       1786       1592         --       8221
+bytecode           1001        912       1501       1190        997       1154         --       5299
+analytics           690        872       3101       2959       2337       2781         --       4216
+csvparse           1150       1255       1856       1230       1639       1185         --       2795
+hashjoin           1092       1192       1399       1222        926       1232         --       3525
+
+# median wall-clock ms over the timed runs (same layout as the min table above)
+workload            lin       rust         go       java     csharp        nim     python       node
+------------ ---------- ---------- ---------- ---------- ---------- ---------- ---------- ----------
+dijkstra            129        957       1585       1351       1365       1936         --       1293
+interp              974        836       2990        830        680        716         --       1192
+parallel            576        565        986       1111        983       1364         --      24844
+recursion          1286       1286       2539       1651       1576       1443         --       4920
+pipeline             43       3841       2470       1997       2144       1504         --      10636
+records            1799       1810       4564       3078       1728       3811         --       8439
+nbody               870        917       1438       1467       1587       1375         --       1876
+knucleotide         761       1371        840       2222       1428       1812         --       6299
+binarytrees        1245       1552       2060        673       1318       1174         --       1941
+revcomp             597        683        752        724        781        699         --       3676
+closures            789        743        802        929        809        717         --       3295
+optres              782        751       1805       1808       1897       1664         --       8460
+bytecode           1016        916       1543       1206       1038       1260         --       5352
+analytics           702        881       3118       3104       2512       2840         --       4334
+csvparse           1166       1257       1919       1233       1649       1201         --       2988
+hashjoin           1096       1217       1466       1307        935       1273         --       3844
+# correctness: all languages agreed ✓
