@@ -1,6 +1,19 @@
 # Changelog
 
 All notable changes to Lin are documented here.
+## [2.2.1](https://github.com/Lin-Language/Lin/compare/v2.2.0...v2.2.1) - 2026-12-26
+
+### Documentation
+
+- Record the Lin, Rust and RAPTOR benchmarks of 26 December
+
+### Performance
+
+- Store a Boolean[] one byte a value
+- Hold the flags of a Boolean[] as bytes where typed code makes it
+- Read and write the flags of a Boolean[] without reloading its header
+- Keep a retyped list of flags right across loops and threads
+- Keep a tagged element read at its old instruction count
 ## [2.2.0](https://github.com/Lin-Language/Lin/compare/v2.1.1...v2.2.0) - 2026-12-26
 
 2.2.0 fixes bugs that could lose files, lose a write or give your program a wrong value, and makes syntax trees, `BigInt`, text and large files faster. Please upgrade.
