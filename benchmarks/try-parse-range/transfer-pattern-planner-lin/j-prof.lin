@@ -1,0 +1,105 @@
+// Writes what the port plans from a pattern file.
+//
+//   LIN_LINKER=system lin build journeys.lin -o journeys
+//   ./journeys <gtfs.zip> <patterns.gz> > port.txt
+
+import { for, map } from "std/iter"
+import { push } from "std/array"
+import { join, toString } from "std/string"
+import { print, printErr, args, exit } from "std/io"
+import { now, elapsed } from "std/time"
+import { getDateNumber } from "../../lin_modules/gtfs-lin/src/date-util"
+import { NO_END_TIME } from "../../lin_modules/gtfs-lin/src/gtfs"
+import { loadGtfs } from "../../src/gtfs/gtfs-loader"
+import { createStopTable } from "../../src/gtfs/stop-table"
+import { Journey, AnyLeg, Transfer } from "../../src/journey/journey"
+import { createPatternLoader, load } from "../../src/pattern/format/pattern-loader"
+import { toTransferPatternRepository } from "../../src/pattern/repository/transfer-tree-repository"
+import { DepartAfterQuery, createDepartAfterQuery, plan } from "../../src/query/depart-after-query"
+import { QUERIES, DATES, TIMES } from "./queries"
+
+type Planned = { "title": String, "unfiltered": Journey[] | Error, "filtered": Journey[] | Error }
+
+val time = (value: Int32): String =>
+  if value >= NO_END_TIME then "-" else value.toString()
+
+val writeLeg = (leg: AnyLeg): Null =>
+  if leg is Transfer then
+    print(
+      "T ${leg["origin"]} ${leg["destination"]} ${leg["duration"]} ${time(leg["startTime"])} ${time(leg["endTime"])}"
+    )
+  else
+    val calls = leg["stopTimes"]
+      .map(s =>
+        val pickUp = if s["pickUp"] then 1 else 0
+        val dropOff = if s["dropOff"] then 1 else 0
+        return "${s["stop"]}:${s["arrivalTime"]}:${s["departureTime"]}:${pickUp}${dropOff}"
+      )
+      .join(" ")
+    print("R ${leg["origin"]} ${leg["destination"]} ${leg["trip"]["tripId"]} ${calls}")
+
+val write = (journeys: Journey[] | Error): Null =>
+  match journeys
+    is Error => print("E ${journeys["message"]}")
+    else =>
+      journeys.for(j =>
+        print(
+          "J ${j["origin"]} ${j["destination"]} ${j["departureTime"]} ${j["arrivalTime"]}"
+        )
+        j["legs"].for(leg => writeLeg(leg))
+      )
+
+val planAll = (unfiltered: DepartAfterQuery, filtered: DepartAfterQuery): Planned[] =>
+  val planned: Planned[] = []
+  DATES.for(date =>
+    TIMES.for(at =>
+      QUERIES.for(query =>
+        planned.push({
+          "title": "Q ${getDateNumber(date)} ${at} ${query[0].join(",")} ${query[1].join(",")}",
+          "unfiltered": unfiltered.plan(query[0], query[1], date, at),
+          "filtered": filtered.plan(query[0], query[1], date, at)
+        })
+      )
+    )
+  )
+
+  return planned
+
+val run = (feed: String, patternFile: String): Null | Error =>
+  var started = now()
+  val stops = createStopTable()
+  val gtfs = loadGtfs(feed, stops)
+  if gtfs is Error then
+    return gtfs
+
+  printErr("feed: ${elapsed(started)}ms")
+  started = now()
+
+  val loaded = createPatternLoader(stops).load(patternFile)
+  if loaded is Error then
+    return loaded
+
+  printErr("patterns: ${elapsed(started)}ms")
+
+  val patterns = loaded.toTransferPatternRepository()
+  val unfiltered = createDepartAfterQuery(gtfs, patterns, [])
+  val filtered = createDepartAfterQuery(gtfs, patterns)
+  started = now()
+
+  val planned = planAll(unfiltered, filtered)
+
+  // timed before anything is written, so that the output does not count
+  printErr("queries: ${elapsed(started)}ms")
+
+  planned.for(query =>
+    print(query["title"])
+    write(query["unfiltered"])
+    print("F")
+    write(query["filtered"])
+  )
+
+val arguments = args()
+val result = run(arguments[0], arguments[1])
+if result is Error then
+  printErr(result["message"])
+  exit(1)

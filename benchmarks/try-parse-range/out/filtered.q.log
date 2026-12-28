@@ -1,0 +1,12 @@
+==1762019== Callgrind, a call-graph generating cache profiler
+==1762019== Copyright (C) 2002-2017, and GNU GPL'd, by Josef Weidendorfer et al.
+==1762019== Using Valgrind-3.19.0 and LibVEX; rerun with -h for copyright info
+==1762019== Command: /tmp/claude-1000/-home-linus-Work-linusnorton-lin-lang/a1ffb57c-92ff-45fa-b51c-f4cb76ba649e/scratchpad/tp/bin/q-one-cg /tmp/claude-1000/-home-linus-Work-linusnorton-lin-lang/a1ffb57c-92ff-45fa-b51c-f4cb76ba649e/scratchpad/planar/feed/gtfs.zip /tmp/claude-1000/-home-linus-Work-linusnorton-lin-lang/a1ffb57c-92ff-45fa-b51c-f4cb76ba649e/scratchpad/tp/out/original-raptor.gz 1 filtered
+==1762019== 
+==1762019== For interactive control, run 'callgrind_control -h'.
+filtered queries: 7296ms, 4188 journeys
+==1762019== 
+==1762019== Events    : Ir
+==1762019== Collected : 1181951719
+==1762019== 
+==1762019== I   refs:      1,181,951,719

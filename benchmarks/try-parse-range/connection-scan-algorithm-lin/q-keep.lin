@@ -1,0 +1,49 @@
+// Times the queries of the originals' test/performance.ts with the multiple criteria filter. Run it
+// on a release and on the change to it before releasing.
+//
+//   lin build query-times.lin -o query-times && ./query-times <gtfs.zip> [rounds]
+
+import { length } from "std/array"
+import { Date } from "std/datetime"
+import { args, print, printErr } from "std/io"
+import { for, range } from "std/iter"
+import { parseInt32 } from "std/number"
+import { elapsed, startTimer } from "std/time"
+import { connectionScanAlgorithm } from "../../src/csa/connection-scan-algorithm"
+import { scanResultsFactory } from "../../src/csa/scan-results-factory"
+import { GtfsData, loadGtfs } from "../../src/gtfs/gtfs-loader"
+import { journeyFactory } from "../../src/journey/journey-factory"
+import { departAfterQuery, plan } from "../../src/query/depart-after-query"
+import { multipleCriteriaFilter } from "../../src/query/multiple-criteria-filter"
+import { queries } from "../queries"
+
+val run = (gtfs: GtfsData, rounds: Int32): Null =>
+  val csa = connectionScanAlgorithm(gtfs, scanResultsFactory(gtfs))
+  val query = departAfterQuery(csa, journeyFactory(gtfs), [multipleCriteriaFilter()])
+  val date: Date = {
+    "year": 2027,
+    "month": 1,
+    "day": 12
+  }
+  var found = 0
+  val started = startTimer()
+
+  range(0, rounds).for(_ =>
+    [18000, 36000, 63000, 82800].for(time =>
+      queries.for(([origins, destinations]) =>
+        found = found + length(query.plan(origins, destinations, date, time))
+      )
+    )
+  )
+
+  print("queries: ${elapsed(started)}ms, ${found} journeys")
+  print("${length(gtfs["trips"])}")
+
+val arguments = args()
+val rounds = if length(arguments) > 1 then parseInt32(arguments[1]) else 1
+val gtfs = loadGtfs(arguments[0])
+
+if gtfs is Error then
+  printErr(gtfs["message"])
+else
+  run(gtfs, if rounds is Int32 then rounds else 1)

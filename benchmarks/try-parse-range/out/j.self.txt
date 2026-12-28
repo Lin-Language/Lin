@@ -1,0 +1,182 @@
+2,117,852,596 (100.0%)  PROGRAM TOTALS
+144,202,524 ( 6.81%)  ???:______src_query_multiple_criteria_filter_he61db57b7504a5f6___lin_fn_10
+130,734,308 ( 6.17%)  ???:mi_free
+ 96,207,692 ( 4.54%)  ???:lin_runtime::array::release_tagged_elem
+ 81,951,964 ( 3.87%)  ???:______lin_modules_gtfs_lin_src_service_h48b045d910e4cf06_runsOn
+ 81,513,081 ( 3.85%)  ???:mi_malloc_small
+ 80,686,050 ( 3.81%)  ???:lin_runtime::array::lin_array_drop
+ 71,500,240 ( 3.38%)  ???:______src_pattern_repository_timetable_leg_repository_hca2c0de3f6541899_tripToLeg
+ 60,064,830 ( 2.84%)  ???:______src_pattern_repository_timetable_leg_repository_hca2c0de3f6541899_findLegs
+ 59,100,524 ( 2.79%)  ???:lin_runtime::tagged::retain_tagged_payload
+ 56,450,658 ( 2.67%)  ???:lin_map_get_int_into
+ 55,247,966 ( 2.61%)  ???:lin_runtime::tagged::lin_tagged_release_slow
+ 52,022,366 ( 2.46%)  ???:______src_pattern_transfer_pattern_node_ha85e1af9f92fb092_getJourneys'2
+ 51,928,960 ( 2.45%)  ???:______src_pattern_transfer_pattern_node_ha85e1af9f92fb092_getJourneys
+ 50,923,436 ( 2.40%)  ???:______src_pattern_repository_timetable_leg_repository_hca2c0de3f6541899___lin_fn_12
+ 50,547,480 ( 2.39%)  ???:lin_list_copy
+ 40,312,064 ( 1.90%)  ???:lin_array_alloc
+ 39,907,844 ( 1.88%)  ???:______src_query_depart_after_query_hf2f86801b383e8bd_plan
+ 39,427,463 ( 1.86%)  ???:lin_closure_release
+ 36,386,208 ( 1.72%)  ???:lin_tagged_release
+ 34,163,452 ( 1.61%)  ???:lin_array_release
+ 32,285,579 ( 1.52%)  ???:______src_query_multiple_criteria_filter_he61db57b7504a5f6___lin_fn_11
+ 32,098,076 ( 1.52%)  ???:lin_runtime::memory::release_captures
+ 31,773,160 ( 1.50%)  ???:lin_array_push
+ 31,187,760 ( 1.47%)  ???:lin_array_push_tagged
+ 30,929,464 ( 1.46%)  ???:lin_runtime::array::append_tagged
+ 29,383,634 ( 1.39%)  ???:______src_pattern_transfer_pattern_h2734c39e236b36cf_getJourneysFromNode
+ 27,580,616 ( 1.30%)  ???:lin_box_record
+ 27,447,684 ( 1.30%)  ???:lin_runtime::array::append_tagged_slots
+ 26,387,232 ( 1.25%)  ???:______src_journey_journey_factory_he4a564832822f144_findMap$Union_Int32
+ 22,533,156 ( 1.06%)  ???:lin_runtime::shape::stamp_elements
+ 17,476,250 ( 0.83%)  ???:lin_array_get_value
+ 16,623,750 ( 0.78%)  ???:lin_tagged_drop_value
+ 16,291,615 ( 0.77%)  ???:<core::hash::sip::Hasher<core::hash::sip::Sip13Rounds> as core::hash::Hasher>::write
+ 15,999,992 ( 0.76%)  ???:lin_runtime::shape::stamp_value
+ 15,741,992 ( 0.74%)  ???:______src_pattern_transfer_pattern_node_ha85e1af9f92fb092_findTransfer
+ 15,417,211 ( 0.73%)  ./string/../sysdeps/x86_64/multiarch/memmove-vec-unaligned-erms.S:__memcpy_avx_unaligned_erms [/usr/lib/x86_64-linux-gnu/libc.so.6]
+ 14,193,936 ( 0.67%)  ???:______src_journey_journey_factory_he4a564832822f144___lin_fn_7
+ 12,919,848 ( 0.61%)  ???:______src_journey_journey_factory_he4a564832822f144___lin_fn_8
+ 12,622,608 ( 0.60%)  ???:lin_runtime::array::lin_array_drop'2
+ 12,582,492 ( 0.59%)  ???:lin_runtime::shape::stamp_elements'2
+ 11,930,880 ( 0.56%)  ???:<std::hash::random::RandomState as core::hash::BuildHasher>::hash_one::<&(usize, usize, u8)>
+ 11,808,031 ( 0.56%)  ???:_mi_malloc_generic
+ 11,548,716 ( 0.55%)  ???:lin_tagged_free_box
+ 11,420,144 ( 0.54%)  ???:lin_box_int32
+ 10,873,192 ( 0.51%)  ???:lin_cell_alloc
+ 10,803,856 ( 0.51%)  ???:lin_runtime::array::list_range_general
+ 10,771,488 ( 0.51%)  ???:lin_array_borrow_value
+  9,635,094 ( 0.45%)  ???:lin_runtime::array::lin_sealed_ptr_array_alloc_with
+  9,350,040 ( 0.44%)  ???:lin_array_get_tagged
+  9,308,418 ( 0.44%)  ???:_mi_theap_malloc_zero
+  9,175,920 ( 0.43%)  ???:______src_pattern_transfer_pattern_factory_h1fac4b3a01d77f18_contains$Int32
+  8,581,710 ( 0.41%)  ???:______src_pattern_transfer_pattern_planner_ha0514f87c49732f2_plan
+  8,078,232 ( 0.38%)  ???:______src_pattern_transfer_pattern_factory_h1fac4b3a01d77f18_getPatternNodes'2
+  7,819,162 ( 0.37%)  ???:lin_runtime::array::reverse_unshared
+  7,292,572 ( 0.34%)  ???:__cls_typed_2147483663_______src_query_multiple_criteria_filter_he61db57b7504a5f6_earliestArrival
+  7,186,464 ( 0.34%)  ???:______src_pattern_repository_transfer_tree_repository_hff416ad8d8172629_stopsOf
+  7,103,316 ( 0.34%)  ???:_mi_theap_realloc_zero
+  7,097,254 ( 0.34%)  ???:______src_pattern_transfer_pattern_h2734c39e236b36cf_getJourneysFromNode'2
+  6,822,432 ( 0.32%)  ???:______src_pattern_transfer_pattern_factory_h1fac4b3a01d77f18___lin_fn_14
+  6,539,832 ( 0.31%)  ???:lin_runtime::shape::stamp_value'2
+  6,450,964 ( 0.30%)  ???:lin_alloc
+  6,259,452 ( 0.30%)  ???:lin_cell_release
+  5,782,896 ( 0.27%)  ???:lin_tagged_clone
+  5,267,902 ( 0.25%)  ???:lin_runtime::tagged::sort_perm_int_keys::<i32>
+  5,080,560 ( 0.24%)  ???:lin_obj_alloc
+  4,762,065 ( 0.22%)  ???:__dropA_32_1,40_1,24_2
+  4,419,728 ( 0.21%)  ???:<hashbrown::map::HashMap<(usize, usize, u8), (), std::hash::random::RandomState>>::insert
+  4,214,502 ( 0.20%)  ???:lin_shape_stamp
+  4,188,030 ( 0.20%)  ???:<hashbrown::map::HashMap<(usize, usize, u8), (), std::hash::random::RandomState>>::remove::<(usize, usize, u8)>
+  3,952,698 ( 0.19%)  ???:lin_runtime::map::map_store_int_slow
+  3,529,624 ( 0.17%)  ???:lin_box_null
+  3,457,272 ( 0.16%)  ???:mi_page_free_list_extend
+  3,454,224 ( 0.16%)  ???:lin_runtime::map::release_map'2
+  3,357,020 ( 0.16%)  ???:lin_list_range
+  3,334,632 ( 0.16%)  ???:______src_pattern_repository_transfer_tree_repository_hff416ad8d8172629___lin_fn_14
+  3,286,200 ( 0.16%)  ???:lin_runtime::transfer::release_word
+  3,154,802 ( 0.15%)  ???:lin_runtime::deep::meet
+  3,070,108 ( 0.14%)  ???:__dropA_32_1,48_1,40_2,24S[24_1,112_2,88_1,48S[24_1,32_2],32_6,96_6,72_6,56_6]
+  2,982,720 ( 0.14%)  ???:lin_runtime::deep::forget_since
+  2,944,060 ( 0.14%)  ???:mi_page_queue_find_free_ex
+  2,931,928 ( 0.14%)  ???:core::slice::sort::shared::smallsort::small_sort_network::<u64, <u64 as core::cmp::PartialOrd>::lt>
+  2,920,056 ( 0.14%)  ???:lin_box_array
+  2,868,000 ( 0.14%)  ???:lin_runtime::decode::validate_node'2
+  2,782,452 ( 0.13%)  ???:mi_malloc
+  2,444,143 ( 0.12%)  ???:mi_bin
+  2,432,364 ( 0.11%)  ???:lin_list_reversed
+  2,408,124 ( 0.11%)  ???:lin_string_release
+  2,382,168 ( 0.11%)  ???:______src_pattern_repository_timetable_leg_repository_hca2c0de3f6541899_getLegs
+  2,351,856 ( 0.11%)  ???:lin_array_release'2
+  2,348,720 ( 0.11%)  ???:lin_runtime::array::array_push_checked
+  2,302,416 ( 0.11%)  ???:lin_runtime::array::lin_flat_array_from_i64_keys
+  2,290,616 ( 0.11%)  ???:lin_runtime::tagged::retain_tagged_payload_cold
+  2,210,454 ( 0.10%)  ???:lin_runtime::map::dynamic_to_map
+  2,167,104 ( 0.10%)  ???:______src_pattern_repository_transfer_tree_repository_hff416ad8d8172629_endsBetween
+  2,132,376 ( 0.10%)  ???:lin_runtime::shape::conform_entry
+  2,081,090 ( 0.10%)  ???:lin_map_set_int
+  2,055,853 ( 0.10%)  ???:_mi_page_malloc_zero
+  2,013,508 ( 0.10%)  ???:lin_flat_array_alloc_i32
+  2,003,940 ( 0.09%)  ???:lin_map_alloc
+  1,976,944 ( 0.09%)  ???:lin_cell_retain
+  1,894,224 ( 0.09%)  ???:lin_map_release
+  1,778,160 ( 0.08%)  ???:lin_runtime::decode::validate_shared
+  1,721,334 ( 0.08%)  ???:mi_theap_umalloc
+  1,720,800 ( 0.08%)  ???:lin_runtime::decode::validate_shared'2
+  1,686,240 ( 0.08%)  ???:lin_runtime::tagged::release_tagged_payload_cold
+  1,621,668 ( 0.08%)  ???:lin_runtime::shape::conform_level
+  1,444,224 ( 0.07%)  ???:______src_pattern_transfer_pattern_factory_h1fac4b3a01d77f18_getPatternNodes
+  1,380,600 ( 0.07%)  ???:lin_runtime::array::release_tagged_elem'2
+  1,376,640 ( 0.07%)  ???:lin_runtime::decode::validate_node
+  1,359,732 ( 0.06%)  ???:lin_array_spread_into
+  1,351,194 ( 0.06%)  ???:__dropA_24S[24_1,112_2,88_1,48S[24_1,32_2],32_6,96_6,72_6,56_6],32_2,40_2
+  1,347,960 ( 0.06%)  ???:lin_runtime::decode::validate
+  1,347,960 ( 0.06%)  ???:lin_runtime::decode::validate'2
+  1,261,920 ( 0.06%)  ???:lin_runtime::decode::fits
+  1,228,852 ( 0.06%)  ???:__cls_typedu_2147483662_______src_pattern_repository_timetable_leg_repository_hca2c0de3f6541899___lin_fn_12
+  1,220,030 ( 0.06%)  ???:lin_runtime::map::ensure_capacity_slow
+  1,154,030 ( 0.05%)  ???:lin_sealed_ptr_array_push_owned
+  1,133,040 ( 0.05%)  ???:__dropA_40_2,32_2,24_2'2
+  1,128,708 ( 0.05%)  ???:core::slice::sort::unstable::quicksort::quicksort::<u64, <u64 as core::cmp::PartialOrd>::lt>
+  1,079,424 ( 0.05%)  ???:lin_flat_array_push_i32
+  1,047,392 ( 0.05%)  ???:lin_tagged_retain
+    969,293 ( 0.05%)  ???:_mi_page_free_collect
+    879,902 ( 0.04%)  ???:core::slice::sort::unstable::quicksort::quicksort::<u64, <u64 as core::cmp::PartialOrd>::lt>'2
+    852,856 ( 0.04%)  ???:lin_runtime::map::note_value_tag
+    842,184 ( 0.04%)  ???:__cls_typed_2147483663_______src_query_multiple_criteria_filter_he61db57b7504a5f6_leastChanges
+    831,720 ( 0.04%)  ???:lin_runtime::tagged::release_tagged_payload_cold'2
+    831,720 ( 0.04%)  ???:lin_runtime::tagged::string_map_shape
+    814,200 ( 0.04%)  ???:lin_runtime::map::map_for_each_slot::<lin_runtime::shape::stamp_values::{closure#0}>
+    645,756 ( 0.03%)  ???:mi_realloc
+    607,926 ( 0.03%)  ???:lin_sort_perm
+    572,772 ( 0.03%)  ???:lin_sealed_ptr_array_alloc_d
+    565,416 ( 0.03%)  ???:lin_map_or_null
+    532,992 ( 0.03%)  ???:lin_flat_array_concat_into_i32
+    523,248 ( 0.02%)  ???:lin_keys_flat
+    485,058 ( 0.02%)  ???:__rustc::__rust_no_alloc_shim_is_unstable_v2
+    430,504 ( 0.02%)  ???:mi_theap_realloc
+    424,944 ( 0.02%)  ???:lin_box_map
+    392,354 ( 0.02%)  ???:mi_page_extend_free.constprop.0
+    369,763 ( 0.02%)  ???:mi_page_queue_remove
+    359,181 ( 0.02%)  ???:mi_option_get
+    358,272 ( 0.02%)  ???:______src_query_depart_after_query_hf2f86801b383e8bd_toStopIndexes
+    331,022 ( 0.02%)  ???:mi_bbitmap_try_find_and_clear
+    297,738 ( 0.01%)  ???:mi_bitmap_setN
+    271,848 ( 0.01%)  ???:______src_pattern_transfer_pattern_factory_h1fac4b3a01d77f18___lin_fn_15
+    271,128 ( 0.01%)  ???:lin_runtime::map::release_map
+    254,871 ( 0.01%)  ./string/../sysdeps/x86_64/multiarch/memset-vec-unaligned-erms.S:__memset_avx2_unaligned_erms [/usr/lib/x86_64-linux-gnu/libc.so.6]
+    233,124 ( 0.01%)  ???:mi_arenas_page_alloc_fresh
+    230,154 ( 0.01%)  ???:__cls_typedu_3811_______src_journey_journey_factory_he4a564832822f144___lin_fn_7
+    229,440 ( 0.01%)  ???:<lin_runtime::deep::WALK::{K#0}::{closure#0} as core::ops::function::FnOnce<(core::option::Option<&mut core::option::Option<core::cell::UnsafeCell<lin_runtime::deep::Walk>>>,)>>::call_once
+    216,576 ( 0.01%)  ???:__cls_boxed_17
+    200,280 ( 0.01%)  ???:lin_map_set_int_checked
+    196,096 ( 0.01%)  ???:__cls_typedu_3811_______src_journey_journey_factory_he4a564832822f144___lin_fn_8
+    195,024 ( 0.01%)  ???:__dropA_40_2,32_2,24_2
+    192,672 ( 0.01%)  ???:lin_tagged_free_box_if_distinct
+    187,776 ( 0.01%)  ???:lin_map_get_into
+    178,748 ( 0.01%)  ???:_mi_arenas_collect
+    172,570 ( 0.01%)  ???:_mi_bin
+    148,032 ( 0.01%)  ???:lin_string_build_parts
+    142,704 ( 0.01%)  ./string/../sysdeps/x86_64/multiarch/memcmp-avx2-movbe.S:__memcmp_avx2_movbe [/usr/lib/x86_64-linux-gnu/libc.so.6]
+    137,760 ( 0.01%)  ???:mi_page_fresh_alloc
+    133,449 ( 0.01%)  ???:_mi_theap_page_reclaim
+    128,514 ( 0.01%)  ???:lin_sealed_free
+    127,884 ( 0.01%)  ???:mi_zalloc
+    127,800 ( 0.01%)  ???:__dropA_40_1,48_1,24_6
+    113,496 ( 0.01%)  ???:______src_pattern_transfer_pattern_factory_h1fac4b3a01d77f18_tryMap$Int32_SObj_stop_Int32_children_Arr_SObj_timetableLegs_Arr_SObj_origin_String_destination_String_stopTimes_Arr_SObj_stop_String_arrivalTime_Int32_departureTime_Int32_pickUp_Bool_dropOff_Bool_trip_SObj_tripId_String_stopTimes_Arr_SObj_stop_String_arrivalTime_Int32_departureTime_Int32_pickUp_Bool_dropOff_Bool_serviceId_String_service_SObj_key_String_patterns_Arr_SObj_startDate_Int32_endDate_Int32_days_Arr_Bool_dates_X_routeId_Union_shortName_Union_headsign_Union_shapeId_Union_transfers_Arr_SObj_origin_String_destination_String_duration_Int32_startTime_Int32_endTime_Int32_mode_Union_children_Arr_X_interchange_Int32_timetableLegIndex_Int32
+    112,045 ( 0.01%)  ???:_mi_option_get_fast
+    108,476 ( 0.01%)  ???:lin_runtime::sealed::same_slots_assuming
+    107,626 ( 0.01%)  ???:0x0000000000118148 [???]
+    105,798 ( 0.00%)  ???:mi_arenas_try_find_free
+    105,642 ( 0.00%)  ???:mi_arena_try_alloc_at
+    102,120 ( 0.00%)  ???:_mi_arenas_page_abandon
+     99,306 ( 0.00%)  ???:core::slice::sort::shared::pivot::median3_rec::<u64, <u64 as core::cmp::PartialOrd>::lt>'2
+     98,544 ( 0.00%)  ???:mi_abandoned_page_try_reclaim
+     96,638 ( 0.00%)  ???:core::slice::sort::unstable::ipnsort::<u64, <u64 as core::cmp::PartialOrd>::lt>
+     96,516 ( 0.00%)  ???:mi_page_map_set_range_prim
+     89,045 ( 0.00%)  ???:_mi_page_init
+     88,209 ( 0.00%)  /rustc/0ef1bc386059596dada8fb65b50425aab2ea637a/library/compiler-builtins/compiler-builtins/./lib/builtins/popcountdi2.c:__popcountdi2
+     87,984 ( 0.00%)  ???:lin_value_field_is_str
+     85,274 ( 0.00%)  ???:mi_bitmap_popcountN
+     84,144 ( 0.00%)  ???:lin_string_join_arr
+     83,679 ( 0.00%)  ???:_mi_page_free

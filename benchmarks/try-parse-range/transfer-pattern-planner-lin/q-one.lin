@@ -1,0 +1,60 @@
+// Times the queries of journeys.lin from one pattern file, with and without the multiple criteria
+// filter. Run it on a release and on the change to it before releasing.
+//
+//   lin build query-times.lin -o query-times && ./query-times <gtfs.zip> <patterns.gz> [rounds]
+
+import { for, range } from "std/iter"
+import { length } from "std/array"
+import { print, printErr, args } from "std/io"
+import { parseInt32 } from "std/number"
+import { elapsed, startTimer } from "std/time"
+import { loadGtfs } from "../../src/gtfs/gtfs-loader"
+import { createStopTable } from "../../src/gtfs/stop-table"
+import { createPatternLoader, load } from "../../src/pattern/format/pattern-loader"
+import { toTransferPatternRepository } from "../../src/pattern/repository/transfer-tree-repository"
+import { DepartAfterQuery, createDepartAfterQuery, plan } from "../../src/query/depart-after-query"
+import { QUERIES, DATES, TIMES } from "./queries"
+
+val count = (query: DepartAfterQuery, rounds: Int32): Int32 =>
+  var found = 0
+
+  range(0, rounds).for(_ =>
+    DATES.for(date =>
+      TIMES.for(at =>
+        QUERIES.for(search =>
+          val journeys = query.plan(search[0], search[1], date, at)
+          if journeys is Error then
+            printErr(journeys["message"])
+          else
+            found = found + length(journeys)
+        )
+      )
+    )
+  )
+
+  return found
+
+val run = (feed: String, patternFile: String, rounds: Int32): Null | Error =>
+  val stops = createStopTable()
+  val gtfs = loadGtfs(feed, stops)
+  if gtfs is Error then
+    return gtfs
+
+  val loaded = createPatternLoader(stops).load(patternFile)
+  if loaded is Error then
+    return loaded
+
+  val patterns = loaded.toTransferPatternRepository()
+  val unfiltered = createDepartAfterQuery(gtfs, patterns, [])
+  val filtered = createDepartAfterQuery(gtfs, patterns)
+
+  val which = args()[3]
+  val started = startTimer()
+  val found = count(if which == "filtered" then filtered else unfiltered, rounds)
+  print("${which} queries: ${elapsed(started)}ms, ${found} journeys")
+
+val arguments = args()
+val rounds = if length(arguments) > 2 then parseInt32(arguments[2]) else 1
+val result = run(arguments[0], arguments[1], if rounds is Int32 then rounds else 1)
+if result is Error then
+  printErr(result["message"])

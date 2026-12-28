@@ -1,0 +1,65 @@
+// Times the queries with the multiple criteria filter, the range queries included. Run it on a
+// release and on the change to it before releasing.
+//
+//   lin build query-times.lin -o query-times && ./query-times <gtfs.zip> <yyyy-mm-dd> [rounds]
+
+import { loadGTFS } from "../../lin_modules/gtfs-lin/src/gtfs-loader"
+import { createNetwork, Network } from "../../src/network/network"
+import { getResults } from "../../src/results/journey-factory"
+import { createMultipleCriteriaFilter } from "../../src/results/filter/multiple-criteria-filter"
+import { createGroupStationDepartAfterQuery, plan } from "../../src/query/group-station-depart-after-query"
+import { createRangeQuery, plan } from "../../src/query/range-query"
+import { groupQueries, rangeQueries, times } from "./queries"
+import { length } from "std/array"
+import { Date, date } from "std/datetime"
+import { args, print, printErr } from "std/io"
+import { for, map, range, reduce } from "std/iter"
+import { parseInt32, parseInt64 } from "std/number"
+import { split } from "std/string"
+import { elapsed, startTimer } from "std/time"
+
+val run = (network: Network, day: Date, rounds: Int32): Null =>
+  val filters = [createMultipleCriteriaFilter()]
+  val group = createGroupStationDepartAfterQuery(network, getResults, 3, filters)
+  val ranged = createRangeQuery(network, getResults, 3, filters)
+  var found = 0
+  val started = startTimer()
+
+  range(0, rounds).for(_ =>
+    times.for(time =>
+      groupQueries.for(query =>
+        val journeys = group.plan(query["origins"], query["destinations"], day, time)
+        if journeys is Error then
+          printErr(journeys["message"])
+        else
+          found = found + length(journeys)
+      )
+    )
+    rangeQueries.for(search =>
+      val journeys = ranged.plan(search["origin"], search["destination"], day, search["from"], search["until"])
+      if journeys is Error then
+        printErr(journeys["message"])
+      else
+        found = found + length(journeys)
+    )
+  )
+
+  print("queries: ${elapsed(started)}ms, ${found} journeys")
+  print("${length(network["trips"])}")
+
+val arguments = args()
+val parts = arguments[1].split("-").map(part => parseInt64(part))
+val day = date(parts[0], parts[1], parts[2])
+val rounds = if length(arguments) > 2 then parseInt32(arguments[2]) else 1
+val feed = loadGTFS(arguments[0])
+
+if feed is Error then
+  printErr(feed["message"])
+else
+  val network = createNetwork(feed)
+  if network is Error then
+    printErr(network["message"])
+  else if day is Error then
+    printErr(day["message"])
+  else
+    run(network, day, if rounds is Int32 then rounds else 1)

@@ -1,0 +1,225 @@
+== gen-raptor-node load 28.17
+load: 2944ms
+plan: 7390ms
+merge: 791ms, 500233 patterns
+wall gen-raptor-node 11.34 peak 1830944
+== gen-raptor-lin load 30.40
+load: 1494ms
+plan: 5980ms
+merge: 345ms, 500233 patterns
+wall gen-raptor-lin 7.89 peak 339116
+== gen-csa-node load 31.65
+load: 3051ms
+plan: 3343ms
+merge: 758ms, 514794 patterns
+wall gen-csa-node 7.26 peak 1149604
+== gen-csa-lin load 31.76
+load: 1238ms
+plan: 3475ms
+merge: 343ms, 514794 patterns
+wall gen-csa-lin 5.09 peak 484552
+== tp-node load 31.14
+feed: 3173ms
+patterns: 137ms
+filtered queries: 187ms, 4188 journeys
+unfiltered queries: 152ms, 96174 journeys
+wall tp-node 3.76 peak 942812
+== tp-lin load 30.49
+filtered queries: 147ms, 4188 journeys
+unfiltered queries: 333ms, 96174 journeys
+wall tp-lin 2.16 peak 584080
+== raptor-node load 29.41
+load: 2592ms
+network: 917ms
+queries: 4464ms, 298 journeys
+wall raptor-node 8.06 peak 615776
+== raptor-lin load 27.29
+queries: 3003ms, 298 journeys
+wall raptor-lin 4.65 peak 365288
+== csa-node load 26.87
+load: 2853ms
+queries: 221ms, 86 journeys
+wall csa-node 3.17 peak 715640
+== csa-lin load 26.32
+queries: 147ms, 86 journeys
+wall csa-lin 1.31 peak 483476
+== gen-raptor-node load 26.32
+load: 2777ms
+plan: 5969ms
+merge: 839ms, 500233 patterns
+wall gen-raptor-node 9.74 peak 1947600
+== gen-raptor-lin load 26.04
+load: 1200ms
+plan: 4186ms
+merge: 346ms, 500233 patterns
+wall gen-raptor-lin 5.80 peak 346020
+== gen-csa-node load 26.76
+load: 2966ms
+plan: 3308ms
+merge: 665ms, 514794 patterns
+wall gen-csa-node 7.04 peak 1086412
+== gen-csa-lin load 26.72
+load: 1335ms
+plan: 2871ms
+merge: 339ms, 514794 patterns
+wall gen-csa-lin 4.58 peak 488332
+== tp-node load 26.26
+feed: 3268ms
+patterns: 143ms
+filtered queries: 178ms, 4188 journeys
+unfiltered queries: 159ms, 96174 journeys
+wall tp-node 3.94 peak 877436
+== tp-lin load 26.26
+filtered queries: 136ms, 4188 journeys
+unfiltered queries: 303ms, 96174 journeys
+wall tp-lin 2.12 peak 583220
+== raptor-node load 25.92
+load: 2521ms
+network: 912ms
+queries: 4043ms, 298 journeys
+wall raptor-node 7.58 peak 628932
+== raptor-lin load 26.56
+queries: 3469ms, 298 journeys
+wall raptor-lin 5.14 peak 365584
+== csa-node load 26.44
+load: 2899ms
+queries: 228ms, 86 journeys
+wall csa-node 3.22 peak 743084
+== csa-lin load 26.16
+queries: 162ms, 86 journeys
+wall csa-lin 1.35 peak 484628
+== gen-raptor-node load 26.16
+load: 2919ms
+plan: 8415ms
+merge: 868ms, 500233 patterns
+wall gen-raptor-node 12.27 peak 1843116
+== gen-raptor-lin load 30.65
+load: 1201ms
+plan: 4275ms
+merge: 408ms, 500233 patterns
+wall gen-raptor-lin 5.95 peak 345928
+== gen-csa-node load 30.20
+load: 2983ms
+plan: 3281ms
+merge: 760ms, 514794 patterns
+wall gen-csa-node 7.15 peak 1147648
+== gen-csa-lin load 30.18
+load: 1291ms
+plan: 2843ms
+merge: 351ms, 514794 patterns
+wall gen-csa-lin 4.52 peak 486776
+== tp-node load 30.73
+feed: 3189ms
+patterns: 124ms
+filtered queries: 203ms, 4188 journeys
+unfiltered queries: 152ms, 96174 journeys
+wall tp-node 3.80 peak 942396
+== tp-lin load 30.43
+filtered queries: 144ms, 4188 journeys
+unfiltered queries: 299ms, 96174 journeys
+wall tp-lin 2.07 peak 573712
+== raptor-node load 30.43
+load: 2484ms
+network: 905ms
+queries: 4241ms, 298 journeys
+wall raptor-node 7.73 peak 615540
+== raptor-lin load 30.22
+queries: 3237ms, 298 journeys
+wall raptor-lin 4.84 peak 364288
+== csa-node load 30.29
+load: 2913ms
+queries: 216ms, 86 journeys
+wall csa-node 3.23 peak 716648
+== csa-lin load 30.34
+queries: 162ms, 86 journeys
+wall csa-lin 1.37 peak 482912
+== gen-raptor-node load 30.34
+load: 2801ms
+plan: 6290ms
+merge: 790ms, 500233 patterns
+wall gen-raptor-node 10.11 peak 1878824
+== gen-raptor-lin load 29.88
+load: 1285ms
+plan: 4436ms
+merge: 423ms, 500233 patterns
+wall gen-raptor-lin 6.22 peak 346488
+== gen-csa-node load 29.89
+load: 2986ms
+plan: 3392ms
+merge: 772ms, 514794 patterns
+wall gen-csa-node 7.28 peak 1173860
+== gen-csa-lin load 29.88
+load: 1944ms
+plan: 2913ms
+merge: 364ms, 514794 patterns
+wall gen-csa-lin 5.27 peak 489264
+== tp-node load 29.65
+feed: 3790ms
+patterns: 159ms
+filtered queries: 307ms, 4188 journeys
+unfiltered queries: 252ms, 96174 journeys
+wall tp-node 4.72 peak 921148
+== tp-lin load 30.08
+filtered queries: 152ms, 4188 journeys
+unfiltered queries: 304ms, 96174 journeys
+wall tp-lin 2.18 peak 583568
+== raptor-node load 30.08
+load: 2627ms
+network: 941ms
+queries: 4449ms, 298 journeys
+wall raptor-node 8.13 peak 620112
+== raptor-lin load 28.76
+queries: 3096ms, 298 journeys
+wall raptor-lin 4.75 peak 365436
+== csa-node load 27.66
+load: 2988ms
+queries: 226ms, 86 journeys
+wall csa-node 3.32 peak 713272
+== csa-lin load 27.66
+queries: 162ms, 86 journeys
+wall csa-lin 1.36 peak 484536
+== gen-raptor-node load 26.89
+load: 2934ms
+plan: 6780ms
+merge: 842ms, 500233 patterns
+wall gen-raptor-node 10.79 peak 1947996
+== gen-raptor-lin load 26.27
+load: 1206ms
+plan: 5402ms
+merge: 419ms, 500233 patterns
+wall gen-raptor-lin 7.10 peak 345452
+== gen-csa-node load 27.37
+load: 5660ms
+plan: 3311ms
+merge: 833ms, 514794 patterns
+wall gen-csa-node 9.94 peak 1098840
+== gen-csa-lin load 26.51
+load: 1325ms
+plan: 3082ms
+merge: 409ms, 514794 patterns
+wall gen-csa-lin 4.85 peak 488272
+== tp-node load 26.47
+feed: 3442ms
+patterns: 115ms
+filtered queries: 171ms, 4188 journeys
+unfiltered queries: 135ms, 96174 journeys
+wall tp-node 4.02 peak 907008
+== tp-lin load 25.39
+filtered queries: 138ms, 4188 journeys
+unfiltered queries: 305ms, 96174 journeys
+wall tp-lin 2.14 peak 584396
+== raptor-node load 25.39
+load: 2686ms
+network: 883ms
+queries: 4379ms, 298 journeys
+wall raptor-node 8.06 peak 606760
+== raptor-lin load 26.29
+queries: 2905ms, 298 journeys
+wall raptor-lin 4.58 peak 364652
+== csa-node load 26.35
+load: 3031ms
+queries: 275ms, 86 journeys
+wall csa-node 3.40 peak 745816
+== csa-lin load 24.96
+queries: 142ms, 86 journeys
+wall csa-lin 1.30 peak 483540
