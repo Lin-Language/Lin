@@ -2723,7 +2723,21 @@ impl<'ctx> Codegen<'ctx> {
                 }
             }
         }
+        let model = std::env::var_os("LIN_MODEL_SHARED").is_some();
+        let own = Self::sumnode_variant_size(&payload_fields).max(Self::SUMNODE_HEADER);
+        let total = if model { own + 8 } else { total };
         let node = self.alloc_obj_inline_header(total.max(Self::SUMNODE_HEADER), desc, None, &plain_slots, "sumnode", None);
+        if model {
+            let lit = self.compile_string_lit(disc);
+            let p = unsafe { self.builder.gep(i8_ty, node, &[i64_ty.const_int(own, false)], "model_disc_p") };
+            self.builder.store(p, lit);
+        }
+        if std::env::var("LIN_MODEL_SHARED").as_deref() == Ok("header") {
+            // id (tag + 1) in bits 16..29 of the size word; only for programs that never read a node's size.
+            let word = total.max(Self::SUMNODE_HEADER) | ((tag as u64 + 1) << 16);
+            let p = unsafe { self.builder.gep(i8_ty, node, &[i64_ty.const_int(4, false)], "model_word_p") };
+            self.builder.store(p, i32_ty.const_int(word, false));
+        }
         // Inline tag @ 16.
         let tag_p = unsafe { self.builder.gep(i8_ty, node, &[i64_ty.const_int(Self::SUMNODE_TAG_OFFSET, false)], "sumnode_tag_p") };
         self.builder.store(tag_p, i32_ty.const_int(tag as u64, false));
@@ -2874,7 +2888,28 @@ impl<'ctx> Codegen<'ctx> {
         let i8_ty = self.context.i8_type();
         let base = node.into_pointer_value();
         let p = unsafe { self.builder.gep(i8_ty, base, &[i64_ty.const_int(Self::SUMNODE_TAG_OFFSET, false)], "sumnode_tag_p") };
-        self.builder.load(i32_ty, p, "sumnode_tag").into_int_value()
+        if std::env::var("LIN_MODEL_SHARED").as_deref() == Ok("header") {
+            let wp = unsafe { self.builder.gep(i8_ty, base, &[i64_ty.const_int(4, false)], "model_word_p") };
+            let word = self.builder.load(i32_ty, wp, "model_word").into_int_value();
+            let hi = self.builder.build_right_shift(word, i32_ty.const_int(16, false), false, "model_hi").unwrap();
+            let id = self.builder.build_and(hi, i32_ty.const_int(0x1FFF, false), "model_idm").unwrap();
+            return self.builder.build_int_sub(id, i32_ty.const_int(1, false), "model_tag").unwrap();
+        }
+        let tag = self.builder.load(i32_ty, p, "sumnode_tag").into_int_value();
+        let Ok(mode) = std::env::var("LIN_MODEL_SHARED") else { return tag };
+        use inkwell::values::BasicValue;
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let desc_p = unsafe { self.builder.gep(i8_ty, base, &[i64_ty.const_int(8, false)], "model_desc_p") };
+        let desc = self.builder.load(ptr_ty, desc_p, "model_desc");
+        let id = self.builder.load(i64_ty, desc.into_pointer_value(), "model_id");
+        if mode == "volatile" {
+            desc.as_instruction_value().unwrap().set_volatile(true).unwrap();
+            id.as_instruction_value().unwrap().set_volatile(true).unwrap();
+        }
+        // The loaded word is never 1, but LLVM cannot know it, so the loads stay.
+        let one = self.builder.int_compare(inkwell::IntPredicate::EQ, id.into_int_value(), i64_ty.const_int(1, false), "model_one");
+        let z = self.builder.int_z_extend(one, i32_ty, "model_z");
+        self.builder.int_add(tag, z, "model_tag")
     }
 
     /// Read a RECURSIVE CHILD field of a `SumNode` by constant offset (unboxed-sumtype Stage 2),

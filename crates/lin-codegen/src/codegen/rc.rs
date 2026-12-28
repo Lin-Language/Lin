@@ -848,9 +848,14 @@ impl<'ctx> Codegen<'ctx> {
         }
 
         self.builder.position_at_end(free_bb);
+        if std::env::var_os("LIN_MODEL_SHARED").is_some() {
+            let lit = self.compile_string_lit("model");
+            self.builder.call(self.rt.string_release, &[lit.into()], "");
+        }
         let sz_p = unsafe { self.builder.gep(i8_ty, p, &[i64_ty.const_int(4, false)], "dropS_sz_p") };
         let sz = self.builder.load(i32_ty, sz_p, "dropS_sz").into_int_value();
         let sz64 = self.builder.int_z_extend(sz, i64_ty, "dropS_sz64");
+        let sz64 = self.builder.build_and(sz64, i64_ty.const_int(0xFFFF, false), "dropS_szm").unwrap();
         self.builder.call(self.rt.sumnode_free, &[p.into(), sz64.into()], "");
         self.builder.r#return(None);
 

@@ -248,7 +248,7 @@ unsafe fn set_field_by_rebuild(node: *mut u8, key: *const crate::string::LinStri
     if rebuilt.is_null() {
         sumnode_write_fault(key_bytes);
     }
-    let size = *((node as *const u32).add(1)) as usize;
+    let size = (*((node as *const u32).add(1)) & 0xFFFF) as usize;
     // Drop the old payload's references (children included), then take over the rebuilt node's bytes.
     release_heap_fields(node, |c| match c {
         DropChild::Sum(c) => lin_sumnode_release_self(c),
@@ -305,7 +305,7 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
     }
     // A node's variant never changes: a name narrowed to it goes on reading it. A sum with no
     // payload in any variant has nothing to read, so there the discriminant is an ordinary field.
-    let has_payload = *((node as *const u32).add(1)) as usize > SUMNODE_HEADER;
+    let has_payload = (*((node as *const u32).add(1)) & 0xFFFF) as usize > SUMNODE_HEADER;
     if let Some((dk, dv)) = discriminant_of(node) {
         if has_payload && string_bytes(dk) == key_bytes {
             let same = !val.is_null() && *val == crate::tagged::TAG_STR && {
@@ -463,7 +463,7 @@ pub(crate) unsafe fn drain_pending(pending: &mut DropStack) {
                 continue;
             }
         }
-        let size = *((p as *const u32).add(1)) as usize;
+        let size = (*((p as *const u32).add(1)) & 0xFFFF) as usize;
         if is_sum {
             release_heap_fields(p, |c| pending.push(c));
             dealloc(p, node_layout(size));
@@ -686,7 +686,7 @@ pub unsafe extern "C" fn lin_sumnode_release_depth(ptr: *mut u8, depth: u32) {
     if ptr.is_null() {
         return;
     }
-    let size = *((ptr as *const u32).add(1)) as usize;
+    let size = (*((ptr as *const u32).add(1)) & 0xFFFF) as usize;
     if depth <= MAX_DROP_DEPTH {
         release_rec(ptr, size, depth);
     } else {
@@ -706,7 +706,7 @@ pub unsafe extern "C" fn lin_sumnode_free(ptr: *mut u8, size: usize) {
 /// chain drops in bounded native stack.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sumnode_release_deep(ptr: *mut u8) {
-    let size = *((ptr as *const u32).add(1)) as usize;
+    let size = (*((ptr as *const u32).add(1)) & 0xFFFF) as usize;
     let mut pending = DropStack::new();
     release_heap_fields(ptr, |c| pending.push(c));
     lin_sumnode_free(ptr, size);
@@ -722,7 +722,7 @@ pub unsafe extern "C" fn lin_sumnode_release_self(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
-    let size = *((ptr as *const u32).add(1)) as usize;
+    let size = (*((ptr as *const u32).add(1)) & 0xFFFF) as usize;
     lin_sumnode_release(ptr, size);
 }
 

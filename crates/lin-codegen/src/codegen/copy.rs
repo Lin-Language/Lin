@@ -96,6 +96,18 @@ impl<'ctx> Codegen<'ctx> {
             let p = unsafe { self.builder.gep(i8_ty, dst, &[i64_ty.const_int(off, false)], "copy_dst_p") };
             self.builder.store(p, *v);
         }
+        if let Layout::SumNode { .. } = layout {
+            if std::env::var("LIN_MODEL_SHARED").as_deref() == Ok("header") {
+                let i32_ty = self.context.i32_type();
+                let (total, _) = Self::copy_extent(layout);
+                let tag = self.builder.build_int_truncate(values[0].into_int_value(), i32_ty, "model_tag").unwrap();
+                let id = self.builder.int_add(tag, i32_ty.const_int(1, false), "model_id");
+                let hi = self.builder.build_left_shift(id, i32_ty.const_int(16, false), "model_hi").unwrap();
+                let word = self.builder.build_or(hi, i32_ty.const_int(total, false), "model_word").unwrap();
+                let p = unsafe { self.builder.gep(i8_ty, dst, &[i64_ty.const_int(4, false)], "model_word_p") };
+                self.builder.store(p, word);
+            }
+        }
     }
 
     /// Build the variant `disc` of an all-scalar sum into fresh by-value storage.
@@ -122,6 +134,11 @@ impl<'ctx> Codegen<'ctx> {
         }
         let tag_p = unsafe { self.builder.gep(i8_ty, node, &[i64_ty.const_int(Self::SUMNODE_TAG_OFFSET, false)], "copy_tag_p") };
         self.builder.store(tag_p, self.context.i32_type().const_int(tag as u64, false));
+        if std::env::var("LIN_MODEL_SHARED").as_deref() == Ok("header") {
+            let word = total | ((tag as u64 + 1) << 16);
+            let p = unsafe { self.builder.gep(i8_ty, node, &[i64_ty.const_int(4, false)], "model_word_p") };
+            self.builder.store(p, self.context.i32_type().const_int(word, false));
+        }
         for (name, val, val_ty) in field_vals {
             if name == &disc_key {
                 continue;
