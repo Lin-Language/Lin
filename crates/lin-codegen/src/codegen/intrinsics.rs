@@ -550,6 +550,15 @@ impl<'ctx> Codegen<'ctx> {
                         // (a `TaggedVal*`) is projected to a node first.
                         let elem_is_boxed_sum = elem_is_kp_sum
                             && elem_repr.map_or(false, |r| r.sumnode_sum_ty().is_none());
+                        if elem_is_kp_sum && !elem_is_boxed_sum && !Self::is_union_type(&arr_ty)
+                            && std::env::var("LIN_PROTO_SUMPUSH").is_ok()
+                        {
+                            let f = self.get_or_declare_fn("lin_array_push_sumnode",
+                                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into(), self.context.i8_type().into()], false));
+                            let owned = self.context.i8_type().const_int(elem_node_consumed as u64, false);
+                            self.builder.call(f, &[arr_raw.into(), elem.into(), owned.into()], "");
+                            return ptr_ty.const_null().into();
+                        }
                         let mut projected_node = None;
                         let elem_tagged = if elem_is_boxed_sum {
                             let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();

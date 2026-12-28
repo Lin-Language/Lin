@@ -1086,6 +1086,36 @@ pub unsafe extern "C-unwind" fn lin_array_push_tagged(arr: *mut LinArray, tagged
     (*arr).len = len + 1;
 }
 
+/// PROTOTYPE (sum-array analysis): push a `*SumNode` into a tagged array without a box.
+/// `owned != 0` moves the caller's reference into the slot; otherwise the slot retains its own.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_array_push_sumnode(arr: *mut LinArray, node: *mut u8, owned: u8) {
+    if arr.is_null() || (*arr).elem_tag != 0xFF || cfg!(feature = "shared-rc") {
+        let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_SUMNODE, _pad: [0; 7], payload: node as u64 };
+        lin_push_dyn(arr, &tv);
+        if owned != 0 {
+            crate::sumnode::lin_sumnode_release_self(node);
+        }
+        return;
+    }
+    let len = (*arr).len;
+    let cap = (*arr).cap;
+    if len == cap {
+        let new_cap = cap * 2;
+        let old_layout = array_elem_layout(cap);
+        let new_layout = array_elem_layout(new_cap);
+        (*arr).data = realloc((*arr).data as *mut u8, old_layout, new_layout.size()) as *mut LinArrayElem;
+        (*arr).cap = new_cap;
+    }
+    let slot = (*arr).data.add(len as usize);
+    (*slot).tag = crate::tagged::TAG_SUMNODE;
+    (*slot).payload = node as u64;
+    (*arr).len = len + 1;
+    if owned == 0 && !node.is_null() {
+        crate::string::rc_inc!(node as *mut u32);
+    }
+}
+
 /// Dynamic push: push a TaggedVal* element into an array of any format (flat or tagged).
 /// Handles flat arrays (elem_tag != 0xFF) by converting the TaggedVal to the flat element type.
 /// For tagged arrays (elem_tag == 0xFF), copies the TaggedVal inline and retains inner refcount.
