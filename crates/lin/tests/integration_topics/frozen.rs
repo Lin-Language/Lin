@@ -568,3 +568,42 @@ main()
 "#;
     assert_eq!(run(&format!("{WRITE_PRELUDE}{source}")), ["shared"; 17]);
 }
+
+/// A `take`, `drop` or `slice` of a packed frozen list is a list of copies: a write to one of its
+/// records happens there, whether or not the list itself was made without copying.
+#[test]
+fn test_a_write_to_a_record_taken_from_a_frozen_list_is_not_lost() {
+    let mut source = String::from(
+        r#"import { print } from "std/io"
+import { frozen } from "std/async"
+import { range, map, take, drop, for } from "std/iter"
+import { slice } from "std/array"
+type P = { "x": Int32, "s": String }
+"#,
+    );
+    let ranges = ["xs.slice(0, 2)", "xs.take(2)", "xs.drop(0)"];
+    let writes = [
+        "r[0][\"s\"] = \"w\"\n  r[0][\"x\"] = 7",
+        "val e = r[0]\n  e[\"s\"] = \"w\"\n  e[\"x\"] = 7",
+        "r.for(e =>\n    if e[\"x\"] == 0 then\n      e[\"s\"] = \"w\"\n      e[\"x\"] = 7\n  )",
+    ];
+    let mut calls = String::new();
+    let mut n = 0;
+    for range in ranges {
+        for write in writes {
+            source.push_str(&format!(
+                r#"val f{n} = (xs: P[]): Null =>
+  val r = {range}
+  {write}
+  print("${{r[0]["s"]}} ${{r[0]["x"]}} ${{xs[0]["s"]}} ${{xs[0]["x"]}}")
+"#
+            ));
+            calls.push_str(&format!("  f{n}(frozen(range(0, 3).map((i): P => {{ \"x\": i, \"s\": \"n\" }})))\n"));
+            n += 1;
+        }
+    }
+    source.push_str(&format!("val main = (): Null =>\n{calls}main()\n"));
+    let want = vec!["w 7 n 0".to_string(); n];
+    assert_eq!(run(&source), want);
+    assert_eq!(run_no_opt(&source), want);
+}

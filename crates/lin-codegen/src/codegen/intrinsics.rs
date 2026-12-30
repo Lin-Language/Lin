@@ -746,7 +746,11 @@ impl<'ctx> Codegen<'ctx> {
                     call.push(self.builder.int_s_extend(bound.into_int_value(), i64_ty, "view_bound").into());
                 }
                 let params = [ptr_ty.into(), ptr_ty.into(), i8_ty.into(), i64_ty.into(), i64_ty.into()];
-                let f = self.get_or_declare_fn("lin_list_view", ptr_ty.fn_type(&params, false));
+                let name = match ret_ty {
+                    Type::Array(elem) if self.may_write_frozen_element(elem) => "lin_list_view_written",
+                    _ => "lin_list_view",
+                };
+                let f = self.get_or_declare_fn(name, ptr_ty.fn_type(&params, false));
                 self.builder.call(f, &call, "list_view").try_as_basic_value().unwrap_basic()
             }
             Intrinsic::ListCopy | Intrinsic::ListReversed => {

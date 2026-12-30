@@ -2875,6 +2875,18 @@ pub unsafe extern "C-unwind" fn lin_list_view(out: *mut ListView, arr: *mut LinA
     view
 }
 
+/// [`lin_list_view`] where an element may be written. An element read out of a packed list is a copy of
+/// its own, so a write through a view of one would be lost: the list is copied instead, as it would be
+/// were it kept.
+#[no_mangle]
+pub unsafe extern "C-unwind" fn lin_list_view_written(out: *mut ListView, arr: *mut LinArray, kind: u8, n: i64, m: i64) -> *mut LinArray {
+    if arr.is_null() || (*arr).elem_tag != SEALED_ARRAY_TAG {
+        return lin_list_view(out, arr, kind, n, m);
+    }
+    let (start, end) = range_bounds(kind, (*arr).len as i64, n, m);
+    lin_list_copy(arr, start, end, 0xFF)
+}
+
 /// The bounds `take(arr, n)` (kind 1), `drop(arr, n)` (2), `slice(arr, n, m)` (3) or `arr` itself (0)
 /// selects, before clamping to the list.
 fn range_bounds(kind: u8, len: i64, n: i64, m: i64) -> (i64, i64) {

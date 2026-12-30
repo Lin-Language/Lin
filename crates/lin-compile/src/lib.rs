@@ -695,6 +695,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
             Ok("1") => cg.verify_immut = immutable.as_ref().map(|f| std::sync::Arc::new(f.immutable.clone())),
             _ => {}
         }
+        cg.immutable_layouts = immutable.as_ref().map(|f| std::sync::Arc::new(f.immutable.clone()));
         // Hold immutable all-scalar records and sums by value (`lin_ir::copy`). It runs on every module before
         // the whole-program facts below are computed and before ownership insertion.
         ir_module.immutable = immutable.clone();
