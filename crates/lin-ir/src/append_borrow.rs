@@ -34,6 +34,7 @@ const KEEPING_CALLS: &[&str] = &[
     "lin_array_unique",
     "lin_immortalize",
     "lin_iterable_length",
+    "lin_list_append_range",
     "lin_list_copy",
     "lin_list_insert_index",
     "lin_list_move_last",

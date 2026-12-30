@@ -722,6 +722,8 @@ impl<'a> Flow<'a> {
     /// A call of a runtime routine by name.
     fn runtime(&mut self, name: &str, args: &[Node], dst: Node) {
         match name {
+            // Does what the pushes of the loop it stands for do, and the loop is still there.
+            "lin_list_append_range" => {}
             "lin_array_fix_length" | "lin_type_fault" | "lin_iterable_length" | "lin_map_raw_len" => {
                 for &a in args {
                     self.edge(a, dst);
