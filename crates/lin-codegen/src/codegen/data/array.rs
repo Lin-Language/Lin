@@ -1274,10 +1274,7 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let llvm_elem_ty = self.llvm_type(elem_ty);
         let arr_ptr = arr_ptr.into_pointer_value();
-        // A frozen `Boolean[]` is not looked for: the check would cost every store into one.
-        if self.copied_records.may_copy_flat_lists()
-            || (self.copied_records.may_freeze_number_lists() && *elem_ty != Type::Bool)
-        {
+        if self.copied_records.may_copy_flat_lists() || self.copied_records.may_freeze_number_lists() {
             self.emit_read_only_list_check(arr_ptr);
         }
         self.flat_store(arr_ptr.into(), idx_i64, value, elem_ty, proven_inbounds);
@@ -1647,7 +1644,16 @@ impl<'ctx> Codegen<'ctx> {
         let tag_p = field(self, ELEM_TAG);
         let tag = self.builder.load(i8_ty, tag_p, "bset_etag");
         self.tbaa_tag_hdr(tag);
-        let bytes = self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(u64::from(TAG_BOOL), false), "bset_bytes");
+        // Where a `Boolean[]` may be frozen, one compare of the header word asks both that the list holds
+        // bytes and that no mark is set on it. A list of bytes with a mark is told apart below.
+        let frozen = self.copied_records.may_freeze_number_lists();
+        let bytes = if frozen {
+            let word = self.builder.load(i32_ty, tag_p, "bset_header");
+            self.tbaa_tag_hdr(word);
+            self.builder.int_compare(IntPredicate::EQ, word.into_int_value(), i32_ty.const_int(u64::from(TAG_BOOL), false), "bset_bytes")
+        } else {
+            self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(u64::from(TAG_BOOL), false), "bset_bytes")
+        };
         let byte_bb = self.context.append_basic_block(llvm_fn, "bset_byte");
         let other_bb = self.context.append_basic_block(llvm_fn, "bset_other");
         let form = self.builder.conditional_branch(bytes, byte_bb, other_bb);
@@ -1655,13 +1661,23 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(byte_bb);
         let byte = self.builder.int_z_extend(value.into_int_value(), i8_ty, "bset_flag");
-        if self.copied_records.may_copy_flat_lists() {
+        if self.copied_records.may_copy_flat_lists() && !frozen {
             self.emit_read_only_list_check(arr_ptr);
         }
         self.flat_store(arr, idx, byte.into(), &Type::UInt8, false);
         self.builder.unconditional_branch(done_bb);
 
         self.builder.position_at_end(other_bb);
+        if frozen {
+            let marked_bb = self.context.append_basic_block(llvm_fn, "bset_marked");
+            let tagged_bb = self.context.append_basic_block(llvm_fn, "bset_unmarked");
+            let held = self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(u64::from(TAG_BOOL), false), "bset_held");
+            self.builder.conditional_branch(held, marked_bb, tagged_bb);
+            self.builder.position_at_end(marked_bb);
+            self.emit_read_only_list_check(arr_ptr);
+            self.builder.unconditional_branch(byte_bb);
+            self.builder.position_at_end(tagged_bb);
+        }
         let rc = self.builder.load(i32_ty, arr_ptr, "bset_rc").into_int_value();
         let flag_p = field(self, READ_ONLY);
         let flag = self.builder.load(i8_ty, flag_p, "bset_ro").into_int_value();

@@ -155,7 +155,7 @@ export val withLock = <T, R>(s: Shared<T>, f: (T) => R): R =>
 // @param v  the value graph to freeze.
 // @returns `v`, now read-only and never freed, with its plain type. Threads share it without copying.
 //   Writing to it is a compile error where the compiler can see that it is frozen, and otherwise a
-//   runtime fault, except into a number or `Boolean` record field, a `Boolean[]` or an `Int`-keyed map.
+//   runtime fault.
 // @example val config = frozen({ "retries": 3, "timeout": 5000 })
 export val frozen = <T>(v: T): T =>
   lin_freeze(v)

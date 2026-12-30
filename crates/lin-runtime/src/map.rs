@@ -1808,6 +1808,27 @@ pub(crate) unsafe fn map_set_int_inline(map: *mut LinMap, key: i64, val: *const 
     map_store_int(map, key, val);
 }
 
+/// [`lin_map_set_int`] refusing a read-only map. The mark is asked for in one test with the shape, so
+/// that the ordinary store pays for neither.
+#[inline(always)]
+pub(crate) unsafe fn map_set_int_refusing(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    if !map.is_null() {
+        // The raw shape word: whatever it marks, `set_int_converting` looks again.
+        let shape = (*map).shape.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let marks = shape | ((*map).read_only & MAP_READ_ONLY) as usize;
+        if marks != 0 || (*map).key_kind == KEY_KIND_STRING {
+            return set_int_marked(map, key, val);
+        }
+    }
+    map_store_int(map, key, val);
+}
+
+#[inline(never)]
+unsafe fn set_int_marked(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    crate::view::check_writable(map);
+    set_int_converting(map, key, val);
+}
+
 #[inline(never)]
 unsafe fn set_int_converting(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if !map.is_null() && (*map).key_kind == KEY_KIND_STRING {

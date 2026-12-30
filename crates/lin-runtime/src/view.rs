@@ -1525,7 +1525,7 @@ pub unsafe extern "C" fn lin_array_inherit_mark(source: *const LinArray, out: *m
 // look for one, so codegen calls these instead only in a program that reads a value through
 // `lin_view_as`.
 
-unsafe fn check_writable(map: *const LinMap) {
+pub(crate) unsafe fn check_writable(map: *const LinMap) {
     if !map.is_null() && (*map).read_only & crate::map::MAP_READ_ONLY != 0 {
         fault_read_only_map(map);
     }
@@ -1539,8 +1539,7 @@ pub unsafe extern "C-unwind" fn lin_map_set_checked(map: *mut LinMap, key: *mut 
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_int_checked(map: *mut LinMap, key: i64, val: *const TaggedVal) {
-    check_writable(map);
-    crate::map::map_set_int_inline(map, key, val);
+    crate::map::map_set_int_refusing(map, key, val);
 }
 
 #[no_mangle]

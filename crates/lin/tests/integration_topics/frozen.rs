@@ -287,27 +287,6 @@ else
     assert_eq!(out, ["6", "2", "[0, 1, 2, 3]"]);
 }
 
-/// Writes whose check would cost more on every unfrozen value than the owner allows: into a number or
-/// `Boolean` field of a statically typed record, into a `Boolean[]` and into an `Int`-keyed map. They
-/// are compile errors where the value is certainly frozen, and are performed otherwise.
-#[test]
-fn test_the_writes_that_are_not_checked_at_run_time() {
-    let source = r#"val field = (v: P, go: Boolean): Null => if go then v["x"] = 2
-val flag = (v: Boolean[], go: Boolean): Null => if go then v[0] = false
-val entry = (v: { Int32: Int32 }, go: Boolean): Null => if go then v[2] = 2
-val main = (): Null =>
-  val p: P = frozen({ "x": 1, "s": "a" })
-  val b: Boolean[] = frozen([true])
-  val m: { Int32: Int32 } = frozen({ 1: 1 })
-  field(p, true)
-  flag(b, true)
-  entry(m, true)
-  print("${p["x"]} ${b} ${m[2]}")
-main()
-"#;
-    assert_eq!(run(&format!("{WRITE_PRELUDE}{source}")), ["2 [false] 2"]);
-}
-
 const WRITE_PRELUDE: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { range, map, for, filter, reduce } from "std/iter"
@@ -388,6 +367,9 @@ fn test_every_write_to_a_frozen_map_faults() {
         ("{ String: P }", r#"{ "k": { "x": 1, "s": "a" } }"#, "val e = v[\"k\"]\n    if e != null then e[\"s\"] = \"b\""),
         ("{ String: Int32[] }", r#"{ "k": [1] }"#, "val e = v[\"k\"]\n    if e != null then push(e, 2)"),
         ("{ String: Int32 }[]", r#"[{ "a": 1 }]"#, r#"v[0]["b"] = 2"#),
+        ("{ Int32: Int32 }", "{ 1: 1 }", "v[1] = 2"),
+        ("{ Int32: Int32 }", "{ 1: 1 }", "v[2] = 2"),
+        ("{ Int32: String }", r#"{ 1: "a" }"#, r#"v[1] = "${v[1]}y""#),
         ("AnyVal", r#"{ "a": 1 }"#, r#"v["b"] = 2"#),
     ]);
 }
@@ -400,6 +382,11 @@ fn test_every_write_to_a_frozen_record_faults() {
         ("{ \"in\": P, \"l\": Int32[] }", r#"{ "in": { "x": 1, "s": "a" }, "l": [1] }"#, r#"push(v["l"], 2)"#),
         ("A | B", r#"{ "kind": "a", "v": 1 }"#, "if v[\"kind\"] == \"a\" then v[\"v\"] = 2"),
         ("F", r#"{ "x": 1 }"#, "val w: AnyVal = v\n    w[\"x\"] = 2"),
+        ("P", r#"{ "x": 1, "s": "a" }"#, r#"v["x"] = 2"#),
+        ("{ \"b\": Boolean }", r#"{ "b": true }"#, r#"v["b"] = false"#),
+        ("P[]", r#"[{ "x": 1, "s": "a" }]"#, r#"v[0]["x"] = 2"#),
+        ("Boolean[]", "[true, false]", "v[0] = false"),
+        ("Boolean[][]", "[[true]]", "v[0][0] = false"),
     ]);
 }
 

@@ -669,7 +669,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         let mut copied = lin_ir::ir::CopiedRecords::of(&modules);
         call_copies.iter().for_each(|t| copied.add_call_copy(t));
         if copied.freezes_maps() {
-            cg.set_checked_string_map_writes();
+            cg.set_checked_map_writes();
         }
         cg.set_copied_records(copied);
         // A fault is only caught (and so only needs its frames' cleanup) where the program can reach a

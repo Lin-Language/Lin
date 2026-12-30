@@ -308,7 +308,7 @@ Deep-freeze a transferable graph into opt-in shared read-only state.
 - **`v`** — the value graph to freeze.
 - **Returns** `v`, now read-only and never freed, with its plain type. Threads share it without copying.
   Writing to it is a compile error where the compiler can see that it is frozen, and otherwise a
-  runtime fault, except into a number or `Boolean` record field, a `Boolean[]` or an `Int`-keyed map.
+  runtime fault.
 
 **Example:**
 

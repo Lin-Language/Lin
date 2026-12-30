@@ -66,22 +66,6 @@ enum MemClass {
 const MEMORY_KIND_ID: u32 = 95;
 
 impl<'ctx> RuntimeFns<'ctx> {
-    /// [`RuntimeFns::check_map_writes`] for the writers of `String` keys only, which a program that
-    /// freezes maps uses: the test is within the measure there, and not on an `Int`-keyed store.
-    pub(crate) fn check_string_map_writes(&mut self, module: &Module<'ctx>) {
-        if self.map_writes_checked {
-            return;
-        }
-        let checked = |f: FunctionValue<'ctx>| {
-            let name = format!("{}_checked", f.get_name().to_string_lossy());
-            module.get_function(&name).unwrap_or_else(|| module.add_function(&name, f.get_type(), None))
-        };
-        self.map_set = checked(self.map_set);
-        self.map_set_bytes = checked(self.map_set_bytes);
-        self.map_upsert_slot = checked(self.map_upsert_slot);
-        self.map_upsert_slot_bytes = checked(self.map_upsert_slot_bytes);
-    }
-
     /// Replace the map writers with the ones that look for a read-only copy (`lin_view_as`).
     pub(crate) fn check_map_writes(&mut self, module: &Module<'ctx>) {
         if std::mem::replace(&mut self.map_writes_checked, true) {
