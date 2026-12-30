@@ -699,6 +699,11 @@ fn classify_uses(instr: &Instruction, mark: &mut impl FnMut(Temp, UseKind)) {
             mark(*object, UseKind::Read);
             mark(*key, UseKind::Read);
         }
+        RangeInBounds { list, first, bound, add, sub, .. } => {
+            for &t in [list, first, bound].into_iter().chain(add).chain(sub) {
+                mark(t, UseKind::Read);
+            }
+        }
         PrefetchElem { array, index, lookups, .. } => {
             mark(*array, UseKind::Read);
             mark(*index, UseKind::Read);
@@ -1153,6 +1158,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         }
     }
 

@@ -379,8 +379,8 @@ pub fn constant_trip_range_loops(module: &LinModule) -> RangeLoops {
 }
 
 pub(crate) struct Loop {
-    header: BlockId,
-    latch: BlockId,
+    pub(crate) header: BlockId,
+    pub(crate) latch: BlockId,
     pub(crate) body: HashSet<BlockId>,
 }
 

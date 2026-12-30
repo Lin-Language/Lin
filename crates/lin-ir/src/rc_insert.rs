@@ -2118,7 +2118,7 @@ pub(crate) fn defs_of(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(
         Retain { .. } | Release { .. } | FreeBoxShell { .. } | FreeBoxShellIfDistinct { .. } | ReleaseIfDistinct { .. } | ReleaseRawIfDistinct { .. } => vec![],
         CloneBox { dst, src, .. } if is_retain_clone(func, *dst, *src) => one(*dst, Def::Alias),
         CloneBox { dst, .. } => one(*dst, Def::Unknown("clone box")),
-        IsType { .. } | SumTagEq { .. } | HasPattern { .. } | MatchesSchema { .. } | CopyOut { .. } | CopyInto { .. } => vec![],
+        IsType { .. } | SumTagEq { .. } | HasPattern { .. } | MatchesSchema { .. } | CopyOut { .. } | CopyInto { .. } | RangeInBounds { .. } => vec![],
         Box { dst, .. } => one(*dst, Def::Unknown("box")),
         // `Instruction::Unbox` is codegen's bare `unbox_ptr` whatever the table says for the crossing.
         Unbox { dst, .. } => one(*dst, Def::Unknown("unbox")),
@@ -2533,6 +2533,9 @@ fn uses_of_base(func: &LinFunction, instr: &Instruction, cx: &Cx) -> Vec<(Temp, 
         FieldSet { object, value, obj_ty, .. } => {
             v.push((*object, Use::Borrow));
             v.push((*value, if crate::lower::field_set_borrows_value(obj_ty) { Use::Borrow } else { Use::Consume }));
+        }
+        RangeInBounds { list, first, bound, add, sub, .. } => {
+            v.extend([list, first, bound].into_iter().chain(add).chain(sub).map(|&t| (t, Use::Borrow)));
         }
         PrefetchElem { array, index, lookups, .. } => {
             v.push((*array, Use::Borrow));

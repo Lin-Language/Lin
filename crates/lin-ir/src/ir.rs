@@ -691,6 +691,9 @@ pub enum Instruction {
     /// ahead too, and the lookups in `lookups` that later elements will make are started. Reads inside
     /// the list's bounds, writes nothing and cannot fault.
     PrefetchElem { array: Temp, index: Temp, arr_ty: Type, fields: Vec<String>, lookups: Vec<LookupHint> },
+    /// Whether every index `k + add - sub`, for `first <= k < bound`, is in `list`, and, with `write`,
+    /// whether the list takes element writes. Worked out without overflow.
+    RangeInBounds { dst: Temp, list: Temp, elem_ty: Type, first: Temp, bound: Temp, add: Vec<Temp>, sub: Vec<Temp>, write: bool },
     /// result = (BOXED `Object[]` array)[index][field] — a single field read of one element of a
     /// BOXED array whose element is a sealed/typed record stored as a heap `LinObject` (the boxed
     /// `Token[]` representation: a record with heap fields, NOT a packed sealed-scalar array).
@@ -1060,6 +1063,11 @@ pub struct LinFunction {
     pub rc_taken: std::collections::HashSet<Temp>,
     /// The temps which never hold a frozen value (`frozen_flow`): a write through one need not look.
     pub never_frozen: std::collections::HashSet<Temp>,
+    /// The `(list, index)` of each `IndexSet` behind a [`Instruction::RangeInBounds`] which found
+    /// that the list takes writes.
+    pub checked_writes: std::collections::HashSet<(Temp, Temp)>,
+    /// The latch blocks of the loops to run two vector iterations at a time.
+    pub interleaved_loops: std::collections::HashSet<BlockId>,
 }
 
 impl LinFunction {

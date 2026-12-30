@@ -94,6 +94,10 @@ pub fn run(
     if passes.getset_map_fuse {
         crate::getset_map_fuse::run(module);
     }
+    // After the passes which rewrite indexing, so that the copy is of the loop as it will run.
+    if passes.bounds_elide {
+        crate::range_copy::run(module);
+    }
     // Last, so that no rewrite has to know about the hints.
     crate::record_prefetch::run(module);
     check_spans(module, "after the pipeline");

@@ -148,6 +148,9 @@ fn uses_of(instr: &Instruction, t: Temp) -> usize {
         }
         Instruction::FieldGet { object, .. } => usize::from(*object == t),
         Instruction::FieldSet { object, value, .. } => usize::from(*object == t) + usize::from(*value == t),
+        Instruction::RangeInBounds { list, first, bound, add, sub, .. } => {
+            [list, first, bound].into_iter().chain(add).chain(sub).filter(|&&u| u == t).count()
+        }
         Instruction::PrefetchElem { array, index, lookups, .. } => {
             usize::from(*array == t)
                 + usize::from(*index == t)
@@ -345,6 +348,10 @@ fn all_uses(instr: &Instruction) -> Vec<Temp> {
         }
         Instruction::FieldGet { object, .. } => uses.push(*object),
         Instruction::FieldSet { object, value, .. } => { uses.push(*object); uses.push(*value); }
+        Instruction::RangeInBounds { list, first, bound, add, sub, .. } => {
+            uses.extend([*list, *first, *bound]);
+            uses.extend(add.iter().chain(sub).copied());
+        }
         Instruction::PrefetchElem { array, index, lookups, .. } => {
             uses.extend([*array, *index]);
             uses.extend(lookups.iter().filter_map(|l| l.map_temp()));
@@ -447,6 +454,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         }
     }
 

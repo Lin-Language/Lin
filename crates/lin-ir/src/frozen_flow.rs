@@ -496,6 +496,7 @@ impl<'a> Flow<'a> {
             Instruction::Const { .. }
             | Instruction::Unary { .. }
             | Instruction::PrefetchElem { .. }
+            | Instruction::RangeInBounds { .. }
             | Instruction::ArrayLenCheck { .. }
             | Instruction::FreeCell { .. }
             | Instruction::Retain { .. }
