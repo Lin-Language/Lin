@@ -607,3 +607,42 @@ type P = { "x": Int32, "s": String }
     assert_eq!(run(&source), want);
     assert_eq!(run_no_opt(&source), want);
 }
+
+/// What a frozen closure captured is frozen with it, in a copy of its own: the closure cannot write
+/// it, and the lists, maps and records it was made from can still be written.
+#[test]
+fn test_a_frozen_closure_cannot_write_what_it_captured() {
+    for (setup, write) in [
+        ("val xs = [1]", "push(xs, 2)"),
+        ("val xs = [\"a\"]", "xs[0] = \"b\""),
+        ("val xs = [1]", "xs[0] = 5"),
+        ("val xs = [[1]]", "push(xs[0], 2)"),
+        ("val xs: { String: Int32 } = {}", "xs[\"k\"] = 2"),
+        ("val xs: P = { \"x\": 1, \"s\": \"n\" }", "xs[\"s\"] = \"w\""),
+        ("val xs = [1]\n  val inner = (): Null => push(xs, 2)", "inner()"),
+    ] {
+        let source = format!(
+            r#"{WRITE_PRELUDE}
+val main = (): Null =>
+  {setup}
+  val g = frozen((): Null => {write})
+  val there = await(async(() => g()))
+  print("${{there}}")
+  g()
+main()
+"#
+        );
+        let stdout = run_failing_binary_stdout(&source);
+        assert!(stdout.contains(FROZEN_WRITE), "{write} on a thread: {stdout}");
+        let stderr = run_failing_binary(&source);
+        assert!(stderr.contains(FROZEN_WRITE), "{write}: {stderr}");
+    }
+    let source = r#"val main = (): Null =>
+  val xs = [1]
+  val g = frozen((): Int32 => xs[0])
+  push(xs, 2)
+  print("${xs} ${g()}")
+main()
+"#;
+    assert_eq!(run(&format!("{WRITE_PRELUDE}{source}")), ["[1, 2] 1"]);
+}
