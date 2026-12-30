@@ -44,6 +44,8 @@ fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Ty
         ret_may_alias: false,
         rc_taken: Default::default(),
         never_frozen: Default::default(),
+        checked_writes: Default::default(),
+        interleaved_loops: Default::default(),
     }
 }
 

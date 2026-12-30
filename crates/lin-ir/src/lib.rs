@@ -32,6 +32,7 @@ pub mod monomorphize;
 mod mono_verify;
 pub mod ownership_verify;
 pub mod pipeline;
+pub mod range_copy;
 pub mod rc_elide;
 pub mod rc_exact;
 pub mod rc_insert;

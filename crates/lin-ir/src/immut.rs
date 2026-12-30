@@ -2051,6 +2051,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         }
     }
 

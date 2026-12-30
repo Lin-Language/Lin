@@ -2297,6 +2297,12 @@ pub(crate) fn substitute_temp_in_instr(instr: &mut Instruction, old: Temp, new: 
             for (_, t) in spreads.iter_mut() { sub!(t); }
         }
         Instruction::Index { object, key, .. } => { sub!(object); sub!(key); }
+        Instruction::RangeInBounds { list, first, bound, add, sub: subtracted, .. } => {
+            sub!(list);
+            sub!(first);
+            sub!(bound);
+            for t in add.iter_mut().chain(subtracted.iter_mut()) { sub!(t); }
+        }
         Instruction::IndexSet { object, key, value, .. } => { sub!(object); sub!(key); sub!(value); }
         Instruction::FieldGet { object, .. } => { sub!(object); }
         Instruction::FieldSet { object, value, .. } => { sub!(object); sub!(value); }
@@ -2380,6 +2386,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         }
     }
 
@@ -2437,6 +2445,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         }
     }
 
@@ -2504,6 +2514,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         }
     }
 
@@ -2963,6 +2975,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -3047,6 +3061,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         }
     }
 
@@ -3130,6 +3146,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -3209,6 +3227,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         }
     }
 
@@ -3264,6 +3284,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         }
     }
 
@@ -3521,6 +3543,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         };
 
         // Verify that t0 IS live_out of block 1 (the liveness gate would block without
@@ -3608,6 +3632,8 @@ mod tests {
             ret_may_alias: false,
             rc_taken: Default::default(),
             never_frozen: Default::default(),
+            checked_writes: Default::default(),
+            interleaved_loops: Default::default(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &named_conv_map);

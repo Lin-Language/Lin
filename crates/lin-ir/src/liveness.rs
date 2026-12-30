@@ -307,6 +307,11 @@ pub fn instr_use_def(instr: &Instruction) -> (Vec<Temp>, Vec<Temp>) {
         Instruction::FieldSet { object, value, .. } => (vec![*object, *value], vec![]),
         Instruction::SealedElemBase { dst, array, index, .. } => (vec![*array, *index], vec![*dst]),
         Instruction::SealedArrayFieldGet { dst, array, index, base, .. } => ([*array, *index].into_iter().chain(*base).collect(), vec![*dst]),
+        Instruction::RangeInBounds { dst, list, first, bound, add, sub, .. } => {
+            let mut uses = vec![*list, *first, *bound];
+            uses.extend(add.iter().chain(sub.iter()).copied());
+            (uses, vec![*dst])
+        }
         Instruction::PrefetchElem { array, index, lookups, .. } => {
             ([*array, *index].into_iter().chain(lookups.iter().filter_map(|l| l.map_temp())).collect(), vec![])
         }

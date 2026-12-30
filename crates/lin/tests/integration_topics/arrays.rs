@@ -12493,7 +12493,11 @@ fn element_loops_over_number_lists_store_consecutively() {
     assert!(out.status.success(), "build failed:\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(!ir.contains("@llvm.masked.scatter") && !ir.contains("@llvm.masked.gather"), "indexed vector access:\n{ir}");
     for name in ["fill", "copy", "add"] {
-        let body = ir_function(&ir, &format!("__cls_wrapb_{name}"));
+        let mut body = ir_function(&ir, &format!("__cls_wrapb_{name}")).to_string();
+        // Its two copies of the loop may be too big to be inlined into the wrapper.
+        if body.contains(&format!("@{name}(")) {
+            body.push_str(&ir_function(&ir, name));
+        }
         assert!(body.lines().any(|l| l.trim_start().starts_with("store <")), "`{name}` is not vectorised:\n{body}");
     }
 }
@@ -17517,7 +17521,8 @@ fn test_fault_calls_do_not_count_against_inlining() {
     let _ = std::fs::remove_file(format!("{}.ll", bin.display()));
 }
 
-/// The optimised IR of `source`, and what running it prints.
+/// The optimised IR of `source` with its loops not copied (`lin_ir::range_copy`), so that IRCE alone
+/// is at work, and what running it prints.
 fn optimised_ir_and_run(source: &str) -> (String, std::process::Output) {
     let ws = workspace_root();
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -17525,6 +17530,7 @@ fn optimised_ir_and_run(source: &str) -> (String, std::process::Output) {
     let bin = ws.join(format!("target/lin_test_irce_{id}"));
     std::fs::write(&src, source).unwrap();
     let out = lin_cmd()
+        .env("LIN_NO_RANGE_COPY", "1")
         .env("LIN_EMIT_IR", "1")
         .env("LIN_BUILD_CACHE", "0")
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
