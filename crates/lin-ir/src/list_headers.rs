@@ -66,6 +66,7 @@ fn writes_none(instr: &Instruction, symbol_keeps: &dyn Fn(&str) -> bool) -> bool
         | Instruction::Release { .. }
         | Instruction::DebugDeclare { .. }
         | Instruction::Panic { .. }
+        | Instruction::RangeInBounds { .. }
         | Instruction::Call { callee: CallTarget::Direct(_), .. }
         | Instruction::CallIntrinsic { intrinsic: Intrinsic::Length, .. } => true,
         Instruction::Binary { operand_ty, .. } => is_scalar(operand_ty),

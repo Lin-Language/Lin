@@ -1286,7 +1286,7 @@ impl<'ctx> Codegen<'ctx> {
         // A loop's write carries the mark in its bounds check, which a proof of bounds then does not
         // remove; any other tests it by itself, which is shorter.
         let marked = std::mem::take(&mut self.counted_write);
-        if !marked && self.checks_flat_list_writes() {
+        if !marked && !std::mem::take(&mut self.checked_write) && self.checks_flat_list_writes() {
             self.emit_read_only_list_check(arr_ptr);
         }
         self.verify_never_frozen(arr_ptr, 8);
@@ -1489,6 +1489,80 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.store(flag_p, i8_ty.const_int(4, false));
         let cap_p = unsafe { self.builder.gep(i8_ty, arr, &[i64_ty.const_int(16, false)], "tup_cap_p") };
         self.builder.store(cap_p, i64_ty.const_int(len as u64, false));
+    }
+
+    /// A list header of length zero and no marks.
+    fn empty_list_header(&self) -> inkwell::values::PointerValue<'ctx> {
+        const NAME: &str = "__range_empty_list";
+        if let Some(header) = self.module.get_global(NAME) {
+            return header.as_pointer_value();
+        }
+        let ty = self.context.i64_type().array_type(4);
+        let header = self.module.add_global(ty, None, NAME);
+        header.set_initializer(&ty.const_zero());
+        header.set_linkage(inkwell::module::Linkage::Internal);
+        header.set_constant(true);
+        header.set_alignment(8);
+        header.as_pointer_value()
+    }
+
+    /// [`lin_ir::ir::Instruction::RangeInBounds`]: whether `first + add - sub ..< bound + add - sub`
+    /// is within the list, each operand with whether its type is unsigned. In 128 bits, which no sum
+    /// of so few values overflows.
+    pub(crate) fn emit_range_in_bounds(
+        &mut self,
+        arr: BasicValueEnum<'ctx>,
+        first: (inkwell::values::IntValue<'ctx>, bool),
+        bound: (inkwell::values::IntValue<'ctx>, bool),
+        add: &[(inkwell::values::IntValue<'ctx>, bool)],
+        sub: &[(inkwell::values::IntValue<'ctx>, bool)],
+        write: bool,
+    ) -> inkwell::values::IntValue<'ctx> {
+        let i64_ty = self.context.i64_type();
+        let i128_ty = self.context.i128_type();
+        // A module `val` not yet initialised is null: it is checked as a list of no elements, which
+        // leaves any access to the loop as written.
+        let arr = arr.into_pointer_value();
+        let null = self.builder.build_is_null(arr, "range_null").unwrap();
+        let empty = self.empty_list_header();
+        let arr = self.builder.build_select(null, empty, arr, "range_list").unwrap().into_pointer_value();
+        let wide = |cg: &mut Self, (v, unsigned): (inkwell::values::IntValue<'ctx>, bool)| {
+            if unsigned {
+                cg.builder.build_int_z_extend(v, i128_ty, "range_wide").unwrap()
+            } else {
+                cg.builder.int_s_extend(v, i128_ty, "range_wide")
+            }
+        };
+        let mut lo = wide(self, first);
+        let mut hi = wide(self, bound);
+        for (terms, negated) in [(add, false), (sub, true)] {
+            for &term in terms {
+                let term = wide(self, term);
+                (lo, hi) = if negated {
+                    (self.builder.build_int_sub(lo, term, "range_lo").unwrap(), self.builder.build_int_sub(hi, term, "range_hi").unwrap())
+                } else {
+                    (self.builder.build_int_add(lo, term, "range_lo").unwrap(), self.builder.build_int_add(hi, term, "range_hi").unwrap())
+                };
+            }
+        }
+        let len_ptr = unsafe { self.builder.gep(self.context.i8_type(), arr, &[i64_ty.const_int(8, false)], "range_len_p") };
+        let len = self.builder.load(i64_ty, len_ptr, "range_len");
+        self.tbaa_tag_hdr(len);
+        // An `Int32` index reaches no further than 2^31, whatever the length.
+        let len = len.into_int_value();
+        let cap = i64_ty.const_int(1 << 31, false);
+        let beyond = self.builder.int_compare(IntPredicate::UGT, len, cap, "range_long");
+        let len = self.builder.build_select(beyond, cap, len, "range_cap").unwrap().into_int_value();
+        let len = self.builder.build_int_z_extend(len, i128_ty, "range_len_wide").unwrap();
+        let from_zero = self.builder.int_compare(IntPredicate::SGE, lo, i128_ty.const_zero(), "range_from");
+        let to_end = self.builder.int_compare(IntPredicate::SLE, hi, len, "range_to");
+        let mut ok = self.builder.build_and(from_zero, to_end, "range_ok").unwrap();
+        if write && self.checks_flat_list_writes() {
+            let marks = self.list_marks(arr);
+            let none = self.builder.int_compare(IntPredicate::EQ, marks, marks.get_type().const_zero(), "range_writable");
+            ok = self.builder.build_and(ok, none, "range_ok").unwrap();
+        }
+        ok
     }
 
     /// `bound`, or nothing where the list carries a read-only mark. Written as arithmetic: LLVM folds

@@ -390,6 +390,9 @@ pub struct Codegen<'ctx> {
     counted_writes: Option<std::rc::Rc<std::collections::HashSet<(lir::Temp, lir::Temp)>>>,
     /// Set while the write being compiled is one of those.
     counted_write: bool,
+    /// Set while the write being compiled is to a list already found to take writes
+    /// (`lin_ir::range_copy`).
+    checked_write: bool,
     /// Set while the value being written to can never be frozen (`lin_ir::frozen_flow`).
     never_frozen: bool,
     /// `LIN_VERIFY_FROZEN=1`: trap where a write without a check finds a frozen value.
@@ -567,6 +570,7 @@ impl<'ctx> Codegen<'ctx> {
             copied_records: Default::default(),
             counted_writes: None,
             counted_write: false,
+            checked_write: false,
             never_frozen: false,
             verify_frozen: std::env::var_os("LIN_VERIFY_FROZEN").is_some(),
             keeping_headers: Default::default(),
@@ -4891,7 +4895,10 @@ impl<'ctx> Codegen<'ctx> {
                         Instruction::IndexSet { object, key, value, obj_ty, key_ty, val_ty, nonneg, proven_inbounds } => {
                             self.read_later_array_headers(func, &block.instructions, instr_idx, &temp_map);
                             self.never_frozen = func.never_frozen.contains(object);
-                            self.counted_write = self.checks_flat_list_writes() && self.counted_writes(func).contains(&(*object, *key));
+                            self.checked_write = func.checked_writes.contains(&(*object, *key));
+                            self.counted_write = !self.checked_write
+                                && self.checks_flat_list_writes()
+                                && self.counted_writes(func).contains(&(*object, *key));
                             if let (Some(&obj_v), Some(&val_v)) =
                                 (temp_map.get(object), temp_map.get(value))
                             {
@@ -4994,6 +5001,19 @@ impl<'ctx> Codegen<'ctx> {
                                 let result = self.compile_ir_sealed_array_field_get(arr_v, idx_v, field, arr_ty, result_ty, &arr_repr, base);
                                 temp_map.insert(*dst, result);
                             }
+                        }
+                        Instruction::RangeInBounds { dst, list, elem_ty: _, first, bound, add, sub, write } => {
+                            self.never_frozen = func.never_frozen.contains(list);
+                            let int = |t: &lir::Temp| {
+                                let unsigned = matches!(func.temp_types.get(t), Some(Type::UInt8 | Type::UInt16 | Type::UInt32 | Type::UInt64));
+                                (temp_map[t].into_int_value(), unsigned)
+                            };
+                            let (first, bound) = (int(first), int(bound));
+                            let add: Vec<_> = add.iter().map(int).collect();
+                            let sub: Vec<_> = sub.iter().map(int).collect();
+                            let ok = self.emit_range_in_bounds(temp_map[list], first, bound, &add, &sub, *write);
+                            temp_map.insert(*dst, ok.into());
+                            self.never_frozen = false;
                         }
                         Instruction::PrefetchElem { array, index, arr_ty, fields, lookups } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
@@ -5824,6 +5844,8 @@ impl<'ctx> Codegen<'ctx> {
                             && func.blocks.iter().any(|b| b.id == *target && b.label.as_deref() == Some(lin_ir::lower::ROW_LOOP_HEADER));
                         if self.range_loops.latches.get(&func.id).is_some_and(|latches| latches.contains(&block.id)) {
                             self.mark_loop_unroll_full(br);
+                        } else if func.interleaved_loops.contains(&block.id) {
+                            self.mark_loop_interleave(br, 2);
                         } else if short {
                             self.mark_loop_short(br);
                             self.short_loops_used = true;

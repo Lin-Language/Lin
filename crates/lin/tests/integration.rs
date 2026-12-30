@@ -367,6 +367,8 @@ mod sums;
 mod workers;
 #[path = "integration_topics/write_hold.rs"]
 mod write_hold;
+#[path = "integration_topics/range_copy.rs"]
+mod range_copy;
 #[path = "integration_topics/rc_leaks.rs"]
 mod rc_leaks;
 #[path = "integration_topics/closures.rs"]

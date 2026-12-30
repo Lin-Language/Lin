@@ -152,6 +152,8 @@ fn violations(
                     | Instruction::ReleaseRawIfDistinct { .. } => true,
                     Instruction::Index { object, key, .. } => *object == t && *key != t,
                     Instruction::IndexSet { object, key, value, .. } => *object == t && *key != t && *value != t,
+                    // Its other operands are integers, and it reads only the list's length and marks.
+                    Instruction::RangeInBounds { list, .. } => *list == t,
                     Instruction::CallIntrinsic { intrinsic: Intrinsic::Length | Intrinsic::ArrayLength, args, .. } => args.len() == 1,
                     Instruction::GlobalValSet { slot, .. } => k == Key::Slot(*slot),
                     Instruction::Call { callee: CallTarget::Direct(f), args, .. } => {
