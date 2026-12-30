@@ -13775,3 +13775,202 @@ range(0, {n}).for(i =>
     }
     assert_no_per_call_leak(prog, "converted_awaited_values");
 }
+
+// A field of a record no instruction writes is read without a reference of its own where the record is
+// a parameter or a module `val`. A parameter is held by the caller for the call, and a self tail call
+// takes a reference for what it hands a parameter the loop releases, so the field outlives a write to
+// everything else: the next round's record, a list or map which held the last other reference, a
+// replaced `var`, a fault on a thread.
+const FIELDS_ACROSS_TAIL_CALLS: &str = r##"import { print } from "std/io"
+import { push, length } from "std/array"
+
+type Inner = { "items": Int32[] }
+type P = { "items": Int32[], "inner": Inner, "next": P | Null }
+
+val mk = (k: Int32): P =>
+  val deeper: P = { "items": [k + 2], "inner": { "items": [k + 3] }, "next": null }
+  return { "items": [k, k], "inner": { "items": [k + 1, k + 1] }, "next": deeper }
+
+val bump = (log: Int32[]): Null => log.push(length(log))
+
+val carried = (p: P, saved: Int32[], k: Int32, total: Int32, log: Int32[]): Int32 =>
+  if k == 0 then
+    return total + saved[0]
+  val items = p["items"]
+  bump(log)
+  return carried(mk(k * 10), items, k - 1, total + saved[0], log)
+
+val carriedDeep = (p: P, saved: Int32[], k: Int32, total: Int32, log: Int32[]): Int32 =>
+  if k == 0 then
+    return total + saved[0]
+  val items = p["inner"]["items"]
+  bump(log)
+  return carriedDeep(mk(k * 10), items, k - 1, total + saved[0], log)
+
+val carriedRecord = (p: P, saved: Inner, k: Int32, total: Int32, log: Int32[]): Int32 =>
+  if k == 0 then
+    return total + saved["items"][0]
+  val inner = p["inner"]
+  bump(log)
+  return carriedRecord(mk(k * 10), inner, k - 1, total + saved["items"][0], log)
+
+val descend = (p: P, k: Int32, total: Int32, log: Int32[]): Int32 =>
+  if k == 0 then
+    return total
+  val items = p["items"]
+  val next = p["next"]
+  bump(log)
+  val sum = total + items[0]
+  if next is Null then
+    return descend(mk(k * 10), k - 1, sum, log)
+  return descend(next, k - 1, sum, log)
+
+val log: Int32[] = []
+print("${carried(mk(1), [7], 5, 0, log)}")
+print("${carriedDeep(mk(1), [7], 5, 0, log)}")
+print("${carriedRecord(mk(1), { "items": [7] }, 5, 0, log)}")
+print("${descend(mk(1), 6, 0, log)}")
+print("${length(log)}")
+
+val alternate = (p: P, saved: Int32[], k: Int32, total: Int32, trail: Int32[]): Int32 =>
+  if k == 0 then
+    return total + saved[0]
+  val items = p["items"]
+  bump(trail)
+  if k % 2 == 0 then
+    return alternate(mk(k * 10), saved, k - 1, total + saved[0], trail)
+  return alternate(p, items, k - 1, total + saved[0], trail)
+
+val swapped = (p: P, q: P, saved: Int32[], k: Int32, total: Int32, trail: Int32[]): Int32 =>
+  if k == 0 then
+    return total + saved[0]
+  val items = p["inner"]["items"]
+  bump(trail)
+  if k % 3 == 0 then
+    return swapped(mk(k * 10), p, items, k - 1, total + saved[0], trail)
+  return swapped(q, mk(k), items, k - 1, total + saved[0], trail)
+
+print("${alternate(mk(1), [7], 8, 0, log)}")
+print("${swapped(mk(1), mk(2), [7], 9, 0, log)}")
+"##;
+
+#[test]
+fn test_field_of_a_parameter_outlives_a_self_tail_call() {
+    assert_union_case(FIELDS_ACROSS_TAIL_CALLS, &["148", "153", "153", "168", "21", "394", "224"]);
+}
+
+const FIELDS_ACROSS_WRITES: &str = r##"import { print } from "std/io"
+import { push, length, pop } from "std/array"
+import { async, await, frozen } from "std/async"
+
+type P = { "items": Int32[], "name": String }
+
+val mk = (k: Int32): P => { "items": [k, k + 1], "name": "p${k}" }
+
+val bump = (log: Int32[]): Null => log.push(length(log))
+
+// The parameter's last use stores it, the callee it is stored for drops the last holder.
+val drop = (keep: P[]): Null =>
+  keep.pop()
+  return null
+
+val taken = (p: P, keep: P[], log: Int32[]): Int32 =>
+  val items = p["items"]
+  keep.push(p)
+  drop(keep)
+  bump(log)
+  return items[0] + items[1]
+
+val returned = (p: P, keep: P[], log: Int32[]): P =>
+  val items = p["items"]
+  bump(log)
+  keep.push({ "items": items, "name": "copy" })
+  return p
+
+val popped = (p: P, list: P[], log: Int32[]): Int32 =>
+  val items = p["items"]
+  list.pop()
+  bump(log)
+  return items[0] + items[1]
+
+val removed = (p: P, map: { String: P }, log: Int32[]): Int32 =>
+  val items = p["items"]
+  map["k"] = mk(99)
+  bump(log)
+  return items[0] + items[1]
+
+var holder: P = mk(5)
+val replace = (): Null =>
+  holder = mk(50)
+  return null
+
+val replaced = (p: P, log: Int32[]): Int32 =>
+  val items = p["items"]
+  replace()
+  bump(log)
+  return items[0] + items[1]
+
+val captured = (log: Int32[]): Int32 =>
+  var own = mk(6)
+  val swap = (): Null =>
+    own = mk(60)
+    return null
+  val read = (p: P): Int32 =>
+    val items = p["items"]
+    swap()
+    bump(log)
+    return items[0] + items[1]
+  return read(own) + own["items"][0]
+
+val global: P = mk(8)
+val readGlobal = (log: Int32[]): Int32 =>
+  val items = global["items"]
+  bump(log)
+  return items[0] + items[1]
+
+val atInit: Int32[] = []
+val early = readGlobal(atInit)
+
+val faulting = (p: P, log: Int32[]): Int32 =>
+  val items = p["items"]
+  bump(log)
+  val none: Int32[] = []
+  return none[items[0]] + items[1]
+
+val log: Int32[] = []
+val keep: P[] = []
+print("${taken(mk(1), keep, log)} ${length(keep)}")
+print("${returned(mk(2), keep, log)["name"]} ${keep[0]["items"]}")
+val list: P[] = [mk(3)]
+print("${popped(list[0], list, log)} ${length(list)}")
+val map: { String: P } = { "k": mk(4) }
+print("${removed(map["k"] ?? mk(0), map, log)}")
+print("${replaced(holder, log)} ${holder["name"]}")
+print("${captured(log)}")
+print("${early} ${readGlobal(log)}")
+val sent = mk(9)
+val good = await(async(() =>
+  val seen: Int32[] = []
+  return popped(sent, [mk(0)], seen)
+))
+print("${good}")
+val bad = await(async(() =>
+  val seen: Int32[] = []
+  return faulting(mk(10), seen)
+))
+print("${bad is Error}")
+val shared = frozen(mk(11))
+val badShared = await(async(() =>
+  val seen: Int32[] = []
+  return faulting(shared, seen)
+))
+print("${badShared is Error} ${sent["items"]} ${shared["items"]}")
+"##;
+
+#[test]
+fn test_field_of_a_parameter_outlives_the_other_holders_of_its_record() {
+    assert_union_case(
+        FIELDS_ACROSS_WRITES,
+        &["3 0", "p2 [2, 3]", "7 0", "9", "11 p50", "73", "17 17", "19", "true", "true [9, 10] [11, 12]"],
+    );
+}

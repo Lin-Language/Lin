@@ -1531,8 +1531,9 @@ pub(crate) fn immutable_pinned(facts: &Facts, writes: &crate::rc_elide::Writes, 
 }
 
 /// Whether `t` is read through fields only, of records no instruction can write a field of, from a parameter or an
-/// immutable module `val`: what `t` holds is held for as long as the function runs. (A record literal of the
-/// function is left out: a later step that drops it may rebuild it in place.)
+/// immutable module `val`: what `t` holds is held for as long as the function runs. A parameter is held by the
+/// caller, and a self tail call takes a reference for what it hands a parameter the loop releases. (A record literal
+/// of the function is left out: a later step that drops it may rebuild it in place.)
 fn pinned_field_read(facts: &Facts, writes: &crate::rc_elide::Writes, t: Temp) -> bool {
     fn held(facts: &Facts, writes: &crate::rc_elide::Writes, t: Temp, depth: u32) -> bool {
         if depth > 16 {
