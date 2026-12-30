@@ -1907,7 +1907,7 @@ pub(crate) unsafe fn record_find_field(named_desc: *const u8, key: &[u8]) -> Opt
     if named_desc.is_null() {
         return None;
     }
-    let index = (named_desc.add(4) as *const u32).read_unaligned() & !(1 | LAYOUT_WRITTEN);
+    let index = (named_desc.add(4) as *const u32).read_unaligned() & !1;
     if index != 0 {
         return find_indexed_field(named_desc, named_desc.add(index as usize), key);
     }
@@ -3080,14 +3080,6 @@ pub unsafe extern "C" fn lin_ptrmap_insert(map: *mut u8, key: *const u8, value: 
 #[no_mangle]
 pub unsafe extern "C" fn lin_ptrmap_free(map: *mut u8) {
     drop(Box::from_raw(map as *mut PtrMap));
-}
-
-/// Set in a named descriptor's pad word, in a program that calls `frozen`, for a layout some instruction
-/// writes a field of. `frozen()` leaves records of such a layout where they are.
-pub(crate) const LAYOUT_WRITTEN: u32 = 2;
-
-pub(crate) unsafe fn layout_written(named_desc: *const u8) -> bool {
-    !named_desc.is_null() && (named_desc.add(4) as *const u32).read_unaligned() & LAYOUT_WRITTEN != 0
 }
 
 /// `LIN_VERIFY_IMMUT` (see `docs/COMPILER.md`): a named descriptor whose header pad word is non-zero belongs to a layout the

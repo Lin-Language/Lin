@@ -287,8 +287,7 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
                 break;
             }
         }
-        // Elements of a layout the program writes stay shells, so that a write to one finds its mark.
-        if exclusive && !KEEP_LAYOUT.with(|k| k.get()) && !crate::sealed::layout_written((*arr).elem_named_desc) {
+        if exclusive && !KEEP_LAYOUT.with(|k| k.get()) {
             if !order.is_null() && !crate::sealed::named_desc_same_order(order, (*arr).elem_named_desc) {
                 (*arr).elem_named_desc = order;
             }

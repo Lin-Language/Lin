@@ -376,8 +376,6 @@ pub struct Codegen<'ctx> {
     /// `LIN_VERIFY_IMMUT`: the keys (`lin_ir::immut`) of the layouts inferred immutable. `Some` only in
     /// that mode, where every record field write checks the written object's layout against it.
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
-    /// In a program that calls `frozen`, the layouts no instruction writes a field of.
-    pub frozen_immutable: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     copied_records: lin_ir::ir::CopiedRecords,
     /// The parameters of emitted functions that only read a converted copy, by symbol and position.
     reading_params: std::collections::HashSet<(String, usize)>,
@@ -545,7 +543,6 @@ impl<'ctx> Codegen<'ctx> {
             import_ret_alias: HashMap::new(),
             rc_untaken: Vec::new(),
             verify_immut: None,
-            frozen_immutable: None,
             copied_records: Default::default(),
             reading_params: Default::default(),
             converting_for_reader: false,

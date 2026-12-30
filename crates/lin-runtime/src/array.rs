@@ -997,6 +997,13 @@ pub(crate) unsafe fn freeze_header(arr: *mut LinArray) {
     (*arr).cap = (*arr).len;
 }
 
+/// Mark the record boxed in `value`, just copied out of the inline list `arr`, frozen if `arr` is.
+unsafe fn mark_element_of_frozen(arr: *const LinArray, value: *mut crate::tagged::TaggedVal) {
+    if (*arr)._pad3[2] & FROZEN_LIST != 0 {
+        *((*value).payload as *mut u32).add(1) |= crate::sealed::READ_ONLY_BIT | crate::sealed::FROZEN_BIT;
+    }
+}
+
 /// Fault a write by index or a removal on a read-only list.
 #[inline(always)]
 unsafe fn refuse_write(arr: *const LinArray) {
@@ -1375,6 +1382,7 @@ pub unsafe extern "C" fn lin_sealed_any_to_tagged(arr: *const LinArray) -> *mut 
             for i in 0..len {
                 let payload = ((*arr).data as *const u8).add((i * stride) as usize);
                 let tv = crate::sealed::sealed_elem_payload_to_record_box(payload, named_desc, stride as u32);
+                mark_element_of_frozen(arr, tv);
                 let slot = (*out).data.add(i as usize);
                 debug_assert!(
                     (*tv).tag == crate::tagged::TAG_RECORD || (*tv).tag == crate::tagged::TAG_NULL,
@@ -2649,6 +2657,7 @@ pub unsafe extern "C-unwind" fn lin_array_get_tagged(arr: *const LinArray, idx: 
                 (*arr).elem_named_desc,
                 (*arr).elem_stride as u32,
             );
+            mark_element_of_frozen(arr, out_tv);
             debug_assert!(
                 (*out_tv).tag == TAG_RECORD || (*out_tv).tag == TAG_NULL,
                 "record element must be TAG_RECORD, never TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps)"

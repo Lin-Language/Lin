@@ -2142,6 +2142,17 @@ impl<'ctx> Codegen<'ctx> {
         let memcpy_fn = self.get_or_declare_fn("memcpy",
             ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i64_ty.into()], false));
         self.builder.call(memcpy_fn, &[dst_payload.into(), payload_ptr.into(), i64_ty.const_int(stride as u64, false).into()], "");
+        // The copy of a frozen list's element is as frozen as the list.
+        if self.copied_records.may_freeze_record(fields.keys()) {
+            let i32_ty = self.context.i32_type();
+            let flags_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(7, false)], "smat_fe_flags_p") };
+            let flags = self.builder.load(i8_ty, flags_p, "smat_fe_flags").into_int_value();
+            let bit = self.builder.and(flags, i8_ty.const_int(8, false), "smat_fe_frozen_bit");
+            let frozen = self.builder.int_compare(IntPredicate::NE, bit, i8_ty.const_zero(), "smat_fe_frozen");
+            let marked = self.builder.select(frozen, i32_ty.const_int(struct_size | 0x9000_0000, false), i32_ty.const_int(struct_size, false), "smat_fe_size");
+            let size_p = unsafe { self.builder.gep(i8_ty, fresh, &[i64_ty.const_int(4, false)], "smat_fe_size_p") };
+            self.builder.store(size_p, marked);
+        }
         let retain_fn = self.get_or_declare_fn("retain_sealed_payload_fields",
             self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         // Immortal early-out: if the source array is frozen (refcount >= IMMORTAL_RC), frozen()

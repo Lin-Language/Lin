@@ -488,7 +488,9 @@ val main = (): Null =>
   val h = [...f4]
   h[0] = { "x": 9, "s": "h" }
   val i = deepClone(f4)
-  i[1]["x"] = 44
+  push(i, { "x": 44, "s": "n3" })
+  i[1]["x"] = 11
+  i[2] = { "x": 12, "s": "m" }
   val j = merge(f3, { "q": { "x": 3, "s": "q" } })
   j["r"] = { "x": 4, "s": "r" }
   val k = deepClone(f5)
@@ -496,7 +498,7 @@ val main = (): Null =>
   val narrower: F = f2
   narrower["x"] = 7
   print("${c} ${d} ${e} ${g}")
-  print("${h} ${i[1]} ${j["r"]} ${k} ${narrower}")
+  print("${h} ${i} ${j["r"]} ${k} ${narrower}")
   print("${f1} ${f2} ${f3} ${f4[1]} ${f5}")
   print("${f4 == f4} ${f2 == d} ${f4.filter(p => p["x"] > 0)} ${f4.reduce(0, (acc, p) => acc + p["x"])}")
   print("${sort(f1, (x1, x2) => x2 - x1)} ${reverse(f1)}")
@@ -506,7 +508,7 @@ main()
     assert_eq!(run(&format!("{WRITE_PRELUDE}{source}")), [
         r#"[9, 2, 3, 4] {"x": 7, "s": "c"} {"a": 1, "b": 2} [5, 2, 3] [1, 2, 3] [8, 2, 3] {"x": 1, "s": "w"} {"x": 1, "s": "lit"}"#,
         r#"[1, 2, 3, 4] {"x": 2, "s": "f"} {"x": 1, "s": "e"} {"k": {"x": 1, "s": "f"}, "z": {"x": 2, "s": "z"}}"#,
-        r#"[{"x": 9, "s": "h"}, {"x": 1, "s": "n1"}, {"x": 2, "s": "n2"}] {"x": 44, "s": "n1"} {"x": 4, "s": "r"} {"kind": "a", "v": 9} {"x": 7}"#,
+        r#"[{"x": 9, "s": "h"}, {"x": 1, "s": "n1"}, {"x": 2, "s": "n2"}] [{"x": 0, "s": "n0"}, {"x": 11, "s": "n1"}, {"x": 12, "s": "m"}, {"x": 44, "s": "n3"}] {"x": 4, "s": "r"} {"kind": "a", "v": 9} {"x": 7}"#,
         r#"[1, 2, 3] {"x": 1, "s": "f"} {"k": {"x": 1, "s": "f"}} {"x": 1, "s": "n1"} {"kind": "a", "v": 1}"#,
         r#"true false [{"x": 1, "s": "n1"}, {"x": 2, "s": "n2"}] 3"#,
         "[3, 2, 1] [3, 2, 1]",

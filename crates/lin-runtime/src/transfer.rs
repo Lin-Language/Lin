@@ -311,6 +311,21 @@ unsafe fn clone_sealed_array<const LOCAL: bool>(src: *const LinArray) -> *mut Li
     dst
 }
 
+/// The `deepClone` of a packed record array: a pointer-backed one, as compiled code takes the copy to
+/// be when it pushes to it or stores a record into it. `frozen()` is what packs the source.
+unsafe fn unpack_sealed_array(src: *const LinArray) -> *mut LinArray {
+    let named = (*src).elem_named_desc;
+    let heap_desc = crate::sealed::build_heap_desc_from_named_desc(named);
+    let dst = crate::array::lin_sealed_ptr_array_alloc_with((*src).len.max(4), named, heap_desc);
+    for i in 0..(*src).len {
+        let boxed = crate::array::lin_array_get_tagged(src, i as i64);
+        let record = (*(boxed as *const TaggedVal)).payload as *const u8;
+        crate::array::lin_sealed_ptr_array_push_owned(dst, copy_sealed::<true>(record));
+        crate::tagged::lin_tagged_release(boxed as *mut u8);
+    }
+    dst
+}
+
 /// Deep-copy a pointer-backed sealed-record array (`elem_tag == 0xFD`, Stage 1) for cross-thread
 /// transfer. Share-nothing: allocate a fresh 0xFD array, then for each slot deep-clone the sealed
 /// struct pointer via `clone_sealed`. The clone starts at rc=1 (from `clone_sealed`/alloc); we push
@@ -382,7 +397,7 @@ unsafe fn copy_array<const LOCAL: bool>(src: *const LinArray) -> *mut LinArray {
         // preserving stride/desc/named_desc. `lin_array_clone_flat` (below) would MIS-SIZE the
         // buffer (it assumes a flat scalar width, not `elem_stride`) and drop the descriptors,
         // corrupting a packed record-array crossing a thread boundary (PERFORMANCE.md § Representation is determined by the type transfer bug).
-        return clone_sealed_array::<LOCAL>(src);
+        return if LOCAL { unpack_sealed_array(src) } else { clone_sealed_array::<LOCAL>(src) };
     }
     if elem_tag == crate::array::SEALED_PTR_ARRAY_TAG {
         // Pointer-backed sealed-record array: each slot is an 8-byte struct pointer.

@@ -229,12 +229,6 @@ impl<'ctx> Codegen<'ctx> {
         // field write tests it. Descriptors that share this global share the layout key, so the
         // verdict is the same for all of them.
         let immut_flag: u64 = self.verify_immut.as_ref().is_some_and(|set| set.contains(&lin_ir::immut::record_node_key(&Self::record_layout_key(layout)))) as u64;
-        // Bit 1: `frozen()` must leave records of this layout where they are (`LAYOUT_WRITTEN`).
-        let immut_flag = immut_flag
-            | match &self.frozen_immutable {
-                Some(set) if !set.contains(&lin_ir::immut::record_node_key(&Self::record_layout_key(layout))) => 2,
-                _ => 0,
-            };
         // Declared before the nested descriptors are resolved, so a recursive type refers back to it.
         // Member TYPES do not depend on the pointer values, so null pointers fix the global's type.
         let row_count = fields.len();

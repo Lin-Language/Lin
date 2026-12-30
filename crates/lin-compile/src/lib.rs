@@ -668,7 +668,6 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         }
         let mut copied = lin_ir::ir::CopiedRecords::of(&modules);
         call_copies.iter().for_each(|t| copied.add_call_copy(t));
-        let freezes = copied.freezes();
         if copied.freezes_maps() {
             cg.set_checked_string_map_writes();
         }
@@ -695,9 +694,6 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
             Ok("force") => cg.verify_immut = immutable.as_ref().map(|f| std::sync::Arc::new(f.all.clone())),
             Ok("1") => cg.verify_immut = immutable.as_ref().map(|f| std::sync::Arc::new(f.immutable.clone())),
             _ => {}
-        }
-        if freezes {
-            cg.frozen_immutable = Some(std::sync::Arc::new(immutable.as_ref().map(|f| f.immutable.clone()).unwrap_or_default()));
         }
         // Hold immutable all-scalar records and sums by value (`lin_ir::copy`). It runs on every module before
         // the whole-program facts below are computed and before ownership insertion.
