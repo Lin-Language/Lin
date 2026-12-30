@@ -162,6 +162,9 @@ impl<'ctx> TbaaNodes<'ctx> {
     }
 }
 
+/// LLVM's `preserve_mostcc`.
+pub(crate) const PRESERVE_MOST: u32 = 14;
+
 pub struct Codegen<'ctx> {
     context: &'ctx Context,
     module: Module<'ctx>,
@@ -1028,6 +1031,50 @@ impl<'ctx> Codegen<'ctx> {
             .map_err(|e| e.to_string())
     }
 
+    /// Call the runtime function `target` on a path that is rarely taken, through a stub that preserves
+    /// the registers: a function or loop around it is compiled without saving values for the call.
+    pub(crate) fn call_cold(&mut self, target: FunctionValue<'ctx>, args: &[inkwell::values::BasicMetadataValueEnum<'ctx>]) {
+        let name = format!("__{}.cold", target.get_name().to_string_lossy());
+        let params = target.get_type().get_param_types();
+        self.call_cold_stub(&name, &params, args, |cg, forwarded| {
+            cg.builder.call(target, forwarded, "");
+        });
+    }
+
+    /// Call the stub `name`, whose body `body` builds on first use.
+    pub(crate) fn call_cold_stub(
+        &mut self,
+        name: &str,
+        params: &[inkwell::types::BasicMetadataTypeEnum<'ctx>],
+        args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+        body: impl FnOnce(&mut Self, &[inkwell::values::BasicMetadataValueEnum<'ctx>]),
+    ) {
+        let stub = match self.module.get_function(name) {
+            Some(stub) => stub,
+            None => {
+                let fn_ty = self.context.void_type().fn_type(params, false);
+                let stub = self.module.add_function(name, fn_ty, Some(inkwell::module::Linkage::Internal));
+                stub.set_call_conventions(PRESERVE_MOST);
+                self.mark_user_fn_nounwind(stub);
+                self.add_fn_attrs(stub, &["cold", "noinline"]);
+                let saved_bb = self.builder.get_insert_block();
+                let saved_dbg = self.enter_helper_fn_dbg();
+                let entry = self.context.append_basic_block(stub, "entry");
+                self.builder.position_at_end(entry);
+                let forwarded: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                    stub.get_params().into_iter().map(Into::into).collect();
+                body(self, &forwarded);
+                self.builder.r#return(None);
+                if let Some(bb) = saved_bb {
+                    self.builder.position_at_end(bb);
+                }
+                self.leave_helper_fn_dbg(saved_dbg);
+                stub
+            }
+        };
+        self.builder.call(stub, args, "").set_call_convention(PRESERVE_MOST);
+    }
+
     /// A freshly allocated flat array is non-null, 8-aligned and has a full 32-byte header (`len` at +8,
     /// `data` at +24). Said on the call that produced the value, `dereferenceable` is true wherever the
     /// array is accessed: it stays live (a module-level `val` is pinned by `lin_global_root`, a local is
@@ -1185,6 +1232,48 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         result
+    }
+
+    /// A register which the platform lets a call clobber is not restored for a landing pad, so an
+    /// `invoke` cannot use `preserve_mostcc`. Such calls, which inlining and the unwind pads make,
+    /// go through a wrapper of the ordinary convention. To be run once, after every pass which inlines.
+    pub fn call_preserving_stubs_normally_where_unwound(&self) {
+        use inkwell::values::{AsValueRef, FunctionValue};
+        use llvm_sys::core::*;
+        let mut sites = Vec::new();
+        for function in self.module.get_functions() {
+            for block in function.get_basic_blocks() {
+                let Some(terminator) = block.get_terminator() else { continue };
+                let inst = terminator.as_value_ref();
+                unsafe {
+                    if LLVMIsAInvokeInst(inst).is_null() || LLVMGetInstructionCallConv(inst) != PRESERVE_MOST {
+                        continue;
+                    }
+                    if let Some(stub) = FunctionValue::new(LLVMGetCalledValue(inst)) {
+                        sites.push((inst, stub));
+                    }
+                }
+            }
+        }
+        for (inst, stub) in sites {
+            let name = format!("{}.unwound", stub.get_name().to_string_lossy());
+            let wrapper = self.module.get_function(&name).unwrap_or_else(|| {
+                let wrapper = self.module.add_function(&name, stub.get_type(), Some(inkwell::module::Linkage::Internal));
+                self.add_fn_attrs(wrapper, &["cold", "noinline", "uwtable"]);
+                let entry = self.context.append_basic_block(wrapper, "entry");
+                self.builder.position_at_end(entry);
+                self.unset_dbg_loc();
+                let args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = wrapper.get_params().into_iter().map(Into::into).collect();
+                self.builder.build_call(stub, &args, "").unwrap().set_call_convention(PRESERVE_MOST);
+                self.builder.build_return(None).unwrap();
+                wrapper
+            });
+            unsafe {
+                // The callee is the last operand.
+                LLVMSetOperand(inst, LLVMGetNumOperands(inst) as u32 - 1, wrapper.as_value_ref());
+                LLVMSetInstructionCallConv(inst, 0);
+            }
+        }
     }
 
     pub fn run_optimization_passes(&self, pgo: &crate::PgoMode) -> Result<(), String> {

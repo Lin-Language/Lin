@@ -338,7 +338,7 @@ impl<'ctx> Codegen<'ctx> {
 
         // Cold grow path: the runtime push reallocates, stores, and bumps len — byte-identical.
         self.builder.position_at_end(grow_b);
-        self.builder.call(push_fn, &[arr_ptr.into(), val.into()], "");
+        self.call_cold(push_fn, &[arr_ptr.into(), val.into()]);
         self.builder.unconditional_branch(cont_b);
 
         // Fast path: data = *(ptr*)(arr + 24); data[len] = val; len = len + 1
@@ -488,7 +488,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(slow, slow_b, fast_b);
 
         self.builder.position_at_end(slow_b);
-        self.builder.call(push_fn, &[arr_ptr.into(), elem_ptr.into()], "");
+        self.call_cold(push_fn, &[arr_ptr.into(), elem_ptr.into()]);
         self.builder.unconditional_branch(cont_b);
 
         self.builder.position_at_end(fast_b);
@@ -545,7 +545,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(slow, slow_b, fast_b);
 
         self.builder.position_at_end(slow_b);
-        self.builder.call(push_fn, &[arr_ptr.into(), node.into()], "");
+        self.call_cold(push_fn, &[arr_ptr.into(), node.into()]);
         self.builder.unconditional_branch(cont_b);
 
         self.builder.position_at_end(fast_b);
@@ -709,7 +709,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(grow_b);
         let push = self.get_or_declare_fn("lin_flat_array_push_bool",
             self.context.void_type().fn_type(&[ptr_ty.into(), i8_ty.into()], false));
-        self.builder.call(push, &[arr_ptr.into(), byte.into()], "");
+        self.call_cold(push, &[arr_ptr.into(), byte.into()]);
         self.builder.unconditional_branch(done_b);
 
         self.builder.position_at_end(tagged_b);
@@ -718,7 +718,7 @@ impl<'ctx> Codegen<'ctx> {
         self.push_scalar_slot(arr_ptr, tag, payload, |cg| {
             let cell = cg.entry_alloca(cg.context.i64_type(), "arr_cell");
             cg.builder.store(cell, payload);
-            cg.builder.call(cg.rt.array_push, &[arr.into(), cell.into(), tag.into()], "arr_push");
+            cg.call_cold(cg.rt.array_push, &[arr.into(), cell.into(), tag.into()]);
         });
         self.builder.unconditional_branch(done_b);
         self.builder.position_at_end(done_b);
@@ -1115,7 +1115,7 @@ impl<'ctx> Codegen<'ctx> {
         let payload_p = unsafe { self.builder.gep(i8_ty, tagged, &[i64_ty.const_int(8, false)], "bpush_payload_p") };
         let payload = self.builder.load(i64_ty, payload_p, "bpush_payload").into_int_value();
         self.push_scalar_slot(arr, tag, payload, |cg| {
-            cg.builder.call(push_dyn, &[arr.into(), tagged.into()], "");
+            cg.call_cold(push_dyn, &[arr.into(), tagged.into()]);
         });
         self.builder.unconditional_branch(done_bb);
 

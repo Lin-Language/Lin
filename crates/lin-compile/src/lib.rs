@@ -788,6 +788,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         }
         cg.run_optimization_passes(&opts.pgo).map_err(CompileError::Codegen)?;
     }
+    cg.call_preserving_stubs_normally_where_unwound();
 
     if sanitize_address {
         cg.run_asan_pass().map_err(CompileError::Codegen)?;

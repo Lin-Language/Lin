@@ -505,11 +505,16 @@ impl<'ctx> Codegen<'ctx> {
                             self.flat_array_push(arr, val, &e);
                             self.builder.unconditional_branch(done_b);
                             self.builder.position_at_end(dyn_b);
-                            let boxed = self.box_value(elem, &elem_ty);
-                            let push_dyn_fn = self.get_or_declare_fn("lin_push_dyn",
-                                self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
-                            self.builder.call(push_dyn_fn, &[arr.into(), boxed.into()], "");
-                            self.builder.call(self.rt.tagged_release, &[boxed.into()], "");
+                            let stub = format!("__lin_push_boxed_{}.cold", Self::flat_suffix(&elem_ty));
+                            let params = [ptr_ty.into(), elem.get_type().into()];
+                            self.call_cold_stub(&stub, &params, &[arr.into(), elem.into()], |cg, forwarded| {
+                                let elem = cg.builder.get_insert_block().unwrap().get_parent().unwrap().get_nth_param(1).unwrap();
+                                let boxed = cg.box_value(elem, &elem_ty);
+                                let push_dyn_fn = cg.get_or_declare_fn("lin_push_dyn",
+                                    cg.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
+                                cg.builder.call(push_dyn_fn, &[forwarded[0], boxed.into()], "");
+                                cg.builder.call(cg.rt.tagged_release, &[boxed.into()], "");
+                            });
                             self.builder.unconditional_branch(done_b);
                             self.builder.position_at_end(done_b);
                             return ptr_ty.const_null().into();

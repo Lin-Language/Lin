@@ -17221,3 +17221,76 @@ print(made)
     assert_eq!(run_no_opt(src), expected);
     assert_eq!(run_rc_exact(src), expected);
 }
+
+// A push that grows its list, or finds it tagged, leaves the generated function through a stub
+// which preserves the registers, so the function around it saves nothing for the call.
+const PUSH_SLOW_PATHS: &str = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+
+val fill = (ints: Int32[], wide: Float64[], flags: Boolean[], n: Int32): Float64 =>
+  var total = 0.5
+  var scaled = 1.25
+  range(0, n).for(i =>
+    ints.push(i)
+    wide.push(total)
+    flags.push(i % 3 == 0)
+    total = total + scaled
+    scaled = scaled * 1.0
+  )
+  return total + scaled
+
+val ints: Int32[] = []
+val wide: Float64[] = []
+val flags: Boolean[] = []
+print("${fill(ints, wide, flags, 100)} ${length(ints)} ${ints[99]} ${wide[99]} ${flags[99]}")
+"#;
+
+#[test]
+fn test_push_slow_paths_are_outlined() {
+    assert_eq!(run(PUSH_SLOW_PATHS), vec!["126.75 100 99 124.25 true"]);
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_cold_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_cold_{}", id));
+    std::fs::write(&src, PUSH_SLOW_PATHS).unwrap();
+    let out = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .env("LIN_BUILD_CACHE", "0")
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(format!("{}.ll", bin.display())).unwrap();
+    assert!(ir.contains("call preserve_mostcc void @__lin_flat_array_push_i32.cold"), "growth is not outlined:\n{ir}");
+    let direct = ir.matches("call void @lin_flat_array_push_i32(").count();
+    assert_eq!(direct, 1, "only the stub calls the runtime push");
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(format!("{}.ll", bin.display()));
+}
+
+// A fault raised under the stub unwinds through it to the thread which awaits.
+#[test]
+fn test_fault_unwinds_through_a_push_stub() {
+    let source = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+import { async, await, frozen } from "std/async"
+
+val add = (xs: Int32[], n: Int32): Int32 =>
+  range(0, n).for(i => xs.push(i))
+  return length(xs)
+
+val shared = frozen([1, 2, 3])
+val result = await(async(() => add(shared, 10)))
+print(if result is Error then result["message"] else "${result}")
+print("${length(shared)}")
+"#;
+    let out = run(source);
+    assert!(out[0].contains("read-only"), "{out:?}");
+    assert_eq!(out[1], "3");
+}
