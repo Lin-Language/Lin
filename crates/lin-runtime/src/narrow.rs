@@ -28,7 +28,10 @@ impl Plan {
     /// Record what `arr` is owed. A list another thread can read is left as it is, and not even its
     /// count is touched.
     pub(crate) unsafe fn push(&mut self, arr: *mut LinArray, want: Want) {
-        if !can_repack(arr) || (*arr)._pad3[2] & !crate::array::FIXED_LENGTH != 0 {
+        // Repacking changes no value, so a frozen list no other thread can reach is repacked too.
+        let flags = (*arr)._pad3[2];
+        let read_only_copy = flags & crate::array::FROZEN_LIST == 0 && flags & !crate::array::FIXED_LENGTH != 0;
+        if !can_repack(arr) || read_only_copy {
             return;
         }
         // A list declared to hold more than this width stays as its owner reads it.

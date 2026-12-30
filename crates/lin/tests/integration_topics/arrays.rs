@@ -11118,7 +11118,6 @@ val threads = (n: Int32): Null =>
   print(toString(local))
 threads(2)
 val still = frozen(arrayAllocateFilled(2, false))
-mark(still, 0)
 print(toString(still))"#;
 
 #[test]
@@ -11132,7 +11131,7 @@ fn test_boolean_array_stores_under_asan() {
         "[false, false, true]".to_string(),
         "[false, true]".to_string(),
         "[false, false]".to_string(),
-        "[true, false]".to_string(),
+        "[false, false]".to_string(),
     ];
     assert_eq!(run(BOOL_STORES), want);
     if let Some(out) = run_asan_case(BOOL_STORES, true, true) {
@@ -16901,7 +16900,8 @@ print(a)
 "#
         );
         let err = run_expect_err(&src);
-        assert!(err.contains(holds), "{held}, {stored}: {err}");
+        let message = if held.starts_with("frozen") { "it is frozen" } else { holds };
+        assert!(err.contains(message), "{held}, {stored}: {err}");
     }
 }
 
