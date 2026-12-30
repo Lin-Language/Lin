@@ -1147,11 +1147,12 @@ impl<'ctx> Codegen<'ctx> {
     /// can put its worker inside it. A guard with one caller is inlined there with its worker anyway.
     /// The other `alwaysinline` functions are left to that pipeline.
     fn inline_guards(&self, machine: &TargetMachine) -> Result<(), String> {
+        let never = inkwell::attributes::Attribute::get_named_enum_kind_id("noinline");
         let guards: Vec<(&String, FunctionValue<'ctx>)> = self
             .guards
             .iter()
             .filter_map(|name| Some((name, self.module.get_function(name)?)))
-            .filter(|(_, guard)| call_sites(*guard) > 1)
+            .filter(|(_, guard)| guard.get_enum_attribute(AttributeLoc::Function, never).is_none() && call_sites(*guard) > 1)
             .collect();
         if guards.is_empty() {
             return Ok(());
