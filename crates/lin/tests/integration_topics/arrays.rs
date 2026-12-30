@@ -17521,7 +17521,8 @@ fn test_fault_calls_do_not_count_against_inlining() {
     let _ = std::fs::remove_file(format!("{}.ll", bin.display()));
 }
 
-/// The optimised IR of `source`, and what running it prints.
+/// The optimised IR of `source` with its loops not copied (`lin_ir::range_copy`), so that IRCE alone
+/// is at work, and what running it prints.
 fn optimised_ir_and_run(source: &str) -> (String, std::process::Output) {
     let ws = workspace_root();
     let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
@@ -17529,6 +17530,7 @@ fn optimised_ir_and_run(source: &str) -> (String, std::process::Output) {
     let bin = ws.join(format!("target/lin_test_irce_{id}"));
     std::fs::write(&src, source).unwrap();
     let out = lin_cmd()
+        .env("LIN_NO_RANGE_COPY", "1")
         .env("LIN_EMIT_IR", "1")
         .env("LIN_BUILD_CACHE", "0")
         .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
