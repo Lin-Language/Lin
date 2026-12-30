@@ -1683,6 +1683,7 @@ impl<'ctx> Codegen<'ctx> {
         self.range_loops = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::constant_trip_range_loops(module) } else { Default::default() };
         self.unroll_hint_used |= !self.unroll_hint.is_empty() || !self.range_loops.latches.is_empty();
         self.scan_loops = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::scan_tail_loops(module) } else { Default::default() };
+        let guarded_workers = lin_ir::guard_outline::workers(module);
         // The search skips the loop's blocks, which coverage counts and a debugger steps through.
         self.arg_extremes = if self.coverage.is_none() && !self.debug { lin_ir::arg_extreme::find(module) } else { Default::default() };
 
@@ -1812,6 +1813,8 @@ impl<'ctx> Codegen<'ctx> {
                 || self.range_loops.inline.contains(&func.id)
             {
                 self.add_fn_attrs(llvm_fn, &["alwaysinline"]);
+            } else if guarded_workers.contains(&func.id) {
+                self.add_fn_attrs(llvm_fn, &["noinline"]);
             }
             // The check in front of a searched loop must not cost the function its place in its callers.
             if self.arg_extremes.get(&func.id).is_some_and(|v| v.iter().any(|s| matches!(s.site, lin_ir::arg_extreme::Site::Entry { .. }))) {

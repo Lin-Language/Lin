@@ -5514,3 +5514,80 @@ fn test_a_number_enters_a_union_with_any_val_as_it_is() {
         assert_eq!(run(&source), expected, "{union}");
     }
 }
+
+// A test with an early return in front of a worker with a loop: the guard is inlined into its
+// callers, and the worker is left a function.
+const GUARD_AND_WORKER_SRC: &str = r#"
+import { arrayAllocateFilled } from "std/array"
+import { print } from "std/io"
+import { for, range, while } from "std/iter"
+
+type Queue = { "from": Int32[], "to": Int32[], "board": Int32[], "parent": Int32[] }
+
+val enqueue = (queue: Queue, size: Int32, reached: Int32[], key: Int32, position: Int32): Int32 =>
+  return if position < reached[key] then
+    append(queue, size, reached, key, position)
+  else
+    size
+
+val append = (queue: Queue, size: Int32, reached: Int32[], key: Int32, position: Int32): Int32 =>
+  queue["from"][size] = position
+  queue["to"][size] = reached[key]
+  queue["board"][size] = position - 1
+  queue["parent"][size] = key
+  var later = key
+  while(() =>
+    if later >= length(reached) || reached[later] <= position then
+      return false
+
+    reached[later] = position
+    later = later + 1
+    return true
+  )
+  return size + 1
+
+val main = (): Null =>
+  val reached = arrayAllocateFilled(64, 100)
+  val queue: Queue = {
+    "from": arrayAllocateFilled(1024, 0),
+    "to": arrayAllocateFilled(1024, 0),
+    "board": arrayAllocateFilled(1024, 0),
+    "parent": arrayAllocateFilled(1024, 0)
+  }
+  var size = enqueue(queue, 0, reached, 3, 90)
+  range(0, 256).for(i =>
+    size = enqueue(queue, size, reached, (i * 7) % 64, 50 + (i & 31))
+  )
+  print("${size} ${reached[0]} ${reached[63]}")
+
+main()
+"#;
+
+#[test]
+fn test_guard_is_inlined_and_its_worker_kept_out_of_line() {
+    let source = GUARD_AND_WORKER_SRC.replace("import { arrayAllocateFilled }", "import { arrayAllocateFilled, length }");
+    let ws = workspace_root();
+    let src = scratch("lin_guard_worker.lin");
+    let bin = scratch("lin_guard_worker");
+    let ll_path = scratch("lin_guard_worker.ll");
+    fs::write(&src, &source).unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env_remove("LIN_NO_OPT")
+        .env_remove("LIN_SANITIZE")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ll = fs::read_to_string(&ll_path).unwrap();
+    let ran = Command::new(&bin).output().expect("failed to run");
+    for path in [&src, &bin, &ll_path] {
+        let _ = fs::remove_file(path);
+    }
+    let printed = String::from_utf8_lossy(&ran.stdout);
+    assert_eq!(printed.trim(), "2 50 50");
+    let defined = |name: &str| ll.lines().any(|l| l.starts_with("define ") && l.contains(&format!("@{name}(")));
+    assert!(defined("append"), "the worker must stay a function");
+    assert!(!defined("enqueue"), "the guard must be inlined into its callers");
+}
