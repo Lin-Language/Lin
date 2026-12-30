@@ -3350,7 +3350,9 @@ val results = parallel(
 - **A compile error** where the written value is certainly frozen: the result of `frozen(...)`, a name bound to it, an element or field of it, the result of a function whose every result is frozen, the argument of `frozen(x)` after that call in the same block, and a call of a function that writes that parameter each time it is run. A write under `if`, in a `match` arm or in a callback does not make a function one that writes its parameter, and a value that is only perhaps frozen (a `var`, one branch of an `if`) is not reported.
 - **A runtime fault** otherwise, catchable at an `async` boundary.
 
-A **copy** of a frozen value is an ordinary value and can be written: `[...list]`, `{ ...value }`, `slice`, `deepClone`, and a record converted to a narrower record type (§5.9.1).
+**A list made from a frozen list** (`slice`, `take`, `drop`, `reverse`, `chunk`, `sliding`, `pairwise`, `filter`, `[...list]` and the rest) is an ordinary list and can be written: `push`, an index store and `pop` work on it. The values in it are the frozen ones, as an unfrozen list shares its values with a list made from it, so writing to a record reached through it fails.
+
+**A copy** of a frozen value can be written: `deepClone` copies everything, `shallowClone` and `{ ...value }` copy a record's or map's own entries, and a conversion to a narrower record type (§5.9.1) makes a copy of the narrowed record.
 
 **Lifetime — immortal ⇒ never freed.** `frozen` is for load-once, program-lifetime reference data: one O(size) seal at startup, then free for the program's life. A `frozen()` value created-and-discarded in a loop **leaks**. `frozen(v)` requires `v` transferable/acyclic, same as `shared`. A frozen graph is acyclic and immutable, so unlike `Shared<T>` it adds no deadlock and no new cycle hazard.
 

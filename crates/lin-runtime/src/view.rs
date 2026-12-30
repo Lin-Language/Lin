@@ -1296,7 +1296,7 @@ pub unsafe extern "C-unwind" fn lin_fault_read_only_list(arr: *const LinArray) {
     fault_read_only(arr)
 }
 
-const FROZEN: &str = "Runtime error: cannot write to a frozen value: `frozen(...)` makes a value read-only. Write to a copy of your own instead (`[...list]`, `{ ...value }` or `deepClone(value)` from std/object)";
+const FROZEN: &str = "Runtime error: cannot write to a frozen value: `frozen(...)` makes a value read-only. Write to a copy of your own instead (`deepClone(value)` from std/object; `[...list]` and `{ ...value }` copy only the list or record itself)";
 
 #[cold]
 pub(crate) fn fault_frozen() -> ! {
@@ -1482,23 +1482,57 @@ unsafe fn make_array_read_only(arr: *mut LinArray) {
     crate::array::seal_read_only_copy(arr);
 }
 
-/// Mark `out`, a record just projected from the value `source`, read-only if `source` is.
+/// Whether a record laid out as `narrow` leaves out a field of one laid out as `wide`, itself or in a
+/// record it holds.
+unsafe fn narrows(wide: *const u8, narrow: *const u8, seen: &mut Vec<(*const u8, *const u8)>) -> bool {
+    if wide == narrow || wide.is_null() || narrow.is_null() || seen.contains(&(wide, narrow)) {
+        return false;
+    }
+    seen.push((wide, narrow));
+    let rows = |desc: *const u8| {
+        let mut cur = 8usize;
+        (0..(desc as *const u32).read_unaligned()).map(move |_| {
+            let (_, kind, nested, name, next) = crate::sealed::read_named_field(desc, cur);
+            cur = next;
+            (kind, nested, name)
+        })
+    };
+    if (wide as *const u32).read_unaligned() > (narrow as *const u32).read_unaligned() {
+        return true;
+    }
+    rows(narrow).any(|(kind, nested, name)| {
+        kind == lin_common::tags::NKIND_SEALED
+            && rows(wide).any(|(k, wider, n)| k == kind && n == name && narrows(wider, nested, seen))
+    })
+}
+
+/// Mark `out`, a record just projected from the value `source`, read-only if `source` is. A narrower
+/// record than a frozen `source` is a copy of its own, which can be written.
 #[no_mangle]
 pub unsafe extern "C" fn lin_record_inherit_mark(source: *const TaggedVal, out: *mut u8) {
     if source.is_null() || out.is_null() || (*source).payload == 0 || (*source).payload as *mut u8 == out {
         return;
     }
-    let (read_only, frozen) = match (*source).tag {
+    let named = |record: *const u8| *(record.add(16) as *const *const u8);
+    let (read_only, frozen, narrowed) = match (*source).tag {
         TAG_MAP => {
-            let flags = (*((*source).payload as *const LinMap)).read_only;
-            (flags & crate::map::MAP_READ_ONLY != 0, flags & crate::map::MAP_FROZEN != 0)
+            let map = (*source).payload as *const LinMap;
+            let flags = (*map).read_only;
+            let narrowed = !named(out).is_null() && (*map).len as usize > (named(out) as *const u32).read_unaligned() as usize;
+            (flags & crate::map::MAP_READ_ONLY != 0, flags & crate::map::MAP_FROZEN != 0, narrowed)
         }
         TAG_RECORD => {
-            let flags = crate::sealed::header_flags((*source).payload as *const u8);
-            (flags & crate::sealed::READ_ONLY_BIT != 0, flags & crate::sealed::FROZEN_BIT != 0)
+            let record = (*source).payload as *const u8;
+            let flags = crate::sealed::header_flags(record);
+            let frozen = flags & crate::sealed::FROZEN_BIT != 0;
+            let narrowed = frozen && narrows(named(record), named(out), &mut Vec::new());
+            (flags & crate::sealed::READ_ONLY_BIT != 0, frozen, narrowed)
         }
-        _ => (false, false),
+        _ => (false, false, false),
     };
+    if frozen && narrowed {
+        return;
+    }
     if read_only {
         make_read_only(out);
     }

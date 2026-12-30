@@ -5253,7 +5253,11 @@ val routes = parallel(
 
 A frozen value is **read-only**, and every thread that reads it uses the same value, never a copy. Writing to it, or
 to anything it holds, is a compile error where the compiler can see that the value is frozen, and otherwise a runtime
-fault (catchable at an `async` boundary). A copy (`[...list]`, `{ ...value }`, `deepClone`) can be written. See
+fault (catchable at an `async` boundary).
+
+A list made from a frozen list (`slice`, `take`, `drop`, `reverse`, `filter`, `[...list]`, …) can be written, but the
+values in it are still the frozen ones, so writing to a record reached through it fails. A copy can be written:
+`deepClone` copies everything, `shallowClone` and `{ ...value }` a record's or map's own entries. See
 [the specification](SPECIFICATION.md) §24.7.2.
 
 > **Immortal ⇒ never freed.** Use `frozen` for load-once, program-lifetime reference data (a

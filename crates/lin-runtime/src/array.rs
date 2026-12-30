@@ -810,12 +810,12 @@ unsafe fn lin_array_drop(arr: *mut LinArray) {
 /// Whether `arr` is a list of records that have no heap field.
 #[inline(always)]
 pub(crate) unsafe fn elements_are_flat_records(arr: *const LinArray) -> bool {
-    matches!((*arr).elem_tag, SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) && (*arr).elem_desc.is_null() && (*arr)._pad3[2] != LIST_VIEW
+    matches!((*arr).elem_tag, SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) && (*arr).elem_desc.is_null() && (*arr)._pad3[2] & LIST_VIEW == 0
 }
 
 #[inline(always)]
 pub(crate) unsafe fn drop_array(arr: *mut LinArray) {
-    if (*arr)._pad3[2] == LIST_VIEW {
+    if (*arr)._pad3[2] & LIST_VIEW != 0 {
         lin_array_release((*(arr as *mut ListView)).source);
         return;
     }
@@ -990,9 +990,14 @@ pub(crate) unsafe fn seal_copy(arr: *mut LinArray) {
 pub(crate) const FROZEN_LIST: u8 = 8;
 
 /// Make `arr` refuse every write: the read-only bit the writers test, and no spare capacity, so that
-/// a push takes the growth path, which refuses.
-pub(crate) unsafe fn freeze_header(arr: *mut LinArray) {
-    rebase(arr);
+/// a push takes the growth path, which refuses. Elements another thread may be reading (`visible`)
+/// stay where they are; `front` only matters to a reallocation, which such a list never has.
+pub(crate) unsafe fn freeze_header(arr: *mut LinArray, visible: bool) {
+    if visible {
+        (*arr).front = 0;
+    } else {
+        rebase(arr);
+    }
     (*arr)._pad3[2] |= 1 | FROZEN_LIST;
     (*arr).cap = (*arr).len;
 }
@@ -1212,8 +1217,6 @@ unsafe fn sealed_packed_array_copy_range(src: *const LinArray, start: u64, end: 
     for i in start..end {
         let boxed = lin_array_get_tagged(src, i as i64);
         let rec = (*(boxed as *const crate::tagged::TaggedVal)).payload as *mut u8;
-        // The records of a list taken from a packed one are copies of their own, frozen or not.
-        *(rec as *mut u32).add(1) &= !(crate::sealed::READ_ONLY_BIT | crate::sealed::FROZEN_BIT);
         lin_sealed_ptr_array_push(out, rec);
         crate::tagged::lin_tagged_release(boxed as *mut u8);
     }
@@ -2834,7 +2837,7 @@ unsafe fn reverse_unshared(out: *mut LinArray) {
     }
 }
 
-/// `_pad3[2]` of a list view: read-only, and dropped by releasing the list it views.
+/// The `_pad3[2]` bit of a list view, which is read-only and dropped by releasing the list it views.
 pub(crate) const LIST_VIEW: u8 = 2;
 
 /// A list header the caller provides, followed by the list whose elements it reads.
@@ -2866,25 +2869,13 @@ pub unsafe extern "C-unwind" fn lin_list_view(out: *mut ListView, arr: *mut LinA
     let view = &mut (*out).list;
     std::ptr::copy_nonoverlapping(arr, view, 1);
     view.refcount = 1;
-    view._pad3[2] = LIST_VIEW;
+    view._pad3[2] = LIST_VIEW | ((*arr)._pad3[2] & FROZEN_LIST);
     view.len = (end - start) as u64;
     view.cap = (end - start) as u64;
     view.data = ((*arr).data as *mut u8).add(start as usize * width) as *mut LinArrayElem;
     view.front = 0;
     (*out).source = arr;
     view
-}
-
-/// [`lin_list_view`] where an element may be written. An element read out of a packed list is a copy of
-/// its own, so a write through a view of one would be lost: the list is copied instead, as it would be
-/// were it kept.
-#[no_mangle]
-pub unsafe extern "C-unwind" fn lin_list_view_written(out: *mut ListView, arr: *mut LinArray, kind: u8, n: i64, m: i64) -> *mut LinArray {
-    if arr.is_null() || (*arr).elem_tag != SEALED_ARRAY_TAG {
-        return lin_list_view(out, arr, kind, n, m);
-    }
-    let (start, end) = range_bounds(kind, (*arr).len as i64, n, m);
-    lin_list_copy(arr, start, end, 0xFF)
 }
 
 /// The bounds `take(arr, n)` (kind 1), `drop(arr, n)` (2), `slice(arr, n, m)` (3) or `arr` itself (0)

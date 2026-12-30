@@ -305,9 +305,14 @@ const FROZEN_WRITE: &str = "cannot write to a frozen value";
 /// For each `(type, value, write to v)`: the write fails on another thread and then on this one. It
 /// is under a condition, so that only the runtime can find it.
 fn assert_writes_fault(cases: &[(&str, &str, &str)]) {
+    assert_writes_fault_with("", cases);
+}
+
+/// [`assert_writes_fault`] for writes that need `imports` of their own.
+fn assert_writes_fault_with(imports: &str, cases: &[(&str, &str, &str)]) {
     for (ty, value, write) in cases {
         let source = format!(
-            r#"{WRITE_PRELUDE}
+            r#"{WRITE_PRELUDE}{imports}
 val write = (v: {ty}, go: Boolean): Null =>
   if go then
     {write}
@@ -556,43 +561,190 @@ main()
     assert_eq!(run(&format!("{WRITE_PRELUDE}{source}")), ["shared"; 17]);
 }
 
-/// A `take`, `drop` or `slice` of a packed frozen list is a list of copies: a write to one of its
-/// records happens there, whether or not the list itself was made without copying.
+/// A record reached through a list made from a frozen list is the frozen record, as an unfrozen list
+/// shares its records with the list made from it.
 #[test]
-fn test_a_write_to_a_record_taken_from_a_frozen_list_is_not_lost() {
-    let mut source = String::from(
-        r#"import { print } from "std/io"
-import { frozen } from "std/async"
-import { range, map, take, drop, for } from "std/iter"
-import { slice } from "std/array"
-type P = { "x": Int32, "s": String }
-"#,
-    );
-    let ranges = ["xs.slice(0, 2)", "xs.take(2)", "xs.drop(0)"];
+fn test_a_record_reached_through_a_list_made_from_a_frozen_one_cannot_be_written() {
+    const MADE: &str = r#"range(0, 4).map(i => { "x": i, "s": "n${i}" })"#;
+    const LITERAL: &str = r#"[{ "x": 0, "s": "a" }, { "x": 1, "s": "b" }, { "x": 2, "s": "c" }]"#;
     let writes = [
-        "r[0][\"s\"] = \"w\"\n  r[0][\"x\"] = 7",
-        "val e = r[0]\n  e[\"s\"] = \"w\"\n  e[\"x\"] = 7",
-        "r.for(e =>\n    if e[\"x\"] == 0 then\n      e[\"s\"] = \"w\"\n      e[\"x\"] = 7\n  )",
+        r#"v.slice(0, 2)[0]["x"] = 9"#,
+        r#"v.take(2).for(r => r["x"] = 9)"#,
+        r#"v.drop(1).for(r => r["s"] = "z")"#,
+        r#"reverse(v)[0]["x"] = 9"#,
+        r#"chunk(v, 2)[0][0]["x"] = 9"#,
+        r#"v.sliding(2)[1][0]["x"] = 9"#,
+        r#"pairwise(v)[0][1]["x"] = 9"#,
+        r#"v.drop(1).take(1)[0]["x"] = 9"#,
+        r#"reverse(v.slice(1, 3))[0]["x"] = 9"#,
+        r#"concat(v.drop(1), v.take(1)).for(r => r["x"] = 9)"#,
+        "val d = v.drop(1)\n    val e = d[0]\n    e[\"x\"] = 9",
+        "val e = find(v.take(2), r => true)\n    if e != null then e[\"x\"] = 9",
+        "val d = v.slice(0, 2)\n    val e = pop(d)\n    if e != null then e[\"x\"] = 9",
+        "val d = v.take(2)\n    d.for(r => r[\"x\"] = 9)\n    print(toString(d))",
     ];
-    let mut calls = String::new();
-    let mut n = 0;
-    for range in ranges {
-        for write in writes {
-            source.push_str(&format!(
-                r#"val f{n} = (xs: P[]): Null =>
-  val r = {range}
-  {write}
-  print("${{r[0]["s"]}} ${{r[0]["x"]}} ${{xs[0]["s"]}} ${{xs[0]["x"]}}")
-"#
-            ));
-            calls.push_str(&format!("  f{n}(frozen(range(0, 3).map((i): P => {{ \"x\": i, \"s\": \"n\" }})))\n"));
-            n += 1;
-        }
-    }
-    source.push_str(&format!("val main = (): Null =>\n{calls}main()\n"));
-    let want = vec!["w 7 n 0".to_string(); n];
+    let cases: Vec<(&str, &str, &str)> =
+        [MADE, LITERAL].iter().flat_map(|value| writes.iter().map(move |w| ("P[]", *value, *w))).collect();
+    let prelude = "import { concat, find, take, drop, sliding, pairwise } from \"std/iter\"\nimport { chunk } from \"std/array\"";
+    assert_writes_fault_with(prelude, &cases);
+}
+
+/// The list made from a frozen one is an ordinary list; only the records in it are the frozen ones.
+#[test]
+fn test_a_list_made_from_a_frozen_one_can_be_written() {
+    let source = r#"import { take, drop } from "std/iter"
+val main = (): Null =>
+  val f: P[] = frozen(range(0, 3).map((i): P => { "x": i, "s": "n${toString(i)}" }))
+  val lists: P[][] = [f.slice(0, 3), f.take(3), f.drop(0), reverse(reverse(f))]
+  range(0, length(lists)).for(j =>
+    val d = lists[j]
+    push(d, { "x": 7, "s": "p" })
+    d[0] = { "x": 8, "s": "q" }
+    d[0]["x"] = 9
+    val last = pop(d)
+    if last != null then last["x"] = 10
+    print("${d} ${last}")
+  )
+  val own = { ...f[1] }
+  own["x"] = 11
+  val shallow = shallowClone(f[2])
+  shallow["x"] = 13
+  print(toString(shallow))
+  val deep = deepClone(f.drop(1))
+  deep[0]["x"] = 12
+  print("${own} ${deep} ${f}")
+main()
+"#;
+    let made = r#"[{"x": 9, "s": "q"}, {"x": 1, "s": "n1"}, {"x": 2, "s": "n2"}] {"x": 10, "s": "p"}"#;
+    let mut want = vec![made.to_string(); 4];
+    want.push(r#"{"x": 13, "s": "n2"}"#.to_string());
+    want.push(r#"{"x": 11, "s": "n1"} [{"x": 12, "s": "n1"}, {"x": 2, "s": "n2"}] [{"x": 0, "s": "n0"}, {"x": 1, "s": "n1"}, {"x": 2, "s": "n2"}]"#.to_string());
+    let source = format!("{WRITE_PRELUDE}import {{ length }} from \"std/array\"\nimport {{ shallowClone }} from \"std/object\"\n{source}");
     assert_eq!(run(&source), want);
     assert_eq!(run_no_opt(&source), want);
+}
+
+/// A conversion to a narrower record type makes a copy, which can be written, and it makes one from a
+/// union as it does from the record type itself.
+#[test]
+fn test_a_narrower_copy_of_a_frozen_record_from_a_union_can_be_written() {
+    let source = r#"type W = { "n": Int32, "m": Int32 }
+type N = { "n": Int32 }
+val pick = (b: Boolean): W | N =>
+  val w: W = { "n": 1, "m": 2 }
+  return w
+val asVal = (): Null =>
+  val u: W | N = frozen(pick(true))
+  val n: N = u
+  n["n"] = 5
+  print("${n} ${u}")
+val asVar = (): Null =>
+  var u: W | N = frozen(pick(true))
+  val n: N = u
+  n["n"] = 5
+  print("${n} ${u}")
+val plain = (): Null =>
+  val w: W = frozen({ "n": 1, "m": 2 })
+  val n: N = w
+  n["n"] = 5
+  print("${n} ${w}")
+val main = (): Null =>
+  asVal()
+  asVar()
+  plain()
+main()
+"#;
+    let want = [
+        r#"{"n": 5} {"n": 1, "m": 2}"#,
+        r#"{"n": 5} {"n": 1, "m": 2}"#,
+        r#"{"n": 5} {"n": 1, "m": 2}"#,
+    ];
+    let source = format!("{WRITE_PRELUDE}{source}");
+    assert_eq!(run(&source), want);
+    assert_eq!(run_no_opt(&source), want);
+}
+
+/// A record held by a narrowed record can make the narrowing on its own.
+#[test]
+fn test_a_copy_narrowed_only_in_a_record_it_holds_can_be_written() {
+    let source = r#"type W = { "n": Int32, "m": Int32 }
+type N = { "n": Int32 }
+type HW = { "r": W, "o": W | Null, "k": Int32 }
+type HN = { "r": N, "o": N | Null, "k": Int32 }
+val pick = (): HW | HN =>
+  val h: HW = { "r": { "n": 1, "m": 2 }, "o": { "n": 3, "m": 4 }, "k": 5 }
+  return h
+val main = (): Null =>
+  val u: HW | HN = frozen(pick())
+  val h: HN = u
+  h["k"] = 9
+  h["r"]["n"] = 7
+  val o = h["o"]
+  if o != null then o["n"] = 8
+  print("${h} ${u}")
+main()
+"#;
+    let want = [r#"{"r": {"n": 7}, "o": {"n": 8}, "k": 9} {"r": {"n": 1, "m": 2}, "o": {"n": 3, "m": 4}, "k": 5}"#];
+    assert_eq!(run(&format!("{WRITE_PRELUDE}{source}")), want);
+}
+
+/// The member of a union that is held as it is stays the frozen value.
+#[test]
+fn test_a_frozen_union_member_held_as_its_own_type_cannot_be_written() {
+    let source = r#"type W = { "n": Int32, "m": Int32 }
+type N = { "n": Int32 }
+val pick = (): W | N =>
+  val n: N = { "n": 1 }
+  return n
+val main = (): Null =>
+  val u: W | N = frozen(pick())
+  val n: N = u
+  n["n"] = 5
+  print("WRITTEN")
+main()
+"#;
+    let stderr = run_failing_binary(&format!("{WRITE_PRELUDE}{source}"));
+    assert!(stderr.contains(FROZEN_WRITE), "{stderr}");
+}
+
+#[test]
+fn test_a_partial_application_of_a_writer_writes_nothing_until_completed() {
+    let source = r#"val main = (): Null =>
+  val f = frozen([1, 2])
+  val p = push(f,)
+  val q = set(f, 0,)
+  print(toString(f))
+  p(4)
+main()
+"#;
+    let source = format!("{WRITE_PRELUDE}{source}");
+    assert_eq!(run_failing_binary_stdout(&source).trim(), "[1, 2]");
+    assert!(run_failing_binary(&source).contains(FROZEN_WRITE));
+}
+
+#[test]
+fn test_freezing_a_frozen_value_again_leaves_it_as_it_is() {
+    let source = r#"import { drop } from "std/iter"
+val xs: Int32[] = [0, 1, 2, 3]
+val main = (): Null =>
+  print(toString(removeAt(xs, 0)))
+  val f = frozen(xs)
+  val records: P[] = frozen(range(0, 3).map((i): P => { "x": i, "s": "n" }))
+  val reading = async(() => range(0, 20000).reduce(0, (acc, i) => acc + f[i % 3] + records[i % 3]["x"]))
+  range(0, 2000).for(_ =>
+    val g = frozen(f)
+    val again = frozen(records)
+    val part = frozen(records.drop(1))
+  )
+  print(toString(await(reading)))
+  print("${f} ${records}")
+main()
+"#;
+    assert_eq!(run(&format!("{WRITE_PRELUDE}{source}")), [
+        "0",
+        "59998",
+        r#"[1, 2, 3] [{"x": 0, "s": "n"}, {"x": 1, "s": "n"}, {"x": 2, "s": "n"}]"#,
+    ]);
 }
 
 /// What a frozen closure captured is frozen with it, in a copy of its own: the closure cannot write

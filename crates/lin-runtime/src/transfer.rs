@@ -425,7 +425,7 @@ unsafe fn copy_array<const LOCAL: bool>(src: *const LinArray) -> *mut LinArray {
         crate::array::fix_length(dst);
     }
     if !LOCAL && (*src)._pad3[2] & crate::array::FROZEN_LIST != 0 {
-        crate::array::freeze_header(dst);
+        crate::array::freeze_header(dst, false);
     }
     dst
 }
@@ -926,7 +926,7 @@ pub(crate) unsafe fn copy_only_reads(thunk: *const u8) -> bool {
                 let a = word as *const LinArray;
                 a.is_null()
                     || crate::array::elements_are_flat_records(a)
-                    || ((*a)._pad3[2] != crate::array::LIST_VIEW
+                    || ((*a)._pad3[2] & crate::array::LIST_VIEW == 0
                         && !matches!((*a).elem_tag, 0xFF | crate::array::SEALED_ARRAY_TAG | crate::array::SEALED_PTR_ARRAY_TAG))
             }
             _ => false,

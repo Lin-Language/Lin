@@ -379,8 +379,6 @@ pub struct Codegen<'ctx> {
     /// that mode, where every record field write checks the written object's layout against it.
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     copied_records: lin_ir::ir::CopiedRecords,
-    /// The record layouts the program is known never to write, by `lin_ir::immut::record_node_key`.
-    pub immutable_layouts: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     /// The parameters of emitted functions that only read a converted copy, by symbol and position.
     reading_params: std::collections::HashSet<(String, usize)>,
     /// Set while a record is converted for a parameter that only reads it, which needs no mark.
@@ -549,7 +547,6 @@ impl<'ctx> Codegen<'ctx> {
             rc_untaken: Vec::new(),
             verify_immut: None,
             copied_records: Default::default(),
-            immutable_layouts: None,
             reading_params: Default::default(),
             converting_for_reader: false,
             conversion_helpers: Default::default(),
@@ -768,18 +765,6 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Set by the driver before any module is compiled: the records whose stores must look for a
     /// read-only copy.
-    /// Whether a list of `elem` may hold frozen records that the program writes.
-    pub(crate) fn may_write_frozen_element(&self, elem: &Type) -> bool {
-        match elem {
-            Type::Object { fields, .. } => {
-                self.copied_records.may_freeze_record(fields.keys())
-                    && !self.immutable_layouts.as_ref().is_some_and(|set| set.contains(&lin_ir::immut::record_node_key(&Self::record_layout_key(fields))))
-            }
-            Type::Null | Type::Bool | Type::Str | Type::StrLit(_) | Type::IntLit(_) => false,
-            _ => !elem.is_flat_scalar() && self.copied_records.freezes(),
-        }
-    }
-
     pub fn set_copied_records(&mut self, copied: lin_ir::ir::CopiedRecords) {
         self.copied_records = copied;
     }

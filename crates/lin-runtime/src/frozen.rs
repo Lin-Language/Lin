@@ -206,7 +206,10 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
         return;
     }
     // A list already immortal keeps its storage, as other threads may be reading it.
-    let sealed = already_sealed(crate::string::rc_peek(&(*arr).refcount));
+    let count = crate::string::rc_peek(&(*arr).refcount);
+    let sealed = already_sealed(count);
+    // A module global or a constant, which other threads can reach before it is sealed here.
+    let visible = count >= crate::string::SHARED_FLAG;
     let mark = marking();
     if sealed && (!mark || (*arr)._pad3[2] & crate::array::FROZEN_LIST != 0) {
         return; // nothing left to do (also breaks any accidental sharing/cycle)
@@ -306,7 +309,7 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
         let rc = &mut (*arr).refcount as *mut u32;
         set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
         if mark {
-            crate::array::freeze_header(arr);
+            crate::array::freeze_header(arr, visible);
         }
         return;
     }
@@ -316,7 +319,7 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
         set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
     }
     if mark {
-        crate::array::freeze_header(arr);
+        crate::array::freeze_header(arr, visible);
     }
     if (*arr).elem_tag == SEALED_PTR_ARRAY_TAG {
         let slots = (*arr).data as *const *mut u8;

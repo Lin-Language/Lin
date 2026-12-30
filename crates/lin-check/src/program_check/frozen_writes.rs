@@ -73,8 +73,9 @@ struct Check<'p, 'a> {
     errors: Vec<(Option<String>, Diagnostic)>,
 }
 
-/// Whether a value of type `from` is used as one of type `to` as it is. A record used as a narrower
-/// one, or a list of numbers as one of wider numbers, is a copy, which can be written.
+/// Whether a value of type `from` is used as one of type `to` as it is, whichever member of a union it
+/// is. A record used as a narrower one, or a list of numbers as one of wider numbers, is a copy,
+/// which can be written.
 fn as_is(from: &Type, to: &Type) -> bool {
     if from == to {
         return true;
@@ -87,7 +88,7 @@ fn as_is(from: &Type, to: &Type) -> bool {
         (Type::Object { fields: a, .. }, Type::Object { fields: b, .. }) => {
             a.len() == b.len() && a.iter().all(|(k, a)| b.get(k).is_some_and(|b| as_is(a, b)))
         }
-        (Type::Union(members), _) => members.iter().any(|m| as_is(m, to)),
+        (Type::Union(members), _) => members.iter().filter(|m| **m != Type::Null).all(|m| as_is(m, to)),
         (_, Type::Union(members)) => members.iter().any(|m| as_is(from, m)),
         _ => false,
     }
@@ -185,7 +186,7 @@ impl<'p, 'a> Check<'p, 'a> {
     fn targets(&self, m: usize, e: &'a TypedExpr) -> Vec<&'a TypedExpr> {
         match e {
             TypedExpr::IndexSet { object, .. } => vec![object],
-            TypedExpr::Call { func, args, .. } => match self.resolve(m, func) {
+            TypedExpr::Call { func, args, partial: false, .. } => match self.resolve(m, func) {
                 Callee::Intrinsic(name) => match name.as_str() {
                     "lin_push" | "lin_array_set" | "lin_object_set" | "lin_list_remove_at" | "lin_list_move_last" => {
                         args.first().into_iter().collect()
@@ -317,7 +318,7 @@ impl<'p, 'a> Check<'p, 'a> {
     /// `frozen(x)` seals `x` itself, so later statements of the block find it frozen.
     fn seal_argument(&mut self, m: usize, s: &'a TypedStmt) {
         let (TypedStmt::Val { value, .. } | TypedStmt::Var { value, .. } | TypedStmt::Expr(value)) = s else { return };
-        let TypedExpr::Call { func, args, .. } = strip_coerce(value) else { return };
+        let TypedExpr::Call { func, args, partial: false, .. } = strip_coerce(value) else { return };
         if !matches!(self.resolve(m, func), Callee::Intrinsic(name) if name == "lin_freeze") {
             return;
         }
@@ -420,7 +421,7 @@ impl<'p, 'a> Check<'p, 'a> {
             None => "this value".to_string(),
         };
         let d = Diagnostic::error(span, format!("cannot write to {what}: it is frozen, and this write would fail"))
-            .with_help("`frozen(...)` makes a value and everything in it read-only. Write to a copy instead (`[...list]`, `{ ...value }` or `deepClone(value)` from std/object), or make the change before freezing".to_string());
+            .with_help("`frozen(...)` makes a value and everything in it read-only. Write to a copy instead (`deepClone(value)` from std/object; `[...list]` and `{ ...value }` copy only the list or record itself), or make the change before freezing".to_string());
         self.errors.push((self.p.mods[m].key.map(str::to_string), d));
     }
 }

@@ -225,9 +225,10 @@ an opt-in `sealed` keyword; reinterpreting a wider value in place (unsound under
 #### Record arrays
 
 `R[]` is a pointer-backed array (`elem_tag` 0xFD): elements are shared records, so `rows[i]["f"] = v`
-reaches the element. `frozen()` repacks such arrays into the contiguous inline form (0xFE), unless the program
-writes a field of their record type; the form otherwise exists only for detached read-only copies; every compiled read dispatches on the runtime `elem_tag`, and
-an array built from a frozen source for further writes is 0xFD again.
+reaches the element. `frozen()` repacks such arrays into the contiguous inline form (0xFE) when the array is the
+only holder of its records; the form otherwise exists only for detached read-only copies. Every compiled read
+dispatches on the runtime `elem_tag`, and an array made from a frozen one is 0xFD again, its records still
+marked frozen.
 
 The columnar (0xFC) layout and the compile-time decision to build 0xFE arrays were deleted: neither fired on
 any benchmark (programs build arrays store-then-push), the compile-time inline flag gave arrays value
@@ -339,7 +340,7 @@ so a tree very deep along a non-tail field can still exhaust the stack). The top
 | **One-byte ASCII test.** The ASCII state of a string's hash word is bits 48-49, one byte, so the inline `charCode` and `length` load that byte instead of the word and two 64-bit constants | `lin-common/hash.rs`, codegen `string_is_ascii` | | interp −1.2% instructions |
 | **Immortal constants.** String literals are rodata `LinString`s (no runtime call); read-only constant scalar tables and empty array literals are immortal rodata keyed by their bytes, and so are literals of constant strings or of such lists when nothing can write to them or to a list inside them; a large literal of constants that may be written is one runtime copy of such data, not an allocation and stores per row (LLVM's register allocator is far from linear in them); any other list literal of over 2,048 written values is built a part at a time, each part in its own unoptimised, never-inlined function (`lin-ir/src/split_literals.rs`); capture-free function values are static immortal closures | codegen `literals.rs`, `data/const_data.rs` | `be8dc80d`, #769, #731, #733 | |
 | **Record field names are compile-time constants** in the descriptors | codegen | #945 | |
-| **`frozen()` repacks** pointer-backed record arrays to the inline 0xFE form, where no field of the record type is written, and makes the graph immortal and read-only | runtime `frozen.rs` | `46cc61f7` | RAPTOR PREP ~1.7 s → ~0.96 s when the port freezes its load-once data |
+| **`frozen()` repacks** pointer-backed record arrays whose records nothing else holds to the inline 0xFE form, and makes the graph immortal and read-only | runtime `frozen.rs` | `46cc61f7` | RAPTOR PREP ~1.7 s → ~0.96 s when the port freezes its load-once data |
 
 ### 2.2 Ownership and reference counting
 

@@ -211,7 +211,7 @@ val table = frozen([10, 20, 30, 40])
 // read table[i] from any thread, lock-free
 ```
 
-A frozen value is read-only, and every thread uses the same value. Writing to it is a compile error where the compiler can see that it is frozen, and otherwise a runtime fault. A copy (`[...list]`, `{ ...value }`, `deepClone`) can be written.
+A frozen value is read-only, and every thread uses the same value. Writing to it is a compile error where the compiler can see that it is frozen, and otherwise a runtime fault. A list made from a frozen list can be written, but the values in it are still frozen. `deepClone` makes a copy which can be written throughout.
 
 ## Transferability rules
 
