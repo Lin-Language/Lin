@@ -341,6 +341,8 @@ pub struct Codegen<'ctx> {
     arg_extremes: HashMap<lir::FuncId, Vec<lin_ir::arg_extreme::ArgExtreme>>,
     /// Whether any module compiled so far carried an unroll hint (decides the diagnostic handler).
     unroll_hint_used: bool,
+    /// Some loop is marked short, so IRCE runs apart from the pipeline.
+    short_loops_used: bool,
     /// The guards to inline ahead of the main pipeline (`lin_ir::guard_inline`), by symbol.
     guards: Vec<String>,
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
@@ -535,6 +537,7 @@ impl<'ctx> Codegen<'ctx> {
             scan_loops: Default::default(),
             arg_extremes: Default::default(),
             unroll_hint_used: false,
+            short_loops_used: false,
             guards: Vec::new(),
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             static_record_globals: std::cell::RefCell::new(HashMap::new()),
@@ -1378,7 +1381,15 @@ impl<'ctx> Codegen<'ctx> {
             PASS_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).clear();
             unsafe { llvm_sys::core::LLVMContextSetDiagnosticHandler(ctx, Some(pass_diagnostic_handler), std::ptr::null_mut()) };
         }
-        let result = self.module.run_passes(&pipeline, &machine, options).map_err(|e| e.to_string());
+        let run = |passes: &str| self.module.run_passes(passes, &machine, PassBuilderOptions::create()).map_err(|e| e.to_string());
+        let result = if self.short_loops_used {
+            run(pipeline.trim_end_matches(IRCE_SUFFIX)).and_then(|()| {
+                self.exempt_short_loops_from_irce();
+                run(&IRCE_SUFFIX[1..])
+            })
+        } else {
+            self.module.run_passes(&pipeline, &machine, options).map_err(|e| e.to_string())
+        };
         if self.unroll_hint_used {
             unsafe { llvm_sys::core::LLVMContextSetDiagnosticHandler(ctx, previous.0, previous.1) };
             let errors = std::mem::take(&mut *PASS_ERRORS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -5727,8 +5738,14 @@ impl<'ctx> Codegen<'ctx> {
                             ir_block_exit.insert(block.id, self.builder.get_insert_block().unwrap());
                         }
                         let br = self.builder.unconditional_branch(target_bb);
+                        // A jump to a header from a block made after it is a back edge.
+                        let short = block.id.0 > target.0
+                            && func.blocks.iter().any(|b| b.id == *target && b.label.as_deref() == Some(lin_ir::lower::ROW_LOOP_HEADER));
                         if self.range_loops.latches.get(&func.id).is_some_and(|latches| latches.contains(&block.id)) {
                             self.mark_loop_unroll_full(br);
+                        } else if short {
+                            self.mark_loop_short(br);
+                            self.short_loops_used = true;
                         }
                     }
                     Terminator::CondJump { cond, then_block, else_block } => {

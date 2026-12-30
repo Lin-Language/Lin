@@ -17516,3 +17516,65 @@ fn test_fault_calls_do_not_count_against_inlining() {
     let _ = std::fs::remove_file(&bin);
     let _ = std::fs::remove_file(format!("{}.ll", bin.display()));
 }
+
+/// The optimised IR of `source`, and what running it prints.
+fn optimised_ir_and_run(source: &str) -> (String, std::process::Output) {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_irce_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_irce_{id}"));
+    std::fs::write(&src, source).unwrap();
+    let out = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_BUILD_CACHE", "0")
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(format!("{}.ll", bin.display())).unwrap();
+    let run = std::process::Command::new(&bin).output().unwrap();
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(format!("{}.ll", bin.display()));
+    (ir, run)
+}
+
+// A loop over one row of a table of offsets usually runs a few times, so it is not split into the
+// loops which run without bounds checks; it checks every read, and faults as before. A loop whose
+// bounds are not neighbouring elements of one list is still split.
+#[test]
+fn test_loop_over_a_table_row_is_not_split() {
+    let program = |end: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ arrayAllocateFilled, push, slice }} from "std/array"
+
+val reach = (open: Int32[], shut: Int32[], cost: Int32[], w: Int32, t: Int32): Int32 =>
+  var best = 1000000
+  range(open[w], {end}).for(i =>
+    if shut[i] >= t && t + cost[i] < best then
+      best = t + cost[i]
+  )
+  return best
+
+val open: Int32[] = []
+range(0, 21).for(i => open.push(i * 30))
+val shut = arrayAllocateFilled(600, 50)
+val cost = arrayAllocateFilled(600, 3)
+var total = 0
+range(0, 19).for(w => total = total + reach(open, shut, cost, w, w))
+print("${{total}}")
+print("${{reach(open, shut.slice(0, 40), cost, 1, 0)}}")
+"#
+        )
+    };
+    for (end, split) in [("open[w + 1]", false), ("open[w + 2]", true)] {
+        let (ir, run) = optimised_ir_and_run(&program(end));
+        assert_eq!(ir.contains("main.exit.selector"), split, "{end}:\n{ir}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "228\n", "{end}");
+        let fault = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && fault.contains("out of bounds"), "{end}: {fault}");
+    }
+}
