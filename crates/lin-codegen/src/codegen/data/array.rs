@@ -338,7 +338,7 @@ impl<'ctx> Codegen<'ctx> {
 
         // Cold grow path: the runtime push reallocates, stores, and bumps len — byte-identical.
         self.builder.position_at_end(grow_b);
-        self.builder.call(push_fn, &[arr_ptr.into(), val.into()], "");
+        self.call_cold(push_fn, &[arr_ptr.into(), val.into()]);
         self.builder.unconditional_branch(cont_b);
 
         // Fast path: data = *(ptr*)(arr + 24); data[len] = val; len = len + 1
@@ -488,7 +488,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(slow, slow_b, fast_b);
 
         self.builder.position_at_end(slow_b);
-        self.builder.call(push_fn, &[arr_ptr.into(), elem_ptr.into()], "");
+        self.call_cold(push_fn, &[arr_ptr.into(), elem_ptr.into()]);
         self.builder.unconditional_branch(cont_b);
 
         self.builder.position_at_end(fast_b);
@@ -709,7 +709,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(grow_b);
         let push = self.get_or_declare_fn("lin_flat_array_push_bool",
             self.context.void_type().fn_type(&[ptr_ty.into(), i8_ty.into()], false));
-        self.builder.call(push, &[arr_ptr.into(), byte.into()], "");
+        self.call_cold(push, &[arr_ptr.into(), byte.into()]);
         self.builder.unconditional_branch(done_b);
 
         self.builder.position_at_end(tagged_b);
@@ -718,7 +718,7 @@ impl<'ctx> Codegen<'ctx> {
         self.push_scalar_slot(arr_ptr, tag, payload, |cg| {
             let cell = cg.entry_alloca(cg.context.i64_type(), "arr_cell");
             cg.builder.store(cell, payload);
-            cg.builder.call(cg.rt.array_push, &[arr.into(), cell.into(), tag.into()], "arr_push");
+            cg.call_cold(cg.rt.array_push, &[arr.into(), cell.into(), tag.into()]);
         });
         self.builder.unconditional_branch(done_b);
         self.builder.position_at_end(done_b);
@@ -787,6 +787,7 @@ impl<'ctx> Codegen<'ctx> {
             };
             let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "flat_data");
             self.tbaa_tag_hdr(data_raw); // TBAA: header field — doesn't alias element stores → LICM-hoistable
+            self.mark_header_load(data_raw);
             let data_ptr = data_raw.into_pointer_value();
             let uidx = self.unsigned_index(idx);
             let elem_ptr = unsafe {
@@ -807,6 +808,7 @@ impl<'ctx> Codegen<'ctx> {
         };
         let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "flat_data");
         self.tbaa_tag_hdr(data_raw);
+        self.mark_header_load(data_raw);
         let data_ptr = data_raw.into_pointer_value();
 
         // len = *(u64*)(arr + 8)
@@ -816,6 +818,7 @@ impl<'ctx> Codegen<'ctx> {
         };
         let len_raw = self.builder.load(i64_ty, len_ptr, "flat_len");
         self.tbaa_tag_hdr(len_raw);
+        self.mark_header_load(len_raw);
         let len = len_raw.into_int_value();
 
         // Positive-only (spec §7.1): one unsigned compare catches both `idx >= len` and a negative `idx`
@@ -877,6 +880,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.load(i64_ty, field, "early_len")
             };
             self.tbaa_tag_hdr(value);
+            self.mark_header_load(value);
             self.assume_noundef(value);
         }
     }
@@ -1120,7 +1124,7 @@ impl<'ctx> Codegen<'ctx> {
         let payload_p = unsafe { self.builder.gep(i8_ty, tagged, &[i64_ty.const_int(8, false)], "bpush_payload_p") };
         let payload = self.builder.load(i64_ty, payload_p, "bpush_payload").into_int_value();
         self.push_scalar_slot(arr, tag, payload, |cg| {
-            cg.builder.call(push_dyn, &[arr.into(), tagged.into()], "");
+            cg.call_cold(push_dyn, &[arr.into(), tagged.into()]);
         });
         self.builder.unconditional_branch(done_bb);
 
@@ -1313,6 +1317,7 @@ impl<'ctx> Codegen<'ctx> {
             };
             let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "fset_data");
             self.tbaa_tag_hdr(data_raw); // TBAA: header field — doesn't alias element stores → LICM-hoistable
+            self.mark_header_load(data_raw);
             let data_ptr = data_raw.into_pointer_value();
             let uidx = self.unsigned_index(idx);
             let elem_ptr = unsafe {
@@ -1329,12 +1334,14 @@ impl<'ctx> Codegen<'ctx> {
         };
         let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "fset_data");
         self.tbaa_tag_hdr(data_raw);
+        self.mark_header_load(data_raw);
         let data_ptr = data_raw.into_pointer_value();
         let len_ptr = unsafe {
             self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(8, false)], "fset_len_p")
         };
         let len_raw = self.builder.load(i64_ty, len_ptr, "fset_len");
         self.tbaa_tag_hdr(len_raw);
+        self.mark_header_load(len_raw);
         let len = len_raw.into_int_value();
 
         let actual = self.unsigned_index(idx);
@@ -1510,6 +1517,7 @@ impl<'ctx> Codegen<'ctx> {
         let flag_p = unsafe { self.builder.gep(i8_ty, arr, &[at], "lro_p") };
         let flag = self.builder.load(i8_ty, flag_p, "lro");
         self.tbaa_tag_hdr(flag);
+        self.mark_header_load(flag);
         // A tuple's list takes element writes.
         let writes = i8_ty.const_int(u64::from(!4u8), false);
         self.builder.and(flag.into_int_value(), writes, "lro_w")
@@ -1561,7 +1569,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(ok_b);
     }
 
-    /// Remove the last element of a list whose static element type is a number or a record. Where the
+    /// Remove the last element of a list whose static element type is a number, a `Boolean` or a record. Where the
     /// list holds it as `tag` says, is not empty and may be shortened, all there is to do is shorten it
     /// and, for a record (`record` is its layout), give up the slot's reference; anything else goes to
     /// `remove`, which also raises the faults.
@@ -1616,7 +1624,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.unconditional_branch(cont_bb);
 
         self.builder.position_at_end(slow_bb);
-        self.builder.call(remove, &[arr.into(), idx.into()], "");
+        self.call_cold(remove, &[arr.into(), idx.into()]);
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
     }

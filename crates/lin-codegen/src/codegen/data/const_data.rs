@@ -38,6 +38,9 @@ struct Uses<'m> {
     escaping: HashSet<lir::Temp>,
 }
 
+/// The loop property [`Codegen::mark_loop_short`] sets.
+const SHORT_LOOP: &str = "lin.loop.short";
+
 impl<'m> Uses<'m> {
     fn new(func: &'m lir::LinFunction) -> Self {
         let mut uses = Uses::default();
@@ -360,6 +363,41 @@ impl<'ctx> Codegen<'ctx> {
             llvm_sys::core::LLVMReplaceMDNodeOperandWith(id.as_value_ref(), 0, llvm_sys::core::LLVMValueAsMetadata(id.as_value_ref()));
         }
         let _ = br.set_metadata(id, self.context.get_kind_id("llvm.loop"));
+    }
+
+    /// Mark the loop closed by back edge `br` as one which usually runs a few times.
+    pub(crate) fn mark_loop_short(&self, br: inkwell::values::InstructionValue<'ctx>) {
+        use inkwell::values::AsValueRef;
+        let hint = self.context.metadata_node(&[self.context.metadata_string(SHORT_LOOP).into()]);
+        let id = self.context.metadata_node(&[self.context.metadata_string("loop").into(), hint.into()]);
+        unsafe {
+            llvm_sys::core::LLVMReplaceMDNodeOperandWith(id.as_value_ref(), 0, llvm_sys::core::LLVMValueAsMetadata(id.as_value_ref()));
+        }
+        let _ = br.set_metadata(id, self.context.get_kind_id("llvm.loop"));
+    }
+
+    /// Tell IRCE to leave the loops marked short alone, with the tag it puts on a loop it has
+    /// already split. To be run between the pipeline and IRCE.
+    pub(crate) fn exempt_short_loops_from_irce(&self) {
+        let loop_kind = self.context.get_kind_id("llvm.loop");
+        let split_kind = self.context.get_kind_id("loop_constrainer.loop.clone");
+        for function in self.module.get_functions() {
+            for block in function.get_basic_blocks() {
+                let Some(terminator) = block.get_terminator() else { continue };
+                let Some(id) = terminator.get_metadata(loop_kind) else { continue };
+                let named = |property: &inkwell::values::BasicMetadataValueEnum<'ctx>| {
+                    let inkwell::values::BasicMetadataValueEnum::MetadataValue(node) = property else { return false };
+                    node.get_node_values().into_iter().flatten().next().is_some_and(|name| {
+                        matches!(name, inkwell::values::BasicMetadataValueEnum::MetadataValue(name)
+                            if name.get_string_value().is_some_and(|s| s == SHORT_LOOP.as_bytes()))
+                    })
+                };
+                let short = id.get_node_values().into_iter().flatten().skip(1).any(|property| named(&property));
+                if short {
+                    let _ = terminator.set_metadata(self.context.metadata_node(&[]), split_kind);
+                }
+            }
+        }
     }
 
     /// Ask LLVM to unroll the loop closed by `br` by `count`, whatever its trip count.

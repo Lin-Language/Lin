@@ -1530,6 +1530,34 @@ pub(crate) fn immutable_pinned(facts: &Facts, writes: &crate::rc_elide::Writes, 
     answer
 }
 
+/// Whether `t` is read through fields only, of records no instruction can write a field of, from a parameter or an
+/// immutable module `val`: what `t` holds is held for as long as the function runs. A parameter is held by the
+/// caller, and a self tail call takes a reference for what it hands a parameter the loop releases. (A record literal
+/// of the function is left out: a later step that drops it may rebuild it in place.)
+fn pinned_field_read(facts: &Facts, writes: &crate::rc_elide::Writes, t: Temp) -> bool {
+    fn held(facts: &Facts, writes: &crate::rc_elide::Writes, t: Temp, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match facts.defs(t) {
+            [] => facts.func.params.iter().any(|(p, _)| *p == t),
+            [Instruction::Copy { src, .. } | Instruction::Bind { src, .. }] => held(facts, writes, *src, depth + 1),
+            [Instruction::FieldGet { object, obj_ty, .. }] => writes.immutable_value(obj_ty) && held(facts, writes, *object, depth + 1),
+            [Instruction::GlobalValGet { immutable, .. }] => *immutable,
+            _ => false,
+        }
+    }
+    let mut read = t;
+    for _ in 0..16 {
+        match facts.defs(read) {
+            [Instruction::Copy { src, .. } | Instruction::Bind { src, .. }] => read = *src,
+            [Instruction::FieldGet { .. }] => return held(facts, writes, read, 0),
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Whether some instruction that may change `container` ([`may_change_container`]) runs while a member of `group` (a
 /// borrowed read out of it) is live or is used by it.
 fn container_may_change_under(facts: &Facts, writes: &crate::rc_elide::Writes, live: &crate::liveness::Liveness, group: &[Temp], container: Temp) -> bool {
@@ -3682,6 +3710,7 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
     {
         let any_root = classes.iter().any(|c| c.root_slot.is_some());
         let keeps = crate::append_borrow::Keeps::new(func, writes);
+        let facts = Facts::new(func);
         let (_, live_out) = compute_live(&effs, &term_effs);
         for b in 0..nb {
             if !reach[b] {
@@ -3715,7 +3744,8 @@ pub(crate) fn run_fn(func: &mut LinFunction, stats: &mut Stats, arity: &Env, wri
                     for c in across.iter() {
                         if classes[c].parent.is_some() && written != Some(c) {
                             // (a list element stays in its list past a store that cannot reach the list)
-                            let kept = leaves_heap || classes[c].rep.is_some_and(|t| keeps.keeps(t, &func.blocks[b].instructions[k]));
+                            let kept = leaves_heap
+                                || classes[c].rep.is_some_and(|t| keeps.keeps(t, &func.blocks[b].instructions[k]) || pinned_field_read(&facts, writes, t));
                             let mut pin = !kept;
                             if kept {
                                 let mut a = classes[c].parent;
