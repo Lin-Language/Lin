@@ -239,6 +239,8 @@ pub(crate) const MAP_READ_ONLY: u32 = 1;
 pub(crate) const MAP_UNION_COPIES: u32 = 2;
 /// Set with [`MAP_READ_ONLY`] on the map a shared record is copied into to be read through a map type.
 pub(crate) const MAP_RECORD_COPY: u32 = 4;
+/// Set with [`MAP_READ_ONLY`] on every map `frozen()` has sealed.
+pub(crate) const MAP_FROZEN: u32 = 8;
 
 /// OR-ed into `lin_map_alloc`'s `key_kind` argument by codegen for an unsigned-keyed map
 /// (`{ UInt64: V }` etc.); stripped into `LinMap::aux`.
@@ -1708,7 +1710,8 @@ pub unsafe extern "C" fn lin_map_string_slot(map: *const LinMap, key: *const Lin
 /// value in place; null when the entry is absent or holds something else.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_pointer_slot(map: *const LinMap, key: *const LinString, tag: u32) -> *mut *mut u8 {
-    if map_value(map, key).map_or(true, |value| value.tag as u32 != tag) {
+    // A null slot makes the caller store through the setters, which fault on a read-only map.
+    if (!map.is_null() && (*map).read_only & MAP_READ_ONLY != 0) || map_value(map, key).map_or(true, |value| value.tag as u32 != tag) {
         return std::ptr::null_mut();
     }
     let vk = (*map).value_kind;
@@ -1994,7 +1997,7 @@ pub unsafe extern "C" fn lin_prefetch_lookup(
         return;
     }
     // The record may have another layout than the one the offsets are of.
-    let size = *(record.add(4) as *const u32) as usize;
+    let size = crate::sealed::header_size(record);
     let mut mask = value_mask;
     while mask != 0 {
         let at = mask.trailing_zeros() as usize * 8;

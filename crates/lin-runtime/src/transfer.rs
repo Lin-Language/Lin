@@ -65,6 +65,8 @@ pub(crate) unsafe fn transfer_clone_value<const LOCAL: bool>(src: &TaggedVal) ->
         // The clone is a fresh TAG_RECORD owned by the worker thread — no aliasing with the source.
         let cloned = clone_sealed::<LOCAL>(src.payload as *const u8);
         TaggedVal { tag: TAG_RECORD, _pad: [0; 7], payload: cloned as u64 }
+    } else if src.tag == TAG_SUMNODE && !LOCAL && is_frozen(src.payload as *const u8) {
+        *src
     } else if src.tag == TAG_SUMNODE {
         // KEEP-PACKED-THROUGH-RECORD-FIELDS thread-transfer: a kept-packed `*SumNode` value MUST
         // NOT cross the thread boundary by pointer (it would alias → cross-thread double-free).
@@ -129,18 +131,39 @@ unsafe fn copy_map<const LOCAL: bool>(src: *const crate::map::LinMap) -> *mut cr
         }
     }
     crate::shape::copy_map_shape(dst, src);
+    if !LOCAL && (*src).read_only & crate::map::MAP_FROZEN != 0 {
+        (*dst).read_only |= crate::map::MAP_READ_ONLY | crate::map::MAP_FROZEN;
+    }
     dst
 }
 
 /// Deep-copy a sealed record (sealed-records Stages 1–2). Share-nothing: allocate a fresh struct of
 /// the same byte `size` (read from offset 4) carrying the same field descriptor (offset 8), copy the
 /// field bytes verbatim (this gets every SCALAR field right in one move), then — for each HEAP field
+/// Whether the header at `p` (a string, list, map, record or sum node) has the immortal count, so that
+/// every thread may use the value as it is.
+#[inline(always)]
+unsafe fn is_frozen(p: *const u8) -> bool {
+    crate::string::rc_is_frozen(crate::string::rc_peek(p.cast()))
+}
+
+/// A copy a conversion made of a frozen record stays read-only in the copy another thread is given.
+unsafe fn keep_frozen_mark(src: *const u8, fresh: *mut u8) {
+    let flags = crate::sealed::header_flags(src);
+    if flags & crate::sealed::FROZEN_BIT != 0 {
+        *(fresh as *mut u32).add(1) |= crate::sealed::READ_ONLY_BIT | crate::sealed::FROZEN_BIT;
+    }
+}
+
 /// Deep-copy a `*SumNode` for cross-thread transfer. Allocates a fresh SumNode of the same total
 /// size (read from header offset 4) and descriptor, byte-copies the header+payload, then recursively
 /// deep-clones any heap fields listed in the variant's SumDesc entry. The fresh node has refcount 1.
 pub(crate) unsafe fn clone_sumnode<const LOCAL: bool>(src: *mut u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
+    }
+    if !LOCAL && is_frozen(src) {
+        return src;
     }
     once_on_path(src, |s| copy_sumnode::<LOCAL>(s.cast_mut()))
 }
@@ -150,6 +173,9 @@ unsafe fn copy_sumnode<const LOCAL: bool>(src: *mut u8) -> *mut u8 {
     let size = crate::sealed::header_size(src);
     let desc = *((src.add(8)) as *const *const u8); // SumDesc ptr @ 8
     let fresh = crate::sumnode::lin_sumnode_alloc(size, desc);
+    if !LOCAL {
+        keep_frozen_mark(src, fresh);
+    }
     // Byte-copy the entire node (header + payload). The tag, scalar fields, and heap pointers are
     // all set; rc on fresh is 1 (correct), size and desc were set by alloc. Heap slots temporarily
     // ALIAS the source — fixed below via the variant's SumDesc heap-field table.
@@ -194,7 +220,7 @@ unsafe fn clone_sealed<const LOCAL: bool>(src: *const u8) -> *mut u8 {
     }
     // A frozen record is shared like a frozen array or map. A copy per thread would also put counts
     // that different threads write side by side on one cache line.
-    if crate::string::rc_is_frozen(crate::string::rc_peek(src.cast())) && !LOCAL {
+    if !LOCAL && is_frozen(src) {
         return src as *mut u8;
     }
     once_on_path(src, |s| copy_sealed::<LOCAL>(s))
@@ -206,6 +232,9 @@ unsafe fn copy_sealed<const LOCAL: bool>(src: *const u8) -> *mut u8 {
     let desc = *((src.add(8)) as *const *const u8);   // heap descriptor @ 8
     let named_desc = *((src.add(16)) as *const *const u8); // named descriptor @ 16 (SEALED_HEADER=24)
     let fresh = crate::sealed::lin_sealed_alloc(size, desc, named_desc);
+    if !LOCAL {
+        keep_frozen_mark(src, fresh);
+    }
     // Copy the field payload (everything past the 24-byte header). Scalars are now correct; heap
     // field slots currently ALIAS the source — fixed below. The header's rc/size/desc on `fresh`
     // are already correct from the alloc.
@@ -298,7 +327,7 @@ unsafe fn clone_sealed_ptr_array<const LOCAL: bool>(src: *const LinArray) -> *mu
         if sptr.is_null() {
             continue; // null slots don't occur in valid 0xFD arrays; skip to preserve length
         }
-        if flat {
+        if flat && (LOCAL || !is_frozen(sptr)) {
             crate::array::lin_sealed_ptr_array_push_owned(dst, copy_flat_record(sptr));
             continue;
         }
@@ -379,6 +408,9 @@ unsafe fn copy_array<const LOCAL: bool>(src: *const LinArray) -> *mut LinArray {
     crate::shape::copy_list_shape(dst, src);
     if (*src)._pad3[2] & crate::array::FIXED_LENGTH != 0 {
         crate::array::fix_length(dst);
+    }
+    if !LOCAL && (*src)._pad3[2] & crate::array::FROZEN_LIST != 0 {
+        crate::array::freeze_header(dst);
     }
     dst
 }

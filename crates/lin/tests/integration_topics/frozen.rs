@@ -286,3 +286,264 @@ else
 "#);
     assert_eq!(out, ["6", "2", "[0, 1, 2, 3]"]);
 }
+
+const WRITE_PRELUDE: &str = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, map, for, filter, reduce } from "std/iter"
+import { frozen, async, await, parallel, worker, request, close } from "std/async"
+import { push, pop, set, insertAt, removeAt, slice, sort, reverse } from "std/array"
+import { deepClone, merge } from "std/object"
+import { shuffleInPlace, seed } from "std/random"
+type P = { "x": Int32, "s": String }
+type F = { "x": Int32 }
+type A = { "kind": "a", "v": Int32 }
+type B = { "kind": "b", "w": String }
+"#;
+
+const FROZEN_WRITE: &str = "cannot write to a frozen value";
+
+/// For each `(type, value, write to v)`: the write fails on another thread and then on this one. It
+/// is under a condition, so that only the runtime can find it.
+fn assert_writes_fault(cases: &[(&str, &str, &str)]) {
+    for (ty, value, write) in cases {
+        let source = format!(
+            r#"{WRITE_PRELUDE}
+val write = (v: {ty}, go: Boolean): Null =>
+  if go then
+    {write}
+val main = (): Null =>
+  val f: {ty} = frozen({value})
+  val before = toString(f)
+  print(toString(await(async(() => write(f, true)))))
+  print(if toString(f) == before then "unchanged" else "CHANGED")
+  write(f, true)
+  print("WRITTEN")
+main()
+"#
+        );
+        let bin = compiled_ok(lin_cmd(), &source);
+        let out = Command::new(&bin).output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{ty} {write}: {stdout}");
+        assert!(stderr.contains(FROZEN_WRITE), "{ty} {write}: {stderr}");
+        let lines: Vec<&str> = stdout.lines().collect();
+        assert_eq!(lines.len(), 2, "{ty} {write}: {stdout}");
+        assert!(lines[0].contains(FROZEN_WRITE), "{ty} {write}: {stdout}");
+        assert_eq!(lines[1], "unchanged", "{ty} {write}: {stdout}");
+    }
+}
+
+#[test]
+fn test_every_write_to_a_frozen_list_faults() {
+    assert_writes_fault(&[
+        ("Int32[]", "[1, 2, 3]", "v[0] = 9"),
+        ("Int32[]", "[1, 2, 3]", "set(v, 1, 9)"),
+        ("Int32[]", "[1, 2, 3]", "push(v, 9)"),
+        ("Int32[]", "[1, 2, 3]", "print(toString(pop(v)))"),
+        ("Int32[]", "[1, 2, 3]", "print(toString(removeAt(v, 0)))"),
+        ("Int32[]", "[1, 2, 3]", "insertAt(v, 1, 9)"),
+        ("Int32[]", "[1, 2, 3]", "print(toString(shuffleInPlace(seed(1), v)))"),
+        ("Boolean[]", "[true, false]", "v[0] = false"),
+        ("String[]", r#"["a", "b"]"#, r#"v[0] = "z""#),
+        ("String[]", r#"["a", "b"]"#, r#"push(v, "z")"#),
+        ("P[]", r#"[{ "x": 1, "s": "a" }]"#, r#"v[0] = { "x": 2, "s": "b" }"#),
+        ("P[]", r#"[{ "x": 1, "s": "a" }]"#, r#"push(v, { "x": 2, "s": "b" })"#),
+        ("P[]", r#"[{ "x": 1, "s": "a" }]"#, r#"v[0]["x"] = 2"#),
+        ("P[]", r#"range(0, 3).map(i => { "x": i, "s": "n${i}" })"#, r#"v.for(p => p["x"] = 2)"#),
+        ("F[]", r#"range(0, 3).map(i => { "x": i })"#, r#"v[1]["x"] = 2"#),
+        ("Int32[][]", "[[1], [2]]", "v[1][0] = 9"),
+        ("Int32[][]", "[[1], [2]]", "push(v[1], 9)"),
+        ("[Int32, String]", r#"[1, "a"]"#, "v[0] = 9"),
+        ("AnyVal", "[1, 2, 3]", "v[0] = 9"),
+        ("(A | B)[]", r#"[{ "kind": "a", "v": 1 }]"#, "val e = v[0]\n    if e[\"kind\"] == \"a\" then e[\"v\"] = 2"),
+    ]);
+}
+
+#[test]
+fn test_every_write_to_a_frozen_map_faults() {
+    assert_writes_fault(&[
+        ("{ String: Int32 }", r#"{ "a": 1 }"#, r#"v["a"] = 2"#),
+        ("{ String: Int32 }", r#"{ "a": 1 }"#, r#"v["b"] = 2"#),
+        ("{ Int32: Int32 }", "{ 1: 1 }", "v[2] = 2"),
+        ("{ String: String }", r#"{ "a": "x" }"#, r#"v["a"] = "${v["a"]}y""#),
+        ("{ String: P }", r#"{ "k": { "x": 1, "s": "a" } }"#, "val e = v[\"k\"]\n    if e != null then e[\"x\"] = 2"),
+        ("{ String: Int32[] }", r#"{ "k": [1] }"#, "val e = v[\"k\"]\n    if e != null then push(e, 2)"),
+        ("{ String: Int32 }[]", r#"[{ "a": 1 }]"#, r#"v[0]["b"] = 2"#),
+        ("AnyVal", r#"{ "a": 1 }"#, r#"v["b"] = 2"#),
+    ]);
+}
+
+#[test]
+fn test_every_write_to_a_frozen_record_faults() {
+    assert_writes_fault(&[
+        ("P", r#"{ "x": 1, "s": "a" }"#, r#"v["x"] = 2"#),
+        ("P", r#"{ "x": 1, "s": "a" }"#, r#"v["s"] = "b""#),
+        ("{ \"in\": P, \"l\": Int32[] }", r#"{ "in": { "x": 1, "s": "a" }, "l": [1] }"#, r#"v["in"]["x"] = 2"#),
+        ("{ \"in\": P, \"l\": Int32[] }", r#"{ "in": { "x": 1, "s": "a" }, "l": [1] }"#, r#"push(v["l"], 2)"#),
+        ("A | B", r#"{ "kind": "a", "v": 1 }"#, "if v[\"kind\"] == \"a\" then v[\"v\"] = 2"),
+        ("F", r#"{ "x": 1 }"#, "val w: AnyVal = v\n    w[\"x\"] = 2"),
+    ]);
+}
+
+#[test]
+fn test_a_write_to_a_value_that_is_certainly_frozen_is_a_compile_error() {
+    let cases = [
+        "val f = frozen([1, 2])\nf[0] = 3\n",
+        "val f = frozen([1, 2])\npush(f, 3)\n",
+        "val main = (): Null =>\n  val f = frozen([1, 2])\n  f.push(3)\nmain()\n",
+        "val f = frozen([1, 2])\nprint(toString(pop(f)))\n",
+        "val f = frozen([1, 2])\nprint(toString(removeAt(f, 0)))\n",
+        "val f = frozen([1, 2])\ninsertAt(f, 0, 5)\n",
+        "val f = frozen([1, 2])\nset(f, 0, 5)\n",
+        "val f = frozen({ \"x\": 1 })\nf[\"x\"] = 3\n",
+        "val f: { String: Int32 } = frozen({ \"a\": 1 })\nf[\"b\"] = 3\n",
+        "val f = frozen([1, 2])\nval g = f\nval h = g\nh[0] = 3\n",
+        "val f = frozen({ \"l\": [1, 2] })\nf[\"l\"].push(3)\n",
+        "val f = frozen([[1, 2]])\nval row = f[0]\nrow[0] = 3\n",
+        "val { l } = frozen({ \"l\": [1] })\nl[0] = 2\n",
+        "val w = (a: Int32[]): Null => a[0] = 3\nval f = frozen([1, 2])\nw(f)\n",
+        "val w = (a: Int32[]): Null => push(a, 3)\nval v = (b: Int32[]): Null =>\n  val c = b\n  w(c)\nval f = frozen([1, 2])\nv(f)\n",
+        "val make = (): Int32[] => frozen([1, 2])\nval f = make()\nf[0] = 3\n",
+        "val make = (b: Boolean): Int32[] =>\n  if b then return frozen([1])\n  return frozen([2])\nval f = make(true)\nf[0] = 3\n",
+        "val main = (): Null =>\n  val a = [1, 2]\n  val f = frozen(a)\n  a[0] = 3\n  print(toString(f))\nmain()\n",
+        "val main = (): Null =>\n  val f = frozen([1, 2])\n  print(toString(await(async((): Null => f[0] = 3))))\nmain()\n",
+        "val f = frozen([1, 2])\nval main = (): Null =>\n  f[0] = 3\nmain()\n",
+    ];
+    for case in cases {
+        let out = run_expect_err(&format!("{WRITE_PRELUDE}{case}"));
+        assert!(out.contains("it is frozen"), "{case}: {out}");
+    }
+}
+
+#[test]
+fn test_a_write_to_a_value_that_is_only_perhaps_frozen_compiles() {
+    let cases: [(&str, &[&str]); 9] = [
+        ("val make = (b: Boolean): Int32[] => if b then frozen([1]) else [2]\nval f = make(false)\nf[0] = 3\nprint(toString(f))\n", &["[3]"]),
+        ("val main = (): Null =>\n  var f = frozen([1])\n  f = [2]\n  f[0] = 3\n  print(toString(f))\nmain()\n", &["[3]"]),
+        ("val w = (a: Int32[], go: Boolean): Null => if go then a[0] = 3\nval f = frozen([1, 2])\nw(f, false)\nprint(toString(f))\n", &["[1, 2]"]),
+        ("val w = (a: Int32[], go: Boolean): Null =>\n  if !go then return null\n  a[0] = 3\nval f = frozen([1, 2])\nw(f, false)\nprint(toString(f))\n", &["[1, 2]"]),
+        ("val w = (a: Int32[], n: Int32): Null => range(0, n).for(i => a[i] = 0)\nval f = frozen([1, 2])\nw(f, 0)\nprint(toString(f))\n", &["[1, 2]"]),
+        ("val main = (): Null =>\n  val a = [1, 2]\n  a[0] = 3\n  val f = frozen(a)\n  print(toString(f))\nmain()\n", &["[3, 2]"]),
+        ("val main = (): Null =>\n  val a = [1, 2]\n  val f = if a[0] == 5 then frozen(a) else []\n  a[0] = 3\n  print(toString(a))\nmain()\n", &["[3, 2]"]),
+        ("val w = (a: Int32[], b: Int32[]): Null => b[0] = a[0]\nval f = frozen([1, 2])\nval g = [0]\nw(f, g)\nprint(toString(g))\n", &["[1]"]),
+        ("val f = frozen([1, 2])\nval c = [...f]\nc.push(3)\nval s = slice(f, 0, 1)\ns[0] = 9\nprint(toString(c))\nprint(toString(s))\n", &["[1, 2, 3]", "[9]"]),
+    ];
+    for (case, expected) in cases {
+        assert_eq!(run(&format!("{WRITE_PRELUDE}{case}")), expected, "{case}");
+    }
+}
+
+#[test]
+fn test_values_never_frozen_and_copies_of_frozen_ones_can_be_written() {
+    let source = r#"val consts: Int32[] = [1, 2, 3]
+val crec: P = { "x": 1, "s": "c" }
+val cmap: { String: Int32 } = { "a": 1 }
+val f1 = frozen([1, 2, 3])
+val f2 = frozen({ "x": 1, "s": "f" })
+val f3: { String: P } = frozen({ "k": { "x": 1, "s": "f" } })
+val f4: P[] = frozen(range(0, 3).map((i): P => { "x": i, "s": "n${toString(i)}" }))
+val f5: A | B = frozen({ "kind": "a", "v": 1 })
+val lit = (): Int32[] => [1, 2, 3]
+val litRecord = (): P => { "x": 1, "s": "lit" }
+val main = (): Null =>
+  consts[0] = 9
+  push(consts, 4)
+  crec["x"] = 7
+  cmap["b"] = 2
+  val a = lit()
+  a[0] = 5
+  val kept = frozen(lit())
+  val b = lit()
+  b[0] = 8
+  val r = litRecord()
+  val keptRecord = frozen(litRecord())
+  r["s"] = "w"
+  print("${consts} ${crec} ${cmap} ${a} ${kept} ${b} ${r} ${keptRecord}")
+  val c = [...f1]
+  push(c, 4)
+  val d = deepClone(f2)
+  d["x"] = 2
+  val e = { ...f2 }
+  e["s"] = "e"
+  val g = deepClone(f3)
+  g["z"] = { "x": 2, "s": "z" }
+  val h = [...f4]
+  h[0] = { "x": 9, "s": "h" }
+  val i = deepClone(f4)
+  i[1]["x"] = 44
+  val j = merge(f3, { "q": { "x": 3, "s": "q" } })
+  j["r"] = { "x": 4, "s": "r" }
+  val k = deepClone(f5)
+  if k["kind"] == "a" then k["v"] = 9
+  val narrower: F = f2
+  narrower["x"] = 7
+  print("${c} ${d} ${e} ${g}")
+  print("${h} ${i[1]} ${j["r"]} ${k} ${narrower}")
+  print("${f1} ${f2} ${f3} ${f4[1]} ${f5}")
+  print("${f4 == f4} ${f2 == d} ${f4.filter(p => p["x"] > 0)} ${f4.reduce(0, (acc, p) => acc + p["x"])}")
+  print("${sort(f1, (x1, x2) => x2 - x1)} ${reverse(f1)}")
+  print(toString(await(async(() => "${f1} ${f2} ${f5}"))))
+main()
+"#;
+    assert_eq!(run(&format!("{WRITE_PRELUDE}{source}")), [
+        r#"[9, 2, 3, 4] {"x": 7, "s": "c"} {"a": 1, "b": 2} [5, 2, 3] [1, 2, 3] [8, 2, 3] {"x": 1, "s": "w"} {"x": 1, "s": "lit"}"#,
+        r#"[1, 2, 3, 4] {"x": 2, "s": "f"} {"x": 1, "s": "e"} {"k": {"x": 1, "s": "f"}, "z": {"x": 2, "s": "z"}}"#,
+        r#"[{"x": 9, "s": "h"}, {"x": 1, "s": "n1"}, {"x": 2, "s": "n2"}] {"x": 44, "s": "n1"} {"x": 4, "s": "r"} {"kind": "a", "v": 9} {"x": 7}"#,
+        r#"[1, 2, 3] {"x": 1, "s": "f"} {"k": {"x": 1, "s": "f"}} {"x": 1, "s": "n1"} {"kind": "a", "v": 1}"#,
+        r#"true false [{"x": 1, "s": "n1"}, {"x": 2, "s": "n2"}] 3"#,
+        "[3, 2, 1] [3, 2, 1]",
+        r#"[1, 2, 3] {"x": 1, "s": "f"} {"kind": "a", "v": 1}"#,
+    ]);
+}
+
+/// A thread writing to a frozen value faults; had it been given a copy, the write would succeed.
+#[test]
+fn test_every_way_to_a_thread_shares_a_frozen_value() {
+    let source = r#"type R = { "p": P, "u": A | B, "fl": F }
+val poke = (r: P, go: Boolean): Null => if go then r["x"] = 50
+val pokeF = (r: F, go: Boolean): Null => if go then r["x"] = 50
+val pokeU = (u: A | B, go: Boolean): Null => if go then
+  if u["kind"] == "a" then u["v"] = 50
+val show = (e: AnyVal): Null => print(if e is Error then "shared" else "COPIED")
+val main = (): Null =>
+  val p = frozen({ "x": 1, "s": "a" })
+  val fl = frozen({ "x": 1 })
+  val u: A | B = frozen({ "kind": "a", "v": 1 })
+  val wrap: R = { "p": p, "u": u, "fl": fl }
+  val ps: P[] = [p, p]
+  val fls: F[] = [fl]
+  val us: (A | B)[] = [u]
+  val tup: [P, F] = [p, fl]
+  val m: { String: P } = { "k": p }
+  val fn = (): P => p
+  show(await(async(() => poke(wrap["p"], true))))
+  show(await(async(() => pokeF(wrap["fl"], true))))
+  show(await(async(() => pokeU(wrap["u"], true))))
+  show(await(async(() => poke(ps[0], true))))
+  show(await(async(() => pokeF(fls[0], true))))
+  show(await(async(() => pokeU(us[0], true))))
+  show(await(async(() => pokeU(u, true))))
+  show(await(async(() => poke(tup[0], true))))
+  show(await(async(() => pokeF(tup[1], true))))
+  show(await(async(() => poke(fn(), true))))
+  show(await(async((): Null =>
+    val e = m["k"]
+    if e != null then poke(e, true))))
+  parallel([() => poke(ps[1], true), () => pokeF(fl, true)]).for(e => show(e))
+  val w = worker((r: R): Null => pokeF(r["fl"], true), () => null)
+  show(request(w, wrap))
+  val w2 = worker((r: R): Null => pokeU(r["u"], true), () => null)
+  show(request(w2, wrap))
+  val w3 = worker((n: Int32): R => wrap, () => null)
+  val back = request(w3, 1)
+  if back is R then
+    show(await(async(() => pokeU(back["u"], true))))
+    show(await(async(() => pokeF(back["fl"], true))))
+  close(w)
+  close(w2)
+  close(w3)
+main()
+"#;
+    assert_eq!(run(&format!("{WRITE_PRELUDE}{source}")), ["shared"; 17]);
+}

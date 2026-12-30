@@ -1455,8 +1455,8 @@ impl<'ctx> Codegen<'ctx> {
         let ok_bb = self.context.append_basic_block(llvm_fn, "lro_ok");
         self.builder.conditional_branch(set, fault_bb, ok_bb);
         self.builder.position_at_end(fault_bb);
-        let fault = self.get_or_declare_fn("lin_fault_read_only_list", self.context.void_type().fn_type(&[], false));
-        self.builder.call(fault, &[], "");
+        let fault = self.get_or_declare_fn("lin_fault_read_only_list", self.context.void_type().fn_type(&[arr.get_type().into()], false));
+        self.builder.call(fault, &[arr.into()], "");
         self.builder.unreachable();
         self.builder.position_at_end(ok_bb);
     }

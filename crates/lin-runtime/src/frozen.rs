@@ -92,6 +92,46 @@ fn promoting() -> bool {
     GLOBAL_PROMOTE.with(|g| g.get()) && SEAL_STORES.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+thread_local! {
+    /// Set while `frozen()` walks a graph, which also makes every node read-only. A walk for a module
+    /// global only changes counts.
+    static MARKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline]
+fn marking() -> bool {
+    MARKING.with(|m| m.get())
+}
+
+fn with_marking<R>(f: impl FnOnce() -> R) -> R {
+    let prev = MARKING.with(|m| m.replace(true));
+    let r = f();
+    MARKING.with(|m| m.set(prev));
+    r
+}
+
+/// Seal the header of a record or sum node and, under `frozen()`, mark it. False when there is nothing
+/// left to walk. A node already immortal (a module global, a constant) is still marked and walked.
+pub(crate) unsafe fn seal_header(ptr: *mut u8) -> bool {
+    use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+    let rc = ptr as *mut u32;
+    let cur = crate::string::rc_peek(rc);
+    let sealed = already_sealed(cur);
+    let mark = marking();
+    let size_word = AtomicU32::from_ptr((ptr as *mut u32).add(1));
+    if sealed && (!mark || size_word.load(Relaxed) & crate::sealed::FROZEN_BIT != 0) {
+        return false;
+    }
+    if !sealed {
+        note_global_node(ptr as usize);
+        set_sealed_rc(rc, seal_rc_for(cur));
+    }
+    if mark {
+        size_word.fetch_or(crate::sealed::READ_ONLY_BIT | crate::sealed::FROZEN_BIT, Relaxed);
+    }
+    true
+}
+
 /// Run `f` with a module global's graph being sealed in place: layout kept and, in the shared runtime,
 /// values promoted to shared counts.
 unsafe fn with_global_walk<R>(f: impl FnOnce() -> R) -> R {
@@ -162,21 +202,27 @@ pub(crate) fn already_sealed(rc: u32) -> bool {
 /// For 0xFD pointer-backed sealed-record arrays: REPACK to 0xFE inline before sealing (see
 /// module-level doc for rationale and sequence).
 pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
-    if arr.is_null() || already_sealed(crate::string::rc_peek(&(*arr).refcount)) {
-        return; // null or already frozen (also breaks any accidental sharing/cycle)
+    if arr.is_null() {
+        return;
+    }
+    // A list already immortal keeps its storage, as other threads may be reading it.
+    let sealed = already_sealed(crate::string::rc_peek(&(*arr).refcount));
+    let mark = marking();
+    if sealed && (!mark || (*arr)._pad3[2] & crate::array::FROZEN_LIST != 0) {
+        return; // nothing left to do (also breaks any accidental sharing/cycle)
     }
     // A frozen list cannot be changed later by the `is` test that would need to.
-    if (*arr).len == 0 && (*arr).elem_tag == crate::tagged::TAG_BOOL {
+    if !sealed && (*arr).len == 0 && (*arr).elem_tag == crate::tagged::TAG_BOOL {
         crate::narrow::untype_empty_flags(arr);
     }
     // `frozen()` shares its graph between threads; a module-global walk keeps every layout.
     #[cfg(feature = "shared-rc")]
-    if !KEEP_LAYOUT.with(|k| k.get()) {
+    if !sealed && !KEEP_LAYOUT.with(|k| k.get()) {
         crate::narrow::pack_floats_before_sharing(arr);
     }
     // Repack 0xFD → 0xFE BEFORE setting IMMORTAL_RC: the repack modifies the array header
     // (elem_tag, data, elem_stride, cap) and must happen while the array is still mutable.
-    if (*arr).elem_tag == SEALED_PTR_ARRAY_TAG {
+    if !sealed && (*arr).elem_tag == SEALED_PTR_ARRAY_TAG {
         ensure_freeze_stats_init();
         // The repack FREES each element's struct shell after copying it inline — sound ONLY when this
         // array EXCLUSIVELY owns those shells. A shared record (the same shell referenced by another
@@ -241,7 +287,8 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
                 break;
             }
         }
-        if exclusive && !KEEP_LAYOUT.with(|k| k.get()) {
+        // Elements of a layout the program writes stay shells, so that a write to one finds its mark.
+        if exclusive && !KEEP_LAYOUT.with(|k| k.get()) && !crate::sealed::layout_written((*arr).elem_named_desc) {
             if !order.is_null() && !crate::sealed::named_desc_same_order(order, (*arr).elem_named_desc) {
                 (*arr).elem_named_desc = order;
             }
@@ -259,11 +306,25 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
         note_global_node(arr as usize);
         let rc = &mut (*arr).refcount as *mut u32;
         set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
+        if mark {
+            crate::array::freeze_header(arr);
+        }
         return;
     }
-    note_global_node(arr as usize);
-    let rc = &mut (*arr).refcount as *mut u32;
-    set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
+    if !sealed {
+        note_global_node(arr as usize);
+        let rc = &mut (*arr).refcount as *mut u32;
+        set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
+    }
+    if mark {
+        crate::array::freeze_header(arr);
+    }
+    if (*arr).elem_tag == SEALED_PTR_ARRAY_TAG {
+        let slots = (*arr).data as *const *mut u8;
+        for i in 0..(*arr).len as usize {
+            freeze_sealed(*slots.add(i));
+        }
+    }
     if (*arr).elem_tag == 0xFF {
         let len = (*arr).len as usize;
         for i in 0..len {
@@ -420,12 +481,22 @@ unsafe fn freeze_slot(slot: crate::sealed::Slot) {
 
 /// Recursively seal a `LinMap` (string-keyed open object, TAG_MAP) immortal.
 pub(crate) unsafe fn freeze_map(map: *mut LinMap) {
-    if map.is_null() || already_sealed(crate::string::rc_peek(&(*map).refcount)) {
+    if map.is_null() {
         return;
     }
-    note_global_node(map as usize);
-    let rc = &mut (*map).refcount as *mut u32;
-    set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
+    let sealed = already_sealed(crate::string::rc_peek(&(*map).refcount));
+    let mark = marking();
+    if sealed && (!mark || (*map).read_only & crate::map::MAP_FROZEN != 0) {
+        return;
+    }
+    if !sealed {
+        note_global_node(map as usize);
+        let rc = &mut (*map).refcount as *mut u32;
+        set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
+    }
+    if mark {
+        (*map).read_only |= crate::map::MAP_READ_ONLY | crate::map::MAP_FROZEN;
+    }
     // Only a STRING-keyed map's `key_bits` is a `LinString*` to freeze. For an INT-keyed map
     // (`{ UInt32: … }` / `{ Int64: … }`, e.g. a GTFS `dates`/`days` calendar) `key_bits` is the raw
     // integer key — freezing it as a string pointer dereferences the integer and segfaults (a
@@ -467,7 +538,7 @@ pub(crate) unsafe fn freeze_root(tag: u8, payload: u64) {
 /// `frozen(v)` on a raw `*SumNode` (a union type that is not a boxed `TaggedVal`).
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_freeze_sumnode_root(ptr: *mut u8) {
-    freeze_root(TAG_SUMNODE, ptr as u64);
+    with_marking(|| freeze_root(TAG_SUMNODE, ptr as u64));
     fault_if_freeze_rejected();
 }
 
@@ -529,15 +600,9 @@ pub(crate) fn seal_rc_for(cur: u32) -> u32 {
 }
 
 pub(crate) unsafe fn freeze_sealed(ptr: *mut u8) {
-    if ptr.is_null() {
+    if ptr.is_null() || !seal_header(ptr) {
         return;
     }
-    let rc = ptr as *mut u32;
-    if already_sealed(crate::string::rc_peek(rc)) {
-        return; // already frozen — also breaks any accidental sharing/cycle
-    }
-    note_global_node(ptr as usize);
-    set_sealed_rc(rc, seal_rc_for(crate::string::rc_peek(rc)));
     // heap_desc @ offset 8; NULL for a scalar-only record.
     let desc = *((ptr.add(8)) as *const *const u8);
     if desc.is_null() {
@@ -558,7 +623,7 @@ pub unsafe extern "C-unwind" fn lin_freeze(v: *mut u8) -> *mut u8 {
         return v;
     }
     let tv = &*(v as *const TaggedVal);
-    freeze_root(tv.tag, tv.payload);
+    with_marking(|| freeze_root(tv.tag, tv.payload));
     fault_if_freeze_rejected();
     // The box shell itself: if it's a heap-allocated TaggedVal (not a cached scalar box), leave
     // it as the caller's owned box — the INNER graph is what's frozen and shared. Return as-is (the

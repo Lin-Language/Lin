@@ -87,7 +87,9 @@ pub const UNION_COPIES_BIT: u32 = 1 << 30;
 /// Set with `READ_ONLY_BIT` on a copy made for a call through a function value, whose fault names the
 /// fields lost (`view.rs`).
 pub const CALL_COPY_BIT: u32 = 1 << 29;
-pub const HEADER_FLAGS: u32 = READ_ONLY_BIT | UNION_COPIES_BIT | CALL_COPY_BIT;
+/// Set with `READ_ONLY_BIT` on every record and sum node `frozen()` has sealed.
+pub const FROZEN_BIT: u32 = 1 << 28;
+pub const HEADER_FLAGS: u32 = READ_ONLY_BIT | UNION_COPIES_BIT | CALL_COPY_BIT | FROZEN_BIT;
 
 #[inline]
 pub(crate) unsafe fn header_flags(ptr: *const u8) -> u32 {
@@ -1905,7 +1907,7 @@ pub(crate) unsafe fn record_find_field(named_desc: *const u8, key: &[u8]) -> Opt
     if named_desc.is_null() {
         return None;
     }
-    let index = (named_desc.add(4) as *const u32).read_unaligned() & !1;
+    let index = (named_desc.add(4) as *const u32).read_unaligned() & !(1 | LAYOUT_WRITTEN);
     if index != 0 {
         return find_indexed_field(named_desc, named_desc.add(index as usize), key);
     }
@@ -2158,9 +2160,6 @@ pub unsafe fn record_set_field_desc(
     immut_check_desc(named_desc);
     if *((sealed as *const u32).add(1)) & READ_ONLY_BIT != 0 {
         crate::view::fault_read_only_record_at(sealed);
-    }
-    if *(sealed as *const u32) == crate::string::IMMORTAL_RC {
-        crate::fault::runtime_fault_at(loc, "Runtime error: cannot assign a field of a frozen value");
     }
     #[cfg(feature = "shared-rc")]
     seal_stored_into_global_record(sealed, val);
@@ -3081,6 +3080,14 @@ pub unsafe extern "C" fn lin_ptrmap_insert(map: *mut u8, key: *const u8, value: 
 #[no_mangle]
 pub unsafe extern "C" fn lin_ptrmap_free(map: *mut u8) {
     drop(Box::from_raw(map as *mut PtrMap));
+}
+
+/// Set in a named descriptor's pad word, in a program that calls `frozen`, for a layout some instruction
+/// writes a field of. `frozen()` leaves records of such a layout where they are.
+pub(crate) const LAYOUT_WRITTEN: u32 = 2;
+
+pub(crate) unsafe fn layout_written(named_desc: *const u8) -> bool {
+    !named_desc.is_null() && (named_desc.add(4) as *const u32).read_unaligned() & LAYOUT_WRITTEN != 0
 }
 
 /// `LIN_VERIFY_IMMUT` (see `docs/COMPILER.md`): a named descriptor whose header pad word is non-zero belongs to a layout the

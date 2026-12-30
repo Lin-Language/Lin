@@ -1207,8 +1207,15 @@ unsafe fn view_union_source(value: *const TaggedVal) -> Option<*mut u8> {
 /// Marks the union value `node`, just copied from `source`, read-only if `source` is flagged.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sumnode_inherit_mark(source: *const LinMap, node: *mut u8) {
-    if !source.is_null() && (*source).read_only & crate::map::MAP_UNION_COPIES != 0 {
+    if source.is_null() {
+        return;
+    }
+    let flags = (*source).read_only;
+    if flags & (crate::map::MAP_UNION_COPIES | crate::map::MAP_FROZEN) != 0 {
         make_node_read_only(node);
+    }
+    if flags & crate::map::MAP_FROZEN != 0 {
+        *((node as *mut u32).add(1)) |= crate::sealed::FROZEN_BIT;
     }
 }
 
@@ -1285,13 +1292,28 @@ const READ_ONLY: &str =
 
 /// Fault a write to a list `lin_view_as` made, from generated code.
 #[no_mangle]
-pub extern "C-unwind" fn lin_fault_read_only_list() {
-    fault_read_only()
+pub unsafe extern "C-unwind" fn lin_fault_read_only_list(arr: *const LinArray) {
+    fault_read_only(arr)
+}
+
+const FROZEN: &str = "Runtime error: cannot write to a frozen value: `frozen(...)` makes a value read-only. Write to a copy of your own instead (`[...list]`, `{ ...value }` or `deepClone(value)` from std/object)";
+
+#[cold]
+pub(crate) fn fault_frozen() -> ! {
+    crate::fault::runtime_fault(FROZEN)
 }
 
 /// Fault a write to a list `lin_view_as` made.
 #[cold]
-pub(crate) fn fault_read_only() -> ! {
+pub(crate) unsafe fn fault_read_only(arr: *const LinArray) -> ! {
+    if (*arr)._pad3[2] & crate::array::FROZEN_LIST != 0 {
+        fault_frozen()
+    }
+    fault_copy()
+}
+
+#[cold]
+fn fault_copy() -> ! {
     crate::fault::runtime_fault(READ_ONLY)
 }
 
@@ -1299,10 +1321,13 @@ const READ_ONLY_RECORD_MAP: &str = "Runtime error: this value is a record, copie
 
 #[cold]
 pub(crate) unsafe fn fault_read_only_map(map: *const LinMap) -> ! {
+    if (*map).read_only & crate::map::MAP_FROZEN != 0 {
+        fault_frozen()
+    }
     if (*map).read_only & crate::map::MAP_RECORD_COPY != 0 {
         crate::fault::runtime_fault(READ_ONLY_RECORD_MAP)
     }
-    fault_read_only()
+    fault_copy()
 }
 
 const READ_ONLY_RECORD: &str = "Runtime error: this record was copied when it was converted to its type, so a write to it would be lost. Decode it with `T.fromJson(value)` (`T[].fromJson(value)` for a list) to get records you can change";
@@ -1314,6 +1339,9 @@ pub(crate) fn fault_read_only_record() -> ! {
 
 #[cold]
 pub(crate) unsafe fn fault_read_only_record_at(record: *const u8) -> ! {
+    if crate::sealed::header_flags(record) & crate::sealed::FROZEN_BIT != 0 {
+        fault_frozen()
+    }
     if crate::sealed::header_flags(record) & crate::sealed::CALL_COPY_BIT == 0 {
         fault_read_only_record()
     }
@@ -1328,6 +1356,9 @@ pub(crate) unsafe fn fault_read_only_record_at(record: *const u8) -> ! {
 
 #[cold]
 pub(crate) unsafe fn fault_read_only_node(node: *const u8) -> ! {
+    if crate::sealed::header_flags(node) & crate::sealed::FROZEN_BIT != 0 {
+        fault_frozen()
+    }
     if crate::sealed::header_flags(node) & crate::sealed::CALL_COPY_BIT == 0 {
         fault_read_only_record()
     }
@@ -1457,13 +1488,22 @@ pub unsafe extern "C" fn lin_record_inherit_mark(source: *const TaggedVal, out: 
     if source.is_null() || out.is_null() || (*source).payload == 0 || (*source).payload as *mut u8 == out {
         return;
     }
-    let read_only = match (*source).tag {
-        TAG_MAP => (*((*source).payload as *const LinMap)).read_only & crate::map::MAP_READ_ONLY != 0,
-        TAG_RECORD => *((*source).payload as *const u32).add(1) & crate::sealed::READ_ONLY_BIT != 0,
-        _ => false,
+    let (read_only, frozen) = match (*source).tag {
+        TAG_MAP => {
+            let flags = (*((*source).payload as *const LinMap)).read_only;
+            (flags & crate::map::MAP_READ_ONLY != 0, flags & crate::map::MAP_FROZEN != 0)
+        }
+        TAG_RECORD => {
+            let flags = crate::sealed::header_flags((*source).payload as *const u8);
+            (flags & crate::sealed::READ_ONLY_BIT != 0, flags & crate::sealed::FROZEN_BIT != 0)
+        }
+        _ => (false, false),
     };
     if read_only {
         make_read_only(out);
+    }
+    if frozen {
+        *(out as *mut u32).add(1) |= crate::sealed::FROZEN_BIT;
     }
 }
 
@@ -1478,6 +1518,7 @@ pub unsafe extern "C" fn lin_array_inherit_mark(source: *const LinArray, out: *m
     } else {
         crate::array::seal_copy(out);
     }
+    (*out)._pad3[2] |= (*source)._pad3[2] & crate::array::FROZEN_LIST;
 }
 
 // The map writers of a program that can hold a copy. The ordinary writers cannot unwind and do not
