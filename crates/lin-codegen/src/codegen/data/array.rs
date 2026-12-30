@@ -851,6 +851,16 @@ impl<'ctx> Codegen<'ctx> {
         elem
     }
 
+    /// Keep a load which nothing uses yet where it is.
+    fn assume_noundef(&mut self, value: BasicValueEnum<'ctx>) {
+        let assume = inkwell::intrinsics::Intrinsic::find("llvm.assume")
+            .and_then(|i| i.get_declaration(&self.module, &[]))
+            .expect("llvm.assume");
+        let noundef = inkwell::values::OperandBundle::create("noundef", &[value.into()]);
+        let holds = self.context.bool_type().const_int(1, false);
+        self.builder.build_direct_call_with_operand_bundles(assume, &[holds.into()], &[noundef], "").unwrap();
+    }
+
     /// Read the header of an array a later instruction of this block indexes, ahead of the bounds checks
     /// between here and there. Its own loads are behind them, so LICM cannot hoist those out of a loop, and
     /// a loop over `dst[i] = src[i]` is not vectorised. The early read makes them redundant.
@@ -867,12 +877,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.load(i64_ty, field, "early_len")
             };
             self.tbaa_tag_hdr(value);
-            let assume = inkwell::intrinsics::Intrinsic::find("llvm.assume")
-                .and_then(|i| i.get_declaration(&self.module, &[]))
-                .expect("llvm.assume");
-            let noundef = inkwell::values::OperandBundle::create("noundef", &[value.into()]);
-            let holds = self.context.bool_type().const_int(1, false);
-            self.builder.build_direct_call_with_operand_bundles(assume, &[holds.into()], &[noundef], "").unwrap();
+            self.assume_noundef(value);
         }
     }
 
@@ -1274,14 +1279,20 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let llvm_elem_ty = self.llvm_type(elem_ty);
         let arr_ptr = arr_ptr.into_pointer_value();
-        if self.copied_records.may_copy_flat_lists() || self.copied_records.may_freeze_number_lists() {
+        // A loop's write carries the mark in its bounds check, which a proof of bounds then does not
+        // remove; any other tests it by itself, which is shorter.
+        let marked = std::mem::take(&mut self.counted_write);
+        if !marked && self.checks_flat_list_writes() {
             self.emit_read_only_list_check(arr_ptr);
         }
-        self.flat_store(arr_ptr.into(), idx_i64, value, elem_ty, proven_inbounds);
+        self.flat_store(arr_ptr.into(), idx_i64, value, elem_ty, proven_inbounds && !marked, marked);
     }
 
     /// [`Codegen::flat_array_set`] on a list already known to take writes.
-    fn flat_store(&mut self, arr_ptr: BasicValueEnum<'ctx>, idx_i64: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, elem_ty: &Type, proven_inbounds: bool) {
+    /// With `marked`, a list which carries a read-only mark has no index in bounds, and the path out of
+    /// bounds says which of the two it was. A loop then has one more exit of the same kind as the
+    /// bounds check, rather than a test of its own, and can still be vectorised.
+    fn flat_store(&mut self, arr_ptr: BasicValueEnum<'ctx>, idx_i64: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, elem_ty: &Type, proven_inbounds: bool, marked: bool) {
         let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
         let i64_ty = self.context.i64_type();
         let llvm_elem_ty = self.llvm_type(elem_ty);
@@ -1326,7 +1337,10 @@ impl<'ctx> Codegen<'ctx> {
         let len = len_raw.into_int_value();
 
         let actual = self.unsigned_index(idx);
-        let bound = self.index_bound(idx, len);
+        let mut bound = self.index_bound(idx, len);
+        if marked {
+            bound = self.bound_of_writable(arr_ptr, bound);
+        }
         let oob = self.builder.int_compare(IntPredicate::UGE, actual, bound, "fset_oob");
 
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
@@ -1339,6 +1353,9 @@ impl<'ctx> Codegen<'ctx> {
         // located runtime fault. The call is noreturn and touches no array memory, so LICM can still
         // hoist the length load past element stores.
         self.builder.position_at_end(oob_b);
+        if marked {
+            self.emit_read_only_list_check(arr_ptr);
+        }
         let oob_fn = self.get_or_declare_fn("lin_flat_array_oob_at",
             self.context.void_type().fn_type(&[ptr_ty.into(), i64_ty.into(), ptr_ty.into(), ptr_ty.into()], false));
         self.add_fn_attrs(oob_fn, &["noreturn"]);
@@ -1434,8 +1451,21 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(done);
     }
 
-    /// Fault where the flat list about to be written is a read-only copy (`view.rs`). Nothing is
-    /// emitted in a program that makes no copy of one.
+    /// Read the read-only mark of a list ahead of the bounds checks before its write, so that LICM
+    /// holds it over a loop and the loop is unswitched on it rather than testing it every time round.
+    pub(crate) fn read_list_mark_early(&mut self, arr: inkwell::values::PointerValue<'ctx>) {
+        let i8_ty = self.context.i8_type();
+        let at = self.context.i64_type().const_int(7, false);
+        let flag_p = unsafe { self.builder.gep(i8_ty, arr, &[at], "early_lro_p") };
+        let flag = self.builder.load(i8_ty, flag_p, "early_lro");
+        self.tbaa_tag_hdr(flag);
+        self.assume_noundef(flag);
+    }
+
+    pub(crate) fn checks_flat_list_writes(&self) -> bool {
+        self.copied_records.may_copy_flat_lists() || self.copied_records.may_freeze_number_lists()
+    }
+
     /// Mark the new list `arr` of `len` elements as a tuple's: it is left full, so that a push passes
     /// the growth path, which refuses. The offsets and the bit are the runtime's (`fix_length`).
     pub(crate) fn fix_list_length(&mut self, arr: BasicValueEnum<'ctx>, len: usize) {
@@ -1448,7 +1478,27 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.store(cap_p, i64_ty.const_int(len as u64, false));
     }
 
-    fn emit_read_only_list_check(&mut self, arr: inkwell::values::PointerValue<'ctx>) {
+    /// `bound`, or nothing where the list carries a read-only mark. Written as arithmetic: LLVM folds
+    /// a choice between the two back into `i < len && writable`, an exit with no trip count.
+    fn bound_of_writable(&mut self, arr: inkwell::values::PointerValue<'ctx>, bound: inkwell::values::IntValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
+        let i64_ty = self.context.i64_type();
+        let marks = self.list_marks(arr);
+        let marks = self.builder.int_z_extend(marks, i64_ty, "lro_wide");
+        // Above any length, so that one mark leaves none of it.
+        let marks = self.builder.left_shift(marks, i64_ty.const_int(48, false), "lro_above");
+        let usub = inkwell::intrinsics::Intrinsic::find("llvm.usub.sat")
+            .and_then(|i| i.get_declaration(&self.module, &[i64_ty.into()]))
+            .expect("llvm.usub.sat");
+        self.builder.build_direct_call(usub, &[bound.into(), marks.into()], "fset_bound")
+            .unwrap()
+            .try_as_basic_value()
+            .basic()
+            .expect("llvm.usub.sat returns a value")
+            .into_int_value()
+    }
+
+    /// The read-only mark of a list, zero where it takes writes.
+    fn list_marks(&mut self, arr: inkwell::values::PointerValue<'ctx>) -> inkwell::values::IntValue<'ctx> {
         let i8_ty = self.context.i8_type();
         let at = self.context.i64_type().const_int(7, false);
         let flag_p = unsafe { self.builder.gep(i8_ty, arr, &[at], "lro_p") };
@@ -1456,8 +1506,14 @@ impl<'ctx> Codegen<'ctx> {
         self.tbaa_tag_hdr(flag);
         // A tuple's list takes element writes.
         let writes = i8_ty.const_int(u64::from(!4u8), false);
-        let flag = self.builder.and(flag.into_int_value(), writes, "lro_w");
-        let set = self.builder.int_compare(IntPredicate::NE, flag, i8_ty.const_zero(), "lro_set");
+        self.builder.and(flag.into_int_value(), writes, "lro_w")
+    }
+
+    /// Fault where the flat list about to be written is a read-only copy (`view.rs`). Nothing is
+    /// emitted in a program that makes no copy of one.
+    fn emit_read_only_list_check(&mut self, arr: inkwell::values::PointerValue<'ctx>) {
+        let marks = self.list_marks(arr);
+        let set = self.builder.int_compare(IntPredicate::NE, marks, marks.get_type().const_zero(), "lro_set");
         let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
         let fault_bb = self.context.append_basic_block(llvm_fn, "lro_fault");
         let ok_bb = self.context.append_basic_block(llvm_fn, "lro_ok");
@@ -1664,7 +1720,7 @@ impl<'ctx> Codegen<'ctx> {
         if self.copied_records.may_copy_flat_lists() && !frozen {
             self.emit_read_only_list_check(arr_ptr);
         }
-        self.flat_store(arr, idx, byte.into(), &Type::UInt8, false);
+        self.flat_store(arr, idx, byte.into(), &Type::UInt8, false, false);
         self.builder.unconditional_branch(done_bb);
 
         self.builder.position_at_end(other_bb);

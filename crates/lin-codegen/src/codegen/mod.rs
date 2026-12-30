@@ -379,6 +379,10 @@ pub struct Codegen<'ctx> {
     /// that mode, where every record field write checks the written object's layout against it.
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     copied_records: lin_ir::ir::CopiedRecords,
+    /// [`Codegen::counted_writes`] of the function being compiled, once asked for.
+    counted_writes: Option<std::rc::Rc<std::collections::HashSet<(lir::Temp, lir::Temp)>>>,
+    /// Set while the write being compiled is one of those.
+    counted_write: bool,
     /// The parameters of emitted functions that only read a converted copy, by symbol and position.
     reading_params: std::collections::HashSet<(String, usize)>,
     /// Set while a record is converted for a parameter that only reads it, which needs no mark.
@@ -547,6 +551,8 @@ impl<'ctx> Codegen<'ctx> {
             rc_untaken: Vec::new(),
             verify_immut: None,
             copied_records: Default::default(),
+            counted_writes: None,
+            counted_write: false,
             reading_params: Default::default(),
             converting_for_reader: false,
             conversion_helpers: Default::default(),
@@ -2299,6 +2305,7 @@ impl<'ctx> Codegen<'ctx> {
             let mut copy_skip = 0usize;
             let copy_use_counts: StdMap<lir::Temp, usize> = if func.repr.iter().any(|r| r.is_copy()) { Self::temp_use_counts(func) } else { StdMap::new() };
             let bignum = if self.bignum_fuse { lin_ir::bignum_fuse::plan(func) } else { Default::default() };
+            self.counted_writes = None;
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -4691,6 +4698,7 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::IndexSet { object, key, value, obj_ty, key_ty, val_ty, nonneg, proven_inbounds } => {
                             self.read_later_array_headers(func, &block.instructions, instr_idx, &temp_map);
+                            self.counted_write = self.checks_flat_list_writes() && self.counted_writes(func).contains(&(*object, *key));
                             if let (Some(&obj_v), Some(&val_v)) =
                                 (temp_map.get(object), temp_map.get(value))
                             {
@@ -6070,8 +6078,16 @@ fn boxed_temps_of_static_type(func: &lir::LinFunction) -> std::collections::Hash
 }
 
 impl<'ctx> Codegen<'ctx> {
+    /// [`lin_ir::counted_writes::counted_writes`] of `func`.
+    fn counted_writes(&mut self, func: &lir::LinFunction) -> std::rc::Rc<std::collections::HashSet<(lir::Temp, lir::Temp)>> {
+        self.counted_writes
+            .get_or_insert_with(|| std::rc::Rc::new(lin_ir::counted_writes::counted_writes(func)))
+            .clone()
+    }
+
     /// At the first index of a flat array in a block, read the headers of the other flat arrays the
-    /// block goes on to index (`read_array_header_early`).
+    /// block goes on to index (`read_array_header_early`), and the read-only marks of those a loop
+    /// writes (`read_list_mark_early`), whose own reads are behind those checks too.
     fn read_later_array_headers(&mut self, func: &lir::LinFunction, instructions: &[lir::Instruction], at: usize, temp_map: &std::collections::HashMap<lir::Temp, BasicValueEnum<'ctx>>) {
         // A `T[]` of a fixed-width `T` is the list itself, never a box around it.
         let flat_object = |instr: &lir::Instruction| match instr {
@@ -6095,6 +6111,15 @@ impl<'ctx> Codegen<'ctx> {
             read.push(object);
             if let Some(BasicValueEnum::PointerValue(arr)) = temp_map.get(&object) {
                 self.read_array_header_early(arr.to_owned());
+            }
+        }
+        if !self.checks_flat_list_writes() {
+            return;
+        }
+        let counted = self.counted_writes(func);
+        for object in read.into_iter().filter(|object| counted.iter().any(|(list, _)| list == object)) {
+            if let Some(BasicValueEnum::PointerValue(arr)) = temp_map.get(&object) {
+                self.read_list_mark_early(arr.to_owned());
             }
         }
     }

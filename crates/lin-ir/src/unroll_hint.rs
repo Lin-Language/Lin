@@ -378,14 +378,14 @@ pub fn constant_trip_range_loops(module: &LinModule) -> RangeLoops {
     out
 }
 
-struct Loop {
+pub(crate) struct Loop {
     header: BlockId,
     latch: BlockId,
-    body: HashSet<BlockId>,
+    pub(crate) body: HashSet<BlockId>,
 }
 
 /// One loop per back edge of `f`.
-fn natural_loops(f: &LinFunction) -> Vec<Loop> {
+pub(crate) fn natural_loops(f: &LinFunction) -> Vec<Loop> {
     let successors: HashMap<BlockId, Vec<BlockId>> = f
         .blocks
         .iter()
