@@ -192,6 +192,11 @@ unsafe fn clone_sealed<const LOCAL: bool>(src: *const u8) -> *mut u8 {
     if src.is_null() {
         return std::ptr::null_mut();
     }
+    // A frozen record is shared like a frozen array or map. A copy per thread would also put counts
+    // that different threads write side by side on one cache line.
+    if crate::string::rc_is_frozen(crate::string::rc_peek(src.cast())) && !LOCAL {
+        return src as *mut u8;
+    }
     once_on_path(src, |s| copy_sealed::<LOCAL>(s))
 }
 
@@ -1430,6 +1435,20 @@ mod tests {
             assert!(!b.is_null());
             assert_ne!(a, b);
             assert_eq!((*(b as *const TaggedVal)).payload, 5);
+        }
+    }
+
+    #[test]
+    fn transfer_shares_a_frozen_record_and_copies_a_mortal_one() {
+        use crate::sealed::{lin_sealed_alloc, lin_sealed_release_self, SEALED_HEADER};
+        unsafe {
+            let size = SEALED_HEADER + 8;
+            let rec = lin_sealed_alloc(size, std::ptr::null(), std::ptr::null());
+            let copy = clone_capture_word(CAP_SEALED, rec as u64) as *mut u8;
+            assert_ne!(copy, rec);
+            lin_sealed_release_self(copy);
+            crate::frozen::freeze_root(crate::tagged::TAG_RECORD, rec as u64);
+            assert_eq!(clone_capture_word(CAP_SEALED, rec as u64) as *mut u8, rec);
         }
     }
 
