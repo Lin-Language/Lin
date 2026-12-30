@@ -306,8 +306,9 @@ val frozen = <T>(v: T): T
 
 Deep-freeze a transferable graph into opt-in shared read-only state.
 - **`v`** — the value graph to freeze.
-- **Returns** an immutable, lock-free-readable value that any thread can share without copying.
-  A frozen value is read-only; readers use the plain type.
+- **Returns** `v`, now read-only and never freed, with its plain type. Threads share it without copying.
+  Writing to it is a compile error where the compiler can see that it is frozen, and otherwise a
+  runtime fault, except into a number or `Boolean` record field, a `Boolean[]` or an `Int`-keyed map.
 
 **Example:**
 

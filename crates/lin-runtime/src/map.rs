@@ -1589,13 +1589,13 @@ unsafe fn replace_counted(map: *const LinMap, slot: *mut u8, val: *const TaggedV
 /// table has room). Everything else takes `map_store_slow`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
-    set(map, key, val);
+    map_set_inline(map, key, val);
 }
 
 /// [`lin_map_set`], inlined into it and into its writer which refuses a read-only map. The ordinary
 /// store needs no frame of its own.
 #[inline(always)]
-pub(crate) unsafe fn set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
+pub(crate) unsafe fn map_set_inline(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if !map.is_null() && ((*map).key_kind != KEY_KIND_STRING || !crate::shape::map_shape(map).is_null()) {
         return set_converting(map, key, val);
     }
@@ -1795,13 +1795,13 @@ unsafe fn value_in_slot(map: *const LinMap, idx: usize, out: *mut TaggedVal) -> 
 /// committed to that tag take the RC-free fast path described on `lin_map_set`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
-    set_int(map, key, val);
+    map_set_int_inline(map, key, val);
 }
 
 /// [`lin_map_set_int`], inlined into it and into its writer which refuses a read-only map. The ordinary
 /// store needs no frame of its own.
 #[inline(always)]
-pub(crate) unsafe fn set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+pub(crate) unsafe fn map_set_int_inline(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if !map.is_null() && ((*map).key_kind == KEY_KIND_STRING || !crate::shape::map_shape(map).is_null()) {
         return set_int_converting(map, key, val);
     }
