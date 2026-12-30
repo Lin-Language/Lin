@@ -66,6 +66,8 @@ struct Flow<'a> {
     functions: Vec<(usize, &'a LinFunction)>,
     by_name: HashMap<&'a str, Vec<usize>>,
     by_id: HashMap<(usize, FuncId), usize>,
+    /// Every name some module declares with `import foreign`.
+    foreign: HashSet<&'a str>,
     size: Vec<usize>,
 
     sets: Vec<HashSet<Obj>>,
@@ -556,6 +558,10 @@ impl<'a> Flow<'a> {
                     }
                     return;
                 }
+                // The name is a foreign symbol's too, so the call may be of that.
+                if matches!(callee, CallTarget::Named(name) if self.foreign.contains(name.as_str())) {
+                    self.unknown(&args, d);
+                }
                 for target in targets {
                     let callee = self.called(instance, at, target);
                     let f = self.functions[target].1;
@@ -596,6 +602,9 @@ impl<'a> Flow<'a> {
             }
             Instruction::MakeNamedClosure { dst, sym, .. } => {
                 let d = t!(dst);
+                if self.foreign.contains(sym.as_str()) {
+                    self.add(d, UNKNOWN);
+                }
                 match self.by_name.get(sym.as_str()).cloned() {
                     Some(targets) => {
                         for target in targets {
@@ -803,6 +812,7 @@ fn analyse(modules: &[&LinModule]) -> Vec<HashSet<Temp>> {
         functions,
         by_name,
         by_id,
+        foreign: modules.iter().flat_map(|m| m.foreign_symbols.iter().map(String::as_str)).collect(),
         size,
         sets: Vec::new(),
         delta: Vec::new(),
@@ -898,4 +908,88 @@ fn analyse(modules: &[&LinModule]) -> Vec<HashSet<Temp>> {
         }
     }
     safe.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rc_exact::tests::func;
+
+    fn module(functions: Vec<LinFunction>, foreign: &[&str]) -> LinModule {
+        LinModule {
+            functions,
+            global_fn_slots: Default::default(),
+            intrinsics: Default::default(),
+            default_descriptors: Default::default(),
+            heap_facts: None,
+            immutable: None,
+            imported: false,
+            initialises: Default::default(),
+            reading_params: Default::default(),
+            foreign_symbols: foreign.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn list() -> Type {
+        Type::Array(Box::new(Type::Int32))
+    }
+
+    fn function(id: u32, name: &str, params: usize, instructions: Vec<Instruction>, ret: Option<Temp>) -> LinFunction {
+        let params = (0..params as u32).map(|i| (Temp(i), list())).collect();
+        let blocks = vec![BasicBlock {
+            id: BlockId(0),
+            label: None,
+            instructions,
+            terminator: Terminator::Return(ret),
+            span: None,
+            instr_spans: Vec::new(),
+        }];
+        LinFunction { id: FuncId(id), name: Some(name.to_string()), ..func(blocks, params, Vec::new(), list()) }
+    }
+
+    fn new_list(dst: Temp) -> Instruction {
+        Instruction::MakeArray { dst, elements: vec![], spreads: vec![], elem_ty: Type::Int32 }
+    }
+
+    fn write(object: Temp) -> Instruction {
+        Instruction::IndexSet {
+            object,
+            key: Temp(8),
+            value: Temp(9),
+            obj_ty: list(),
+            key_ty: Type::Int32,
+            val_ty: Type::Int32,
+            nonneg: false,
+            proven_inbounds: false,
+        }
+    }
+
+    /// Whether the list handed to a call of `twin`, and the list it returns, are written without a
+    /// check, where one module has a Lin function `twin` and the calling one declares `foreign`.
+    fn unchecked(foreign: &[&str], as_value: bool) -> (bool, bool) {
+        // Keeps its argument to itself and returns a list of its own.
+        let mut lin = module(vec![function(0, "twin", 1, vec![new_list(Temp(1))], Some(Temp(1)))], &[]);
+        let (handed, returned, value) = (Temp(0), Temp(1), Temp(2));
+        let mut body = vec![new_list(handed)];
+        let callee = if as_value {
+            body.push(Instruction::MakeNamedClosure { dst: value, sym: "twin".into(), ty: list(), thread_bound: false });
+            CallTarget::Indirect(value)
+        } else {
+            CallTarget::Named("twin".into())
+        };
+        body.push(Instruction::Call { dst: returned, callee, args: vec![handed], ret_ty: list() });
+        body.extend([write(handed), write(returned)]);
+        let mut main = module(vec![function(0, "main", 0, body, None)], foreign);
+        mark_never_frozen(&mut [&mut lin, &mut main]);
+        let free = &main.functions[0].never_frozen;
+        (free.contains(&handed), free.contains(&returned))
+    }
+
+    #[test]
+    fn a_call_which_may_be_foreign_keeps_the_checks() {
+        for as_value in [false, true] {
+            assert_eq!(unchecked(&[], as_value), (true, true), "{as_value}");
+            assert_eq!(unchecked(&["twin"], as_value), (false, false), "{as_value}");
+        }
+    }
 }

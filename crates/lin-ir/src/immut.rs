@@ -2074,7 +2074,7 @@ mod tests {
             heap_facts: None,
             imported: false, initialises: Default::default(),
             reading_params: Default::default(),
-            immutable: None,
+            immutable: None, foreign_symbols: Default::default()
         };
         let analysis = analyze(&[ModuleInput { path: "t", module: &module }], &Options { record_key: key, user_foreign: HashSet::new(), debug: false });
         analysis.facts(key).immutable_value(&record())

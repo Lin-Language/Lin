@@ -449,6 +449,7 @@ pub fn lower_entry_module_with_imports(
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
         heap_facts: None, immutable: None, imported: false, initialises: std::mem::take(&mut ctx.initialises), reading_params,
+        foreign_symbols: std::mem::take(&mut ctx.foreign_symbols),
     };
     // Lowering errors recorded by this module (and by imports lowered before it on this thread).
     diagnostics.extend(take_lowering_errors());
@@ -1166,6 +1167,7 @@ pub fn lower_import_module_with_imports(
         intrinsics: ctx.intrinsics,
         default_descriptors: ctx.default_descriptors,
         heap_facts: None, immutable: None, imported: true, initialises: std::mem::take(&mut ctx.initialises), reading_params,
+        foreign_symbols: std::mem::take(&mut ctx.foreign_symbols),
     }
 }
 
@@ -1206,6 +1208,7 @@ pub(crate) struct LowerCtx {
     /// Imported modules are compiled through the IR pipeline (`compile_import_from_ir`), so
     /// the symbol already exists; the IR `CallTarget::Named` resolver looks it up by name.
     /// Param types drive arg boxing (concrete → AnyVal param).
+    foreign_symbols: std::collections::HashSet<String>,
     import_fn_slots: HashMap<usize, (String, Vec<Type>)>,
     /// Slots of `val`s that only name a function (`lin_check::fn_alias`), which a call giving every
     /// argument calls directly: the function's slot in this module, or its symbol and parameters.
@@ -1446,6 +1449,7 @@ impl LowerCtx {
             global_var_slots: std::collections::HashSet::new(),
             string_read_ranges: std::collections::HashSet::new(),
             thread_visible: std::collections::HashSet::new(),
+            foreign_symbols: Default::default(),
             import_fn_slots: HashMap::new(),
             alias_slots: HashMap::new(),
             alias_syms: HashMap::new(),

@@ -1142,6 +1142,9 @@ pub struct LinModule {
     /// The parameters that only read a converted copy (`monomorphize::reading_params`), by function
     /// and position.
     pub reading_params: Vec<(FuncId, usize)>,
+    /// The symbols this module declares with `import foreign`, which a `Named` call may mean
+    /// although a Lin function has the name too.
+    pub foreign_symbols: std::collections::HashSet<String>,
     pub immutable: Option<std::sync::Arc<crate::immut::Facts>>,
 }
 
