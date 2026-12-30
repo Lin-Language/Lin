@@ -272,7 +272,7 @@ fn element_read(instr: &Instruction) -> Option<(Temp, Temp, &Type)> {
 
 /// The temps that follow a counter stepping by one: a loop phi or a `var` read whose next value is
 /// itself plus one, and what is computed from it by copies, conversions and additions.
-fn counters(func: &LinFunction) -> HashSet<Temp> {
+pub(crate) fn counters(func: &LinFunction) -> HashSet<Temp> {
     let instructions = || func.blocks.iter().flat_map(|b| &b.instructions);
     let mut source: HashMap<Temp, Temp> = HashMap::new();
     let mut ones: HashSet<Temp> = HashSet::new();

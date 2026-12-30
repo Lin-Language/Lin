@@ -785,3 +785,60 @@ main()
 "#;
     assert_eq!(run(&format!("{WRITE_PRELUDE}{source}")), ["[1, 2] 1"]);
 }
+
+/// A program that freezes a number list, so that every write to one is checked.
+const COPY_PRELUDE: &str = r#"
+import { arrayAllocateFilled, length } from "std/array"
+import { frozen } from "std/async"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+
+val copy = (to: Int32[], from: Int32[], n: Int32): Null =>
+  range(0, n).for(i => to[i] = from[i])
+val table = frozen(arrayAllocateFilled(100, 3))
+val from = arrayAllocateFilled(100, 7)
+val to = arrayAllocateFilled(100, 0)
+"#;
+
+#[test]
+fn test_a_copy_loop_of_a_program_that_freezes_numbers_is_vectorised() {
+    let source = format!("{COPY_PRELUDE}range(0, 3).for(r => copy(to, from, length(to)))\nprint(\"${{to[99] + table[0]}}\")\n");
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_frozen_copy_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_frozen_copy_{id}"));
+    let ll = ws.join(format!("target/lin_test_frozen_copy_{id}.ll"));
+    fs::write(&src, source).unwrap();
+    let built = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env_remove("LIN_SANITIZE")
+        .env_remove("LIN_NO_OPT")
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let ir = fs::read_to_string(&ll).unwrap();
+    for path in [&src, &bin, &ll] {
+        let _ = fs::remove_file(path);
+    }
+    assert!(ir.contains("vector.body"), "the copy was not vectorised");
+}
+
+#[test]
+fn test_a_loop_that_cannot_write_its_list_faults_as_a_single_write_does() {
+    for (call, fault) in [
+        ("copy(table, from, 100)", FROZEN_WRITE),
+        // The mark is looked at before the index.
+        ("copy(table, arrayAllocateFilled(200, 1), 200)", FROZEN_WRITE),
+        ("copy(to, arrayAllocateFilled(200, 1), 200)", "out of bounds"),
+    ] {
+        let source = format!("{COPY_PRELUDE}copy(table, from, 0)\nprint(\"before\")\n{call}\nprint(\"WRITTEN\")\n");
+        let bin = compiled_ok(lin_cmd(), &source);
+        let out = Command::new(&bin).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{call}");
+        assert!(stderr.contains(fault), "{call}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "before\n", "{call}");
+    }
+}
