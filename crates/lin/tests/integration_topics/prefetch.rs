@@ -555,3 +555,44 @@ print(toString(walk(from, table, out)))
     assert!(!ir.contains("%hint_once_len"), "a header of a loop which grows a list was read on the way in");
     assert_eq!(run(&grown), vec!["84048"]);
 }
+
+// The header is read on the way in even when the loop then has no turn. A module `val` not yet
+// initialised is null there, and nothing is read through it.
+#[test]
+fn test_a_hint_reads_nothing_of_a_list_not_yet_initialised() {
+    let source = r#"
+import { length } from "std/array"
+import { args, print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map } from "std/iter"
+
+type Row = { "to": Int32[] }
+
+val none = length(args())
+print(toString(walk(none)))
+
+val from: Int32[] = range(0, 4000).map(i => i * 37 % 100000)
+val table: Int32[] = range(0, 100000).map(i => i % 13)
+val rows: Row[] = range(0, 3).map(r => { "to": [r, 1, 2] })
+val level: Int32[] = range(0, 4000).map(i => i % 3)
+
+val walk = (turns: Int32): Int64 =>
+  var sum = 0i64
+  val starts = from
+  val values = table
+  val levels = level
+  val records = rows
+  range(0, turns).for(i =>
+    val row = records[levels[i]]
+    range(0, 3).for(k =>
+      sum = sum + row["to"][k]
+    )
+    sum = sum + values[starts[i]]
+  )
+  return sum
+
+print(toString(walk(4000)))
+"#;
+    assert!(emitted_ir(source).contains("%hint_once_len"), "no header read on the way in");
+    assert_eq!(run(source), vec!["0", "40015"]);
+}
