@@ -1491,6 +1491,21 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.store(cap_p, i64_ty.const_int(len as u64, false));
     }
 
+    /// A list header of length zero and no marks.
+    fn empty_list_header(&self) -> inkwell::values::PointerValue<'ctx> {
+        const NAME: &str = "__range_empty_list";
+        if let Some(header) = self.module.get_global(NAME) {
+            return header.as_pointer_value();
+        }
+        let ty = self.context.i64_type().array_type(4);
+        let header = self.module.add_global(ty, None, NAME);
+        header.set_initializer(&ty.const_zero());
+        header.set_linkage(inkwell::module::Linkage::Internal);
+        header.set_constant(true);
+        header.set_alignment(8);
+        header.as_pointer_value()
+    }
+
     /// [`lin_ir::ir::Instruction::RangeInBounds`]: whether `first + add - sub ..< bound + add - sub`
     /// is within the list, each operand with whether its type is unsigned. In 128 bits, which no sum
     /// of so few values overflows.
@@ -1505,7 +1520,12 @@ impl<'ctx> Codegen<'ctx> {
     ) -> inkwell::values::IntValue<'ctx> {
         let i64_ty = self.context.i64_type();
         let i128_ty = self.context.i128_type();
+        // A module `val` not yet initialised is null: it is checked as a list of no elements, which
+        // leaves any access to the loop as written.
         let arr = arr.into_pointer_value();
+        let null = self.builder.build_is_null(arr, "range_null").unwrap();
+        let empty = self.empty_list_header();
+        let arr = self.builder.build_select(null, empty, arr, "range_list").unwrap().into_pointer_value();
         let wide = |cg: &mut Self, (v, unsigned): (inkwell::values::IntValue<'ctx>, bool)| {
             if unsigned {
                 cg.builder.build_int_z_extend(v, i128_ty, "range_wide").unwrap()

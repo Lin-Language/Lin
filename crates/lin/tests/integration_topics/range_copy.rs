@@ -290,3 +290,65 @@ print("${table[3]}")
     assert!(ir.contains("__static_arr_") && !ir.contains("call nonnull align 8 dereferenceable(32) ptr @lin_flat_array_alloc_i32"), "{ir}");
     assert_eq!(stdout(&run), "8\n");
 }
+
+// The checks read a list, and the field which holds it, ahead of the loop. A function called before
+// the module `val` it reads is initialised finds it null, and reads nothing where the loop has no
+// turns or never reaches the access.
+#[test]
+fn test_range_copy_reads_nothing_of_a_val_not_yet_initialised() {
+    let source = r#"
+import { length } from "std/array"
+import { args, print } from "std/io"
+import { for, range } from "std/iter"
+
+type Holder = { "values": Int32[], "name": String }
+
+val early = (n: Int32): Null =>
+  listed(n)
+  held(n)
+  passed(n)
+
+val never = (n: Int32): Null =>
+  guarded(n, n > 0)
+  guardedHeld(n, n > 0)
+
+val none = length(args())
+early(none)
+never(none + 3)
+print("first")
+
+val table: Int32[] = [1, 2, 3]
+val holder: Holder = { "values": [1, 2, 3], "name": "a" }
+
+val listed = (n: Int32): Null =>
+  range(0, n).for(i => table[i] = i)
+
+val held = (n: Int32): Null =>
+  range(0, n).for(i => holder["values"][i] = i)
+
+val fill = (into: Holder, n: Int32): Null =>
+  range(0, n).for(i => into["values"][i] = i + 1)
+
+val passed = (n: Int32): Null => fill(holder, n)
+
+val guarded = (n: Int32, open: Boolean): Null =>
+  range(0, n).for(i =>
+    if !open then
+      table[i] = i
+  )
+
+val guardedHeld = (n: Int32, open: Boolean): Null =>
+  range(0, n).for(i =>
+    if !open then
+      holder["values"][i] = i
+  )
+
+listed(2)
+held(2)
+never(3)
+print("${table} ${holder}")
+"#;
+    let (ir, run) = built_and_run(source, true, true);
+    assert!(ir.contains("range_ok"), "{ir}");
+    assert_eq!(stdout(&run), "first\n[0, 1, 3] {\"values\": [0, 1, 3], \"name\": \"a\"}\n");
+}

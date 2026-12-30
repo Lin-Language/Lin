@@ -128,6 +128,8 @@ struct Body<'a> {
     /// Cells assigned in the loop.
     set_cells: HashSet<Temp>,
     types: &'a HashMap<Temp, Type>,
+    /// What the loop defines in blocks which every turn runs.
+    every_turn: HashSet<Temp>,
 }
 
 impl Body<'_> {
@@ -143,10 +145,13 @@ impl Body<'_> {
             Instruction::Coerce { from_ty, to_ty, .. } => is_number(from_ty) && is_number(to_ty),
             Instruction::Binary { op: BinOp::Add | BinOp::Sub | BinOp::Mul, operand_ty, .. } => is_number(operand_ty),
             Instruction::CellGet { cell, .. } => !self.set_cells.contains(cell),
-            // A record which cannot be null, so that reading it ahead of the loop is safe: by its own
-            // type too, not one the loop has narrowed it to.
+            // A record read on every turn, by its own type and not one the loop has narrowed it to. The
+            // checks are only reached when the loop has a turn, so this read happens either way, even
+            // of a record still null because its module `val` is not yet initialised.
             Instruction::FieldGet { object, obj_ty, .. } => {
-                Type::sealed_fields(obj_ty).is_some() && self.types.get(object).is_some_and(|t| Type::sealed_fields(t).is_some())
+                self.every_turn.contains(&t)
+                    && Type::sealed_fields(obj_ty).is_some()
+                    && self.types.get(object).is_some_and(|t| Type::sealed_fields(t).is_some())
             }
             _ => false,
         };
@@ -178,8 +183,9 @@ impl Body<'_> {
         }
         match self.defs.get(&t)? {
             Instruction::Copy { src, .. } | Instruction::Bind { src, .. } => self.sum(*src, counter, depth + 1),
-            // Only the counter itself may change width: a widened sum may have wrapped first.
-            Instruction::Coerce { src, from_ty, to_ty, .. } if from_ty.is_integer() && to_ty.is_integer() => {
+            // Only the counter itself may change width, as a widened sum may have wrapped first, and
+            // not to a type too narrow to hold an index, or to an unsigned one.
+            Instruction::Coerce { src, from_ty, to_ty: Type::Int32 | Type::Int64, .. } if from_ty.is_integer() => {
                 (self.origin(*src) == counter).then(|| Sum { counter: true, ..Sum::default() })
             }
             Instruction::Binary { op: op @ (BinOp::Add | BinOp::Sub), lhs, rhs, ty, .. }
@@ -223,6 +229,27 @@ impl Body<'_> {
     }
 }
 
+/// Whether no path around `l`, from its header to its latch, misses `block`.
+fn runs_every_turn(func: &LinFunction, l: &Loop, block: BlockId) -> bool {
+    if block == l.header {
+        return true;
+    }
+    let mut seen = HashSet::from([block]);
+    let mut work = vec![l.header];
+    while let Some(at) = work.pop() {
+        if !l.body.contains(&at) || !seen.insert(at) {
+            continue;
+        }
+        if at == l.latch {
+            return false;
+        }
+        if let Some(b) = func.blocks.iter().find(|b| b.id == at) {
+            work.extend(successors(&b.terminator));
+        }
+    }
+    true
+}
+
 fn plan(func: &LinFunction, l: &Loop) -> Option<Plan> {
     let body: Vec<BlockId> = func.blocks.iter().map(|b| b.id).filter(|id| l.body.contains(id)).collect();
     let block = |id: BlockId| func.blocks.iter().find(|b| b.id == id);
@@ -255,7 +282,14 @@ fn plan(func: &LinFunction, l: &Loop) -> Option<Plan> {
     if instructions().count() > BODY_CAP {
         return None;
     }
-    let mut inside = Body { defs: HashMap::new(), set_cells: HashSet::new(), types: &func.temp_types };
+    let every_turn = body
+        .iter()
+        .filter(|&&id| runs_every_turn(func, l, id))
+        .filter_map(|&id| block(id))
+        .flat_map(|b| &b.instructions)
+        .flat_map(|i| crate::liveness::instr_use_def(i).1)
+        .collect();
+    let mut inside = Body { defs: HashMap::new(), set_cells: HashSet::new(), types: &func.temp_types, every_turn };
     for instr in instructions() {
         for def in crate::liveness::instr_use_def(instr).1 {
             inside.defs.insert(def, instr);
@@ -469,8 +503,17 @@ fn copy_loop(func: &mut LinFunction, plan: Plan) -> BlockId {
 
     // The checks, each in a block which gives up as soon as one fails.
     let mut ahead: HashMap<Temp, Temp> = HashMap::new();
+    let turns = fresh.block();
     let guards: Vec<BlockId> = plan.checks.iter().map(|_| fresh.block()).collect();
     let mut guard_blocks = Vec::new();
+    // A loop with no turns reads nothing, so neither may the checks.
+    let mut instructions = Vec::new();
+    let first = hoisted(plan.first, &defs, &mut ahead, &mut fresh, &mut instructions);
+    let bound = hoisted(plan.bound, &defs, &mut ahead, &mut fresh, &mut instructions);
+    let has_turns = fresh.temp(None, Some(Type::Bool));
+    let operand_ty = fresh.func.temp_types.get(&plan.bound).cloned().unwrap_or(Type::Int32);
+    instructions.push(Instruction::Binary { dst: has_turns, op: BinOp::Lt, lhs: first, rhs: bound, operand_ty, ty: Type::Bool });
+    guard_blocks.push(new_block(turns, instructions, Terminator::CondJump { cond: has_turns, then_block: guards[0], else_block: slow_entry }));
     for (i, check) in plan.checks.iter().enumerate() {
         let mut instructions = Vec::new();
         let mut hoist = |t: Temp, fresh: &mut Fresh, out: &mut Vec<Instruction>| {
@@ -578,7 +621,7 @@ fn copy_loop(func: &mut LinFunction, plan: Plan) -> BlockId {
 
     // Enter through the checks.
     if let Some(entry) = func.blocks.iter_mut().find(|b| b.id == plan.entry) {
-        retarget(&mut entry.terminator, |t| if t == plan.header { guards[0] } else { t });
+        retarget(&mut entry.terminator, |t| if t == plan.header { turns } else { t });
     }
     if let Some(b) = func.blocks.iter_mut().find(|b| b.id == plan.header) {
         for instr in &mut b.instructions {
@@ -610,4 +653,36 @@ fn hoisted(t: Temp, defs: &HashMap<Temp, Instruction>, done: &mut HashMap<Temp, 
     done.insert(t, new);
     out.push(renamed(instr, done));
     new
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // A key narrower than an index is not the counter: 200 as an `Int8` is -56, where a check of the
+    // counter's range would pass.
+    #[test]
+    fn only_a_coercion_to_a_signed_index_type_keeps_the_counter() {
+        let counter = Temp(0);
+        for (to_ty, is_counter) in [
+            (Type::Int8, false),
+            (Type::UInt8, false),
+            (Type::Int16, false),
+            (Type::UInt16, false),
+            (Type::UInt32, false),
+            (Type::UInt64, false),
+            (Type::Int32, true),
+            (Type::Int64, true),
+        ] {
+            let coerce = Instruction::Coerce { dst: Temp(1), src: counter, from_ty: Type::Int32, to_ty: to_ty.clone() };
+            let phi = Instruction::Phi { dst: counter, ty: Type::Int32, incomings: vec![] };
+            let body = Body {
+                defs: HashMap::from([(counter, &phi), (Temp(1), &coerce)]),
+                set_cells: HashSet::new(),
+                types: &HashMap::new(),
+                every_turn: HashSet::new(),
+            };
+            assert_eq!(body.sum(Temp(1), counter, 0).is_some_and(|sum| sum.counter), is_counter, "{to_ty:?}");
+        }
+    }
 }
