@@ -379,6 +379,8 @@ mod record_returns;
 mod function_value_copies;
 #[path = "integration_topics/record_borrows.rs"]
 mod record_borrows;
+#[path = "integration_topics/prefetch.rs"]
+mod prefetch;
 #[path = "integration_topics/records.rs"]
 mod records;
 #[path = "integration_topics/record_params.rs"]

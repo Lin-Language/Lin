@@ -1,0 +1,518 @@
+//! Cache hints for reads at loaded addresses (`lin_ir::record_prefetch`): a hint must not change what a
+//! program does, whatever the loop does to the lists while it runs.
+
+use super::*;
+
+fn emitted_ir(source: &str) -> String {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_hints_{id}.lin"));
+    let bin_path = scratch(&format!("hints_{id}"));
+    fs::write(&src_path, source).unwrap();
+    let out = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&src_path);
+    assert!(out.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    let ll = fs::read_to_string(bin_path.with_extension("ll")).expect("LLVM IR not emitted");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(bin_path.with_extension("ll"));
+    ll
+}
+
+/// The number of hints computed from loaded indices in the IR of `source`, and its output.
+fn indirect_hints(source: &str) -> (usize, Vec<String>) {
+    let ir = emitted_ir(source);
+    let hints = ir.lines().filter(|l| l.contains("call void @llvm.prefetch") && l.contains("%hint_p")).count();
+    (hints, run(source))
+}
+
+#[test]
+fn test_a_loop_of_loops_reads_ahead_the_elements_its_later_turns_name() {
+    // `from` holds indices outside `table`, which the program skips: reading ahead must too.
+    let (hints, out) = indirect_hints(
+        r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map } from "std/iter"
+
+type Row = { "start": Int32[], "to": Int32[] }
+
+val walk = (from: Int32[], table: Int32[], rows: Row[], level: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, 4000).for(i =>
+    val at = from[i]
+    if at >= 0 && at < 100000 then
+      val row = rows[level[i]]
+      range(row["start"][at % 4], row["start"][at % 4 + 1]).for(k =>
+        sum = sum + row["to"][k]
+      )
+      sum = sum + table[at]
+  )
+  return sum
+
+val from = range(0, 4000).map(i => if i % 7 == 0 then -3 else if i % 11 == 0 then 2000000000 else i * 37 % 100000)
+val table = range(0, 100000).map(i => i % 13)
+val rows: Row[] = range(0, 3).map(r => { "start": [0, 1, 3, 4, 6], "to": [r, 1, 2, 3, 4, 5] })
+val level = range(0, 4000).map(i => i % 3)
+print(toString(walk(from, table, rows, level)))
+"#,
+    );
+    assert!(hints >= 1, "no hint in a loop of loops");
+    assert_eq!(out, vec!["31141"]);
+}
+
+#[test]
+fn test_a_loop_without_an_inner_loop_reads_nothing_ahead() {
+    let (hints, out) = indirect_hints(
+        r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map } from "std/iter"
+
+val total = (table: Int32[], at: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, 4000).for(i => sum = sum + table[at[i]])
+  return sum
+
+val table = range(0, 100000).map(i => i % 13)
+val at = range(0, 4000).map(i => i * 37 % 100000)
+print(toString(total(table, at)))
+"#,
+    );
+    assert_eq!(hints, 0);
+    assert_eq!(out, vec!["24016"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_the_list_walked_grows() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+val walkPushed = (table: Int32[]): Int64 =>
+  var queue: Int32[] = [1, 2, 3]
+  var head = 0
+  var sum = 0i64
+  while(() =>
+    if head >= length(queue) then
+      return false
+    val u = queue[head]
+    range(0, 3).for(k => sum = sum + table[u] + k)
+    if head < 50000 then
+      push(queue, (u * 7 + 1) % 100000)
+    head = head + 1
+    return true
+  )
+  return sum
+
+val table = range(0, 100000).map(i => i % 13)
+print(toString(walkPushed(table)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["1050648"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_the_list_walked_shrinks() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+val walkPopped = (table: Int32[]): Int64 =>
+  var queue: Int32[] = range(0, 90000).map(i => i * 37 % 100000)
+  var head = 0
+  var sum = 0i64
+  while(() =>
+    if head >= length(queue) then
+      return false
+    val u = queue[head]
+    range(0, 2).for(k => sum = sum + table[u])
+    pop(queue)
+    pop(queue)
+    head = head + 1
+    return true
+  )
+  return sum
+
+val table = range(0, 100000).map(i => i % 13)
+print(toString(walkPopped(table)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["360006"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_the_list_walked_is_replaced() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+val walkReplaced = (table: Int32[]): Int64 =>
+  var queue: Int32[] = range(0, 5000).map(i => i * 31 % 100000)
+  var head = 0
+  var sum = 0i64
+  while(() =>
+    if head >= length(queue) then
+      return false
+    val u = queue[head]
+    range(0, 2).for(k => sum = sum + table[u])
+    if head % 100 == 99 && head < 3000 then
+      queue = range(0, head + 30).map(i => (i * 11 + head) % 100000)
+    head = head + 1
+    return true
+  )
+  return sum
+
+val table = range(0, 100000).map(i => i % 13)
+print(toString(walkReplaced(table)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["1536"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_the_target_grows() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+val targetPushed = (at: Int32[]): Int64 =>
+  var table: Int32[] = range(0, 70000).map(i => i % 13)
+  var sum = 0i64
+  range(0, length(at)).for(i =>
+    val a = at[i]
+    range(0, 2).for(k => sum = sum + (if a < length(table) then table[a] else 1))
+    if i % 3 == 0 then
+      push(table, i % 7)
+  )
+  return sum
+
+val at = range(0, 8000).map(i => i * 977 % 100000)
+print(toString(targetPushed(at)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["72496"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_the_target_shrinks() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+val targetPopped = (at: Int32[]): Int64 =>
+  var table: Int32[] = range(0, 100000).map(i => i % 13)
+  var sum = 0i64
+  range(0, length(at)).for(i =>
+    val a = at[i]
+    range(0, 2).for(k => sum = sum + (if a < length(table) then table[a] else 1))
+    range(0, 10).for(k =>
+      pop(table)
+      sum = sum + k
+    )
+  )
+  return sum
+
+val at = range(0, 8000).map(i => i * 977 % 100000)
+print(toString(targetPopped(at)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["424024"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_the_target_is_replaced() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+val targetReplaced = (at: Int32[]): Int64 =>
+  var table: Int32[] = range(0, 100000).map(i => i % 13)
+  var sum = 0i64
+  range(0, length(at)).for(i =>
+    val a = at[i]
+    range(0, 2).for(k => sum = sum + (if a < length(table) then table[a] else 1))
+    if i % 50 == 49 then
+      table = range(0, 70000 + i % 1000).map(j => j % 11)
+  )
+  return sum
+
+val at = range(0, 8000).map(i => i * 977 % 100000)
+print(toString(targetReplaced(at)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["61262"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_the_record_list_fills_as_the_loop_goes() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+type Row = { "start": Int32[], "to": Int32[] }
+
+val row = (r: Int32): Row => { "start": [0, 1, 3, 4, 6], "to": range(0, 70000).map(i => (i + r) % 9) }
+
+// Rows are added as the loop goes: the levels read ahead name rows not there yet.
+val filling = (level: Int32[], from: Int32[]): Int64 =>
+  val rows: Row[] = []
+  var sum = 0i64
+  range(0, length(level)).for(i =>
+    while(() =>
+      if length(rows) > level[i] then
+        return false
+      push(rows, row(length(rows)))
+      return true
+    )
+    val r = rows[level[i]]
+    range(r["start"][from[i]], r["start"][from[i] + 1]).for(k => sum = sum + r["to"][k])
+  )
+  return sum
+
+val level = range(0, 6000).map(i => i * i % 3)
+val from = range(0, 6000).map(i => i * 977 % 4)
+print(toString(filling(level, from)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["28500"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_a_records_list_field_is_replaced() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+type Row = { "start": Int32[], "to": Int32[] }
+
+val row = (r: Int32): Row => { "start": [0, 1, 3, 4, 6], "to": range(0, 70000).map(i => (i + r) % 9) }
+
+// The record's list is replaced, by a shorter one, while later turns are read ahead.
+val replaced = (level: Int32[], from: Int32[]): Int64 =>
+  val rows: Row[] = range(0, 3).map(r => row(r))
+  var sum = 0i64
+  range(0, length(level)).for(i =>
+    val r = rows[level[i]]
+    range(r["start"][from[i]], r["start"][from[i] + 1]).for(k => sum = sum + r["to"][k])
+    if i % 40 == 39 then
+      rows[level[i]]["to"] = range(0, 8 + i % 5).map(j => j % 7)
+      rows[level[i]]["start"] = [0, 2, 3, 5, 6]
+  )
+  return sum
+
+val level = range(0, 6000).map(i => i * i % 3)
+val from = range(0, 6000).map(i => i * 977 % 4)
+print(toString(replaced(level, from)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["22584"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_the_record_list_is_frozen() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+type Row = { "start": Int32[], "to": Int32[] }
+
+val row = (r: Int32): Row => { "start": [0, 1, 3, 4, 6], "to": range(0, 70000).map(i => (i + r) % 9) }
+
+val walk = (rows: Row[], level: Int32[], from: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, length(level)).for(i =>
+    val r = rows[level[i]]
+    range(r["start"][from[i]], r["start"][from[i] + 1]).for(k => sum = sum + r["to"][k])
+  )
+  return sum
+
+val level = range(0, 6000).map(i => i * i % 3)
+val from = range(0, 6000).map(i => i * 977 % 4)
+val rows: Row[] = range(0, 3).map(r => row(r))
+print(toString(walk(frozen(rows), level, from)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["28500"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_int32_indices_are_negative_or_huge() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { toUInt32 } from "std/number"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+val signed = (at: Int32[], table: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, length(at)).for(i =>
+    val a = at[i]
+    range(0, 2).for(k =>
+      if a >= 0 && a < 50000 then
+        sum = sum + table[a * 2 + 1]
+      else
+        sum = sum + 1
+    )
+    if a >= 0 && a < 50000 then
+      sum = sum + table[a * 2 + 1]
+  )
+  return sum
+
+val wide32 = (x: Int32): Int64 => x
+
+val table = range(0, 100000).map(i => i % 13)
+val at = range(0, 6000).map(i => if i % 5 == 0 then -1 else if i % 7 == 0 then 2147483647 else if i % 11 == 0 then -2147483648 else i * 37 % 50000)
+val uat: UInt32[] = range(0, 6000).map(i => if i % 5 == 0 then 4294967295u32 else if i % 7 == 0 then 4294967293u32 else toUInt32(i * 37 % 50000))
+val wat: Int64[] = range(0, 6000).map(i => if i % 5 == 0 then -1i64 else if i % 7 == 0 then 9223372036854775807i64 else if i % 11 == 0 then 9223372036854775805i64 else wide32(i * 37 % 50000))
+print(toString(signed(at, table)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["71768"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_uint32_indices_are_near_their_limit() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { toUInt32 } from "std/number"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+val unsigned = (at: UInt32[], table: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, length(at)).for(i =>
+    val a = at[i]
+    range(0, 2).for(k => sum = sum + k)
+    if a < 90000u32 then
+      sum = sum + table[a + 3u32]
+  )
+  return sum
+
+val wide32 = (x: Int32): Int64 => x
+
+val table = range(0, 100000).map(i => i % 13)
+val at = range(0, 6000).map(i => if i % 5 == 0 then -1 else if i % 7 == 0 then 2147483647 else if i % 11 == 0 then -2147483648 else i * 37 % 50000)
+val uat: UInt32[] = range(0, 6000).map(i => if i % 5 == 0 then 4294967295u32 else if i % 7 == 0 then 4294967293u32 else toUInt32(i * 37 % 50000))
+val wat: Int64[] = range(0, 6000).map(i => if i % 5 == 0 then -1i64 else if i % 7 == 0 then 9223372036854775807i64 else if i % 11 == 0 then 9223372036854775805i64 else wide32(i * 37 % 50000))
+print(toString(unsigned(uat, table)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["30678"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_int64_indices_are_near_their_limits() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { toUInt32 } from "std/number"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+val wide = (at: Int64[], table: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, length(at)).for(i =>
+    val a = at[i]
+    range(0, 2).for(k => sum = sum + k)
+    if a >= 0i64 && a < 90000i64 then
+      sum = sum + table[a + 3i64]
+  )
+  return sum
+
+val wide32 = (x: Int32): Int64 => x
+
+val table = range(0, 100000).map(i => i % 13)
+val at = range(0, 6000).map(i => if i % 5 == 0 then -1 else if i % 7 == 0 then 2147483647 else if i % 11 == 0 then -2147483648 else i * 37 % 50000)
+val uat: UInt32[] = range(0, 6000).map(i => if i % 5 == 0 then 4294967295u32 else if i % 7 == 0 then 4294967293u32 else toUInt32(i * 37 % 50000))
+val wat: Int64[] = range(0, 6000).map(i => if i % 5 == 0 then -1i64 else if i % 7 == 0 then 9223372036854775807i64 else if i % 11 == 0 then 9223372036854775805i64 else wide32(i * 37 % 50000))
+print(toString(wide(wat, table)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["28430"]);
+}
+
+#[test]
+fn test_a_hint_changes_nothing_when_indices_and_lists_are_only_good_where_the_program_reads_them() {
+    let (hints, out) = indirect_hints(
+        r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map, while } from "std/iter"
+import { push, pop, length, arrayAllocate, arrayAllocateFilled } from "std/array"
+import { frozen } from "std/async"
+
+type Row = { "start": Int32[], "to": Int32[] }
+
+// Where `ready` is false, `level` names no row.
+val walk = (rows: Row[], level: Int32[], ready: Boolean[]): Int64 =>
+  var sum = 0i64
+  var late: Int32[] = []
+  range(0, length(level)).for(i =>
+    range(0, 2).for(k => sum = sum + k)
+    if ready[i] then
+      val r = rows[level[i]]
+      range(r["start"][0], r["start"][1]).for(k => sum = sum + r["to"][k])
+    if i == 5000 then
+      late = range(0, 100000).map(j => j % 13)
+    if i > 5000 then
+      sum = sum + late[level[i] + 3]
+  )
+  return sum
+
+val rows: Row[] = range(0, 3).map(r => { "start": [0, 3], "to": range(0, 70000).map(i => (i + r) % 9) })
+val level = range(0, 6000).map(i => if i % 7 == 0 && i < 5000 then 1000000 + i else if i % 11 == 0 && i < 5000 then -5 else i % 3)
+val ready = range(0, 6000).map(i => level[i] >= 0 && level[i] < 3)
+print(toString(walk(rows, level, ready)))
+"#,
+    );
+    assert!(hints >= 1, "no hint to test");
+    assert_eq!(out, vec!["39369"]);
+}

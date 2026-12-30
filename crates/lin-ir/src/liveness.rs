@@ -315,6 +315,7 @@ pub fn instr_use_def(instr: &Instruction) -> (Vec<Temp>, Vec<Temp>) {
         Instruction::PrefetchElem { array, index, lookups, .. } => {
             ([*array, *index].into_iter().chain(lookups.iter().filter_map(|l| l.map_temp())).collect(), vec![])
         }
+        Instruction::PrefetchChain { nodes, .. } => (nodes.iter().filter_map(|n| n.temp()).collect(), vec![]),
         Instruction::BoxedArrayFieldGet { dst, array, index, .. } => (vec![*array, *index], vec![*dst]),
         Instruction::EnvCapture { dst, env, .. } => (vec![*env], vec![*dst]),
         Instruction::ArrayLenCheck { dst, val, .. } => (vec![*val], vec![*dst]),

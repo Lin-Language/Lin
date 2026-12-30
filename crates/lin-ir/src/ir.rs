@@ -558,6 +558,34 @@ pub struct LookupHint {
     pub value_fields: Vec<String>,
 }
 
+/// One step of a [`Instruction::PrefetchChain`], naming earlier steps by their position.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HintNode {
+    /// A temp the instruction's position has.
+    Value(Temp),
+    Int(i64, Type),
+    Global(usize, Type),
+    Cell(Temp, Type),
+    Binary { op: BinOp, lhs: usize, rhs: usize, ty: Type },
+    Coerce { src: usize, from: Type, to: Type },
+    /// A field of a sealed record.
+    Field { object: usize, field: String, obj_ty: Type, result_ty: Type },
+    /// An element of a flat list.
+    Load { list: usize, index: usize, list_ty: Type },
+    /// A field of an element of a record list.
+    ElemField { list: usize, index: usize, field: String, list_ty: Type, result_ty: Type },
+}
+
+impl HintNode {
+    /// The temp this step reads.
+    pub fn temp(&self) -> Option<Temp> {
+        match self {
+            HintNode::Value(t) | HintNode::Cell(t, _) => Some(*t),
+            _ => None,
+        }
+    }
+}
+
 /// Where a [`LookupHint`] finds its map in front of the element read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HintMap {
@@ -694,6 +722,11 @@ pub enum Instruction {
     /// Whether every index `k + add - sub`, for `first <= k < bound`, is in `list`, and, with `write`,
     /// whether the list takes element writes. Worked out without overflow.
     RangeInBounds { dst: Temp, list: Temp, elem_ty: Type, first: Temp, bound: Temp, add: Vec<Temp>, sub: Vec<Temp>, write: bool },
+    /// Cache hint for a read a later turn of a loop makes at an address it loads: `nodes` compute that
+    /// address ahead of time, and element `nodes[index]` of the flat list `nodes[list]` is fetched.
+    /// Every load is bounds checked and a failed check drops the hint, so it writes nothing and cannot
+    /// fault.
+    PrefetchChain { nodes: Vec<HintNode>, list: usize, index: usize },
     /// result = (BOXED `Object[]` array)[index][field] — a single field read of one element of a
     /// BOXED array whose element is a sealed/typed record stored as a heap `LinObject` (the boxed
     /// `Token[]` representation: a record with heap fields, NOT a packed sealed-scalar array).
