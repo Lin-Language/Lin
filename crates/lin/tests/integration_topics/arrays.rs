@@ -17294,3 +17294,112 @@ print("${length(shared)}")
     assert!(out[0].contains("read-only"), "{out:?}");
     assert_eq!(out[1], "3");
 }
+
+// A field read out of a record nothing writes is held by the record for as long as its owner, so a
+// call which writes other things does not make the read take a reference.
+#[test]
+fn test_field_of_an_unwritten_record_takes_no_reference_across_writes() {
+    let walks = r#"
+export type Walks = { "to": Int32[] }
+export val stop = (walks: Walks, i: Int32): Int32 => walks["to"][i]
+"#;
+    let main = r#"
+import { print } from "std/io"
+import { push } from "std/array"
+import { range, for } from "std/iter"
+import { Walks, stop } from "./walks"
+
+type Table = { "walks": Walks, "change": Int32[] }
+type Labels = { "present": Int32[], "seen": Int32[] }
+
+val note = (labels: Labels, n: Int32): Boolean =>
+  if n > labels["present"][0] then
+    return false
+  labels["present"][0] = n
+  labels["seen"].push(n)
+  return true
+
+val mark = (table: Table, labels: Labels): Int32 =>
+  val change = table["change"]
+  val walks = table["walks"]
+  var total = 0
+  if labels.note(1 + change[0]) then
+    total = 1
+  range(0, 2).for(i =>
+    total = total + stop(walks, i)
+    if labels.note(total + change[0]) then
+      total = total + 1
+  )
+  return total
+
+val table: Table = { "walks": { "to": [3, 4] }, "change": [0] }
+val labels: Labels = { "present": [100], "seen": [] }
+print("${mark(table, labels)} ${labels["seen"]}")
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = ws.join(format!("target/lin_test_field_{id}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("walks.lin"), walks).unwrap();
+    std::fs::write(dir.join("main.lin"), main).unwrap();
+    let bin = dir.join("main");
+    let out = lin_cmd()
+        .env("LIN_DUMP_FINAL_IR", "mark")
+        .env("LIN_VERIFY_RC", "exact")
+        .env("LIN_BUILD_CACHE", "0")
+        .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && ir.contains("FieldGet {"), "{ir}");
+    assert!(!ir.contains("Retain {"), "mark retains a field it only borrows:\n{ir}");
+    let run = std::process::Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "8 [1]\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_field_of_a_written_record_keeps_its_reference_across_writes() {
+    let source = r#"
+import { print } from "std/io"
+import { push } from "std/array"
+
+type Walks = { "to": Int32[] }
+type Table = { "walks": Walks }
+
+val replace = (table: Table): Null =>
+  table["walks"] = { "to": [9, 9] }
+
+val mark = (table: Table): Int32 =>
+  val walks = table["walks"]
+  replace(table)
+  return walks["to"][0] + walks["to"][1] + table["walks"]["to"][0]
+
+val table: Table = { "walks": { "to": [3, 4] } }
+print("${mark(table)}")
+"#;
+    assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), vec!["16"]);
+    assert!(function_retains(source, "mark"), "mark must hold the walks which replace() drops");
+}
+
+#[test]
+fn test_element_of_a_list_in_an_unwritten_record_keeps_its_reference() {
+    let source = r#"
+import { print } from "std/io"
+
+type Table = { "rows": Int32[][] }
+
+val replace = (rows: Int32[][]): Null =>
+  rows[0] = [9, 9]
+
+val mark = (table: Table): Int32 =>
+  val row = table["rows"][0]
+  replace(table["rows"])
+  return row[0] + row[1] + table["rows"][0][0]
+
+val table: Table = { "rows": [[3, 4]] }
+print("${mark(table)}")
+"#;
+    assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), vec!["16"]);
+    assert!(function_retains(source, "mark"), "mark must hold the row which replace() drops");
+}
