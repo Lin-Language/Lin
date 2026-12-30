@@ -43,6 +43,7 @@ fn func(blocks: Vec<BasicBlock>, params: Vec<(Temp, Type)>, temps: Vec<(Temp, Ty
         borrowed_record_lists: Default::default(),
         ret_may_alias: false,
         rc_taken: Default::default(),
+        never_frozen: Default::default(),
     }
 }
 

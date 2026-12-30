@@ -2379,6 +2379,7 @@ mod tests {
             borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         }
     }
 
@@ -2435,6 +2436,7 @@ mod tests {
             borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         }
     }
 
@@ -2501,6 +2503,7 @@ mod tests {
             borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         }
     }
 
@@ -2959,6 +2962,7 @@ mod tests {
             borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -3042,6 +3046,7 @@ mod tests {
             borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         }
     }
 
@@ -3124,6 +3129,7 @@ mod tests {
             borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &HashMap::new());
@@ -3202,6 +3208,7 @@ mod tests {
             borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         }
     }
 
@@ -3256,6 +3263,7 @@ mod tests {
             borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         }
     }
 
@@ -3512,6 +3520,7 @@ mod tests {
             borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         };
 
         // Verify that t0 IS live_out of block 1 (the liveness gate would block without
@@ -3598,6 +3607,7 @@ mod tests {
             borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         };
         let mut module = make_module(func);
         elide_rc(&mut module, &named_conv_map);

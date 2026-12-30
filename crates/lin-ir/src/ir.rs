@@ -1058,6 +1058,8 @@ pub struct LinFunction {
     /// rule treats a release of ANOTHER value as interference only for these; a hand-placed release of an untaken class sits at scope
     /// exit, after its children, as it always did.
     pub rc_taken: std::collections::HashSet<Temp>,
+    /// The temps which never hold a frozen value (`frozen_flow`): a write through one need not look.
+    pub never_frozen: std::collections::HashSet<Temp>,
 }
 
 impl LinFunction {

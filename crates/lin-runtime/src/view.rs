@@ -1296,6 +1296,13 @@ pub unsafe extern "C-unwind" fn lin_fault_read_only_list(arr: *const LinArray) {
     fault_read_only(arr)
 }
 
+/// Only a build with `LIN_VERIFY_FROZEN` calls this: a write the compiler left unchecked met a
+/// frozen value.
+#[no_mangle]
+pub extern "C-unwind" fn lin_fault_frozen_analysis() -> ! {
+    crate::fault::runtime_fault("Runtime error: frozen-write analysis bug: a write without a check reached a frozen value")
+}
+
 const FROZEN: &str = "Runtime error: cannot write to a frozen value: `frozen(...)` makes a value read-only. Write to a copy of your own instead (`deepClone(value)` from std/object; `[...list]` and `{ ...value }` copy only the list or record itself)";
 
 #[cold]

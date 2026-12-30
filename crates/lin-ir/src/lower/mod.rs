@@ -2022,6 +2022,7 @@ impl FuncBuilder {
             borrowed_record_lists: self.record_pointer_temps,
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         }
     }
 
