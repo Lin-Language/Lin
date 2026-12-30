@@ -12493,7 +12493,11 @@ fn element_loops_over_number_lists_store_consecutively() {
     assert!(out.status.success(), "build failed:\n{}", String::from_utf8_lossy(&out.stderr));
     assert!(!ir.contains("@llvm.masked.scatter") && !ir.contains("@llvm.masked.gather"), "indexed vector access:\n{ir}");
     for name in ["fill", "copy", "add"] {
-        let body = ir_function(&ir, &format!("__cls_wrapb_{name}"));
+        let mut body = ir_function(&ir, &format!("__cls_wrapb_{name}")).to_string();
+        // Its two copies of the loop may be too big to be inlined into the wrapper.
+        if body.contains(&format!("@{name}(")) {
+            body.push_str(&ir_function(&ir, name));
+        }
         assert!(body.lines().any(|l| l.trim_start().starts_with("store <")), "`{name}` is not vectorised:\n{body}");
     }
 }
