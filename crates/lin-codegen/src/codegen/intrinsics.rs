@@ -1704,7 +1704,7 @@ impl<'ctx> Codegen<'ctx> {
                     let f = self.get_or_declare_fn(name, self.context.void_type().fn_type(&params, false));
                     let record = Self::sealed_array_elem(&list_ty).cloned();
                     let tag = match &list_ty {
-                        Type::Array(elem) if elem.is_numeric() => Some(self.flat_elem_tag(elem)),
+                        Type::Array(elem) if elem.is_numeric() || matches!(**elem, Type::Bool) => Some(self.flat_elem_tag(elem)),
                         // Pointer-backed: `SEALED_PTR_ARRAY_TAG`.
                         _ => record.as_ref().map(|_| 0xFD),
                     };

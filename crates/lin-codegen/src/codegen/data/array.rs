@@ -1499,7 +1499,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.position_at_end(ok_b);
     }
 
-    /// Remove the last element of a list whose static element type is a number or a record. Where the
+    /// Remove the last element of a list whose static element type is a number, a `Boolean` or a record. Where the
     /// list holds it as `tag` says, is not empty and may be shortened, all there is to do is shorten it
     /// and, for a record (`record` is its layout), give up the slot's reference; anything else goes to
     /// `remove`, which also raises the faults.
@@ -1554,7 +1554,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.unconditional_branch(cont_bb);
 
         self.builder.position_at_end(slow_bb);
-        self.builder.call(remove, &[arr.into(), idx.into()], "");
+        self.call_cold(remove, &[arr.into(), idx.into()]);
         self.builder.unconditional_branch(cont_bb);
         self.builder.position_at_end(cont_bb);
     }

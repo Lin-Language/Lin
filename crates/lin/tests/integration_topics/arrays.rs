@@ -17403,3 +17403,43 @@ print("${mark(table)}")
     assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), vec!["16"]);
     assert!(function_retains(source, "mark"), "mark must hold the row which replace() drops");
 }
+
+// `pop` of a `Boolean[]` shortens a byte list in line; a read-only or empty list does what it did.
+#[test]
+fn test_pop_of_a_boolean_list() {
+    let source = r#"
+import { print } from "std/io"
+import { push, pop, length } from "std/array"
+import { while } from "std/iter"
+
+val drain = (flags: Boolean[]): Int32 =>
+  var n = 0
+  while(() =>
+    if length(flags) == 0 then
+      return false
+
+    flags.pop()
+    n = n + 1
+    return true
+  )
+  return n
+
+val flags: Boolean[] = []
+flags.push(true)
+flags.push(false)
+flags.push(true)
+flags.pop()
+print("${flags} ${drain(flags)} ${length(flags)}")
+flags.pop()
+print("${length(flags)}")
+"#;
+    assert_eq!(run(source), vec!["[true, false] 2 0", "0"]);
+    let read_only = r#"
+import { pop } from "std/array"
+import { frozen } from "std/async"
+
+val shared = frozen([true])
+shared.pop()
+"#;
+    assert!(run_expect_err(read_only).contains("read-only"));
+}
