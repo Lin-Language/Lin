@@ -272,3 +272,21 @@ print("${holder["values"]}")
     let (_, run) = built_and_run(source, true, false);
     assert_eq!(stdout(&run), "[0, 1, 2, 3]\n");
 }
+
+// Checking a range is no more a use of a list than reading it: a module-level literal which is only
+// read and written by element keeps its static storage.
+#[test]
+fn test_range_copy_leaves_a_static_list_static() {
+    let source = r#"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+
+val table: Int32[] = [1, 2, 3, 4]
+range(0, 4).for(i => table[i] = table[i] * 2)
+print("${table[3]}")
+"#;
+    let (ir, run) = built_and_run(source, true, true);
+    assert!(ir.contains("range_ok"), "{ir}");
+    assert!(ir.contains("__static_arr_") && !ir.contains("call nonnull align 8 dereferenceable(32) ptr @lin_flat_array_alloc_i32"), "{ir}");
+    assert_eq!(stdout(&run), "8\n");
+}
