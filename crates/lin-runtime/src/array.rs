@@ -1212,6 +1212,8 @@ unsafe fn sealed_packed_array_copy_range(src: *const LinArray, start: u64, end: 
     for i in start..end {
         let boxed = lin_array_get_tagged(src, i as i64);
         let rec = (*(boxed as *const crate::tagged::TaggedVal)).payload as *mut u8;
+        // The records of a list taken from a packed one are copies of their own, frozen or not.
+        *(rec as *mut u32).add(1) &= !(crate::sealed::READ_ONLY_BIT | crate::sealed::FROZEN_BIT);
         lin_sealed_ptr_array_push(out, rec);
         crate::tagged::lin_tagged_release(boxed as *mut u8);
     }
