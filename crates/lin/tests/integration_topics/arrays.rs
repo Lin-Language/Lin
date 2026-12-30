@@ -18161,3 +18161,132 @@ fn an_append_loop_of_another_push_calls_it() {
     );
     assert!(!ok && out.contains("cannot be mocked"), "got:\n{out}");
 }
+
+/// The `concat` of two lists of one record type is the new list of the same records that converting a
+/// tagged list gave, and a list whose records are wider or converted, or with empty slots, is still
+/// converted one record at a time.
+#[test]
+fn a_concat_of_record_lists_shares_the_records() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, for, map, concat, reduce } from "std/iter"
+import { push, length, arrayAllocate } from "std/array"
+import { frozen, async, await } from "std/async"
+import { fromJson } from "std/json"
+import { parse } from "std/yaml"
+
+type P = { "id": Int32 }
+type Ps = { "id": Int32 }[]
+
+var made = 0
+val list = (from: Int32, n: Int32): P[] =>
+  made = made + 1
+  return range(from, from + n).map(i => { "id": i })
+
+val join = (a: P[], b: P[]): P[] => concat(a, b)
+
+val a = list(0, 3)
+val b = list(10, 2)
+val c = join(a, b)
+c[0]["id"] = 100
+c[3]["id"] = 110
+c.push({ "id": 7 })
+print("${a} ${b} ${c}")
+val twice = join(c, c)
+twice[0]["id"] = 101
+print("${twice.length()} ${twice[6]} ${c[0]}")
+
+val one: P[] = concat(list(20, 1), list(30, 1))
+print("${one} ${made}")
+
+val none: P[] = []
+print("${join(none, a)} ${join(a, none)} ${join(none, none)}")
+val grown = join(none, none)
+grown.push({ "id": 1 })
+print("${grown}")
+
+val parts: P[][] = [a, b, none, a]
+val folded = parts.reduce(none, (acc: P[], p: P[]): P[] => acc.concat(p))
+folded[0]["id"] = 200
+print("${folded} ${a}")
+
+val wide = range(0, 2).map(i => { "id": i, "name": "n${i}" })
+val mixed = join(wide, b)
+mixed[0]["id"] = 300
+mixed.push({ "id": 9 })
+print("${wide} ${mixed}")
+
+val any: AnyVal = wide
+match any
+  is P[] => print("${join(any, a)} ${join(a, any)}")
+  else => print("no")
+
+val parsed = Ps.fromJson(parse("[{\"id\":1,\"x\":2},{\"id\":3}]"))
+match parsed
+  is Error => print("bad")
+  else =>
+    val j = join(parsed, a)
+    j[0]["id"] = 400
+    print("${parsed} ${j}")
+
+val onThread = (): String =>
+  val ice = frozen(list(40, 2))
+  val thawed = join(ice, ice)
+  thawed.push({ "id": 5 })
+  val writes = await(async(() =>
+    val mine = join(ice, ice)
+    mine[0]["id"] = 1
+    return "${mine}"))
+  return "${thawed} ${writes}"
+print(onThread())
+
+val holed = await(async(() =>
+  val holes: P[] = arrayAllocate(3)
+  holes[0] = { "id": 1 }
+  val some: P[] = [{ "id": 2 }]
+  val h = join(holes, some)
+  return "${h}"))
+print("${holed}")
+
+var total = 0
+range(0, 500).for(n =>
+  val d = join(list(0, n % 7), list(0, n % 5))
+  total = total + d.length())
+print("${total}")
+"#,
+    );
+    assert_eq!(output[..output.len() - 2], [r#"[{"id": 100}, {"id": 1}, {"id": 2}] [{"id": 110}, {"id": 11}] [{"id": 100}, {"id": 1}, {"id": 2}, {"id": 110}, {"id": 11}, {"id": 7}]"#, r#"12 {"id": 101} {"id": 101}"#, r#"[{"id": 20}, {"id": 30}] 4"#, r#"[{"id": 101}, {"id": 1}, {"id": 2}] [{"id": 101}, {"id": 1}, {"id": 2}] []"#, r#"[{"id": 1}]"#, r#"[{"id": 200}, {"id": 1}, {"id": 2}, {"id": 110}, {"id": 11}, {"id": 200}, {"id": 1}, {"id": 2}] [{"id": 200}, {"id": 1}, {"id": 2}]"#, r#"[{"id": 0, "name": "n0"}, {"id": 1, "name": "n1"}] [{"id": 300}, {"id": 1}, {"id": 110}, {"id": 11}, {"id": 9}]"#, r#"[{"id": 0}, {"id": 1}, {"id": 200}, {"id": 1}, {"id": 2}] [{"id": 200}, {"id": 1}, {"id": 2}, {"id": 0}, {"id": 1}]"#, r#"[{"id": 400}, {"id": 3}] [{"id": 400}, {"id": 3}, {"id": 200}, {"id": 1}, {"id": 2}]"#, r#"[{"id": 40}, {"id": 41}, {"id": 40}, {"id": 41}, {"id": 5}] {"type": "error", "message": "Runtime error: cannot write to a frozen value: `frozen(...)` makes a value read-only. Write to a copy of your own instead (`deepClone(value)` from std/object; `[...list]` and `{ ...value }` copy only the list or record itself)"}"#]);
+    assert!(output[output.len() - 2].contains("an AnyVal value used as P[] is wrong"), "{output:?}");
+    assert_eq!(output[output.len() - 1], "2494");
+}
+
+/// Where both lists hold records of the type asked for, the pointers are copied in one call; a
+/// `concat` of other lists, or one kept as a union, is left alone.
+#[test]
+fn only_a_concat_of_one_record_type_copies_the_pointers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let calls = |ty: &str, other: &str, item: &str, others: &str| {
+        let src = dir.path().join("main.lin");
+        let text = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ concat, range, map }} from \"std/iter\"\n\nval join = (a: {ty}[], b: {other}[]): ({ty} | {other})[] => concat(a, b)\n\nval xs = range(0, 3).map(i => {item})\nval ys = range(0, 3).map(i => {others})\nprint(\"${{join(xs, ys)}}\")\n"
+        );
+        fs::write(&src, text).expect("write");
+        let bin = dir.path().join("main");
+        let built = lin_cmd()
+            .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .env("LIN_EMIT_IR", "1")
+            .env("LIN_NO_OPT", "1")
+            .output()
+            .expect("lin");
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let ir = fs::read_to_string(dir.path().join("main.ll")).expect("ir");
+        ir.contains("call i1 @lin_record_list_concat")
+    };
+    let stop = "{ \"id\": Int32 }";
+    let named = "{ \"id\": Int32, \"n\": Int32 }";
+    let at = "{ \"id\": i }";
+    assert!(calls(stop, stop, at, at));
+    assert!(!calls("Int32", "Int32", "i", "i"));
+    assert!(!calls("String", "String", "\"${i}\"", "\"${i}\""));
+    assert!(!calls(stop, named, at, "{ \"id\": i, \"n\": i }"));
+}

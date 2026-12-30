@@ -1328,6 +1328,9 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
     if let Some(joined) = super::lower_joined_ranges(expr, builder, ctx) {
         return joined;
     }
+    if let Some(joined) = super::bulk_append::lower_record_concat(expr, builder, ctx) {
+        return joined;
+    }
     let through_narrowed = match expr {
         TypedExpr::LocalGet { .. } | TypedExpr::Index { .. } | TypedExpr::FieldGet { .. } => super::narrowed_chain::lower_read(expr, builder, ctx),
         TypedExpr::IndexSet { .. } => super::narrowed_chain::lower_write(expr, builder, ctx),

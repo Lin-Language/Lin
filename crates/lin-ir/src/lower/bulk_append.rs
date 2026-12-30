@@ -6,6 +6,7 @@ use lin_check::typed_ir::{TypedExpr, TypedParam};
 use lin_check::types::Type;
 use lin_parse::ast::BinOp;
 
+use super::combinator::combinator_callee_name;
 use super::expr::lower_expr;
 use super::{FuncBuilder, LowerCtx};
 use crate::ir::{CallTarget, Const, FlatElemKind, Instruction, Temp, Terminator};
@@ -17,6 +18,72 @@ const MIN_RUN: i64 = 9;
 pub(super) struct Append<'a> {
     pub target: &'a TypedExpr,
     pub source: &'a TypedExpr,
+}
+
+/// The `concat` of two lists of one record type, converted to a list of that type as the checker
+/// writes it. Where both store pointers to records of exactly that type, the pointers are copied into
+/// one list, which is what converting the `concat` gives. Otherwise it is lowered as written.
+pub(super) fn lower_record_concat(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
+    let TypedExpr::Coerce { expr: call, to, .. } = expr else { return None };
+    let TypedExpr::Call { func, args, result_type, partial: false, span, .. } = &**call else { return None };
+    let [a, b] = args.as_slice() else { return None };
+    let Type::Array(elem) = to else { return None };
+    if ctx.plain_concat
+        || !matches!(**elem, Type::Object { sealed: true, .. })
+        || a.ty() != *to
+        || b.ty() != *to
+        || combinator_callee_name(call, builder, ctx) != Some("concat")
+    {
+        return None;
+    }
+    // The operands are evaluated once, and both ways read them.
+    let params: Vec<TypedParam> = [a, b]
+        .iter()
+        .map(|_| {
+            ctx.next_slot += 1;
+            TypedParam { slot: ctx.next_slot - 1, name: String::new(), ty: to.clone(), default: None }
+        })
+        .collect();
+    let lists = [lower_expr(a, builder, ctx), lower_expr(b, builder, ctx)];
+    for (param, list) in params.iter().zip(lists) {
+        builder.slots.insert(param.slot, list);
+    }
+    let empty = TypedExpr::MakeArray { elements: Vec::new(), spreads: Vec::new(), ty: to.clone(), span: *span };
+    let joined = lower_expr(&empty, builder, ctx);
+    let copied = builder.alloc_temp(Type::Bool);
+    builder.emit(Instruction::Call {
+        dst: copied,
+        callee: CallTarget::Named("lin_record_list_concat".to_string()),
+        args: vec![joined, lists[0], lists[1]],
+        ret_ty: Type::Bool,
+    });
+    let copy_block = builder.current_block;
+    let convert = builder.alloc_block("concat_convert");
+    let done = builder.alloc_block("concat_done");
+    builder.terminate(Terminator::CondJump { cond: copied, then_block: done, else_block: convert });
+    builder.switch_to(convert);
+    let read = |param: &TypedParam| TypedExpr::LocalGet { slot: param.slot, ty: to.clone(), span: *span };
+    let call = TypedExpr::Call {
+        func: func.clone(),
+        args: params.iter().map(read).collect(),
+        result_type: result_type.clone(),
+        is_tail: false,
+        partial: false,
+        span: *span,
+    };
+    let mut written = expr.clone();
+    if let TypedExpr::Coerce { expr, .. } = &mut written {
+        **expr = call;
+    }
+    ctx.plain_concat = true;
+    let converted = lower_expr(&written, builder, ctx);
+    ctx.plain_concat = false;
+    let convert_end = builder.current_block;
+    builder.terminate(Terminator::Jump(done));
+    builder.switch_to(done);
+    let dst = builder.alloc_temp(to.clone());
+    builder.emit(Instruction::Phi { dst, ty: to.clone(), incomings: vec![(joined, copy_block), (converted, convert_end)] });
+    Some(dst)
 }
 
 /// Matches `source.for(x => target.push(x))` (`counted` false) and the body of

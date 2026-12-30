@@ -42,6 +42,7 @@ const KEEPING_CALLS: &[&str] = &[
     "lin_list_swap",
     "lin_mark_thread_visible",
     "lin_narrow_settle",
+    "lin_record_list_concat",
     "lin_sealed_ptr_array_push",
     "lin_sealed_ptr_array_push_owned",
 ];

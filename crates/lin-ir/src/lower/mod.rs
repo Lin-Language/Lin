@@ -1313,6 +1313,8 @@ pub(crate) struct LowerCtx {
     reverse_spec_slots: std::collections::HashSet<usize>,
     /// Slots of the specialisations of `std/array`'s `push`.
     push_spec_slots: std::collections::HashSet<usize>,
+    /// Set while lowering the `concat` which `bulk_append::lower_record_concat` falls back to.
+    plain_concat: bool,
     /// The `reverse(list)` calls, by span, that a walk reads backwards out of `list` without making
     /// the copy.
     reversed_walks: std::collections::HashSet<lin_common::Span>,
@@ -1491,6 +1493,7 @@ impl LowerCtx {
             at_spec_slots: Default::default(),
             reverse_spec_slots: Default::default(),
             push_spec_slots: Default::default(),
+            plain_concat: false,
             reversed_walks: Default::default(),
             inlined_spec_bodies: Default::default(),
             splice_helpers: true,

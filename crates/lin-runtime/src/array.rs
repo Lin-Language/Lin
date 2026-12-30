@@ -674,6 +674,47 @@ pub unsafe extern "C" fn lin_list_append_range(dst: *mut LinArray, src: *const L
     true
 }
 
+/// Fill the new record list `dst` with the records of `a` then `b`, taking a reference to each and
+/// copying none. False where nothing was done: unless both lists are empty or hold pointers to records
+/// of exactly the type of `dst`, the caller concatenates and converts them.
+#[no_mangle]
+pub unsafe extern "C" fn lin_record_list_concat(dst: *mut LinArray, a: *const LinArray, b: *const LinArray) -> bool {
+    if dst.is_null() || (*dst).elem_tag != SEALED_PTR_ARRAY_TAG || (*dst).len != 0 || a.is_null() || b.is_null() {
+        return false;
+    }
+    let of_one_type = |src: *const LinArray| {
+        if (*src).len == 0 {
+            return true;
+        }
+        if (*src).elem_tag != SEALED_PTR_ARRAY_TAG {
+            return false;
+        }
+        let records = std::slice::from_raw_parts((*src).data as *const *const u8, (*src).len as usize);
+        records.iter().all(|&record| {
+            !record.is_null() && crate::sealed::named_desc_same(*(record.add(16) as *const *const u8), (*dst).elem_named_desc)
+        })
+    };
+    let total = ((*a).len + (*b).len) as usize;
+    if !of_one_type(a) || !of_one_type(b) {
+        return false;
+    }
+    if total > (*dst).cap as usize {
+        set_capacity(dst, total);
+        if total > (*dst).cap as usize {
+            return false;
+        }
+    }
+    for src in [a, b] {
+        let len = (*src).len as usize;
+        if len > 0 {
+            let to = ((*dst).data as *mut *mut u8).add((*dst).len as usize);
+            crate::memory::retain_run((*src).data as *const *mut u8, to, len);
+            (*dst).len += len as u64;
+        }
+    }
+    true
+}
+
 /// Make room for `count` more elements, doubling as pushes do. False where there is no memory for it.
 unsafe fn reserve_more(arr: *mut LinArray, count: usize) -> bool {
     let needed = (*arr).len as usize + count;

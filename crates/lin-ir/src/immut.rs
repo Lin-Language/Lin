@@ -1369,8 +1369,8 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
                                 }
                             }
                             let arg_refs: Vec<TRef> = args.iter().map(&tr).collect();
-                            // Does what the pushes of the loop it stands for do, and the loop is still there.
-                            if unresolved == Some("lin_list_append_range") {
+                            // Each does what the code beside it does: the loop of pushes, and the converted `concat`.
+                            if matches!(unresolved, Some("lin_list_append_range" | "lin_record_list_concat")) {
                                 unresolved = None;
                             }
                             if let Some(n) = unresolved {
