@@ -1534,13 +1534,13 @@ unsafe fn check_writable(map: *const LinMap) {
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_checked(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     check_writable(map);
-    crate::map::lin_map_set(map, key, val);
+    crate::map::set(map, key, val);
 }
 
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_int_checked(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     check_writable(map);
-    crate::map::lin_map_set_int(map, key, val);
+    crate::map::set_int(map, key, val);
 }
 
 #[no_mangle]
