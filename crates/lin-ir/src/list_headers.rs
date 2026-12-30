@@ -7,7 +7,7 @@
 //! loaded before the call: it holds that list itself, or loads the pointer again, from memory the call
 //! may have written.
 
-use crate::ir::{CallTarget, FuncId, Instruction, Intrinsic, LinFunction, LinModule};
+use crate::ir::{BlockId, CallTarget, FuncId, Instruction, Intrinsic, LinFunction, LinModule};
 use lin_check::types::Type;
 use std::collections::HashSet;
 
@@ -36,6 +36,14 @@ pub fn keeping_functions(module: &LinModule, symbol_keeps: &dyn Fn(&str) -> bool
             keeping.remove(&id);
         }
     }
+}
+
+/// Whether the blocks `body` of `f` write no list header, `keeping` being [`keeping_functions`].
+pub fn blocks_keep(f: &LinFunction, body: &[BlockId], keeping: &HashSet<FuncId>, symbol_keeps: &dyn Fn(&str) -> bool) -> bool {
+    f.blocks.iter().filter(|b| body.contains(&b.id)).flat_map(|b| &b.instructions).all(|i| {
+        writes_none(i, symbol_keeps)
+            && !matches!(i, Instruction::Call { callee: CallTarget::Direct(id), .. } if !keeping.contains(id))
+    })
 }
 
 fn calls(f: &LinFunction) -> impl Iterator<Item = FuncId> + '_ {
@@ -67,6 +75,8 @@ fn writes_none(instr: &Instruction, symbol_keeps: &dyn Fn(&str) -> bool) -> bool
         | Instruction::DebugDeclare { .. }
         | Instruction::Panic { .. }
         | Instruction::RangeInBounds { .. }
+        | Instruction::PrefetchElem { .. }
+        | Instruction::PrefetchChain { .. }
         | Instruction::Call { callee: CallTarget::Direct(_), .. }
         | Instruction::CallIntrinsic { intrinsic: Intrinsic::Length, .. } => true,
         Instruction::Binary { operand_ty, .. } => is_scalar(operand_ty),

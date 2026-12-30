@@ -516,3 +516,42 @@ print(toString(walk(rows, level, ready)))
     assert!(hints >= 1, "no hint to test");
     assert_eq!(out, vec!["39369"]);
 }
+
+// A hint reads the header of a list from outside its loop once, on the way in, only where no turn of
+// the loop can move or replace a list's storage.
+#[test]
+fn test_a_hint_reads_a_header_on_the_way_in_only_where_the_loop_keeps_headers() {
+    let program = |grow: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for, map }} from "std/iter"
+import {{ push }} from "std/array"
+
+val walk = (from: Int32[], table: Int32[], out: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, 4000).for(i =>
+    range(0, 3).for(k =>
+      sum = sum + table[from[i]] + k
+      {grow}
+    )
+  )
+  return sum
+
+val from = range(0, 4000).map(i => i * 37 % 100000)
+val table = range(0, 100000).map(i => i % 13)
+val out: Int32[] = []
+print(toString(walk(from, table, out)))
+"#
+        )
+    };
+    let kept = program("null");
+    assert!(emitted_ir(&kept).contains("%hint_once_len"), "no header read on the way in");
+    assert_eq!(run(&kept), vec!["84048"]);
+    let grown = program("push(out, k)");
+    let ir = emitted_ir(&grown);
+    assert!(ir.contains("%hint_p"), "no hint");
+    assert!(!ir.contains("%hint_once_len"), "a header of a loop which grows a list was read on the way in");
+    assert_eq!(run(&grown), vec!["84048"]);
+}

@@ -4,16 +4,33 @@
 
 use super::builder_ext::BuilderExt;
 use super::Codegen;
-use inkwell::values::{BasicValueEnum, IntValue, PointerValue};
+use inkwell::values::{BasicValueEnum, InstructionValue, IntValue, PointerValue};
 use inkwell::{AddressSpace, IntPredicate};
 use lin_check::types::Type;
-use lin_ir::ir::{HintNode, LinFunction, Temp};
+use lin_ir::ir::{BlockId, HintNode, LinFunction, Temp};
 use lin_parse::ast::BinOp;
 use std::collections::HashMap;
 
 /// A list read by a hint takes at least this many bytes: a smaller one stays in cache, where the
 /// hint only costs time.
 const MIN_BYTES: u64 = 256 * 1024;
+
+/// What a hint needs of a list's header, one of each kind for each loop.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum HintUse {
+    /// The list a hint fetches from: one too small to hint counts as empty.
+    Target,
+    /// A list of integers read on the way: one stored otherwise than its type says counts as empty.
+    Read,
+    /// A list of record pointers: one repacked inline counts as empty.
+    Records,
+}
+
+/// The loop a hint is in: the block it is entered from, and that block's end.
+pub(crate) type HintLoop<'ctx> = (BlockId, InstructionValue<'ctx>);
+
+/// The data pointer and usable length of lists whose headers were read on the way into a loop.
+pub(crate) type HintLists<'ctx> = HashMap<(BlockId, Temp, HintUse), (PointerValue<'ctx>, IntValue<'ctx>)>;
 
 impl<'ctx> Codegen<'ctx> {
     /// Emit the hint for element `nodes[index]` of the list `nodes[list]`. `value` gives the LLVM
@@ -24,12 +41,14 @@ impl<'ctx> Codegen<'ctx> {
         list: usize,
         index: usize,
         func: &LinFunction,
+        entry: Option<HintLoop<'ctx>>,
+        lists: &mut HintLists<'ctx>,
         value: &dyn Fn(Temp) -> Option<BasicValueEnum<'ctx>>,
         global: &mut dyn FnMut(&mut Self, usize, &Type) -> BasicValueEnum<'ctx>,
     ) {
         let Some(start) = self.builder.get_insert_block() else { return };
         let done = self.context.append_basic_block(start.get_parent().unwrap(), "hint_done");
-        let mut hint = Hint { nodes, func, built: HashMap::new(), value, global, done };
+        let mut hint = Hint { nodes, func, entry, lists, built: HashMap::new(), value, global, done };
         // The list comes first, so that a small one is left out before anything is computed for it.
         if let Some((data, elem_ty)) = self.hint_elements(&mut hint, list, true) {
             if let Some(at) = self.hint_index(&mut hint, index) {
@@ -67,6 +86,53 @@ impl<'ctx> Codegen<'ctx> {
         self.hint_require(hint, inside);
     }
 
+    /// The data pointer and usable length of `nodes[list]`, read once on the way into the loop.
+    /// `None` when the list is not one from outside the loop, or the loop may change headers.
+    fn hint_fixed(&mut self, hint: &mut Hint<'_, 'ctx>, list: usize, kind: HintUse) -> Option<(PointerValue<'ctx>, IntValue<'ctx>)> {
+        let (block, end) = hint.entry?;
+        let HintNode::Value(t) = hint.nodes[list] else { return None };
+        if let Some(&found) = hint.lists.get(&(block, t, kind)) {
+            return Some(found);
+        }
+        let Type::Array(elem) = hint.func.temp_types.get(&t)? else { return None };
+        let BasicValueEnum::PointerValue(header) = (hint.value)(t)? else { return None };
+        let size = match kind {
+            HintUse::Target => Some(Self::hint_size(elem)?),
+            _ => None,
+        };
+        let inside = self.builder.get_insert_block()?;
+        self.builder.position_before(&end);
+        let (i8_ty, i64_ty) = (self.context.i8_type(), self.context.i64_type());
+        let ptr_ty = self.context.ptr_type(AddressSpace::default());
+        // A null list, a module `val` not yet initialised, is read as one of no elements.
+        let null = self.builder.build_is_null(header, "hint_null").unwrap();
+        let empty = self.empty_list_header();
+        let header = self.builder.build_select(null, empty, header, "hint_header").unwrap().into_pointer_value();
+        let at = |s: &mut Self, off: u64| unsafe { s.builder.gep(i8_ty, header, &[i64_ty.const_int(off, false)], "hint_hdr") };
+        let len_p = at(self, 8);
+        let len = self.builder.load(i64_ty, len_p, "hint_once_len").into_int_value();
+        let usable = match size {
+            Some(size) => self.builder.int_compare(IntPredicate::UGE, len, i64_ty.const_int(MIN_BYTES / size, false), "hint_long"),
+            None => {
+                let wanted = if kind == HintUse::Records { 0xFD } else { u64::from(self.flat_elem_tag(elem)) };
+                let tag_p = at(self, 4);
+                let tag = self.builder.load(i8_ty, tag_p, "hint_tag").into_int_value();
+                self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(wanted, false), "hint_packed")
+            }
+        };
+        let limit = self.builder.build_select(usable, len, i64_ty.const_zero(), "hint_limit").unwrap().into_int_value();
+        let data_p = at(self, 24);
+        let data = self.builder.load(ptr_ty, data_p, "hint_data").into_pointer_value();
+        self.builder.position_at_end(inside);
+        // Positioning before an instruction takes its location.
+        match self.current_dbg_loc.get() {
+            Some(location) => self.builder.set_current_debug_location(location),
+            None => self.builder.unset_current_debug_location(),
+        }
+        hint.lists.insert((block, t, kind), (data, limit));
+        Some((data, limit))
+    }
+
     /// The data pointer and length of the list `nodes[list]`, and its element type.
     fn hint_elements(
         &mut self,
@@ -74,6 +140,11 @@ impl<'ctx> Codegen<'ctx> {
         list: usize,
         only_large: bool,
     ) -> Option<((PointerValue<'ctx>, IntValue<'ctx>), Type)> {
+        let kind = if only_large { HintUse::Target } else { HintUse::Read };
+        if let Some(found) = self.hint_fixed(hint, list, kind) {
+            let Type::Array(elem) = self.hint_type(hint, list)? else { return None };
+            return Some((found, *elem));
+        }
         let BasicValueEnum::PointerValue(header) = self.hint_value(hint, list)? else { return None };
         let elem_ty = match self.hint_type(hint, list)? {
             Type::Array(elem) => *elem,
@@ -219,23 +290,32 @@ impl<'ctx> Codegen<'ctx> {
             }
             HintNode::ElemField { list, index, field, .. } => {
                 let fields = hint.repr(list)?.packed_sealed_array_layout()?.clone();
-                let BasicValueEnum::PointerValue(header) = self.hint_value(hint, list)? else { return None };
                 let at = self.hint_index(hint, index)?;
-                let (i8_ty, i64_ty) = (self.context.i8_type(), self.context.i64_type());
+                let i64_ty = self.context.i64_type();
                 let ptr_ty = self.context.ptr_type(AddressSpace::default());
-                let there = self.builder.build_is_not_null(header, "hint_list").unwrap();
-                self.hint_require(hint, there);
-                let header_at = |s: &mut Self, off: u64| unsafe { s.builder.gep(i8_ty, header, &[i64_ty.const_int(off, false)], "hint_hdr") };
-                let len_p = header_at(self, 8);
-                let len = self.builder.load(i64_ty, len_p, "hint_len").into_int_value();
-                self.hint_in_range(hint, at, len);
-                // Only the list of record pointers: a list repacked inline is left alone.
-                let tag_p = header_at(self, 4);
-                let tag = self.builder.load(i8_ty, tag_p, "hint_tag").into_int_value();
-                let pointers = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(0xFD, false), "hint_fd");
-                self.hint_require(hint, pointers);
-                let data_p = header_at(self, 24);
-                let data = self.builder.load(ptr_ty, data_p, "hint_data").into_pointer_value();
+                let data = match self.hint_fixed(hint, list, HintUse::Records) {
+                    Some((data, limit)) => {
+                        self.hint_in_range(hint, at, limit);
+                        data
+                    }
+                    None => {
+                        let BasicValueEnum::PointerValue(header) = self.hint_value(hint, list)? else { return None };
+                        let i8_ty = self.context.i8_type();
+                        let there = self.builder.build_is_not_null(header, "hint_list").unwrap();
+                        self.hint_require(hint, there);
+                        let header_at = |s: &mut Self, off: u64| unsafe { s.builder.gep(i8_ty, header, &[i64_ty.const_int(off, false)], "hint_hdr") };
+                        let len_p = header_at(self, 8);
+                        let len = self.builder.load(i64_ty, len_p, "hint_len").into_int_value();
+                        self.hint_in_range(hint, at, len);
+                        // Only the list of record pointers: a list repacked inline is left alone.
+                        let tag_p = header_at(self, 4);
+                        let tag = self.builder.load(i8_ty, tag_p, "hint_tag").into_int_value();
+                        let pointers = self.builder.int_compare(IntPredicate::EQ, tag, i8_ty.const_int(0xFD, false), "hint_fd");
+                        self.hint_require(hint, pointers);
+                        let data_p = header_at(self, 24);
+                        self.builder.load(ptr_ty, data_p, "hint_data").into_pointer_value()
+                    }
+                };
                 let slot = unsafe { self.builder.gep(ptr_ty, data, &[at], "hint_slot") };
                 let record = self.builder.load(ptr_ty, slot, "hint_record").into_pointer_value();
                 // A list allocated at its length has empty slots until the program fills them.
@@ -252,6 +332,8 @@ impl<'ctx> Codegen<'ctx> {
 struct Hint<'a, 'ctx> {
     nodes: &'a [HintNode],
     func: &'a LinFunction,
+    entry: Option<HintLoop<'ctx>>,
+    lists: &'a mut HintLists<'ctx>,
     built: HashMap<usize, BasicValueEnum<'ctx>>,
     value: &'a dyn Fn(Temp) -> Option<BasicValueEnum<'ctx>>,
     global: &'a mut dyn FnMut(&mut Codegen<'ctx>, usize, &Type) -> BasicValueEnum<'ctx>,
