@@ -24,6 +24,7 @@ pub mod flat_box;
 pub mod ir;
 pub mod lower;
 pub mod immut;
+pub mod list_headers;
 pub mod liveness;
 pub mod lit_erase;
 pub mod map_copy;

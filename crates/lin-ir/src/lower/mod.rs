@@ -58,6 +58,7 @@ pub(crate) use stmt::*;
 pub(crate) use expr::*;
 pub(crate) use call::*;
 pub(crate) use combinator::*;
+pub use combinator::ROW_LOOP_HEADER;
 pub(crate) use packed_source::*;
 pub(crate) use string_reads::*;
 pub(crate) use match_::*;

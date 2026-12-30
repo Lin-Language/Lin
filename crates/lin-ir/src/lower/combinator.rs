@@ -2703,6 +2703,32 @@ fn lower_for_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lower
     builder.const_temp(Const::Null)
 }
 
+/// The label of the header of a `range` loop over one row of a table of offsets
+/// (`range(starts[k], starts[k + 1])`). Such a loop usually runs a few times, so codegen does not
+/// split it into the loops which run without bounds checks: entering those costs more than the
+/// checks do.
+pub const ROW_LOOP_HEADER: &str = "range_row_header";
+
+/// Whether `start` and `end` are two neighbouring elements of one list.
+fn is_table_row(start: &TypedExpr, end: &TypedExpr) -> bool {
+    let (TypedExpr::Index { object: from, key: k, .. }, TypedExpr::Index { object: to, key: next, .. }) = (start, end) else {
+        return false;
+    };
+    let TypedExpr::BinaryOp { left, op: lin_parse::ast::BinOp::Add, right, .. } = &**next else { return false };
+    matches!(**right, TypedExpr::IntLit(1, ..)) && same_value_path(from, to) && same_value_path(k, left)
+}
+
+/// Whether two expressions name the same variable, or the same field or element of one.
+fn same_value_path(a: &TypedExpr, b: &TypedExpr) -> bool {
+    match (a, b) {
+        (TypedExpr::LocalGet { slot: a, .. }, TypedExpr::LocalGet { slot: b, .. }) => a == b,
+        (TypedExpr::FieldGet { object: a, field: f, .. }, TypedExpr::FieldGet { object: b, field: g, .. }) => f == g && same_value_path(a, b),
+        (TypedExpr::Index { object: a, key: k, .. }, TypedExpr::Index { object: b, key: l, .. }) => same_value_path(a, b) && same_value_path(k, l),
+        (TypedExpr::StringLit(a, ..), TypedExpr::StringLit(b, ..)) => a == b,
+        _ => false,
+    }
+}
+
 /// Fused lowering for `range(start, end).for(body)`: an i32 counted loop
 /// `for (i = start; i < end; i++) body(i)` that calls the callback directly with the counter as the
 /// element — no materialized range array, no per-element `Index`/`lin_array_get_tagged`. The element
@@ -2786,7 +2812,7 @@ pub(crate) fn lower_range_for(
     let trip_count = step.map(|step_val| stepped_range_len(start, end, step_val, builder));
 
     let preheader = builder.current_block;
-    let header = builder.alloc_block("range_for_header");
+    let header = builder.alloc_block(if step.is_none() && is_table_row(start_e, end_e) { ROW_LOOP_HEADER } else { "range_for_header" });
     let body_block = builder.alloc_block("range_for_body");
     let exit = builder.alloc_block("range_for_exit");
 

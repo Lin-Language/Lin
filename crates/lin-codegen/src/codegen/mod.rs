@@ -41,6 +41,7 @@ mod call;
 mod data;
 use data::{SliceCheck, UpsertKey, UpsertSlot};
 mod intrinsics;
+mod kept_headers;
 mod spread_reuse;
 mod string_append;
 mod shape;
@@ -161,6 +162,9 @@ impl<'ctx> TbaaNodes<'ctx> {
         }
     }
 }
+
+/// LLVM's `preserve_mostcc`.
+pub(crate) const PRESERVE_MOST: u32 = 14;
 
 pub struct Codegen<'ctx> {
     context: &'ctx Context,
@@ -338,6 +342,8 @@ pub struct Codegen<'ctx> {
     arg_extremes: HashMap<lir::FuncId, Vec<lin_ir::arg_extreme::ArgExtreme>>,
     /// Whether any module compiled so far carried an unroll hint (decides the diagnostic handler).
     unroll_hint_used: bool,
+    /// Some loop is marked short, so IRCE runs apart from the pipeline.
+    short_loops_used: bool,
     /// The guards to inline ahead of the main pipeline (`lin_ir::guard_inline`), by symbol.
     guards: Vec<String>,
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
@@ -390,6 +396,8 @@ pub struct Codegen<'ctx> {
     never_frozen: bool,
     /// `LIN_VERIFY_FROZEN=1`: trap where a write without a check finds a frozen value.
     verify_frozen: bool,
+    /// The functions of the module being compiled which write no list header.
+    keeping_headers: std::collections::HashSet<lir::FuncId>,
     /// The parameters of emitted functions that only read a converted copy, by symbol and position.
     reading_params: std::collections::HashSet<(String, usize)>,
     /// Set while a record is converted for a parameter that only reads it, which needs no mark.
@@ -543,6 +551,7 @@ impl<'ctx> Codegen<'ctx> {
             scan_loops: Default::default(),
             arg_extremes: Default::default(),
             unroll_hint_used: false,
+            short_loops_used: false,
             guards: Vec::new(),
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             static_record_globals: std::cell::RefCell::new(HashMap::new()),
@@ -563,6 +572,7 @@ impl<'ctx> Codegen<'ctx> {
             checked_write: false,
             never_frozen: false,
             verify_frozen: std::env::var_os("LIN_VERIFY_FROZEN").is_some(),
+            keeping_headers: Default::default(),
             reading_params: Default::default(),
             converting_for_reader: false,
             conversion_helpers: Default::default(),
@@ -586,6 +596,43 @@ impl<'ctx> Codegen<'ctx> {
             "flat scalar {elem_ty:?} has no TBAA element class"
         );
         class.map(|c| self.tbaa.elem[c as usize])
+    }
+
+    /// Whether a call of `symbol` from `module` writes no list header: the function which the name
+    /// resolves to is marked so, or is one of the runtime's integer conversions.
+    fn symbol_keeps_headers(&self, symbol: &str, module: &lir::LinModule) -> bool {
+        const CONVERSIONS: [&str; 8] = [
+            "lin_narrow_int8",
+            "lin_narrow_int16",
+            "lin_narrow_int32",
+            "lin_narrow_int64",
+            "lin_narrow_uint8",
+            "lin_narrow_uint16",
+            "lin_narrow_uint32",
+            "lin_narrow_uint64",
+        ];
+        let found = self.module.get_function(symbol);
+        let marked = found.is_some_and(|f| {
+            f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, kept_headers::KEEPS_HEADERS).is_some()
+        });
+        marked
+            || (CONVERSIONS.contains(&symbol)
+                && found.is_none_or(|f| f.count_basic_blocks() == 0)
+                && !module.functions.iter().any(|f| f.name.as_deref() == Some(symbol)))
+    }
+
+    /// The scope list naming list headers, for `!alias.scope` and `!noalias`.
+    fn header_scope(&self) -> MetadataValue<'ctx> {
+        let domain = self.context.metadata_node(&[self.context.metadata_string("lin.lists").into()]);
+        let scope = self.context.metadata_node(&[self.context.metadata_string("lin.list.header").into(), domain.into()]);
+        self.context.metadata_node(&[scope.into()])
+    }
+
+    /// Mark the load of a list's length or data pointer as one of a header.
+    pub(crate) fn mark_header_load(&self, load: BasicValueEnum<'ctx>) {
+        if let Some(iv) = load.as_instruction_value() {
+            let _ = iv.set_metadata(self.header_scope(), self.context.get_kind_id("alias.scope"));
+        }
     }
 
     /// Attach the TBAA element access tag to a load or store instruction value.
@@ -1044,6 +1091,50 @@ impl<'ctx> Codegen<'ctx> {
             .map_err(|e| e.to_string())
     }
 
+    /// Call the runtime function `target` on a path that is rarely taken, through a stub that preserves
+    /// the registers: a function or loop around it is compiled without saving values for the call.
+    pub(crate) fn call_cold(&mut self, target: FunctionValue<'ctx>, args: &[inkwell::values::BasicMetadataValueEnum<'ctx>]) {
+        let name = format!("__{}.cold", target.get_name().to_string_lossy());
+        let params = target.get_type().get_param_types();
+        self.call_cold_stub(&name, &params, args, |cg, forwarded| {
+            cg.builder.call(target, forwarded, "");
+        });
+    }
+
+    /// Call the stub `name`, whose body `body` builds on first use.
+    pub(crate) fn call_cold_stub(
+        &mut self,
+        name: &str,
+        params: &[inkwell::types::BasicMetadataTypeEnum<'ctx>],
+        args: &[inkwell::values::BasicMetadataValueEnum<'ctx>],
+        body: impl FnOnce(&mut Self, &[inkwell::values::BasicMetadataValueEnum<'ctx>]),
+    ) {
+        let stub = match self.module.get_function(name) {
+            Some(stub) => stub,
+            None => {
+                let fn_ty = self.context.void_type().fn_type(params, false);
+                let stub = self.module.add_function(name, fn_ty, Some(inkwell::module::Linkage::Internal));
+                stub.set_call_conventions(PRESERVE_MOST);
+                self.mark_user_fn_nounwind(stub);
+                self.add_fn_attrs(stub, &["cold", "noinline"]);
+                let saved_bb = self.builder.get_insert_block();
+                let saved_dbg = self.enter_helper_fn_dbg();
+                let entry = self.context.append_basic_block(stub, "entry");
+                self.builder.position_at_end(entry);
+                let forwarded: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> =
+                    stub.get_params().into_iter().map(Into::into).collect();
+                body(self, &forwarded);
+                self.builder.r#return(None);
+                if let Some(bb) = saved_bb {
+                    self.builder.position_at_end(bb);
+                }
+                self.leave_helper_fn_dbg(saved_dbg);
+                stub
+            }
+        };
+        self.builder.call(stub, args, "").set_call_convention(PRESERVE_MOST);
+    }
+
     /// A freshly allocated flat array is non-null, 8-aligned and has a full 32-byte header (`len` at +8,
     /// `data` at +24). Said on the call that produced the value, `dereferenceable` is true wherever the
     /// array is accessed: it stays live (a module-level `val` is pinned by `lin_global_root`, a local is
@@ -1203,6 +1294,85 @@ impl<'ctx> Codegen<'ctx> {
         result
     }
 
+    /// A register which the platform lets a call clobber is not restored for a landing pad, so an
+    /// `invoke` cannot use `preserve_mostcc`. Such calls, which inlining and the unwind pads make,
+    /// go through a wrapper of the ordinary convention. To be run once, after every pass which inlines.
+    pub fn call_preserving_stubs_normally_where_unwound(&self) {
+        use inkwell::values::{AsValueRef, FunctionValue};
+        use llvm_sys::core::*;
+        let mut sites = Vec::new();
+        for function in self.module.get_functions() {
+            for block in function.get_basic_blocks() {
+                let Some(terminator) = block.get_terminator() else { continue };
+                let inst = terminator.as_value_ref();
+                unsafe {
+                    if LLVMIsAInvokeInst(inst).is_null() || LLVMGetInstructionCallConv(inst) != PRESERVE_MOST {
+                        continue;
+                    }
+                    if let Some(stub) = FunctionValue::new(LLVMGetCalledValue(inst)) {
+                        sites.push((inst, stub));
+                    }
+                }
+            }
+        }
+        for (inst, stub) in sites {
+            let name = format!("{}.unwound", stub.get_name().to_string_lossy());
+            let wrapper = self.module.get_function(&name).unwrap_or_else(|| {
+                let wrapper = self.module.add_function(&name, stub.get_type(), Some(inkwell::module::Linkage::Internal));
+                self.add_fn_attrs(wrapper, &["cold", "noinline", "uwtable"]);
+                let entry = self.context.append_basic_block(wrapper, "entry");
+                self.builder.position_at_end(entry);
+                self.unset_dbg_loc();
+                let args: Vec<inkwell::values::BasicMetadataValueEnum<'ctx>> = wrapper.get_params().into_iter().map(Into::into).collect();
+                self.builder.build_call(stub, &args, "").unwrap().set_call_convention(PRESERVE_MOST);
+                self.builder.build_return(None).unwrap();
+                wrapper
+            });
+            unsafe {
+                // The callee is the last operand.
+                LLVMSetOperand(inst, LLVMGetNumOperands(inst) as u32 - 1, wrapper.as_value_ref());
+                LLVMSetInstructionCallConv(inst, 0);
+            }
+        }
+    }
+
+    /// Leaves out of the inliner's estimate of a function the calls on its rare paths: a call that does
+    /// not return (a fault) and a call of a stub for a cold path. Without this the fault calls of its
+    /// bounds checks are most of what a small function reading lists is charged.
+    fn discount_cold_calls(&self) {
+        use llvm_sys::core::*;
+        use inkwell::values::AsValueRef;
+        use llvm_sys::LLVMOpcode::{LLVMCall, LLVMInvoke, LLVMUnreachable};
+        let (name, value) = ("call-inline-cost", "0");
+        let attribute = self.context.create_string_attribute(name, value);
+        for function in self.module.get_functions() {
+            for block in function.get_basic_blocks() {
+                let mut next = block.get_first_instruction();
+                while let Some(instruction) = next {
+                    next = instruction.get_next_instruction();
+                    let raw = instruction.as_value_ref();
+                    // SAFETY: `raw` is an instruction of a module nothing is changing, and each
+                    // accessor is used only on the opcodes it is defined for.
+                    unsafe {
+                        let returns_into = match LLVMGetInstructionOpcode(raw) {
+                            LLVMCall => LLVMGetNextInstruction(raw),
+                            LLVMInvoke => LLVMGetFirstInstruction(LLVMGetNormalDest(raw)),
+                            _ => continue,
+                        };
+                        let never_returns = !returns_into.is_null() && LLVMGetInstructionOpcode(returns_into) == LLVMUnreachable;
+                        let stub = never_returns || {
+                            let callee = LLVMIsAFunction(LLVMGetCalledValue(raw));
+                            !callee.is_null() && LLVMGetFunctionCallConv(callee) == PRESERVE_MOST
+                        };
+                        if stub {
+                            LLVMAddCallSiteAttribute(raw, llvm_sys::LLVMAttributeFunctionIndex, attribute.as_mut_ptr());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn run_optimization_passes(&self, pgo: &crate::PgoMode) -> Result<(), String> {
         Target::initialize_all(&InitializationConfig::default());
         let triple = TargetMachine::get_default_triple();
@@ -1222,6 +1392,7 @@ impl<'ctx> Codegen<'ctx> {
 
         self.internalise_functions();
         self.inline_guards(&machine)?;
+        self.discount_cold_calls();
 
         // CK.1b: append IRCE (Inductive Range Check Elimination, experimental — not in default<O2>)
         // + an extra LICM round after the standard O2 pipeline. IRCE recognises the canonical
@@ -1267,7 +1438,15 @@ impl<'ctx> Codegen<'ctx> {
             PASS_ERRORS.lock().unwrap_or_else(|e| e.into_inner()).clear();
             unsafe { llvm_sys::core::LLVMContextSetDiagnosticHandler(ctx, Some(pass_diagnostic_handler), std::ptr::null_mut()) };
         }
-        let result = self.module.run_passes(&pipeline, &machine, options).map_err(|e| e.to_string());
+        let run = |passes: &str| self.module.run_passes(passes, &machine, PassBuilderOptions::create()).map_err(|e| e.to_string());
+        let result = if self.short_loops_used {
+            run(pipeline.trim_end_matches(IRCE_SUFFIX)).and_then(|()| {
+                self.exempt_short_loops_from_irce();
+                run(&IRCE_SUFFIX[1..])
+            })
+        } else {
+            self.module.run_passes(&pipeline, &machine, options).map_err(|e| e.to_string())
+        };
         if self.unroll_hint_used {
             unsafe { llvm_sys::core::LLVMContextSetDiagnosticHandler(ctx, previous.0, previous.1) };
             let errors = std::mem::take(&mut *PASS_ERRORS.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1276,6 +1455,7 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         result?;
+        kept_headers::hoist_past_calls(&self.module, &machine, self.header_scope())?;
         reloaded_bounds::rewrite(self.module.get_context(), &self.module);
         Ok(())
     }
@@ -1729,6 +1909,7 @@ impl<'ctx> Codegen<'ctx> {
             },
             "an immutable global slot is stored by more than one GlobalValSet"
         );
+        self.keeping_headers = lin_ir::list_headers::keeping_functions(module, &|symbol| self.symbol_keeps_headers(symbol, module));
         for f in &module.functions {
             // Two records may share a name; the first registered is the one kept.
             let mut temps: Vec<_> = f.temp_types.iter().collect();
@@ -1894,6 +2075,10 @@ impl<'ctx> Codegen<'ctx> {
                 self.add_fn_attrs(llvm_fn, &["norecurse"]);
             }
             ir_fn_to_llvm.insert(func.id, llvm_fn);
+            if self.keeping_headers.contains(&func.id) {
+                let keeps = self.context.create_string_attribute(kept_headers::KEEPS_HEADERS, "");
+                llvm_fn.add_attribute(inkwell::attributes::AttributeLoc::Function, keeps);
+            }
             ir_fn_symbol.insert(func.id, name.clone());
 
             // DWARF (--debug): declare a DISubprogram for this function and attach it. Only for the
@@ -5638,10 +5823,16 @@ impl<'ctx> Codegen<'ctx> {
                             ir_block_exit.insert(block.id, self.builder.get_insert_block().unwrap());
                         }
                         let br = self.builder.unconditional_branch(target_bb);
+                        // A jump to a header from a block made after it is a back edge.
+                        let short = block.id.0 > target.0
+                            && func.blocks.iter().any(|b| b.id == *target && b.label.as_deref() == Some(lin_ir::lower::ROW_LOOP_HEADER));
                         if self.range_loops.latches.get(&func.id).is_some_and(|latches| latches.contains(&block.id)) {
                             self.mark_loop_unroll_full(br);
                         } else if func.interleaved_loops.contains(&block.id) {
                             self.mark_loop_interleave(br, 2);
+                        } else if short {
+                            self.mark_loop_short(br);
+                            self.short_loops_used = true;
                         }
                     }
                     Terminator::CondJump { cond, then_block, else_block } => {

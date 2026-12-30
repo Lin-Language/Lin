@@ -5535,6 +5535,10 @@ val append = (queue: Queue, size: Int32, reached: Int32[], key: Int32, position:
   queue["to"][size] = reached[key]
   queue["board"][size] = position - 1
   queue["parent"][size] = key
+  queue["from"][size + 1] = (position * 31 + reached[key]) % 1009 + position / 7 + key * position % 13
+  queue["to"][size + 1] = (position * 37 + reached[key]) % 1013 + position / 11 + key * position % 17
+  queue["board"][size + 1] = (position * 41 + reached[key]) % 1019 + position / 13 + key * position % 19
+  queue["parent"][size + 1] = (position * 43 + reached[key]) % 1021 + position / 17 + key * position % 23
   var later = key
   while(() =>
     if later >= length(reached) || reached[later] <= position then
