@@ -842,3 +842,24 @@ fn test_a_loop_that_cannot_write_its_list_faults_as_a_single_write_does() {
         assert_eq!(String::from_utf8_lossy(&out.stdout), "before\n", "{call}");
     }
 }
+
+/// The writes of a loop over a counter, in each shape a loop takes.
+#[test]
+fn test_every_shape_of_loop_that_writes_a_frozen_list_faults() {
+    const INTS: &str = "range(0, 40).map(i => i)";
+    const FLAGS: &str = "range(0, 40).map(i => i % 2 == 0)";
+    let two = "range(0, length(v)).for(i =>\n      own[i] = v[i]\n      v[i] = own[i] + 1\n    )";
+    assert_writes_fault_with("import { length } from \"std/array\"", &[
+        ("Int32[]", INTS, "range(0, length(v)).for(i => v[i] = 7)"),
+        ("Int32[]", INTS, "range(0, length(v)).for(i => v[i] = v[i] * 3 + 1)"),
+        ("Int32[]", INTS, "val own = range(0, 40).map(i => i)\n    range(0, length(v)).for(i => v[i] = own[i] + 1)"),
+        ("Int32[]", INTS, &format!("val own = range(0, 40).map(i => 0)\n    {two}")),
+        ("Int32[]", INTS, "var s = 0\n    range(0, length(v)).for(i =>\n      s = s + v[i]\n      v[i] = s\n    )\n    print(toString(s))"),
+        ("Int32[]", INTS, "range(0, 4).for(y =>\n      range(0, 10).for(x => v[y * 10 + x] = y)\n    )"),
+        ("Int64[]", INTS, "range(0, length(v)).for(i => v[i] = v[i] + 1)"),
+        ("Float64[]", "range(0, 40).map(i => i * 1.5)", "range(0, length(v)).for(i => v[i] = v[i] * 2.0)"),
+        ("Boolean[]", FLAGS, "range(0, length(v)).for(i => v[i] = true)"),
+        ("Boolean[]", FLAGS, "val own = range(0, 40).map(i => true)\n    range(0, length(v)).for(i => v[i] = own[i])"),
+        ("P[]", r#"range(0, 40).map(i => { "x": i, "s": "n" })"#, r#"range(0, length(v)).for(i => v[i]["x"] = 7)"#),
+    ]);
+}

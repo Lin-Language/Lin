@@ -379,8 +379,8 @@ pub struct Codegen<'ctx> {
     /// that mode, where every record field write checks the written object's layout against it.
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     copied_records: lin_ir::ir::CopiedRecords,
-    /// [`Codegen::counted_writes`] of the function it was last asked for.
-    counted_writes: Option<(usize, std::rc::Rc<std::collections::HashSet<(lir::Temp, lir::Temp)>>)>,
+    /// [`Codegen::counted_writes`] of the function being compiled, once asked for.
+    counted_writes: Option<std::rc::Rc<std::collections::HashSet<(lir::Temp, lir::Temp)>>>,
     /// Set while the write being compiled is one of those.
     counted_write: bool,
     /// The parameters of emitted functions that only read a converted copy, by symbol and position.
@@ -2305,6 +2305,7 @@ impl<'ctx> Codegen<'ctx> {
             let mut copy_skip = 0usize;
             let copy_use_counts: StdMap<lir::Temp, usize> = if func.repr.iter().any(|r| r.is_copy()) { Self::temp_use_counts(func) } else { StdMap::new() };
             let bignum = if self.bignum_fuse { lin_ir::bignum_fuse::plan(func) } else { Default::default() };
+            self.counted_writes = None;
             for block in &func.blocks {
                 let bb = ir_block_to_llvm[&block.id];
                 self.builder.position_at_end(bb);
@@ -6079,15 +6080,9 @@ fn boxed_temps_of_static_type(func: &lir::LinFunction) -> std::collections::Hash
 impl<'ctx> Codegen<'ctx> {
     /// [`lin_ir::counted_writes::counted_writes`] of `func`.
     fn counted_writes(&mut self, func: &lir::LinFunction) -> std::rc::Rc<std::collections::HashSet<(lir::Temp, lir::Temp)>> {
-        let key = func as *const lir::LinFunction as usize;
-        if let Some((of, writes)) = &self.counted_writes {
-            if *of == key {
-                return writes.clone();
-            }
-        }
-        let writes = std::rc::Rc::new(lin_ir::counted_writes::counted_writes(func));
-        self.counted_writes = Some((key, writes.clone()));
-        writes
+        self.counted_writes
+            .get_or_insert_with(|| std::rc::Rc::new(lin_ir::counted_writes::counted_writes(func)))
+            .clone()
     }
 
     /// At the first index of a flat array in a block, read the headers of the other flat arrays the
