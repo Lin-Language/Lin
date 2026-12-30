@@ -41,6 +41,7 @@ mod call;
 mod data;
 use data::{SliceCheck, UpsertKey, UpsertSlot};
 mod intrinsics;
+mod hint_chain;
 mod kept_headers;
 mod spread_reuse;
 mod string_append;
@@ -5015,6 +5016,21 @@ impl<'ctx> Codegen<'ctx> {
                                     .collect();
                                 self.compile_ir_prefetch_elem(arr_v, idx_v, arr_ty, &func.repr_of(*array), fields, &maps);
                             }
+                        }
+                        Instruction::PrefetchChain { nodes, list, index } => {
+                            let debug = self.debug;
+                            let value = |t: lir::Temp| temp_map.get(&t).copied();
+                            let mut global = |s: &mut Self, slot: usize, ty: &Type| {
+                                if s.static_arrays.slots.contains_key(&slot) {
+                                    return s.static_array_storage(slot).0.into();
+                                }
+                                let llvm_ty = s.llvm_type(ty);
+                                let glob = *ir_global_vals
+                                    .entry(slot)
+                                    .or_insert_with(|| Self::add_module_global(&s.module, llvm_ty, slot, true, debug));
+                                s.builder.load(llvm_ty, glob.as_pointer_value(), "hint_global")
+                            };
+                            self.compile_ir_prefetch_chain(nodes, *list, *index, func, &value, &mut global);
                         }
                         Instruction::BoxedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
