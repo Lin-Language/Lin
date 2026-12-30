@@ -17221,3 +17221,360 @@ print(made)
     assert_eq!(run_no_opt(src), expected);
     assert_eq!(run_rc_exact(src), expected);
 }
+
+// A push that grows its list, or finds it tagged, leaves the generated function through a stub
+// which preserves the registers, so the function around it saves nothing for the call.
+const PUSH_SLOW_PATHS: &str = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+
+val fill = (ints: Int32[], wide: Float64[], flags: Boolean[], n: Int32): Float64 =>
+  var total = 0.5
+  var scaled = 1.25
+  range(0, n).for(i =>
+    ints.push(i)
+    wide.push(total)
+    flags.push(i % 3 == 0)
+    total = total + scaled
+    scaled = scaled * 1.0
+  )
+  return total + scaled
+
+val ints: Int32[] = []
+val wide: Float64[] = []
+val flags: Boolean[] = []
+print("${fill(ints, wide, flags, 100)} ${length(ints)} ${ints[99]} ${wide[99]} ${flags[99]}")
+"#;
+
+#[test]
+fn test_push_slow_paths_are_outlined() {
+    assert_eq!(run(PUSH_SLOW_PATHS), vec!["126.75 100 99 124.25 true"]);
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_cold_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_cold_{}", id));
+    std::fs::write(&src, PUSH_SLOW_PATHS).unwrap();
+    let out = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .env("LIN_BUILD_CACHE", "0")
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(format!("{}.ll", bin.display())).unwrap();
+    assert!(ir.contains("call preserve_mostcc void @__lin_flat_array_push_i32.cold"), "growth is not outlined:\n{ir}");
+    let direct = ir.matches("call void @lin_flat_array_push_i32(").count();
+    assert_eq!(direct, 1, "only the stub calls the runtime push");
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(format!("{}.ll", bin.display()));
+}
+
+// A fault raised under the stub unwinds through it to the thread which awaits.
+#[test]
+fn test_fault_unwinds_through_a_push_stub() {
+    let source = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length } from "std/array"
+import { async, await, frozen } from "std/async"
+
+val add = (xs: Int32[], n: Int32): Int32 =>
+  range(0, n).for(i => xs.push(i))
+  return length(xs)
+
+val shared = frozen([1, 2, 3])
+val result = await(async(() => add(shared, 10)))
+print(if result is Error then result["message"] else "${result}")
+print("${length(shared)}")
+"#;
+    let out = run(source);
+    assert!(out[0].contains("read-only"), "{out:?}");
+    assert_eq!(out[1], "3");
+}
+
+// A field read out of a record nothing writes is held by the record for as long as its owner, so a
+// call which writes other things does not make the read take a reference.
+#[test]
+fn test_field_of_an_unwritten_record_takes_no_reference_across_writes() {
+    let walks = r#"
+export type Walks = { "to": Int32[] }
+export val stop = (walks: Walks, i: Int32): Int32 => walks["to"][i]
+"#;
+    let main = r#"
+import { print } from "std/io"
+import { push } from "std/array"
+import { range, for } from "std/iter"
+import { Walks, stop } from "./walks"
+
+type Table = { "walks": Walks, "change": Int32[] }
+type Labels = { "present": Int32[], "seen": Int32[] }
+
+val note = (labels: Labels, n: Int32): Boolean =>
+  if n > labels["present"][0] then
+    return false
+  labels["present"][0] = n
+  labels["seen"].push(n)
+  return true
+
+val mark = (table: Table, labels: Labels): Int32 =>
+  val change = table["change"]
+  val walks = table["walks"]
+  var total = 0
+  if labels.note(1 + change[0]) then
+    total = 1
+  range(0, 2).for(i =>
+    total = total + stop(walks, i)
+    if labels.note(total + change[0]) then
+      total = total + 1
+  )
+  return total
+
+val table: Table = { "walks": { "to": [3, 4] }, "change": [0] }
+val labels: Labels = { "present": [100], "seen": [] }
+print("${mark(table, labels)} ${labels["seen"]}")
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = ws.join(format!("target/lin_test_field_{id}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("walks.lin"), walks).unwrap();
+    std::fs::write(dir.join("main.lin"), main).unwrap();
+    let bin = dir.join("main");
+    let out = lin_cmd()
+        .env("LIN_DUMP_FINAL_IR", "mark")
+        .env("LIN_VERIFY_RC", "exact")
+        .env("LIN_BUILD_CACHE", "0")
+        .args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let ir = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success() && ir.contains("FieldGet {"), "{ir}");
+    assert!(!ir.contains("Retain {"), "mark retains a field it only borrows:\n{ir}");
+    let run = std::process::Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "8 [1]\n");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_field_of_a_written_record_keeps_its_reference_across_writes() {
+    let source = r#"
+import { print } from "std/io"
+import { push } from "std/array"
+
+type Walks = { "to": Int32[] }
+type Table = { "walks": Walks }
+
+val replace = (table: Table): Null =>
+  table["walks"] = { "to": [9, 9] }
+
+val mark = (table: Table): Int32 =>
+  val walks = table["walks"]
+  replace(table)
+  return walks["to"][0] + walks["to"][1] + table["walks"]["to"][0]
+
+val table: Table = { "walks": { "to": [3, 4] } }
+print("${mark(table)}")
+"#;
+    assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), vec!["16"]);
+    assert!(function_retains(source, "mark"), "mark must hold the walks which replace() drops");
+}
+
+#[test]
+fn test_element_of_a_list_in_an_unwritten_record_keeps_its_reference() {
+    let source = r#"
+import { print } from "std/io"
+
+type Table = { "rows": Int32[][] }
+
+val replace = (rows: Int32[][]): Null =>
+  rows[0] = [9, 9]
+
+val mark = (table: Table): Int32 =>
+  val row = table["rows"][0]
+  replace(table["rows"])
+  return row[0] + row[1] + table["rows"][0][0]
+
+val table: Table = { "rows": [[3, 4]] }
+print("${mark(table)}")
+"#;
+    assert_eq!(run_env(source, &[("LIN_VERIFY_RC", "exact")]), vec!["16"]);
+    assert!(function_retains(source, "mark"), "mark must hold the row which replace() drops");
+}
+
+// `pop` of a `Boolean[]` shortens a byte list in line; a read-only or empty list does what it did.
+#[test]
+fn test_pop_of_a_boolean_list() {
+    let source = r#"
+import { print } from "std/io"
+import { push, pop, length } from "std/array"
+import { while } from "std/iter"
+
+val drain = (flags: Boolean[]): Int32 =>
+  var n = 0
+  while(() =>
+    if length(flags) == 0 then
+      return false
+
+    flags.pop()
+    n = n + 1
+    return true
+  )
+  return n
+
+val flags: Boolean[] = []
+flags.push(true)
+flags.push(false)
+flags.push(true)
+flags.pop()
+print("${flags} ${drain(flags)} ${length(flags)}")
+flags.pop()
+print("${length(flags)}")
+"#;
+    assert_eq!(run(source), vec!["[true, false] 2 0", "0"]);
+    let read_only = r#"
+import { pop } from "std/array"
+import { frozen } from "std/async"
+
+val shared = frozen([true])
+shared.pop()
+"#;
+    assert!(run_expect_err(read_only).contains("read-only"));
+}
+
+// The inliner is not charged for the fault calls of a function's bounds checks, so a small function
+// which reads several lists is inlined into its callers, and still faults where it did. A function
+// whose own work is large is not.
+const LIST_READERS: &str = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push } from "std/array"
+
+val reach = (open: Int32[], shut: Int32[], cost: Int32[], w: Int32, t: Int32): Int32 =>
+  var best = 1000000
+  range(open[w], open[w + 1]).for(i =>
+    if shut[i] >= t && t + cost[i] < best then
+      best = t + cost[i]
+  )
+  return best
+
+val mix = (x: Int32[], i: Int32): Int32 =>
+  var h = x[i]
+  h = h * 31 + x[i + 1] + h / 7 + h % 11
+  h = h * 37 + x[i + 2] + h / 13 + h % 17
+  h = h * 41 + x[i + 3] + h / 19 + h % 23
+  h = h * 43 + x[i + 4] + h / 29 + h % 31
+  h = h * 47 + x[i + 5] + h / 37 + h % 41
+  h = h * 53 + x[i + 6] + h / 43 + h % 47
+  h = h * 59 + x[i + 7] + h / 53 + h % 59
+  h = h * 61 + x[i + 8] + h / 61 + h % 67
+  h = h * 67 + x[i + 9] + h / 71 + h % 73
+  h = h * 71 + x[i + 10] + h / 79 + h % 83
+  h = h * 73 + x[i + 11] + h / 89 + h % 97
+  h = h * 79 + x[i + 12] + h / 101 + h % 103
+  h = h * 83 + x[i + 13] + h / 107 + h % 109
+  h = h * 89 + x[i + 14] + h / 113 + h % 127
+  return h
+
+val open: Int32[] = [0, 2, 3]
+val shut: Int32[] = [5, 50, 50]
+val cost: Int32[] = [1, 2, 3]
+val x: Int32[] = []
+range(0, 40).for(i => x.push(i))
+var total = 0
+range(0, 2).for(w => total = total + reach(open, shut, cost, w, 10) + mix(x, w))
+range(0, 2).for(w => total = total + reach(open, shut, cost, w, 3) - mix(x, w))
+print("${total}")
+print("${reach(open, shut, cost, 2, 0)}")
+"#;
+
+#[test]
+fn test_fault_calls_do_not_count_against_inlining() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_readers_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_readers_{id}"));
+    std::fs::write(&src, LIST_READERS).unwrap();
+    let out = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_BUILD_CACHE", "0")
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(format!("{}.ll", bin.display())).unwrap();
+    let defined = |name: &str| ir.lines().any(|l| l.starts_with("define") && l.contains(&format!("@{name}(")));
+    assert!(!defined("reach"), "reach is not inlined:\n{ir}");
+    assert!(defined("mix"), "mix is inlined:\n{ir}");
+    let run = std::process::Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "35\n");
+    let fault = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success() && fault.contains("out of bounds") && fault.contains(":8:"), "{fault}");
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(format!("{}.ll", bin.display()));
+}
+
+/// The optimised IR of `source`, and what running it prints.
+fn optimised_ir_and_run(source: &str) -> (String, std::process::Output) {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_irce_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_irce_{id}"));
+    std::fs::write(&src, source).unwrap();
+    let out = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_BUILD_CACHE", "0")
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(format!("{}.ll", bin.display())).unwrap();
+    let run = std::process::Command::new(&bin).output().unwrap();
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(format!("{}.ll", bin.display()));
+    (ir, run)
+}
+
+// A loop over one row of a table of offsets usually runs a few times, so it is not split into the
+// loops which run without bounds checks; it checks every read, and faults as before. A loop whose
+// bounds are not neighbouring elements of one list is still split.
+#[test]
+fn test_loop_over_a_table_row_is_not_split() {
+    let program = |end: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ range, for }} from "std/iter"
+import {{ arrayAllocateFilled, push, slice }} from "std/array"
+
+val reach = (open: Int32[], shut: Int32[], cost: Int32[], w: Int32, t: Int32): Int32 =>
+  var best = 1000000
+  range(open[w], {end}).for(i =>
+    if shut[i] >= t && t + cost[i] < best then
+      best = t + cost[i]
+  )
+  return best
+
+val open: Int32[] = []
+range(0, 21).for(i => open.push(i * 30))
+val shut = arrayAllocateFilled(600, 50)
+val cost = arrayAllocateFilled(600, 3)
+var total = 0
+range(0, 19).for(w => total = total + reach(open, shut, cost, w, w))
+print("${{total}}")
+print("${{reach(open, shut.slice(0, 40), cost, 1, 0)}}")
+"#
+        )
+    };
+    for (end, split) in [("open[w + 1]", false), ("open[w + 2]", true)] {
+        let (ir, run) = optimised_ir_and_run(&program(end));
+        assert_eq!(ir.contains("main.exit.selector"), split, "{end}:\n{ir}");
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "228\n", "{end}");
+        let fault = String::from_utf8_lossy(&run.stderr);
+        assert!(!run.status.success() && fault.contains("out of bounds"), "{end}: {fault}");
+    }
+}
