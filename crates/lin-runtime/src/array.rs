@@ -2806,10 +2806,17 @@ unsafe fn alloc_flat(tag: u8, cap: u64) -> *mut LinArray {
 unsafe fn append_tagged_slots(out: *mut LinArray, src: *const LinArrayElem, count: usize) {
     let len = (*out).len as usize;
     debug_assert!(len + count <= (*out).cap as usize);
+    let to = (*out).data.add(len);
     for i in 0..count {
-        crate::tagged::retain_tagged_payload_pub(&*(src.add(i) as *const crate::tagged::TaggedVal));
+        let slot = &*(src.add(i) as *const crate::tagged::TaggedVal);
+        // Strings, the usual payload of such a list, are retained without a call.
+        if slot.tag == crate::tagged::TAG_STR {
+            crate::string::lin_string_inc_ref(slot.payload as *mut crate::string::LinString);
+        } else {
+            crate::tagged::retain_tagged_payload_pub(slot);
+        }
+        std::ptr::copy_nonoverlapping(src.add(i), to.add(i), 1);
     }
-    std::ptr::copy_nonoverlapping(src, (*out).data.add(len), count);
     (*out).len = (len + count) as u64;
 }
 
