@@ -17681,3 +17681,76 @@ fn arrays_emitted_ir(source: &str) -> String {
     let _ = fs::remove_file(bin_path.with_extension("ll"));
     ll
 }
+
+#[test]
+fn test_list_headers_are_judged_by_the_symbol_called_not_the_function_name() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let dir = ws.join(format!("target/lin_test_headers_names_{id}"));
+    fs::create_dir_all(&dir).unwrap();
+    // Long, so that it stays a call.
+    let branches: String = (100..160).map(|i| format!("  if depth == {i} then push(xs, {i})\n")).collect();
+    fs::write(
+        dir.join("grow.lin"),
+        format!(
+            "import {{ push }} from \"std/array\"\n\nexport val grow = (xs: Int32[], depth: Int32): Int32 =>\n  \
+             if depth <= 0 then push(xs, 1000)\n{branches}  \
+             return if depth <= 1 then 1 else grow(xs, depth - 1) + grow(xs, depth - 2)\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.lin"),
+        r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for } from "std/iter"
+import { noop } from "./squat"
+import { grow } from "./grow"
+
+val outer = (xs: Int32[], depth: Int32): Int32 =>
+  return if depth <= 1 then grow(xs, depth) else outer(xs, depth - 1) + outer(xs, depth - 2)
+
+val through = (xs: Int32[]): Int32 =>
+  var total = 0
+  range(0, 40).for(i =>
+    total = total + xs[i] % 7
+    total = total + outer(xs, xs[0] + 2) % 3
+    total = total + xs[i + 1] % 5
+    total = total + outer(xs, xs[i] % 5) % 2
+    total = total + xs[i + 2] % 5 + outer(xs, xs[i + 1] % 6) % 2 + xs[i + 3] % 3
+  )
+  return total
+
+val xs = [1, 2]
+val out = through(xs) + noop(0)
+print(if out > 0 then "read" else "none")
+"#,
+    )
+    .unwrap();
+    let squat = |body: &str, optimised: bool| {
+        fs::write(dir.join("squat.lin"), format!("import {{ grow }} from \"./grow\"\n\nexport val noop = (x: Int32): Int32 =>\n{body}"))
+            .unwrap();
+        let bin = dir.join("main");
+        let mut build = lin_cmd();
+        build.args(["build", dir.join("main.lin").to_str().unwrap(), "-o", bin.to_str().unwrap()]).env("LIN_EMIT_IR", "1");
+        if !optimised {
+            build.env("LIN_NO_OPT", "1");
+        }
+        let out = build
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin");
+        assert!(out.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(&bin).output().expect("failed to run compiled binary");
+        assert!(run.status.success(), "runtime error:\n{}", String::from_utf8_lossy(&run.stderr));
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "read");
+        fs::read_to_string(dir.join("main.ll")).expect("LLVM IR not emitted")
+    };
+    // A local of another module, named as the symbol of `grow`, which writes no header.
+    let ll = squat("  return x\n", false);
+    let at = ll.find("@__grow_h").expect("the symbol of grow") + 1;
+    let symbol = ll[at..].split('(').next().unwrap().to_string();
+    squat(&format!("  val {symbol} = (n: Int32): Int32 => n + 1\n  val held = [{symbol}]\n  return held[x](x) - 1\n"), true);
+    fs::remove_dir_all(&dir).unwrap();
+}

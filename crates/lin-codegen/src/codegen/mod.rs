@@ -395,8 +395,6 @@ pub struct Codegen<'ctx> {
     verify_frozen: bool,
     /// The functions of the module being compiled which write no list header.
     keeping_headers: std::collections::HashSet<lir::FuncId>,
-    /// The symbols of those of every module compiled so far.
-    keeping_symbols: std::collections::HashSet<String>,
     /// The parameters of emitted functions that only read a converted copy, by symbol and position.
     reading_params: std::collections::HashSet<(String, usize)>,
     /// Set while a record is converted for a parameter that only reads it, which needs no mark.
@@ -571,7 +569,6 @@ impl<'ctx> Codegen<'ctx> {
             never_frozen: false,
             verify_frozen: std::env::var_os("LIN_VERIFY_FROZEN").is_some(),
             keeping_headers: Default::default(),
-            keeping_symbols: Default::default(),
             reading_params: Default::default(),
             converting_for_reader: false,
             conversion_helpers: Default::default(),
@@ -595,6 +592,29 @@ impl<'ctx> Codegen<'ctx> {
             "flat scalar {elem_ty:?} has no TBAA element class"
         );
         class.map(|c| self.tbaa.elem[c as usize])
+    }
+
+    /// Whether a call of `symbol` from `module` writes no list header: the function which the name
+    /// resolves to is marked so, or is one of the runtime's integer conversions.
+    fn symbol_keeps_headers(&self, symbol: &str, module: &lir::LinModule) -> bool {
+        const CONVERSIONS: [&str; 8] = [
+            "lin_narrow_int8",
+            "lin_narrow_int16",
+            "lin_narrow_int32",
+            "lin_narrow_int64",
+            "lin_narrow_uint8",
+            "lin_narrow_uint16",
+            "lin_narrow_uint32",
+            "lin_narrow_uint64",
+        ];
+        let found = self.module.get_function(symbol);
+        let marked = found.is_some_and(|f| {
+            f.get_string_attribute(inkwell::attributes::AttributeLoc::Function, kept_headers::KEEPS_HEADERS).is_some()
+        });
+        marked
+            || (CONVERSIONS.contains(&symbol)
+                && found.is_none_or(|f| f.count_basic_blocks() == 0)
+                && !module.functions.iter().any(|f| f.name.as_deref() == Some(symbol)))
     }
 
     /// The scope list naming list headers, for `!alias.scope` and `!noalias`.
@@ -1885,7 +1905,7 @@ impl<'ctx> Codegen<'ctx> {
             },
             "an immutable global slot is stored by more than one GlobalValSet"
         );
-        self.keeping_headers = lin_ir::list_headers::keeping_functions(module, &mut self.keeping_symbols);
+        self.keeping_headers = lin_ir::list_headers::keeping_functions(module, &|symbol| self.symbol_keeps_headers(symbol, module));
         for f in &module.functions {
             // Two records may share a name; the first registered is the one kept.
             let mut temps: Vec<_> = f.temp_types.iter().collect();

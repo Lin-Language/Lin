@@ -11,13 +11,14 @@ use crate::ir::{CallTarget, FuncId, Instruction, Intrinsic, LinFunction, LinModu
 use lin_check::types::Type;
 use std::collections::HashSet;
 
-/// `keeping_symbols` names the functions of the modules compiled before this one which keep headers,
-/// and gains those of this module.
-pub fn keeping_functions(module: &LinModule, keeping_symbols: &mut HashSet<String>) -> HashSet<FuncId> {
+/// `symbol_keeps` answers for a call by name, of a function outside this module. It must answer for
+/// the symbol the call resolves to: a `LinFunction`'s name need not be the symbol it is emitted as, and
+/// two functions may share one.
+pub fn keeping_functions(module: &LinModule, symbol_keeps: &dyn Fn(&str) -> bool) -> HashSet<FuncId> {
     let mut keeping: HashSet<FuncId> = module
         .functions
         .iter()
-        .filter(|f| f.blocks.iter().all(|b| b.instructions.iter().all(|i| writes_none(i, keeping_symbols))))
+        .filter(|f| f.blocks.iter().all(|b| b.instructions.iter().all(|i| writes_none(i, symbol_keeps))))
         .map(|f| f.id)
         .collect();
     // Recursion is taken to keep them until a call shows otherwise.
@@ -29,14 +30,12 @@ pub fn keeping_functions(module: &LinModule, keeping_symbols: &mut HashSet<Strin
             .map(|f| f.id)
             .collect();
         if lost.is_empty() {
-            break;
+            return keeping;
         }
         for id in lost {
             keeping.remove(&id);
         }
     }
-    keeping_symbols.extend(module.functions.iter().filter(|f| keeping.contains(&f.id)).filter_map(|f| f.name.clone()));
-    keeping
 }
 
 fn calls(f: &LinFunction) -> impl Iterator<Item = FuncId> + '_ {
@@ -50,14 +49,13 @@ fn is_scalar(ty: &Type) -> bool {
     ty.is_numeric() || matches!(ty, Type::Bool | Type::Null)
 }
 
-fn writes_none(instr: &Instruction, keeping_symbols: &HashSet<String>) -> bool {
+fn writes_none(instr: &Instruction, symbol_keeps: &dyn Fn(&str) -> bool) -> bool {
     match instr {
         Instruction::Const { .. }
         | Instruction::Copy { .. }
         | Instruction::Phi { .. }
         | Instruction::Unary { .. }
         | Instruction::Bind { .. }
-        | Instruction::FieldSet { .. }
         | Instruction::GlobalValGet { .. }
         | Instruction::CellGet { .. }
         | Instruction::CellSet { .. }
@@ -76,11 +74,11 @@ fn writes_none(instr: &Instruction, keeping_symbols: &HashSet<String>) -> bool {
         Instruction::Index { obj_ty, .. } => matches!(obj_ty, Type::Array(_) | Type::Object { .. }),
         Instruction::FieldGet { obj_ty, .. } => matches!(obj_ty, Type::Object { .. }),
         Instruction::SealedArrayFieldGet { .. } => true,
+        // Storing a list in a container with an element shape may repack the list where it is.
+        Instruction::FieldSet { val_ty, .. } => is_scalar(val_ty),
         // An element of a list of numbers is written where it is.
         Instruction::IndexSet { obj_ty: Type::Array(elem), .. } => is_scalar(elem),
-        Instruction::Call { callee: CallTarget::Named(name), .. } => {
-            name.starts_with("lin_narrow_") || keeping_symbols.contains(name)
-        }
+        Instruction::Call { callee: CallTarget::Named(name), .. } => symbol_keeps(name),
         _ => false,
     }
 }
