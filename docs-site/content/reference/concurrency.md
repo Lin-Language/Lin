@@ -211,6 +211,8 @@ val table = frozen([10, 20, 30, 40])
 // read table[i] from any thread, lock-free
 ```
 
+A frozen value is read-only, and every thread uses the same value. Writing to it is a compile error where the compiler can see that it is frozen, and otherwise a runtime fault, except into a number or `Boolean` field of a typed record, into a `Boolean[]` and into an `Int`-keyed map, where the write is performed. A copy (`[...list]`, `{ ...value }`, `deepClone`) can be written.
+
 ## Transferability rules
 
 A value is transferable if it is:
