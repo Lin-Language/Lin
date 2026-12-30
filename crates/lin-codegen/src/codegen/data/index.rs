@@ -2912,14 +2912,21 @@ impl<'ctx> Codegen<'ctx> {
         }
         let (offset, _total) = Self::sealed_field_layout(&fields, field);
         self.verify_layout("lin_verify_record_layout", base, &fields);
-        self.emit_read_only_check(base, &fields);
+        self.emit_read_only_check(base, &fields, field);
         let offset = self.context.i64_type().const_int(offset, false);
         Some(unsafe { self.builder.gep(self.context.i8_type(), base, &[offset], "append_fld_p") })
     }
 
     /// Fault where the record about to be written is a read-only copy (`view.rs`).
-    fn emit_read_only_check(&mut self, base: inkwell::values::PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
-        if !self.copied_records.may_hold(fields.keys()) {
+    ///
+    /// A frozen record is looked for only where `field` holds a heap value, whose store in a record
+    /// shared between threads would free memory another thread reads. A number or `Boolean` field is
+    /// stored without the test, which every such store of an unfrozen record would pay for.
+    fn emit_read_only_check(&mut self, base: inkwell::values::PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>, field: &str) {
+        let heap = fields.get(field).is_some_and(|t| *t != Type::Bool && !t.is_flat_scalar());
+        if !self.copied_records.may_hold(fields.keys())
+            && !(heap && self.copied_records.may_freeze_record(fields.keys()))
+        {
             return;
         }
         let i8_ty = self.context.i8_type();
@@ -2974,7 +2981,7 @@ impl<'ctx> Codegen<'ctx> {
             self.builder.gep(self.context.i8_type(), base, &[i64_ty.const_int(offset, false)], "sealed_set_fld_p")
         };
         let raw_nr = val_repr.nullable_record_fields().is_some();
-        self.emit_read_only_check(base, &fields);
+        self.emit_read_only_check(base, &fields, field);
         if self.verify_immut.is_some() {
             let ptr_ty = self.context.ptr_type(AddressSpace::default());
             let chk = self.get_or_declare_fn("lin_immut_check_record", self.context.void_type().fn_type(&[ptr_ty.into()], false));

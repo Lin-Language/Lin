@@ -1274,7 +1274,21 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let llvm_elem_ty = self.llvm_type(elem_ty);
         let arr_ptr = arr_ptr.into_pointer_value();
-        self.emit_read_only_list_check(arr_ptr);
+        // A frozen `Boolean[]` is not looked for: the check would cost every store into one.
+        if self.copied_records.may_copy_flat_lists()
+            || (self.copied_records.may_freeze_number_lists() && *elem_ty != Type::Bool)
+        {
+            self.emit_read_only_list_check(arr_ptr);
+        }
+        self.flat_store(arr_ptr.into(), idx_i64, value, elem_ty, proven_inbounds);
+    }
+
+    /// [`Codegen::flat_array_set`] on a list already known to take writes.
+    fn flat_store(&mut self, arr_ptr: BasicValueEnum<'ctx>, idx_i64: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, elem_ty: &Type, proven_inbounds: bool) {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let llvm_elem_ty = self.llvm_type(elem_ty);
+        let arr_ptr = arr_ptr.into_pointer_value();
         let idx = if idx_i64.get_type().get_bit_width() == 64 {
             idx_i64
         } else {
@@ -1438,9 +1452,6 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     fn emit_read_only_list_check(&mut self, arr: inkwell::values::PointerValue<'ctx>) {
-        if !self.copied_records.may_copy_flat_lists() {
-            return;
-        }
         let i8_ty = self.context.i8_type();
         let at = self.context.i64_type().const_int(7, false);
         let flag_p = unsafe { self.builder.gep(i8_ty, arr, &[at], "lro_p") };
@@ -1644,7 +1655,10 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(byte_bb);
         let byte = self.builder.int_z_extend(value.into_int_value(), i8_ty, "bset_flag");
-        self.flat_array_set(arr, idx, byte.into(), &Type::UInt8, false);
+        if self.copied_records.may_copy_flat_lists() {
+            self.emit_read_only_list_check(arr_ptr);
+        }
+        self.flat_store(arr, idx, byte.into(), &Type::UInt8, false);
         self.builder.unconditional_branch(done_bb);
 
         self.builder.position_at_end(other_bb);

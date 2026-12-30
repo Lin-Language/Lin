@@ -754,6 +754,12 @@ impl<'ctx> Codegen<'ctx> {
         self.rt.check_map_writes(&self.module);
     }
 
+    /// Set by the driver before any module is compiled, after the other two, when the program may
+    /// freeze a map.
+    pub fn set_checked_string_map_writes(&mut self) {
+        self.rt.check_string_map_writes(&self.module);
+    }
+
     /// Set by the driver before any module is compiled, when a union shares a record although a member
     /// reads it as a map, so that map copy is made read-only.
     pub fn set_marked_record_copies(&mut self) {

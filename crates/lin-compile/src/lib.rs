@@ -670,7 +670,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         call_copies.iter().for_each(|t| copied.add_call_copy(t));
         let freezes = copied.freezes();
         if copied.freezes_maps() {
-            cg.set_checked_map_writes();
+            cg.set_checked_string_map_writes();
         }
         cg.set_copied_records(copied);
         // A fault is only caught (and so only needs its frames' cleanup) where the program can reach a

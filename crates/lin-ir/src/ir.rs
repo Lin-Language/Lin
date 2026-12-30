@@ -1360,6 +1360,12 @@ pub struct CopiedRecords {
     freezes: bool,
     /// A frozen value may hold a map.
     frozen_maps: bool,
+    /// The records a frozen value may hold, listed apart from `fields`: only some of their writes look
+    /// for the mark, so that the rest cost nothing (PERFORMANCE.md § `frozen()`).
+    frozen_fields: std::collections::HashSet<Vec<String>>,
+    frozen_any: bool,
+    /// A frozen value may hold a list of numbers or booleans.
+    frozen_flat_lists: bool,
 }
 
 fn sorted_names<'a>(fields: impl Iterator<Item = &'a String>) -> Vec<String> {
@@ -1378,11 +1384,15 @@ impl CopiedRecords {
             let Instruction::CallIntrinsic { intrinsic: Intrinsic::MarkCallCopy { target }, .. } = i else { continue };
             found.add_call_copy(target);
         }
+        let mut frozen = CopiedRecords::default();
         for ty in frozen_types(modules) {
             found.freezes = true;
-            found.add_target(&ty, &[]);
+            frozen.add_target(&ty, &[]);
             found.frozen_maps |= may_reach_map(&ty);
         }
+        found.frozen_fields = frozen.fields;
+        found.frozen_any = frozen.any;
+        found.frozen_flat_lists = frozen.flat_lists || frozen.any;
         found
     }
 
@@ -1401,6 +1411,7 @@ impl CopiedRecords {
 
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty() && !self.any && !self.flat_lists
+            && self.frozen_fields.is_empty() && !self.frozen_any && !self.frozen_flat_lists
     }
 
     /// Record that a function value converts wider records to `target` by copying.
@@ -1427,6 +1438,14 @@ impl CopiedRecords {
 
     pub fn may_copy_flat_lists(&self) -> bool {
         self.flat_lists || self.any
+    }
+
+    pub fn may_freeze_number_lists(&self) -> bool {
+        self.frozen_flat_lists
+    }
+
+    pub fn may_freeze_record<'a>(&self, fields: impl Iterator<Item = &'a String>) -> bool {
+        self.frozen_any || (!self.frozen_fields.is_empty() && self.frozen_fields.contains(&sorted_names(fields)))
     }
 
     pub fn may_hold<'a>(&self, fields: impl Iterator<Item = &'a String>) -> bool {

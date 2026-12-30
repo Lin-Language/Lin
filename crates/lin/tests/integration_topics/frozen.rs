@@ -287,6 +287,27 @@ else
     assert_eq!(out, ["6", "2", "[0, 1, 2, 3]"]);
 }
 
+/// Writes whose check would cost more on every unfrozen value than the owner allows: into a number or
+/// `Boolean` field of a statically typed record, into a `Boolean[]` and into an `Int`-keyed map. They
+/// are compile errors where the value is certainly frozen, and are performed otherwise.
+#[test]
+fn test_the_writes_that_are_not_checked_at_run_time() {
+    let source = r#"val field = (v: P, go: Boolean): Null => if go then v["x"] = 2
+val flag = (v: Boolean[], go: Boolean): Null => if go then v[0] = false
+val entry = (v: { Int32: Int32 }, go: Boolean): Null => if go then v[2] = 2
+val main = (): Null =>
+  val p: P = frozen({ "x": 1, "s": "a" })
+  val b: Boolean[] = frozen([true])
+  val m: { Int32: Int32 } = frozen({ 1: 1 })
+  field(p, true)
+  flag(b, true)
+  entry(m, true)
+  print("${p["x"]} ${b} ${m[2]}")
+main()
+"#;
+    assert_eq!(run(&format!("{WRITE_PRELUDE}{source}")), ["2 [false] 2"]);
+}
+
 const WRITE_PRELUDE: &str = r#"import { print } from "std/io"
 import { toString } from "std/string"
 import { range, map, for, filter, reduce } from "std/iter"
@@ -344,14 +365,12 @@ fn test_every_write_to_a_frozen_list_faults() {
         ("Int32[]", "[1, 2, 3]", "print(toString(removeAt(v, 0)))"),
         ("Int32[]", "[1, 2, 3]", "insertAt(v, 1, 9)"),
         ("Int32[]", "[1, 2, 3]", "print(toString(shuffleInPlace(seed(1), v)))"),
-        ("Boolean[]", "[true, false]", "v[0] = false"),
         ("String[]", r#"["a", "b"]"#, r#"v[0] = "z""#),
         ("String[]", r#"["a", "b"]"#, r#"push(v, "z")"#),
         ("P[]", r#"[{ "x": 1, "s": "a" }]"#, r#"v[0] = { "x": 2, "s": "b" }"#),
         ("P[]", r#"[{ "x": 1, "s": "a" }]"#, r#"push(v, { "x": 2, "s": "b" })"#),
-        ("P[]", r#"[{ "x": 1, "s": "a" }]"#, r#"v[0]["x"] = 2"#),
-        ("P[]", r#"range(0, 3).map(i => { "x": i, "s": "n${i}" })"#, r#"v.for(p => p["x"] = 2)"#),
-        ("F[]", r#"range(0, 3).map(i => { "x": i })"#, r#"v[1]["x"] = 2"#),
+        ("P[]", r#"[{ "x": 1, "s": "a" }]"#, r#"v[0]["s"] = "b""#),
+        ("P[]", r#"range(0, 3).map(i => { "x": i, "s": "n${i}" })"#, r#"v.for(p => p["s"] = "z")"#),
         ("Int32[][]", "[[1], [2]]", "v[1][0] = 9"),
         ("Int32[][]", "[[1], [2]]", "push(v[1], 9)"),
         ("[Int32, String]", r#"[1, "a"]"#, "v[0] = 9"),
@@ -365,9 +384,8 @@ fn test_every_write_to_a_frozen_map_faults() {
     assert_writes_fault(&[
         ("{ String: Int32 }", r#"{ "a": 1 }"#, r#"v["a"] = 2"#),
         ("{ String: Int32 }", r#"{ "a": 1 }"#, r#"v["b"] = 2"#),
-        ("{ Int32: Int32 }", "{ 1: 1 }", "v[2] = 2"),
         ("{ String: String }", r#"{ "a": "x" }"#, r#"v["a"] = "${v["a"]}y""#),
-        ("{ String: P }", r#"{ "k": { "x": 1, "s": "a" } }"#, "val e = v[\"k\"]\n    if e != null then e[\"x\"] = 2"),
+        ("{ String: P }", r#"{ "k": { "x": 1, "s": "a" } }"#, "val e = v[\"k\"]\n    if e != null then e[\"s\"] = \"b\""),
         ("{ String: Int32[] }", r#"{ "k": [1] }"#, "val e = v[\"k\"]\n    if e != null then push(e, 2)"),
         ("{ String: Int32 }[]", r#"[{ "a": 1 }]"#, r#"v[0]["b"] = 2"#),
         ("AnyVal", r#"{ "a": 1 }"#, r#"v["b"] = 2"#),
@@ -377,9 +395,8 @@ fn test_every_write_to_a_frozen_map_faults() {
 #[test]
 fn test_every_write_to_a_frozen_record_faults() {
     assert_writes_fault(&[
-        ("P", r#"{ "x": 1, "s": "a" }"#, r#"v["x"] = 2"#),
         ("P", r#"{ "x": 1, "s": "a" }"#, r#"v["s"] = "b""#),
-        ("{ \"in\": P, \"l\": Int32[] }", r#"{ "in": { "x": 1, "s": "a" }, "l": [1] }"#, r#"v["in"]["x"] = 2"#),
+        ("{ \"in\": P, \"l\": Int32[] }", r#"{ "in": { "x": 1, "s": "a" }, "l": [1] }"#, r#"v["in"]["s"] = "b""#),
         ("{ \"in\": P, \"l\": Int32[] }", r#"{ "in": { "x": 1, "s": "a" }, "l": [1] }"#, r#"push(v["l"], 2)"#),
         ("A | B", r#"{ "kind": "a", "v": 1 }"#, "if v[\"kind\"] == \"a\" then v[\"v\"] = 2"),
         ("F", r#"{ "x": 1 }"#, "val w: AnyVal = v\n    w[\"x\"] = 2"),
@@ -501,8 +518,10 @@ main()
 #[test]
 fn test_every_way_to_a_thread_shares_a_frozen_value() {
     let source = r#"type R = { "p": P, "u": A | B, "fl": F }
-val poke = (r: P, go: Boolean): Null => if go then r["x"] = 50
-val pokeF = (r: F, go: Boolean): Null => if go then r["x"] = 50
+val poke = (r: P, go: Boolean): Null => if go then r["s"] = "z"
+val pokeF = (r: F, go: Boolean): Null => if go then
+  val w: AnyVal = r
+  w["x"] = 50
 val pokeU = (u: A | B, go: Boolean): Null => if go then
   if u["kind"] == "a" then u["v"] = 50
 val show = (e: AnyVal): Null => print(if e is Error then "shared" else "COPIED")
