@@ -94,7 +94,11 @@ pub unsafe extern "C-unwind" fn lin_sumnode_materialize(node: *mut u8) -> *mut u
     // The materializer fn-ptr is the first 8 bytes of the descriptor.
     let matfn_slot = desc as *const SumMatFn;
     let matfn = *matfn_slot;
-    matfn(node)
+    let map = matfn(node);
+    if !map.is_null() && crate::sealed::header_flags(node) & crate::sealed::FROZEN_BIT != 0 {
+        (*(map as *mut crate::map::LinMap)).read_only |= crate::map::MAP_READ_ONLY | crate::map::MAP_FROZEN;
+    }
+    map
 }
 
 /// Zero-copy read of a keep-packed sum element: when `arr` is a tagged array whose slot `idx`
@@ -248,7 +252,7 @@ unsafe fn set_field_by_rebuild(node: *mut u8, key: *const crate::string::LinStri
     if rebuilt.is_null() {
         sumnode_write_fault(key_bytes);
     }
-    let size = *((node as *const u32).add(1)) as usize;
+    let size = crate::sealed::header_size(node as *const u8);
     // Drop the old payload's references (children included), then take over the rebuilt node's bytes.
     release_heap_fields(node, |c| match c {
         DropChild::Sum(c) => lin_sumnode_release_self(c),
@@ -281,9 +285,6 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
     if crate::sealed::header_flags(node) & crate::sealed::READ_ONLY_BIT != 0 {
         crate::view::fault_read_only_node(node);
     }
-    if *(node as *const u32) == crate::string::IMMORTAL_RC {
-        crate::fault::runtime_fault("Runtime error: cannot assign a field of a frozen value");
-    }
     #[cfg(feature = "shared-rc")]
     crate::sealed::seal_stored_into_global_record(node, val);
     let key_bytes = std::slice::from_raw_parts((*key).data.as_ptr(), (*key).len as usize);
@@ -305,7 +306,7 @@ pub unsafe extern "C-unwind" fn lin_sumnode_set_field(node: *mut u8, key: *const
     }
     // A node's variant never changes: a name narrowed to it goes on reading it. A sum with no
     // payload in any variant has nothing to read, so there the discriminant is an ordinary field.
-    let has_payload = *((node as *const u32).add(1)) as usize > SUMNODE_HEADER;
+    let has_payload = crate::sealed::header_size(node as *const u8) > SUMNODE_HEADER;
     if let Some((dk, dv)) = discriminant_of(node) {
         if has_payload && string_bytes(dk) == key_bytes {
             let same = !val.is_null() && *val == crate::tagged::TAG_STR && {
@@ -463,7 +464,7 @@ pub(crate) unsafe fn drain_pending(pending: &mut DropStack) {
                 continue;
             }
         }
-        let size = *((p as *const u32).add(1)) as usize;
+        let size = crate::sealed::header_size(p as *const u8);
         if is_sum {
             release_heap_fields(p, |c| pending.push(c));
             dealloc(p, node_layout(size));
@@ -597,12 +598,9 @@ pub unsafe extern "C-unwind" fn lin_sumnode_freeze(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
-    let rc = ptr as *mut u32;
-    if crate::frozen::already_sealed(crate::string::rc_peek(rc)) {
-        return; // already frozen — also breaks any accidental sharing/cycle
+    if !crate::frozen::seal_header(ptr) {
+        return;
     }
-    crate::frozen::note_global_node(ptr as usize);
-    crate::frozen::set_sealed_rc(rc, crate::frozen::seal_rc_for(crate::string::rc_peek(rc)));
     for_each_variant_slot(ptr, desc_of(ptr), false, |slot| match slot {
         VariantSlot::Str(p) => {
             if !(*p).is_null() {
@@ -687,7 +685,7 @@ pub unsafe extern "C" fn lin_sumnode_release_depth(ptr: *mut u8, depth: u32) {
     if ptr.is_null() {
         return;
     }
-    let size = *((ptr as *const u32).add(1)) as usize;
+    let size = crate::sealed::header_size(ptr as *const u8);
     if depth <= MAX_DROP_DEPTH {
         release_rec(ptr, size, depth);
     } else {
@@ -707,7 +705,7 @@ pub unsafe extern "C" fn lin_sumnode_free(ptr: *mut u8, size: usize) {
 /// chain drops in bounded native stack.
 #[no_mangle]
 pub unsafe extern "C" fn lin_sumnode_release_deep(ptr: *mut u8) {
-    let size = *((ptr as *const u32).add(1)) as usize;
+    let size = crate::sealed::header_size(ptr as *const u8);
     let mut pending = DropStack::new();
     release_heap_fields(ptr, |c| pending.push(c));
     lin_sumnode_free(ptr, size);
@@ -723,7 +721,7 @@ pub unsafe extern "C" fn lin_sumnode_release_self(ptr: *mut u8) {
     if ptr.is_null() {
         return;
     }
-    let size = *((ptr as *const u32).add(1)) as usize;
+    let size = crate::sealed::header_size(ptr as *const u8);
     lin_sumnode_release(ptr, size);
 }
 

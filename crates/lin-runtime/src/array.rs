@@ -574,7 +574,7 @@ unsafe fn removable(arr: *mut LinArray, idx: i64) -> Option<usize> {
         crate::fault::runtime_fault("Runtime error: cannot shorten a tuple: its length is fixed. Store it under a list type (`val list: T[] = t`) to get a list of its own")
     }
     if (*arr)._pad3[2] != 0 {
-        crate::view::fault_read_only();
+        crate::view::fault_read_only(arr);
     }
     let len = (*arr).len as i64;
     let at = from_end(idx, len);
@@ -616,9 +616,7 @@ pub unsafe extern "C-unwind" fn lin_list_swap(arr: *mut LinArray, i: i64, j: i64
     if arr.is_null() {
         return;
     }
-    if (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
-        crate::view::fault_read_only();
-    }
+    refuse_write(arr);
     let len = (*arr).len;
     if i as u64 >= len {
         lin_flat_array_oob(arr, i);
@@ -812,12 +810,12 @@ unsafe fn lin_array_drop(arr: *mut LinArray) {
 /// Whether `arr` is a list of records that have no heap field.
 #[inline(always)]
 pub(crate) unsafe fn elements_are_flat_records(arr: *const LinArray) -> bool {
-    matches!((*arr).elem_tag, SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) && (*arr).elem_desc.is_null() && (*arr)._pad3[2] != LIST_VIEW
+    matches!((*arr).elem_tag, SEALED_ARRAY_TAG | SEALED_PTR_ARRAY_TAG) && (*arr).elem_desc.is_null() && (*arr)._pad3[2] & LIST_VIEW == 0
 }
 
 #[inline(always)]
 pub(crate) unsafe fn drop_array(arr: *mut LinArray) {
-    if (*arr)._pad3[2] == LIST_VIEW {
+    if (*arr)._pad3[2] & LIST_VIEW != 0 {
         lin_array_release((*(arr as *mut ListView)).source);
         return;
     }
@@ -950,6 +948,7 @@ pub unsafe extern "C-unwind" fn lin_sealed_array_push_struct_retaining(arr: *mut
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_sealed_array_set(arr: *mut LinArray, idx: i64, obj: *const u8) {
     if arr.is_null() || obj.is_null() { return; }
+    refuse_write(arr);
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
     if actual >= len { lin_flat_array_oob(arr, idx) }
@@ -987,6 +986,37 @@ pub(crate) unsafe fn seal_copy(arr: *mut LinArray) {
     (*arr).cap = (*arr).len;
 }
 
+/// The `_pad3[2]` bit set, with the read-only bit, on every list `frozen()` has sealed.
+pub(crate) const FROZEN_LIST: u8 = 8;
+
+/// Make `arr` refuse every write: the read-only bit the writers test, and no spare capacity, so that
+/// a push takes the growth path, which refuses. Elements another thread may be reading (`visible`)
+/// stay where they are; `front` only matters to a reallocation, which such a list never has.
+pub(crate) unsafe fn freeze_header(arr: *mut LinArray, visible: bool) {
+    if visible {
+        (*arr).front = 0;
+    } else {
+        rebase(arr);
+    }
+    (*arr)._pad3[2] |= 1 | FROZEN_LIST;
+    (*arr).cap = (*arr).len;
+}
+
+/// Mark the record boxed in `value`, just copied out of the inline list `arr`, frozen if `arr` is.
+unsafe fn mark_element_of_frozen(arr: *const LinArray, value: *mut crate::tagged::TaggedVal) {
+    if (*arr)._pad3[2] & FROZEN_LIST != 0 {
+        *((*value).payload as *mut u32).add(1) |= crate::sealed::READ_ONLY_BIT | crate::sealed::FROZEN_BIT;
+    }
+}
+
+/// Fault a write by index or a removal on a read-only list.
+#[inline(always)]
+unsafe fn refuse_write(arr: *const LinArray) {
+    if (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
+        crate::view::fault_read_only(arr);
+    }
+}
+
 /// The `_pad3[2]` bit of a tuple's list: its elements may be written, its length may not change.
 pub(crate) const FIXED_LENGTH: u8 = 4;
 
@@ -1018,7 +1048,7 @@ unsafe fn fault_growth(arr: *const LinArray) -> ! {
     if (*arr)._pad3[2] == FIXED_LENGTH {
         crate::fault::runtime_fault("Runtime error: cannot grow a tuple: its length is fixed. Store it under a list type (`val list: T[] = t`) to get a list of its own")
     }
-    crate::view::fault_read_only()
+    crate::view::fault_read_only(arr)
 }
 
 /// Make the pointer array `arr` a read-only copy: it faults on a push, as on any other write.
@@ -1260,9 +1290,7 @@ pub unsafe extern "C" fn lin_record_list_slot(arr: *const LinArray, idx: i64) ->
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_sealed_ptr_array_set(arr: *mut LinArray, idx: i64, new_sptr: *mut u8) {
     if arr.is_null() || new_sptr.is_null() { return; }
-    if (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
-        crate::view::fault_read_only();
-    }
+    refuse_write(arr);
     let len = (*arr).len as i64;
     let actual = write_index(arr, idx);
     if actual >= len { lin_flat_array_oob(arr, idx) }
@@ -1359,6 +1387,7 @@ pub unsafe extern "C" fn lin_sealed_any_to_tagged(arr: *const LinArray) -> *mut 
             for i in 0..len {
                 let payload = ((*arr).data as *const u8).add((i * stride) as usize);
                 let tv = crate::sealed::sealed_elem_payload_to_record_box(payload, named_desc, stride as u32);
+                mark_element_of_frozen(arr, tv);
                 let slot = (*out).data.add(i as usize);
                 debug_assert!(
                     (*tv).tag == crate::tagged::TAG_RECORD || (*tv).tag == crate::tagged::TAG_NULL,
@@ -2200,6 +2229,7 @@ unsafe fn check_flat_store(arr: *const LinArray, tagged: *const crate::tagged::T
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_check_store(arr: *mut LinArray, idx: i64, tag: u8) {
     if arr.is_null() { return; }
+    refuse_write(arr);
     let actual = write_index(arr, idx);
     if actual >= (*arr).len as i64 { lin_flat_array_oob(arr, idx) }
     let value = crate::tagged::TaggedVal { tag, _pad: [0; 7], payload: 0 };
@@ -2229,8 +2259,8 @@ pub unsafe extern "C-unwind" fn lin_array_set_owned(arr: *mut LinArray, idx: i64
         }
     }
     let guard = ReleaseOnUnwind(tagged);
-    if !arr.is_null() && (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
-        crate::view::fault_read_only();
+    if !arr.is_null() {
+        refuse_write(arr);
     }
     let converted = check_set(arr, idx, tagged as *const crate::tagged::TaggedVal);
     std::mem::forget(guard);
@@ -2279,8 +2309,8 @@ pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, 
     }
     let tv = crate::tagged::TaggedVal { tag: crate::tagged::TAG_SUMNODE, _pad: [0; 7], payload: node as u64 };
     let guard = ReleaseOnUnwind(node);
-    if !arr.is_null() && (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
-        crate::view::fault_read_only();
+    if !arr.is_null() {
+        refuse_write(arr);
     }
     let converted = check_set(arr, idx, &tv);
     debug_assert!(converted.is_none(), "a sum node is never converted");
@@ -2298,8 +2328,8 @@ pub unsafe extern "C-unwind" fn lin_array_set_sumnode_owned(arr: *mut LinArray, 
 /// reference with the bytes, and a record array converts the value and releases it.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_array_set(arr: *mut LinArray, idx: i64, tagged: *const crate::tagged::TaggedVal) {
-    if !arr.is_null() && (*arr)._pad3[2] & !FIXED_LENGTH != 0 {
-        crate::view::fault_read_only();
+    if !arr.is_null() {
+        refuse_write(arr);
     }
     // The value's reference was handed over; a fault from the check releases it.
     let guard = (!tagged.is_null()).then(|| ReleasePayloadOnUnwind(*tagged));
@@ -2632,6 +2662,7 @@ pub unsafe extern "C-unwind" fn lin_array_get_tagged(arr: *const LinArray, idx: 
                 (*arr).elem_named_desc,
                 (*arr).elem_stride as u32,
             );
+            mark_element_of_frozen(arr, out_tv);
             debug_assert!(
                 (*out_tv).tag == TAG_RECORD || (*out_tv).tag == TAG_NULL,
                 "record element must be TAG_RECORD, never TAG_MAP (PERFORMANCE.md § Records are never string-keyed maps)"
@@ -2806,7 +2837,7 @@ unsafe fn reverse_unshared(out: *mut LinArray) {
     }
 }
 
-/// `_pad3[2]` of a list view: read-only, and dropped by releasing the list it views.
+/// The `_pad3[2]` bit of a list view, which is read-only and dropped by releasing the list it views.
 pub(crate) const LIST_VIEW: u8 = 2;
 
 /// A list header the caller provides, followed by the list whose elements it reads.
@@ -2838,7 +2869,7 @@ pub unsafe extern "C-unwind" fn lin_list_view(out: *mut ListView, arr: *mut LinA
     let view = &mut (*out).list;
     std::ptr::copy_nonoverlapping(arr, view, 1);
     view.refcount = 1;
-    view._pad3[2] = LIST_VIEW;
+    view._pad3[2] = LIST_VIEW | ((*arr)._pad3[2] & FROZEN_LIST);
     view.len = (end - start) as u64;
     view.cap = (end - start) as u64;
     view.data = ((*arr).data as *mut u8).add(start as usize * width) as *mut LinArrayElem;

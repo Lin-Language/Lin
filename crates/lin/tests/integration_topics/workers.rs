@@ -3276,9 +3276,9 @@ type S = C | R
 val xs: S[] = []
 push(xs, { "k": "c", "r": 1 })
 val f = frozen(xs)
-val v: AnyVal = f
+val write = (v: AnyVal, go: Boolean): Null => if go then v[0]["r"] = 5
 print("before")
-v[0]["r"] = 5
+write(f, true)
 print("after")
 "##);
     assert!(err.contains("frozen value"), "unexpected fault: {err}");
@@ -3291,8 +3291,8 @@ fn test_write_to_a_frozen_record_faults() {
 import { frozen } from "std/async"
 type P = { "x": Int32, "y": Int32 }
 val p = frozen({ "x": 1, "y": 2 })
-val v: AnyVal = p
-v["x"] = 5
+val write = (v: AnyVal, go: Boolean): Null => if go then v["x"] = 5
+write(p, true)
 print("after")
 "##);
     assert!(err.contains("frozen value"), "unexpected fault: {err}");

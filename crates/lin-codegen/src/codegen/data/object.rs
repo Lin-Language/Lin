@@ -996,7 +996,7 @@ impl<'ctx> Codegen<'ctx> {
         }
         let init = ctx.const_struct(&members, true);
         let global = self.module.add_global(init.get_type(), None, "static_record");
-        global.set_constant(true);
+        global.set_constant(!self.program_freezes());
         global.set_initializer(&init);
         global.set_linkage(inkwell::module::Linkage::Internal);
         global.set_alignment(8);
@@ -1037,7 +1037,7 @@ impl<'ctx> Codegen<'ctx> {
         ];
         let init = ctx.const_struct(&members, true);
         let global = self.module.add_global(init.get_type(), None, "static_sum_node");
-        global.set_constant(true);
+        global.set_constant(!self.program_freezes());
         global.set_initializer(&init);
         global.set_linkage(inkwell::module::Linkage::Internal);
         global.set_alignment(8);

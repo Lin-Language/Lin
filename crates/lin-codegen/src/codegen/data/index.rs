@@ -2919,7 +2919,7 @@ impl<'ctx> Codegen<'ctx> {
 
     /// Fault where the record about to be written is a read-only copy (`view.rs`).
     fn emit_read_only_check(&mut self, base: inkwell::values::PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
-        if !self.copied_records.may_hold(fields.keys()) {
+        if !self.copied_records.may_hold(fields.keys()) && !self.copied_records.may_freeze_record(fields.keys()) {
             return;
         }
         let i8_ty = self.context.i8_type();

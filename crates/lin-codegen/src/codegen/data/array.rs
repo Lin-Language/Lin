@@ -1274,7 +1274,18 @@ impl<'ctx> Codegen<'ctx> {
         let i64_ty = self.context.i64_type();
         let llvm_elem_ty = self.llvm_type(elem_ty);
         let arr_ptr = arr_ptr.into_pointer_value();
-        self.emit_read_only_list_check(arr_ptr);
+        if self.copied_records.may_copy_flat_lists() || self.copied_records.may_freeze_number_lists() {
+            self.emit_read_only_list_check(arr_ptr);
+        }
+        self.flat_store(arr_ptr.into(), idx_i64, value, elem_ty, proven_inbounds);
+    }
+
+    /// [`Codegen::flat_array_set`] on a list already known to take writes.
+    fn flat_store(&mut self, arr_ptr: BasicValueEnum<'ctx>, idx_i64: inkwell::values::IntValue<'ctx>, value: BasicValueEnum<'ctx>, elem_ty: &Type, proven_inbounds: bool) {
+        let ptr_ty = self.context.ptr_type(inkwell::AddressSpace::default());
+        let i64_ty = self.context.i64_type();
+        let llvm_elem_ty = self.llvm_type(elem_ty);
+        let arr_ptr = arr_ptr.into_pointer_value();
         let idx = if idx_i64.get_type().get_bit_width() == 64 {
             idx_i64
         } else {
@@ -1438,9 +1449,6 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     fn emit_read_only_list_check(&mut self, arr: inkwell::values::PointerValue<'ctx>) {
-        if !self.copied_records.may_copy_flat_lists() {
-            return;
-        }
         let i8_ty = self.context.i8_type();
         let at = self.context.i64_type().const_int(7, false);
         let flag_p = unsafe { self.builder.gep(i8_ty, arr, &[at], "lro_p") };
@@ -1455,8 +1463,8 @@ impl<'ctx> Codegen<'ctx> {
         let ok_bb = self.context.append_basic_block(llvm_fn, "lro_ok");
         self.builder.conditional_branch(set, fault_bb, ok_bb);
         self.builder.position_at_end(fault_bb);
-        let fault = self.get_or_declare_fn("lin_fault_read_only_list", self.context.void_type().fn_type(&[], false));
-        self.builder.call(fault, &[], "");
+        let fault = self.get_or_declare_fn("lin_fault_read_only_list", self.context.void_type().fn_type(&[arr.get_type().into()], false));
+        self.builder.call(fault, &[arr.into()], "");
         self.builder.unreachable();
         self.builder.position_at_end(ok_bb);
     }
@@ -1636,7 +1644,16 @@ impl<'ctx> Codegen<'ctx> {
         let tag_p = field(self, ELEM_TAG);
         let tag = self.builder.load(i8_ty, tag_p, "bset_etag");
         self.tbaa_tag_hdr(tag);
-        let bytes = self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(u64::from(TAG_BOOL), false), "bset_bytes");
+        // Where a `Boolean[]` may be frozen, one compare of the header word asks both that the list holds
+        // bytes and that no mark is set on it. A list of bytes with a mark is told apart below.
+        let frozen = self.copied_records.may_freeze_number_lists();
+        let bytes = if frozen {
+            let word = self.builder.load(i32_ty, tag_p, "bset_header");
+            self.tbaa_tag_hdr(word);
+            self.builder.int_compare(IntPredicate::EQ, word.into_int_value(), i32_ty.const_int(u64::from(TAG_BOOL), false), "bset_bytes")
+        } else {
+            self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(u64::from(TAG_BOOL), false), "bset_bytes")
+        };
         let byte_bb = self.context.append_basic_block(llvm_fn, "bset_byte");
         let other_bb = self.context.append_basic_block(llvm_fn, "bset_other");
         let form = self.builder.conditional_branch(bytes, byte_bb, other_bb);
@@ -1644,10 +1661,23 @@ impl<'ctx> Codegen<'ctx> {
 
         self.builder.position_at_end(byte_bb);
         let byte = self.builder.int_z_extend(value.into_int_value(), i8_ty, "bset_flag");
-        self.flat_array_set(arr, idx, byte.into(), &Type::UInt8, false);
+        if self.copied_records.may_copy_flat_lists() && !frozen {
+            self.emit_read_only_list_check(arr_ptr);
+        }
+        self.flat_store(arr, idx, byte.into(), &Type::UInt8, false);
         self.builder.unconditional_branch(done_bb);
 
         self.builder.position_at_end(other_bb);
+        if frozen {
+            let marked_bb = self.context.append_basic_block(llvm_fn, "bset_marked");
+            let tagged_bb = self.context.append_basic_block(llvm_fn, "bset_unmarked");
+            let held = self.builder.int_compare(IntPredicate::EQ, tag.into_int_value(), i8_ty.const_int(u64::from(TAG_BOOL), false), "bset_held");
+            self.builder.conditional_branch(held, marked_bb, tagged_bb);
+            self.builder.position_at_end(marked_bb);
+            self.emit_read_only_list_check(arr_ptr);
+            self.builder.unconditional_branch(byte_bb);
+            self.builder.position_at_end(tagged_bb);
+        }
         let rc = self.builder.load(i32_ty, arr_ptr, "bset_rc").into_int_value();
         let flag_p = field(self, READ_ONLY);
         let flag = self.builder.load(i8_ty, flag_p, "bset_ro").into_int_value();
@@ -2128,6 +2158,17 @@ impl<'ctx> Codegen<'ctx> {
         let memcpy_fn = self.get_or_declare_fn("memcpy",
             ptr_ty.fn_type(&[ptr_ty.into(), ptr_ty.into(), i64_ty.into()], false));
         self.builder.call(memcpy_fn, &[dst_payload.into(), payload_ptr.into(), i64_ty.const_int(stride as u64, false).into()], "");
+        // The copy of a frozen list's element is as frozen as the list.
+        if self.copied_records.may_freeze_record(fields.keys()) {
+            let i32_ty = self.context.i32_type();
+            let flags_p = unsafe { self.builder.gep(i8_ty, arr_ptr, &[i64_ty.const_int(7, false)], "smat_fe_flags_p") };
+            let flags = self.builder.load(i8_ty, flags_p, "smat_fe_flags").into_int_value();
+            let bit = self.builder.and(flags, i8_ty.const_int(8, false), "smat_fe_frozen_bit");
+            let frozen = self.builder.int_compare(IntPredicate::NE, bit, i8_ty.const_zero(), "smat_fe_frozen");
+            let marked = self.builder.select(frozen, i32_ty.const_int(struct_size | 0x9000_0000, false), i32_ty.const_int(struct_size, false), "smat_fe_size");
+            let size_p = unsafe { self.builder.gep(i8_ty, fresh, &[i64_ty.const_int(4, false)], "smat_fe_size_p") };
+            self.builder.store(size_p, marked);
+        }
         let retain_fn = self.get_or_declare_fn("retain_sealed_payload_fields",
             self.context.void_type().fn_type(&[ptr_ty.into(), ptr_ty.into()], false));
         // Immortal early-out: if the source array is frozen (refcount >= IMMORTAL_RC), frozen()

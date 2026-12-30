@@ -239,6 +239,8 @@ pub(crate) const MAP_READ_ONLY: u32 = 1;
 pub(crate) const MAP_UNION_COPIES: u32 = 2;
 /// Set with [`MAP_READ_ONLY`] on the map a shared record is copied into to be read through a map type.
 pub(crate) const MAP_RECORD_COPY: u32 = 4;
+/// Set with [`MAP_READ_ONLY`] on every map `frozen()` has sealed.
+pub(crate) const MAP_FROZEN: u32 = 8;
 
 /// OR-ed into `lin_map_alloc`'s `key_kind` argument by codegen for an unsigned-keyed map
 /// (`{ UInt64: V }` etc.); stripped into `LinMap::aux`.
@@ -1587,6 +1589,21 @@ unsafe fn replace_counted(map: *const LinMap, slot: *mut u8, val: *const TaggedV
 /// table has room). Everything else takes `map_store_slow`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
+    map_set_inline(map, key, val);
+}
+
+/// [`lin_map_set`], inlined into it and into its writer which refuses a read-only map. The ordinary
+/// store needs no frame of its own.
+#[inline(always)]
+pub(crate) unsafe fn map_set_inline(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
+    if !map.is_null() && ((*map).key_kind != KEY_KIND_STRING || !crate::shape::map_shape(map).is_null()) {
+        return set_converting(map, key, val);
+    }
+    map_store(map, key, val);
+}
+
+#[inline(never)]
+unsafe fn set_converting(map: *mut LinMap, key: *mut LinString, val: *const TaggedVal) {
     if !map.is_null() && (*map).key_kind != KEY_KIND_STRING {
         rekey_or_fault(map, KEY_KIND_STRING);
     }
@@ -1708,7 +1725,8 @@ pub unsafe extern "C" fn lin_map_string_slot(map: *const LinMap, key: *const Lin
 /// value in place; null when the entry is absent or holds something else.
 #[no_mangle]
 pub unsafe extern "C" fn lin_map_pointer_slot(map: *const LinMap, key: *const LinString, tag: u32) -> *mut *mut u8 {
-    if map_value(map, key).map_or(true, |value| value.tag as u32 != tag) {
+    // A null slot makes the caller store through the setters, which fault on a read-only map.
+    if (!map.is_null() && (*map).read_only & MAP_READ_ONLY != 0) || map_value(map, key).map_or(true, |value| value.tag as u32 != tag) {
         return std::ptr::null_mut();
     }
     let vk = (*map).value_kind;
@@ -1777,6 +1795,42 @@ unsafe fn value_in_slot(map: *const LinMap, idx: usize, out: *mut TaggedVal) -> 
 /// committed to that tag take the RC-free fast path described on `lin_map_set`.
 #[no_mangle]
 pub unsafe extern "C-unwind" fn lin_map_set_int(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    map_set_int_inline(map, key, val);
+}
+
+/// [`lin_map_set_int`], inlined into it and into its writer which refuses a read-only map. The ordinary
+/// store needs no frame of its own.
+#[inline(always)]
+pub(crate) unsafe fn map_set_int_inline(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    if !map.is_null() && ((*map).key_kind == KEY_KIND_STRING || !crate::shape::map_shape(map).is_null()) {
+        return set_int_converting(map, key, val);
+    }
+    map_store_int(map, key, val);
+}
+
+/// [`lin_map_set_int`] refusing a read-only map. The mark is asked for in one test with the shape, so
+/// that the ordinary store pays for neither.
+#[inline(always)]
+pub(crate) unsafe fn map_set_int_refusing(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    if !map.is_null() {
+        // The raw shape word: whatever it marks, `set_int_converting` looks again.
+        let shape = (*map).shape.load(std::sync::atomic::Ordering::Relaxed) as usize;
+        let marks = shape | ((*map).read_only & MAP_READ_ONLY) as usize;
+        if marks != 0 || (*map).key_kind == KEY_KIND_STRING {
+            return set_int_marked(map, key, val);
+        }
+    }
+    map_store_int(map, key, val);
+}
+
+#[inline(never)]
+unsafe fn set_int_marked(map: *mut LinMap, key: i64, val: *const TaggedVal) {
+    crate::view::check_writable(map);
+    set_int_converting(map, key, val);
+}
+
+#[inline(never)]
+unsafe fn set_int_converting(map: *mut LinMap, key: i64, val: *const TaggedVal) {
     if !map.is_null() && (*map).key_kind == KEY_KIND_STRING {
         rekey_or_fault(map, KEY_KIND_INT);
     }
@@ -1994,7 +2048,7 @@ pub unsafe extern "C" fn lin_prefetch_lookup(
         return;
     }
     // The record may have another layout than the one the offsets are of.
-    let size = *(record.add(4) as *const u32) as usize;
+    let size = crate::sealed::header_size(record);
     let mut mask = value_mask;
     while mask != 0 {
         let at = mask.trailing_zeros() as usize * 8;

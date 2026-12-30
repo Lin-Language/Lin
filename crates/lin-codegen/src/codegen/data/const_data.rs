@@ -293,7 +293,7 @@ impl<'ctx> Codegen<'ctx> {
                     .collect();
                 let data = slot_ty.const_array(&slots);
                 let global = self.module.add_global(data.get_type(), None, "__imm_list_data");
-                global.set_constant(true);
+                global.set_constant(!self.program_freezes());
                 global.set_initializer(&data);
                 global.set_linkage(inkwell::module::Linkage::Internal);
                 global.set_unnamed_addr(true);
@@ -341,7 +341,7 @@ impl<'ctx> Codegen<'ctx> {
             false,
         );
         let hdr = self.module.add_global(init.get_type(), None, &format!("__static_arr_{slot}"));
-        hdr.set_constant(true);
+        hdr.set_constant(!self.program_freezes());
         hdr.set_initializer(&init);
         hdr.set_linkage(inkwell::module::Linkage::Internal);
         hdr.set_unnamed_addr(true);
@@ -406,7 +406,7 @@ impl<'ctx> Codegen<'ctx> {
             false,
         );
         let global = self.module.add_global(init.get_type(), None, name);
-        global.set_constant(true);
+        global.set_constant(!self.program_freezes());
         global.set_initializer(&init);
         global.set_linkage(inkwell::module::Linkage::Internal);
         global.set_unnamed_addr(true);

@@ -49,6 +49,9 @@ use crate::checker::thread_globals::{for_each_child, immutable_shareable, strip_
 use crate::typed_ir::*;
 use crate::types::Type;
 
+mod frozen_writes;
+pub use frozen_writes::check_frozen_writes;
+
 type Key = (usize, usize);
 
 /// How a value relates to the global's objects, most dangerous last. `Whole`: the value is one of

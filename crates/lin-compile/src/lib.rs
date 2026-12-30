@@ -249,7 +249,8 @@ fn check_front_end(source_path: &Path) -> Result<CheckedFrontEnd, CompileError> 
     // ADR-042: a module-level aggregate read from a thread must be one nothing in the program mutates.
     // Judged here, over the main module and every import together, because the writer may be in
     // any of them.
-    let thread_errors = lin_check::program_check::check_thread_reads(&typed_module, &imported_modules, &entry_key);
+    let mut thread_errors = lin_check::program_check::check_thread_reads(&typed_module, &imported_modules, &entry_key);
+    thread_errors.extend(lin_check::program_check::check_frozen_writes(&typed_module, &imported_modules, &entry_key));
     if !thread_errors.is_empty() {
         return Err(CompileError::TypeCheck(
             thread_errors
@@ -667,6 +668,9 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         }
         let mut copied = lin_ir::ir::CopiedRecords::of(&modules);
         call_copies.iter().for_each(|t| copied.add_call_copy(t));
+        if copied.freezes_maps() {
+            cg.set_checked_map_writes();
+        }
         cg.set_copied_records(copied);
         // A fault is only caught (and so only needs its frames' cleanup) where the program can reach a
         // boundary that catches it, not merely where a library with one is imported. `std/test`'s guard counts

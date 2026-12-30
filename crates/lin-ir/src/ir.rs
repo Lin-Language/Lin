@@ -1241,6 +1241,69 @@ pub fn program_copies_shared_records(modules: &[&LinModule]) -> bool {
     })
 }
 
+/// The static types of the values the program may freeze: what `frozen` is called with, and what is
+/// converted to a part of one of those, since the value keeps what the wider type does not show.
+fn frozen_types(modules: &[&LinModule]) -> Vec<Type> {
+    let mut found: Vec<Type> = Vec::new();
+    for func in modules.iter().flat_map(|m| &m.functions) {
+        for instr in func.blocks.iter().flat_map(|b| &b.instructions) {
+            let Instruction::CallIntrinsic { intrinsic: Intrinsic::Freeze, args, .. } = instr else { continue };
+            let ty = args.first().and_then(|a| func.temp_types.get(a)).cloned().unwrap_or(Type::TypeVar(u32::MAX));
+            if !found.contains(&ty) {
+                found.push(ty);
+            }
+        }
+    }
+    if found.is_empty() {
+        return found;
+    }
+    loop {
+        let mut parts = Vec::new();
+        for ty in &found {
+            type_parts(ty, &mut parts);
+        }
+        let mut more: Vec<Type> = Vec::new();
+        for instr in modules.iter().flat_map(|m| &m.functions).flat_map(|f| &f.blocks).flat_map(|b| &b.instructions) {
+            let Instruction::Coerce { from_ty, to_ty, .. } = instr else { continue };
+            if from_ty != to_ty && parts.contains(&to_ty) && !parts.contains(&from_ty) && !more.contains(from_ty) {
+                more.push(from_ty.clone());
+            }
+        }
+        if more.is_empty() {
+            return found;
+        }
+        found.extend(more);
+    }
+}
+
+fn type_parts<'a>(ty: &'a Type, out: &mut Vec<&'a Type>) {
+    if out.contains(&ty) {
+        return;
+    }
+    out.push(ty);
+    match ty {
+        Type::Object { fields, .. } => fields.values().for_each(|t| type_parts(t, out)),
+        Type::Array(t) | Type::Map { value: t, .. } => type_parts(t, out),
+        Type::FixedArray(ts) | Type::Union(ts) => ts.iter().for_each(|t| type_parts(t, out)),
+        _ => {}
+    }
+}
+
+/// Whether a value of type `ty` may hold a map. A named type is not looked into.
+fn may_reach_map(ty: &Type) -> bool {
+    match ty {
+        Type::Object { fields, .. } => fields.values().any(may_reach_map),
+        Type::Array(t) => may_reach_map(t),
+        // A value of a union of records is turned into a map where it is stored as a wider type.
+        Type::Union(ts) if ts.iter().filter(|t| matches!(t, Type::Object { .. })).count() > 1 => true,
+        Type::FixedArray(ts) | Type::Union(ts) => ts.iter().any(may_reach_map),
+        Type::Null | Type::Bool | Type::Int8 | Type::Int16 | Type::Int32 | Type::Int64 | Type::UInt8
+        | Type::UInt16 | Type::UInt32 | Type::UInt64 | Type::Float32 | Type::Float64 | Type::Str
+        | Type::StrLit(_) | Type::IntLit(_) => false,
+        _ => true,
+    }
+}
+
 fn has_member(ty: &Type, member: &Type) -> bool {
     matches!(ty, Type::Union(members) if members.contains(member))
 }
@@ -1293,6 +1356,16 @@ pub struct CopiedRecords {
     call_copies: std::collections::HashSet<Vec<String>>,
     /// A call through a function value may copy a record into a sum's node.
     sum_call_copies: bool,
+    /// The program calls `frozen`, whose values are marked read-only as copies are.
+    freezes: bool,
+    /// A frozen value may hold a map.
+    frozen_maps: bool,
+    /// The records a frozen value may hold, listed apart from `fields`: only some of their writes look
+    /// for the mark, so that the rest cost nothing (PERFORMANCE.md § `frozen()`).
+    frozen_fields: std::collections::HashSet<Vec<String>>,
+    frozen_any: bool,
+    /// A frozen value may hold a list of numbers or booleans.
+    frozen_flat_lists: bool,
 }
 
 fn sorted_names<'a>(fields: impl Iterator<Item = &'a String>) -> Vec<String> {
@@ -1311,7 +1384,24 @@ impl CopiedRecords {
             let Instruction::CallIntrinsic { intrinsic: Intrinsic::MarkCallCopy { target }, .. } = i else { continue };
             found.add_call_copy(target);
         }
+        let mut frozen = CopiedRecords::default();
+        for ty in frozen_types(modules) {
+            found.freezes = true;
+            frozen.add_target(&ty, &[]);
+            found.frozen_maps |= may_reach_map(&ty);
+        }
+        found.frozen_fields = frozen.fields;
+        found.frozen_any = frozen.any;
+        found.frozen_flat_lists = frozen.flat_lists || frozen.any;
         found
+    }
+
+    pub fn freezes(&self) -> bool {
+        self.freezes
+    }
+
+    pub fn freezes_maps(&self) -> bool {
+        self.frozen_maps
     }
 
     /// Record that the program converts to `target` by copying.
@@ -1321,6 +1411,7 @@ impl CopiedRecords {
 
     pub fn is_empty(&self) -> bool {
         self.fields.is_empty() && !self.any && !self.flat_lists
+            && self.frozen_fields.is_empty() && !self.frozen_any && !self.frozen_flat_lists
     }
 
     /// Record that a function value converts wider records to `target` by copying.
@@ -1347,6 +1438,14 @@ impl CopiedRecords {
 
     pub fn may_copy_flat_lists(&self) -> bool {
         self.flat_lists || self.any
+    }
+
+    pub fn may_freeze_number_lists(&self) -> bool {
+        self.frozen_flat_lists
+    }
+
+    pub fn may_freeze_record<'a>(&self, fields: impl Iterator<Item = &'a String>) -> bool {
+        self.frozen_any || (!self.frozen_fields.is_empty() && self.frozen_fields.contains(&sorted_names(fields)))
     }
 
     pub fn may_hold<'a>(&self, fields: impl Iterator<Item = &'a String>) -> bool {

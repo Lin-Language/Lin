@@ -5240,7 +5240,7 @@ val frozen: <T>(T) -> T
 ```
 
 `frozen(v)` deep-freezes a transferable graph into shared **read-only** state:
-every heap node is sealed immortal+immutable, so many threads can read it concurrently with
+every heap node is sealed immortal and read-only, so many threads can read it concurrently with
 **zero copies, no lock, and no atomics**. The value keeps its plain type, so readers use it
 transparently:
 
@@ -5251,11 +5251,17 @@ val routes = parallel(
 )
 ```
 
+A frozen value is **read-only**, and every thread that reads it uses the same value, never a copy. Writing to it, or
+to anything it holds, is a compile error where the compiler can see that the value is frozen, and otherwise a runtime
+fault (catchable at an `async` boundary).
+
+A list made from a frozen list (`slice`, `take`, `drop`, `reverse`, `filter`, `[...list]`, …) can be written, but the
+values in it are still the frozen ones, so writing to a record reached through it fails. A copy can be written:
+`deepClone` copies everything, `shallowClone` and `{ ...value }` a record's or map's own entries. See
+[the specification](SPECIFICATION.md) §24.7.2.
+
 > **Immortal ⇒ never freed.** Use `frozen` for load-once, program-lifetime reference data (a
 > timetable, routing table, config). A `frozen()` value created and discarded in a loop leaks.
-> The compile-time read-only coercion / mutation-inference (rejecting a frozen value passed to a
-> mutating parameter) is deferred: mutating a frozen value is currently a silent no-op
-> rather than a compile error. Concurrent reads are fully safe.
 
 ---
 

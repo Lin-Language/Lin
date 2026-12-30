@@ -18800,8 +18800,8 @@ fn test_a_write_a_recursive_union_value_cannot_take_faults_as_on_a_record() {
         ("val w: AnyVal = s\nw[\"zz\"] = 1\n", "cannot add the field `zz` to a record"),
         ("val w: AnyVal = s\nw[\"n\"] = \"x\"\n", "the value written to the record field `n` is not of the field's type"),
         ("val w: AnyVal = s\nw[\"k\"] = \"b\"\n", "the value written to the record field `k` is not of the field's type"),
-        ("val x = frozen(s)\nif s is A then s[\"n\"] = 7\n", "cannot assign a field of a frozen value"),
-        ("val x = frozen(s)\nval w: AnyVal = s\nw[\"n\"] = 7\n", "cannot assign a field of a frozen value"),
+        ("val x = frozen(s)\nval f = (v: S, go: Boolean): Null => if go then\n  if v is A then v[\"n\"] = 7\nf(s, true)\n", "cannot write to a frozen value"),
+        ("val x = frozen(s)\nval f = (w: AnyVal, go: Boolean): Null => if go then w[\"n\"] = 7\nf(s, true)\n", "cannot write to a frozen value"),
     ];
     for (write, message) in cases {
         let stderr = run_failing_binary(&format!("{RECURSIVE_RECORD_UNION}{write}"));

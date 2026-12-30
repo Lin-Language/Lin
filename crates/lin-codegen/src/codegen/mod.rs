@@ -769,6 +769,11 @@ impl<'ctx> Codegen<'ctx> {
         self.copied_records = copied;
     }
 
+    /// Whether the program calls `frozen`, whose walk writes a mark into constants it reaches.
+    pub(crate) fn program_freezes(&self) -> bool {
+        self.copied_records.freezes()
+    }
+
     /// Set by the driver before any module is compiled, once it has scanned the whole program
     /// (main + all imports) for any concurrency intrinsic. See `uses_async`.
     pub fn set_unwind_pads(&mut self, v: bool) {
