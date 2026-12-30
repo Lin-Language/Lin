@@ -153,6 +153,7 @@ fn uses_of(instr: &Instruction, t: Temp) -> usize {
                 + usize::from(*index == t)
                 + lookups.iter().filter(|l| l.map_temp() == Some(t)).count()
         }
+        Instruction::PrefetchChain { nodes, .. } => nodes.iter().filter(|n| n.temp() == Some(t)).count(),
         Instruction::SealedElemBase { array, index, .. } => usize::from(*array == t) + usize::from(*index == t),
         Instruction::SealedArrayFieldGet { array, index, base, .. } => {
             usize::from(*array == t) + usize::from(*index == t) + usize::from(*base == Some(t))
@@ -349,6 +350,7 @@ fn all_uses(instr: &Instruction) -> Vec<Temp> {
             uses.extend([*array, *index]);
             uses.extend(lookups.iter().filter_map(|l| l.map_temp()));
         }
+        Instruction::PrefetchChain { nodes, .. } => uses.extend(nodes.iter().filter_map(|n| n.temp())),
         Instruction::SealedElemBase { array, index, .. } => { uses.push(*array); uses.push(*index); }
         Instruction::SealedArrayFieldGet { array, index, base, .. } => { uses.push(*array); uses.push(*index); uses.extend(*base); }
         Instruction::BoxedArrayFieldGet { array, index, .. } => { uses.push(*array); uses.push(*index); }

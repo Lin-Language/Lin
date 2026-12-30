@@ -11,6 +11,10 @@
 //!
 //! The hints are bounds checked, write nothing and cannot fault, so a counter recognised wrongly
 //! costs a few instructions and nothing else.
+//!
+//! [`indirect`] does the same for reads at addresses loaded from lists of numbers.
+
+mod indirect;
 
 use crate::ir::{BlockId, Const, HintMap, Instruction, LinFunction, LinModule, LookupHint, Temp};
 use lin_check::types::Type;
@@ -18,6 +22,7 @@ use std::collections::{HashMap, HashSet};
 
 pub fn run(module: &mut LinModule) {
     for func in &mut module.functions {
+        indirect::run_function(func);
         run_function(func);
     }
 }

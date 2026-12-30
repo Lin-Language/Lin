@@ -706,6 +706,11 @@ fn classify_uses(instr: &Instruction, mark: &mut impl FnMut(Temp, UseKind)) {
                 mark(map, UseKind::Read);
             }
         }
+        PrefetchChain { nodes, .. } => {
+            for t in nodes.iter().filter_map(|n| n.temp()) {
+                mark(t, UseKind::Read);
+            }
+        }
         SealedElemBase { array, index, .. } | SealedArrayFieldGet { array, index, .. } | BoxedArrayFieldGet { array, index, .. } => {
             mark(*array, UseKind::Read);
             mark(*index, UseKind::Read);
