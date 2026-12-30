@@ -671,6 +671,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         if copied.freezes_maps() {
             cg.set_checked_map_writes();
         }
+        let freezes = copied.freezes();
         cg.set_copied_records(copied);
         // A fault is only caught (and so only needs its frames' cleanup) where the program can reach a
         // boundary that catches it, not merely where a library with one is imported. `std/test`'s guard counts
@@ -704,6 +705,9 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         {
             let mut modules: Vec<&mut lin_ir::LinModule> = staged.iter_mut().map(|(_, m)| m).chain(std::iter::once(&mut ir_module)).collect();
             lin_ir::copy::run(&mut modules);
+            if freezes {
+                lin_ir::frozen_flow::mark_never_frozen(&mut modules);
+            }
         }
         // Phase 2: with the whole program lowered, compute the return-alias facts once and finish every module.
         cg.import_ret_alias = {

@@ -1058,6 +1058,8 @@ pub struct LinFunction {
     /// rule treats a release of ANOTHER value as interference only for these; a hand-placed release of an untaken class sits at scope
     /// exit, after its children, as it always did.
     pub rc_taken: std::collections::HashSet<Temp>,
+    /// The temps which never hold a frozen value (`frozen_flow`): a write through one need not look.
+    pub never_frozen: std::collections::HashSet<Temp>,
 }
 
 impl LinFunction {
@@ -1140,6 +1142,9 @@ pub struct LinModule {
     /// The parameters that only read a converted copy (`monomorphize::reading_params`), by function
     /// and position.
     pub reading_params: Vec<(FuncId, usize)>,
+    /// The symbols this module declares with `import foreign`, which a `Named` call may mean
+    /// although a Lin function has the name too.
+    pub foreign_symbols: std::collections::HashSet<String>,
     pub immutable: Option<std::sync::Arc<crate::immut::Facts>>,
 }
 

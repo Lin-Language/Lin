@@ -383,6 +383,10 @@ pub struct Codegen<'ctx> {
     counted_writes: Option<std::rc::Rc<std::collections::HashSet<(lir::Temp, lir::Temp)>>>,
     /// Set while the write being compiled is one of those.
     counted_write: bool,
+    /// Set while the value being written to can never be frozen (`lin_ir::frozen_flow`).
+    never_frozen: bool,
+    /// `LIN_VERIFY_FROZEN=1`: trap where a write without a check finds a frozen value.
+    verify_frozen: bool,
     /// The parameters of emitted functions that only read a converted copy, by symbol and position.
     reading_params: std::collections::HashSet<(String, usize)>,
     /// Set while a record is converted for a parameter that only reads it, which needs no mark.
@@ -553,6 +557,8 @@ impl<'ctx> Codegen<'ctx> {
             copied_records: Default::default(),
             counted_writes: None,
             counted_write: false,
+            never_frozen: false,
+            verify_frozen: std::env::var_os("LIN_VERIFY_FROZEN").is_some(),
             reading_params: Default::default(),
             converting_for_reader: false,
             conversion_helpers: Default::default(),
@@ -4698,6 +4704,7 @@ impl<'ctx> Codegen<'ctx> {
                         }
                         Instruction::IndexSet { object, key, value, obj_ty, key_ty, val_ty, nonneg, proven_inbounds } => {
                             self.read_later_array_headers(func, &block.instructions, instr_idx, &temp_map);
+                            self.never_frozen = func.never_frozen.contains(object);
                             self.counted_write = self.checks_flat_list_writes() && self.counted_writes(func).contains(&(*object, *key));
                             if let (Some(&obj_v), Some(&val_v)) =
                                 (temp_map.get(object), temp_map.get(value))
@@ -4756,6 +4763,7 @@ impl<'ctx> Codegen<'ctx> {
                                     self.stored_member = None;
                                 }
                             }
+                            self.never_frozen = false;
                         }
                         Instruction::FieldGet { dst, object, field, obj_ty, result_ty } => {
                             if let Some(&obj_v) = temp_map.get(object) {
@@ -4770,11 +4778,13 @@ impl<'ctx> Codegen<'ctx> {
                             }
                         }
                         Instruction::FieldSet { object, field, value, obj_ty, val_ty } => {
+                            self.never_frozen = func.never_frozen.contains(object);
                             if let (Some(&obj_v), Some(&val_v)) = (temp_map.get(object), temp_map.get(value)) {
                                 let obj_repr = func.repr_of(*object);
                                 let val_repr = func.repr_of(*value);
                                 self.compile_ir_field_set(obj_v, field, val_v, obj_ty, val_ty, &obj_repr, &val_repr);
                             }
+                            self.never_frozen = false;
                         }
                         Instruction::SealedElemBase { dst, array, index, arr_ty } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
@@ -6116,8 +6126,9 @@ impl<'ctx> Codegen<'ctx> {
         if !self.checks_flat_list_writes() {
             return;
         }
+        let never = !self.copied_records.may_copy_flat_lists();
         let counted = self.counted_writes(func);
-        for object in read.into_iter().filter(|object| counted.iter().any(|(list, _)| list == object)) {
+        for object in read.into_iter().filter(|object| counted.iter().any(|(list, _)| list == object) && !(never && func.never_frozen.contains(object))) {
             if let Some(BasicValueEnum::PointerValue(arr)) = temp_map.get(&object) {
                 self.read_list_mark_early(arr.to_owned());
             }

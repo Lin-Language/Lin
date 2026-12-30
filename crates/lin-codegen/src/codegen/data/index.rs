@@ -2917,9 +2917,34 @@ impl<'ctx> Codegen<'ctx> {
         Some(unsafe { self.builder.gep(self.context.i8_type(), base, &[offset], "append_fld_p") })
     }
 
+    /// Under `LIN_VERIFY_FROZEN`, trap where the value about to be written without a check is frozen:
+    /// `bit` of header byte 7 is the frozen mark.
+    pub(crate) fn verify_never_frozen(&mut self, base: inkwell::values::PointerValue<'ctx>, bit: u64) {
+        if !self.verify_frozen || !self.never_frozen {
+            return;
+        }
+        let i8_ty = self.context.i8_type();
+        let at = self.context.i64_type().const_int(7, false);
+        let flag_p = unsafe { self.builder.gep(i8_ty, base, &[at], "vf_p") };
+        let flag = self.builder.load(i8_ty, flag_p, "vf").into_int_value();
+        let flag = self.builder.and(flag, i8_ty.const_int(bit, false), "vf_bit");
+        let set = self.builder.int_compare(inkwell::IntPredicate::NE, flag, i8_ty.const_zero(), "vf_set");
+        let llvm_fn = self.builder.get_insert_block().unwrap().get_parent().unwrap();
+        let fault_bb = self.context.append_basic_block(llvm_fn, "vf_fault");
+        let ok_bb = self.context.append_basic_block(llvm_fn, "vf_ok");
+        self.builder.conditional_branch(set, fault_bb, ok_bb);
+        self.builder.position_at_end(fault_bb);
+        let fault = self.get_or_declare_fn("lin_fault_frozen_analysis", self.context.void_type().fn_type(&[], false));
+        self.builder.call(fault, &[], "");
+        self.builder.unreachable();
+        self.builder.position_at_end(ok_bb);
+    }
+
     /// Fault where the record about to be written is a read-only copy (`view.rs`).
     fn emit_read_only_check(&mut self, base: inkwell::values::PointerValue<'ctx>, fields: &indexmap::IndexMap<String, Type>) {
-        if !self.copied_records.may_hold(fields.keys()) && !self.copied_records.may_freeze_record(fields.keys()) {
+        self.verify_never_frozen(base, 0x10);
+        let may_freeze = !self.never_frozen && self.copied_records.may_freeze_record(fields.keys());
+        if !self.copied_records.may_hold(fields.keys()) && !may_freeze {
             return;
         }
         let i8_ty = self.context.i8_type();
