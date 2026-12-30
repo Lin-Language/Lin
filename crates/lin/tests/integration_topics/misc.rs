@@ -5514,3 +5514,125 @@ fn test_a_number_enters_a_union_with_any_val_as_it_is() {
         assert_eq!(run(&source), expected, "{union}");
     }
 }
+
+// A test with an early return in front of a worker with a loop: the guard is inlined into its
+// callers first, so LLVM judges the worker at each of them.
+const GUARD_AND_WORKER_SRC: &str = r#"
+import { arrayAllocateFilled } from "std/array"
+import { print } from "std/io"
+import { for, range, while } from "std/iter"
+
+type Queue = { "from": Int32[], "to": Int32[], "board": Int32[], "parent": Int32[] }
+
+val enqueue = (queue: Queue, size: Int32, reached: Int32[], key: Int32, position: Int32): Int32 =>
+  return if position < reached[key] then
+    append(queue, size, reached, key, position)
+  else
+    size
+
+val append = (queue: Queue, size: Int32, reached: Int32[], key: Int32, position: Int32): Int32 =>
+  queue["from"][size] = position
+  queue["to"][size] = reached[key]
+  queue["board"][size] = position - 1
+  queue["parent"][size] = key
+  var later = key
+  while(() =>
+    if later >= length(reached) || reached[later] <= position then
+      return false
+
+    reached[later] = position
+    later = later + 1
+    return true
+  )
+  return size + 1
+
+val main = (): Null =>
+  val reached = arrayAllocateFilled(64, 100)
+  val queue: Queue = {
+    "from": arrayAllocateFilled(1024, 0),
+    "to": arrayAllocateFilled(1024, 0),
+    "board": arrayAllocateFilled(1024, 0),
+    "parent": arrayAllocateFilled(1024, 0)
+  }
+  var size = enqueue(queue, 0, reached, 3, 90)
+  range(0, 256).for(i =>
+    size = enqueue(queue, size, reached, (i * 7) % 64, 50 + (i & 31))
+  )
+  print("${size} ${reached[0]} ${reached[63]}")
+
+main()
+"#;
+
+// A worker small enough to be inlined wherever its guard is.
+const GUARD_AND_SMALL_WORKER_SRC: &str = r#"
+import { arrayAllocateFilled } from "std/array"
+import { print } from "std/io"
+import { for, range } from "std/iter"
+
+val walk = (a: Int32[], i: Int32, n: Int32): Int32 =>
+  var sum = 0
+  range(0, n).for(j =>
+    val v = a[(i + j) & 63]
+    if v > 50 then
+      sum = sum + v
+    else
+      sum = sum + 1
+  )
+  return sum
+
+val visit = (a: Int32[], i: Int32, n: Int32): Int32 =>
+  if a[i] < 0 then
+    return 0
+  return walk(a, i, n)
+
+val main = (): Null =>
+  val a = arrayAllocateFilled(64, 100)
+  var total = 0
+  range(0, 256).for(k =>
+    total = total + visit(a, k & 63, 2)
+    total = total + visit(a, (k + 7) & 63, 2)
+  )
+  print(total)
+
+main()
+"#;
+
+/// Build `source` optimised, check what it prints, and return which functions its IR still defines.
+fn defined_after_optimisation(tag: &str, source: &str, expected: &str) -> impl Fn(&str) -> bool {
+    let ws = workspace_root();
+    let src = scratch(&format!("{tag}.lin"));
+    let bin = scratch(tag);
+    let ll_path = scratch(&format!("{tag}.ll"));
+    fs::write(&src, source).unwrap();
+    let out = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env_remove("LIN_NO_OPT")
+        .env_remove("LIN_SANITIZE")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ll = fs::read_to_string(&ll_path).unwrap();
+    let ran = Command::new(&bin).output().expect("failed to run");
+    for path in [&src, &bin, &ll_path] {
+        let _ = fs::remove_file(path);
+    }
+    assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), expected);
+    move |name: &str| ll.lines().any(|l| l.starts_with("define ") && l.contains(&format!("@{name}(")))
+}
+
+#[test]
+fn test_guard_is_inlined_before_its_large_worker() {
+    let source = GUARD_AND_WORKER_SRC.replace("import { arrayAllocateFilled }", "import { arrayAllocateFilled, length }");
+    let defined = defined_after_optimisation("lin_guard_worker", &source, "2 50 50");
+    assert!(defined("append"), "the worker must stay a function");
+    assert!(!defined("enqueue"), "the guard must be inlined into its callers");
+}
+
+#[test]
+fn test_small_worker_behind_a_guard_is_still_inlined() {
+    let defined = defined_after_optimisation("lin_guard_small_worker", GUARD_AND_SMALL_WORKER_SRC, "102400");
+    assert!(!defined("walk"), "the worker must be inlined with its guard");
+    assert!(!defined("visit"), "the guard must be inlined into its callers");
+}

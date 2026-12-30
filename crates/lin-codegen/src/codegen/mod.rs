@@ -338,6 +338,8 @@ pub struct Codegen<'ctx> {
     arg_extremes: HashMap<lir::FuncId, Vec<lin_ir::arg_extreme::ArgExtreme>>,
     /// Whether any module compiled so far carried an unroll hint (decides the diagnostic handler).
     unroll_hint_used: bool,
+    /// The guards to inline ahead of the main pipeline (`lin_ir::guard_inline`), by symbol.
+    guards: Vec<String>,
     /// Reverse of `str_literal_globals`: literal global pointer -> its bytes, so `==` can inline a
     /// compare against a constant operand.
     str_literal_contents: std::cell::RefCell<HashMap<inkwell::values::PointerValue<'ctx>, String>>,
@@ -530,6 +532,7 @@ impl<'ctx> Codegen<'ctx> {
             scan_loops: Default::default(),
             arg_extremes: Default::default(),
             unroll_hint_used: false,
+            guards: Vec::new(),
             str_literal_contents: std::cell::RefCell::new(HashMap::new()),
             static_record_globals: std::cell::RefCell::new(HashMap::new()),
             static_record_ptrs: std::cell::RefCell::new(std::collections::HashSet::new()),
@@ -1140,6 +1143,44 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Inlines each guard that has more than one caller, before the main pipeline's bottom-up inliner
+    /// can put its worker inside it. A guard with one caller is inlined there with its worker anyway.
+    /// The other `alwaysinline` functions are left to that pipeline.
+    fn inline_guards(&self, machine: &TargetMachine) -> Result<(), String> {
+        let guards: Vec<(&String, FunctionValue<'ctx>)> = self
+            .guards
+            .iter()
+            .filter_map(|name| Some((name, self.module.get_function(name)?)))
+            .filter(|(_, guard)| call_sites(*guard) > 1)
+            .collect();
+        if guards.is_empty() {
+            return Ok(());
+        }
+        let always = inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline");
+        let aside: Vec<FunctionValue<'ctx>> = self
+            .module
+            .get_functions()
+            .filter(|f| f.get_enum_attribute(AttributeLoc::Function, always).is_some())
+            .collect();
+        for f in &aside {
+            f.remove_enum_attribute(AttributeLoc::Function, always);
+        }
+        for (_, guard) in &guards {
+            self.add_fn_attrs(*guard, &["alwaysinline"]);
+        }
+        let result = self.module.run_passes("always-inline", machine, PassBuilderOptions::create()).map_err(|e| e.to_string());
+        for f in aside {
+            self.add_fn_attrs(f, &["alwaysinline"]);
+        }
+        // A guard also used as a value outlives the pass; the rest are gone.
+        for (name, _) in guards {
+            if let Some(guard) = self.module.get_function(name) {
+                guard.remove_enum_attribute(AttributeLoc::Function, always);
+            }
+        }
+        result
+    }
+
     pub fn run_optimization_passes(&self, pgo: &crate::PgoMode) -> Result<(), String> {
         Target::initialize_all(&InitializationConfig::default());
         let triple = TargetMachine::get_default_triple();
@@ -1158,6 +1199,7 @@ impl<'ctx> Codegen<'ctx> {
             .ok_or("Failed to create target machine for optimization")?;
 
         self.internalise_functions();
+        self.inline_guards(&machine)?;
 
         // CK.1b: append IRCE (Inductive Range Check Elimination, experimental — not in default<O2>)
         // + an extra LICM round after the standard O2 pipeline. IRCE recognises the canonical
@@ -1683,6 +1725,7 @@ impl<'ctx> Codegen<'ctx> {
         self.range_loops = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::constant_trip_range_loops(module) } else { Default::default() };
         self.unroll_hint_used |= !self.unroll_hint.is_empty() || !self.range_loops.latches.is_empty();
         self.scan_loops = if self.ir_anon_prefix.is_empty() { lin_ir::unroll_hint::scan_tail_loops(module) } else { Default::default() };
+        let guards = lin_ir::guard_inline::guards(module);
         // The search skips the loop's blocks, which coverage counts and a debugger steps through.
         self.arg_extremes = if self.coverage.is_none() && !self.debug { lin_ir::arg_extreme::find(module) } else { Default::default() };
 
@@ -1812,6 +1855,12 @@ impl<'ctx> Codegen<'ctx> {
                 || self.range_loops.inline.contains(&func.id)
             {
                 self.add_fn_attrs(llvm_fn, &["alwaysinline"]);
+            }
+            // A worker that is always inlined would follow its guard into every caller.
+            if guards.get(&func.id).is_some_and(|worker| {
+                !self.unroll_hint.contains(worker) && !self.unrolled.contains(worker) && !self.range_loops.inline.contains(worker)
+            }) {
+                self.guards.push(llvm_fn.get_name().to_string_lossy().into_owned());
             }
             // The check in front of a searched loop must not cost the function its place in its callers.
             if self.arg_extremes.get(&func.id).is_some_and(|v| v.iter().any(|s| matches!(s.site, lin_ir::arg_extreme::Site::Entry { .. }))) {
@@ -5827,6 +5876,24 @@ fn write_object(module: &Module, output_path: &Path) -> Result<(), String> {
     target_machine()?
         .write_to_file(module, FileType::Object, output_path)
         .map_err(|e| e.to_string())
+}
+
+/// The number of calls of `f`, not counting uses of it as a value.
+fn call_sites(f: FunctionValue) -> usize {
+    use inkwell::values::AsValueRef;
+    let callee = f.as_global_value().as_pointer_value();
+    let mut sites = 0;
+    let mut next = callee.get_first_use();
+    while let Some(used) = next {
+        let user = used.get_user().as_value_ref();
+        let calls_it = unsafe {
+            (!llvm_sys::core::LLVMIsACallInst(user).is_null() || !llvm_sys::core::LLVMIsAInvokeInst(user).is_null())
+                && llvm_sys::core::LLVMGetCalledValue(user) == callee.as_value_ref()
+        };
+        sites += usize::from(calls_it);
+        next = used.get_next_use();
+    }
+    sites
 }
 
 /// Align every emitted function to 64 bytes (and raise the `.text` section alignment to match) so
