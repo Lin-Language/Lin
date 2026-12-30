@@ -1285,6 +1285,7 @@ impl<'ctx> Codegen<'ctx> {
         if !marked && self.checks_flat_list_writes() {
             self.emit_read_only_list_check(arr_ptr);
         }
+        self.verify_never_frozen(arr_ptr, 8);
         self.flat_store(arr_ptr.into(), idx_i64, value, elem_ty, proven_inbounds && !marked, marked);
     }
 
@@ -1463,7 +1464,12 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     pub(crate) fn checks_flat_list_writes(&self) -> bool {
-        self.copied_records.may_copy_flat_lists() || self.copied_records.may_freeze_number_lists()
+        self.copied_records.may_copy_flat_lists() || self.may_write_frozen_list()
+    }
+
+    /// Whether the list being written may be a frozen one.
+    fn may_write_frozen_list(&self) -> bool {
+        self.copied_records.may_freeze_number_lists() && !self.never_frozen
     }
 
     /// Mark the new list `arr` of `len` elements as a tuple's: it is left full, so that a push passes
@@ -1702,7 +1708,8 @@ impl<'ctx> Codegen<'ctx> {
         self.tbaa_tag_hdr(tag);
         // Where a `Boolean[]` may be frozen, one compare of the header word asks both that the list holds
         // bytes and that no mark is set on it. A list of bytes with a mark is told apart below.
-        let frozen = self.copied_records.may_freeze_number_lists();
+        let frozen = self.may_write_frozen_list();
+        self.verify_never_frozen(arr_ptr, 8);
         let bytes = if frozen {
             let word = self.builder.load(i32_ty, tag_p, "bset_header");
             self.tbaa_tag_hdr(word);

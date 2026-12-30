@@ -814,6 +814,7 @@ fn test_a_copy_loop_of_a_program_that_freezes_numbers_is_vectorised() {
         .env("LIN_EMIT_IR", "1")
         .env_remove("LIN_SANITIZE")
         .env_remove("LIN_NO_OPT")
+        .env_remove("LIN_VERIFY_FROZEN")
         .current_dir(&ws)
         .output()
         .unwrap();
@@ -862,4 +863,100 @@ fn test_every_shape_of_loop_that_writes_a_frozen_list_faults() {
         ("Boolean[]", FLAGS, "val own = range(0, 40).map(i => true)\n    range(0, length(v)).for(i => v[i] = own[i])"),
         ("P[]", r#"range(0, 40).map(i => { "x": i, "s": "n" })"#, r#"range(0, length(v)).for(i => v[i]["x"] = 7)"#),
     ]);
+}
+
+/// Freezes only as the runtime decides, so that the checker cannot call a later write certain to fail.
+const MAYBE: &str = "val maybe = <T>(value: T, go: Boolean): T => if go then frozen(value) else value\n";
+
+/// Each `(declarations, run)`: `run` writes a frozen value by a route the checker cannot follow, so
+/// the write has to keep its check.
+#[test]
+fn test_a_write_reaching_a_frozen_value_indirectly_faults() {
+    let cases: &[(&str, &str)] = &[
+        ("val w = (v: Int32[]): Null => v[0] = 9\nval xs = [1, 2]", "w(xs)\nprint(\"before\")\nval f = maybe(xs, true)\nw(xs)"),
+        ("val make = (): Int32[] => [1, 2]\nval w = (v: Int32[]): Null => v[0] = 9", "w(make())\nval k = maybe(make(), true)\nprint(\"before\")\nw(k)"),
+        ("val id = <T>(x: T): T => x\nval w = (v: Int32[]): Null => v[0] = 9", "val a = [1]\nval b = [2]\nval fa = maybe(id(a), true)\nw(b)\nprint(\"before\")\nw(id(a))"),
+        ("type H = { \"xs\": Int32[] }\nval w = (h: H): Null => h[\"xs\"][0] = 9", "val inner = [1, 2]\nval h: H = { \"xs\": inner }\nw(h)\nval f = maybe({ \"held\": inner }, true)\nprint(\"before\")\nw(h)"),
+        ("var shared = [1, 2]\nval w = (): Null => shared[0] = 9", "w()\nval f = maybe(shared, true)\nprint(\"before\")\nw()"),
+        ("val xs = [1, 2]\nval ys = [3]", "val set_ = (i: Int32): Null => xs[i] = 9\nset_(0)\nval f = maybe([ys, xs], true)\nprint(\"before\")\nset_(0)"),
+        ("val w = (v: Int32[]): Null => v[0] = 9\nval fs = [w]", "val a = [1]\nval f = maybe(a, true)\nprint(\"before\")\nfs.for(g => g(a))"),
+        ("val xs = [1, 2]\nval w = (v: Int32[] = xs): Int32[] => v", "val g = w\nval f = maybe(g(), true)\nprint(\"before\")\nxs[0] = 9"),
+        ("val w = (v: Int32[], n: Int32 = 9): Null => v[0] = n", "val a = [1]\nw(a)\nval f = maybe(a, true)\nprint(\"before\")\nw(a)"),
+        ("val w = (v: Int32[], n: Int32): Null => v[0] = n", "val a = [1]\nval p = w(a,)\np(2)\nval f = maybe(a, true)\nprint(\"before\")\np(3)"),
+        ("var held: Int32[] = [0]\nval w = (): Null => held[0] = 9", "val a = [1]\nw()\nheld = maybe(a, true)\nprint(\"before\")\nw()"),
+        ("val xs = [1]\nval box: { String: Int32[] } = {}", "box[\"a\"] = xs\nval f = maybe(box, true)\nprint(\"before\")\nval w = (v: Int32[]): Null => v[0] = 9\nw(xs)"),
+        ("val xs = [1]\nval ys = slice([xs], 0, 1)", "val f = maybe(ys, true)\nprint(\"before\")\nxs[0] = 9"),
+        ("val xs = [1]\nval copy = [...[xs]]", "val f = maybe(copy, true)\nprint(\"before\")\nxs[0] = 9"),
+        ("val xs = [1]\nval pick = (a: Int32[], b: Int32[], c: Boolean): Int32[] => if c then a else b", "val ys = [2]\nval f = maybe(pick(xs, ys, false), true)\nprint(\"before\")\nys[0] = 9"),
+        ("val xs = [1]\nval lock = (v: AnyVal): AnyVal => maybe(v, true)", "val f = lock(xs)\nprint(\"before\")\nxs[0] = 9"),
+        ("val xs = [1]\nval lock = frozen", "val f = lock(xs)\nprint(\"before\")\nxs[0] = 9"),
+    ];
+    for (declarations, run) in cases {
+        let source = format!("{WRITE_PRELUDE}{MAYBE}{declarations}\n{run}\nprint(\"WRITTEN\")\n");
+        let bin = compiled_ok(lin_cmd(), &source);
+        let out = Command::new(&bin).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{declarations}\n{run}");
+        assert!(stderr.contains(FROZEN_WRITE), "{declarations}\n{run}: {stderr}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "before\n", "{declarations}\n{run}");
+    }
+}
+
+#[test]
+fn test_a_write_in_one_module_to_a_list_frozen_in_another_faults() {
+    let lib = "export val table = [1, 2, 3]\nexport val poke = (i: Int32): Null => table[i] = 9\nexport val put = (v: Int32[]): Null => v[0] = 9\n";
+    for run in [
+        "val f = maybe(table, true)\nprint(\"before\")\npoke(0)",
+        "val mine = [1]\nput(mine)\nval f = maybe(mine, true)\nprint(\"before\")\nput(mine)",
+        "val f = maybe(table, true)\nprint(\"before\")\nput(table)",
+    ] {
+        let main = format!("import {{ print }} from \"std/io\"\nimport {{ frozen }} from \"std/async\"\n{MAYBE}import {{ table, poke, put }} from \"./lib\"\n{run}\nprint(\"WRITTEN\")\n");
+        let project = TempProject::new("frozen_modules", &[("lib.lin", lib), ("main.lin", &main)]);
+        let bin = project.path("main");
+        let built = lin_cmd().args(["build", &project.path("main.lin"), "-o", &bin]).output().unwrap();
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let out = Command::new(&bin).output().unwrap();
+        assert!(!out.status.success(), "{run}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(FROZEN_WRITE), "{run}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "before\n", "{run}");
+    }
+}
+
+/// `LIN_VERIFY_FROZEN` keeps each check the analysis drops, so the trap it emits shows that one was.
+#[test]
+fn test_writes_to_values_which_are_never_frozen_lose_their_check() {
+    let source = r#"import { frozen } from "std/async"
+import { print } from "std/io"
+import { arrayAllocateFilled, length } from "std/array"
+import { range, for } from "std/iter"
+type Queue = { "to": Int32[] }
+val fill = (queue: Queue, n: Int32): Null =>
+  range(0, n).for(i => queue["to"][(i * 7) % n] = i)
+val table = frozen(arrayAllocateFilled(100, 3))
+val queue: Queue = { "to": arrayAllocateFilled(100, 0) }
+fill(queue, length(queue["to"]))
+print("${queue["to"][7] + table[0]}")
+"#;
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_frozen_flow_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_frozen_flow_{id}"));
+    let ll = ws.join(format!("target/lin_test_frozen_flow_{id}.ll"));
+    fs::write(&src, source).unwrap();
+    let built = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_VERIFY_FROZEN", "1")
+        .current_dir(&ws)
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    let ir = fs::read_to_string(&ll).unwrap();
+    let out = Command::new(&bin).output().unwrap();
+    for path in [&src, &bin, &ll] {
+        let _ = fs::remove_file(path);
+    }
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "4\n");
+    assert!(ir.contains("lin_fault_frozen_analysis"), "the write kept its check");
 }

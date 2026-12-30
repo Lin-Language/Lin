@@ -761,6 +761,7 @@ mod tests {
             borrowed_record_lists: Default::default(),
             ret_may_alias: false,
             rc_taken: Default::default(),
+            never_frozen: Default::default(),
         }
     }
 

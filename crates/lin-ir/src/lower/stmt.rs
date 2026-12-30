@@ -250,6 +250,7 @@ fn lower_stmt_inner(stmt: &TypedStmt, builder: &mut FuncBuilder, ctx: &mut Lower
                             "lin-runtime" => super::runtime_ffi::runtime_symbol(&b.name, ret),
                             _ => b.name.clone(),
                         };
+                        ctx.foreign_symbols.insert(symbol.clone());
                         ctx.import_fn_slots.insert(b.slot, (symbol, params.clone()));
                         if path == "lin-runtime" {
                             let rec = super::runtime_ffi::record_return_target(ret);
