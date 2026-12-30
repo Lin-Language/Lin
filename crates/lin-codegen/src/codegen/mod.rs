@@ -1276,6 +1276,43 @@ impl<'ctx> Codegen<'ctx> {
         }
     }
 
+    /// Leaves out of the inliner's estimate of a function the calls on its rare paths: a call that does
+    /// not return (a fault) and a call of a stub for a cold path. Without this the fault calls of its
+    /// bounds checks are most of what a small function reading lists is charged.
+    fn discount_cold_calls(&self) {
+        use llvm_sys::core::*;
+        use inkwell::values::AsValueRef;
+        use llvm_sys::LLVMOpcode::{LLVMCall, LLVMInvoke, LLVMUnreachable};
+        let (name, value) = ("call-inline-cost", "0");
+        let attribute = self.context.create_string_attribute(name, value);
+        for function in self.module.get_functions() {
+            for block in function.get_basic_blocks() {
+                let mut next = block.get_first_instruction();
+                while let Some(instruction) = next {
+                    next = instruction.get_next_instruction();
+                    let raw = instruction.as_value_ref();
+                    // SAFETY: `raw` is an instruction of a module nothing is changing, and each
+                    // accessor is used only on the opcodes it is defined for.
+                    unsafe {
+                        let returns_into = match LLVMGetInstructionOpcode(raw) {
+                            LLVMCall => LLVMGetNextInstruction(raw),
+                            LLVMInvoke => LLVMGetFirstInstruction(LLVMGetNormalDest(raw)),
+                            _ => continue,
+                        };
+                        let never_returns = !returns_into.is_null() && LLVMGetInstructionOpcode(returns_into) == LLVMUnreachable;
+                        let stub = never_returns || {
+                            let callee = LLVMIsAFunction(LLVMGetCalledValue(raw));
+                            !callee.is_null() && LLVMGetFunctionCallConv(callee) == PRESERVE_MOST
+                        };
+                        if stub {
+                            LLVMAddCallSiteAttribute(raw, llvm_sys::LLVMAttributeFunctionIndex, attribute.as_mut_ptr());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     pub fn run_optimization_passes(&self, pgo: &crate::PgoMode) -> Result<(), String> {
         Target::initialize_all(&InitializationConfig::default());
         let triple = TargetMachine::get_default_triple();
@@ -1295,6 +1332,7 @@ impl<'ctx> Codegen<'ctx> {
 
         self.internalise_functions();
         self.inline_guards(&machine)?;
+        self.discount_cold_calls();
 
         // CK.1b: append IRCE (Inductive Range Check Elimination, experimental — not in default<O2>)
         // + an extra LICM round after the standard O2 pipeline. IRCE recognises the canonical

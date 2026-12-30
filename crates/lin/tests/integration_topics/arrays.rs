@@ -17443,3 +17443,76 @@ shared.pop()
 "#;
     assert!(run_expect_err(read_only).contains("read-only"));
 }
+
+// The inliner is not charged for the fault calls of a function's bounds checks, so a small function
+// which reads several lists is inlined into its callers, and still faults where it did. A function
+// whose own work is large is not.
+const LIST_READERS: &str = r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push } from "std/array"
+
+val reach = (open: Int32[], shut: Int32[], cost: Int32[], w: Int32, t: Int32): Int32 =>
+  var best = 1000000
+  range(open[w], open[w + 1]).for(i =>
+    if shut[i] >= t && t + cost[i] < best then
+      best = t + cost[i]
+  )
+  return best
+
+val mix = (x: Int32[], i: Int32): Int32 =>
+  var h = x[i]
+  h = h * 31 + x[i + 1] + h / 7 + h % 11
+  h = h * 37 + x[i + 2] + h / 13 + h % 17
+  h = h * 41 + x[i + 3] + h / 19 + h % 23
+  h = h * 43 + x[i + 4] + h / 29 + h % 31
+  h = h * 47 + x[i + 5] + h / 37 + h % 41
+  h = h * 53 + x[i + 6] + h / 43 + h % 47
+  h = h * 59 + x[i + 7] + h / 53 + h % 59
+  h = h * 61 + x[i + 8] + h / 61 + h % 67
+  h = h * 67 + x[i + 9] + h / 71 + h % 73
+  h = h * 71 + x[i + 10] + h / 79 + h % 83
+  h = h * 73 + x[i + 11] + h / 89 + h % 97
+  h = h * 79 + x[i + 12] + h / 101 + h % 103
+  h = h * 83 + x[i + 13] + h / 107 + h % 109
+  h = h * 89 + x[i + 14] + h / 113 + h % 127
+  return h
+
+val open: Int32[] = [0, 2, 3]
+val shut: Int32[] = [5, 50, 50]
+val cost: Int32[] = [1, 2, 3]
+val x: Int32[] = []
+range(0, 40).for(i => x.push(i))
+var total = 0
+range(0, 2).for(w => total = total + reach(open, shut, cost, w, 10) + mix(x, w))
+range(0, 2).for(w => total = total + reach(open, shut, cost, w, 3) - mix(x, w))
+print("${total}")
+print("${reach(open, shut, cost, 2, 0)}")
+"#;
+
+#[test]
+fn test_fault_calls_do_not_count_against_inlining() {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_readers_{id}.lin"));
+    let bin = ws.join(format!("target/lin_test_readers_{id}"));
+    std::fs::write(&src, LIST_READERS).unwrap();
+    let out = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_BUILD_CACHE", "0")
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(format!("{}.ll", bin.display())).unwrap();
+    let defined = |name: &str| ir.lines().any(|l| l.starts_with("define") && l.contains(&format!("@{name}(")));
+    assert!(!defined("reach"), "reach is not inlined:\n{ir}");
+    assert!(defined("mix"), "mix is inlined:\n{ir}");
+    let run = std::process::Command::new(&bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "35\n");
+    let fault = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success() && fault.contains("out of bounds") && fault.contains(":8:"), "{fault}");
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(format!("{}.ll", bin.display()));
+}
