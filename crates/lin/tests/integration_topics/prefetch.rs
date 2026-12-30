@@ -529,7 +529,9 @@ import {{ toString }} from "std/string"
 import {{ range, for, map }} from "std/iter"
 import {{ push }} from "std/array"
 
-val walk = (from: Int32[], table: Int32[], out: Int32[]): Int64 =>
+val grow = (into: Int32[], k: Int32): Null => push(into, k)
+
+val walk = (from: Int32[], table: Int32[], out: Int32[], add: (Int32) => Null): Int64 =>
   var sum = 0i64
   range(0, 4000).for(i =>
     range(0, 3).for(k =>
@@ -542,18 +544,21 @@ val walk = (from: Int32[], table: Int32[], out: Int32[]): Int64 =>
 val from = range(0, 4000).map(i => i * 37 % 100000)
 val table = range(0, 100000).map(i => i % 13)
 val out: Int32[] = []
-print(toString(walk(from, table, out)))
+print(toString(walk(from, table, out, k => push(table, k))))
 "#
         )
     };
     let kept = program("null");
     assert!(emitted_ir(&kept).contains("%hint_once_len"), "no header read on the way in");
     assert_eq!(run(&kept), vec!["84048"]);
-    let grown = program("push(out, k)");
-    let ir = emitted_ir(&grown);
-    assert!(ir.contains("%hint_p"), "no hint");
-    assert!(!ir.contains("%hint_once_len"), "a header of a loop which grows a list was read on the way in");
-    assert_eq!(run(&grown), vec!["84048"]);
+    // By the loop itself, through another name, by a function it calls and by a closure.
+    for grows in ["push(out, k)", "push(table, k)", "grow(table, k)", "add(k)"] {
+        let grown = program(grows);
+        let ir = emitted_ir(&grown);
+        assert!(ir.contains("%hint_p"), "no hint: {grows}");
+        assert!(!ir.contains("%hint_once_len"), "a header of a loop which grows a list was read on the way in: {grows}");
+        assert_eq!(run(&grown), vec!["84048"], "{grows}");
+    }
 }
 
 // The header is read on the way in even when the loop then has no turn. A module `val` not yet
