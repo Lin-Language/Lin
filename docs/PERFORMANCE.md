@@ -1326,6 +1326,7 @@ The Go columns are a later run (Go 1.27.5, median of 7, load 14 to 20) with Lin 
 The template program compares `std/template` with a JavaScript template literal. JSON Lines is left as it is: three quarters of its instructions are the typed parse.
 
 ---
+| A range check in front of a counted loop which may also leave early (`while m < end && a[row + m] > x`), so that a copy of it runs without bounds checks | The loop rule took the shape; T-REX range queries over 200 queries got 6% slower on one feed and did not move on another. With the check in 64 bits instead of 128 they were still 4 to 6% slower | Such a loop usually stops after a few turns and saves only 2 or 3 instructions on each, less than the check costs on entry, and it cannot vectorise. The second copy also raises the inline cost of the function holding the loop (410 to 515), which was not inlined before either. Removing the checks by hand in the same build gained 1 to 4%, so a proof which costs nothing on entry would still pay. |
 
 ### Open: build time (2026-12-25)
 
