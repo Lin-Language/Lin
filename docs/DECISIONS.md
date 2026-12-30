@@ -676,8 +676,9 @@ them. `frozen(...)` is the escape hatch for anything the analysis refuses.
 ## ADR-044: `frozen()`: shared read-only state
 
 **Decision.** `frozen(v)` makes a value permanently immutable and shareable: any thread may read it without copying
-or locking. Frozen values are never freed, so `frozen` is for data loaded once. The value keeps its type; mutating
-it is not a compile error, and field writes on frozen records fault at run time.
+or locking. Frozen values are never freed, so `frozen` is for data loaded once. The value keeps its type. A write to
+one is a compile error where the value is certainly frozen and a runtime fault otherwise, except for the stores
+whose test would cost unfrozen values too much (SPECIFICATION.md §24.7.2).
 
 ## ADR-045: Streams are used at most once and move between threads
 

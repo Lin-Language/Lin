@@ -225,8 +225,8 @@ an opt-in `sealed` keyword; reinterpreting a wider value in place (unsound under
 #### Record arrays
 
 `R[]` is a pointer-backed array (`elem_tag` 0xFD): elements are shared records, so `rows[i]["f"] = v`
-reaches the element. `frozen()` repacks such arrays into the contiguous inline form (0xFE), which otherwise
-exists only for detached read-only copies; every compiled read dispatches on the runtime `elem_tag`, and
+reaches the element. `frozen()` repacks such arrays into the contiguous inline form (0xFE), unless the program
+writes a field of their record type; the form otherwise exists only for detached read-only copies; every compiled read dispatches on the runtime `elem_tag`, and
 an array built from a frozen source for further writes is 0xFD again.
 
 The columnar (0xFC) layout and the compile-time decision to build 0xFE arrays were deleted: neither fired on
@@ -339,7 +339,7 @@ so a tree very deep along a non-tail field can still exhaust the stack). The top
 | **One-byte ASCII test.** The ASCII state of a string's hash word is bits 48-49, one byte, so the inline `charCode` and `length` load that byte instead of the word and two 64-bit constants | `lin-common/hash.rs`, codegen `string_is_ascii` | | interp −1.2% instructions |
 | **Immortal constants.** String literals are rodata `LinString`s (no runtime call); read-only constant scalar tables and empty array literals are immortal rodata keyed by their bytes, and so are literals of constant strings or of such lists when nothing can write to them or to a list inside them; a large literal of constants that may be written is one runtime copy of such data, not an allocation and stores per row (LLVM's register allocator is far from linear in them); any other list literal of over 2,048 written values is built a part at a time, each part in its own unoptimised, never-inlined function (`lin-ir/src/split_literals.rs`); capture-free function values are static immortal closures | codegen `literals.rs`, `data/const_data.rs` | `be8dc80d`, #769, #731, #733 | |
 | **Record field names are compile-time constants** in the descriptors | codegen | #945 | |
-| **`frozen()` repacks** pointer-backed record arrays to the inline 0xFE form and makes the graph immortal | runtime `frozen.rs` | `46cc61f7` | RAPTOR PREP ~1.7 s → ~0.96 s when the port freezes its load-once data |
+| **`frozen()` repacks** pointer-backed record arrays to the inline 0xFE form, where no field of the record type is written, and makes the graph immortal and read-only | runtime `frozen.rs` | `46cc61f7` | RAPTOR PREP ~1.7 s → ~0.96 s when the port freezes its load-once data |
 
 ### 2.2 Ownership and reference counting
 
@@ -454,6 +454,7 @@ dominate the function's exits (a loop or branch body) is never freed by its crea
 | **Record shells without header traffic.** The destination entry writes only the fields, over the header its caller wrote, and a shell that is never retained releases its heap fields (`__dropf_*`) without testing its count, descriptor or size. The caller still writes the header: it is what a fault-cleanup block reads, and dropping that too is worth only 1% more on interp | `lin-ir/src/dps.rs` (`exclusive_shells`), `codegen/rc.rs` | batch 29 | interp −5.5% Ir |
 | **Copy records** (§ Copy records) | `lin-ir/src/copy.rs` | #906 | |
 | **`frozen()` is immortal**: retain/release become reads; deep RC walks skip frozen graphs, and a thread is handed a frozen string, list, map or record as it is, so no count it writes sits beside another thread's | runtime | `fd549282` | |
+| **A write to a frozen value is looked for only where it costs nothing to speak of.** A write the compiler can see is to a frozen value is a compile error (`program_check/frozen_writes.rs`). The rest test a mark where the write tested it already (push, record-list and tagged-list stores, runtime writers) or where the test is hoisted out of the loop (flat number lists), and in the `String`-keyed map writers, only in a program which freezes a value of such a type. A program without `frozen` compiles to the same code as before | `lin-ir` `CopiedRecords`, runtime `refuse_write`, `view.rs` | | `String`-keyed store −11% instructions, frozen or not: its fast path lost its stack frame |
 | **Inline RC.** Retain/release are inlined with a non-atomic hot path; inline retain of keep-packed sum elements; a closure with a plain count above one is released inline; one runtime release call per pair release site | codegen `rc.rs` | `60cdef6a`, #832, `8a632d10`, `73196ccf` | |
 | **Leaf release fast paths** for arrays and maps, with the drop out of line; split fast paths for tagged release and clone | runtime | #362, #421 | |
 | **A counted value is stored inline.** A map committed to a value kind fills an empty slot with a string, list, map or record taking one reference, as it does a scalar, and overwrites one by storing the new pointer and then releasing the old (nothing when they are the same); a growth and an immortal map take the full path | `lin-runtime/src/map.rs`, `map_store` | | 1000-entry fill of record and list values: 13% fewer instructions, 10.9ms to 9.3ms |
@@ -1197,6 +1198,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Reusing a fresh temporary for `reverse`/`sort` | Ceiling about 12 ns per stage on a short list | Each stage is already one exact-size copy. |
 | Sorting or mapping a dying list in its own buffer (`xs = xs.sort(f)`, `xs = xs.map(f)`) | Sort: the copy is under 2% of the instructions of a 2,000-item sort. Same-type number `map`: 12.4M to 11.1M instructions by hand (10%), with a callback that could then see the list half-written | The work is in the comparisons and the callback. |
 | Preallocating record/`filter` results and storing without `push` | Ceiling about 8% of instructions with trivial callbacks | `lin_array_push` is cheap next to the record allocation and count traffic. |
+| Testing for the frozen mark on every write | Each costs a program that freezes a value of the written type, on a loop of nothing but writes: `Boolean[]` store +3 instructions (+16%, +9% wall), `Int`-keyed map store +3 (+3%, +5-8% wall), number field store of a record +2 (+5%, +4% wall). Left out. A heap field store of a record costs the same 2 (+4%) and is kept, since a store into a record other threads share would free memory they read | The test is a load, a test and a branch that no other check of these writes can absorb. |
 | `frozen()` on module data a single-threaded program loads once | 861 to 1,265 ms hand-applied to the list benchmarks | It brings in the atomic-count runtime; within that runtime it recovers only 13%. |
 | Tail recursion modulo context, for speed | A hand-written loop is 5% faster than building 1,000-node lists recursively | The allocation is the cost. It would remove the stack overflow at very deep recursion, which is not a speed question. |
 | Fusing `min`/`max` into the chain | 2 to 3x slower than building the list first (9 to 30 ms) | The first-element rule, or an extreme start value and a seen flag, stops the loop vectorising. |

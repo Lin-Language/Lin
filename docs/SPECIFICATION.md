@@ -3345,7 +3345,14 @@ val results = parallel(
 
 **`frozen(v)` returns the plain type `T`, so readers are oblivious to freezing** — the frozen value is passed wherever a `T` is expected and indexing into it (`timetable["WAT"]["routes"][3]`) is plain pointer-chasing into the shared graph, no lock, no copy.
 
-**Read-only-ness is by lifetime, not yet by the type system.** The design's compile-time *read-only coercion* — accepting a `Frozen<T>` in a `T` slot only if the callee provably does not mutate it, via an interprocedural mutation-inference pass — is **deferred** (it needs a dedicated `Type::Frozen` variant; ADR-044). Today `frozen(v): T` keeps the plain type, so reads "just work", but *mutating* a frozen value is **not** a compile error, and a write through a statically typed place (`arr.push(x)`, `arr[i] = x`, `m[k] = v`, `r["f"] = v`) is performed in place; only two writes on a frozen record fault: a field write through a runtime key, and a field write made where `match` or `is` has narrowed a sum type or a recursive union of records to a variant. Treat frozen data as read-only by convention: writing it while other threads read it is a data race.
+**A frozen value is read-only, and every thread uses the same one.** A thread that captures, is sent or returns a frozen list, map, record or sum value is given that value, not a copy, wherever it sits: on its own or inside a value that is not frozen. Its type is still `T` (there is no `Frozen<T>` type; ADR-044). Writing to it, or to anything it holds, fails:
+
+- **A compile error** where the written value is certainly frozen: the result of `frozen(...)`, a name bound to it, an element or field of it, the result of a function whose every result is frozen, the argument of `frozen(x)` after that call in the same block, and a call of a function that writes that parameter each time it is run. A write under `if`, in a `match` arm or in a callback does not make a function one that writes its parameter, and a value that is only perhaps frozen (a `var`, one branch of an `if`) is not reported.
+- **A runtime fault** otherwise, catchable at an `async` boundary, except for the three writes below.
+
+Three writes to a value the compiler cannot see to be frozen are **performed**, because testing for the mark would slow the same write on every value that is not frozen: a store into a number or `Boolean` field of a statically typed record, a store into a `Boolean[]`, and a store into an `Int`-keyed map. Treat such data as read-only by convention: another thread reading it sees the write, and writing it then is a data race.
+
+A **copy** of a frozen value is an ordinary value and can be written: `[...list]`, `{ ...value }`, `slice`, `deepClone`, and a record converted to a narrower record type (§5.9.1).
 
 **Lifetime — immortal ⇒ never freed.** `frozen` is for load-once, program-lifetime reference data: one O(size) seal at startup, then free for the program's life. A `frozen()` value created-and-discarded in a loop **leaks**. `frozen(v)` requires `v` transferable/acyclic, same as `shared`. A frozen graph is acyclic and immutable, so unlike `Shared<T>` it adds no deadlock and no new cycle hazard.
 
