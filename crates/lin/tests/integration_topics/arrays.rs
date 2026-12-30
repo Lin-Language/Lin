@@ -17221,3 +17221,106 @@ print(made)
     assert_eq!(run_no_opt(src), expected);
     assert_eq!(run_rc_exact(src), expected);
 }
+
+#[test]
+fn test_list_header_is_read_again_after_a_call_which_grows_it() {
+    let output = run(r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+import { push } from "std/array"
+
+val grow = (xs: Int32[], depth: Int32): Int32 =>
+  if depth <= 0 then push(xs, 1000)
+  return if depth <= 1 then 1 else grow(xs, depth - 1) + grow(xs, depth - 2)
+
+val outer = (xs: Int32[], depth: Int32): Int32 => return grow(xs, depth) + 1
+
+val through = (a: Int32[], b: Int32[]): Int32 =>
+  var total = 0
+  range(0, 40).for(i =>
+    total = total + a[i] % 7
+    total = total + outer(b, 3) % 3
+    total = total + a[i + 1] % 5
+  )
+  return total
+
+val xs = [1, 2]
+var held = { "list": [1, 2] }
+val replace = (depth: Int32): Int32 =>
+  if depth <= 0 then held["list"] = [depth, depth + 1, held["list"][0] + 1]
+  return if depth <= 1 then 1 else replace(depth - 1) + replace(depth - 2)
+
+var seen = [5]
+val byCapture = (depth: Int32): Int32 =>
+  if depth <= 0 then push(seen, depth)
+  return if depth <= 1 then 1 else byCapture(depth - 1) + byCapture(depth - 2)
+
+print(toString(through(xs, xs)))
+
+var sum = 0
+range(0, 30).for(j =>
+  sum = sum + held["list"][0]
+  sum = sum + replace(2)
+  sum = sum + held["list"][2]
+)
+print(toString(sum))
+
+var lengths = 0
+range(0, 30).for(k =>
+  lengths = lengths + seen[k]
+  lengths = lengths + byCapture(2)
+  lengths = lengths + seen[k + 1]
+)
+print(toString(lengths))
+"#);
+    assert_eq!(output, ["273", "92", "65"]);
+}
+
+#[test]
+fn test_a_call_which_only_writes_elements_is_marked_as_keeping_list_headers() {
+    let ll = arrays_emitted_ir(r#"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { toString } from "std/string"
+import { push } from "std/array"
+
+val note = (out: Int32[], depth: Int32): Int32 =>
+  out[0] = out[0] + 1
+  return if depth <= 1 then depth else note(out, depth - 1) + note(out, depth - 2)
+
+val total = (xs: Int32[], out: Int32[]): Int32 =>
+  var sum = 0
+  range(0, 3).for(i =>
+    sum = sum + xs[i] + note(out, xs[i])
+  )
+  return sum
+
+val out = [0]
+val xs: Int32[] = []
+range(0, 3).for(i => push(xs, out[0] + i + 3))
+print(toString(total(xs, out) + out[0]))
+"#);
+    let marked = ll.lines().any(|line| line.contains(" @note(") && line.contains("call ") && line.contains("!noalias"));
+    assert!(marked, "{ll}");
+}
+
+fn arrays_emitted_ir(source: &str) -> String {
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src_path = ws.join(format!("target/lin_test_headers_{id}.lin"));
+    let bin_path = scratch(&format!("headers_{id}"));
+    fs::write(&src_path, source).unwrap();
+    let out = lin_cmd()
+        .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .current_dir(&ws)
+        .output()
+        .expect("failed to invoke lin");
+    let _ = fs::remove_file(&src_path);
+    assert!(out.status.success(), "compilation failed:\n{}", String::from_utf8_lossy(&out.stderr));
+    let ll = fs::read_to_string(bin_path.with_extension("ll")).expect("LLVM IR not emitted");
+    let _ = fs::remove_file(&bin_path);
+    let _ = fs::remove_file(bin_path.with_extension("ll"));
+    ll
+}

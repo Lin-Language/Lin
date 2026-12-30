@@ -787,6 +787,7 @@ impl<'ctx> Codegen<'ctx> {
             };
             let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "flat_data");
             self.tbaa_tag_hdr(data_raw); // TBAA: header field — doesn't alias element stores → LICM-hoistable
+            self.mark_header_load(data_raw);
             let data_ptr = data_raw.into_pointer_value();
             let uidx = self.unsigned_index(idx);
             let elem_ptr = unsafe {
@@ -807,6 +808,7 @@ impl<'ctx> Codegen<'ctx> {
         };
         let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "flat_data");
         self.tbaa_tag_hdr(data_raw);
+        self.mark_header_load(data_raw);
         let data_ptr = data_raw.into_pointer_value();
 
         // len = *(u64*)(arr + 8)
@@ -816,6 +818,7 @@ impl<'ctx> Codegen<'ctx> {
         };
         let len_raw = self.builder.load(i64_ty, len_ptr, "flat_len");
         self.tbaa_tag_hdr(len_raw);
+        self.mark_header_load(len_raw);
         let len = len_raw.into_int_value();
 
         // Positive-only (spec §7.1): one unsigned compare catches both `idx >= len` and a negative `idx`
@@ -867,6 +870,7 @@ impl<'ctx> Codegen<'ctx> {
                 self.builder.load(i64_ty, field, "early_len")
             };
             self.tbaa_tag_hdr(value);
+            self.mark_header_load(value);
             let assume = inkwell::intrinsics::Intrinsic::find("llvm.assume")
                 .and_then(|i| i.get_declaration(&self.module, &[]))
                 .expect("llvm.assume");
@@ -1301,6 +1305,7 @@ impl<'ctx> Codegen<'ctx> {
             };
             let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "fset_data");
             self.tbaa_tag_hdr(data_raw); // TBAA: header field — doesn't alias element stores → LICM-hoistable
+            self.mark_header_load(data_raw);
             let data_ptr = data_raw.into_pointer_value();
             let uidx = self.unsigned_index(idx);
             let elem_ptr = unsafe {
@@ -1317,12 +1322,14 @@ impl<'ctx> Codegen<'ctx> {
         };
         let data_raw = self.builder.load(ptr_ty, data_ptr_ptr, "fset_data");
         self.tbaa_tag_hdr(data_raw);
+        self.mark_header_load(data_raw);
         let data_ptr = data_raw.into_pointer_value();
         let len_ptr = unsafe {
             self.builder.gep(self.context.i8_type(), arr_ptr, &[i64_ty.const_int(8, false)], "fset_len_p")
         };
         let len_raw = self.builder.load(i64_ty, len_ptr, "fset_len");
         self.tbaa_tag_hdr(len_raw);
+        self.mark_header_load(len_raw);
         let len = len_raw.into_int_value();
 
         let actual = self.unsigned_index(idx);
@@ -1454,6 +1461,7 @@ impl<'ctx> Codegen<'ctx> {
         let flag_p = unsafe { self.builder.gep(i8_ty, arr, &[at], "lro_p") };
         let flag = self.builder.load(i8_ty, flag_p, "lro");
         self.tbaa_tag_hdr(flag);
+        self.mark_header_load(flag);
         // A tuple's list takes element writes.
         let writes = i8_ty.const_int(u64::from(!4u8), false);
         let flag = self.builder.and(flag.into_int_value(), writes, "lro_w");

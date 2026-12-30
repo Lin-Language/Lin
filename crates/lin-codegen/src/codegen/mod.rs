@@ -41,6 +41,7 @@ mod call;
 mod data;
 use data::{SliceCheck, UpsertKey, UpsertSlot};
 mod intrinsics;
+mod kept_headers;
 mod spread_reuse;
 mod string_append;
 mod shape;
@@ -379,6 +380,10 @@ pub struct Codegen<'ctx> {
     /// that mode, where every record field write checks the written object's layout against it.
     pub verify_immut: Option<std::sync::Arc<std::collections::HashSet<String>>>,
     copied_records: lin_ir::ir::CopiedRecords,
+    /// The functions of the module being compiled which write no list header.
+    keeping_headers: std::collections::HashSet<lir::FuncId>,
+    /// The symbols of those of every module compiled so far.
+    keeping_symbols: std::collections::HashSet<String>,
     /// The parameters of emitted functions that only read a converted copy, by symbol and position.
     reading_params: std::collections::HashSet<(String, usize)>,
     /// Set while a record is converted for a parameter that only reads it, which needs no mark.
@@ -547,6 +552,8 @@ impl<'ctx> Codegen<'ctx> {
             rc_untaken: Vec::new(),
             verify_immut: None,
             copied_records: Default::default(),
+            keeping_headers: Default::default(),
+            keeping_symbols: Default::default(),
             reading_params: Default::default(),
             converting_for_reader: false,
             conversion_helpers: Default::default(),
@@ -570,6 +577,20 @@ impl<'ctx> Codegen<'ctx> {
             "flat scalar {elem_ty:?} has no TBAA element class"
         );
         class.map(|c| self.tbaa.elem[c as usize])
+    }
+
+    /// The scope list naming list headers, for `!alias.scope` and `!noalias`.
+    fn header_scope(&self) -> MetadataValue<'ctx> {
+        let domain = self.context.metadata_node(&[self.context.metadata_string("lin.lists").into()]);
+        let scope = self.context.metadata_node(&[self.context.metadata_string("lin.list.header").into(), domain.into()]);
+        self.context.metadata_node(&[scope.into()])
+    }
+
+    /// Mark the load of a list's length or data pointer as one of a header.
+    pub(crate) fn mark_header_load(&self, load: BasicValueEnum<'ctx>) {
+        if let Some(iv) = load.as_instruction_value() {
+            let _ = iv.set_metadata(self.header_scope(), self.context.get_kind_id("alias.scope"));
+        }
     }
 
     /// Attach the TBAA element access tag to a load or store instruction value.
@@ -1260,6 +1281,7 @@ impl<'ctx> Codegen<'ctx> {
             }
         }
         result?;
+        kept_headers::hoist_past_calls(&self.module, &machine, self.header_scope())?;
         reloaded_bounds::rewrite(self.module.get_context(), &self.module);
         Ok(())
     }
@@ -1713,6 +1735,7 @@ impl<'ctx> Codegen<'ctx> {
             },
             "an immutable global slot is stored by more than one GlobalValSet"
         );
+        self.keeping_headers = lin_ir::list_headers::keeping_functions(module, &mut self.keeping_symbols);
         for f in &module.functions {
             // Two records may share a name; the first registered is the one kept.
             let mut temps: Vec<_> = f.temp_types.iter().collect();
@@ -1878,6 +1901,10 @@ impl<'ctx> Codegen<'ctx> {
                 self.add_fn_attrs(llvm_fn, &["norecurse"]);
             }
             ir_fn_to_llvm.insert(func.id, llvm_fn);
+            if self.keeping_headers.contains(&func.id) {
+                let keeps = self.context.create_string_attribute(kept_headers::KEEPS_HEADERS, "");
+                llvm_fn.add_attribute(inkwell::attributes::AttributeLoc::Function, keeps);
+            }
             ir_fn_symbol.insert(func.id, name.clone());
 
             // DWARF (--debug): declare a DISubprogram for this function and attach it. Only for the

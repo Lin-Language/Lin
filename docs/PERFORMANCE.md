@@ -206,6 +206,16 @@ about 10, medians of 7): 4096 x 48828 frames 601 -> 32 ms, 1M x 200 frames 599 -
 A two-array `Float32[]` update loop (300k passes over 4096 elements) went 608 -> 28 ms, and the same loop over
 `Float64[]` 504 -> 96 ms.
 
+**Headers kept across calls.** A call in a loop otherwise makes LLVM read every list's `len` and `data` again,
+since it sees only that the callee may write memory. `lin_ir::list_headers` finds the functions which write no
+header: they and what they call only read, write record fields, `var` cells and elements of number and `Boolean`
+lists, and retain and release. Anything else, an indirect call or a runtime call counts as writing. Calls of those
+functions are marked `!noalias` against the header loads. The marks are applied after the main pipeline, followed
+by `licm,gvn` on the functions concerned, because inlining into a caller which unwinds rebuilds a call as an
+`invoke` and drops its metadata. T-REX range queries (`small` feed, instructions): 7 to 11% fewer; on `de`, 2% less
+time. No check is removed. What a loop still reads again are headers LLVM may not load early, not knowing the
+pointer is dereferenceable.
+
 #### Packed records
 
 A record is a packed struct `[u32 rc | u32 size | heap_desc | named_desc | fields…]`: scalars inline at
