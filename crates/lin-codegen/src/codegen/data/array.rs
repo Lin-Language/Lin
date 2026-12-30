@@ -545,7 +545,7 @@ impl<'ctx> Codegen<'ctx> {
         self.builder.conditional_branch(slow, slow_b, fast_b);
 
         self.builder.position_at_end(slow_b);
-        self.call_cold(push_fn, &[arr_ptr.into(), node.into()]);
+        self.builder.call(push_fn, &[arr_ptr.into(), node.into()], "");
         self.builder.unconditional_branch(cont_b);
 
         self.builder.position_at_end(fast_b);

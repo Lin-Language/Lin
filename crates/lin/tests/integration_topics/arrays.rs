@@ -17754,3 +17754,44 @@ print(if out > 0 then "read" else "none")
     squat(&format!("  val {symbol} = (n: Int32): Int32 => n + 1\n  val held = [{symbol}]\n  return held[x](x) - 1\n"), true);
     fs::remove_dir_all(&dir).unwrap();
 }
+
+// A list of sum nodes is built a few at a time and grows often, so its push is no rare path.
+#[test]
+fn test_sum_node_push_is_not_outlined() {
+    let source = r#"
+import { print } from "std/io"
+import { push, length } from "std/array"
+
+type Num = { "kind": "num", "value": Int32 }
+type Op = { "kind": "op", "op": Int32 }
+type Token = Num | Op
+
+val add = (tokens: Token[], n: Int32): Int32 =>
+  push(tokens, { "kind": "num", "value": n })
+  push(tokens, { "kind": "op", "op": n + 1 })
+  return length(tokens)
+
+val tokens: Token[] = []
+print("${add(tokens, 1)} ${add(tokens, 2)} ${add(tokens, 3)}")
+"#;
+    assert_eq!(run(source), vec!["2 4 6"]);
+    let ws = workspace_root();
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let src = ws.join(format!("target/lin_test_sumpush_{}.lin", id));
+    let bin = ws.join(format!("target/lin_test_sumpush_{}", id));
+    std::fs::write(&src, source).unwrap();
+    let out = lin_cmd()
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .env("LIN_BUILD_CACHE", "0")
+        .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let ir = std::fs::read_to_string(format!("{}.ll", bin.display())).unwrap();
+    assert!(ir.contains("call void @lin_array_push_sumnode_owned("), "{ir}");
+    assert!(!ir.contains("__lin_array_push_sumnode_owned.cold"), "{ir}");
+    let _ = std::fs::remove_file(&src);
+    let _ = std::fs::remove_file(&bin);
+    let _ = std::fs::remove_file(format!("{}.ll", bin.display()));
+}
