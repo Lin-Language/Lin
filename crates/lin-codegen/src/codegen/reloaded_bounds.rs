@@ -2,18 +2,23 @@
 //! 2^63 that is the same test as `sext(i) <u len`: a negative index is at least 2^31 zero-extended and at
 //! least 2^63 sign-extended. The first form shares one clamp between its compares and is free where that
 //! clamp is computed once, outside every loop around them; where a loop computes it again on every turn,
-//! this pass over the optimised module puts the second in its place. An index that passes is non-negative,
-//! so the zero-extension the element address takes has the same value.
+//! or for a compare no loop goes round whose clamp only a few share, this pass over the optimised module
+//! puts the second in its place. An index that passes is non-negative, so the zero-extension the element
+//! address takes has the same value.
 
 use inkwell::basic_block::BasicBlock;
 use inkwell::builder::Builder;
 use inkwell::context::ContextRef;
 use inkwell::module::Module;
-use inkwell::values::{AsValueRef, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue};
+use inkwell::values::{AnyValueEnum, AsValueRef, BasicValueEnum, InstructionOpcode, InstructionValue, IntValue};
 use inkwell::IntPredicate;
 use std::collections::HashSet;
 
 const CLAMP: u64 = 1 << 31;
+
+/// A clamp is a constant, a compare and a conditional move, and the sign-extended form is one extension
+/// for each compare.
+const MOST_WORTH_REWRITING: usize = 3;
 
 pub(crate) fn rewrite(context: ContextRef<'_>, module: &Module<'_>) {
     let builder = context.create_builder();
@@ -26,10 +31,14 @@ pub(crate) fn rewrite(context: ContextRef<'_>, module: &Module<'_>) {
                 }
             }
         }
-        for (block, compare, test) in found {
-            if test.non_negative || computed_every_turn(block, test.bound_block) {
-                replace(&builder, compare, &test);
-            }
+        // Decided before any is rewritten, which would leave a clamp with fewer compares.
+        found.retain(|(block, _, test)| {
+            test.non_negative
+                || computed_every_turn(*block, test.bound_block)
+                || (!returns_to(*block, None) && few_compares_share(test.bound))
+        });
+        for (_, compare, test) in found {
+            replace(&builder, compare, &test);
         }
     }
 }
@@ -39,6 +48,7 @@ struct ClampedTest<'ctx> {
     index: IntValue<'ctx>,
     extension: InstructionValue<'ctx>,
     len: IntValue<'ctx>,
+    bound: InstructionValue<'ctx>,
     bound_block: BasicBlock<'ctx>,
     /// The optimiser proved the index non-negative, so it compares with the length as it is.
     non_negative: bool,
@@ -76,7 +86,7 @@ fn clamped_test<'ctx>(compare: InstructionValue<'ctx>) -> Option<ClampedTest<'ct
             InstructionOpcode::And if int_operand(extension, 1).is_some_and(|mask| is_const(mask, u32::MAX as u64)) => false,
             _ => return None,
         };
-        Some(ClampedTest { index, extension, len, bound_block: bound.get_parent()?, non_negative, index_first, predicate })
+        Some(ClampedTest { index, extension, len, bound, bound_block: bound.get_parent()?, non_negative, index_first, predicate })
     })
 }
 
@@ -99,6 +109,25 @@ fn clamped_length<'ctx>(bound: InstructionValue<'ctx>) -> Option<IntValue<'ctx>>
         }
         _ => None,
     }
+}
+
+/// Whether at most `MOST_WORTH_REWRITING` compares take `bound`. Rewriting them costs no more than the clamp,
+/// which then goes, or moves down to whatever else uses it.
+fn few_compares_share(bound: InstructionValue<'_>) -> bool {
+    let mut compares = 0;
+    let mut next = bound.get_first_use();
+    while let Some(used) = next {
+        let user = match used.get_user() {
+            AnyValueEnum::IntValue(value) => value.as_instruction(),
+            AnyValueEnum::InstructionValue(value) => Some(value),
+            _ => None,
+        };
+        compares += usize::from(user.is_some_and(|user| {
+            user.get_opcode() == InstructionOpcode::ICmp && clamped_test(user).is_some()
+        }));
+        next = used.get_next_use();
+    }
+    compares <= MOST_WORTH_REWRITING
 }
 
 /// Whether loops go round `compare`, and every one of them passes `bound`.
