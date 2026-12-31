@@ -611,6 +611,36 @@ print(toString(walk(from, table, out)))
     assert_eq!(run(&source), expected);
 }
 
+// A function which keeps headers calls itself: the call is not marked, so what is read again after it
+// is not held across it.
+#[test]
+fn test_a_call_of_a_function_by_itself_is_not_marked_as_keeping_headers() {
+    let source = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, find, some } from "std/iter"
+
+val place = (grid: Int32[], from: Int32): Boolean =>
+  val cell = range(from, 16).find(i => grid[i] == 0)
+  if cell == null then return true
+  return range(1, 5).some(digit =>
+    if (digit + cell) % 3 == 0 then return false
+    grid[cell] = digit
+    if grid.place(cell + 1) then return true
+    grid[cell] = 0
+    return false
+  )
+
+val grid: Int32[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+print(toString(place(grid, 0)))
+print(toString(grid[15]))
+"#;
+    let ir = emitted_ir(source);
+    let marked: Vec<&str> = ir.lines().filter(|l| l.contains("@place(") && l.contains("call") && l.contains("!noalias")).collect();
+    assert!(marked.is_empty(), "{marked:?}");
+    assert_eq!(run(source), vec!["true", "1"]);
+}
+
 // The runtime calls which grow a list in one go are not among the instructions which keep headers.
 #[test]
 fn test_a_hint_reads_headers_every_turn_in_a_loop_which_appends_in_one_go() {
