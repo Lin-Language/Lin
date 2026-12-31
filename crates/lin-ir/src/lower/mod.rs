@@ -47,6 +47,7 @@ mod sort_keys;
 mod block_search;
 mod joined_ranges;
 mod windows;
+mod written;
 mod arg_by;
 mod bulk_append;
 mod slice_view;

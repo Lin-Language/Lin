@@ -458,15 +458,25 @@ fn literal_list_elements(body: &TypedExpr) -> Option<&[TypedExpr]> {
 }
 
 /// The body of a `flatMap` callback under any change of list representation.
-fn peel_list_coerce(body: &TypedExpr) -> &TypedExpr {
+pub(super) fn peel_list_coerce(body: &TypedExpr) -> &TypedExpr {
     match body {
         TypedExpr::Coerce { expr, from: Type::Array(_), to: Type::Array(_), .. } => peel_list_coerce(expr),
         _ => body,
     }
 }
 
-/// How many elements a `flatMap` callback body writes out, when it is a list literal or an `if`
-/// between such bodies, so that they can be fed to the next step without building a list.
+pub(super) fn has_return(e: &TypedExpr) -> bool {
+    fn returns(e: &mut TypedExpr) -> bool {
+        let mut found = matches!(e, TypedExpr::Return { .. });
+        lin_check::typed_ir::for_each_child_mut(e, &mut |c| found = found || returns(c));
+        found
+    }
+    returns(&mut e.clone())
+}
+
+/// How many elements a `flatMap` callback body writes out, when it is a list literal, or an `if`
+/// between such bodies, or a block ending in one, so that they can be fed to the next step without
+/// building a list.
 fn spliced_len(body: &TypedExpr) -> Option<usize> {
     fn binds(e: &mut TypedExpr) -> bool {
         let mut found = matches!(e, TypedExpr::Block { .. } | TypedExpr::Function { .. });
@@ -475,6 +485,8 @@ fn spliced_len(body: &TypedExpr) -> Option<usize> {
     }
     match peel_list_coerce(body) {
         TypedExpr::If { then_br, else_br, .. } => Some(spliced_len(then_br)? + spliced_len(else_br)?),
+        // A `return` left in a block is an early one: the last statement's is already its value.
+        block @ TypedExpr::Block { expr, .. } if !has_return(block) => spliced_len(expr),
         list => {
             let elements = literal_list_elements(list)?;
             elements.iter().all(|e| !binds(&mut e.clone())).then_some(elements.len())
@@ -514,6 +526,13 @@ fn fm_splice(
     ctx: &mut LowerCtx,
 ) {
     let body = peel_list_coerce(body);
+    if let TypedExpr::Block { stmts, expr, .. } = body {
+        super::expr::lower_block_around(stmts, expr, builder, ctx, |builder, ctx| {
+            fm_splice(expr, inner_ty, rest, counters, inner_pos, terminal, builder, ctx);
+            None
+        });
+        return;
+    }
     if let TypedExpr::If { cond, then_br, else_br, .. } = body {
         let raw = lower_expr(cond, builder, ctx);
         let raw_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| cond.ty());
@@ -1816,6 +1835,7 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
     let base = base.rsplit('_').next().unwrap_or(base);
     match base {
         "flatMap" => Some("flatMap"),
+        "flatten" => Some("flatten"),
         "some" => Some("some"),
         "every" => Some("every"),
         "find" => Some("find"),
@@ -1878,6 +1898,7 @@ pub(crate) fn combinator_callee_name(expr: &TypedExpr, builder: &FuncBuilder, ct
         "while" if args.len() >= 2 => "while",
         "range" => "range",
         "flatMap" => "flatMap",
+        "flatten" => "flatten",
         _ => return None,
     })
 }
@@ -2334,6 +2355,14 @@ pub(crate) fn fm_process(
             fm_splice(body, inner_elem_ty, &stages[1..], counters, pos + 1, terminal, builder, ctx);
         }
         FuseStage::FlatMap { params, body, inner_elem_ty, append_to } => {
+            // A list which is only appended is not built: the callback's steps write to the result.
+            if let Some((out, into)) = append_to {
+                bind_inline_params(params, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder);
+                if super::written::writable(body, into, builder, ctx) {
+                    super::written::write(body, *out, into, builder, ctx);
+                    return;
+                }
+            }
             if let Some(view) = crate::lower::joined_ranges::list_view(body, builder, ctx) {
                 bind_inline_params(params, &[(elem, elem_ty), (idx, Type::Int32)], builder);
                 let inner_pos = pos + 1;
@@ -4156,6 +4185,62 @@ pub(crate) fn lower_flatmap_terminal(
             // those), a full release for a fresh +1 union/sealed box (the result took its own ref).
         });
     Some(out)
+}
+
+/// Whether `call` calls the export `name` of `std/iter`, and no other function of that name.
+pub(super) fn calls_std_iter(call: &TypedExpr, name: &str, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    let TypedExpr::Call { func, partial: false, .. } = call else { return false };
+    let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return false };
+    combinator_callee_name(call, builder, ctx) == Some(name)
+        && ctx.import_fn_slots.get(slot).is_none_or(|(sym, _)| sym.starts_with("std_iter_"))
+}
+
+/// Whether the value of `body` is a list made there, which nothing else holds once it is returned.
+fn makes_a_new_list(body: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    match peel_list_coerce(body) {
+        TypedExpr::MakeArray { .. } => true,
+        TypedExpr::If { then_br, else_br, .. } => makes_a_new_list(then_br, builder, ctx) && makes_a_new_list(else_br, builder, ctx),
+        block @ TypedExpr::Block { expr, .. } => !has_return(block) && makes_a_new_list(expr, builder, ctx),
+        call => ["map", "filter", "flatMap"].iter().any(|name| calls_std_iter(call, name, builder, ctx)),
+    }
+}
+
+/// `xs.map(f).flatten()` as `xs.flatMap(f)`, which builds no list of lists. `flatten` reads the
+/// inner lists after the last call of `f`, so `f` must return lists no later call can change.
+pub(crate) fn lower_mapped_flatten(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let [mapped] = args else { return None };
+    let TypedExpr::Call { args: map_args, .. } = mapped else { return None };
+    let [source, f] = map_args.as_slice() else { return None };
+    let Type::Array(elem) = result_type else { return None };
+    let flatten = TypedExpr::Call {
+        func: Box::new(func.clone()),
+        args: args.to_vec(),
+        result_type: result_type.clone(),
+        is_tail: false,
+        partial: false,
+        span: func.span(),
+    };
+    // A test which mocks `flatten` calls the mock.
+    if is_union_ty(elem)
+        || ctx.replaced_syms.iter().any(|sym| sym.starts_with("std_iter_flatten"))
+        || !calls_std_iter(&flatten, "flatten", builder, ctx)
+        || !calls_std_iter(mapped, "map", builder, ctx)
+        || !matches!(mapped.ty(), Type::Array(inner) if *inner == *result_type)
+        || callback_signature(f).1 != *result_type
+    {
+        return None;
+    }
+    let (_, body) = inlinable_local_fn(f, builder, ctx)?;
+    if !makes_a_new_list(&body.clone(), builder, ctx) {
+        return None;
+    }
+    lower_flatmap_terminal(&[source.clone(), f.clone()], result_type, builder, ctx)
 }
 
 /// `map(iterable, f)` → new array of `f(elem)` for each element.

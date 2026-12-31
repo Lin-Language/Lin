@@ -943,6 +943,72 @@ fn lower_index_get_or_create(
     Some((result_dst, read_ty))
 }
 
+/// Lower the block `stmts; expr`, taking its value from `tail`: the statements' bindings end with it.
+pub(crate) fn lower_block_around(
+    stmts: &[TypedStmt],
+    expr: &TypedExpr,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+    tail: impl FnOnce(&mut FuncBuilder, &mut LowerCtx) -> Option<Temp>,
+) -> Temp {
+    let outer_slots = builder.slots.clone();
+    let cells_before = builder.created_cells.len();
+    let block_start = builder.current_block;
+    let view_slots = lower_block_stmts(stmts, Some(expr), builder, ctx);
+    let result = (!builder.is_current_block_terminated()).then(|| tail(builder, ctx)).flatten();
+    let result = result.unwrap_or_else(|| builder.alloc_temp(Type::Null));
+    let ends_in_tail_call = builder.diverged_blocks.contains(&builder.current_block);
+    // A `var` cell made inside this block is dead at the block's end, but the function-exit
+    // `FreeCell` cannot reach it unless the block runs on the entry path. Free it here when it
+    // was created in the block's start block (a branch of an `if`/`match`), or in a later block
+    // that dominates the block's end and runs once (the merge block of an earlier
+    // `val x = if ..`; #356 is the start-block case). Cells are refcounted: this only drops
+    // the CREATOR's reference. A closure that outlives the block took its own
+    // (`lower_function_expr` records `CaptureRelease::Cell` unless the closure is a
+    // synchronous combinator callback), so `if b then (var n = 0; () => n) else ...` is
+    // sound. Entry-block cells stay with the function-exit pass. A block that ends in a self
+    // tail call is dead after the jump; its cells are freed ahead of that jump instead
+    // (`free_cells_before_tail_call`).
+    if block_start != BlockId(0) && !ends_in_tail_call && !builder.is_current_block_terminated() {
+        let to_free: Vec<(Temp, Type)> = builder.created_cells[cells_before..]
+            .iter()
+            .filter(|(c, _, blk)| {
+                *c != result
+                    && (*blk == block_start
+                        || super::func::block_dominates_exit_acyclic(&builder.blocks, *blk, builder.current_block))
+            })
+            .map(|(c, ty, _)| (*c, ty.clone()))
+            .collect();
+        for (cell, ty) in to_free {
+            builder.created_cells.retain(|(c, _, _)| *c != cell);
+            builder.emit(Instruction::FreeCell { cell, ty, stack: false });
+        }
+    }
+    // Remove packed-elem-view entries NOW (after block_expr is lowered) so sibling/outer
+    // blocks don't mis-resolve them. They must stay live through block_expr lowering so
+    // that field reads on those slots can go through try_lower_packed_elem_field.
+    for s in &view_slots {
+        ctx.packed_elem_slots.remove(s);
+    }
+    // Restore outer scope (block-local bindings don't leak), but PRESERVE outer slots
+    // the block mutated: a `var` REASSIGNED inside the block (a `LocalSet`, e.g. `if c
+    // then sts = e`) must keep its new value after the block — restoring the pre-block
+    // temp would drop the write. A slot the block locally DEFINES (var/val/destructure)
+    // gets a fresh distinct slot number not present in `outer_slots`, so the only outer
+    // slots reached here are genuine outer bindings; we restore those untouched and keep
+    // any that were reassigned. (`stmt_reassigns_slot` walks nested control flow so a
+    // reassignment buried in an inner `if`/`match` is detected.)
+    for (k, v) in &outer_slots {
+        if !stmts.iter().any(|s| stmt_defines_slot(s, *k))
+            && !stmts.iter().any(|s| stmt_reassigns_slot(s, *k))
+            && !expr_reassigns_slot(expr, *k)
+        {
+            builder.slots.insert(*k, *v);
+        }
+    }
+    result
+}
+
 /// Lower all statements in a block scope. Returns the list of packed-elem-view slot keys
 /// that were registered into `ctx.packed_elem_slots` during PATH-2 look-ahead. The CALLER is
 /// responsible for removing these entries AFTER it has also lowered the block expression —
@@ -2028,82 +2094,7 @@ pub(crate) fn lower_expr_inner(expr: &TypedExpr, builder: &mut FuncBuilder, ctx:
             if let Some(joined) = super::swap::joined_for_swap(stmts, expr, ty, *span, ctx) {
                 return lower_expr(&joined, builder, ctx);
             }
-            let outer_slots = builder.slots.clone();
-            let cells_before = builder.created_cells.len();
-            let block_start = builder.current_block;
-            let view_slots = lower_block_stmts(stmts, Some(expr), builder, ctx);
-            let result = if builder.is_current_block_terminated() {
-                builder.alloc_temp(Type::Null)
-            } else {
-                lower_expr(expr, builder, ctx)
-            };
-            let ends_in_tail_call = builder.diverged_blocks.contains(&builder.current_block);
-            // A `var` cell made inside this block is dead at the block's end, but the function-exit
-            // `FreeCell` cannot reach it unless the block runs on the entry path. Free it here when it
-            // was created in the block's start block (a branch of an `if`/`match`), or in a later block
-            // that dominates the block's end and runs once (the merge block of an earlier
-            // `val x = if ..`; #356 is the start-block case). Cells are refcounted: this only drops
-            // the CREATOR's reference. A closure that outlives the block took its own
-            // (`lower_function_expr` records `CaptureRelease::Cell` unless the closure is a
-            // synchronous combinator callback), so `if b then (var n = 0; () => n) else ...` is
-            // sound. Entry-block cells stay with the function-exit pass. A block that ends in a self
-            // tail call is dead after the jump; its cells are freed ahead of that jump instead
-            // (`free_cells_before_tail_call`).
-            if block_start != BlockId(0) && !ends_in_tail_call && !builder.is_current_block_terminated() {
-                let to_free: Vec<(Temp, Type)> = builder.created_cells[cells_before..]
-                    .iter()
-                    .filter(|(c, _, blk)| {
-                        *c != result
-                            && (*blk == block_start
-                                || super::func::block_dominates_exit_acyclic(&builder.blocks, *blk, builder.current_block))
-                    })
-                    .map(|(c, ty, _)| (*c, ty.clone()))
-                    .collect();
-                for (cell, ty) in to_free {
-                    builder.created_cells.retain(|(c, _, _)| *c != cell);
-                    builder.emit(Instruction::FreeCell { cell, ty, stack: false });
-                }
-            }
-            // Remove packed-elem-view entries NOW (after block_expr is lowered) so sibling/outer
-            // blocks don't mis-resolve them. They must stay live through block_expr lowering so
-            // that field reads on those slots can go through try_lower_packed_elem_field.
-            for s in &view_slots {
-                ctx.packed_elem_slots.remove(s);
-            }
-            // An OUTER `var` reassigned inside this block (a `LocalSet`) now binds the slot to a
-            // freshly-owned temp registered in THIS block scope. That temp must SURVIVE the block
-            // pop — the slot (an enclosing-scope var) still references it after the block, so
-            // releasing it here would leave the slot dangling (use-after-free on the next read /
-            // at the enclosing scope-exit release). Keep each such slot's current temp across the
-            // pop so its +1 transfers up to the enclosing scope, which owns it from then on
-            // (an enclosing `if`/match merge reconciles it at the join via `merge_var_slots`).
-            let kept_slot_temps: Vec<Temp> = outer_slots
-                .keys()
-                .filter(|k| {
-                    !stmts.iter().any(|s| stmt_defines_slot(s, **k))
-                        && (stmts.iter().any(|s| stmt_reassigns_slot(s, **k)) || expr_reassigns_slot(expr, **k))
-                })
-                .filter_map(|k| builder.slots.get(k).copied())
-                .collect();
-            let mut keep = kept_slot_temps;
-            keep.push(result);
-            // Restore outer scope (block-local bindings don't leak), but PRESERVE outer slots
-            // the block mutated: a `var` REASSIGNED inside the block (a `LocalSet`, e.g. `if c
-            // then sts = e`) must keep its new value after the block — restoring the pre-block
-            // temp would drop the write. A slot the block locally DEFINES (var/val/destructure)
-            // gets a fresh distinct slot number not present in `outer_slots`, so the only outer
-            // slots reached here are genuine outer bindings; we restore those untouched and keep
-            // any that were reassigned. (`stmt_reassigns_slot` walks nested control flow so a
-            // reassignment buried in an inner `if`/`match` is detected.)
-            for (k, v) in &outer_slots {
-                if !stmts.iter().any(|s| stmt_defines_slot(s, *k))
-                    && !stmts.iter().any(|s| stmt_reassigns_slot(s, *k))
-                    && !expr_reassigns_slot(expr, *k)
-                {
-                    builder.slots.insert(*k, *v);
-                }
-            }
-            result
+            lower_block_around(stmts, expr, builder, ctx, |builder, ctx| Some(lower_expr(expr, builder, ctx)))
         }
 
         TypedExpr::Return { value, .. } => super::func::lower_return(value, builder, ctx),
