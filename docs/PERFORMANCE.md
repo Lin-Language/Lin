@@ -1359,6 +1359,25 @@ Each needs the benchmarks run on the built programs before it is taken.
 
 ## 4. Current standing
 
+### T-REX journey planner, Lin and Rust, 2026-12-31
+
+Range queries over a full day, the headline measure, milliseconds per query on one pinned thread, median of 3
+interleaved runs with the lowest and highest in brackets:
+
+| Feed, set | Lin | Rust | Rust, huge pages | Lin / Rust, huge pages |
+|---|---:|---:|---:|---:|
+| `de`, random | 19.09 (19.05-19.31) | 19.38 (19.35-19.49) | 16.85 (16.82-16.92) | 1.13 |
+| `de`, busy | 22.82 (22.80-22.94) | 23.45 (23.35-23.49) | 20.36 (20.28-20.40) | 1.12 |
+| `gb`, random | 30.48 (30.34-30.59) | 30.96 (30.86-31.46) | 27.31 (27.15-27.32) | 1.12 |
+| `gb`, busy | 42.78 (42.53-42.89) | 43.30 (43.01-44.02) | 38.11 (38.07-38.15) | 1.12 |
+
+Over all four feeds Lin takes 7 to 15% longer than Rust with huge pages on range queries, and 13 to 19% longer on
+queries for one departure time. Rust as it comes does not get huge pages here (`madvise` mode); Lin does, so compare
+Lin with the huge-page column. Lin is master `fe0f12535` (its speed fixes since 2.3.0 are in 2.3.1), Rust 1.100.0, on an AMD Ryzen Threadripper
+9980X. Every count and checksum was the same in Lin, Rust and Node.js. The other tables (two-hour ranges, one
+departure, the authors' C++, preparation and memory) are in
+[`benchmarks/compare/trex/README.md`](../benchmarks/compare/trex/README.md).
+
 ### Lin, 2026-12-25
 
 Master `774248629` (batch 39) against 2.1.0, 16 interleaved runs of each, each program pinned to one core, six programs at a

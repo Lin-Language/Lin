@@ -1,0 +1,426 @@
+// The feed of SPEC section 1: stations, walks, change times and the calls of every trip instance.
+
+import { arrayAllocateFilled, at, length, push, slice, sortBy } from "std/array"
+import { Date } from "std/datetime"
+import { filter, find, for, map, range, some, while } from "std/iter"
+import { keys } from "std/object"
+import { parseFloat64, parseInt32, toInt32 } from "std/number"
+import { dateNumber, horizon, readServices, Day, WEEKDAYS } from "./calendar"
+import { readTable, secondsOfDay } from "./gtfs"
+import { toStarts } from "./lists"
+import { Walks } from "./walks"
+
+export val PICK_UP: UInt8 = 1u8
+export val SET_DOWN: UInt8 = 2u8
+
+val DAY: Int32 = 86400
+
+export type Stations = {
+  // The stop_code of each station
+  "codes": String[],
+  "lon": Float64[],
+  "lat": Float64[]
+}
+
+// Calls of all trips, one array per column.
+export type Calls = { "station": Int32[], "arrival": Int32[], "departure": Int32[], "flags": UInt8[] }
+
+// One trip on one date of the horizon: calls `[from, to)` moved by `shift` seconds.
+export type Instances = {
+  "from": Int32[],
+  "to": Int32[],
+  "shift": Int32[],
+  // The row in trips.txt, through trips numbered after those
+  "number": Int32[]
+}
+
+export type Feed = { "stations": Stations, "change": Int32[], "walks": Walks, "calls": Calls, "instances": Instances }
+
+// The stops of stops.txt. `station[s]` is the stop at the top of the parents of `s`.
+type Stops = { "index": { String: Int32 }, "ids": String[], "codes": String[], "lon": Float64[], "lat": Float64[], "station": Int32[] }
+
+// The trips of trips.txt that run on some day, then the through trips. Trip `t` owns calls
+// `[from[t], to[t])`, and runs on day k of the horizon if bit k of `days[t]` is set.
+type Trips = { "index": { String: Int32 }, "days": Int32[], "from": Int32[], "to": Int32[] }
+
+val degrees = (text: String): Float64 => if text == "" then 0.0 else parseFloat64(text)
+
+val readStops = (folder: String): Stops | Error =>
+  val index: { String: Int32 } = {}
+  val ids: String[] = []
+  val codes: String[] = []
+  val lon: Float64[] = []
+  val lat: Float64[] = []
+  val parents: String[] = []
+  val columns = [
+    "stop_id",
+    "stop_code",
+    "parent_station",
+    "stop_lon",
+    "stop_lat"
+  ]
+  val read = readTable(folder, "stops", columns, (fields, cols) =>
+    index[fields[cols[0]]] = length(ids)
+    ids.push(fields[cols[0]])
+    codes.push(fields[cols[1]])
+    parents.push(fields[cols[2]])
+    lon.push(degrees(fields[cols[3]]))
+    lat.push(degrees(fields[cols[4]]))
+  )
+  if read is Error then
+    return read
+
+  // Up at most ten parents
+  val station = range(0, length(ids)).map(stop =>
+    var current = stop
+    var steps = 0
+    while(() =>
+      val parent = index[parents[current]]
+      if parent == null || steps == 10 then
+        return false
+
+      current = parent
+      steps = steps + 1
+      return true
+    )
+    return current
+  )
+  return {
+    "index": index,
+    "ids": ids,
+    "codes": codes,
+    "lon": lon,
+    "lat": lat,
+    "station": station
+  }
+
+// The trips that run on some day of the horizon, with no calls yet.
+val readTrips = (folder: String, services: { String: Int32 }): Trips | Error =>
+  val index: { String: Int32 } = {}
+  val days: Int32[] = []
+  val read = readTable(folder, "trips", ["trip_id", "service_id"], (fields, cols) =>
+    index[fields[cols[0]]] = length(days)
+    days.push(services[fields[cols[1]]] ?? 0)
+  )
+  if read is Error then
+    return read
+
+  val count = length(days)
+  return {
+    "index": index,
+    "days": days,
+    "from": arrayAllocateFilled(count, 0),
+    "to": arrayAllocateFilled(count, 0)
+  }
+
+// The calls of the running trips, those of one trip together and in stop_sequence order.
+val readCalls = (folder: String, stops: Stops, trips: Trips): Calls | Error =>
+  val index = trips["index"]
+  val days = trips["days"]
+  val trip: Int32[] = []
+  val sequence: Int32[] = []
+  val station: Int32[] = []
+  val arrival: Int32[] = []
+  val departure: Int32[] = []
+  val flags: UInt8[] = []
+  val columns = [
+    "trip_id",
+    "arrival_time",
+    "departure_time",
+    "stop_id",
+    "stop_sequence",
+    "pickup_type",
+    "drop_off_type"
+  ]
+  var lastId = ""
+  var current: Int32 = -1
+  val read = readTable(folder, "stop_times", columns, (fields, cols) =>
+    val id = fields[cols[0]]
+    if id != lastId then
+      lastId = id
+      val found = index[id]
+      current = if found != null && days[found] != 0 then found else -1
+    if current < 0 then
+      return null
+
+    val pickUp: UInt8 = if fields[cols[5]] == "1" then 0u8 else PICK_UP
+    val setDown: UInt8 = if fields[cols[6]] == "1" then 0u8 else SET_DOWN
+    val stop = stops["index"][fields[cols[3]]]
+    if (pickUp | setDown) == 0u8 || stop == null then
+      return null
+
+    val arrives = fields[cols[1]]
+    val departs = fields[cols[2]]
+    trip.push(current)
+    sequence.push(parseInt32(fields[cols[4]]))
+    station.push(stops["station"][stop])
+    arrival.push(secondsOfDay(if arrives == "" then departs else arrives))
+    departure.push(secondsOfDay(if departs == "" then arrives else departs))
+    flags.push(pickUp | setDown)
+    return null
+  )
+  if read is Error then
+    return read
+
+  return groupByTrip(trips, trip, sequence, {
+    "station": station,
+    "arrival": arrival,
+    "departure": departure,
+    "flags": flags
+  })
+
+val groupByTrip = (trips: Trips, trip: Int32[], sequence: Int32[], rows: Calls): Calls =>
+  val from = trips["from"]
+  val to = trips["to"]
+  trip.for(id => to[id] = to[id] + 1)
+  var total = 0
+  range(0, length(from)).for(id =>
+    from[id] = total
+    total = total + to[id]
+    to[id] = from[id]
+  )
+  val order = arrayAllocateFilled(length(trip), 0)
+  trip.for((id, row) =>
+    order[to[id]] = row
+    to[id] = to[id] + 1
+  )
+  range(0, length(from)).for(id =>
+    val start = from[id]
+    val end = to[id]
+    val unsorted = range(start + 1, end).some(i => sequence[order[i]] < sequence[order[i - 1]])
+    if unsorted then
+      order
+        .slice(start, end)
+        .sortBy(row => sequence[row])
+        .for((row, i) => order[start + i] = row)
+  )
+  return {
+    "station": order.map(row => rows["station"][row]),
+    "arrival": order.map(row => rows["arrival"][row]),
+    "departure": order.map(row => rows["departure"][row]),
+    "flags": order.map(row => rows["flags"][row])
+  }
+
+val pushCall = (calls: Calls, station: Int32, arrival: Int32, departure: Int32, flags: UInt8): Null =>
+  calls["station"].push(station)
+  calls["arrival"].push(arrival)
+  calls["departure"].push(departure)
+  calls["flags"].push(flags)
+
+val copyCalls = (calls: Calls, from: Int32, to: Int32, shift: Int32): Null =>
+  range(from, to).for(i =>
+    calls.pushCall(calls["station"][i], calls["arrival"][i] + shift, calls["departure"][i] + shift, calls["flags"][i])
+  )
+
+// Add the through trip of one coupling, if the two trips join at those stations.
+val couple = (calls: Calls, trips: Trips, first: Int32, second: Int32, fromStation: Int32 | Null, toStation: Int32 | Null): Null =>
+  val station = calls["station"]
+  val firstFrom = trips["from"][first]
+  val firstTo = trips["to"][first]
+  val secondFrom = trips["from"][second]
+  val secondTo = trips["to"][second]
+  val joinFirst = if fromStation == null then
+    if firstTo > firstFrom then firstTo - 1 else null
+  else
+    range(firstFrom, firstTo).filter(i => station[i] == fromStation).at(-1)
+  val joinSecond = if toStation == null then
+    if secondTo > secondFrom then secondFrom else null
+  else
+    range(secondFrom, secondTo).find(i => station[i] == toStation)
+  if joinFirst == null || joinSecond == null then
+    return null
+
+  val arrives = calls["arrival"][joinFirst]
+  val shift = if calls["departure"][joinSecond] < arrives then DAY else 0
+  val departs = calls["departure"][joinSecond] + shift
+  if departs < arrives then
+    return null
+
+  val start = length(station)
+  calls.copyCalls(firstFrom, joinFirst, 0)
+  val flags = (calls["flags"][joinSecond] & PICK_UP) | (calls["flags"][joinFirst] & SET_DOWN)
+  if flags != 0u8 then
+    calls.pushCall(station[joinFirst], arrives, departs, flags)
+  calls.copyCalls(joinSecond + 1, secondTo, shift)
+
+  val secondDays = if shift == 0 then trips["days"][second] else trips["days"][second] >> 1
+  trips["days"].push(trips["days"][first] & secondDays)
+  trips["from"].push(start)
+  trips["to"].push(length(station))
+
+type Window = { "from": Int32, "until": Int32, "duration": Int32 }
+
+// The rows of transfers.txt: couplings are added to the trips, the others give change times and the
+// windows of walks between stops, keyed by the pair of stops' stations.
+type Links = { "change": { Int32: Int32 }, "walks": { Int64: Window[] } }
+
+val readTransfers = (folder: String, days: Day[], stops: Stops, trips: Trips, calls: Calls): Links | Error =>
+  val change: { Int32: Int32 } = {}
+  val walks: { Int64: Window[] } = {}
+  val columns = [
+    "from_stop_id",
+    "to_stop_id",
+    "from_trip_id",
+    "to_trip_id",
+    "transfer_type",
+    "min_transfer_time",
+    "start_time",
+    "end_time",
+    "start_date",
+    "end_date",
+    ...WEEKDAYS
+  ]
+  val stationOf = (id: String): Int32 | Null =>
+    val stop = stops["index"][id]
+    return if stop == null then null else stops["station"][stop]
+  val read = readTable(folder, "transfers", columns, (fields, cols) =>
+    val kind = fields[cols[4]]
+    val from = stationOf(fields[cols[0]])
+    val to = stationOf(fields[cols[1]])
+    if kind == "4" then
+      val first = trips["index"][fields[cols[2]]]
+      val second = trips["index"][fields[cols[3]]]
+      val missing = (from == null && fields[cols[0]] != "") || (to == null && fields[cols[1]] != "")
+      if first != null && second != null && !missing then
+        calls.couple(trips, first, second, from, to)
+    else if kind == "2" && from != null && to != null then
+      val duration = if fields[cols[5]] == "" then 0 else parseInt32(fields[cols[5]])
+      if from == to then
+        change[from] = duration
+      else
+        val pair: Int64 = from * 1000000000 + to
+        val windows = walks[pair] ?? []
+        walks[pair] = windows
+        val opens = fields[cols[6]]
+        val closes = fields[cols[7]]
+        val since = fields[cols[8]]
+        val until = fields[cols[9]]
+        range(1, 4).for(day =>
+          val date = days[day]["date"]
+          val weekdayOpen = fields[cols[10 + days[day]["weekday"]]]
+          val inDates = (since == "" || date >= dateNumber(since)) && (until == "" || date <= dateNumber(until))
+          if weekdayOpen != "0" && inDates then
+            val midnight = (day - 1) * DAY
+            windows.push({
+              "from": midnight + (if opens == "" then 0 else secondsOfDay(opens)),
+              "until": midnight + (if closes == "" then DAY - 1 else secondsOfDay(closes)),
+              "duration": duration
+            })
+        )
+  )
+  return if read is Error then read else { "change": change, "walks": walks }
+
+// Every trip on each of D-1, D and D+1 that keeps two calls. The first call of a trip never sets
+// down and its last never picks up.
+val instancesOf = (calls: Calls, trips: Trips): Instances =>
+  val instances: Instances = {
+    "from": [],
+    "to": [],
+    "shift": [],
+    "number": []
+  }
+  val flags = calls["flags"]
+  range(0, length(trips["days"])).for(trip =>
+    val from = trips["from"][trip]
+    val to = trips["to"][trip]
+    if to - from >= 2 && trips["days"][trip] != 0 then
+      flags[from] = flags[from] & PICK_UP
+      flags[to - 1] = flags[to - 1] & SET_DOWN
+      range(0, 3).for(day =>
+        val shift = (day - 1) * DAY
+        val runs = (trips["days"][trip] & (1 << day)) != 0
+        if runs && (day > 0 || calls["arrival"][to - 1] + shift >= 0) then
+          instances["from"].push(from)
+          instances["to"].push(to)
+          instances["shift"].push(shift)
+          instances["number"].push(trip)
+      )
+  )
+  return instances
+
+// Number the stations called at, ascending by stop_id, and give the calls those numbers.
+val numberStations = (stops: Stops, calls: Calls, instances: Instances): Int32[] =>
+  val station = calls["station"]
+  val called = arrayAllocateFilled(length(stops["ids"]), false)
+  instances["from"].for((from, i) =>
+    range(from, instances["to"][i]).for(call => called[station[call]] = true)
+  )
+  val numbered = range(0, length(called)).filter(stop => called[stop]).sortBy(stop => stops["ids"][stop])
+  val numberOf = arrayAllocateFilled(length(called), -1)
+  numbered.for((stop, number) => numberOf[stop] = number)
+  range(0, length(station)).for(call => station[call] = numberOf[station[call]])
+  return numberOf
+
+val walkTable = (windows: { Int64: Window[] }, numberOf: Int32[]): Walks =>
+  val walks = windows
+    .keys()
+    .filter(pair =>
+      val from: Int32 = toInt32(pair / 1000000000)
+      val to: Int32 = toInt32(pair % 1000000000)
+      return numberOf[from] >= 0 && numberOf[to] >= 0 && length(windows[pair] ?? []) > 0
+    )
+  val stations = length(numberOf.filter(n => n >= 0))
+  val fromOf = (pair: Int64): Int32 => numberOf[toInt32(pair / 1000000000)]
+  val toOf = (pair: Int64): Int32 => numberOf[toInt32(pair % 1000000000)]
+  val sorted = walks.sortBy(pair => [fromOf(pair), toOf(pair)])
+  val result: Walks = {
+    "start": arrayAllocateFilled(stations + 1, 0),
+    "to": [],
+    "windows": [0],
+    "from": [],
+    "until": [],
+    "duration": []
+  }
+  sorted.for(pair =>
+    result["start"][fromOf(pair) + 1] = result["start"][fromOf(pair) + 1] + 1
+    result["to"].push(toOf(pair))
+    (windows[pair] ?? [])
+      .sortBy(w => [w["from"], w["until"], w["duration"]])
+      .for(w =>
+        result["from"].push(w["from"])
+        result["until"].push(w["until"])
+        result["duration"].push(w["duration"])
+      )
+    result["windows"].push(length(result["from"]))
+  )
+  toStarts(result["start"])
+  return result
+
+export val readFeed = (folder: String, date: Date): Feed | Error =>
+  val days = horizon(date)
+  val services = readServices(folder, days)
+  if services is Error then
+    return services
+
+  val stops = readStops(folder)
+  if stops is Error then
+    return stops
+
+  val trips = readTrips(folder, services)
+  if trips is Error then
+    return trips
+
+  val calls = readCalls(folder, stops, trips)
+  if calls is Error then
+    return calls
+
+  val links = readTransfers(folder, days, stops, trips, calls)
+  if links is Error then
+    return links
+
+  val instances = instancesOf(calls, trips)
+  val numberOf = numberStations(stops, calls, instances)
+  val numbered = range(0, length(numberOf))
+    .filter(stop => numberOf[stop] >= 0)
+    .sortBy(stop => numberOf[stop])
+  return {
+    "stations": {
+      "codes": numbered.map(stop => stops["codes"][stop]),
+      "lon": numbered.map(stop => stops["lon"][stop]),
+      "lat": numbered.map(stop => stops["lat"][stop])
+    },
+    "change": numbered.map(stop => links["change"][stop] ?? 0),
+    "walks": walkTable(links["walks"], numberOf),
+    "calls": calls,
+    "instances": instances
+  }

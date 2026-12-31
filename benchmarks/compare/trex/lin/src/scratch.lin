@@ -1,0 +1,177 @@
+// The working memory of one thread's queries, and the steps of a round which single and range
+// queries share.
+
+import { arrayAllocateFilled, length } from "std/array"
+import { find, for, range, while } from "std/iter"
+import { toUInt8 } from "std/number"
+import { Network } from "./network"
+import { Overlays } from "./overlays"
+import { Timetable, eventCount, tripCount } from "./timetable"
+import { INF, walkArrival } from "./walks"
+
+val NO_EXIT: Int32 = -1
+val AT_TARGET: Int32 = -2
+
+// Trip segments in the order found. Segment `segment` is events `[from[segment], to[segment])` of a trip boarded at
+// event `board[segment]`, by a transfer from segment `parent[segment]`, which is -1 for a trip boarded from the
+// source.
+export type Queue = { "from": Int32[], "to": Int32[], "board": Int32[], "parent": Int32[] }
+
+// The working memory of one thread's queries.
+export type Scratch = {
+  // The segments found by a round, before T-REX splits them
+  "found": Queue,
+  "split": Queue,
+  // The level of each split segment, and the segments in the target's cell
+  "level": UInt8[],
+  "near": Int32[],
+  // The first position of each trip already queued, or its length
+  "reached": Int32[],
+  // For each station, the walk to the target, `AT_TARGET`, or `NO_EXIT`; the entry after the last
+  // station is always `NO_EXIT`
+  "exit": Int32[],
+  // The level to use at the stations of each cell
+  "levelOfCell": Int32[],
+  // The answer: arrival and number of trips for each journey, ascending by trips
+  "pairs": Int32[],
+  // The segment and the event left of each pair's journey; -1 for a walk
+  "ends": Int32[]
+}
+
+val createQueue = (size: Int32): Queue =>
+  {
+    "from": arrayAllocateFilled(size, 0),
+    "to": arrayAllocateFilled(size, 0),
+    "board": arrayAllocateFilled(size, 0),
+    "parent": arrayAllocateFilled(size, 0)
+  }
+
+export val createScratch = (timetable: Timetable, levels: Int32): Scratch =>
+  // A queued segment covers events of its trip which no earlier one did, and splitting makes at
+  // most one segment per event
+  val size = eventCount(timetable)
+  return {
+    "found": createQueue(size),
+    "split": createQueue(size),
+    "level": arrayAllocateFilled(size, 0u8),
+    "near": arrayAllocateFilled(size, 0),
+    "reached": arrayAllocateFilled(tripCount(timetable), 0),
+    "exit": arrayAllocateFilled(timetable["stations"] + 1, NO_EXIT),
+    "levelOfCell": arrayAllocateFilled(1 << levels, 0),
+    "pairs": [],
+    "ends": []
+  }
+
+// Say of each station how it leads to `target`.
+export val markExits = (network: Network, scratch: Scratch, target: Int32): Null =>
+  val into = network["into"]
+  val exit = scratch["exit"]
+  range(into["start"][target], into["start"][target + 1]).for(i =>
+    exit[into["from"][i]] = into["walk"][i]
+  )
+  exit[target] = AT_TARGET
+
+export val clearExits = (network: Network, scratch: Scratch, target: Int32): Null =>
+  val into = network["into"]
+  scratch["exit"][target] = NO_EXIT
+  range(into["start"][target], into["start"][target + 1]).for(i =>
+    scratch["exit"][into["from"][i]] = NO_EXIT
+  )
+
+// The arrival at the target on leaving at `event`, or `INF` if the trip does not set down at a
+// station from which it can be reached.
+export val arrivalVia = (network: Network, exit: Int32[], event: Int32): Int32 =>
+  val walk = exit[network["setsDownAt"][event]]
+  if walk == NO_EXIT then
+    return INF
+
+  val time = network["timetable"]["arrival"][event]
+  return if walk == AT_TARGET then
+    time
+  else
+    walkArrival(network["timetable"]["walks"], walk, time)
+
+// The event of `[from, to)` to leave at for the earliest arrival before `best`, or -1.
+export val alighting = (network: Network, exit: Int32[], from: Int32, to: Int32, best: Int32): Int32 =>
+  val arrival = network["timetable"]["arrival"]
+  var earliest = best
+  var left: Int32 = -1
+  range(from, to).while(event =>
+    if arrival[event] >= earliest then
+      return false
+
+    val there = arrivalVia(network, exit, event)
+    if there < earliest then
+      earliest = there
+      left = event
+    return true
+  )
+  return left
+
+// The first event of `[from, to)` arriving at `best` or after, or `to`.
+export val cutAt = (arrival: Int32[], from: Int32, to: Int32, best: Int32): Int32 =>
+  range(from, to).find(event => arrival[event] >= best) ?? to
+
+val bits = (value: Int32): Int32 =>
+  var rest = value
+  var count = 0
+  while(() =>
+    if rest == 0 then
+      return false
+
+    rest = rest >> 1
+    count = count + 1
+    return true
+  )
+  return count
+
+// Cut the found segments `[begin, end)` where the level changes, into the split queue from `size`.
+export val split = (timetable: Timetable, overlays: Overlays, scratch: Scratch, targetCell: Int32, begin: Int32, end: Int32, size: Int32, nearSize: Int32): [Int32, Int32] =>
+  val found = scratch["found"]
+  val queue = scratch["split"]
+  val levelOfCell = scratch["levelOfCell"]
+  val eventCell = overlays["eventCell"]
+  val boundary = overlays["boundary"]
+  val levels = overlays["levels"]
+  var queued = size
+  var near = nearSize
+  range(begin, end).for(segment =>
+    var event = found["from"][segment]
+    val stop = found["to"][segment]
+    val boarding = found["board"][segment]
+    val parent = found["parent"][segment]
+    while(() =>
+      if event >= stop then
+        return false
+
+      val cell = eventCell[event]
+      val level = levelOfCell[cell]
+      val ahead: Int32 = boundary[event * levels + (if level == 0 then 0 else level - 1)]
+      val leaves = event + ahead
+      val until = if leaves < stop then leaves else stop
+      queue["from"][queued] = event
+      queue["to"][queued] = until
+      queue["board"][queued] = boarding
+      queue["parent"][queued] = parent
+      scratch["level"][queued] = toUInt8(level)
+      if level == 0 && cell == targetCell then
+        scratch["near"][near] = queued
+        near = near + 1
+      queued = queued + 1
+      event = until
+      return true
+    )
+  )
+  return [queued, near]
+
+// The level to use in each cell: the lower of those it shares with the source and the target.
+export val setLevels = (overlays: Overlays, scratch: Scratch, source: Int32, target: Int32): Null =>
+  val cell = overlays["cell"]
+  val sourceCell = cell[source]
+  val targetCell = cell[target]
+  val levelOfCell = scratch["levelOfCell"]
+  range(0, length(levelOfCell)).for(c =>
+    val a = bits(c ^ sourceCell)
+    val b = bits(c ^ targetCell)
+    levelOfCell[c] = if a < b then a else b
+  )

@@ -1,0 +1,47 @@
+// The rides of the journeys the last query found.
+
+import { push, reverse } from "std/array"
+import { find, range, some, while } from "std/iter"
+import { Network, Targets } from "./network"
+import { Queue, Scratch } from "./scratch"
+
+// A ride on one trip, from event `board` to event `alight`.
+export type Leg = { "board": Int32, "alight": Int32 }
+
+// The event of segment `segment` with a transfer to `position` of `trip`.
+val alightedFor = (queue: Queue, targets: Targets, segment: Int32, trip: Int32, position: Int32): Int32 | Null =>
+  val starts = targets["start"]
+  val boarded = targets["to"]
+  return range(queue["from"][segment], queue["to"][segment]).find(event =>
+    range(starts[event], starts[event + 1]).some(transfer =>
+      boarded[2 * transfer] == trip && boarded[2 * transfer + 1] == position
+    )
+  )
+
+// The rides of the journey of pair `k` of the last query, in order; none for the walk. `queue` is
+// the queue the query kept its segments in, and `targets` holds the transfers it followed.
+val legs = (network: Network, queue: Queue, targets: Targets, ends: Int32[], k: Int32): Leg[] =>
+  val timetable = network["timetable"]
+  val result: Leg[] = []
+  var segment = ends[2 * k]
+  var event = ends[2 * k + 1]
+  while(() =>
+    if segment < 0 then
+      return false
+
+    val boarding = queue["board"][segment]
+    result.push({ "board": boarding, "alight": event })
+    segment = queue["parent"][segment]
+    if segment >= 0 then
+      val trip = timetable["eventTrip"][boarding]
+      event = alightedFor(queue, targets, segment, trip, boarding + 1 - timetable["tripStart"][trip]) ?? -1
+    return true
+  )
+  return result.reverse()
+
+export val tripBasedLegs = (network: Network, targets: Targets, scratch: Scratch, k: Int32): Leg[] =>
+  legs(network, scratch["found"], targets, scratch["ends"], k)
+
+// The overlay of level 0 holds every transfer, so it finds the ones the query followed.
+export val trexLegs = (network: Network, targets: Targets, scratch: Scratch, k: Int32): Leg[] =>
+  legs(network, scratch["split"], targets, scratch["ends"], k)

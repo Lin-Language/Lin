@@ -1,0 +1,30 @@
+import { length } from "std/array"
+import { expect, run, suite, test, toBe } from "std/test"
+import { fixture } from "./fixture"
+import { eventCount, lineCount, tripCount } from "./timetable"
+
+val tests = suite("load", [
+  test("numbers stations, trips and lines", () =>
+    val loaded = fixture()
+    if loaded is Error then
+      return [expect(loaded["message"]).toBe("")]
+
+    val timetable = loaded["timetable"]
+    return [
+      expect(timetable["stations"]).toBe(3),
+      expect(lineCount(timetable)).toBe(3),
+      expect(tripCount(timetable)).toBe(6),
+      expect(eventCount(timetable)).toBe(12),
+      expect(timetable["change"]).toBe([0, 120, 0])
+    ]
+  ),
+
+  test("drops walks to stations no trip calls at", () =>
+    val loaded = fixture()
+    if loaded is Error then
+      return [expect(loaded["message"]).toBe("")]
+
+    return [expect(length(loaded["timetable"]["walks"]["to"])).toBe(0)]
+  )
+])
+run(tests)

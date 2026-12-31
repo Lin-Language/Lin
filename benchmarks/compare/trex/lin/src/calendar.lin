@@ -1,0 +1,67 @@
+// Which services run on each day of the horizon.
+
+import { for, map, range } from "std/iter"
+import { Date, fromEpochDay, toEpochDay, weekday } from "std/datetime"
+import { parseInt32, toInt32 } from "std/number"
+import { replaceAll } from "std/string"
+import { readTable } from "./gtfs"
+
+// Days are numbered by their offset from the day before the service date: D-1 is 0, D+2 is 3.
+val DAYS = 4
+
+export type Day = {
+  // As YYYYMMDD
+  "date": Int32,
+  // Position of its column among Monday to Sunday
+  "weekday": Int32
+}
+
+export val WEEKDAYS = [
+  "monday",
+  "tuesday",
+  "wednesday",
+  "thursday",
+  "friday",
+  "saturday",
+  "sunday"
+]
+
+export val horizon = (date: Date): Day[] =>
+  val first = toEpochDay(date) - 1
+  return range(0, DAYS).map(offset =>
+    val day = fromEpochDay(first + offset)
+    val number: Int32 = toInt32(day["year"] * 10000 + day["month"] * 100 + day["day"])
+    return { "date": number, "weekday": toInt32((weekday(day) + 6) % 7) }
+  )
+
+// A date written YYYYMMDD or YYYY-MM-DD, as a number.
+export val dateNumber = (text: String): Int32 =>
+  parseInt32(text.replaceAll("-", ""))
+
+// The days each service runs on, as a set of bits: bit k for day k of the horizon.
+export val readServices = (folder: String, days: Day[]): { String: Int32 } | Error =>
+  val services: { String: Int32 } = {}
+  val columns = ["service_id", "start_date", "end_date", ...WEEKDAYS]
+  val calendar = readTable(folder, "calendar", columns, (fields, cols) =>
+    val start = dateNumber(fields[cols[1]])
+    val end = dateNumber(fields[cols[2]])
+    var mask = 0
+    days.for((day, k) =>
+      if day["date"] >= start && day["date"] <= end && fields[cols[3 + day["weekday"]]] == "1" then
+        mask = mask | (1 << k)
+    )
+    services[fields[cols[0]]] = mask
+  )
+  if calendar is Error then
+    return calendar
+
+  val exceptions = readTable(folder, "calendar_dates", ["service_id", "date", "exception_type"], (fields, cols) =>
+    val date = dateNumber(fields[cols[1]])
+    days.for((day, k) =>
+      if day["date"] == date then
+        val service = fields[cols[0]]
+        val mask = services[service] ?? 0
+        services[service] = if fields[cols[2]] == "1" then mask | (1 << k) else mask & ~(1 << k)
+    )
+  )
+  return if exceptions is Error then exceptions else services

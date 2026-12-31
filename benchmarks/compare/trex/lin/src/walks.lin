@@ -1,0 +1,34 @@
+// Walks between stations, each open in a set of windows.
+
+import { for, range } from "std/iter"
+
+export val INF: Int32 = 2147483647
+
+// The walks out of station `p` are `[start[p], start[p + 1])`, in order of destination. The windows
+// of walk `w` are `[windows[w], windows[w + 1])` of the other three.
+export type Walks = { "start": Int32[], "to": Int32[], "windows": Int32[], "from": Int32[], "until": Int32[], "duration": Int32[] }
+
+// The earliest arrival over walk `w` when ready at its start at `time`, or `INF` if it has closed.
+export val walkArrival = (walks: Walks, w: Int32, time: Int32): Int32 =>
+  var best = INF
+  range(walks["windows"][w], walks["windows"][w + 1]).for(i =>
+    if walks["until"][i] >= time then
+      val from = walks["from"][i]
+      val arrival = (if time > from then time else from) + walks["duration"][i]
+      if arrival < best then
+        best = arrival
+  )
+  return best
+
+// The latest one can set off along walk `w` and arrive by `time`, or 0 if no window allows it.
+export val latestDeparture = (walks: Walks, w: Int32, time: Int32): Int32 =>
+  var latest = 0
+  range(walks["windows"][w], walks["windows"][w + 1]).for(i =>
+    val duration = walks["duration"][i]
+    if walks["from"][i] + duration <= time then
+      val until = walks["until"][i]
+      val leave = if until < time - duration then until else time - duration
+      if leave > latest then
+        latest = leave
+  )
+  return latest

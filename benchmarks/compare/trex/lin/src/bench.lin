@@ -1,0 +1,190 @@
+// The benchmark of SPEC section 8.
+
+import { length } from "std/array"
+import { readFile } from "std/fs"
+import { args, exit, printErr, print } from "std/io"
+import { find, for, map, range, take } from "std/iter"
+import { toFixed } from "std/math"
+import { toFloat64, toInt32, tryParseInt32 } from "std/number"
+import { join, split, startsWith, trim } from "std/string"
+import { now } from "std/time"
+import { mix } from "./check"
+import { load, loadCheck } from "./load"
+import { Options, parseOptions } from "./options"
+import { buildOverlays } from "./overlays"
+import { partition, partitionCheck } from "./partition"
+import { buildNetwork } from "./network"
+import { Query, queryTrex, queryTripBased } from "./query"
+import { createScratch } from "./scratch"
+import { computeRanks, ranksCheck } from "./ranks"
+import { RangeQuery, createProfile, rangeTrex, rangeTripBased } from "./range"
+import { querySet } from "./sets"
+import { eventCount, lineCount, tripCount } from "./timetable"
+import { computeTransfers, transfersCheck } from "./transfers"
+
+val since = (start: Int64): String => toFloat64(toInt32(now() - start)).toFixed(2)
+
+// Run `answer` over `queries` once for the count and check of what `found` then holds, and then
+// `runs` times for the best time.
+val measure = <Q>(label: String, queries: Q[], runs: Int32, width: Int32, found: () => Int32[], answer: (Q) => Null): Null =>
+  var check: Int64 = 0
+  var journeys = 0
+  val checked = now()
+  queries.for(query =>
+    answer(query)
+    val values = found()
+    journeys = journeys + length(values) / width
+    values.for(v => check = mix(check, v))
+    check = mix(check, -1)
+  )
+  // With no runs asked for, the checked pass is the one timed
+  var best: Int64 = if runs == 0 then now() - checked else 9223372036854775807
+  range(0, runs).for(run =>
+    val start = now()
+    queries.for(query => answer(query))
+    val ms = now() - start
+    if ms < best then
+      best = ms
+  )
+  val us = toFloat64(toInt32(best)) * 1000.0 / toFloat64(length(queries))
+  print("${label} us=${us.toFixed(2)} journeys=${journeys} check=${check}")
+
+// The range `name` of each of the first 1,000 queries.
+val rangeQueries = (queries: Query[], name: String): RangeQuery[] =>
+  queries
+    .take(1000)
+    .map(query =>
+      val whole = name == "day"
+      return {
+        "source": query["source"],
+        "target": query["target"],
+        "from": if whole then 0 else query["time"],
+        "to": if whole then 86399 else query["time"] + 7200
+      }
+    )
+
+// The peak resident size of the process in MB, where the system reports it.
+val peakMegabytes = (): Int32 | Null =>
+  val status = readFile("/proc/self/status")
+  if status is Error then
+    return null
+
+  val line = status.split("\n").find(l => l.startsWith("VmHWM:"))
+  if line == null then
+    return null
+
+  val kilobytes = tryParseInt32(line.split(":")[1].trim().split(" ")[0])
+  return if kilobytes == null then null else kilobytes / 1024
+
+val benchmark = (options: Options): Null | Error =>
+  val threads = options["threads"]
+  var start = now()
+  val loaded = load(options["folder"], options["date"])
+  if loaded is Error then
+    return loaded
+
+  val timetable = loaded["timetable"]
+  print(
+    "LOAD ms=${since(start)} stations=${timetable["stations"]} trips=${tripCount(timetable)} lines=${lineCount(timetable)} events=${eventCount(timetable)} walks=${length(timetable["walks"]["to"])} check=${loadCheck(timetable)}"
+  )
+
+  start = now()
+  val transfers = computeTransfers(timetable, threads)
+  if transfers is Error then
+    return transfers
+
+  print(
+    "TRANSFERS ms=${since(start)} threads=${threads} generated=${transfers["generated"]} kept=${length(transfers["to"])} check=${transfersCheck(transfers)}"
+  )
+
+  start = now()
+  val cells = partition(timetable, loaded["places"], options["levels"], options["imbalance"], threads)
+  if cells is Error then
+    return cells
+
+  print(
+    "PARTITION ms=${since(start)} levels=${cells["levels"]} cells=${cells["cells"]} cut=${cells["cut"]} check=${partitionCheck(cells)}"
+  )
+
+  start = now()
+  val ranks = computeRanks(timetable, transfers, cells, threads)
+  if ranks is Error then
+    return ranks
+
+  val counts = ranks["counts"].map(n => "${n}").join(",")
+  print(
+    "RANKS ms=${since(start)} threads=${threads} searches=${ranks["searches"]} ranks=${counts} check=${ranksCheck(ranks)}"
+  )
+
+  start = now()
+  val overlays = buildOverlays(timetable, transfers, cells, ranks)
+  print("OVERLAYS ms=${since(start)}")
+
+  val network = buildNetwork(timetable)
+  // Level 0 of the overlays holds every transfer
+  val targets = overlays["overlay"][0]
+  val scratch = createScratch(timetable, cells["levels"])
+  val sets = ["random", "busy"].map(set =>
+    {
+      "name": set,
+      "queries": querySet(timetable, options["queries"], set == "busy")
+    }
+  )
+  val runs = options["runs"]
+  val pairs = () => scratch["pairs"]
+  sets.for(set =>
+    val queries = set["queries"]
+    measure(
+      "QUERY set=${set["name"]} algorithm=tb",
+      queries,
+      runs,
+      2,
+      pairs,
+      query => queryTripBased(network, targets, scratch, query)
+    )
+    measure(
+      "QUERY set=${set["name"]} algorithm=trex",
+      queries,
+      runs,
+      2,
+      pairs,
+      query => queryTrex(network, overlays, scratch, query)
+    )
+  )
+  if length(options["ranges"]) > 0 then
+    val profile = createProfile(network)
+    val triples = () => profile["triples"]
+    sets.for(set =>
+      options["ranges"].for(name =>
+        val queries = rangeQueries(set["queries"], name)
+        measure(
+          "RANGE set=${set["name"]} range=${name} algorithm=tb",
+          queries,
+          runs,
+          3,
+          triples,
+          query => rangeTripBased(network, targets, scratch, profile, query)
+        )
+        measure(
+          "RANGE set=${set["name"]} range=${name} algorithm=trex",
+          queries,
+          runs,
+          3,
+          triples,
+          query => rangeTrex(network, overlays, scratch, profile, query)
+        )
+      )
+    )
+  val peak = peakMegabytes()
+  if peak != null then
+    print("MEMORY peak_mb=${peak}")
+  return null
+
+val main = (): Null =>
+  val options = parseOptions(args())
+  val result = if options is Error then options else benchmark(options)
+  if result is Error then
+    printErr(result["message"])
+    exit(1)
+
+main()

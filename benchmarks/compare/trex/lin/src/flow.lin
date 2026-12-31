@@ -1,0 +1,115 @@
+// Maximum flow by Dinic's algorithm, and the two minimum cuts it leaves.
+
+import { arrayAllocateFilled, length, push, slice } from "std/array"
+import { map, while } from "std/iter"
+import { INF } from "./walks"
+
+// Arcs are stored in pairs, so arc `a ^ 1` is the reverse of `a`. The arcs out of a node form a
+// list through `next`, starting at `head`.
+export type Network = { "head": Int32[], "next": Int32[], "to": Int32[], "capacity": Int32[] }
+
+export val network = (nodes: Int32): Network =>
+  {
+    "head": arrayAllocateFilled(nodes, -1),
+    "next": [],
+    "to": [],
+    "capacity": []
+  }
+
+val addArc = (net: Network, from: Int32, to: Int32, capacity: Int32): Null =>
+  net["next"].push(net["head"][from])
+  net["head"][from] = length(net["to"])
+  net["to"].push(to)
+  net["capacity"].push(capacity)
+
+// An edge from `from` to `to`, and `back` the capacity the other way.
+export val connect = (net: Network, from: Int32, to: Int32, capacity: Int32, back: Int32): Null =>
+  net.addArc(from, to, capacity)
+  net.addArc(to, from, back)
+
+// The nodes reachable from `start` along arcs with capacity left, as distances from it; -1 for the
+// others. With `backwards`, the nodes which can reach `start`.
+val distances = (net: Network, start: Int32, backwards: Boolean): Int32[] =>
+  val head = net["head"]
+  val distance = arrayAllocateFilled(length(head), -1)
+  distance[start] = 0
+  val queue: Int32[] = [start]
+  var scanned = 0
+  while(() =>
+    if scanned == length(queue) then
+      return false
+
+    val node = queue[scanned]
+    scanned = scanned + 1
+    var arc = head[node]
+    while(() =>
+      if arc < 0 then
+        return false
+
+      val next = net["to"][arc]
+      val open = net["capacity"][if backwards then arc ^ 1 else arc] > 0
+      if open && distance[next] < 0 then
+        distance[next] = distance[node] + 1
+        queue.push(next)
+      arc = net["next"][arc]
+      return true
+    )
+    return true
+  )
+  return distance
+
+// Push up to `limit` from `node` to `sink` along arcs one level down. `current` is the next arc to
+// try at each node.
+val augment = (net: Network, level: Int32[], current: Int32[], node: Int32, sink: Int32, limit: Int32): Int32 =>
+  if node == sink then
+    return limit
+
+  var pushed = 0
+  while(() =>
+    val arc = current[node]
+    if arc < 0 then
+      return false
+
+    val next = net["to"][arc]
+    val capacity = net["capacity"][arc]
+    if capacity > 0 && level[next] == level[node] + 1 then
+      val rest = limit - pushed
+      val sent = augment(
+        net,
+        level,
+        current,
+        next,
+        sink,
+        if capacity < rest then capacity else rest
+      )
+      net["capacity"][arc] = capacity - sent
+      net["capacity"][arc ^ 1] = net["capacity"][arc ^ 1] + sent
+      pushed = pushed + sent
+      if pushed == limit then
+        return false
+
+    current[node] = net["next"][arc]
+    return true
+  )
+  return pushed
+
+// Saturate the network from `source` to `sink` and return the flow.
+export val maximumFlow = (net: Network, source: Int32, sink: Int32): Int32 =>
+  var flow = 0
+  while(() =>
+    val level = distances(net, source, false)
+    if level[sink] < 0 then
+      return false
+
+    flow = flow + augment(net, level, net["head"].slice(0), source, sink, INF)
+    return true
+  )
+  return flow
+
+// Whether each node is reachable from `source` in the residual network.
+export val sourceSide = (net: Network, source: Int32): Boolean[] =>
+  distances(net, source, false).map(d => d >= 0)
+
+// Whether each node cannot reach `sink` in the residual network.
+export val notSinkSide = (net: Network, sink: Int32): Boolean[] =>
+  distances(net, sink, true).map(d => d < 0)

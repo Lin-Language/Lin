@@ -1,0 +1,18 @@
+// The checksum of SPEC section 8.
+
+import { reduce } from "std/iter"
+import { toInt32 } from "std/number"
+
+val MODULUS: Int64 = 1000000007
+
+// The start of part `chunk` of `count` items shared evenly between `chunks`.
+export val chunkStart = (count: Int32, chunk: Int32, chunks: Int32): Int32 =>
+  val product: Int64 = count * chunk
+  return toInt32(product / chunks)
+
+export val mix = (h: Int64, v: Int64): Int64 =>
+  val m = v % MODULUS
+  return (h * 31 + (if m < 0 then m + MODULUS else m)) % MODULUS
+
+export val checksum = (values: Int32[], start: Int64 = 0): Int64 =>
+  values.reduce(start, (h, v) => mix(h, v))

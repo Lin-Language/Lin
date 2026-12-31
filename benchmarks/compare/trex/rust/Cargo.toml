@@ -1,0 +1,19 @@
+[package]
+name = "trex"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[lib]
+name = "trex"
+
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = false
