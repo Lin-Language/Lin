@@ -18311,3 +18311,117 @@ print("${both} ${xs} ${join(xs, wide)} ${join([1], [2])}")
     );
     assert_eq!(output, [r#"[{"a": 7}, {"a": 1}, {"a": 7}, {"a": 1}] [{"a": 7}, {"a": 1}] [{"a": 7}, {"a": 1}, {"a": 5}] [1, 2]"#]);
 }
+
+/// A `flatMap` callback whose block ends in a literal writes its elements straight into what
+/// consumes them: the statements still run once for each element, before any of its elements is
+/// passed on, and a callback with an early `return` is called as before.
+#[test]
+fn a_flat_map_block_ending_in_a_literal_behaves_as_the_list_did() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, for, map, filter, flatMap } from "std/iter"
+import { push, length } from "std/array"
+
+val ix = range(0, 5).map(i => i)
+
+val a = ix.flatMap(i =>
+  val j = i * 10
+  val s = "s${j}"
+  return [s, "${s}!"])
+print("${a}")
+
+var seen = 0
+val b = ix.flatMap((i, at) =>
+  var k = at
+  k = k + i
+  seen = seen + 1
+  print("in ${i}")
+  return if i % 2 == 0 then [k, seen] else [])
+print("${b} ${seen}")
+
+val c = ix.flatMap(i =>
+  if i == 1 then
+    return [100]
+  print("after ${i}")
+  return [i, i])
+print("${c}")
+
+ix.flatMap(i =>
+  val t = i + 1
+  print("make ${t}")
+  return [t, t * 2]).for(x => print("got ${x}"))
+
+val recs = ix.flatMap(i =>
+  val r = { "n": i, "name": "r${i}" }
+  val other = { "n": i + 100, "name": "o" }
+  return [r, other])
+print("${recs.length()} ${recs[3]}")
+
+val captured = ix.flatMap(i =>
+  val base = i * 2
+  val f = (x: Int32): Int32 => x + base
+  return [f(1), f(2)])
+print("${captured}")
+
+val nested = ix.flatMap(i => range(0, 2).flatMap(k =>
+  val v = i * 2 + k
+  return [v])).map(x => x + 1).filter(x => x > 2)
+print("${nested}")
+"#,
+    );
+    let expected = [r#"["s0", "s0!", "s10", "s10!", "s20", "s20!", "s30", "s30!", "s40", "s40!"]"#, r#"in 0"#, r#"in 1"#, r#"in 2"#, r#"in 3"#, r#"in 4"#, r#"[0, 1, 4, 3, 8, 5] 5"#, r#"after 0"#, r#"after 2"#, r#"after 3"#, r#"after 4"#, r#"[0, 0, 100, 2, 2, 3, 3, 4, 4]"#, r#"make 1"#, r#"make 2"#, r#"make 3"#, r#"make 4"#, r#"make 5"#, r#"got 1"#, r#"got 2"#, r#"got 2"#, r#"got 4"#, r#"got 3"#, r#"got 6"#, r#"got 4"#, r#"got 8"#, r#"got 5"#, r#"got 10"#, r#"10 {"n": 101, "name": "o"}"#, r#"[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"#, r#"[3, 4, 5, 6, 7, 8, 9, 10]"#];
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn a_flat_map_block_is_spliced_only_where_it_ends_in_a_literal() {
+    let spliced = |body: &str| {
+        let text = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ range, map, flatMap }} from \"std/iter\"\nimport {{ length }} from \"std/array\"\n\nval ix = range(0, 5).map(i => i)\nval out = ix.flatMap(i =>\n{body})\nprint(\"${{length(out)}}\")\n"
+        );
+        lowered_ir_contains(&text, "fm_spliced_cont")
+    };
+    assert!(spliced("  val j = i * 2\n  return [j, j]"));
+    assert!(!spliced("  if i == 1 then\n    return [1]\n  return [i, i]"));
+    assert!(!spliced("  val j = [i, i]\n  return j"));
+}
+
+fn lowered_ir_contains(source: &str, label: &str) -> bool {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("main.lin");
+    fs::write(&src, source).expect("write");
+    let built = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", dir.path().join("main").to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .output()
+        .expect("lin");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    fs::read_to_string(dir.path().join("main.ll")).expect("ir").contains(label)
+}
+
+#[test]
+fn a_spliced_flat_map_block_leaks_nothing() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ range, for, flatMap }} from "std/iter"
+import {{ length }} from "std/array"
+
+var total = 0
+range(0, {n}).for(i =>
+  val out = range(0, 4).flatMap(k =>
+    val name = "item ${{k}} of ${{i}}"
+    val held = {{ "name": name, "at": [k] }}
+    var seen = 0
+    seen = seen + 1
+    return [held["name"], "${{name}} ${{seen}}"])
+  total = total + length(out))
+print("${{total > 0}}")
+"#
+            )
+        },
+        "spliced-flat-map-block",
+    );
+}

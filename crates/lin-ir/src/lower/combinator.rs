@@ -465,8 +465,18 @@ fn peel_list_coerce(body: &TypedExpr) -> &TypedExpr {
     }
 }
 
-/// How many elements a `flatMap` callback body writes out, when it is a list literal or an `if`
-/// between such bodies, so that they can be fed to the next step without building a list.
+fn has_return(e: &TypedExpr) -> bool {
+    fn returns(e: &mut TypedExpr) -> bool {
+        let mut found = matches!(e, TypedExpr::Return { .. });
+        lin_check::typed_ir::for_each_child_mut(e, &mut |c| found = found || returns(c));
+        found
+    }
+    returns(&mut e.clone())
+}
+
+/// How many elements a `flatMap` callback body writes out, when it is a list literal, or an `if`
+/// between such bodies, or a block ending in one, so that they can be fed to the next step without
+/// building a list.
 fn spliced_len(body: &TypedExpr) -> Option<usize> {
     fn binds(e: &mut TypedExpr) -> bool {
         let mut found = matches!(e, TypedExpr::Block { .. } | TypedExpr::Function { .. });
@@ -475,6 +485,8 @@ fn spliced_len(body: &TypedExpr) -> Option<usize> {
     }
     match peel_list_coerce(body) {
         TypedExpr::If { then_br, else_br, .. } => Some(spliced_len(then_br)? + spliced_len(else_br)?),
+        // A `return` left in a block is an early one: the last statement's is already its value.
+        block @ TypedExpr::Block { expr, .. } if !has_return(block) => spliced_len(expr),
         list => {
             let elements = literal_list_elements(list)?;
             elements.iter().all(|e| !binds(&mut e.clone())).then_some(elements.len())
@@ -514,6 +526,13 @@ fn fm_splice(
     ctx: &mut LowerCtx,
 ) {
     let body = peel_list_coerce(body);
+    if let TypedExpr::Block { stmts, expr, .. } = body {
+        super::expr::lower_block_around(stmts, expr, builder, ctx, |builder, ctx| {
+            fm_splice(expr, inner_ty, rest, counters, inner_pos, terminal, builder, ctx);
+            None
+        });
+        return;
+    }
     if let TypedExpr::If { cond, then_br, else_br, .. } = body {
         let raw = lower_expr(cond, builder, ctx);
         let raw_ty = builder.temp_types.get(&raw).cloned().unwrap_or_else(|| cond.ty());
