@@ -29,7 +29,7 @@ pub(crate) fn hoist_past_calls<'ctx>(
             continue;
         }
         let mut found = false;
-        for inst in instructions().filter(|i| calls_a_keeper(*i)) {
+        for inst in instructions().filter(|i| calls_a_keeper(*i, function)) {
             let _ = inst.set_metadata(scope, noalias);
             found = true;
         }
@@ -57,7 +57,9 @@ pub(crate) fn hoist_past_calls<'ctx>(
     Ok(())
 }
 
-fn calls_a_keeper(inst: InstructionValue<'_>) -> bool {
+/// A call of another such function. A function's calls of itself are left unmarked: what hoisting
+/// past one frees stays live across the recursion, which costs more than reading it again.
+fn calls_a_keeper<'ctx>(inst: InstructionValue<'ctx>, caller: FunctionValue<'ctx>) -> bool {
     if !matches!(inst.get_opcode(), InstructionOpcode::Call | InstructionOpcode::Invoke) {
         return false;
     }
@@ -67,5 +69,5 @@ fn calls_a_keeper(inst: InstructionValue<'_>) -> bool {
     let function = unsafe { llvm_sys::core::LLVMIsAFunction(callee) };
     // SAFETY: a non-null answer is a function of this module.
     unsafe { FunctionValue::new(function) }
-        .is_some_and(|f| f.get_string_attribute(AttributeLoc::Function, KEEPS_HEADERS).is_some())
+        .is_some_and(|f| f != caller && f.get_string_attribute(AttributeLoc::Function, KEEPS_HEADERS).is_some())
 }

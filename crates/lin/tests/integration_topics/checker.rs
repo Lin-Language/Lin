@@ -8072,3 +8072,209 @@ fn test_bare_lambda_as_a_field_is_reported_once() {
     assert!(output.contains("`(x) => ...`"), "{output}");
     assert_eq!(output.matches("Error").count(), 1, "{output}");
 }
+
+fn build_of(files: &[(&str, &str)]) -> (bool, String) {
+    let proj = TempProject::new("generic_import", files);
+    let out = lin_cmd().args(["build", &proj.path("main.lin"), "-o", &proj.path("bin")]).output().unwrap();
+    let mut text = String::from_utf8_lossy(&out.stderr).into_owned();
+    // ariadne colours each character of the source it quotes
+    while let Some(start) = text.find('\x1b') {
+        let end = start + text[start..].find('m').unwrap();
+        text.replace_range(start..=end, "");
+    }
+    (out.status.success(), text)
+}
+
+const NUMBER_GROW: &str = r#"import { push } from "std/array"
+
+val grow = (values: Number[]): Null =>
+  val item: Int32 = 7
+  values.push(item)
+
+export val growBytes = (values: UInt8[]): Null => grow(values)
+"#;
+
+#[test]
+fn test_a_body_an_imported_module_instantiates_is_checked_at_that_type() {
+    let main = r#"import { arrayAllocateFilled } from "std/array"
+import { growBytes } from "./grow"
+
+val bytes: UInt8[] = arrayAllocateFilled(1, 0u8)
+growBytes(bytes)
+"#;
+    let (ok, output) = build_of(&[("main.lin", main), ("grow.lin", NUMBER_GROW)]);
+    assert!(!ok, "a push onto a widened copy was built");
+    for text in ["instantiates `grow` with type arguments [UInt8]", "expected Int32[]", "grow.lin:7:", "values.push(item)"] {
+        assert!(output.contains(text), "missing {text:?} in:\n{output}");
+    }
+}
+
+const NUMBER_PUT: &str = r#"import { toUInt16, toUInt8 } from "std/number"
+
+val fit = (like: UInt8, v: Int32): UInt8 => toUInt8(v)
+val fit = (like: UInt16, v: Int32): UInt16 => toUInt16(v)
+
+export val put = (t: Number[], v: Int32): Null =>
+  t[0] = fit(t[0], v)
+"#;
+
+#[test]
+fn test_an_overload_of_the_wrong_width_is_refused_through_imports_at_the_caller_and_the_body() {
+    let mid = r#"import { put } from "./m"
+
+export val putShort = (t: UInt16[]): Null => put(t, 60000)
+"#;
+    let main = r#"import { arrayAllocateFilled } from "std/array"
+import { putShort } from "./mid"
+
+val b: UInt16[] = arrayAllocateFilled(1, 0u16)
+putShort(b)
+"#;
+    let (ok, output) = build_of(&[("main.lin", main), ("mid.lin", mid), ("m.lin", NUMBER_PUT)]);
+    assert!(!ok, "60000 was stored through the UInt8 overload");
+    for text in ["argument 1 has type UInt16, expected UInt8", "mid.lin:3:", "m.lin:7:", "t[0] = fit(t[0], v)"] {
+        assert!(output.contains(text), "missing {text:?} in:\n{output}");
+    }
+
+    let direct = r#"import { arrayAllocateFilled } from "std/array"
+import { put } from "./m"
+
+val b: UInt16[] = arrayAllocateFilled(1, 0u16)
+put(b, 60000)
+"#;
+    let (ok, output) = build_of(&[("main.lin", direct), ("m.lin", NUMBER_PUT)]);
+    assert!(!ok);
+    for text in ["main.lin:5:", "m.lin:7:"] {
+        assert!(output.contains(text), "missing {text:?} in:\n{output}");
+    }
+}
+
+#[test]
+fn test_an_imported_body_which_checks_at_its_types_still_builds() {
+    let mid = r#"import { put } from "./m"
+
+export val putByte = (t: UInt8[]): Null => put(t, 200)
+"#;
+    let main = r#"import { arrayAllocateFilled } from "std/array"
+import { print } from "std/io"
+import { putByte } from "./mid"
+
+val a: UInt8[] = arrayAllocateFilled(1, 0u8)
+putByte(a)
+print("${a[0]}")
+"#;
+    let proj = TempProject::new("generic_import_ok", &[("main.lin", main), ("mid.lin", mid), ("m.lin", NUMBER_PUT)]);
+    let out = lin_cmd().args(["run", &proj.path("main.lin")]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "200\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn test_a_literal_stored_by_an_uninstantiated_imported_generic_builds() {
+    let m = r#"export val first = (values: Number[], i: Int32): Null =>
+  values[i] = 300
+
+export val nested = (values: Number[][]): Null =>
+  values[0][0] = -2
+
+export val field = (slot: { "v": Number }): Null =>
+  slot["v"] = 300
+
+export val assigned = (values: Number[]): Number =>
+  return values[0] = 3.5
+
+export val w = (values: UInt16[]): Null => first(values, 1)
+"#;
+    let main = r#"import { print } from "std/io"
+import { arrayAllocateFilled } from "std/array"
+import { w, first } from "./m"
+
+val a: UInt16[] = arrayAllocateFilled(2, 1u16)
+w(a)
+print(a)
+val f = first
+val b: Int32[] = [1, 2]
+f(b, 0)
+print(b)
+"#;
+    let proj = TempProject::new("generic_import_literal", &[("main.lin", main), ("m.lin", m)]);
+    let out = lin_cmd().env("LIN_VERIFY_RC", "exact").args(["run", &proj.path("main.lin")]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "[1, 300]\n[300, 2]\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+const EITHER_HEAD: &str = r#"import { print } from "std/io"
+import { length, push } from "std/array"
+import { flatMap } from "std/iter"
+
+type A = { "a": Int32 }
+type B = { "b": Int32 }
+type Either = A | B
+type Held = { "v": Either[] }
+
+val one = (n: Int32): A => { "a": n }
+val others = (n: Int32): Either[] => [{ "b": n }]
+"#;
+
+#[test]
+fn test_the_declared_list_type_reaches_a_literal_in_a_branch_beside_a_call() {
+    let body = r#"
+val inIf = (n: Int32): Either[] => if n == 0 then [one(n)] else others(n)
+val inReturn = (n: Int32): Either[] | Null =>
+  return if n == 0 then [one(n)] else others(n)
+val inMatch = (n: Int32): Either[] =>
+  match n
+    is 0 => [one(n)]
+    else => others(n)
+val inChain = (n: Int32): Either[] =>
+  if n == 0 then [one(n)] else if n == 1 then [] else others(n)
+val inBlock = (n: Int32): Either[] =>
+  if n == 0 then
+    val m = n + 1
+    [one(m)]
+  else
+    others(n)
+val inField = (n: Int32): Held => { "v": if n == 0 then [one(n)] else others(n) }
+val inMap = (n: Int32): { String: Either[] } =>
+  match n
+    is 0 => { "k": [one(n)] }
+    else => { "k": others(n) }
+
+val bound: Either[] = if true then [one(7)] else others(7)
+var held: Either[] = []
+held = if length(bound) > 0 then [one(8)] else others(8)
+
+print(inIf(0))
+print(inReturn(0))
+print(inMatch(0))
+print(inChain(1))
+print(inBlock(0))
+print(inField(0))
+print(inMap(0))
+print(bound)
+print(held)
+print([0, 1].flatMap((n): Either[] => if n == 0 then [one(n)] else others(n)))
+val grown = inIf(0)
+grown.push({ "b": 2 })
+print(grown)
+"#;
+    let proj = TempProject::new("branch_literal", &[("main.lin", &format!("{EITHER_HEAD}{body}"))]);
+    let out = lin_cmd().env("LIN_VERIFY_RC", "exact").args(["run", &proj.path("main.lin")]).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "[{\"a\": 0}]\n[{\"a\": 0}]\n[{\"a\": 0}]\n[]\n[{\"a\": 1}]\n{\"v\": [{\"a\": 0}]}\n{\"k\": [{\"a\": 0}]}\n[{\"a\": 7}]\n[{\"a\": 8}]\n[{\"a\": 0}, {\"b\": 1}]\n[{\"a\": 0}, {\"b\": 2}]\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn test_an_existing_list_in_a_branch_is_still_not_a_list_of_the_union() {
+    for body in [
+        "val f = (n: Int32, a: A[]): Either[] => if n == 0 then a else others(n)\n",
+        "val f = (n: Int32, a: A[]): Either[] =>\n  match n\n    is 0 => a\n    else => others(n)\n",
+        "val f = (n: Int32, a: A[]): Either[][] => if n == 0 then [a] else [others(n)]\n",
+        "val f = (n: Int32, a: A[]): Either[] =>\n  if n == 0 then\n    val b = a\n    b\n  else\n    others(n)\n",
+    ] {
+        let (ok, msg) = check_source(&format!("{EITHER_HEAD}{body}"));
+        assert!(!ok && msg.contains("Expected type"), "{body}: {msg}");
+    }
+}

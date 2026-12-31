@@ -3735,6 +3735,14 @@ fn lower_stored(
         TypedExpr::Coerce { expr, to, .. } if into_node => lower_value_into_slot(expr, to, builder, ctx),
         _ => lower_expr(e, builder, ctx),
     };
+    // In an unspecialised generic body a literal has the parameter's type variable but is emitted at its
+    // default width, and the store needs it boxed as that type.
+    if wraps == 0 && matches!(source, TypedExpr::IntLit(_, Type::TypeVar(_), _) | TypedExpr::FloatLit(_, Type::TypeVar(_), _)) {
+        let value = lower_expr(source, builder, ctx);
+        let held = builder.temp_types[&value].clone();
+        let boxed = coerce_to_slot_type(value, &held, &source.ty(), builder);
+        return (boxed, boxed);
+    }
     if std::ptr::eq(source, stored) {
         let value = lower(source, builder, ctx);
         return (value, value);
