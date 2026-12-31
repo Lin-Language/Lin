@@ -83,6 +83,10 @@ struct TbaaNodes<'ctx> {
     /// that can reach a slot (the inline `Boolean[]` store, list literals, copies, the runtime) is
     /// left untagged, so it aliases them.
     slot: MetadataValue<'ctx>,
+    /// TBAA access tag for a read of a sealed record's field. Only reads carry it: every write of a
+    /// record is left untagged, so it aliases them. A record is never inside a list's buffer of
+    /// numbers, so a store of an element cannot change a field.
+    field: MetadataValue<'ctx>,
 }
 
 /// Storage class of a flat array element, the unit of TBAA disjointness.
@@ -160,6 +164,7 @@ impl<'ctx> TbaaNodes<'ctx> {
             hdr: mk_tag(mk_type("linarray_hdr")),
             elem: ElemClass::ALL.map(|c| mk_tag(mk_type(c.name()))),
             slot: mk_tag(mk_type("linarray_slot")),
+            field: mk_tag(mk_type("linrecord_field")),
         }
     }
 }
@@ -641,6 +646,13 @@ impl<'ctx> Codegen<'ctx> {
     pub(crate) fn tbaa_tag_elem(&self, instr: BasicValueEnum<'ctx>, elem_ty: &lin_check::types::Type) {
         if let (Some(tag), Some(iv)) = (self.tbaa_elem_tag(elem_ty), instr.as_instruction_value()) {
             let _ = iv.set_metadata(tag, self.tbaa.kind_id);
+        }
+    }
+
+    /// Attach the TBAA field tag to a load of a sealed record's field.
+    pub(crate) fn tbaa_tag_field(&self, instr: BasicValueEnum<'ctx>) {
+        if let Some(iv) = instr.as_instruction_value() {
+            let _ = iv.set_metadata(self.tbaa.field, self.tbaa.kind_id);
         }
     }
 
