@@ -1,0 +1,59 @@
+// Reading the tables of an unpacked GTFS folder.
+
+import { indexOf, length, push } from "std/array"
+import { rows } from "std/csv"
+import { exists } from "std/fs"
+import { for, map, range } from "std/iter"
+import { error } from "std/object"
+import { readStream } from "std/stream"
+import { byteAt, lengthBytes, startsWith, substring } from "std/string"
+
+val BYTE_ORDER_MARK = "\u{FEFF}"
+val COLON = 58
+val ZERO = 48
+
+// Call `row` with the fields of every record of `name`.txt and the position in them of each of
+// `columns`. A column the file does not have reads as empty.
+export val readTable = (folder: String, name: String, columns: String[], row: (String[], Int32[]) => Null): Null | Error =>
+  val path = "${folder}/${name}.txt"
+  if !exists(path) then
+    return error("${path} does not exist")
+
+  val at: Int32[] = []
+  var absent: Int32 | Null = null
+  return readStream(path)
+    .rows()
+    .for(fields =>
+      if length(at) == 0 then
+        val header = fields.map(field =>
+          if field.startsWith(BYTE_ORDER_MARK) then
+            field.substring(1)
+          else
+            field
+        )
+        // An absent column reads the empty field appended to each record
+        columns.for(column =>
+          val found = header.indexOf(column)
+          if found < 0 then
+            absent = length(header)
+          at.push(if found < 0 then length(header) else found)
+        )
+      else if length(fields) > 1 then
+        if absent != null then
+          fields.push("")
+        row(fields, at)
+    )
+
+// The seconds after midnight of an `H:MM:SS` time.
+export val secondsOfDay = (text: String): Int32 =>
+  var total = 0
+  var field = 0
+  range(0, lengthBytes(text)).for(i =>
+    val byte = byteAt(text, i)
+    if byte == COLON then
+      total = (total + field) * 60
+      field = 0
+    else
+      field = field * 10 + byte - ZERO
+  )
+  return total + field

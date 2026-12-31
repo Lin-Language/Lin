@@ -1,0 +1,42 @@
+// The LOAD stage and its checksum.
+
+import { for, range } from "std/iter"
+import { Date } from "std/datetime"
+import { mix } from "./check"
+import { readFeed, Stations, PICK_UP, SET_DOWN } from "./feed"
+import { Timetable, buildTimetable, eventCount, lineCount } from "./timetable"
+
+export type Loaded = { "timetable": Timetable, "places": Stations }
+
+export val load = (folder: String, date: Date): Loaded | Error =>
+  val feed = readFeed(folder, date)
+  if feed is Error then
+    return feed
+
+  return { "timetable": buildTimetable(feed), "places": feed["stations"] }
+
+export val loadCheck = (tt: Timetable): Int64 =>
+  var h: Int64 = 0
+  range(0, eventCount(tt)).for(e =>
+    val pickUp = if (tt["flags"][e] & PICK_UP) != 0u8 then 1 else 0
+    val setDown = if (tt["flags"][e] & SET_DOWN) != 0u8 then 2 else 0
+    h = mix(h, tt["station"][e])
+    h = mix(h, tt["arrival"][e])
+    h = mix(h, tt["departure"][e])
+    h = mix(h, pickUp + setDown)
+  )
+  range(0, lineCount(tt)).for(l => h = mix(h, tt["lineTrips"][l]))
+  range(0, tt["stations"]).for(s => h = mix(h, tt["change"][s]))
+  val walks = tt["walks"]
+  range(0, tt["stations"]).for(s =>
+    range(walks["start"][s], walks["start"][s + 1]).for(w =>
+      h = mix(h, s)
+      h = mix(h, walks["to"][w])
+      range(walks["windows"][w], walks["windows"][w + 1]).for(i =>
+        h = mix(h, walks["from"][i])
+        h = mix(h, walks["until"][i])
+        h = mix(h, walks["duration"][i])
+      )
+    )
+  )
+  return h

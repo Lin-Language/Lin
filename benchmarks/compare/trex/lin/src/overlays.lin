@@ -1,0 +1,76 @@
+// What a T-REX query reads besides the timetable: the transfers of rank at least l for each level,
+// and where each trip leaves a cell.
+
+import { arrayAllocateFilled, length, push } from "std/array"
+import { for, map, range } from "std/iter"
+import { toUInt16, toUInt8 } from "std/number"
+import { Partition } from "./partition"
+import { Targets, targetsOf } from "./query"
+import { Ranks } from "./ranks"
+import { Timetable, eventCount, tripCount } from "./timetable"
+import { Transfers } from "./transfers"
+
+export type Overlays = {
+  "levels": Int32,
+  // The cell of each station
+  "cell": Int32[],
+  // `overlay[l]` holds the transfers of rank at least `l`
+  "overlay": Targets[],
+  // The cell of the station of each event
+  "eventCell": Int32[],
+  // `boundary[e * levels + l]` is the number of events from `e` to the first later one of its trip
+  // in another level-l cell, or to the end of the trip
+  "boundary": UInt16[]
+}
+
+val overlayOf = (transfers: Transfers, rank: UInt8[], level: Int32): Transfers =>
+  val start = transfers["start"]
+  val boarded = transfers["to"]
+  val lowest = toUInt8(level)
+  val starts: Int32[] = [0]
+  val to: Int32[] = []
+  range(0, length(start) - 1).for(e =>
+    range(start[e], start[e + 1]).for(t =>
+      if rank[t] >= lowest then
+        to.push(boarded[t])
+    )
+    starts.push(length(to))
+  )
+  return {
+    "start": starts,
+    "to": to,
+    "generated": 0
+  }
+
+val boundaries = (tt: Timetable, eventCell: Int32[], levels: Int32): UInt16[] =>
+  val boundary: UInt16[] = arrayAllocateFilled(eventCount(tt) * levels, 0u16)
+  range(0, tripCount(tt)).for(trip =>
+    val first = tt["tripStart"][trip]
+    val end = tt["tripStart"][trip + 1]
+    range(0, levels).for(level =>
+      var following = end
+      range(0, end - first).for(back =>
+        val event = end - 1 - back
+        if event + 1 < end && eventCell[event] >> level != eventCell[event + 1] >> level then
+          following = event + 1
+        boundary[event * levels + level] = toUInt16(following - event)
+      )
+    )
+  )
+  return boundary
+
+export val buildOverlays = (tt: Timetable, transfers: Transfers, cells: Partition, ranks: Ranks): Overlays =>
+  val levels = cells["levels"]
+  val eventCell = tt["station"].map(station => cells["cell"][station])
+  return {
+    "levels": levels,
+    "cell": cells["cell"],
+    "overlay": range(0, levels + 1).map(level =>
+      targetsOf(tt, if level == 0 then
+        transfers
+      else
+        overlayOf(transfers, ranks["rank"], level))
+    ),
+    "eventCell": eventCell,
+    "boundary": boundaries(tt, eventCell, levels)
+  }

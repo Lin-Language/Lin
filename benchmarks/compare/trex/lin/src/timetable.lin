@@ -1,0 +1,148 @@
+// The lines, trips and events of SPEC section 2, as flat arrays.
+
+import { arrayAllocateFilled, length, push, slice, sortBy } from "std/array"
+import { every, find, for, map, range, reduce } from "std/iter"
+import { mix } from "./check"
+import { Feed, PICK_UP } from "./feed"
+import { Walks } from "./walks"
+
+// Line `l` owns trips `[lineTrips[l], lineTrips[l + 1])`, trip `t` owns events
+// `[tripStart[t], tripStart[t + 1])`, and the boardings of station `s` are
+// `[boardStart[s], boardStart[s + 1])`.
+export type Timetable = { "stations": Int32, "change": Int32[], "walks": Walks, "lineTrips": Int32[], "tripLine": Int32[], "tripStart": Int32[], "eventTrip": Int32[], "station": Int32[], "arrival": Int32[], "departure": Int32[], "flags": UInt8[], "boardStart": Int32[], "boardLine": Int32[], "boardPosition": Int32[] }
+
+export val tripCount = (tt: Timetable): Int32 => length(tt["tripLine"])
+
+export val lineCount = (tt: Timetable): Int32 => length(tt["lineTrips"]) - 1
+
+export val eventCount = (tt: Timetable): Int32 => length(tt["station"])
+
+export val tripLength = (tt: Timetable, trip: Int32): Int32 => tt["tripStart"][trip + 1] - tt["tripStart"][trip]
+
+type Line = {
+  // The first instance put on the line, which gives its pattern
+  "first": Int32,
+  "last": Int32,
+  "instances": Int32[]
+}
+
+// The instances of each line, in the order they were added, lines in order of creation.
+val groupLines = (feed: Feed): Line[] =>
+  val calls = feed["calls"]
+  val from = feed["instances"]["from"]
+  val to = feed["instances"]["to"]
+  val shift = feed["instances"]["shift"]
+  val number = feed["instances"]["number"]
+  val order = range(0, length(from)).sortBy(i =>
+    [
+      calls["departure"][from[i]] + shift[i],
+      calls["arrival"][to[i] - 1] + shift[i],
+      number[i],
+      shift[i]
+    ]
+  )
+
+  val samePattern = (a: Int32, b: Int32): Boolean =>
+    val offset = from[b] - from[a]
+    return to[a] - from[a] == to[b] - from[b] && range(from[a], to[a]).every(i =>
+      calls["station"][i] == calls["station"][i + offset] && calls["flags"][i] == calls["flags"][i + offset]
+    )
+
+  // Whether the trip of instance `a` is nowhere later than that of `b`, of the same pattern
+  val notLater = (a: Int32, b: Int32): Boolean =>
+    val offset = from[b] - from[a]
+    return range(from[a], to[a]).every(i =>
+      calls["arrival"][i] + shift[a] <= calls["arrival"][i + offset] + shift[b] && calls["departure"][i] + shift[a] <= calls["departure"][i + offset] + shift[b]
+    )
+
+  val lines: Line[] = []
+  val patterns: { Int64: Int32[] } = {}
+  order.for(i =>
+    val key = range(from[i], to[i]).reduce(0i64, (hash, call) =>
+      mix(hash, calls["station"][call] * 4 + calls["flags"][call])
+    )
+    val candidates = patterns[key] ?? []
+    patterns[key] = candidates
+    val found = candidates.find(l => samePattern(lines[l]["first"], i) && notLater(lines[l]["last"], i))
+    if found == null then
+      candidates.push(length(lines))
+      lines.push({ "first": i, "last": i, "instances": [i] })
+    else
+      val line = lines[found]
+      line["instances"].push(i)
+      line["last"] = i
+  )
+  return lines
+
+export val buildTimetable = (feed: Feed): Timetable =>
+  val calls = feed["calls"]
+  val from = feed["instances"]["from"]
+  val to = feed["instances"]["to"]
+  val shift = feed["instances"]["shift"]
+  val stations = length(feed["change"])
+  val tt: Timetable = {
+    "stations": stations,
+    "change": feed["change"],
+    "walks": feed["walks"],
+    "lineTrips": [0],
+    "tripLine": [],
+    "tripStart": [0],
+    "eventTrip": [],
+    "station": [],
+    "arrival": [],
+    "departure": [],
+    "flags": [],
+    "boardStart": arrayAllocateFilled(stations + 1, 0),
+    "boardLine": [],
+    "boardPosition": []
+  }
+  val lines = groupLines(feed)
+  lines.for((line, l) =>
+    line["instances"].for(i =>
+      val trip = length(tt["tripLine"])
+      range(from[i], to[i]).for(call =>
+        tt["eventTrip"].push(trip)
+        tt["station"].push(calls["station"][call])
+        tt["arrival"].push(calls["arrival"][call] + shift[i])
+        tt["departure"].push(calls["departure"][call] + shift[i])
+        tt["flags"].push(calls["flags"][call])
+      )
+      tt["tripLine"].push(l)
+      tt["tripStart"].push(length(tt["station"]))
+    )
+    tt["lineTrips"].push(length(tt["tripLine"]))
+  )
+  addBoardings(tt)
+  return tt
+
+// The (line, position) pairs picking up at each station, in order.
+val addBoardings = (tt: Timetable): Null =>
+  val start = tt["boardStart"]
+  val station = tt["station"]
+  // Calls of the first trip of each line that pick up
+  val boardings = (f: (Int32, Int32, Int32) => Null): Null =>
+    range(0, lineCount(tt)).for(line =>
+      val trip = tt["lineTrips"][line]
+      val first = tt["tripStart"][trip]
+      range(first, tt["tripStart"][trip + 1]).for(event =>
+        if (tt["flags"][event] & PICK_UP) != 0u8 then
+          f(station[event], line, event - first)
+      )
+    )
+  boardings((s, line, position) =>
+    start[s + 1] = start[s + 1] + 1
+    return null
+  )
+  range(0, tt["stations"]).for(s => start[s + 1] = start[s + 1] + start[s])
+  val total = start[tt["stations"]]
+  val next = start.slice(0)
+  range(0, total).for(i =>
+    tt["boardLine"].push(0)
+    tt["boardPosition"].push(0)
+  )
+  boardings((s, line, position) =>
+    tt["boardLine"][next[s]] = line
+    tt["boardPosition"][next[s]] = position
+    next[s] = next[s] + 1
+    return null
+  )

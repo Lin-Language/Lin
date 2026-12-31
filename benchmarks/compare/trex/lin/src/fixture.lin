@@ -1,0 +1,11 @@
+// The network in testdata, for the tests: A to B to C by two trains or directly, and a walk from
+// C to D. Services do not run the day before the date.
+
+import { date } from "std/datetime"
+import { error } from "std/object"
+import { sourceDir } from "std/process"
+import { Loaded, load } from "./load"
+
+export val fixture = (): Loaded | Error =>
+  val day = date(2027, 1, 12)
+  return if day is Error then day else load("${sourceDir()}/../testdata", day)

@@ -1,0 +1,5 @@
+route_id,service_id,trip_id
+r,daily,ab
+r,daily,bc
+r,daily,ac
+r,never,ghost

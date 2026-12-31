@@ -1,0 +1,30 @@
+// The query sets of SPEC section 7.
+
+import { map, range, while } from "std/iter"
+import { toInt32 } from "std/number"
+import { Query } from "./query"
+import { Timetable, eventCount } from "./timetable"
+
+export val querySet = (tt: Timetable, count: Int32, busy: Boolean): Query[] =>
+  var seed: Int64 = 20261230
+  val next = (n: Int32): Int32 =>
+    seed = seed * 48271 % 2147483647
+    return toInt32(seed % n)
+  val station = (): Int32 =>
+    if busy then tt["station"][next(eventCount(tt))] else next(tt["stations"])
+  return range(0, count).map(i =>
+    val source = station()
+    var target = station()
+    while(() =>
+      if target != source then
+        return false
+
+      target = station()
+      return true
+    )
+    return {
+      "source": source,
+      "target": target,
+      "time": next(86400)
+    }
+  )

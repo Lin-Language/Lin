@@ -1,0 +1,304 @@
+// The nested partition of the stations, SPEC section 4.
+
+import { arrayAllocateFilled, length, push, reverse, slice, sortBy } from "std/array"
+import { findMap, flatMap, for, map, range, reduce, some, tryMap, while } from "std/iter"
+import { await, frozen, poolAsync, threadPool, ThreadPool } from "std/async"
+import { floor } from "std/math"
+import { keys, values } from "std/object"
+import { toInt32 } from "std/number"
+import { checksum } from "./check"
+import { Stations } from "./feed"
+import { connect, maximumFlow, network, notSinkSide, sourceSide } from "./flow"
+import { Timetable, lineCount } from "./timetable"
+import { INF } from "./walks"
+
+export type Partition = {
+  "levels": Int32,
+  // The K-bit cell of each station
+  "cell": Int32[],
+  // Cells in use on level 0
+  "cells": Int32,
+  // Trips crossing between level-0 cells
+  "cut": Int64
+}
+
+// The layout graph. The edges at vertex `v` are `[start[v], start[v + 1])`.
+type Graph = { "weight": Int32[], "x": Int32[], "y": Int32[], "start": Int32[], "to": Int32[], "width": Int32[] }
+
+type Edge = { "a": Int32, "b": Int32, "width": Int32 }
+
+val floorDivide = (a: Int64, b: Int64): Int64 =>
+  if a >= 0 then a / b else 0 - (b - 1 - a) / b
+
+// The vertex of each station: stations joined by walks, numbered by their lowest station.
+val contract = (tt: Timetable): Int32[] =>
+  val stations = tt["stations"]
+  val parent = range(0, stations).map(s => s)
+  val root = (s: Int32): Int32 =>
+    var current = s
+    while(() =>
+      if parent[current] == current then
+        return false
+
+      parent[current] = parent[parent[current]]
+      current = parent[current]
+      return true
+    )
+    return current
+  val walks = tt["walks"]
+  range(0, stations).for(p =>
+    range(walks["start"][p], walks["start"][p + 1]).for(w =>
+      parent[root(p)] = root(walks["to"][w])
+    )
+  )
+  val number = arrayAllocateFilled(stations, -1)
+  var count = 0
+  return range(0, stations).map(s =>
+    val top = root(s)
+    if number[top] < 0 then
+      number[top] = count
+      count = count + 1
+    return number[top]
+  )
+
+val microdegrees = (degrees: Float64): Int32 => toInt32(floor(degrees * 1000000.0 + 0.5))
+
+val layoutEdges = (tt: Timetable, vertex: Int32[], vertices: Int32): Edge[] =>
+  val widths: { Int64: Int32 } = {}
+  range(0, lineCount(tt)).for(line =>
+    val trip = tt["lineTrips"][line]
+    val trips = tt["lineTrips"][line + 1] - trip
+    range(tt["tripStart"][trip] + 1, tt["tripStart"][trip + 1]).for(event =>
+      val a = vertex[tt["station"][event - 1]]
+      val b = vertex[tt["station"][event]]
+      if a != b then
+        val key: Int64 = if a < b then a * vertices + b else b * vertices + a
+        widths[key] = (widths[key] ?? 0) + trips
+    )
+  )
+  return widths
+    .keys()
+    .map(key =>
+      {
+        "a": toInt32(key / vertices),
+        "b": toInt32(key % vertices),
+        "width": widths[key] ?? 0
+      }
+    )
+
+val layoutGraph = (tt: Timetable, places: Stations, vertex: Int32[]): Graph =>
+  val vertices = vertex.reduce(0, (most, v) => if v >= most then v + 1 else most)
+  val weight = arrayAllocateFilled(vertices, 0)
+  val sumX: Int64[] = arrayAllocateFilled(vertices, 0i64)
+  val sumY: Int64[] = arrayAllocateFilled(vertices, 0i64)
+  vertex.for((v, s) =>
+    weight[v] = weight[v] + 1
+    sumX[v] = sumX[v] + floorDivide(microdegrees(places["lon"][s]) * 6, 10)
+    sumY[v] = sumY[v] + microdegrees(places["lat"][s])
+  )
+  val edges = layoutEdges(tt, vertex, vertices)
+  val start = arrayAllocateFilled(vertices + 1, 0)
+  edges.for(edge =>
+    start[edge["a"] + 1] = start[edge["a"] + 1] + 1
+    start[edge["b"] + 1] = start[edge["b"] + 1] + 1
+  )
+  range(0, vertices).for(v => start[v + 1] = start[v + 1] + start[v])
+  val to = arrayAllocateFilled(length(edges) * 2, 0)
+  val width = arrayAllocateFilled(length(edges) * 2, 0)
+  val next = start.slice(0)
+  val add = (a: Int32, b: Int32, w: Int32): Null =>
+    to[next[a]] = b
+    width[next[a]] = w
+    next[a] = next[a] + 1
+  edges.for(edge =>
+    add(edge["a"], edge["b"], edge["width"])
+    add(edge["b"], edge["a"], edge["width"])
+  )
+  return {
+    "weight": weight,
+    "x": range(0, vertices).map(v => toInt32(floorDivide(sumX[v], weight[v]))),
+    "y": range(0, vertices).map(v => toInt32(floorDivide(sumY[v], weight[v]))),
+    "start": start,
+    "to": to,
+    "width": width
+  }
+
+// An attempt at a split: `side[i]` says whether the i-th vertex of the set is on side A.
+type Split = {
+  "side": Boolean[],
+  "cut": Int64,
+  // The weight of the lighter side
+  "lighter": Int64
+}
+
+// The vertices of the set taken from the front of `order` while the weight already taken is below
+// `limit` hundredths.
+val taken = (graph: Graph, members: Int32[], order: Int32[], limit: Int32): Int32[] =>
+  val result: Int32[] = []
+  var weight = 0
+  order.while(i =>
+    if 100 * weight >= limit then
+      return false
+
+    result.push(i)
+    weight = weight + graph["weight"][members[i]]
+    return true
+  )
+  return result
+
+// The two splits given by a minimum cut between `sources` and `sinks`, as positions in `members`.
+val cutBetween = (graph: Graph, members: Int32[], local: Int32[], sources: Int32[], sinks: Int32[]): Split[] =>
+  val count = length(members)
+  val source = count
+  val sink = count + 1
+  val net = network(count + 2)
+  members.for((v, i) =>
+    range(graph["start"][v], graph["start"][v + 1]).for(e =>
+      val j = local[graph["to"][e]]
+      if j > i then
+        net.connect(i, j, graph["width"][e], graph["width"][e])
+    )
+  )
+  sources.for(i => net.connect(source, i, INF, 0))
+  sinks.for(i => net.connect(i, sink, INF, 0))
+  val cut = maximumFlow(net, source, sink)
+  return [
+    sourceSide(net, source),
+    notSinkSide(net, sink)
+  ].map(reached =>
+    val side = range(0, count).map(i => reached[i])
+    var a: Int64 = 0
+    var b: Int64 = 0
+    side.for((onA, i) =>
+      if onA then
+        a = a + graph["weight"][members[i]]
+      else
+        b = b + graph["weight"][members[i]]
+    )
+    return {
+      "side": side,
+      "cut": cut,
+      "lighter": if a < b then a else b
+    }
+  )
+
+val DIRECTIONS: Int32 = 4
+
+// How far along sweep `direction` vertex `v` lies.
+val position = (graph: Graph, direction: Int32, v: Int32): Int32 =>
+  val x = graph["x"][v]
+  val y = graph["y"][v]
+  return match direction
+    is 0 => x
+    is 1 => y
+    is 2 => x + y
+    else => x - y
+
+val totalWeight = (graph: Graph, members: Int32[]): Int32 => members.reduce(0, (sum, v) => sum + graph["weight"][v])
+
+// The positions in `members`, a set of vertices in ascending order, sorted along `direction` and
+// then by vertex.
+val sweep = (graph: Graph, members: Int32[], direction: Int32): Int32[] =>
+  range(0, length(members)).sortBy(i => position(graph, direction, members[i]))
+
+// The splits of `members` given by sweeping it in `direction`, if that leaves a source and a sink.
+val attempts = (graph: Graph, members: Int32[], direction: Int32, imbalance: Int32): Split[] =>
+  val count = length(members)
+  val limit = totalWeight(graph, members) * imbalance
+  val order = sweep(graph, members, direction)
+  val sources = taken(graph, members, order, limit)
+  val sinks = taken(graph, members, order.reverse(), limit)
+  val isSource = arrayAllocateFilled(count, false)
+  sources.for(i => isSource[i] = true)
+  if length(sources) == 0 || length(sinks) == 0 || sinks.some(i => isSource[i]) then
+    return []
+
+  val local = arrayAllocateFilled(length(graph["weight"]), -1)
+  members.for((v, i) => local[v] = i)
+  return cutBetween(graph, members, local, sources, sinks)
+
+// The sides of the best of the `splits` of `members`, the earliest winning a tie.
+val choose = (graph: Graph, members: Int32[], splits: Split[]): Boolean[] =>
+  var best: Split | Null = null
+  splits.for(split =>
+    val current = best
+    if split["lighter"] > 0 && (current == null || split["cut"] * current["lighter"] < current["cut"] * split["lighter"]) then
+      best = split
+  )
+  val found = best
+  if found != null then
+    return found["side"]
+
+  val count = length(members)
+  val total = totalWeight(graph, members)
+  val side = arrayAllocateFilled(count, false)
+  var weight = 0
+  sweep(graph, members, 0).for(i =>
+    side[i] = count == 1 || weight < total / 2
+    weight = weight + graph["weight"][members[i]]
+  )
+  return side
+
+// The sides of each of `sets`, trying every direction of every set on the pool.
+val bisect = (graph: Graph, sets: Int32[][], imbalance: Int32, pool: ThreadPool): Boolean[][] | Error =>
+  val shared = frozen(graph)
+  val pending = range(0, length(sets) * DIRECTIONS).map(job =>
+    val members = frozen(sets[job / DIRECTIONS])
+    return pool.poolAsync(() => attempts(shared, members, job % DIRECTIONS, imbalance))
+  )
+  val done = pending.tryMap(promise => await(promise))
+  if done is Error then
+    return done
+
+  return sets.map((members, i) =>
+    choose(
+      graph,
+      members,
+      range(i * DIRECTIONS, (i + 1) * DIRECTIONS).flatMap(job => done[job])
+    )
+  )
+
+export val partition = (tt: Timetable, places: Stations, levels: Int32, imbalance: Int32, threads: Int32): Partition | Error =>
+  val vertex = contract(tt)
+  val graph = layoutGraph(tt, places, vertex)
+  val vertices = length(graph["weight"])
+  val cell = arrayAllocateFilled(vertices, 0)
+  val pool = threadPool(threads)
+  val failed = range(0, levels).findMap(level =>
+    val byCell: { Int32: Int32[] } = {}
+    cell.for((c, v) =>
+      val set = byCell[c] ?? []
+      set.push(v)
+      byCell[c] = set
+    )
+    val sets = byCell.values()
+    val sides = bisect(graph, sets, imbalance, pool)
+    if sides is Error then
+      return sides
+
+    sets.for((members, s) =>
+      members.for((v, i) => cell[v] = cell[v] * 2 + (if sides[s][i] then 0 else 1))
+    )
+    return null
+  )
+  if failed != null then
+    return failed
+
+  var cut: Int64 = 0
+  range(0, vertices).for(v =>
+    range(graph["start"][v], graph["start"][v + 1]).for(e =>
+      val u = graph["to"][e]
+      if u > v && cell[u] != cell[v] then
+        cut = cut + graph["width"][e]
+    )
+  )
+  val used: { Int32: Boolean } = {}
+  cell.for(c => used[c] = true)
+  return {
+    "levels": levels,
+    "cell": vertex.map(v => cell[v]),
+    "cells": length(used.keys()),
+    "cut": cut
+  }
+
+export val partitionCheck = (p: Partition): Int64 => checksum(p["cell"])

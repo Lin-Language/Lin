@@ -1,0 +1,88 @@
+// The command line of SPEC section 8.
+
+import { at, length } from "std/array"
+import { Date, date } from "std/datetime"
+import { while } from "std/iter"
+import { parseInt32 } from "std/number"
+import { error } from "std/object"
+import { cpuCount } from "std/process"
+import { startsWith, substring } from "std/string"
+
+export type Options = { "folder": String, "date": Date, "levels": Int32, "imbalance": Int32, "threads": Int32, "runs": Int32, "queries": Int32, "ranges": String[] }
+
+val dateOf = (text: String): Date | Error =>
+  date(
+    parseInt32(text.substring(0, 4)),
+    parseInt32(text.substring(4, 6)),
+    parseInt32(text.substring(6, 8))
+  )
+
+export val parseOptions = (args: String[]): Options | Error =>
+  val day = date(2027, 1, 12)
+  if day is Error then
+    return day
+
+  val options: Options = {
+    "folder": "",
+    "date": day,
+    "levels": 5,
+    "imbalance": 25,
+    "threads": if cpuCount() < 16 then cpuCount() else 16,
+    "runs": 5,
+    "queries": 10000,
+    "ranges": ["2h", "day"]
+  }
+  var i = 0
+  var failure: Error | Null = null
+  while(() =>
+    if i == length(args) || failure != null then
+      return false
+
+    val name = args[i]
+    val value = args.at(i + 1)
+    if !name.startsWith("--") then
+      options["folder"] = name
+      i = i + 1
+      return true
+
+    if value == null then
+      failure = error("${name} needs a value")
+    else if name == "--date" then
+      val parsed = dateOf(value)
+      if parsed is Error then
+        failure = parsed
+      else
+        options["date"] = parsed
+    else if name == "--levels" then
+      options["levels"] = parseInt32(value)
+    else if name == "--imbalance" then
+      options["imbalance"] = parseInt32(value)
+    else if name == "--threads" then
+      options["threads"] = parseInt32(value)
+    else if name == "--runs" then
+      options["runs"] = parseInt32(value)
+    else if name == "--queries" then
+      options["queries"] = parseInt32(value)
+    else if name == "--ranges" then
+      if value == "all" then
+        options["ranges"] = ["2h", "day"]
+      else if value == "2h" || value == "day" then
+        options["ranges"] = [value]
+      else if value == "off" then
+        options["ranges"] = []
+      else
+        failure = error("--ranges is off, 2h, day or all")
+    else
+      failure = error("unknown option ${name}")
+    i = i + 2
+    return true
+  )
+  if failure != null then
+    return failure
+
+  if options["folder"] == "" then
+    return error(
+      "usage: bench <folder> [--date YYYYMMDD] [--levels K] [--imbalance F] [--threads N] [--runs R] [--queries N] [--ranges off|2h|day|all]"
+    )
+
+  return options

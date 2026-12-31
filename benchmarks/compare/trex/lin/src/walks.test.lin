@@ -1,0 +1,24 @@
+import { expect, run, suite, test, toBe } from "std/test"
+import { INF, Walks, walkArrival } from "./walks"
+
+val walks: Walks = {
+  "start": [0, 1],
+  "to": [1],
+  "windows": [0, 2],
+  "from": [100, 500],
+  "until": [200, 600],
+  "duration": [30, 10]
+}
+
+val tests = suite("walks", [
+  test("waits for a walk to open", () => [expect(walkArrival(walks, 0, 0)).toBe(130)]),
+
+  test("takes a later window once one has closed", () => [
+    expect(walkArrival(walks, 0, 300)).toBe(510)
+  ]),
+
+  test("is closed after the last window", () => [
+    expect(walkArrival(walks, 0, 601)).toBe(INF)
+  ])
+])
+run(tests)

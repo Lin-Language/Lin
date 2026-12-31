@@ -1,0 +1,6 @@
+stop_id,stop_code,stop_name,parent_station,stop_lat,stop_lon
+A,AAA,Alpha,,51.0,0.0
+A1,,Alpha platform 1,A,51.0,0.0
+B,BBB,Bravo,,51.0,0.1
+C,CCC,Charlie,,51.0,0.2
+D,DDD,Delta,,51.0,0.21
