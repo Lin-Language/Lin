@@ -6202,11 +6202,6 @@ fn slp_option() -> Option<String> {
     (bits != 0).then(|| format!("-slp-max-reg-size={bits}"))
 }
 
-/// Inline threshold of a call site which runs at least 60 times as often as its function is
-/// entered, by the static block frequencies: a call inside nested loops. LLVM applies one only
-/// above O2.
-const HOT_CALL_SITE_OPTION: &str = "-locally-hot-callsite-threshold=300";
-
 /// Apply the process-wide LLVM options. Must run before the optimisation pipeline, which reads the
 /// vectoriser's, as well as before object emission, which reads the layout ones.
 fn set_llvm_options() {
@@ -6215,12 +6210,8 @@ fn set_llvm_options() {
     ONCE.call_once(|| {
         let mut options = layout_options();
         // LLVM exits on an option given twice, so one named in `LIN_LAYOUT_FLAGS` takes precedence.
-        let given = |options: &[String], name: &str| options.iter().any(|o| o.trim_start_matches('-').starts_with(name));
-        if !given(&options, "slp-max-reg-size") {
+        if !options.iter().any(|o| o.trim_start_matches('-').starts_with("slp-max-reg-size")) {
             options.extend(slp_option());
-        }
-        if !given(&options, "locally-hot-callsite-threshold") {
-            options.push(HOT_CALL_SITE_OPTION.to_string());
         }
         let argv0 = CString::new("lin").unwrap();
         let args: Vec<CString> = options.into_iter().map(|s| CString::new(s).unwrap()).collect();
