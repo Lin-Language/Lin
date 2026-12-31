@@ -1891,13 +1891,36 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
     }
 }
 
+/// Whether the store or intrinsic `instr` (which may run code it is handed) may replace a list, record or other container something holds: a push, a
+/// number's store and a store among strings and numbers do not. The verifier's own rule, apart from the insertion
+/// pass's, so that a gap in that one is not also a gap here.
+pub(crate) fn may_replace(func: &LinFunction, instr: &Instruction) -> bool {
+    let leaf = |t: &Type| crate::rc_insert::frees_no_container(t);
+    let leaf_list = |t: &Type| matches!(t, Type::Array(e) if leaf(e));
+    match instr {
+        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } | Instruction::FreeCell { ty, .. } | Instruction::CopyInto { ty, .. } => !leaf(ty),
+        Instruction::IndexSet { obj_ty, .. } => !matches!(obj_ty, Type::Array(e) | Type::Map { value: e, .. } if leaf(e)),
+        Instruction::FieldSet { .. } => !crate::rc_insert::writes_scalar_field(instr),
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::Push | Intrinsic::ArrayPush | Intrinsic::FlatArrayPush(_), .. } => false,
+        Instruction::CallIntrinsic { intrinsic, args, .. } => intrinsic_conventions(intrinsic).is_none_or(|c| {
+            args.iter().enumerate().any(|(k, a)| {
+                let ty = func.temp_types.get(a);
+                ty.is_none_or(crate::rc_insert::intrinsic_arg_runs_code) || (c.params.get(k).copied().or(c.vararg) == Some(Convention::Inout) && !ty.is_some_and(leaf_list))
+            })
+        }),
+        _ => false,
+    }
+}
+
 /// The container, on the way from the borrowed read `v` of `c` to whatever holds it all, which `instr` may change or
 /// release while nothing between it and `v` has a reference of its own: `v` then points at a value nothing keeps.
+/// Beyond `c` itself only an instruction which may replace a container counts ([`may_replace`]).
 fn lost_holder(cx: &Cx, st: &State, v: Temp, c: Temp, instr: &Instruction) -> Option<Temp> {
     let (mut read, mut from) = (v, c);
     let mut seen = HashSet::new();
     while seen.insert(cx.rep(from)) {
-        if container_may_change(cx, from, instr)
+        if (read == v || cx.writes.may_replace(cx.func, instr))
+            && container_may_change(cx, from, instr)
             && !stores_into_view_only(cx, read, instr)
             && !cx.keeps.get_or_init(|| crate::append_borrow::Keeps::new(cx.func, cx.writes)).keeps(read, instr)
         {
@@ -2604,7 +2627,11 @@ pub(crate) mod tests {
             run(&f).iter().filter(|v| v.kind == ExactKind::ViewClobbered && v.detail.contains("t3 is a borrowed read")).count()
         };
         assert_eq!(clobbered(vec![]), 0);
-        assert_eq!(clobbered(vec![push(8, 0, 6)]), 1, "a store two containers up was not reported");
+        let replace = Instruction::IndexSet {
+            object: Temp(0), key: Temp(2), value: Temp(6), obj_ty: grid.clone(), key_ty: Type::Int32, val_ty: row.clone(), nonneg: true, proven_inbounds: true,
+        };
+        assert_eq!(clobbered(vec![replace]), 1, "a store two containers up was not reported");
+        assert_eq!(clobbered(vec![push(8, 0, 6)]), 0, "a push two containers up replaces nothing");
     }
 
     fn make(dst: u32) -> Instruction {

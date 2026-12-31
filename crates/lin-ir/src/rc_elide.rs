@@ -1164,6 +1164,9 @@ pub(crate) struct Writes {
     /// the mutators that do nothing to the heap but store into the containers of some of their parameters, and
     /// which parameters those are
     stores_into: HashMap<FuncId, BTreeSet<usize>>,
+    /// the functions which may replace what a list or record holds ([`crate::rc_exact::may_replace`]), or call code
+    /// this module does not show, closed over callers
+    holder_droppers: HashSet<FuncId>,
     /// the functions of the module the analysis ran over
     known: HashSet<FuncId>,
     /// symbols of OTHER modules (imports) the whole-program analysis found unable to mutate the heap; empty unless the
@@ -1224,8 +1227,13 @@ impl Writes {
         // another module can call a function of this one, but only a function value reaches a cell of an earlier call
         let function_values = module.function_values();
         let mut heap_seed: HashSet<FuncId> = HashSet::new();
+        let mut drop_seed: HashSet<FuncId> = HashSet::new();
         for f in &module.functions {
             for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+                let unknown = matches!(i, Instruction::Call { callee, .. } if resolve(callee).is_none() && !matches!(callee, CallTarget::Named(n) if imported_pure.contains(n.as_str())) && !crate::rc_insert::leaf_runtime_call(&f.temp_types, i));
+                if unknown || crate::rc_exact::may_replace(f, i) {
+                    drop_seed.insert(f.id);
+                }
                 match i {
                     Instruction::FieldSet { .. } | Instruction::IndexSet { .. } | Instruction::GlobalValSet { .. } | Instruction::CellSet { .. } => {
                         heap_seed.insert(f.id);
@@ -1281,6 +1289,7 @@ impl Writes {
             }
             set
         };
+        let holder_droppers = close(drop_seed);
         let heap_mutators = close(heap_seed);
         let stores_into = Self::param_stores(module, &resolve, &heap_mutators, &imported_pure);
         let mut may_write = HashMap::new();
@@ -1294,7 +1303,7 @@ impl Writes {
             may_write.insert(key, set);
             outside_writer.insert(key, flag);
         }
-        Writes { by_name, may_write, outside_writer, heap_mutators, stores_into, known: module.functions.iter().map(|f| f.id).collect(), imported_pure, immutable: module.immutable.clone() }
+        Writes { by_name, may_write, outside_writer, heap_mutators, stores_into, holder_droppers, known: module.functions.iter().map(|f| f.id).collect(), imported_pure, immutable: module.immutable.clone() }
     }
 
     /// The functions among `mutators` whose every effect on the heap is a store into a parameter's container
@@ -1382,6 +1391,21 @@ impl Writes {
                 target.is_some_and(|g| self.known.contains(&g) && !self.heap_mutators.contains(&g))
             }
             _ => false,
+        }
+    }
+
+    /// May `instr` drop the reference a list or record is held by, whichever container that is?
+    pub(crate) fn may_replace(&self, func: &LinFunction, instr: &Instruction) -> bool {
+        match instr {
+            Instruction::Call { callee, .. } => {
+                let target = match callee {
+                    CallTarget::Direct(id) => Some(*id),
+                    CallTarget::Named(n) => self.by_name.get(n).copied(),
+                    CallTarget::Indirect(_) => None,
+                };
+                !self.call_leaves_heap(&func.temp_types, instr) && !target.is_some_and(|g| self.known.contains(&g) && !self.holder_droppers.contains(&g))
+            }
+            _ => crate::rc_exact::may_replace(func, instr),
         }
     }
 
