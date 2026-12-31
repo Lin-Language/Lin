@@ -18888,3 +18888,57 @@ print("${await(async(() => 1))}")
     );
     assert_eq!(output, ["[0, 0, 2, 1, 3, 1, 3] 15 q123456789012345", "1"]);
 }
+
+/// The store which lets go of a borrowed value may write a container above the one it was read from,
+/// in an arm or a loop body. (ASan is what tells whether the value was kept.)
+#[test]
+fn a_value_outlives_a_store_above_its_container_in_a_branch() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+
+type Holder = { "lists": String[][] }
+
+val make = (n: Int32): String[][] => range(0, 3).map(i => range(0, 2).map(k => "s${n}${i}${k}"))
+
+val branch = (n: Int32, deep: String[][][]): String =>
+  var turns = 0
+  val row = deep[0][1]
+  if n > 2 then
+    deep[0] = [["new"]]
+    turns = turns + 1
+  else
+    deep[0] = [["new"]]
+    turns = turns + 2
+  return "${row} ${turns}"
+
+val looped = (n: Int32, deep: String[][][]): String =>
+  val row = deep[0][1]
+  range(0, n).for(i =>
+    deep[0] = [["new ${i}"]])
+  return "${row}"
+
+val element = (n: Int32): String =>
+  var turns = 0
+  val deep: Holder[] = [{ "lists": make(n) }]
+  val row = deep[0]["lists"][1]
+  if n > 2 then
+    deep[0] = { "lists": [["new"]] }
+    turns = turns + 1
+  else
+    deep[0] = { "lists": [["new"]] }
+    turns = turns + 2
+  return "${row} ${turns}"
+
+print(branch(3, [make(3)]))
+print(branch(1, [make(1)]))
+print(looped(3, [make(3)]))
+print(element(3))
+print(element(1))
+"#,
+    );
+    assert_eq!(
+        output,
+        [r#"["s310", "s311"] 1"#, r#"["s110", "s111"] 2"#, r#"["s310", "s311"]"#, r#"["s310", "s311"] 1"#, r#"["s110", "s111"] 2"#]
+    );
+}
