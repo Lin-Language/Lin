@@ -6193,7 +6193,7 @@ fn slp_option() -> Option<String> {
 /// Inline threshold of a call site which runs at least 60 times as often as its function is
 /// entered, by the static block frequencies: a call inside nested loops. LLVM applies one only
 /// above O2.
-const HOT_CALL_SITE_OPTION: &str = "-locally-hot-callsite-threshold=525";
+const HOT_CALL_SITE_OPTION: &str = "-locally-hot-callsite-threshold=300";
 
 /// Apply the process-wide LLVM options. Must run before the optimisation pipeline, which reads the
 /// vectoriser's, as well as before object emission, which reads the layout ones.

@@ -39,9 +39,7 @@ val mix = (xs: Int32[], ys: Int32[], i: Int32): Int32 =>
   val c = xs[(b & 1023)] + ys[(b >> 5) & 1023]
   val d = xs[(c & 1023)] * ys[(c >> 7) & 1023]
   val e = xs[(d & 1023)] - ys[(d >> 2) & 1023]
-  val f = xs[(e & 1023)] ^ ys[(e >> 4) & 1023]
-  val g = xs[(f & 1023)] + ys[(f >> 6) & 1023]
-  return a + b + c + d + e + f + g
+  return a + b + c + d + e
 
 val hotCaller = (xs: Int32[], ys: Int32[], rows: Int32): Int32 =>
   var total = 0
