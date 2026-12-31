@@ -95,7 +95,7 @@ fn compare(
         router.run(query);
         tally.queries += 1;
         let found = router.found().to_vec();
-        let pairs: Pairs = found.iter().map(|f| (f.arrival, f.trips)).collect();
+        let pairs = pairs_of(router);
         if pairs != *expected {
             tally.differences += 1;
             if tally.differences <= 3 {
@@ -144,19 +144,24 @@ fn compare_all<R: Router>(
     total
 }
 
-fn tb_all(network: &Network, graph: &Graph, queries: &[Query], threads: usize) -> Vec<Pairs> {
+/// The pairs of every query, computed on several threads.
+fn expected_from<S>(
+    queries: &[Query],
+    threads: usize,
+    state: impl Fn() -> S + Sync,
+    pairs: impl Fn(&mut S, Query) -> Pairs + Sync,
+) -> Vec<Pairs> {
     let size = queries.len().div_ceil(threads.max(1)).max(1);
     thread::scope(|scope| {
         let workers: Vec<_> = queries
             .chunks(size)
             .map(|chunk| {
-                scope.spawn(move || {
-                    let mut tb = TripBased::new(network, graph);
-                    let pairs = |&q: &Query| {
-                        tb.run(q);
-                        tb.found().iter().map(|f| (f.arrival, f.trips)).collect()
-                    };
-                    chunk.iter().map(pairs).collect::<Vec<Pairs>>()
+                scope.spawn(|| {
+                    let mut state = state();
+                    chunk
+                        .iter()
+                        .map(|&q| pairs(&mut state, q))
+                        .collect::<Vec<_>>()
                 })
             })
             .collect();
@@ -167,23 +172,25 @@ fn tb_all(network: &Network, graph: &Graph, queries: &[Query], threads: usize) -
     })
 }
 
-fn raptor_all(t: &Timetable, queries: &[Query], threads: usize) -> Vec<Pairs> {
-    let size = queries.len().div_ceil(threads.max(1)).max(1);
-    thread::scope(|scope| {
-        let workers: Vec<_> = queries
-            .chunks(size)
-            .map(|chunk| {
-                scope.spawn(move || {
-                    let mut raptor = Raptor::new(t);
-                    chunk.iter().map(|&q| raptor.run(q)).collect::<Vec<_>>()
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .flat_map(|w| w.join().unwrap())
-            .collect()
+fn pairs_of(router: &dyn Router) -> Pairs {
+    router
+        .found()
+        .iter()
+        .map(|f| (f.arrival, f.trips))
+        .collect()
+}
+
+fn tb_all(network: &Network, graph: &Graph, queries: &[Query], threads: usize) -> Vec<Pairs> {
+    let tb = || TripBased::new(network, graph);
+    expected_from(queries, threads, tb, |tb, query| {
+        tb.run(query);
+        pairs_of(tb)
     })
+}
+
+fn raptor_all(t: &Timetable, queries: &[Query], threads: usize) -> Vec<Pairs> {
+    let raptor = || Raptor::new(t);
+    expected_from(queries, threads, raptor, |raptor, query| raptor.run(query))
 }
 
 /// The assumptions the algorithms make about the timetable.
