@@ -1,7 +1,7 @@
 // Maximum flow by Dinic's algorithm, and the two minimum cuts it leaves.
 
 import { arrayAllocateFilled, length, push, slice } from "std/array"
-import { for, map, range, while } from "std/iter"
+import { map, while } from "std/iter"
 import { INF } from "./walks"
 
 // Arcs are stored in pairs, so arc `a ^ 1` is the reverse of `a`. The arcs out of a node form a

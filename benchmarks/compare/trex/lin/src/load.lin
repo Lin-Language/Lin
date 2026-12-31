@@ -15,22 +15,22 @@ export val load = (folder: String, date: Date): Loaded | Error =>
 
   return { "timetable": buildTimetable(feed), "places": feed["stations"] }
 
-export val loadCheck = (tt: Timetable): Int64 =>
+export val loadCheck = (timetable: Timetable): Int64 =>
   var h: Int64 = 0
-  range(0, eventCount(tt)).for(e =>
-    val pickUp = if (tt["flags"][e] & PICK_UP) != 0u8 then 1 else 0
-    val setDown = if (tt["flags"][e] & SET_DOWN) != 0u8 then 2 else 0
-    h = mix(h, tt["station"][e])
-    h = mix(h, tt["arrival"][e])
-    h = mix(h, tt["departure"][e])
+  range(0, eventCount(timetable)).for(e =>
+    val pickUp = if (timetable["flags"][e] & PICK_UP) != 0u8 then 1 else 0
+    val setDown = if (timetable["flags"][e] & SET_DOWN) != 0u8 then 2 else 0
+    h = mix(h, timetable["station"][e])
+    h = mix(h, timetable["arrival"][e])
+    h = mix(h, timetable["departure"][e])
     h = mix(h, pickUp + setDown)
   )
-  range(0, lineCount(tt)).for(l => h = mix(h, tt["lineTrips"][l]))
-  range(0, tt["stations"]).for(s => h = mix(h, tt["change"][s]))
-  val walks = tt["walks"]
-  range(0, tt["stations"]).for(s =>
-    range(walks["start"][s], walks["start"][s + 1]).for(w =>
-      h = mix(h, s)
+  range(0, lineCount(timetable)).for(line => h = mix(h, timetable["lineTrips"][line]))
+  range(0, timetable["stations"]).for(station => h = mix(h, timetable["change"][station]))
+  val walks = timetable["walks"]
+  range(0, timetable["stations"]).for(station =>
+    range(walks["start"][station], walks["start"][station + 1]).for(w =>
+      h = mix(h, station)
       h = mix(h, walks["to"][w])
       range(walks["windows"][w], walks["windows"][w + 1]).for(i =>
         h = mix(h, walks["from"][i])

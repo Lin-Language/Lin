@@ -1,0 +1,177 @@
+// Journeys of more trips than the range query's tables start with columns for.
+
+import { date } from "std/datetime"
+import { writeFile, withTempDir } from "std/fs"
+import { concat, flatMap, map, range, findMap } from "std/iter"
+import { join, padStart } from "std/string"
+import { expect, run, suite, test, toBe } from "std/test"
+import { load } from "./load"
+import { buildOverlays } from "./overlays"
+import { partition } from "./partition"
+import { buildNetwork, targetsOf } from "./network"
+import { createScratch } from "./scratch"
+import { createProfile, rangeTrex, rangeTripBased } from "./range"
+import { computeRanks } from "./ranks"
+import { computeTransfers } from "./transfers"
+
+// Stations of a chain, each a trip of five minutes from the last, ten minutes apart
+val STATIONS: Int32 = 40
+
+val clock = (minutes: Int32): String =>
+  "${"${minutes / 60}".padStart(2, "0")}:${"${minutes % 60}".padStart(2, "0")}:00"
+
+// Stations are numbered in the order of their ids
+val id = (station: Int32): String => "S${"${station}".padStart(2, "0")}"
+
+val stop = (station: Int32, minutes: Int32, trip: String, sequence: Int32): String =>
+  "${trip},${clock(minutes)},${clock(minutes)},${id(station)},${sequence},0,0"
+
+// Two runs along the chain, from 06:00 and from 07:00, and a slow direct trip to the end. A trip of
+// `calls` calls, too late to matter, decides how wide the table of positions is.
+val writeChain = (folder: String, calls: Int32): Null | Error =>
+  val legs = range(0, 2).flatMap(hour =>
+    range(0, STATIONS - 1).map(i => { "trip": "t${hour}_${i}", "from": i, "at": 360 + 60 * hour + 10 * i })
+  )
+  val stopTimes = legs.flatMap(leg =>
+    [
+      stop(leg["from"], leg["at"], leg["trip"], 1),
+      stop(leg["from"] + 1, leg["at"] + 5, leg["trip"], 2)
+    ]
+  )
+  val late = range(0, calls).map(i => stop(i % 2, 1320 + i / 10, "late", i + 1))
+  val files = [
+    {
+      "name": "stops.txt",
+      "lines": ["stop_id,stop_code,stop_name,parent_station,stop_lat,stop_lon"].concat(range(0, STATIONS).map(i => "${id(i)},,${id(i)},,51.0,${i}.0"))
+    },
+    {
+      "name": "trips.txt",
+      "lines": ["route_id,service_id,trip_id", "r,daily,direct", "r,daily,late"].concat(legs.map(leg => "r,daily,${leg["trip"]}"))
+    },
+    {
+      "name": "stop_times.txt",
+      "lines": [
+        "trip_id,arrival_time,departure_time,stop_id,stop_sequence,pickup_type,drop_off_type"
+      ]
+        .concat(stopTimes)
+        .concat([
+          stop(0, 360, "direct", 1),
+          stop(STATIONS - 1, 1200, "direct", 2)
+        ])
+        .concat(late)
+    },
+    {
+      "name": "transfers.txt",
+      "lines": ["from_stop_id,to_stop_id,transfer_type,min_transfer_time"]
+    },
+    {
+      "name": "calendar.txt",
+      "lines": [
+        "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date",
+        "daily,1,1,1,1,1,1,1,20270101,20271231"
+      ]
+    },
+    {
+      "name": "calendar_dates.txt",
+      "lines": ["service_id,date,exception_type"]
+    }
+  ]
+  return files.findMap(file => writeFile("${folder}/${file["name"]}", "${file["lines"].join("\n")}\n"))
+
+// Ask for near and far stations in turn, so that each widening is followed by queries on the first
+// columns and on columns already made.
+val checkChain = (calls: Int32) =>
+  val day = date(2027, 1, 12)
+  if day is Error then
+    return [expect(day["message"]).toBe("")]
+
+  val loaded = withTempDir(folder =>
+    val written = writeChain(folder, calls)
+    return if written is Error then written else load(folder, day)
+  )
+  if loaded is Error then
+    return [expect(loaded["message"]).toBe("")]
+
+  val timetable = loaded["timetable"]
+  val transfers = computeTransfers(timetable, 2)
+  if transfers is Error then
+    return [expect(transfers["message"]).toBe("")]
+
+  val cells = partition(timetable, loaded["places"], 2, 25, 2)
+  if cells is Error then
+    return [expect(cells["message"]).toBe("")]
+
+  val ranks = computeRanks(timetable, transfers, cells, 2)
+  if ranks is Error then
+    return [expect(ranks["message"]).toBe("")]
+
+  val overlays = buildOverlays(timetable, transfers, cells, ranks)
+  val network = buildNetwork(timetable)
+  val targets = targetsOf(timetable, transfers)
+  val scratch = createScratch(timetable, cells["levels"])
+  val profile = createProfile(network)
+  val tripBased = (target: Int32): Int32[] =>
+    rangeTripBased(network, targets, scratch, profile, {
+      "source": 0,
+      "target": target,
+      "from": 21600,
+      "to": 25200
+    })
+    return profile["triples"]
+  val trex = (target: Int32): Int32[] =>
+    rangeTrex(network, overlays, scratch, profile, {
+      "source": 0,
+      "target": target,
+      "from": 21600,
+      "to": 25200
+    })
+    return profile["triples"]
+  // The run from 07:00 and then that from 06:00, and the direct trip which leaves with it
+  val three = [
+    25200,
+    26700,
+    3,
+    21600,
+    23100,
+    3
+  ]
+  val twenty = [
+    25200,
+    36900,
+    20,
+    21600,
+    33300,
+    20
+  ]
+  val end = [
+    25200,
+    48300,
+    39,
+    21600,
+    72000,
+    1,
+    21600,
+    44700,
+    39
+  ]
+  val far = STATIONS - 1
+  return [
+    expect(tripBased(3)).toBe(three),
+    expect(tripBased(20)).toBe(twenty),
+    expect(tripBased(3)).toBe(three),
+    expect(tripBased(far)).toBe(end),
+    expect(tripBased(3)).toBe(three),
+    expect(tripBased(20)).toBe(twenty),
+    expect(trex(3)).toBe(three),
+    expect(trex(20)).toBe(twenty),
+    expect(trex(far)).toBe(end),
+    expect(trex(3)).toBe(three),
+    expect(trex(far)).toBe(end)
+  ]
+
+val tests = suite("range", [
+  test("widens the table of bytes in the middle of a query", () => checkChain(2)),
+
+  test("widens the table of shorts in the middle of a query", () => checkChain(300))
+])
+run(tests)

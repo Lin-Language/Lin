@@ -1,9 +1,10 @@
 // The lines, trips and events of SPEC section 2, as flat arrays.
 
 import { arrayAllocateFilled, length, push, slice, sortBy } from "std/array"
-import { every, find, for, map, range, reduce } from "std/iter"
-import { mix } from "./check"
+import { every, find, for, range, reduce, while } from "std/iter"
 import { Feed, PICK_UP } from "./feed"
+import { mix } from "./check"
+import { toStarts } from "./lists"
 import { Walks } from "./walks"
 
 // Line `l` owns trips `[lineTrips[l], lineTrips[l + 1])`, trip `t` owns events
@@ -11,13 +12,33 @@ import { Walks } from "./walks"
 // `[boardStart[s], boardStart[s + 1])`.
 export type Timetable = { "stations": Int32, "change": Int32[], "walks": Walks, "lineTrips": Int32[], "tripLine": Int32[], "tripStart": Int32[], "eventTrip": Int32[], "station": Int32[], "arrival": Int32[], "departure": Int32[], "flags": UInt8[], "boardStart": Int32[], "boardLine": Int32[], "boardPosition": Int32[] }
 
-export val tripCount = (tt: Timetable): Int32 => length(tt["tripLine"])
+export val tripCount = (timetable: Timetable): Int32 => length(timetable["tripLine"])
 
-export val lineCount = (tt: Timetable): Int32 => length(tt["lineTrips"]) - 1
+export val lineCount = (timetable: Timetable): Int32 => length(timetable["lineTrips"]) - 1
 
-export val eventCount = (tt: Timetable): Int32 => length(tt["station"])
+export val eventCount = (timetable: Timetable): Int32 => length(timetable["station"])
 
-export val tripLength = (tt: Timetable, trip: Int32): Int32 => tt["tripStart"][trip + 1] - tt["tripStart"][trip]
+export val tripLength = (timetable: Timetable, trip: Int32): Int32 => timetable["tripStart"][trip + 1] - timetable["tripStart"][trip]
+
+// The first trip of `line` departing position `position` at or after `time`, or `null`.
+export val earliestTrip = (timetable: Timetable, line: Int32, position: Int32, time: Int32): Int32 | Null =>
+  val tripStart = timetable["tripStart"]
+  val departure = timetable["departure"]
+  val end = timetable["lineTrips"][line + 1]
+  var low = timetable["lineTrips"][line]
+  var high = end
+  while(() =>
+    if low >= high then
+      return false
+
+    val middle = (low + high) / 2
+    if departure[tripStart[middle] + position] < time then
+      low = middle + 1
+    else
+      high = middle
+    return true
+  )
+  return if low < end then low else null
 
 type Line = {
   // The first instance put on the line, which gives its pattern
@@ -80,7 +101,7 @@ export val buildTimetable = (feed: Feed): Timetable =>
   val to = feed["instances"]["to"]
   val shift = feed["instances"]["shift"]
   val stations = length(feed["change"])
-  val tt: Timetable = {
+  val timetable: Timetable = {
     "stations": stations,
     "change": feed["change"],
     "walks": feed["walks"],
@@ -99,33 +120,33 @@ export val buildTimetable = (feed: Feed): Timetable =>
   val lines = groupLines(feed)
   lines.for((line, l) =>
     line["instances"].for(i =>
-      val trip = length(tt["tripLine"])
+      val trip = length(timetable["tripLine"])
       range(from[i], to[i]).for(call =>
-        tt["eventTrip"].push(trip)
-        tt["station"].push(calls["station"][call])
-        tt["arrival"].push(calls["arrival"][call] + shift[i])
-        tt["departure"].push(calls["departure"][call] + shift[i])
-        tt["flags"].push(calls["flags"][call])
+        timetable["eventTrip"].push(trip)
+        timetable["station"].push(calls["station"][call])
+        timetable["arrival"].push(calls["arrival"][call] + shift[i])
+        timetable["departure"].push(calls["departure"][call] + shift[i])
+        timetable["flags"].push(calls["flags"][call])
       )
-      tt["tripLine"].push(l)
-      tt["tripStart"].push(length(tt["station"]))
+      timetable["tripLine"].push(l)
+      timetable["tripStart"].push(length(timetable["station"]))
     )
-    tt["lineTrips"].push(length(tt["tripLine"]))
+    timetable["lineTrips"].push(length(timetable["tripLine"]))
   )
-  addBoardings(tt)
-  return tt
+  addBoardings(timetable)
+  return timetable
 
 // The (line, position) pairs picking up at each station, in order.
-val addBoardings = (tt: Timetable): Null =>
-  val start = tt["boardStart"]
-  val station = tt["station"]
+val addBoardings = (timetable: Timetable): Null =>
+  val start = timetable["boardStart"]
+  val station = timetable["station"]
   // Calls of the first trip of each line that pick up
   val boardings = (f: (Int32, Int32, Int32) => Null): Null =>
-    range(0, lineCount(tt)).for(line =>
-      val trip = tt["lineTrips"][line]
-      val first = tt["tripStart"][trip]
-      range(first, tt["tripStart"][trip + 1]).for(event =>
-        if (tt["flags"][event] & PICK_UP) != 0u8 then
+    range(0, lineCount(timetable)).for(line =>
+      val trip = timetable["lineTrips"][line]
+      val first = timetable["tripStart"][trip]
+      range(first, timetable["tripStart"][trip + 1]).for(event =>
+        if (timetable["flags"][event] & PICK_UP) != 0u8 then
           f(station[event], line, event - first)
       )
     )
@@ -133,16 +154,16 @@ val addBoardings = (tt: Timetable): Null =>
     start[s + 1] = start[s + 1] + 1
     return null
   )
-  range(0, tt["stations"]).for(s => start[s + 1] = start[s + 1] + start[s])
-  val total = start[tt["stations"]]
+  toStarts(start)
+  val total = start[timetable["stations"]]
   val next = start.slice(0)
   range(0, total).for(i =>
-    tt["boardLine"].push(0)
-    tt["boardPosition"].push(0)
+    timetable["boardLine"].push(0)
+    timetable["boardPosition"].push(0)
   )
   boardings((s, line, position) =>
-    tt["boardLine"][next[s]] = line
-    tt["boardPosition"][next[s]] = position
+    timetable["boardLine"][next[s]] = line
+    timetable["boardPosition"][next[s]] = position
     next[s] = next[s] + 1
     return null
   )

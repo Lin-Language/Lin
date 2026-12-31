@@ -8,6 +8,7 @@ import { keys, values } from "std/object"
 import { toInt32 } from "std/number"
 import { checksum } from "./check"
 import { Stations } from "./feed"
+import { toStarts } from "./lists"
 import { connect, maximumFlow, network, notSinkSide, sourceSide } from "./flow"
 import { Timetable, lineCount } from "./timetable"
 import { INF } from "./walks"
@@ -31,11 +32,11 @@ val floorDivide = (a: Int64, b: Int64): Int64 =>
   if a >= 0 then a / b else 0 - (b - 1 - a) / b
 
 // The vertex of each station: stations joined by walks, numbered by their lowest station.
-val contract = (tt: Timetable): Int32[] =>
-  val stations = tt["stations"]
-  val parent = range(0, stations).map(s => s)
-  val root = (s: Int32): Int32 =>
-    var current = s
+val contract = (timetable: Timetable): Int32[] =>
+  val stations = timetable["stations"]
+  val parent = range(0, stations).map(station => station)
+  val root = (station: Int32): Int32 =>
+    var current = station
     while(() =>
       if parent[current] == current then
         return false
@@ -45,16 +46,16 @@ val contract = (tt: Timetable): Int32[] =>
       return true
     )
     return current
-  val walks = tt["walks"]
-  range(0, stations).for(p =>
-    range(walks["start"][p], walks["start"][p + 1]).for(w =>
-      parent[root(p)] = root(walks["to"][w])
+  val walks = timetable["walks"]
+  range(0, stations).for(station =>
+    range(walks["start"][station], walks["start"][station + 1]).for(w =>
+      parent[root(station)] = root(walks["to"][w])
     )
   )
   val number = arrayAllocateFilled(stations, -1)
   var count = 0
-  return range(0, stations).map(s =>
-    val top = root(s)
+  return range(0, stations).map(station =>
+    val top = root(station)
     if number[top] < 0 then
       number[top] = count
       count = count + 1
@@ -63,14 +64,14 @@ val contract = (tt: Timetable): Int32[] =>
 
 val microdegrees = (degrees: Float64): Int32 => toInt32(floor(degrees * 1000000.0 + 0.5))
 
-val layoutEdges = (tt: Timetable, vertex: Int32[], vertices: Int32): Edge[] =>
+val layoutEdges = (timetable: Timetable, vertex: Int32[], vertices: Int32): Edge[] =>
   val widths: { Int64: Int32 } = {}
-  range(0, lineCount(tt)).for(line =>
-    val trip = tt["lineTrips"][line]
-    val trips = tt["lineTrips"][line + 1] - trip
-    range(tt["tripStart"][trip] + 1, tt["tripStart"][trip + 1]).for(event =>
-      val a = vertex[tt["station"][event - 1]]
-      val b = vertex[tt["station"][event]]
+  range(0, lineCount(timetable)).for(line =>
+    val trip = timetable["lineTrips"][line]
+    val trips = timetable["lineTrips"][line + 1] - trip
+    range(timetable["tripStart"][trip] + 1, timetable["tripStart"][trip + 1]).for(event =>
+      val a = vertex[timetable["station"][event - 1]]
+      val b = vertex[timetable["station"][event]]
       if a != b then
         val key: Int64 = if a < b then a * vertices + b else b * vertices + a
         widths[key] = (widths[key] ?? 0) + trips
@@ -86,7 +87,7 @@ val layoutEdges = (tt: Timetable, vertex: Int32[], vertices: Int32): Edge[] =>
       }
     )
 
-val layoutGraph = (tt: Timetable, places: Stations, vertex: Int32[]): Graph =>
+val layoutGraph = (timetable: Timetable, places: Stations, vertex: Int32[]): Graph =>
   val vertices = vertex.reduce(0, (most, v) => if v >= most then v + 1 else most)
   val weight = arrayAllocateFilled(vertices, 0)
   val sumX: Int64[] = arrayAllocateFilled(vertices, 0i64)
@@ -96,13 +97,13 @@ val layoutGraph = (tt: Timetable, places: Stations, vertex: Int32[]): Graph =>
     sumX[v] = sumX[v] + floorDivide(microdegrees(places["lon"][s]) * 6, 10)
     sumY[v] = sumY[v] + microdegrees(places["lat"][s])
   )
-  val edges = layoutEdges(tt, vertex, vertices)
+  val edges = layoutEdges(timetable, vertex, vertices)
   val start = arrayAllocateFilled(vertices + 1, 0)
   edges.for(edge =>
     start[edge["a"] + 1] = start[edge["a"] + 1] + 1
     start[edge["b"] + 1] = start[edge["b"] + 1] + 1
   )
-  range(0, vertices).for(v => start[v + 1] = start[v + 1] + start[v])
+  toStarts(start)
   val to = arrayAllocateFilled(length(edges) * 2, 0)
   val width = arrayAllocateFilled(length(edges) * 2, 0)
   val next = start.slice(0)
@@ -258,9 +259,9 @@ val bisect = (graph: Graph, sets: Int32[][], imbalance: Int32, pool: ThreadPool)
     )
   )
 
-export val partition = (tt: Timetable, places: Stations, levels: Int32, imbalance: Int32, threads: Int32): Partition | Error =>
-  val vertex = contract(tt)
-  val graph = layoutGraph(tt, places, vertex)
+export val partition = (timetable: Timetable, places: Stations, levels: Int32, imbalance: Int32, threads: Int32): Partition | Error =>
+  val vertex = contract(timetable)
+  val graph = layoutGraph(timetable, places, vertex)
   val vertices = length(graph["weight"])
   val cell = arrayAllocateFilled(vertices, 0)
   val pool = threadPool(threads)

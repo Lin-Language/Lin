@@ -7,7 +7,8 @@ import { keys } from "std/object"
 import { parseFloat64, parseInt32, toInt32 } from "std/number"
 import { dateNumber, horizon, readServices, Day, WEEKDAYS } from "./calendar"
 import { readTable, secondsOfDay } from "./gtfs"
-import { INF, Walks } from "./walks"
+import { toStarts } from "./lists"
+import { Walks } from "./walks"
 
 export val PICK_UP: UInt8 = 1u8
 export val SET_DOWN: UInt8 = 2u8
@@ -69,6 +70,7 @@ val readStops = (folder: String): Stops | Error =>
   if read is Error then
     return read
 
+  // Up at most ten parents
   val station = range(0, length(ids)).map(stop =>
     var current = stop
     var steps = 0
@@ -170,21 +172,21 @@ val readCalls = (folder: String, stops: Stops, trips: Trips): Calls | Error =>
 val groupByTrip = (trips: Trips, trip: Int32[], sequence: Int32[], rows: Calls): Calls =>
   val from = trips["from"]
   val to = trips["to"]
-  trip.for(t => to[t] = to[t] + 1)
+  trip.for(id => to[id] = to[id] + 1)
   var total = 0
-  range(0, length(from)).for(t =>
-    from[t] = total
-    total = total + to[t]
-    to[t] = from[t]
+  range(0, length(from)).for(id =>
+    from[id] = total
+    total = total + to[id]
+    to[id] = from[id]
   )
   val order = arrayAllocateFilled(length(trip), 0)
-  trip.for((t, row) =>
-    order[to[t]] = row
-    to[t] = to[t] + 1
+  trip.for((id, row) =>
+    order[to[id]] = row
+    to[id] = to[id] + 1
   )
-  range(0, length(from)).for(t =>
-    val start = from[t]
-    val end = to[t]
+  range(0, length(from)).for(id =>
+    val start = from[id]
+    val end = to[id]
     val unsorted = range(start + 1, end).some(i => sequence[order[i]] < sequence[order[i - 1]])
     if unsorted then
       order
@@ -381,7 +383,7 @@ val walkTable = (windows: { Int64: Window[] }, numberOf: Int32[]): Walks =>
       )
     result["windows"].push(length(result["from"]))
   )
-  range(0, stations).for(p => result["start"][p + 1] = result["start"][p + 1] + result["start"][p])
+  toStarts(result["start"])
   return result
 
 export val readFeed = (folder: String, date: Date): Feed | Error =>

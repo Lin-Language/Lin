@@ -2,13 +2,12 @@
 
 import { for, map, range } from "std/iter"
 import { Date, fromEpochDay, toEpochDay, weekday } from "std/datetime"
-import { push } from "std/array"
 import { parseInt32, toInt32 } from "std/number"
 import { replaceAll } from "std/string"
 import { readTable } from "./gtfs"
 
 // Days are numbered by their offset from the day before the service date: D-1 is 0, D+2 is 3.
-export val DAYS = 4
+val DAYS = 4
 
 export type Day = {
   // As YYYYMMDD

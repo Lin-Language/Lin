@@ -1,10 +1,11 @@
 // The rank of each transfer, SPEC section 5.
 
-import { arrayAllocateFilled, length, pop, push, slice } from "std/array"
+import { arrayAllocateFilled, length, push } from "std/array"
 import { ThreadPool, await, frozen, poolAsync, threadPool } from "std/async"
 import { findMap, for, map, range, reduce, tryMap, while } from "std/iter"
 import { toUInt8 } from "std/number"
 import { chunkStart, mix } from "./check"
+import { clear } from "./lists"
 import { Partition } from "./partition"
 import { Timetable, tripCount } from "./timetable"
 import { Transfers } from "./transfers"
@@ -21,71 +22,53 @@ export type Ranks = {
 // already queued, or the event after its last.
 type Search = { "from": Int32[], "to": Int32[], "parent": Int32[], "transfer": Int32[], "marked": Boolean[], "reached": Int32[], "touched": Int32[] }
 
-val createSearch = (tt: Timetable): Search =>
+val createSearch = (timetable: Timetable): Search =>
   {
     "from": [],
     "to": [],
     "parent": [],
     "transfer": [],
     "marked": [],
-    "reached": range(0, tripCount(tt)).map(t => tt["tripStart"][t + 1]),
+    "reached": range(0, tripCount(timetable)).map(trip => timetable["tripStart"][trip + 1]),
     "touched": []
   }
 
-// Queue the events of the trip of `event` from there on, unless already covered.
-val enqueue = (search: Search, tt: Timetable, event: Int32, parent: Int32, transfer: Int32): Null =>
-  if event < search["reached"][tt["eventTrip"][event]] then
-    search.append(tt, event, parent, transfer)
-
 // Add the segment, and cover its events on the later trips of its line.
-val append = (search: Search, tt: Timetable, event: Int32, parent: Int32, transfer: Int32): Null =>
-  val trip = tt["eventTrip"][event]
+val append = (search: Search, timetable: Timetable, event: Int32, parent: Int32, transfer: Int32): Null =>
+  val trip = timetable["eventTrip"][event]
   val reached = search["reached"]
   search["from"].push(event)
   search["to"].push(reached[trip])
   search["parent"].push(parent)
   search["transfer"].push(transfer)
   search["marked"].push(false)
-  val tripStart = tt["tripStart"]
+  val tripStart = timetable["tripStart"]
   val position = event - tripStart[trip]
-  val end = tt["lineTrips"][tt["tripLine"][trip] + 1]
-  var later = trip
-  while(() =>
-    if later >= end || reached[later] <= tripStart[later] + position then
+  val end = timetable["lineTrips"][timetable["tripLine"][trip] + 1]
+  range(trip, end).while(later =>
+    if reached[later] <= tripStart[later] + position then
       return false
 
     if reached[later] == tripStart[later + 1] then
       search["touched"].push(later)
     reached[later] = tripStart[later] + position
-    later = later + 1
     return true
   )
 
-val reset = (search: Search, tt: Timetable): Null =>
+// Queue the events of the trip of `event` from there on, unless already covered.
+val enqueue = (search: Search, timetable: Timetable, event: Int32, parent: Int32, transfer: Int32): Null =>
+  if event < search["reached"][timetable["eventTrip"][event]] then
+    search.append(timetable, event, parent, transfer)
+
+val reset = (search: Search, timetable: Timetable): Null =>
   val reached = search["reached"]
-  search["touched"].for(t => reached[t] = tt["tripStart"][t + 1])
+  search["touched"].for(trip => reached[trip] = timetable["tripStart"][trip + 1])
   clear(search["touched"])
   clear(search["from"])
   clear(search["to"])
   clear(search["parent"])
   clear(search["transfer"])
-  val marked = search["marked"]
-  while(() =>
-    if length(marked) == 0 then
-      return false
-
-    marked.pop()
-    return true
-  )
-
-val clear = (list: Int32[]): Null =>
-  while(() =>
-    if length(list) == 0 then
-      return false
-
-    list.pop()
-    return true
-  )
+  clear(search["marked"])
 
 // Add the transfers which led to `segment` to `found`, once each. `seen` holds a bit per transfer.
 val collect = (search: Search, segment: Int32, seen: Int32[], found: Int32[]): Null =>
@@ -144,11 +127,11 @@ val keep = (previous: Followed, rank: UInt8[], lowest: UInt8): Followed =>
 
 // The transfers needed to cross a cell on level `level`, by the searches from `entries[first..end]`,
 // each the event before a trip enters the cell.
-val searchCells = (tt: Timetable, followed: Followed, total: Int32, cellOf: Int32[], level: Int32, entries: Int32[], first: Int32, end: Int32): Int32[] =>
-  val search = createSearch(tt)
+val searchCells = (timetable: Timetable, followed: Followed, total: Int32, cellOf: Int32[], level: Int32, entries: Int32[], first: Int32, end: Int32): Int32[] =>
+  val search = createSearch(timetable)
   val found: Int32[] = []
   val seen = arrayAllocateFilled(total / 32 + 1, 0)
-  val station = tt["station"]
+  val station = timetable["station"]
   val start = followed["start"]
   val boarded = followed["to"]
   val ids = followed["id"]
@@ -156,7 +139,7 @@ val searchCells = (tt: Timetable, followed: Followed, total: Int32, cellOf: Int3
   range(first, end).for(e =>
     val entry = entries[e]
     val cell = cellOf[station[entry + 1]]
-    search.enqueue(tt, entry + 1, -1, -1)
+    search.enqueue(timetable, entry + 1, -1, -1)
     var segment = 0
     while(() =>
       if segment == length(search["from"]) then
@@ -172,8 +155,8 @@ val searchCells = (tt: Timetable, followed: Followed, total: Int32, cellOf: Int3
           search.collect(segment, seen, found)
           return false
 
-        range(start[event], start[event + 1]).for(t =>
-          search.enqueue(tt, boarded[t] + 1, segment, if numbered then ids[t] else t)
+        range(start[event], start[event + 1]).for(i =>
+          search.enqueue(timetable, boarded[i] + 1, segment, if numbered then ids[i] else i)
         )
         event = event + 1
         return true
@@ -181,26 +164,26 @@ val searchCells = (tt: Timetable, followed: Followed, total: Int32, cellOf: Int3
       segment = segment + 1
       return true
     )
-    search.reset(tt)
+    search.reset(timetable)
   )
   return found
 
 // The events before a trip passes into another cell.
-val entriesOf = (tt: Timetable, cellOf: Int32[]): Int32[] =>
-  val station = tt["station"]
+val entriesOf = (timetable: Timetable, cellOf: Int32[]): Int32[] =>
+  val station = timetable["station"]
   val entries: Int32[] = []
-  range(0, tripCount(tt)).for(trip =>
-    range(tt["tripStart"][trip], tt["tripStart"][trip + 1] - 1).for(event =>
+  range(0, tripCount(timetable)).for(trip =>
+    range(timetable["tripStart"][trip], timetable["tripStart"][trip + 1] - 1).for(event =>
       if cellOf[station[event]] != cellOf[station[event + 1]] then
         entries.push(event)
     )
   )
   return entries
 
-val searchLevel = (tt: Timetable, followed: Followed, total: Int32, cellOf: Int32[], level: Int32, entries: Int32[], pool: ThreadPool, threads: Int32): Int32[][] | Error =>
+val searchLevel = (timetable: Timetable, followed: Followed, total: Int32, cellOf: Int32[], level: Int32, entries: Int32[], pool: ThreadPool, threads: Int32): Int32[][] | Error =>
   val count = length(entries)
   if threads <= 1 then
-    return [searchCells(tt, followed, total, cellOf, level, entries, 0, count)]
+    return [searchCells(timetable, followed, total, cellOf, level, entries, 0, count)]
 
   val cells = frozen(cellOf)
   val pending = frozen(entries)
@@ -208,15 +191,15 @@ val searchLevel = (tt: Timetable, followed: Followed, total: Int32, cellOf: Int3
   val running = range(0, chunks).map(chunk =>
     val first = chunkStart(count, chunk, chunks)
     val end = chunkStart(count, chunk + 1, chunks)
-    return pool.poolAsync(() => searchCells(tt, followed, total, cells, level, pending, first, end))
+    return pool.poolAsync(() => searchCells(timetable, followed, total, cells, level, pending, first, end))
   )
   return running.tryMap(promise => await(promise))
 
-export val computeRanks = (tt: Timetable, transfers: Transfers, cells: Partition, threads: Int32): Ranks | Error =>
+export val computeRanks = (timetable: Timetable, transfers: Transfers, cells: Partition, threads: Int32): Ranks | Error =>
   val rank: UInt8[] = arrayAllocateFilled(length(transfers["to"]), 0u8)
   val levels = cells["levels"]
   val pool = threadPool(threads)
-  val sharedTimetable = if threads > 1 then frozen(tt) else tt
+  val sharedTimetable = if threads > 1 then frozen(timetable) else timetable
   val total = length(transfers["to"])
   val all: Followed = {
     "start": transfers["start"],
@@ -227,7 +210,7 @@ export val computeRanks = (tt: Timetable, transfers: Transfers, cells: Partition
   var searches: Int64 = 0
   val failed = range(0, levels).findMap(level =>
     val cellOf = cells["cell"].map(c => c >> level)
-    val entries = entriesOf(tt, cellOf)
+    val entries = entriesOf(timetable, cellOf)
     searches = searches + length(entries)
     if level > 0 then
       val kept = keep(followed, rank, toUInt8(level))
@@ -237,7 +220,7 @@ export val computeRanks = (tt: Timetable, transfers: Transfers, cells: Partition
       return found
 
     val raised = toUInt8(level + 1)
-    found.for(part => part.for(t => rank[t] = raised))
+    found.for(part => part.for(transfer => rank[transfer] = raised))
     return null
   )
   if failed != null then

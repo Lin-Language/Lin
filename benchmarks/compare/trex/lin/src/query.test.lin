@@ -3,7 +3,10 @@ import { expect, run, suite, test, toBe } from "std/test"
 import { fixture } from "./fixture"
 import { buildOverlays } from "./overlays"
 import { partition } from "./partition"
-import { buildNetwork, createScratch, queryTrex, queryTripBased, targetsOf, trexLegs, tripBasedLegs } from "./query"
+import { trexLegs, tripBasedLegs } from "./legs"
+import { buildNetwork, targetsOf } from "./network"
+import { queryTrex, queryTripBased } from "./query"
+import { createScratch } from "./scratch"
 import { createProfile, rangeTrex, rangeTripBased } from "./range"
 import { computeRanks } from "./ranks"
 import { computeTransfers } from "./transfers"
@@ -14,23 +17,23 @@ val tests = suite("query", [
     if loaded is Error then
       return [expect(loaded["message"]).toBe("")]
 
-    val tt = loaded["timetable"]
-    val transfers = computeTransfers(tt, 2)
+    val timetable = loaded["timetable"]
+    val transfers = computeTransfers(timetable, 2)
     if transfers is Error then
       return [expect(transfers["message"]).toBe("")]
 
-    val cells = partition(tt, loaded["places"], 2, 25, 2)
+    val cells = partition(timetable, loaded["places"], 2, 25, 2)
     if cells is Error then
       return [expect(cells["message"]).toBe("")]
 
-    val ranks = computeRanks(tt, transfers, cells, 2)
+    val ranks = computeRanks(timetable, transfers, cells, 2)
     if ranks is Error then
       return [expect(ranks["message"]).toBe("")]
 
-    val overlays = buildOverlays(tt, transfers, cells, ranks)
-    val network = buildNetwork(tt)
-    val targets = targetsOf(tt, transfers)
-    val scratch = createScratch(tt, cells["levels"])
+    val overlays = buildOverlays(timetable, transfers, cells, ranks)
+    val network = buildNetwork(timetable)
+    val targets = targetsOf(timetable, transfers)
+    val scratch = createScratch(timetable, cells["levels"])
     // A to C at 08:00: the direct train arrives at 09:40, the change at B at 09:30
     val query = {
       "source": 0,
@@ -39,10 +42,10 @@ val tests = suite("query", [
     }
     queryTripBased(network, targets, scratch, query)
     val tripBased = scratch["pairs"].map(v => v)
-    val rides = tripBasedLegs(network, targets, scratch, 1).map(leg => tt["station"][leg["alight"]])
+    val rides = tripBasedLegs(network, targets, scratch, 1).map(leg => timetable["station"][leg["alight"]])
     queryTrex(network, overlays, scratch, query)
     val pairs = scratch["pairs"].map(v => v)
-    val trexRides = trexLegs(network, targets, scratch, 1).map(leg => tt["station"][leg["alight"]])
+    val trexRides = trexLegs(network, targets, scratch, 1).map(leg => timetable["station"][leg["alight"]])
     val profile = createProfile(network)
     // From A to C between 08:00 and 10:00 the 09:05 is direct, and the 09:00 arrives sooner
     val morning = {

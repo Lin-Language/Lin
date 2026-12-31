@@ -1,0 +1,79 @@
+// The timetable as the queries read it: with the walks into each station, and the transfers by
+// alighting event.
+
+import { arrayAllocateFilled, length, slice } from "std/array"
+import { for, map, range } from "std/iter"
+import { toUInt16 } from "std/number"
+import { SET_DOWN } from "./feed"
+import { toStarts } from "./lists"
+import { Timetable, eventCount, tripCount, tripLength } from "./timetable"
+import { Transfers } from "./transfers"
+
+// The walks into station `s` are `[start[s], start[s + 1])`: walk `walk[i]` from station `from[i]`.
+export type Into = { "start": Int32[], "from": Int32[], "walk": Int32[] }
+
+// Transfers by alighting event, as the queries follow them. Those from event `e` are
+// `[start[e], start[e + 1])`; transfer `i` boards trip `to[2 * i]` and first leaves it at position
+// `to[2 * i + 1]`.
+export type Targets = { "start": Int32[], "to": Int32[] }
+
+// What the queries read about the timetable besides the timetable itself.
+export type Network = {
+  "timetable": Timetable,
+  "into": Into,
+  // The station each event sets down at, or the number of stations if it does not
+  "setsDownAt": Int32[],
+  // The number of events of each trip, and the trip after the last of its line
+  "lengths": UInt16[],
+  "lineEnd": Int32[]
+}
+
+val walksInto = (timetable: Timetable): Into =>
+  val walks = timetable["walks"]
+  val stations = timetable["stations"]
+  val start = arrayAllocateFilled(stations + 1, 0)
+  val count = length(walks["to"])
+  walks["to"].for(to => start[to + 1] = start[to + 1] + 1)
+  toStarts(start)
+  val from = arrayAllocateFilled(count, 0)
+  val walk = arrayAllocateFilled(count, 0)
+  val next = start.slice(0)
+  range(0, stations).for(station =>
+    range(walks["start"][station], walks["start"][station + 1]).for(w =>
+      val to = walks["to"][w]
+      from[next[to]] = station
+      walk[next[to]] = w
+      next[to] = next[to] + 1
+    )
+  )
+  return {
+    "start": start,
+    "from": from,
+    "walk": walk
+  }
+
+export val buildNetwork = (timetable: Timetable): Network =>
+  val station = timetable["station"]
+  val flags = timetable["flags"]
+  return {
+    "timetable": timetable,
+    "into": walksInto(timetable),
+    "setsDownAt": range(0, eventCount(timetable)).map(event =>
+      if (flags[event] & SET_DOWN) != 0u8 then
+        station[event]
+      else
+        timetable["stations"]
+    ),
+    "lengths": range(0, tripCount(timetable)).map(trip => toUInt16(tripLength(timetable, trip))),
+    "lineEnd": range(0, tripCount(timetable)).map(trip => timetable["lineTrips"][timetable["tripLine"][trip] + 1])
+  }
+
+export val targetsOf = (timetable: Timetable, transfers: Transfers): Targets =>
+  val boarded = transfers["to"]
+  val to = arrayAllocateFilled(2 * length(boarded), 0)
+  boarded.for((event, transfer) =>
+    val trip = timetable["eventTrip"][event]
+    to[2 * transfer] = trip
+    to[2 * transfer + 1] = event + 1 - timetable["tripStart"][trip]
+  )
+  return { "start": transfers["start"], "to": to }

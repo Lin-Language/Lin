@@ -5,13 +5,16 @@ import { toInt32 } from "std/number"
 import { Query } from "./query"
 import { Timetable, eventCount } from "./timetable"
 
-export val querySet = (tt: Timetable, count: Int32, busy: Boolean): Query[] =>
+export val querySet = (timetable: Timetable, count: Int32, busy: Boolean): Query[] =>
   var seed: Int64 = 20261230
   val next = (n: Int32): Int32 =>
     seed = seed * 48271 % 2147483647
     return toInt32(seed % n)
   val station = (): Int32 =>
-    if busy then tt["station"][next(eventCount(tt))] else next(tt["stations"])
+    if busy then
+      timetable["station"][next(eventCount(timetable))]
+    else
+      next(timetable["stations"])
   return range(0, count).map(i =>
     val source = station()
     var target = station()

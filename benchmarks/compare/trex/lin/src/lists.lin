@@ -1,0 +1,11 @@
+// Small operations on lists which `std` does not have.
+
+import { length, pop } from "std/array"
+import { for, range } from "std/iter"
+
+export val clear = <T>(list: T[]): Null =>
+  range(0, length(list)).for(_ => list.pop())
+
+// Turn the count of entry `i`, held at `i + 1`, into where the items of each entry start.
+export val toStarts = (counts: Int32[]): Null =>
+  range(1, length(counts)).for(i => counts[i] = counts[i] + counts[i - 1])

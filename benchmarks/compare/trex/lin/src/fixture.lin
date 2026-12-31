@@ -2,7 +2,6 @@
 // C to D. Services do not run the day before the date.
 
 import { date } from "std/datetime"
-import { error } from "std/object"
 import { sourceDir } from "std/process"
 import { Loaded, load } from "./load"
 

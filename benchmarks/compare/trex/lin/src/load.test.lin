@@ -9,13 +9,13 @@ val tests = suite("load", [
     if loaded is Error then
       return [expect(loaded["message"]).toBe("")]
 
-    val tt = loaded["timetable"]
+    val timetable = loaded["timetable"]
     return [
-      expect(tt["stations"]).toBe(3),
-      expect(lineCount(tt)).toBe(3),
-      expect(tripCount(tt)).toBe(6),
-      expect(eventCount(tt)).toBe(12),
-      expect(tt["change"]).toBe([0, 120, 0])
+      expect(timetable["stations"]).toBe(3),
+      expect(lineCount(timetable)).toBe(3),
+      expect(tripCount(timetable)).toBe(6),
+      expect(eventCount(timetable)).toBe(12),
+      expect(timetable["change"]).toBe([0, 120, 0])
     ]
   ),
 

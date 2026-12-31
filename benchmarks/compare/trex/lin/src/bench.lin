@@ -13,7 +13,9 @@ import { load, loadCheck } from "./load"
 import { Options, parseOptions } from "./options"
 import { buildOverlays } from "./overlays"
 import { partition, partitionCheck } from "./partition"
-import { Query, Scratch, buildNetwork, createScratch, queryTrex, queryTripBased, targetsOf } from "./query"
+import { buildNetwork } from "./network"
+import { Query, queryTrex, queryTripBased } from "./query"
+import { createScratch } from "./scratch"
 import { computeRanks, ranksCheck } from "./ranks"
 import { RangeQuery, createProfile, rangeTrex, rangeTripBased } from "./range"
 import { querySet } from "./sets"
@@ -81,13 +83,13 @@ val benchmark = (options: Options): Null | Error =>
   if loaded is Error then
     return loaded
 
-  val tt = loaded["timetable"]
+  val timetable = loaded["timetable"]
   print(
-    "LOAD ms=${since(start)} stations=${tt["stations"]} trips=${tripCount(tt)} lines=${lineCount(tt)} events=${eventCount(tt)} walks=${length(tt["walks"]["to"])} check=${loadCheck(tt)}"
+    "LOAD ms=${since(start)} stations=${timetable["stations"]} trips=${tripCount(timetable)} lines=${lineCount(timetable)} events=${eventCount(timetable)} walks=${length(timetable["walks"]["to"])} check=${loadCheck(timetable)}"
   )
 
   start = now()
-  val transfers = computeTransfers(tt, threads)
+  val transfers = computeTransfers(timetable, threads)
   if transfers is Error then
     return transfers
 
@@ -96,7 +98,7 @@ val benchmark = (options: Options): Null | Error =>
   )
 
   start = now()
-  val cells = partition(tt, loaded["places"], options["levels"], options["imbalance"], threads)
+  val cells = partition(timetable, loaded["places"], options["levels"], options["imbalance"], threads)
   if cells is Error then
     return cells
 
@@ -105,7 +107,7 @@ val benchmark = (options: Options): Null | Error =>
   )
 
   start = now()
-  val ranks = computeRanks(tt, transfers, cells, threads)
+  val ranks = computeRanks(timetable, transfers, cells, threads)
   if ranks is Error then
     return ranks
 
@@ -115,14 +117,18 @@ val benchmark = (options: Options): Null | Error =>
   )
 
   start = now()
-  val overlays = buildOverlays(tt, transfers, cells, ranks)
+  val overlays = buildOverlays(timetable, transfers, cells, ranks)
   print("OVERLAYS ms=${since(start)}")
 
-  val network = buildNetwork(tt)
-  val targets = targetsOf(tt, transfers)
-  val scratch = createScratch(tt, cells["levels"])
+  val network = buildNetwork(timetable)
+  // Level 0 of the overlays holds every transfer
+  val targets = overlays["overlay"][0]
+  val scratch = createScratch(timetable, cells["levels"])
   val sets = ["random", "busy"].map(set =>
-    { "name": set, "queries": querySet(tt, options["queries"], set == "busy") }
+    {
+      "name": set,
+      "queries": querySet(timetable, options["queries"], set == "busy")
+    }
   )
   val runs = options["runs"]
   val pairs = () => scratch["pairs"]
