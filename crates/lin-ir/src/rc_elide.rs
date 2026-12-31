@@ -1167,7 +1167,8 @@ pub(crate) struct Writes {
     /// the functions which may replace what a list or record holds ([`crate::rc_exact::may_replace`]), or call code
     /// this module does not show, closed over callers
     holder_droppers: HashSet<FuncId>,
-    /// the mutators whose only effect on the heap is to freeze what they are handed, which releases nothing
+    /// the mutators whose only effect on the heap is to freeze values which can hold no list of records
+    /// ([`crate::rc_exact::may_hold_record_list`]): freezing such a list repacks it and frees its records
     only_freeze: HashSet<FuncId>,
     /// the functions of the module the analysis ran over
     known: HashSet<FuncId>,
@@ -1250,7 +1251,9 @@ impl Writes {
                     }
                     _ => {}
                 }
-                if !matches!(i, Instruction::CallIntrinsic { intrinsic: Intrinsic::Freeze, .. }) {
+                let harmless_freeze = matches!(i, Instruction::CallIntrinsic { intrinsic: Intrinsic::Freeze, args, .. }
+                    if !args.iter().any(|a| f.temp_types.get(a).is_none_or(crate::rc_exact::may_hold_record_list)));
+                if !harmless_freeze {
                     let writes = matches!(i, Instruction::FieldSet { .. } | Instruction::IndexSet { .. } | Instruction::GlobalValSet { .. } | Instruction::CellSet { .. });
                     let clobbers = matches!(i, Instruction::CallIntrinsic { .. }) && crate::rc_insert::clobbers(&f.temp_types, i);
                     let unknown = matches!(i, Instruction::Call { callee, .. } if resolve(callee).is_none() && !matches!(callee, CallTarget::Named(n) if imported_pure.contains(n.as_str())) && !crate::rc_insert::leaf_runtime_call(&f.temp_types, i));
@@ -1407,7 +1410,7 @@ impl Writes {
         }
     }
 
-    /// Is this a call of a function which changes the heap only by freezing?
+    /// Is this a call of a function which changes the heap only by freezing values with no list of records?
     pub(crate) fn call_only_freezes(&self, instr: &Instruction) -> bool {
         let Instruction::Call { callee, .. } = instr else { return false };
         let target = match callee {

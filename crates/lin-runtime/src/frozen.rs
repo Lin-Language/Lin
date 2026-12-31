@@ -233,17 +233,10 @@ pub(crate) unsafe fn freeze_array(arr: *mut LinArray) {
         // `Transfer` shared between `transfers` and `usefulTransfers`) would be use-after-freed →
         // heap corruption.
         //
-        // EXCLUSIVITY PROOF (soundness of rc == 1):
-        //   The array holds one ref per element (via `lin_sealed_ptr_array_push`'s `lin_rc_retain`).
-        //   A shell's rc == 1 means the array is the SOLE owner — no other array, closure, or live
-        //   register holds a reference. Two optimizations that read element fields WITHOUT bumping RC
-        //   (BOUND-ELEM/SealedArrayFieldGet and RC-ELIDE) cannot invalidate this:
-        //     - BOUND-ELEM: `SealedArrayFieldGet` computes the shell pointer as a transient GEP+load
-        //       (pure LLVM-IR intermediate with no runtime RC bump). The shell pointer is dead after
-        //       the load; it cannot be live at a subsequent `lin_freeze` call-site entry.
-        //     - RC-ELIDE: removes retain/release PAIRS (net-zero on RC); never produces unbounded
-        //       aliases. An elided pair means the value was used and released without a net RC change.
-        //   Therefore rc == 1 is a true sole-owner proof, not just an approximation.
+        // rc == 1 means this list is the sole owner only while no borrowed pointer to a shell is live at a freeze.
+        // Element reads take their own count, except in a loop over a list's record pointers, which is made only for
+        // a callback that can reach no `freeze` (`lin_ir::lower::effects`, `version_over_record_pointers`); where the
+        // ownership passes hold a borrowed read they keep a count across any call which may change its list.
         //
         // SIZE UNIFORMITY GUARD: `repack_ptr_array_to_inline` reads `struct_size` from element 0
         // and applies it to ALL elements (for `copy_nonoverlapping` and `dealloc` Layout). A

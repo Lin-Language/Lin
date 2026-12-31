@@ -1865,6 +1865,12 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
     let passed = |args: &[Temp]| args.iter().any(|a| cx.rep(*a) == rc);
     match instr {
         _ if crate::rc_insert::writes_scalar_field(instr) => false,
+        // A freeze may free the records of any list it can reach, not only of the value it is handed.
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::Freeze, args, .. }
+            if args.iter().any(|a| func.temp_types.get(a).is_none_or(may_hold_record_list)) && may_hold_record_list(&ty_of(func, c)) =>
+        {
+            true
+        }
         Instruction::IndexSet { object, obj_ty, .. } | Instruction::FieldSet { object, obj_ty, .. } => {
             let cty = ty_of(func, c);
             cx.rep(*object) == rc || crate::rc_insert::writes_element(&cty, obj_ty) || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
@@ -1888,6 +1894,22 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
             handed || (runs_code && (!local || passed(args)))
         }
         _ => false,
+    }
+}
+
+/// Whether a value of type `ty` can be, or hold, a list of records. Freezing one which holds its records by pointer
+/// repacks it and frees them. Anything not known to hold none counts.
+pub(crate) fn may_hold_record_list(ty: &Type) -> bool {
+    fn record(t: &Type) -> bool {
+        matches!(t, Type::Object { .. }) || matches!(t, Type::Union(ms) if ms.iter().any(record))
+    }
+    match ty {
+        t if crate::rc_insert::frees_no_container(t) => false,
+        Type::Array(e) => record(e) || may_hold_record_list(e),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(may_hold_record_list),
+        Type::Object { fields, sealed: true, .. } => fields.values().any(may_hold_record_list),
+        Type::Map { value, .. } => may_hold_record_list(value),
+        _ => true,
     }
 }
 
@@ -2632,6 +2654,66 @@ pub(crate) mod tests {
         };
         assert_eq!(clobbered(vec![replace]), 1, "a store two containers up was not reported");
         assert_eq!(clobbered(vec![push(8, 0, 6)]), 0, "a push two containers up replaces nothing");
+    }
+
+    /// `t1 = g[0]`, a call of a function which freezes `t1`, then a push into `t1`.
+    fn clobbered_by_a_freezing_call(element: Type) -> usize {
+        let row = Type::Array(Box::new(element));
+        let grid = Type::Array(Box::new(row.clone()));
+        let read = Instruction::Index {
+            dst: Temp(1), object: Temp(0), key: Temp(2), obj_ty: grid.clone(), key_ty: Type::Int32,
+            result_ty: row.clone(), nonneg: true, proven_inbounds: true,
+        };
+        let call = Instruction::Call { dst: Temp(5), callee: CallTarget::Direct(FuncId(1)), args: vec![Temp(1)], ret_ty: row.clone() };
+        let push = Instruction::CallIntrinsic { dst: Temp(8), intrinsic: Intrinsic::Push, args: vec![Temp(1), Temp(4)], ret_ty: Type::Null };
+        let mut caller = func(
+            vec![blk(0, vec![read, call, push], Terminator::Return(None))],
+            vec![(Temp(0), grid), (Temp(2), Type::Int32), (Temp(4), Type::Str)],
+            vec![(Temp(1), row.clone()), (Temp(5), row.clone()), (Temp(8), Type::Null)],
+            Type::Null,
+        );
+        caller.rc_taken = [Temp(1)].into_iter().collect();
+        let freeze = Instruction::CallIntrinsic { dst: Temp(1), intrinsic: Intrinsic::Freeze, args: vec![Temp(0)], ret_ty: row.clone() };
+        let mut callee = func(vec![blk(0, vec![freeze], Terminator::Return(Some(Temp(1))))], vec![(Temp(0), row.clone())], vec![(Temp(1), row.clone())], row);
+        callee.id = FuncId(1);
+        callee.name = Some("f1".into());
+        let m = LinModule { functions: vec![caller.clone(), callee], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default(), foreign_symbols: Default::default() };
+        let writes = crate::rc_elide::Writes::build(&m);
+        let (mut out, mut cov) = (Vec::new(), Coverage::default());
+        verify_fn(&caller, &writes, &Stores::build(&m, &writes), &mut out, &mut cov);
+        out.iter().filter(|v| v.kind == ExactKind::ViewClobbered && v.detail.contains("Call {")).count()
+    }
+
+    #[test]
+    fn only_a_freeze_of_what_holds_no_record_list_keeps_a_borrow() {
+        let record = Type::Object { fields: Default::default(), sealed: true, name: None };
+        assert_eq!(clobbered_by_a_freezing_call(Type::Int32), 0);
+        assert_eq!(clobbered_by_a_freezing_call(record), 1, "freezing a list of records frees them");
+    }
+
+    #[test]
+    fn freezing_another_value_loses_a_borrowed_record_list_read() {
+        let record = Type::Object { fields: Default::default(), sealed: true, name: None };
+        let clobbered = |element: Type| {
+            let row = Type::Array(Box::new(element));
+            let grid = Type::Array(Box::new(row.clone()));
+            let read = Instruction::Index {
+                dst: Temp(1), object: Temp(0), key: Temp(2), obj_ty: grid.clone(), key_ty: Type::Int32,
+                result_ty: row.clone(), nonneg: true, proven_inbounds: true,
+            };
+            let freeze = Instruction::CallIntrinsic { dst: Temp(5), intrinsic: Intrinsic::Freeze, args: vec![Temp(6)], ret_ty: grid.clone() };
+            let push = Instruction::CallIntrinsic { dst: Temp(8), intrinsic: Intrinsic::Push, args: vec![Temp(1), Temp(4)], ret_ty: Type::Null };
+            let mut f = func(
+                vec![blk(0, vec![read, freeze, push], Terminator::Return(None))],
+                vec![(Temp(0), grid.clone()), (Temp(2), Type::Int32), (Temp(4), Type::Str), (Temp(6), grid.clone())],
+                vec![(Temp(1), row.clone()), (Temp(5), grid), (Temp(8), Type::Null)],
+                Type::Null,
+            );
+            f.rc_taken = [Temp(1)].into_iter().collect();
+            run(&f).iter().filter(|v| v.kind == ExactKind::ViewClobbered && v.detail.contains("Freeze")).count()
+        };
+        assert_eq!(clobbered(Type::Int32), 0);
+        assert_eq!(clobbered(record), 1);
     }
 
     fn make(dst: u32) -> Instruction {
