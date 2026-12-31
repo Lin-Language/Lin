@@ -458,14 +458,14 @@ fn literal_list_elements(body: &TypedExpr) -> Option<&[TypedExpr]> {
 }
 
 /// The body of a `flatMap` callback under any change of list representation.
-fn peel_list_coerce(body: &TypedExpr) -> &TypedExpr {
+pub(super) fn peel_list_coerce(body: &TypedExpr) -> &TypedExpr {
     match body {
         TypedExpr::Coerce { expr, from: Type::Array(_), to: Type::Array(_), .. } => peel_list_coerce(expr),
         _ => body,
     }
 }
 
-fn has_return(e: &TypedExpr) -> bool {
+pub(super) fn has_return(e: &TypedExpr) -> bool {
     fn returns(e: &mut TypedExpr) -> bool {
         let mut found = matches!(e, TypedExpr::Return { .. });
         lin_check::typed_ir::for_each_child_mut(e, &mut |c| found = found || returns(c));
@@ -2355,6 +2355,14 @@ pub(crate) fn fm_process(
             fm_splice(body, inner_elem_ty, &stages[1..], counters, pos + 1, terminal, builder, ctx);
         }
         FuseStage::FlatMap { params, body, inner_elem_ty, append_to } => {
+            // A list which is only appended is not built: the callback's steps write to the result.
+            if let Some((out, into)) = append_to {
+                bind_inline_params(params, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder);
+                if super::written::writable(body, into, builder, ctx) {
+                    super::written::write(body, *out, into, builder, ctx);
+                    return;
+                }
+            }
             if let Some(view) = crate::lower::joined_ranges::list_view(body, builder, ctx) {
                 bind_inline_params(params, &[(elem, elem_ty), (idx, Type::Int32)], builder);
                 let inner_pos = pos + 1;
@@ -4180,7 +4188,7 @@ pub(crate) fn lower_flatmap_terminal(
 }
 
 /// Whether `call` calls the export `name` of `std/iter`, and no other function of that name.
-fn calls_std_iter(call: &TypedExpr, name: &str, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+pub(super) fn calls_std_iter(call: &TypedExpr, name: &str, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
     let TypedExpr::Call { func, partial: false, .. } = call else { return false };
     let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return false };
     combinator_callee_name(call, builder, ctx) == Some(name)

@@ -18551,3 +18551,196 @@ print("${[1, 2].map(x => [x]).flatten()}")
     let out = format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
     assert!(out.contains("[99]"), "got:\n{out}");
 }
+
+/// A `flatMap` callback whose list is only appended (a `map` or `filter` chain, or a literal with
+/// spreads) writes to the result: the calls, their order, their output and faults are as before.
+#[test]
+fn a_flat_map_written_in_place_behaves_as_the_list_did() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, for, map, filter, flatMap, flatten } from "std/iter"
+import { push, length, arrayAllocate } from "std/array"
+import { async, await } from "std/async"
+
+val ix = range(0, 4).map(i => i)
+val inner = ix.map(i => [i, i + 1])
+
+print("${ix.flatMap(i => inner[i].map(x => x * 10 + i))}")
+print("${ix.flatMap((i, at) => inner[i].map((x, k) => x * 100 + at * 10 + k))}")
+print("${ix.flatMap(i => inner[i].filter(x => x > i))}")
+print("${ix.flatMap(i => range(0, i).map(k => k + i))}")
+print("${ix.flatMap(i => inner[i].map(x => x + 1).filter(x => x % 2 == 0))}")
+print("${ix.flatMap(i => [...inner[i], i])}")
+print("${ix.flatMap(i => [i, ...inner[i], i + 100, ...inner[0]])}")
+print("${ix.flatMap(i => if i > 1 then inner[i].map(x => x) else [...inner[i], 7])}")
+print("${ix.map(i => inner[i].map(x => x + i)).flatten()}")
+
+var seen = 0
+val a = ix.flatMap(i =>
+  seen = seen + 1
+  print("f ${i} ${seen}")
+  return inner[i].map(x =>
+    print("g ${x} ${seen}")
+    return x + seen))
+print("${a}")
+
+val bump = (xs: Int32[], n: Int32): Int32 =>
+  xs[0] = xs[0] + n
+  return xs[0]
+val held = [1, 2]
+print("${ix.flatMap(i => [...held, bump(held, 10)])} ${held}")
+
+val grown = ix.map(i => [i])
+val grow = (i: Int32, x: Int32): Int32 =>
+  if grown[i].length() < 3 then
+    grown[i].push(x + 1)
+  return x
+print("${ix.flatMap(i => grown[i].map(x => grow(i, x)))} ${grown}")
+
+val words = ["a", "b"]
+print("${ix.flatMap(i => [...words, "w"])}")
+val flags = ix.flatMap(i => [...[true, false], i > 1])
+print("${flags}")
+
+var xs = [1, 2, 3]
+xs = xs.flatMap(x => [...xs, x])
+print("${xs}")
+
+val faulted = await(async(() =>
+  val small = [[1, 2], [3]]
+  return "${range(0, 3).flatMap(i => small[i].map(x => x * 2))}"))
+print("${faulted}")
+val faultedSpread = await(async(() =>
+  val small = [["one"], ["two"]]
+  return "${range(0, 3).flatMap(i => ["x", ...small[i]])}"))
+print("${faultedSpread}")
+"#,
+    );
+    let expected = [r#"[0, 10, 11, 21, 22, 32, 33, 43]"#, r#"[0, 101, 110, 211, 220, 321, 330, 431]"#, r#"[1, 2, 3, 4]"#, r#"[1, 2, 3, 3, 4, 5]"#, r#"[2, 2, 4, 4]"#, r#"[0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3]"#, r#"[0, 0, 1, 100, 0, 1, 1, 1, 2, 101, 0, 1, 2, 2, 3, 102, 0, 1, 3, 3, 4, 103, 0, 1]"#, r#"[0, 1, 7, 1, 2, 7, 2, 3, 3, 4]"#, r#"[0, 1, 2, 3, 4, 5, 6, 7]"#, r#"f 0 1"#, r#"g 0 1"#, r#"g 1 1"#, r#"f 1 2"#, r#"g 1 2"#, r#"g 2 2"#, r#"f 2 3"#, r#"g 2 3"#, r#"g 3 3"#, r#"f 3 4"#, r#"g 3 4"#, r#"g 4 4"#, r#"[1, 2, 3, 4, 5, 6, 7, 8]"#, r#"[11, 2, 11, 21, 2, 21, 31, 2, 31, 41, 2, 41] [41, 2]"#, r#"[0, 1, 2, 3] [[0, 1], [1, 2], [2, 3], [3, 4]]"#, r#"["a", "b", "w", "a", "b", "w", "a", "b", "w", "a", "b", "w"]"#, r#"[true, false, false, true, false, false, true, false, true, true, false, true]"#, r#"[1, 2, 3, 1, 1, 2, 3, 2, 1, 2, 3, 3]"#, r#"{"type": "error", "message": "Runtime error: array index 2 out of bounds (len 2)"}"#, r#"{"type": "error", "message": "Runtime error: array index 2 out of bounds (len 2)"}"#];
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn a_flat_map_builds_no_list_for_a_body_it_only_appends() {
+    let program = |body: &str, n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, map, filter, flatMap }} from "std/iter"
+import {{ length }} from "std/array"
+
+val held = [1, 2]
+val run = (): Int32 =>
+  return range(0, {n}).flatMap(i =>
+{body}).length()
+print("${{run()}}")
+"#
+        )
+    };
+    // The lists made for 300 more elements of the source.
+    let per_element = |body: &str, tag: &str| {
+        let total = |n| leak_counts_with_leak_runtime_env(&program(body, n), tag, &[]).map(|(_, total)| total);
+        Some(total(400)?.saturating_sub(total(100)?) / 300)
+    };
+    for (body, tag) in [
+        ("    return held.map(x => x + i)", "written-map"),
+        ("    return held.filter(x => x > i)", "written-filter"),
+        ("    return range(0, 3).map(x => x + i)", "written-range"),
+        ("    return [...held, i]", "written-spread"),
+    ] {
+        if let Some(made) = per_element(body, tag) {
+            assert_eq!(made, 0, "{tag}");
+        }
+    }
+    if let Some(made) = per_element("    val list = held.map(x => x + i)\n    print(\"${length(list)}\")\n    return list", "written-kept") {
+        assert!(made >= 1, "a list read again is built");
+    }
+}
+
+#[test]
+fn a_flat_map_written_in_place_leaks_nothing() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ range, for, map, filter, flatMap }} from "std/iter"
+import {{ length }} from "std/array"
+
+var total = 0
+range(0, {n}).for(i =>
+  val names = ["a${{i}}", "b${{i}}"]
+  val a = range(0, 3).flatMap(k => [...names, "${{k}}"])
+  val b = range(0, 3).flatMap(k => names.filter(s => s != "a${{k}}"))
+  val c = range(0, 3).flatMap(k => if k > 0 then names.filter(s => s != "") else [...names])
+  total = total + length(a) + length(b) + length(c))
+print("${{total > 0}}")
+"#
+            )
+        },
+        "written-flat-map",
+    );
+}
+
+/// A fault in the third call, inside a task, releases what was written to the result so far: the
+/// strings of a `filter` or spread, and the result of the numbers of a `map`.
+#[test]
+fn a_flat_map_written_in_place_which_faults_leaks_nothing() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ range, for, map, filter, flatMap, flatten }} from "std/iter"
+import {{ length }} from "std/array"
+import {{ async, await }} from "std/async"
+
+var failed = 0
+range(0, {n}).for(i =>
+  val outcomes = [
+    await(async(() =>
+      val small = [[1, 2], [3]]
+      return "${{range(0, 3).flatMap(k => small[k].map(x => x * 2))}}")),
+    await(async(() =>
+      val names = [["a${{i}}", "b${{i}}"], ["c${{i}}"]]
+      return "${{range(0, 3).flatMap(k => names[k].filter(s => s != ""))}}")),
+    await(async(() =>
+      val names = [["a${{i}}", "b${{i}}"], ["c${{i}}"]]
+      return "${{range(0, 3).flatMap(k => ["x${{k}}", ...names[k]])}}")),
+    await(async(() =>
+      val names = [["a${{i}}", "b${{i}}"], ["c${{i}}"]]
+      return "${{range(0, 3).map(k => ["x${{k}}", "${{names[k]}}"]).flatten()}}"))]
+  outcomes.for(outcome =>
+    failed = failed + if outcome is Error then 1 else 0))
+print("${{failed == {n} * 4}}")
+"#
+            )
+        },
+        "written-flat-map-fault",
+    );
+}
+
+/// The lists read may be stored otherwise than their type says.
+#[test]
+fn a_flat_map_written_in_place_reads_lists_as_they_are_stored() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, flatMap, map, filter } from "std/iter"
+import { push } from "std/array"
+
+val make = (): Int32[] =>
+  val xs: Int32[] = []
+  xs.push(1)
+  xs.push(2)
+  return xs
+
+val loose = make()
+val any: AnyVal = loose
+match any
+  is Int32[] =>
+    print("${range(0, 3).flatMap(i => [...any, i])}")
+    print("${range(0, 3).flatMap(i => any.map(x => x + i))}")
+    print("${range(0, 3).flatMap(i => any.filter(x => x > i))}")
+  else => print("no")
+print("${range(0, 3).flatMap(i => [...loose, i])}")
+"#,
+    );
+    assert_eq!(output, [r#"[1, 2, 0, 1, 2, 1, 1, 2, 2]"#, r#"[1, 2, 2, 3, 3, 4]"#, r#"[1, 2, 2]"#, r#"[1, 2, 0, 1, 2, 1, 1, 2, 2]"#]);
+}
