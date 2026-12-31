@@ -136,6 +136,17 @@ pub struct Diagnostic {
     /// passed on the command line". Set by the compile pipeline when an error originates in an
     /// imported module rather than the main source.
     pub file: Option<String>,
+    /// Secondary spans in other files than the diagnostic's own.
+    pub related: Vec<RelatedNote>,
+}
+
+#[derive(Debug, Clone)]
+pub struct RelatedNote {
+    /// The module path until the compile pipeline replaces it with the source file's path.
+    pub file: String,
+    pub source: String,
+    pub span: Span,
+    pub message: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,11 +157,11 @@ pub enum Severity {
 
 impl Diagnostic {
     pub fn error(span: Span, message: impl Into<String>) -> Self {
-        Self { span, message: message.into(), severity: Severity::Error, notes: Vec::new(), help: None, file: None }
+        Self { span, message: message.into(), severity: Severity::Error, notes: Vec::new(), help: None, file: None, related: Vec::new() }
     }
 
     pub fn warning(span: Span, message: impl Into<String>) -> Self {
-        Self { span, message: message.into(), severity: Severity::Warning, notes: Vec::new(), help: None, file: None }
+        Self { span, message: message.into(), severity: Severity::Warning, notes: Vec::new(), help: None, file: None, related: Vec::new() }
     }
 
     pub fn with_note(mut self, span: Span, message: impl Into<String>) -> Self {
@@ -172,7 +183,7 @@ impl Diagnostic {
     /// `file_name` is the display name shown in the report header.
     /// `source` is the full source text for span resolution.
     pub fn render(&self, file_name: &str, source: &str) {
-        use ariadne::{Color, ColorGenerator, Label, Report, ReportKind, Source};
+        use ariadne::{Color, ColorGenerator, Label, Report, ReportKind};
 
         let kind = match self.severity {
             Severity::Error => ReportKind::Error,
@@ -195,10 +206,10 @@ impl Diagnostic {
         // (summary + breakdown) once, under the offending span.
         let header_msg = self.message.split('\n').next().unwrap_or(&self.message);
 
-        let mut report = Report::build(kind, (file_name, start..end))
+        let mut report = Report::build(kind, (file_name.to_string(), start..end))
             .with_message(header_msg)
             .with_label(
-                Label::new((file_name, start..end))
+                Label::new((file_name.to_string(), start..end))
                     .with_message(&self.message)
                     .with_color(primary_color),
             );
@@ -207,7 +218,7 @@ impl Diagnostic {
             let ns = note_span.start as usize;
             let ne = (note_span.end as usize).max(ns + 1);
             report = report.with_label(
-                Label::new((file_name, ns..ne))
+                Label::new((file_name.to_string(), ns..ne))
                     .with_message(note_msg)
                     .with_color(colors.next()),
             );
@@ -217,9 +228,21 @@ impl Diagnostic {
             report = report.with_help(help);
         }
 
+        let mut sources = vec![(file_name.to_string(), source.to_string())];
+        for note in &self.related {
+            let ns = note.span.start as usize;
+            let ne = (note.span.end as usize).max(ns + 1);
+            report = report.with_label(
+                Label::new((note.file.clone(), ns..ne))
+                    .with_message(&note.message)
+                    .with_color(colors.next()),
+            );
+            sources.push((note.file.clone(), note.source.clone()));
+        }
+
         report
             .finish()
-            .eprint((file_name, Source::from(source)))
+            .eprint(ariadne::sources(sources))
             .unwrap_or_else(|_| {
                 // Fallback: plain text if ariadne can't render.
                 let (line, col) = self.span.line_col(source);
