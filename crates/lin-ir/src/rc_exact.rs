@@ -853,6 +853,8 @@ struct Cx<'a> {
     stores: &'a Stores,
     /// Each borrowed read out of a container: (the read, its container).
     views: Vec<(Temp, Temp)>,
+    /// The same by the read's class, to follow a container which is itself a read to the one it came out of.
+    holders: HashMap<Temp, Temp>,
     /// Each read of a mutable module slot that holds a managed value: (the read, the slot). The slot owns the value, so
     /// the read is only valid until something assigns that slot.
     slot_views: Vec<(Temp, usize)>,
@@ -1015,6 +1017,7 @@ fn verify_fn_with(
         func,
         writes,
         stores,
+        holders: views.iter().map(|&(v, c)| (cls0.find(v), c)).collect(),
         views,
         slot_views,
         view_mates,
@@ -1888,6 +1891,34 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
     }
 }
 
+/// The container, on the way from the borrowed read `v` of `c` to whatever holds it all, which `instr` may change or
+/// release while nothing between it and `v` has a reference of its own: `v` then points at a value nothing keeps.
+fn lost_holder(cx: &Cx, st: &State, v: Temp, c: Temp, instr: &Instruction) -> Option<Temp> {
+    let (mut read, mut from) = (v, c);
+    let mut seen = HashSet::new();
+    while seen.insert(cx.rep(from)) {
+        if container_may_change(cx, from, instr)
+            && !stores_into_view_only(cx, read, instr)
+            && !cx.keeps.get_or_init(|| crate::append_borrow::Keeps::new(cx.func, cx.writes)).keeps(read, instr)
+        {
+            return Some(from);
+        }
+        let class = cx.rep(from);
+        let released = matches!(instr, Instruction::Release { val, .. } if cx.rep(*val) == class);
+        let mut next = cx.holders.get(&class).copied();
+        match st.get(&class).copied() {
+            // its owner: the last Release frees it, and before that it keeps what it holds
+            Some(Acct::Held(n)) if n >= 1 => return (released && n == 1).then_some(from),
+            Some(Acct::View(n)) if n >= 1 && !(released && n == 1) => return None,
+            Some(Acct::Alias(_, n)) if n >= 1 && !(released && n == 1) => return None,
+            Some(Acct::Alias(boxed, _)) => next = Some(boxed),
+            _ => {}
+        }
+        (read, from) = (from, next?);
+    }
+    None
+}
+
 fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> State {
     let func = cx.func;
     let mut st = entry;
@@ -1915,8 +1946,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
         // the classes the insertion pass took: the lowerer's hand placement of the rest is not held to this rule, and
         // goes once every class is taken.)
         for &(v, c) in &cx.views {
-            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) && container_may_change(cx, c, instr) && !stores_into_view_only(cx, v, instr) && !cx.keeps.get_or_init(|| crate::append_borrow::Keeps::new(func, cx.writes)).keeps(v, instr) {
-                sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change t{}", v.0, c.0, c.0));
+            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) {
+                if let Some(lost) = lost_holder(cx, &st, v, c, instr) {
+                    sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change or release t{}", v.0, c.0, lost.0));
+                }
             }
         }
         // A read of a mutable module slot holds no reference of its own either: assigning that slot (here, or in code
@@ -2542,6 +2575,36 @@ pub(crate) mod tests {
         let into_t1_and_t3 = clobbered(call(2, 1, 3));
         assert!(into_t1 < into_both, "a store into the container the view came from was not reported: {into_t1} {into_both}");
         assert!(into_t1 < into_t1_and_t3, "a store into a second container was not reported: {into_t1} {into_t1_and_t3}");
+    }
+
+    #[test]
+    fn a_view_of_a_view_is_reported_when_the_outer_container_is_stored_into() {
+        let cell = arr_ty();
+        let row = Type::Array(Box::new(cell.clone()));
+        let grid = Type::Array(Box::new(row.clone()));
+        let read = |dst: u32, from: u32, obj: &Type, of: &Type| Instruction::Index {
+            dst: Temp(dst), object: Temp(from), key: Temp(2), obj_ty: obj.clone(), key_ty: Type::Int32,
+            result_ty: of.clone(), nonneg: true, proven_inbounds: true,
+        };
+        let push = |dst: u32, list: u32, value: u32| Instruction::CallIntrinsic {
+            dst: Temp(dst), intrinsic: Intrinsic::Push, args: vec![Temp(list), Temp(value)], ret_ty: Type::Null,
+        };
+        // `t3 = g[0][0]`, then `body`, then a push into `t3`
+        let clobbered = |body: Vec<Instruction>| {
+            let mut instrs = vec![read(1, 0, &grid, &row), read(3, 1, &row, &cell)];
+            instrs.extend(body);
+            instrs.push(push(9, 3, 4));
+            let mut f = func(
+                vec![blk(0, instrs, Terminator::Return(None))],
+                vec![(Temp(0), grid.clone()), (Temp(2), Type::Int32), (Temp(4), Type::Str), (Temp(6), row.clone())],
+                vec![(Temp(1), row.clone()), (Temp(3), cell.clone()), (Temp(8), Type::Null), (Temp(9), Type::Null)],
+                Type::Null,
+            );
+            f.rc_taken = [Temp(1), Temp(3)].into_iter().collect();
+            run(&f).iter().filter(|v| v.kind == ExactKind::ViewClobbered && v.detail.contains("t3 is a borrowed read")).count()
+        };
+        assert_eq!(clobbered(vec![]), 0);
+        assert_eq!(clobbered(vec![push(8, 0, 6)]), 1, "a store two containers up was not reported");
     }
 
     fn make(dst: u32) -> Instruction {
