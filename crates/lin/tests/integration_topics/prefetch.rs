@@ -561,6 +561,56 @@ print(toString(walk(from, table, out, k => push(table, k))))
     }
 }
 
+// The runtime calls which grow a list in one go are not among the instructions which keep headers.
+#[test]
+fn test_a_hint_reads_headers_every_turn_in_a_loop_which_appends_in_one_go() {
+    let source = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { concat } from "std/iter"
+
+type Stop = { "name": String }
+
+val all = (into: Int32[], from: Int32[]): Null =>
+  from.for(x => into.push(x))
+
+val appended = (from: Int32[], table: Int32[], extra: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, 4000).for(i =>
+    range(0, 3).for(k =>
+      sum = sum + table[from[i]] + k
+    )
+    all(table, extra)
+  )
+  return sum
+
+val joined = (from: Int32[], table: Int32[], stops: Stop[]): Int64 =>
+  var sum = 0i64
+  range(0, 4000).for(i =>
+    range(0, 3).for(k =>
+      sum = sum + table[from[i]] + k
+    )
+    sum = sum + concat(stops, stops).length()
+  )
+  return sum
+
+val from = range(0, 4000).map(i => i * 37 % 100000)
+val table = range(0, 100000).map(i => i % 13)
+val stops: Stop[] = [{ "name": "a" }]
+print(toString(joined(from, table, stops)))
+print(toString(appended(from, table, [1, 2])))
+print(toString(table.length()))
+"#;
+    let ir = emitted_ir(source);
+    assert!(ir.contains("call i1 @lin_list_append_range("), "nothing is appended in one go");
+    assert!(ir.contains("@lin_record_list_concat("), "no record lists are joined in one go");
+    assert!(ir.contains("%hint_p"), "no hint");
+    assert!(!ir.contains("%hint_once_len"), "a header of a loop which grows a list was read on the way in");
+    assert_eq!(run(source), vec!["92048", "84048", "108000"]);
+}
+
 // The header is read on the way in even when the loop then has no turn. A module `val` not yet
 // initialised is null there, and nothing is read through it.
 #[test]
