@@ -561,6 +561,56 @@ print(toString(walk(from, table, out, k => push(table, k))))
     }
 }
 
+// `find` holds its item as a nullable value, which `??`, `!= null` and `match` box and read: none of
+// that writes a list header.
+#[test]
+fn test_a_hint_reads_a_header_on_the_way_in_past_a_call_which_handles_a_nullable_number() {
+    let program = |body: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for, map, find }} from "std/iter"
+import {{ push }} from "std/array"
+
+val cutAt = (from: Int32[], start: Int32, to: Int32, table: Int32[]): Int32 =>
+  {body}
+
+val walk = (from: Int32[], table: Int32[], out: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, 4000).for(i =>
+    range(0, 3).for(k =>
+      sum = sum + table[from[i]] + k + cutAt(from, i, i + 1, out)
+    )
+  )
+  return sum
+
+val from = range(0, 4000).map(i => i * 37 % 100000)
+val table = range(0, 100000).map(i => i % 13)
+val out: Int32[] = []
+print(toString(walk(from, table, out)))
+"#
+        )
+    };
+    let kept = [
+        "range(start, to).find(e => from[e] >= 0) ?? to",
+        "val found = range(start, to).find(e => from[e] >= 0)\n  return if found != null then found else to",
+        "val found = range(start, to).find(e => from[e] >= 0)\n  return match found\n    is Null => to\n    else => found",
+    ];
+    let expected = vec!["24078048"];
+    for body in kept {
+        let source = program(body);
+        assert!(emitted_ir(&source).contains("%hint_once_len"), "no header read on the way in: {body}");
+        assert_eq!(run(&source), expected, "{body}");
+    }
+    // The predicate grows a list.
+    let source = program("range(start, to).find(e =>\n    push(table, e)\n    return from[e] >= 0\n  ) ?? to");
+    let ir = emitted_ir(&source);
+    assert!(ir.contains("%hint_p"), "no hint");
+    assert!(!ir.contains("%hint_once_len"), "a header of a loop which grows a list was read on the way in");
+    assert_eq!(run(&source), expected);
+}
+
 // The runtime calls which grow a list in one go are not among the instructions which keep headers.
 #[test]
 fn test_a_hint_reads_headers_every_turn_in_a_loop_which_appends_in_one_go() {
