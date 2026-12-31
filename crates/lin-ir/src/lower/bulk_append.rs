@@ -24,8 +24,13 @@ pub(super) struct Append<'a> {
 /// writes it. Where both store pointers to records of exactly that type, the pointers are copied into
 /// one list, which is what converting the `concat` gives. Otherwise it is lowered as written.
 pub(super) fn lower_record_concat(expr: &TypedExpr, builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Option<Temp> {
-    let TypedExpr::Coerce { expr: call, to, .. } = expr else { return None };
-    let TypedExpr::Call { func, args, result_type, partial: false, span, .. } = &**call else { return None };
+    let TypedExpr::Coerce { expr: converted, to, .. } = expr else { return None };
+    // In a generic function, the conversion is a check of the `AnyVal` result inside the coercion.
+    let call = match &**converted {
+        TypedExpr::FromJson { check: true, tested: false, target, value, .. } if target == to => value,
+        other => other,
+    };
+    let TypedExpr::Call { func, args, result_type, partial: false, span, .. } = call else { return None };
     let [a, b] = args.as_slice() else { return None };
     let Type::Array(elem) = to else { return None };
     if ctx.plain_concat
@@ -72,8 +77,11 @@ pub(super) fn lower_record_concat(expr: &TypedExpr, builder: &mut FuncBuilder, c
         span: *span,
     };
     let mut written = expr.clone();
-    if let TypedExpr::Coerce { expr, .. } = &mut written {
-        **expr = call;
+    if let TypedExpr::Coerce { expr: converted, .. } = &mut written {
+        match &mut **converted {
+            TypedExpr::FromJson { value, .. } => **value = call,
+            other => *other = call,
+        }
     }
     ctx.plain_concat = true;
     let converted = lower_expr(&written, builder, ctx);

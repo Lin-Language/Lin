@@ -18290,3 +18290,24 @@ fn only_a_concat_of_one_record_type_copies_the_pointers() {
     assert!(!calls("String", "String", "\"${i}\"", "\"${i}\""));
     assert!(!calls(stop, named, at, "{ \"id\": i, \"n\": i }"));
 }
+
+/// A generic function's `concat` copies the pointers too, once it is specialised to a record type.
+#[test]
+fn a_generic_concat_of_record_lists_shares_the_records() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { concat, range, map } from "std/iter"
+
+type P = { "a": Int32 }
+
+val join = <T>(a: T[], b: T[]): T[] => concat(a, b)
+
+val xs: P[] = range(0, 2).map(i => { "a": i })
+val both = join(xs, xs)
+both[0]["a"] = 7
+val wide = range(5, 6).map(i => { "a": i, "b": i })
+print("${both} ${xs} ${join(xs, wide)} ${join([1], [2])}")
+"#,
+    );
+    assert_eq!(output, [r#"[{"a": 7}, {"a": 1}, {"a": 7}, {"a": 1}] [{"a": 7}, {"a": 1}] [{"a": 7}, {"a": 1}, {"a": 5}] [1, 2]"#]);
+}

@@ -10,6 +10,7 @@
 
 use crate::ir::{BlockId, HintNode, Instruction, LinFunction, Temp, Const};
 use crate::liveness::instr_use_def;
+use crate::rc_exact::successors;
 use crate::unroll_hint::natural_loops;
 use lin_check::types::Type;
 use lin_parse::ast::BinOp;
@@ -47,7 +48,18 @@ pub(super) fn run_function(func: &mut LinFunction) {
         let shape = Shape::new(func, &at, &definitions, header, body, &inner);
         let found = shape.hints();
         if !found.is_empty() {
-            hints.push((at[&header], found));
+            let mut entries = func.blocks.iter().filter(|b| !body.contains(&b.id) && successors(&b.terminator).contains(&header));
+            let entry = entries.next().map(|b| b.id).filter(|_| entries.next().is_none());
+            let mut blocks: Vec<BlockId> = body.iter().copied().collect();
+            blocks.sort_unstable_by_key(|b| at[b]);
+            let found = found.into_iter().map(|(nodes, list, index)| Instruction::PrefetchChain {
+                nodes,
+                list,
+                index,
+                entry,
+                body: blocks.clone(),
+            });
+            hints.push((at[&header], found.collect::<Vec<_>>()));
         }
     }
     for (b, found) in hints {
@@ -194,7 +206,7 @@ impl<'a> Shape<'a> {
     }
 
     /// One hint for each read of the loop at an address loaded from a list.
-    fn hints(&self) -> Vec<Instruction> {
+    fn hints(&self) -> Vec<(Vec<HintNode>, usize, usize)> {
         let mut blocks: Vec<BlockId> = self.body.iter().copied().collect();
         blocks.sort_unstable_by_key(|b| self.at[b]);
         // A first pass to find the longest chain, which sets how the distance is shared out.
@@ -226,7 +238,7 @@ impl<'a> Shape<'a> {
             seen.push(fetched);
             let ahead = DISTANCE * i64::from(longest - depth + 1) / i64::from(longest);
             if let Some((chain, list, index)) = self.chain(object, key, inner, ahead.max(1)) {
-                hints.push(Instruction::PrefetchChain { nodes: chain.nodes, list, index });
+                hints.push((chain.nodes, list, index));
             }
         }
         hints
