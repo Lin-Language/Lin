@@ -72,11 +72,13 @@ target/release/lin test benchmarks/compare/trex/lin/src
 
 ## Huge pages
 
-`bench.py` runs the Rust version twice, as it comes and with
-`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`. A Lin program's allocator (mimalloc) asks for transparent
-huge pages itself; glibc's `malloc`, which the Rust program uses, does not where the system setting
-is `madvise`. On a full-day range over `de` that alone is worth about 10%, so the second Rust column is the
-like-for-like one.
+A full-day range query on `de` runs 10 to 15% faster with its memory in huge pages, so the
+programs are compared that way as well as how they come. A Lin program's allocator (mimalloc) asks
+for transparent huge pages itself. glibc's `malloc`, which the Rust program uses, does not where
+the system setting is `madvise`. `bench.py` therefore runs the Rust version a second time with
+`GLIBC_TUNABLES=glibc.malloc.hugetlb=1`. glibc 2.36 ignores that setting in about half of all
+processes, so `bench.py` watches `AnonHugePages` and restarts a run that has none. When timing by
+hand, check it too, or preload an allocator that asks for huge pages.
 
 ## How the answers were checked
 

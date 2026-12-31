@@ -11,13 +11,20 @@ the best of the repeats. Pin the script with taskset to time on chosen cores.
 import argparse
 import os
 import pathlib
+import signal
 import subprocess
 import sys
+import tempfile
+import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parents[2]
 BUILD = HERE / "build"
 HUGE_PAGES = "glibc.malloc.hugetlb=1"
+# Some glibc versions ignore the tunable in about half of the processes. A program meant to run on
+# huge pages is restarted if it holds this much memory and none of it in huge pages.
+HUGE_PAGES_DUE_KB = 100_000
+ATTEMPTS = 20
 STAGES = ["LOAD", "TRANSFERS", "PARTITION", "RANKS", "OVERLAYS"]
 # Fields of an output line that are not part of the answer.
 NOT_ANSWERS = {"ms", "us", "threads", "peak_mb", "bytes"}
@@ -79,6 +86,39 @@ def build(versions):
     return columns
 
 
+def memory(pid):
+    """Resident and huge-page memory of a process in kB; zeros where Linux does not say."""
+    try:
+        lines = pathlib.Path(f"/proc/{pid}/smaps_rollup").read_text().splitlines()[1:]
+        fields = dict(line.split(":", 1) for line in lines)
+        return int(fields["Rss"].split()[0]), int(fields["AnonHugePages"].split()[0])
+    except (OSError, KeyError, ValueError):
+        return 0, 0
+
+
+def timed_run(command, environment, huge_pages):
+    """The output of one program run, and whether it held huge pages where they were asked for."""
+    attempts = ATTEMPTS if huge_pages else 1
+    for attempt in range(1, attempts + 1):
+        print("+", " ".join(map(str, command)), file=sys.stderr, flush=True)
+        with tempfile.TemporaryFile("w+") as output:
+            process = subprocess.Popen(command, env={**os.environ, **environment}, stdout=output, text=True)
+            held = False
+            while process.poll() is None:
+                if huge_pages and not held:
+                    resident, huge = memory(process.pid)
+                    held = huge > 0
+                    if not held and resident > HUGE_PAGES_DUE_KB and attempt < attempts:
+                        process.kill()
+                        break
+                time.sleep(0.02)
+            if process.wait() == 0:
+                output.seek(0)
+                return output.read(), held or not huge_pages
+            if process.returncode != -signal.SIGKILL or attempt == attempts:
+                raise subprocess.CalledProcessError(process.returncode, command)
+
+
 def parse(output):
     """(label, time, answers) for each line."""
     for line in output.splitlines():
@@ -95,13 +135,14 @@ def measure(args, columns):
     arguments = [args.feed.resolve(), "--date", args.date, "--levels", args.levels, "--threads", args.threads,
                  "--queries", args.queries, "--runs", args.runs, "--ranges", args.ranges]
     arguments = [str(argument) for argument in arguments]
-    times, answers, differences = {}, {}, []
+    times, answers, differences, without = {}, {}, [], set()
     for repeat in range(args.repeat):
         order = list(columns) if repeat % 2 == 0 else list(columns)[::-1]
         for name in order:
             command, environment = columns[name]
-            output = run([*command, *arguments], env={**os.environ, **environment},
-                         stdout=subprocess.PIPE, text=True).stdout
+            output, held = timed_run([*command, *arguments], environment, name == "rust huge")
+            if not held:
+                without.add(name)
             for label, time, found in parse(output):
                 times[label, name] = min(time, times.get((label, name), time))
                 first, expected = answers.setdefault(label, (name, found))
@@ -109,7 +150,7 @@ def measure(args, columns):
                     differences.append(f"{label}: {name} gives {found}, {first} gives {expected}")
     for label in answers:
         differences += [f"{label}: missing from {name}" for name in columns if (label, name) not in times]
-    return times, list(answers), differences
+    return times, list(answers), differences, without
 
 
 def table(columns, times, labels):
@@ -139,10 +180,12 @@ def main():
             raise SystemExit(f"{args.feed} is not an unpacked GTFS folder")
         run([sys.executable, "-I", HERE / "feeds.py", "--feeds", "gtfs"])
     columns = build(versions)
-    times, labels, differences = measure(args, columns)
+    times, labels, differences, without = measure(args, columns)
     table(columns, times, labels)
     print(f"\nfeed={args.feed.name} levels={args.levels} threads={args.threads} queries={args.queries} "
           f"runs={args.runs} repeat={args.repeat} load={os.getloadavg()[0]:.1f}")
+    for name in without:
+        print(f"the {name} column is NOT on huge pages: a run held none")
     if differences:
         print("\nTHE VERSIONS DIFFER", *differences, sep="\n")
         raise SystemExit(1)
