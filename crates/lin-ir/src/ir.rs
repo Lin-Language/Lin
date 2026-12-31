@@ -726,7 +726,9 @@ pub enum Instruction {
     /// address ahead of time, and element `nodes[index]` of the flat list `nodes[list]` is fetched.
     /// Every load is bounds checked and a failed check drops the hint, so it writes nothing and cannot
     /// fault.
-    PrefetchChain { nodes: Vec<HintNode>, list: usize, index: usize },
+    /// `entry` is the only block the loop is entered from, if there is one, and `body` the loop's
+    /// blocks: a list from outside the loop may have its header read once, on the way in.
+    PrefetchChain { nodes: Vec<HintNode>, list: usize, index: usize, entry: Option<BlockId>, body: Vec<BlockId> },
     /// result = (BOXED `Object[]` array)[index][field] — a single field read of one element of a
     /// BOXED array whose element is a sealed/typed record stored as a heap `LinObject` (the boxed
     /// `Token[]` representation: a record with heap fields, NOT a packed sealed-scalar array).

@@ -516,3 +516,138 @@ print(toString(walk(rows, level, ready)))
     assert!(hints >= 1, "no hint to test");
     assert_eq!(out, vec!["39369"]);
 }
+
+// A hint reads the header of a list from outside its loop once, on the way in, only where no turn of
+// the loop can move or replace a list's storage.
+#[test]
+fn test_a_hint_reads_a_header_on_the_way_in_only_where_the_loop_keeps_headers() {
+    let program = |grow: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for, map }} from "std/iter"
+import {{ push }} from "std/array"
+
+val grow = (into: Int32[], k: Int32): Null => push(into, k)
+
+val walk = (from: Int32[], table: Int32[], out: Int32[], add: (Int32) => Null): Int64 =>
+  var sum = 0i64
+  range(0, 4000).for(i =>
+    range(0, 3).for(k =>
+      sum = sum + table[from[i]] + k
+      {grow}
+    )
+  )
+  return sum
+
+val from = range(0, 4000).map(i => i * 37 % 100000)
+val table = range(0, 100000).map(i => i % 13)
+val out: Int32[] = []
+print(toString(walk(from, table, out, k => push(table, k))))
+"#
+        )
+    };
+    let kept = program("null");
+    assert!(emitted_ir(&kept).contains("%hint_once_len"), "no header read on the way in");
+    assert_eq!(run(&kept), vec!["84048"]);
+    // By the loop itself, through another name, by a function it calls and by a closure.
+    for grows in ["push(out, k)", "push(table, k)", "grow(table, k)", "add(k)"] {
+        let grown = program(grows);
+        let ir = emitted_ir(&grown);
+        assert!(ir.contains("%hint_p"), "no hint: {grows}");
+        assert!(!ir.contains("%hint_once_len"), "a header of a loop which grows a list was read on the way in: {grows}");
+        assert_eq!(run(&grown), vec!["84048"], "{grows}");
+    }
+}
+
+// The runtime calls which grow a list in one go are not among the instructions which keep headers.
+#[test]
+fn test_a_hint_reads_headers_every_turn_in_a_loop_which_appends_in_one_go() {
+    let source = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { concat } from "std/iter"
+
+type Stop = { "name": String }
+
+val all = (into: Int32[], from: Int32[]): Null =>
+  from.for(x => into.push(x))
+
+val appended = (from: Int32[], table: Int32[], extra: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, 4000).for(i =>
+    range(0, 3).for(k =>
+      sum = sum + table[from[i]] + k
+    )
+    all(table, extra)
+  )
+  return sum
+
+val joined = (from: Int32[], table: Int32[], stops: Stop[]): Int64 =>
+  var sum = 0i64
+  range(0, 4000).for(i =>
+    range(0, 3).for(k =>
+      sum = sum + table[from[i]] + k
+    )
+    sum = sum + concat(stops, stops).length()
+  )
+  return sum
+
+val from = range(0, 4000).map(i => i * 37 % 100000)
+val table = range(0, 100000).map(i => i % 13)
+val stops: Stop[] = [{ "name": "a" }]
+print(toString(joined(from, table, stops)))
+print(toString(appended(from, table, [1, 2])))
+print(toString(table.length()))
+"#;
+    let ir = emitted_ir(source);
+    assert!(ir.contains("call i1 @lin_list_append_range("), "nothing is appended in one go");
+    assert!(ir.contains("@lin_record_list_concat("), "no record lists are joined in one go");
+    assert!(ir.contains("%hint_p"), "no hint");
+    assert!(!ir.contains("%hint_once_len"), "a header of a loop which grows a list was read on the way in");
+    assert_eq!(run(source), vec!["92048", "84048", "108000"]);
+}
+
+// The header is read on the way in even when the loop then has no turn. A module `val` not yet
+// initialised is null there, and nothing is read through it.
+#[test]
+fn test_a_hint_reads_nothing_of_a_list_not_yet_initialised() {
+    let source = r#"
+import { length } from "std/array"
+import { args, print } from "std/io"
+import { toString } from "std/string"
+import { range, for, map } from "std/iter"
+
+type Row = { "to": Int32[] }
+
+val none = length(args())
+print(toString(walk(none)))
+
+val from: Int32[] = range(0, 4000).map(i => i * 37 % 100000)
+val table: Int32[] = range(0, 100000).map(i => i % 13)
+val rows: Row[] = range(0, 3).map(r => { "to": [r, 1, 2] })
+val level: Int32[] = range(0, 4000).map(i => i % 3)
+
+val walk = (turns: Int32): Int64 =>
+  var sum = 0i64
+  val starts = from
+  val values = table
+  val levels = level
+  val records = rows
+  range(0, turns).for(i =>
+    val row = records[levels[i]]
+    range(0, 3).for(k =>
+      sum = sum + row["to"][k]
+    )
+    sum = sum + values[starts[i]]
+  )
+  return sum
+
+print(toString(walk(4000)))
+"#;
+    assert!(emitted_ir(source).contains("%hint_once_len"), "no header read on the way in");
+    assert_eq!(run(source), vec!["0", "40015"]);
+}

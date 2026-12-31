@@ -1492,7 +1492,7 @@ impl<'ctx> Codegen<'ctx> {
     }
 
     /// A list header of length zero and no marks.
-    fn empty_list_header(&self) -> inkwell::values::PointerValue<'ctx> {
+    pub(crate) fn empty_list_header(&self) -> inkwell::values::PointerValue<'ctx> {
         const NAME: &str = "__range_empty_list";
         if let Some(header) = self.module.get_global(NAME) {
             return header.as_pointer_value();

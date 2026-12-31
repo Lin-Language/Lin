@@ -2383,6 +2383,7 @@ impl<'ctx> Codegen<'ctx> {
             // builder in a fresh block; the IR block's terminator and any phi that names this
             // IR block as a predecessor must use that exit block, not the entry block.
             let mut ir_block_exit: StdMap<lir::BlockId, inkwell::basic_block::BasicBlock<'ctx>> = StdMap::new();
+            let mut hint_lists = hint_chain::HintLists::default();
 
             // ---- Coverage: assign one profile counter per span-carrying block ----
             // `block_counter` maps each instrumented block to its counter index; `profc` is
@@ -5037,7 +5038,18 @@ impl<'ctx> Codegen<'ctx> {
                                 self.compile_ir_prefetch_elem(arr_v, idx_v, arr_ty, &func.repr_of(*array), fields, &maps);
                             }
                         }
-                        Instruction::PrefetchChain { nodes, list, index } => {
+                        Instruction::PrefetchChain { nodes, list, index, entry, body } => {
+                            // The block the loop is entered from, when it is complete and no turn of
+                            // the loop can move or replace any list's storage.
+                            let before = entry
+                                .filter(|_| {
+                                    let symbol_keeps = |symbol: &str| self.symbol_keeps_headers(symbol, module);
+                                    lin_ir::list_headers::blocks_keep(func, body, &self.keeping_headers, &symbol_keeps)
+                                })
+                                .and_then(|entry| ir_block_exit.get(&entry))
+                                .and_then(|bb| bb.get_terminator())
+                                .zip(*entry)
+                                .map(|(end, block)| (block, end));
                             let debug = self.debug;
                             let value = |t: lir::Temp| temp_map.get(&t).copied();
                             let mut global = |s: &mut Self, slot: usize, ty: &Type| {
@@ -5050,7 +5062,7 @@ impl<'ctx> Codegen<'ctx> {
                                     .or_insert_with(|| Self::add_module_global(&s.module, llvm_ty, slot, true, debug));
                                 s.builder.load(llvm_ty, glob.as_pointer_value(), "hint_global")
                             };
-                            self.compile_ir_prefetch_chain(nodes, *list, *index, func, &value, &mut global);
+                            self.compile_ir_prefetch_chain(nodes, *list, *index, func, before, &mut hint_lists, &value, &mut global);
                         }
                         Instruction::BoxedArrayFieldGet { dst, array, index, field, arr_ty, result_ty } => {
                             if let (Some(&arr_v), Some(&idx_v)) = (temp_map.get(array), temp_map.get(index)) {
