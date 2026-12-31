@@ -448,6 +448,8 @@ mod list_patterns;
 #[path = "integration_topics/chain_order.rs"]
 mod chain_order;
 #[path = "integration_topics/fused_endings.rs"] mod fused_endings;
+#[path = "integration_topics/named_flat_map.rs"]
+mod named_flat_map;
 #[path = "integration_topics/name_clash.rs"]
 mod name_clash;
 #[path = "integration_topics/fn_alias.rs"]

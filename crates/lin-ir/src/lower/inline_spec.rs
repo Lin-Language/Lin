@@ -33,8 +33,13 @@ pub(crate) fn rewrite_inlined_spec(
 
     let mut bound = HashMap::from([(list_slot, ctx.fresh_slot())]);
     take_list_branch(&mut body, list_slot, builder);
-    if !collect_bound(&mut body, &mut bound, ctx) {
+    if !collect_bound(&mut body, &mut bound, &mut || ctx.fresh_slot()) {
         return None;
+    }
+    for (from, to) in &bound {
+        if ctx.mutable_cell_slots.contains(from) {
+            ctx.mutable_cell_slots.insert(*to);
+        }
     }
     rename(&mut body, &bound);
     let mut callback = callback.clone();
@@ -103,16 +108,10 @@ fn take_list_branch(e: &mut TypedExpr, list: usize, builder: &FuncBuilder) {
 
 /// Give every binding `e` makes a fresh slot in `bound`, so that two copies of a body, one inside the
 /// other, keep their own variables. False for a form of binding this does not rename.
-fn collect_bound(e: &mut TypedExpr, bound: &mut HashMap<usize, usize>, ctx: &mut LowerCtx) -> bool {
+pub(super) fn collect_bound(e: &mut TypedExpr, bound: &mut HashMap<usize, usize>, fresh: &mut dyn FnMut() -> usize) -> bool {
     let mut supported = true;
     let mut bind = |slot: usize, bound: &mut HashMap<usize, usize>| {
-        bound.entry(slot).or_insert_with(|| {
-            let fresh = ctx.fresh_slot();
-            if ctx.mutable_cell_slots.contains(&slot) {
-                ctx.mutable_cell_slots.insert(fresh);
-            }
-            fresh
-        });
+        bound.entry(slot).or_insert_with(&mut *fresh);
     };
     match e {
         TypedExpr::Block { stmts, .. } => {
@@ -136,11 +135,11 @@ fn collect_bound(e: &mut TypedExpr, bound: &mut HashMap<usize, usize>, ctx: &mut
         }
         _ => {}
     }
-    for_each_child_mut(e, &mut |child| supported = supported && collect_bound(child, bound, ctx));
+    for_each_child_mut(e, &mut |child| supported = supported && collect_bound(child, bound, fresh));
     supported
 }
 
-fn rename(e: &mut TypedExpr, bound: &HashMap<usize, usize>) {
+pub(super) fn rename(e: &mut TypedExpr, bound: &HashMap<usize, usize>) {
     let renamed = |slot: &mut usize| {
         if let Some(new) = bound.get(slot) {
             *slot = *new;
