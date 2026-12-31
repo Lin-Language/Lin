@@ -9,6 +9,7 @@ fn optimised_ir(source: &str) -> String {
     let out = lin_cmd()
         .args(["build", src_path.to_str().unwrap(), "-o", bin_path.to_str().unwrap()])
         .env("LIN_EMIT_IR", "1")
+        .env_remove("LIN_SANITIZE")
         .current_dir(&ws)
         .output()
         .expect("failed to invoke lin");
