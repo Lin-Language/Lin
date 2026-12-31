@@ -670,6 +670,9 @@ boxed closure ABI's per-element allocation and indirect call.
   an `if` between literals and for a block ending in one with no early `return`: the block's statements
   run for each element before any of its elements is passed on (a block form went from 74 to 14
   instructions per element).
+  `xs.map(f).flatten()` is `xs.flatMap(f)` where `f` returns a list made in its body (a literal, or the
+  result of `map`, `filter` or `flatMap`), which no later call can change, and `flatten` is not mocked
+  (a literal body went from 98 to 14 instructions per element).
 - A combinator called with a named top-level function as its callback is specialised per callback
   identity, turning the per-element boxed indirect call into a direct call (2.5x on a `find`/`some`
   microbenchmark). Higher-order functions are specialised per known callback in general, not by a name

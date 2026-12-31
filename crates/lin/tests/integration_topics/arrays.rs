@@ -18386,7 +18386,7 @@ fn a_flat_map_block_is_spliced_only_where_it_ends_in_a_literal() {
     assert!(!spliced("  val j = [i, i]\n  return j"));
 }
 
-fn lowered_ir_contains(source: &str, label: &str) -> bool {
+fn lowered_ir(source: &str) -> String {
     let dir = tempfile::tempdir().expect("tempdir");
     let src = dir.path().join("main.lin");
     fs::write(&src, source).expect("write");
@@ -18397,7 +18397,18 @@ fn lowered_ir_contains(source: &str, label: &str) -> bool {
         .output()
         .expect("lin");
     assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
-    fs::read_to_string(dir.path().join("main.ll")).expect("ir").contains(label)
+    fs::read_to_string(dir.path().join("main.ll")).expect("ir")
+}
+
+fn lowered_ir_contains(source: &str, label: &str) -> bool {
+    lowered_ir(source).contains(label)
+}
+
+/// The body of the first function of the IR whose `define` line contains `name`.
+fn lowered_function(source: &str, name: &str) -> String {
+    let ir = lowered_ir(source);
+    let start = ir.lines().position(|l| l.starts_with("define") && l.contains(name)).expect("function");
+    ir.lines().skip(start).take_while(|l| *l != "}").collect::<Vec<_>>().join("\n")
 }
 
 #[test]
@@ -18424,4 +18435,119 @@ print("${{total > 0}}")
         },
         "spliced-flat-map-block",
     );
+}
+
+/// `xs.map(f).flatten()`, where `f` returns a new list, is `xs.flatMap(f)`: the calls, their
+/// output and the result are what they were, and a callback which returns a list it holds, or a
+/// mapped list with another use, goes the old way.
+#[test]
+fn a_flattened_map_behaves_as_the_two_steps_did() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, for, map, filter, flatMap, flatten } from "std/iter"
+import { push, length } from "std/array"
+
+val ix = range(0, 4).map(i => i)
+val inner = ix.map(i => [i, i + 1])
+
+print("${ix.map(i => [i, i * 2]).flatten()}")
+print("${range(0, 3).map((i, at) => [i, at + 10]).flatten()}")
+
+var seen = 0
+val a = ix.map(i =>
+  seen = seen + 1
+  print("f ${i} ${seen}")
+  return [seen, i]).flatten().map(x =>
+  print("after ${x}")
+  return x)
+print("${a} ${seen}")
+
+val b = ix.map(i => inner[i].map(x => x * 10)).flatten()
+val c = ix.map(i => inner[i].filter(x => x > i)).flatten()
+val d = ix.map(i => range(0, i).map(k => k + i)).flatten()
+val e = ix.map(i => if i > 1 then [i] else []).flatten()
+val f = ix.map(i =>
+  val name = "n${i}"
+  return [name, "${name}!"]).flatten()
+print("${b} ${c} ${d} ${e} ${f}")
+
+// the callback changes a list it returned before
+val shared = [0]
+val g = ix.map(i =>
+  shared[0] = i
+  return shared).flatten()
+print("${g}")
+
+// the mapped list is used again
+val parts = ix.map(i => [i])
+parts[0][0] = 9
+print("${parts.flatten()} ${parts}")
+
+val words: String[][] = ix.map(i => ["w${i}"])
+print("${words.flatten()}")
+
+val recs = ix.map(i => [{ "n": i }, { "n": i + 1 }]).flatten()
+recs[0]["n"] = 50
+print("${recs}")
+
+val mixed = ix.map(i => [i, null]).flatten()
+val wider: Int64[] = ix.map(i => [i]).flatten()
+print("${mixed} ${wider}")
+"#,
+    );
+    let expected = [r#"[0, 0, 1, 2, 2, 4, 3, 6]"#, r#"[0, 10, 1, 11, 2, 12]"#, r#"f 0 1"#, r#"f 1 2"#, r#"f 2 3"#, r#"f 3 4"#, r#"after 1"#, r#"after 0"#, r#"after 2"#, r#"after 1"#, r#"after 3"#, r#"after 2"#, r#"after 4"#, r#"after 3"#, r#"[1, 0, 2, 1, 3, 2, 4, 3] 4"#, r#"[0, 10, 10, 20, 20, 30, 30, 40] [1, 2, 3, 4] [1, 2, 3, 3, 4, 5] [2, 3] ["n0", "n0!", "n1", "n1!", "n2", "n2!", "n3", "n3!"]"#, r#"[3, 3, 3, 3]"#, r#"[9, 1, 2, 3] [[9], [1], [2], [3]]"#, r#"["w0", "w1", "w2", "w3"]"#, r#"[{"n": 50}, {"n": 1}, {"n": 1}, {"n": 2}, {"n": 2}, {"n": 3}, {"n": 3}, {"n": 4}]"#, r#"[0, null, 1, null, 2, null, 3, null] [0, 1, 2, 3]"#];
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn a_flattened_map_is_one_step_only_where_the_callback_makes_the_list() {
+    let fused = |body: &str| {
+        let text = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ range, map, flatten }} from \"std/iter\"\nimport {{ length }} from \"std/array\"\n\nval ix = range(0, 4).map(i => i)\nval held = [1]\nval out = ix.map(i => {body}).flatten()\nprint(\"${{length(out)}}\")\n"
+        );
+        !lowered_function(&text, "@main(").contains("@\"flatten")
+    };
+    assert!(fused("[i, i]"));
+    assert!(fused("range(0, i).map(k => k)"));
+    assert!(!fused("held"));
+}
+
+#[test]
+fn a_flattened_map_leaks_nothing() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ range, for, map, filter, flatten }} from "std/iter"
+import {{ length }} from "std/array"
+
+val ks = range(0, 4).map(k => k)
+var total = 0
+range(0, {n}).for(i =>
+  val a = ks.map(k => ["${{i}}", "${{k}}"]).flatten()
+  val b = ks.map(k => a.filter(s => s != "${{k}}").map(s => "${{s}}!")).flatten()
+  total = total + length(b))
+print("${{total > 0}}")
+"#
+            )
+        },
+        "flattened-map",
+    );
+}
+
+#[test]
+fn a_flattened_map_calls_a_mock_of_flatten() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mock.test.lin");
+    let text = r#"import { flatten, map } from "std/iter"
+import { print } from "std/io"
+
+replace flatten = (arr: Int32[][]): Int32[] => [99]
+
+print("${[1, 2].map(x => [x]).flatten()}")
+"#;
+    fs::write(&path, text).expect("write");
+    let run = lin_cmd().args(["test", path.to_str().unwrap()]).output().expect("lin");
+    let out = format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+    assert!(out.contains("[99]"), "got:\n{out}");
 }

@@ -1835,6 +1835,7 @@ pub(crate) fn combinator_base_name(sym: &str) -> Option<&'static str> {
     let base = base.rsplit('_').next().unwrap_or(base);
     match base {
         "flatMap" => Some("flatMap"),
+        "flatten" => Some("flatten"),
         "some" => Some("some"),
         "every" => Some("every"),
         "find" => Some("find"),
@@ -1897,6 +1898,7 @@ pub(crate) fn combinator_callee_name(expr: &TypedExpr, builder: &FuncBuilder, ct
         "while" if args.len() >= 2 => "while",
         "range" => "range",
         "flatMap" => "flatMap",
+        "flatten" => "flatten",
         _ => return None,
     })
 }
@@ -4175,6 +4177,62 @@ pub(crate) fn lower_flatmap_terminal(
             // those), a full release for a fresh +1 union/sealed box (the result took its own ref).
         });
     Some(out)
+}
+
+/// Whether `call` calls the export `name` of `std/iter`, and no other function of that name.
+fn calls_std_iter(call: &TypedExpr, name: &str, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    let TypedExpr::Call { func, partial: false, .. } = call else { return false };
+    let TypedExpr::LocalGet { slot, .. } = func.as_ref() else { return false };
+    combinator_callee_name(call, builder, ctx) == Some(name)
+        && ctx.import_fn_slots.get(slot).is_none_or(|(sym, _)| sym.starts_with("std_iter_"))
+}
+
+/// Whether the value of `body` is a list made there, which nothing else holds once it is returned.
+fn makes_a_new_list(body: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+    match peel_list_coerce(body) {
+        TypedExpr::MakeArray { .. } => true,
+        TypedExpr::If { then_br, else_br, .. } => makes_a_new_list(then_br, builder, ctx) && makes_a_new_list(else_br, builder, ctx),
+        block @ TypedExpr::Block { expr, .. } => !has_return(block) && makes_a_new_list(expr, builder, ctx),
+        call => ["map", "filter", "flatMap"].iter().any(|name| calls_std_iter(call, name, builder, ctx)),
+    }
+}
+
+/// `xs.map(f).flatten()` as `xs.flatMap(f)`, which builds no list of lists. `flatten` reads the
+/// inner lists after the last call of `f`, so `f` must return lists no later call can change.
+pub(crate) fn lower_mapped_flatten(
+    func: &TypedExpr,
+    args: &[TypedExpr],
+    result_type: &Type,
+    builder: &mut FuncBuilder,
+    ctx: &mut LowerCtx,
+) -> Option<Temp> {
+    let [mapped] = args else { return None };
+    let TypedExpr::Call { args: map_args, .. } = mapped else { return None };
+    let [source, f] = map_args.as_slice() else { return None };
+    let Type::Array(elem) = result_type else { return None };
+    let flatten = TypedExpr::Call {
+        func: Box::new(func.clone()),
+        args: args.to_vec(),
+        result_type: result_type.clone(),
+        is_tail: false,
+        partial: false,
+        span: func.span(),
+    };
+    // A test which mocks `flatten` calls the mock.
+    if is_union_ty(elem)
+        || ctx.replaced_syms.iter().any(|sym| sym.starts_with("std_iter_flatten"))
+        || !calls_std_iter(&flatten, "flatten", builder, ctx)
+        || !calls_std_iter(mapped, "map", builder, ctx)
+        || !matches!(mapped.ty(), Type::Array(inner) if *inner == *result_type)
+        || callback_signature(f).1 != *result_type
+    {
+        return None;
+    }
+    let (_, body) = inlinable_local_fn(f, builder, ctx)?;
+    if !makes_a_new_list(&body.clone(), builder, ctx) {
+        return None;
+    }
+    lower_flatmap_terminal(&[source.clone(), f.clone()], result_type, builder, ctx)
 }
 
 /// `map(iterable, f)` → new array of `f(elem)` for each element.
