@@ -74,6 +74,7 @@ impl Lexer {
             }
         }
         self.fill_columns(&mut tokens);
+        self.fill_comment_columns(&mut tokens);
         tokens
     }
 
@@ -89,6 +90,25 @@ impl Lexer {
                 line_start -= 1;
             }
             tok.column = (s - line_start) as u32 + 1;
+        }
+    }
+
+    fn fill_comment_columns(&self, tokens: &mut [Token]) {
+        let mut comments = self.comments.iter().peekable();
+        for tok in tokens.iter_mut() {
+            if matches!(tok.kind, TokenKind::Indent | TokenKind::Dedent | TokenKind::Newline) {
+                continue;
+            }
+            while let Some(comment) = comments.next_if(|c| c.span.start < tok.span.start) {
+                if comment.own_line {
+                    let start = (comment.span.start as usize).min(self.source.len());
+                    let column = self.source[..start].iter().rev().take_while(|&&c| c != '\n').count() + 1;
+                    if column as u32 >= tok.comment_column {
+                        tok.comment_column = column as u32;
+                        tok.comment_end = comment.span.end;
+                    }
+                }
+            }
         }
     }
 

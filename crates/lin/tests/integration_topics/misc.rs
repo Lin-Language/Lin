@@ -5640,3 +5640,342 @@ fn test_small_worker_behind_a_guard_is_still_inlined() {
     assert!(!defined("walk"), "the worker must be inlined with its guard");
     assert!(!defined("visit"), "the guard must be inlined into its callers");
 }
+
+#[test]
+fn a_line_indented_further_than_the_statement_before_it_is_refused() {
+    let top = r#"import { print } from "std/io"
+
+val f = (x: Int32): Int32 =>
+  var n = 0
+      if x > 5 then
+    n = n + 1
+  return n
+
+print(f(1))
+"#;
+    let in_parentheses = r#"import { print } from "std/io"
+import { for } from "std/iter"
+
+val f = (xs: Int32[]): Int32 =>
+  var n = 0
+  xs.for(x =>
+    val y = x
+          if y > 5 then
+      n = n + 1
+  )
+  return n
+
+print(f([1, 2, 3]))
+"#;
+    for (source, message, position) in [
+        (top, "indented further than the one before it", ":5:7"),
+        (in_parentheses, "indented further than the block under it", ":8:11"),
+    ] {
+        let (ok, output) = check_source(source);
+        assert!(!ok, "accepted:\n{source}");
+        assert!(output.contains(message), "{output}");
+        assert!(output.contains(position), "expected {position} in:\n{output}");
+
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = workspace_root().join(format!("target/lin_test_indent_{id}.lin"));
+        fs::write(&path, source).unwrap();
+        let out = lin_cmd().arg("fmt").arg(&path).output().unwrap();
+        assert!(!out.status.success(), "lin fmt accepted:\n{source}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), source, "lin fmt rewrote the file");
+        let _ = fs::remove_file(&path);
+    }
+}
+
+#[test]
+fn layouts_that_read_as_laid_out_still_run_before_and_after_lin_fmt() {
+    let cases: [(&str, &str, &[&str]); 9] = [
+        ("value on the next line", r#"import { print } from "std/io"
+import { for } from "std/iter"
+val x =
+5
+print(x)
+"#, &["5"]),
+        ("value on the next line of a block", r#"import { print } from "std/io"
+import { for } from "std/iter"
+val g = (a: Int32): Int32 =>
+  val y =
+  a + 1
+  return y
+print(g(1))
+"#, &["2"]),
+        ("function body on the next line", r#"import { print } from "std/io"
+import { for } from "std/iter"
+val f = () =>
+print("body")
+print("after")
+f()
+"#, &["after", "body"]),
+        ("lambda body level with its call", r#"import { print } from "std/io"
+import { for } from "std/iter"
+[1].for(x =>
+print(x)
+)
+"#, &["1"]),
+        ("match arm body level with its arm", r#"import { print } from "std/io"
+import { for } from "std/iter"
+var n = 0
+val f = (x: Int32) =>
+  match x
+    is 2 => n = 1
+    else =>
+    n = n + 5
+  n = n + 1
+f(1)
+print(n)
+"#, &["6"]),
+        ("else indented further than its if", r#"import { print } from "std/io"
+import { for } from "std/iter"
+var n = 0
+[1].for(x =>
+    val y = x
+    if y > 5 then
+        n = 1
+      else
+        n = 2
+)
+print(n)
+"#, &["2"]),
+        ("lines indented further inside brackets", r#"import { print } from "std/io"
+import { for } from "std/iter"
+var n = 0
+[1].for(x =>
+    n = 1
+        n = n + 2
+    if x > 5 then n = 0
+          n = n + 10
+)
+print(n)
+"#, &["3"]),
+        ("dedent within a branch", r#"import { print } from "std/io"
+import { for } from "std/iter"
+var n = 0
+[1].for(x =>
+    if x > 5 then
+          n = 1
+      n = n + 2
+    n = n + 4
+)
+print(n)
+"#, &["4"]),
+        ("branch with only a comment", r#"import { print } from "std/io"
+import { for } from "std/iter"
+var n = 0
+[1].for(x =>
+    if x > 0 then
+      if x > 5 then
+        // nothing
+    n = 7
+)
+print(n)
+"#, &["7"]),
+    ];
+    for (name, source, expected) in cases {
+        assert_eq!(run(source), expected, "{name}");
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let path = workspace_root().join(format!("target/lin_test_layout_{id}.lin"));
+        fs::write(&path, source).unwrap();
+        let out = lin_cmd().arg("fmt").arg(&path).output().unwrap();
+        assert!(out.status.success(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        let formatted = fs::read_to_string(&path).unwrap();
+        let _ = fs::remove_file(&path);
+        assert_eq!(run(&formatted), expected, "{name}, formatted:\n{formatted}");
+    }
+}
+
+#[test]
+fn a_comment_only_body_stays_empty_before_and_after_lin_fmt() {
+    let cases = [
+        ("then", r#"import { print } from "std/io"
+import { for } from "std/iter"
+val a = false
+if a then
+  // todo
+print("next")
+"#),
+        ("then in a function", r#"import { print } from "std/io"
+import { for } from "std/iter"
+val a = false
+val f = () =>
+  if a then
+    // todo
+  print("next")
+f()
+"#),
+        ("else", r#"import { print } from "std/io"
+import { for } from "std/iter"
+val a = false
+if a then
+  print("no")
+else
+  // todo
+print("next")
+"#),
+        ("match arm", r#"import { print } from "std/io"
+import { for } from "std/iter"
+val a = false
+match 1
+  is 1 =>
+    // todo
+  else => print("no")
+print("next")
+"#),
+        ("last match arm", r#"import { print } from "std/io"
+import { for } from "std/iter"
+val a = false
+match 2
+  is 1 => print("no")
+  else =>
+    // todo
+print("next")
+"#),
+        ("then in brackets", r#"import { print } from "std/io"
+import { for } from "std/iter"
+val a = false
+[1].for(x =>
+  if a then
+    // todo
+  print("next")
+)
+"#),
+        ("else in brackets", r#"import { print } from "std/io"
+import { for } from "std/iter"
+val a = false
+[1].for(x =>
+  if a then
+    print("no")
+  else
+    // todo
+  print("next")
+)
+"#),
+        ("match arm in brackets", r#"import { print } from "std/io"
+import { for } from "std/iter"
+val a = false
+[1].for(x =>
+  match x
+    is 2 => print("no")
+    else =>
+      // todo
+  print("next")
+)
+"#),
+    ];
+    for (name, source) in cases {
+        assert_eq!(run(source), vec!["next".to_string()], "{name}");
+        let once = lin_fmt(source);
+        assert_eq!(lin_fmt(&once), once, "{name}: not stable");
+        assert_eq!(run(&once), vec!["next".to_string()], "{name}, formatted:\n{once}");
+        // The comment is still the body: indented further than the line that opens it.
+        let lines: Vec<&str> = once.lines().collect();
+        let at = lines.iter().position(|l| l.trim() == "// todo").unwrap_or_else(|| panic!("{name}: comment lost:\n{once}"));
+        let indent = |line: &str| line.len() - line.trim_start().len();
+        assert!(indent(lines[at]) > indent(lines[at - 1]), "{name}: comment moved:\n{once}");
+        assert_eq!(once.matches("// todo").count(), 1, "{name}:\n{once}");
+    }
+}
+
+/// `source` as `lin fmt` writes it.
+fn lin_fmt(source: &str) -> String {
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = workspace_root().join(format!("target/lin_test_fmt_{id}.lin"));
+    fs::write(&path, source).unwrap();
+    let out = lin_cmd().arg("fmt").arg(&path).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let formatted = fs::read_to_string(&path).unwrap();
+    let _ = fs::remove_file(&path);
+    formatted
+}
+
+#[test]
+fn layouts_that_would_be_read_differently_are_refused() {
+    let cases = [
+        (r#"import { print } from "std/io"
+import { for } from "std/iter"
+var n = 0
+val g = (a: Boolean) =>
+  if a then
+  n = 1
+  n = n + 10
+g(false)
+print(n)
+"#, "not indented further than the line that opens its block"),
+        (r#"import { print } from "std/io"
+import { for } from "std/iter"
+var n = 0
+[1].for(x =>
+    if x > 0 then
+      n = 1
+    else
+    n = n + 2
+)
+print(n)
+"#, "not indented further than the line that opens its block"),
+        (r#"import { print } from "std/io"
+import { for } from "std/iter"
+var n = 0
+[1].for(x =>
+    if x > 0 then
+        if x > 5 then
+          n = 1
+      else
+        n = 2
+)
+print(n)
+"#, "does not line up with the `if`"),
+        (r#"import { print } from "std/io"
+import { for } from "std/iter"
+val f = () =>
+    print("a")
+  print("b")
+f()
+"#, "matches no block above it"),
+        (r#"import { print } from "std/io"
+import { for } from "std/iter"
+var n = 0
+[1].for(x =>
+    if x > 0 then
+      return
+        n = 9
+)
+print(n)
+"#, "`return` ends the line above"),
+        (r#"import { print } from "std/io"
+val a = false
+if a then
+// note
+print("next")
+"#, "not indented further than the line that opens its block"),
+    ];
+    for (source, message) in cases {
+        let (ok, output) = check_source(source);
+        assert!(!ok, "accepted:\n{source}");
+        assert!(output.contains(message), "expected `{message}` in:\n{output}");
+    }
+}
+
+#[test]
+fn lin_fmt_keeps_a_comment_above_its_chain_step() {
+    let source = r#"import { print } from "std/io"
+import { map, filter } from "std/iter"
+
+val b = [1, 5, 9]
+  .map(x => x + 1) // add one
+  // only the large ones
+  .filter(x => x > 5)
+
+print(b)
+"#;
+    let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let path = workspace_root().join(format!("target/lin_test_chain_comment_{id}.lin"));
+    fs::write(&path, source).unwrap();
+    let out = lin_cmd().arg("fmt").arg(&path).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(fs::read_to_string(&path).unwrap(), source);
+    let _ = fs::remove_file(&path);
+    assert_eq!(run(source), vec!["[6, 10]".to_string()]);
+}
