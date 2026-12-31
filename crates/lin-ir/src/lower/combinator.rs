@@ -1778,6 +1778,7 @@ pub(crate) fn emit_packed_index_loop<F: FnOnce(Temp, Temp, &mut FuncBuilder, &mu
 // ===========================================================================================
 
 /// One inlinable transformer stage of a fused combinator chain.
+#[derive(Clone)]
 pub(crate) enum FuseStage {
     Map { params: Vec<TypedParam>, body: TypedExpr, out_elem_ty: Type },
     Filter { params: Vec<TypedParam>, body: TypedExpr },
@@ -1975,7 +1976,12 @@ pub(crate) fn extract_fuse_chain<'a>(
         if matches!(args[0].ty(), Type::Stream(_)) {
             break;
         }
-        let Some((params, body)) = inlinable_local_fn(&args[1], builder, ctx) else { break };
+        let callback = if is_flat_map {
+            super::named_callback::flatmap_callback(&args[1], &iter_elem_type(&args[0].ty()), builder, ctx)
+        } else {
+            inlinable_local_fn(&args[1], builder, ctx)
+        };
+        let Some((params, body)) = callback else { break };
         // Lowered by itself, over one reused window.
         if is_map && is_window_step(&args[0], &args[1], 0, &[], builder, ctx) {
             break;
@@ -2353,6 +2359,25 @@ pub(crate) fn fm_process(
         FuseStage::FlatMap { params, body, inner_elem_ty, .. } if splices_first(stages) => {
             bind_inline_params(params, &[(elem, elem_ty), (idx, Type::Int32)], builder);
             fm_splice(body, inner_elem_ty, &stages[1..], counters, pos + 1, terminal, builder, ctx);
+        }
+        FuseStage::FlatMap { params, body, inner_elem_ty, append_to }
+            if matches!(peel_list_coerce(body), TypedExpr::Block { stmts, .. } if !stmts.is_empty()) && !has_return(body) =>
+        {
+            // The block's own bindings come first, so that the steps which make its list can be
+            // read where they are written.
+            let TypedExpr::Block { stmts, expr, .. } = peel_list_coerce(body) else { unreachable!() };
+            bind_inline_params(params, &[(elem, elem_ty.clone()), (idx, Type::Int32)], builder);
+            let mut inner = vec![FuseStage::FlatMap {
+                params: Vec::new(),
+                body: (**expr).clone(),
+                inner_elem_ty: inner_elem_ty.clone(),
+                append_to: append_to.clone(),
+            }];
+            inner.extend_from_slice(&stages[1..]);
+            super::expr::lower_block_around(stmts, expr, builder, ctx, |builder, ctx| {
+                fm_process(&inner, elem, elem_ty.clone(), idx, counters, pos, skip_block, terminal, builder, ctx);
+                None
+            });
         }
         FuseStage::FlatMap { params, body, inner_elem_ty, append_to } => {
             // A list which is only appended is not built: the callback's steps write to the result.
@@ -4057,7 +4082,10 @@ pub(crate) fn lower_flatmap_terminal(
     // DEVIRTUALIZED FAST PATH (path-8-B generalized): bare named fn callback —
     // outer index loop calls fn directly to get the inner array, inner index loop pushes each
     // element. No closure shell, no indirect dispatch, no intermediate eager-stdlib body call.
-    if let Some((target, native_params)) = bare_fn_call_target(&args[1], builder, ctx) {
+    let elem_ty = iter_elem_type(&args[0].ty());
+    let written = super::named_callback::flatmap_callback(&args[1], &elem_ty, builder, ctx);
+    let target = if written.is_some() { None } else { bare_fn_call_target(&args[1], builder, ctx) };
+    if let Some((target, native_params)) = target {
         let (_, fm_ret) = callback_signature(&args[1]);
         let out_elem_ty = match result_type {
             Type::Array(t) | Type::Iterator(t) => (**t).clone(),
@@ -4131,9 +4159,7 @@ pub(crate) fn lower_flatmap_terminal(
         }
     }
 
-    let (fm_params, fm_body) = inlinable_local_fn(&args[1], builder, ctx)?;
-    let fm_params = fm_params.to_vec();
-    let fm_body = fm_body.clone();
+    let (fm_params, fm_body) = written?;
     // The flatMap inner element repr must be fuse-reclaimable (or `Never`, the provably-empty
     // `x => []` inner) — same gate as `extract_fuse_chain`'s FlatMap arm.
     let (_, ret) = callback_signature(&args[1]);
@@ -4196,7 +4222,7 @@ pub(super) fn calls_std_iter(call: &TypedExpr, name: &str, builder: &FuncBuilder
 }
 
 /// Whether the value of `body` is a list made there, which nothing else holds once it is returned.
-fn makes_a_new_list(body: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
+pub(super) fn makes_a_new_list(body: &TypedExpr, builder: &FuncBuilder, ctx: &LowerCtx) -> bool {
     match peel_list_coerce(body) {
         TypedExpr::MakeArray { .. } => true,
         TypedExpr::If { then_br, else_br, .. } => makes_a_new_list(then_br, builder, ctx) && makes_a_new_list(else_br, builder, ctx),
@@ -4236,8 +4262,8 @@ pub(crate) fn lower_mapped_flatten(
     {
         return None;
     }
-    let (_, body) = inlinable_local_fn(f, builder, ctx)?;
-    if !makes_a_new_list(&body.clone(), builder, ctx) {
+    let (_, body) = super::named_callback::flatmap_callback(f, &iter_elem_type(&source.ty()), builder, ctx)?;
+    if !makes_a_new_list(&body, builder, ctx) {
         return None;
     }
     lower_flatmap_terminal(&[source.clone(), f.clone()], result_type, builder, ctx)
