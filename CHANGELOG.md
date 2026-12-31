@@ -1,6 +1,75 @@
 # Changelog
 
 All notable changes to Lin are documented here.
+## [2.3.1](https://github.com/Lin-Language/Lin/compare/v2.3.0...v2.3.1) - 2026-12-31
+
+2.3.1 fixes code that ran differently from how it looks, and removes most of the cost of helper functions, `find` and records in busy loops.
+
+**Wrong results**
+
+**An `if` indented further than its own body, inside brackets, ran the body every time.** Nothing was reported:
+
+```
+xs.for(x =>
+  val y = x
+        if y > 5 then
+    print("big ${y}")    // 2.3.0 printed this for every item
+)
+```
+
+This is now an error, as are the other layouts that were read differently from how they look:
+
+- the body of an `if` or `else` that is not indented, which always ran
+- a line that steps back to a level no block uses, which ended the `if` or the function early
+- inside brackets, a value on the line under `return`, which was dropped with only a warning
+- inside brackets, the body of the last `match` arm level with its arm, which ran for every arm
+- an `else` that could belong to either of two `if`s
+
+If your program has one of these it will stop compiling, and it was not doing what it shows. Untidy code that does what it shows still compiles.
+
+**A write could be lost in an imported module.** A function taking `Number[]` that pushed onto a list of another number type changed a copy. The compiler found the mistake but only reported it when that module was checked by itself. It is now always reported.
+
+**Wrongly refused**
+
+- A constant read by a thread is no longer reported as changed because of an unrelated function in another module.
+- A list literal in one branch of an `if` or `match` now gets the declared type when the other branch is a call:
+
+  ```
+  val pick = (n: Int32): Either[] =>
+    if n == 0 then
+      [one(n)]
+    else
+      others(n)
+  ```
+
+In the other direction, writing to a constant that a thread reads, through a list got back from a function kept in a record, is now refused as it should always have been.
+
+**Faster**
+
+- Moving an inner loop into a helper function no longer slows it down. In our T-REX journey planner this cost 33 to 44%.
+- `find`, and `while` over a range, are as fast as a hand-written loop in the cases we measured, where they were 2 to 4% slower.
+- Reading a list through a record in a loop that writes to another list.
+
+The other benchmark programs run at the same speed as in 2.3.0.
+
+**Formatter**
+
+- `lin fmt` leaves a comment above a step of a method chain where it is. It used to move it into the step, and could drop a comment above a one-line chain.
+
+### Bug Fixes
+
+- Report the specialisation errors of an imported module
+- Box a literal stored by an unspecialised generic body
+- Judge a thread's constant only by the calls it can reach
+- Give a list literal in a branch its declared type beside a call
+- Refuse misleading indentation and keep comments on method-chain steps
+
+### Performance
+
+- Keep list headers across code which boxes, tests and reads a nullable number
+- Do not hoist list headers past a function's calls of itself
+- Give a read of a record's field its own alias class
+- Place hints for reads at loaded addresses the same wherever a loop is written
 ## [2.3.0](https://github.com/Lin-Language/Lin/compare/v2.2.1...v2.3.0) - 2026-12-31
 
 2.3.0 fixes a bug that could give a program wrong values, makes `frozen` values truly read-only, and speeds up loops over short lists, `flatMap` and programs that follow numbers from one list into another. Please upgrade.
