@@ -8200,3 +8200,81 @@ print(b)
     let out = lin_cmd().env("LIN_VERIFY_RC", "exact").args(["run", &proj.path("main.lin")]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "[1, 300]\n[300, 2]\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+const EITHER_HEAD: &str = r#"import { print } from "std/io"
+import { length, push } from "std/array"
+import { flatMap } from "std/iter"
+
+type A = { "a": Int32 }
+type B = { "b": Int32 }
+type Either = A | B
+type Held = { "v": Either[] }
+
+val one = (n: Int32): A => { "a": n }
+val others = (n: Int32): Either[] => [{ "b": n }]
+"#;
+
+#[test]
+fn test_the_declared_list_type_reaches_a_literal_in_a_branch_beside_a_call() {
+    let body = r#"
+val inIf = (n: Int32): Either[] => if n == 0 then [one(n)] else others(n)
+val inReturn = (n: Int32): Either[] | Null =>
+  return if n == 0 then [one(n)] else others(n)
+val inMatch = (n: Int32): Either[] =>
+  match n
+    is 0 => [one(n)]
+    else => others(n)
+val inChain = (n: Int32): Either[] =>
+  if n == 0 then [one(n)] else if n == 1 then [] else others(n)
+val inBlock = (n: Int32): Either[] =>
+  if n == 0 then
+    val m = n + 1
+    [one(m)]
+  else
+    others(n)
+val inField = (n: Int32): Held => { "v": if n == 0 then [one(n)] else others(n) }
+val inMap = (n: Int32): { String: Either[] } =>
+  match n
+    is 0 => { "k": [one(n)] }
+    else => { "k": others(n) }
+
+val bound: Either[] = if true then [one(7)] else others(7)
+var held: Either[] = []
+held = if length(bound) > 0 then [one(8)] else others(8)
+
+print(inIf(0))
+print(inReturn(0))
+print(inMatch(0))
+print(inChain(1))
+print(inBlock(0))
+print(inField(0))
+print(inMap(0))
+print(bound)
+print(held)
+print([0, 1].flatMap((n): Either[] => if n == 0 then [one(n)] else others(n)))
+val grown = inIf(0)
+grown.push({ "b": 2 })
+print(grown)
+"#;
+    let proj = TempProject::new("branch_literal", &[("main.lin", &format!("{EITHER_HEAD}{body}"))]);
+    let out = lin_cmd().env("LIN_VERIFY_RC", "exact").args(["run", &proj.path("main.lin")]).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "[{\"a\": 0}]\n[{\"a\": 0}]\n[{\"a\": 0}]\n[]\n[{\"a\": 1}]\n{\"v\": [{\"a\": 0}]}\n{\"k\": [{\"a\": 0}]}\n[{\"a\": 7}]\n[{\"a\": 8}]\n[{\"a\": 0}, {\"b\": 1}]\n[{\"a\": 0}, {\"b\": 2}]\n",
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
+fn test_an_existing_list_in_a_branch_is_still_not_a_list_of_the_union() {
+    for body in [
+        "val f = (n: Int32, a: A[]): Either[] => if n == 0 then a else others(n)\n",
+        "val f = (n: Int32, a: A[]): Either[] =>\n  match n\n    is 0 => a\n    else => others(n)\n",
+        "val f = (n: Int32, a: A[]): Either[][] => if n == 0 then [a] else [others(n)]\n",
+        "val f = (n: Int32, a: A[]): Either[] =>\n  if n == 0 then\n    val b = a\n    b\n  else\n    others(n)\n",
+    ] {
+        let (ok, msg) = check_source(&format!("{EITHER_HEAD}{body}"));
+        assert!(!ok && msg.contains("Expected type"), "{body}: {msg}");
+    }
+}
