@@ -31,8 +31,11 @@
 //! - is passed to a function value it cannot resolve, an `import foreign` function outside
 //!   `lin-runtime`, or an intrinsic it has no model for.
 //!
-//! A function value that escapes (stored, returned, passed to something unresolved) is assumed to be
-//! called with tracked arguments: all its parameters are tracked.
+//! A tracked argument of a call that cannot be resolved rejects the read, so an unseen caller of a
+//! function value that escapes (stored, returned, passed to something unresolved) holds no tracked
+//! value unless one got out of sight some other way: an escaped function returns it, or it went to
+//! the runtime together with a callback. Once that happens, every escaped function is assumed to be
+//! called with tracked arguments, and an unresolved call may return what they return.
 //!
 //! # Limits
 //!
@@ -326,6 +329,8 @@ struct Analysis<'p, 'a> {
     r: HashMap<usize, Lvl>,
     ff: HashMap<Key, FnSet>,
     escaped: HashSet<usize>,
+    /// A tracked value can reach a caller of an escaped function.
+    leaked: bool,
     violation: Option<String>,
     /// A violation that depends on a function set still being filled in: only trusted once a
     /// pass changes nothing.
@@ -343,6 +348,7 @@ impl<'p, 'a> Analysis<'p, 'a> {
             r: HashMap::new(),
             ff: HashMap::new(),
             escaped: HashSet::new(),
+            leaked: false,
             violation: None,
             soft: None,
             changed: false,
@@ -479,12 +485,34 @@ impl<'p, 'a> Analysis<'p, 'a> {
             return;
         }
         self.changed = true;
+        if self.leaked {
+            self.track_params(ptr);
+        }
+    }
+
+    fn track_params(&mut self, ptr: usize) {
         let p = self.p;
         if let Some((fm, TypedExpr::Function { params, .. })) = p.fn_info.get(&ptr) {
             for prm in params {
                 self.raise((*fm, prm.slot), Lvl::Whole, &prm.ty);
             }
         }
+    }
+
+    fn leak(&mut self) {
+        if self.leaked {
+            return;
+        }
+        self.leaked = true;
+        self.changed = true;
+        for f in self.escaped.clone() {
+            self.track_params(f);
+        }
+    }
+
+    /// The level an escaped function returns: what a call of an unknown function may give back.
+    fn escaped_return(&self) -> Lvl {
+        self.escaped.iter().filter_map(|f| self.r.get(f).copied()).max().unwrap_or(Lvl::None)
     }
 
     fn escape_set(&mut self, set: &FnSet) {
@@ -580,7 +608,12 @@ impl<'p, 'a> Analysis<'p, 'a> {
     }
 
     fn ret_of(&self, set: &FnSet) -> Lvl {
-        set.fns.iter().map(|f| self.r.get(f).copied().unwrap_or(Lvl::None)).max().unwrap_or(Lvl::None)
+        let known = set.fns.iter().map(|f| self.r.get(f).copied().unwrap_or(Lvl::None)).max().unwrap_or(Lvl::None);
+        if set.unknown {
+            known.max(self.escaped_return())
+        } else {
+            known
+        }
     }
 
     /// Hand `levels` to the parameters of every function the callback expression may be, and
@@ -708,6 +741,8 @@ impl<'p, 'a> Analysis<'p, 'a> {
                             self.escape(ptr_of(f));
                         }
                     }
+                } else if let Some(held) = self.ff.get(&(m, *slot)).cloned() {
+                    self.escape_set(&held);
                 }
                 self.lvl((m, *slot))
             }
@@ -908,6 +943,9 @@ impl<'p, 'a> Analysis<'p, 'a> {
                     }
                     return Lvl::None;
                 }
+                if any && args.iter().any(is_fn_typed) {
+                    self.leak();
+                }
                 if is_runtime_mutator(&name) {
                     if lv.first() == Some(&Lvl::Whole) {
                         self.violate(m, &format!("it is mutated by `{name}`"));
@@ -1041,6 +1079,9 @@ impl<'p, 'a> Analysis<'p, 'a> {
                         return self.violation.clone();
                     }
                 }
+            }
+            if self.escaped_return() > Lvl::None {
+                self.leak();
             }
             if !self.changed {
                 return self.violation.clone().or(self.soft.clone());

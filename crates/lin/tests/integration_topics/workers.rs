@@ -5622,3 +5622,79 @@ fn test_other_segfault_is_not_called_a_stack_overflow() {
         assert_eq!(segfault_stderr(&format!("{decls}{use_it}\n")), "", "{use_it}");
     }
 }
+
+const G_HEAD: &str = "import { print } from \"std/io\"\nimport { async, await } from \"std/async\"\nimport { push, length } from \"std/array\"\ntype Day = { \"year\": Int32 }\nval g: Day[] = [{ \"year\": 2026 }]\nval bump = (d: Day[]): Null => d.push({ \"year\": 1 })\nval p = async(() => length(g))\nprint(await(p))\n";
+
+// A constant is refused only when it can reach the call the analysis cannot resolve.
+#[test]
+fn test_a_thread_reads_a_constant_which_no_unresolved_call_can_reach() {
+    let library = r#"import { findMap } from "std/iter"
+
+val search = (entries: AnyVal[], open: (AnyVal) => Null): Null =>
+  entries.findMap(entry => open(entry["name"]))
+
+export val quiet = (): Null => null
+"#;
+    let util = r#"import { quiet } from "./library"
+
+export type Day = { "year": Int32 }
+export val TODAY: Day = { "year": 2026 }
+"#;
+    let main = r#"import { async, await } from "std/async"
+import { print } from "std/io"
+import { TODAY } from "./util"
+
+val yearOf = (): Int32 => TODAY["year"]
+val show = (x: AnyVal): Null => print(x)
+val box = { "f": show }
+box["f"](1)
+
+val read = await(async(() => yearOf()))
+print("${read}")
+"#;
+    let proj = TempProject::new("unreachable_constant", &[("main.lin", main), ("util.lin", util), ("library.lin", library)]);
+    let out = lin_cmd().args(["run", &proj.path("main.lin")]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "1\n2026\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+#[test]
+fn test_a_thread_read_is_refused_when_the_value_reaches_an_unresolved_call() {
+    let unresolved = "val box = { \"f\": bump }\nval u = box[\"f\"]\n";
+    let cases = [
+        ("argument", format!("{unresolved}u(g)\n")),
+        ("in a record", format!("{unresolved}val h = {{ \"v\": g }}\nu(h[\"v\"])\n")),
+        ("in a list", format!("{unresolved}val h = [g]\nu(h[0])\n")),
+        ("in a map", format!("{unresolved}val m: {{ String: Day[] }} = {{ \"a\": g }}\nu(m[\"a\"] ?? [])\n")),
+        ("through a var", format!("{unresolved}var v = g\nu(v)\n")),
+        ("as AnyVal", "val w = (d: AnyVal): Null => print(d)\nval box = { \"f\": w }\nbox[\"f\"](g)\n".to_string()),
+        ("a closure which captures it", "val run = (t: () => Day[]): Null => bump(t())\nval box = { \"f\": run }\nbox[\"f\"](() => g)\n".to_string()),
+        ("a closure which returns it", "val box = { \"f\": () => g }\nbump(box[\"f\"]())\n".to_string()),
+        ("a closure's result in a callback", "val box = { \"f\": () => g }\nval each = (cb: (Day[]) => Null): Null => cb(box[\"f\"]())\neach(d => bump(d))\n".to_string()),
+    ];
+    for (name, body) in cases {
+        let (ok, msg) = check_source(&format!("{G_HEAD}{body}"));
+        assert!(!ok && msg.contains("the program mutates `g`"), "{name}: {msg}");
+    }
+}
+
+#[test]
+fn test_a_thread_read_is_refused_when_the_value_reaches_an_unresolved_call_in_another_module() {
+    let lib = r#"export val call = (run: (AnyVal) => Null, value: AnyVal): Null =>
+  val box = { "f": run }
+  box["f"](value)
+
+export val hand = (supply: () => Int32[][]): () => Int32[][] =>
+  val box = { "f": supply }
+  return box["f"]
+"#;
+    let head = "import { print } from \"std/io\"\nimport { async, await } from \"std/async\"\nimport { push, length } from \"std/array\"\nimport { call, hand } from \"./lib\"\nval g: Int32[][] = [[1]]\nval p = async(() => length(g))\nprint(await(p))\n";
+    for (name, body) in [
+        ("argument", "call(x => print(x), g)\n"),
+        ("closure", "hand(() => g)()[0].push(2)\n"),
+    ] {
+        let proj = TempProject::new("unresolved_in_lib", &[("main.lin", &format!("{head}{body}")), ("lib.lin", lib)]);
+        let out = lin_cmd().args(["check", &proj.path("main.lin")]).output().unwrap();
+        let msg = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success() && msg.contains("the program mutates `g`"), "{name}: {msg}");
+    }
+}
