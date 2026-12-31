@@ -1866,7 +1866,7 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
             let cty = ty_of(func, c);
             cx.rep(*object) == rc || crate::rc_insert::writes_element(&cty, obj_ty) || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
         }
-        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } => !local && !crate::rc_insert::scalar_only_slot(ty),
+        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } => !local && !crate::rc_insert::frees_no_container(ty),
         Instruction::Call { args, .. } => {
             if cx.writes.call_leaves_heap(&func.temp_types, instr) {
                 return false;

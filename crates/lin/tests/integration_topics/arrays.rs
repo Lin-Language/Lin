@@ -14252,6 +14252,59 @@ print(toString(solve(grid, 0)))
     }
 }
 
+/// A function no loop is in computes the clamp once a call. Rewriting up to three compares of it costs no
+/// more instructions than the clamp did; more of them go on sharing it.
+#[test]
+fn test_clamp_outside_loops_is_kept_only_where_enough_compares_share_it() {
+    let few = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { parseInt32 } from "std/number"
+
+type Net = { "stops": Int32[] }
+
+val stop = (net: Net, i: Int32): Int32 => net["stops"][i]
+
+print(toString(stop({ "stops": [1, 2, 3] }, parseInt32("2"))))
+"#;
+    let many = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { parseInt32 } from "std/number"
+
+type Net = { "stops": Int32[] }
+
+val stop = (net: Net, i: Int32): Int32 =>
+  if i == 0 then return 0
+  val xs = net["stops"]
+  val before = stop(net, i - 1) * 0
+  return xs[i] + xs[i - 1] + xs[i + 1] + xs[i + 2] + xs[i + 3] + xs[i + 4] + before
+
+print(toString(stop({ "stops": [1, 2, 3, 4, 5, 6, 7, 8] }, parseInt32("2"))))
+"#;
+    let ws = workspace_root();
+    for (program, rewritten, printed) in [(few, true, "3"), (many, false, "27")] {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src = ws.join(format!("target/lin_test_idx_once_{id}.lin"));
+        let bin = ws.join(format!("target/lin_test_idx_once_{id}"));
+        let ll_path = ws.join(format!("target/lin_test_idx_once_{id}.ll"));
+        fs::write(&src, program).unwrap();
+        let out = lin_cmd()
+            .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .env("LIN_EMIT_IR", "1")
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin");
+        let ll = fs::read_to_string(&ll_path).unwrap_or_default();
+        let ran = Command::new(&bin).output().expect("failed to run");
+        let _ = fs::remove_file(&src);
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(&ll_path);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(ll.contains("%idx_in_len"), rewritten, "{program}\n{ll}");
+        assert!(rewritten || ll.contains("@llvm.umin.i64"), "no shared clamp:\n{ll}");
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), printed);
+    }
+}
+
 #[test]
 fn test_index_edges_fault_with_the_index_as_written() {
     for (index, len, list) in [
@@ -18310,4 +18363,635 @@ print("${both} ${xs} ${join(xs, wide)} ${join([1], [2])}")
 "#,
     );
     assert_eq!(output, [r#"[{"a": 7}, {"a": 1}, {"a": 7}, {"a": 1}] [{"a": 7}, {"a": 1}] [{"a": 7}, {"a": 1}, {"a": 5}] [1, 2]"#]);
+}
+
+/// A `flatMap` callback whose block ends in a literal writes its elements straight into what
+/// consumes them: the statements still run once for each element, before any of its elements is
+/// passed on, and a callback with an early `return` is called as before.
+#[test]
+fn a_flat_map_block_ending_in_a_literal_behaves_as_the_list_did() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, for, map, filter, flatMap } from "std/iter"
+import { push, length } from "std/array"
+
+val ix = range(0, 5).map(i => i)
+
+val a = ix.flatMap(i =>
+  val j = i * 10
+  val s = "s${j}"
+  return [s, "${s}!"])
+print("${a}")
+
+var seen = 0
+val b = ix.flatMap((i, at) =>
+  var k = at
+  k = k + i
+  seen = seen + 1
+  print("in ${i}")
+  return if i % 2 == 0 then [k, seen] else [])
+print("${b} ${seen}")
+
+val c = ix.flatMap(i =>
+  if i == 1 then
+    return [100]
+  print("after ${i}")
+  return [i, i])
+print("${c}")
+
+ix.flatMap(i =>
+  val t = i + 1
+  print("make ${t}")
+  return [t, t * 2]).for(x => print("got ${x}"))
+
+val recs = ix.flatMap(i =>
+  val r = { "n": i, "name": "r${i}" }
+  val other = { "n": i + 100, "name": "o" }
+  return [r, other])
+print("${recs.length()} ${recs[3]}")
+
+val captured = ix.flatMap(i =>
+  val base = i * 2
+  val f = (x: Int32): Int32 => x + base
+  return [f(1), f(2)])
+print("${captured}")
+
+val nested = ix.flatMap(i => range(0, 2).flatMap(k =>
+  val v = i * 2 + k
+  return [v])).map(x => x + 1).filter(x => x > 2)
+print("${nested}")
+"#,
+    );
+    let expected = [r#"["s0", "s0!", "s10", "s10!", "s20", "s20!", "s30", "s30!", "s40", "s40!"]"#, r#"in 0"#, r#"in 1"#, r#"in 2"#, r#"in 3"#, r#"in 4"#, r#"[0, 1, 4, 3, 8, 5] 5"#, r#"after 0"#, r#"after 2"#, r#"after 3"#, r#"after 4"#, r#"[0, 0, 100, 2, 2, 3, 3, 4, 4]"#, r#"make 1"#, r#"make 2"#, r#"make 3"#, r#"make 4"#, r#"make 5"#, r#"got 1"#, r#"got 2"#, r#"got 2"#, r#"got 4"#, r#"got 3"#, r#"got 6"#, r#"got 4"#, r#"got 8"#, r#"got 5"#, r#"got 10"#, r#"10 {"n": 101, "name": "o"}"#, r#"[1, 2, 3, 4, 5, 6, 7, 8, 9, 10]"#, r#"[3, 4, 5, 6, 7, 8, 9, 10]"#];
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn a_flat_map_block_is_spliced_only_where_it_ends_in_a_literal() {
+    let spliced = |body: &str| {
+        let text = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ range, map, flatMap }} from \"std/iter\"\nimport {{ length }} from \"std/array\"\n\nval ix = range(0, 5).map(i => i)\nval out = ix.flatMap(i =>\n{body})\nprint(\"${{length(out)}}\")\n"
+        );
+        lowered_ir_contains(&text, "fm_spliced_cont")
+    };
+    assert!(spliced("  val j = i * 2\n  return [j, j]"));
+    assert!(!spliced("  if i == 1 then\n    return [1]\n  return [i, i]"));
+    assert!(!spliced("  val j = [i, i]\n  return j"));
+}
+
+fn lowered_ir(source: &str) -> String {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = dir.path().join("main.lin");
+    fs::write(&src, source).expect("write");
+    let built = lin_cmd()
+        .args(["build", src.to_str().unwrap(), "-o", dir.path().join("main").to_str().unwrap()])
+        .env("LIN_EMIT_IR", "1")
+        .env("LIN_NO_OPT", "1")
+        .output()
+        .expect("lin");
+    assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+    fs::read_to_string(dir.path().join("main.ll")).expect("ir")
+}
+
+fn lowered_ir_contains(source: &str, label: &str) -> bool {
+    lowered_ir(source).contains(label)
+}
+
+/// The body of the first function of the IR whose `define` line contains `name`.
+fn lowered_function(source: &str, name: &str) -> String {
+    let ir = lowered_ir(source);
+    let start = ir.lines().position(|l| l.starts_with("define") && l.contains(name)).expect("function");
+    ir.lines().skip(start).take_while(|l| *l != "}").collect::<Vec<_>>().join("\n")
+}
+
+#[test]
+fn a_spliced_flat_map_block_leaks_nothing() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ range, for, flatMap }} from "std/iter"
+import {{ length }} from "std/array"
+
+var total = 0
+range(0, {n}).for(i =>
+  val out = range(0, 4).flatMap(k =>
+    val name = "item ${{k}} of ${{i}}"
+    val held = {{ "name": name, "at": [k] }}
+    var seen = 0
+    seen = seen + 1
+    return [held["name"], "${{name}} ${{seen}}"])
+  total = total + length(out))
+print("${{total > 0}}")
+"#
+            )
+        },
+        "spliced-flat-map-block",
+    );
+}
+
+/// `xs.map(f).flatten()`, where `f` returns a new list, is `xs.flatMap(f)`: the calls, their
+/// output and the result are what they were, and a callback which returns a list it holds, or a
+/// mapped list with another use, goes the old way.
+#[test]
+fn a_flattened_map_behaves_as_the_two_steps_did() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, for, map, filter, flatMap, flatten } from "std/iter"
+import { push, length } from "std/array"
+
+val ix = range(0, 4).map(i => i)
+val inner = ix.map(i => [i, i + 1])
+
+print("${ix.map(i => [i, i * 2]).flatten()}")
+print("${range(0, 3).map((i, at) => [i, at + 10]).flatten()}")
+
+var seen = 0
+val a = ix.map(i =>
+  seen = seen + 1
+  print("f ${i} ${seen}")
+  return [seen, i]).flatten().map(x =>
+  print("after ${x}")
+  return x)
+print("${a} ${seen}")
+
+val b = ix.map(i => inner[i].map(x => x * 10)).flatten()
+val c = ix.map(i => inner[i].filter(x => x > i)).flatten()
+val d = ix.map(i => range(0, i).map(k => k + i)).flatten()
+val e = ix.map(i => if i > 1 then [i] else []).flatten()
+val f = ix.map(i =>
+  val name = "n${i}"
+  return [name, "${name}!"]).flatten()
+print("${b} ${c} ${d} ${e} ${f}")
+
+// the callback changes a list it returned before
+val shared = [0]
+val g = ix.map(i =>
+  shared[0] = i
+  return shared).flatten()
+print("${g}")
+
+// the mapped list is used again
+val parts = ix.map(i => [i])
+parts[0][0] = 9
+print("${parts.flatten()} ${parts}")
+
+val words: String[][] = ix.map(i => ["w${i}"])
+print("${words.flatten()}")
+
+val recs = ix.map(i => [{ "n": i }, { "n": i + 1 }]).flatten()
+recs[0]["n"] = 50
+print("${recs}")
+
+val mixed = ix.map(i => [i, null]).flatten()
+val wider: Int64[] = ix.map(i => [i]).flatten()
+print("${mixed} ${wider}")
+"#,
+    );
+    let expected = [r#"[0, 0, 1, 2, 2, 4, 3, 6]"#, r#"[0, 10, 1, 11, 2, 12]"#, r#"f 0 1"#, r#"f 1 2"#, r#"f 2 3"#, r#"f 3 4"#, r#"after 1"#, r#"after 0"#, r#"after 2"#, r#"after 1"#, r#"after 3"#, r#"after 2"#, r#"after 4"#, r#"after 3"#, r#"[1, 0, 2, 1, 3, 2, 4, 3] 4"#, r#"[0, 10, 10, 20, 20, 30, 30, 40] [1, 2, 3, 4] [1, 2, 3, 3, 4, 5] [2, 3] ["n0", "n0!", "n1", "n1!", "n2", "n2!", "n3", "n3!"]"#, r#"[3, 3, 3, 3]"#, r#"[9, 1, 2, 3] [[9], [1], [2], [3]]"#, r#"["w0", "w1", "w2", "w3"]"#, r#"[{"n": 50}, {"n": 1}, {"n": 1}, {"n": 2}, {"n": 2}, {"n": 3}, {"n": 3}, {"n": 4}]"#, r#"[0, null, 1, null, 2, null, 3, null] [0, 1, 2, 3]"#];
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn a_flattened_map_is_one_step_only_where_the_callback_makes_the_list() {
+    let fused = |body: &str| {
+        let text = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ range, map, flatten }} from \"std/iter\"\nimport {{ length }} from \"std/array\"\n\nval ix = range(0, 4).map(i => i)\nval held = [1]\nval out = ix.map(i => {body}).flatten()\nprint(\"${{length(out)}}\")\n"
+        );
+        !lowered_function(&text, "@main(").contains("@\"flatten")
+    };
+    assert!(fused("[i, i]"));
+    assert!(fused("range(0, i).map(k => k)"));
+    assert!(!fused("held"));
+}
+
+#[test]
+fn a_flattened_map_leaks_nothing() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ range, for, map, filter, flatten }} from "std/iter"
+import {{ length }} from "std/array"
+
+val ks = range(0, 4).map(k => k)
+var total = 0
+range(0, {n}).for(i =>
+  val a = ks.map(k => ["${{i}}", "${{k}}"]).flatten()
+  val b = ks.map(k => a.filter(s => s != "${{k}}").map(s => "${{s}}!")).flatten()
+  total = total + length(b))
+print("${{total > 0}}")
+"#
+            )
+        },
+        "flattened-map",
+    );
+}
+
+#[test]
+fn a_flattened_map_calls_a_mock_of_flatten() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mock.test.lin");
+    let text = r#"import { flatten, map } from "std/iter"
+import { print } from "std/io"
+
+replace flatten = (arr: Int32[][]): Int32[] => [99]
+
+print("${[1, 2].map(x => [x]).flatten()}")
+"#;
+    fs::write(&path, text).expect("write");
+    let run = lin_cmd().args(["test", path.to_str().unwrap()]).output().expect("lin");
+    let out = format!("{}{}", String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+    assert!(out.contains("[99]"), "got:\n{out}");
+}
+
+/// A `flatMap` callback whose list is only appended (a `map` or `filter` chain, or a literal with
+/// spreads) writes to the result: the calls, their order, their output and faults are as before.
+#[test]
+fn a_flat_map_written_in_place_behaves_as_the_list_did() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, for, map, filter, flatMap, flatten } from "std/iter"
+import { push, length, arrayAllocate } from "std/array"
+import { async, await } from "std/async"
+
+val ix = range(0, 4).map(i => i)
+val inner = ix.map(i => [i, i + 1])
+
+print("${ix.flatMap(i => inner[i].map(x => x * 10 + i))}")
+print("${ix.flatMap((i, at) => inner[i].map((x, k) => x * 100 + at * 10 + k))}")
+print("${ix.flatMap(i => inner[i].filter(x => x > i))}")
+print("${ix.flatMap(i => range(0, i).map(k => k + i))}")
+print("${ix.flatMap(i => inner[i].map(x => x + 1).filter(x => x % 2 == 0))}")
+print("${ix.flatMap(i => [...inner[i], i])}")
+print("${ix.flatMap(i => [i, ...inner[i], i + 100, ...inner[0]])}")
+print("${ix.flatMap(i => if i > 1 then inner[i].map(x => x) else [...inner[i], 7])}")
+print("${ix.map(i => inner[i].map(x => x + i)).flatten()}")
+
+var seen = 0
+val a = ix.flatMap(i =>
+  seen = seen + 1
+  print("f ${i} ${seen}")
+  return inner[i].map(x =>
+    print("g ${x} ${seen}")
+    return x + seen))
+print("${a}")
+
+val bump = (xs: Int32[], n: Int32): Int32 =>
+  xs[0] = xs[0] + n
+  return xs[0]
+val held = [1, 2]
+print("${ix.flatMap(i => [...held, bump(held, 10)])} ${held}")
+
+val grown = ix.map(i => [i])
+val grow = (i: Int32, x: Int32): Int32 =>
+  if grown[i].length() < 3 then
+    grown[i].push(x + 1)
+  return x
+print("${ix.flatMap(i => grown[i].map(x => grow(i, x)))} ${grown}")
+
+val words = ["a", "b"]
+print("${ix.flatMap(i => [...words, "w"])}")
+val flags = ix.flatMap(i => [...[true, false], i > 1])
+print("${flags}")
+
+var xs = [1, 2, 3]
+xs = xs.flatMap(x => [...xs, x])
+print("${xs}")
+
+val faulted = await(async(() =>
+  val small = [[1, 2], [3]]
+  return "${range(0, 3).flatMap(i => small[i].map(x => x * 2))}"))
+print("${faulted}")
+val faultedSpread = await(async(() =>
+  val small = [["one"], ["two"]]
+  return "${range(0, 3).flatMap(i => ["x", ...small[i]])}"))
+print("${faultedSpread}")
+"#,
+    );
+    let expected = [r#"[0, 10, 11, 21, 22, 32, 33, 43]"#, r#"[0, 101, 110, 211, 220, 321, 330, 431]"#, r#"[1, 2, 3, 4]"#, r#"[1, 2, 3, 3, 4, 5]"#, r#"[2, 2, 4, 4]"#, r#"[0, 1, 0, 1, 2, 1, 2, 3, 2, 3, 4, 3]"#, r#"[0, 0, 1, 100, 0, 1, 1, 1, 2, 101, 0, 1, 2, 2, 3, 102, 0, 1, 3, 3, 4, 103, 0, 1]"#, r#"[0, 1, 7, 1, 2, 7, 2, 3, 3, 4]"#, r#"[0, 1, 2, 3, 4, 5, 6, 7]"#, r#"f 0 1"#, r#"g 0 1"#, r#"g 1 1"#, r#"f 1 2"#, r#"g 1 2"#, r#"g 2 2"#, r#"f 2 3"#, r#"g 2 3"#, r#"g 3 3"#, r#"f 3 4"#, r#"g 3 4"#, r#"g 4 4"#, r#"[1, 2, 3, 4, 5, 6, 7, 8]"#, r#"[11, 2, 11, 21, 2, 21, 31, 2, 31, 41, 2, 41] [41, 2]"#, r#"[0, 1, 2, 3] [[0, 1], [1, 2], [2, 3], [3, 4]]"#, r#"["a", "b", "w", "a", "b", "w", "a", "b", "w", "a", "b", "w"]"#, r#"[true, false, false, true, false, false, true, false, true, true, false, true]"#, r#"[1, 2, 3, 1, 1, 2, 3, 2, 1, 2, 3, 3]"#, r#"{"type": "error", "message": "Runtime error: array index 2 out of bounds (len 2)"}"#, r#"{"type": "error", "message": "Runtime error: array index 2 out of bounds (len 2)"}"#];
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn a_flat_map_builds_no_list_for_a_body_it_only_appends() {
+    let program = |body: &str, n: u32| {
+        format!(
+            r#"import {{ print }} from "std/io"
+import {{ range, map, filter, flatMap }} from "std/iter"
+import {{ length }} from "std/array"
+
+val held = [1, 2]
+val run = (): Int32 =>
+  return range(0, {n}).flatMap(i =>
+{body}).length()
+print("${{run()}}")
+"#
+        )
+    };
+    // The lists made for 300 more elements of the source.
+    let per_element = |body: &str, tag: &str| {
+        let total = |n| leak_counts_with_leak_runtime_env(&program(body, n), tag, &[]).map(|(_, total)| total);
+        Some(total(400)?.saturating_sub(total(100)?) / 300)
+    };
+    for (body, tag) in [
+        ("    return held.map(x => x + i)", "written-map"),
+        ("    return held.filter(x => x > i)", "written-filter"),
+        ("    return range(0, 3).map(x => x + i)", "written-range"),
+        ("    return [...held, i]", "written-spread"),
+    ] {
+        if let Some(made) = per_element(body, tag) {
+            assert_eq!(made, 0, "{tag}");
+        }
+    }
+    if let Some(made) = per_element("    val list = held.map(x => x + i)\n    print(\"${length(list)}\")\n    return list", "written-kept") {
+        assert!(made >= 1, "a list read again is built");
+    }
+}
+
+#[test]
+fn a_flat_map_written_in_place_leaks_nothing() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ range, for, map, filter, flatMap }} from "std/iter"
+import {{ length }} from "std/array"
+
+var total = 0
+range(0, {n}).for(i =>
+  val names = ["a${{i}}", "b${{i}}"]
+  val a = range(0, 3).flatMap(k => [...names, "${{k}}"])
+  val b = range(0, 3).flatMap(k => names.filter(s => s != "a${{k}}"))
+  val c = range(0, 3).flatMap(k => if k > 0 then names.filter(s => s != "") else [...names])
+  total = total + length(a) + length(b) + length(c))
+print("${{total > 0}}")
+"#
+            )
+        },
+        "written-flat-map",
+    );
+}
+
+/// A fault in the third call, inside a task, releases what was written to the result so far: the
+/// strings of a `filter` or spread, and the result of the numbers of a `map`.
+#[test]
+fn a_flat_map_written_in_place_which_faults_leaks_nothing() {
+    assert_no_per_call_leak(
+        |n| {
+            format!(
+                r#"import {{ print }} from "std/io"
+import {{ range, for, map, filter, flatMap, flatten }} from "std/iter"
+import {{ length }} from "std/array"
+import {{ async, await }} from "std/async"
+
+var failed = 0
+range(0, {n}).for(i =>
+  val outcomes = [
+    await(async(() =>
+      val small = [[1, 2], [3]]
+      return "${{range(0, 3).flatMap(k => small[k].map(x => x * 2))}}")),
+    await(async(() =>
+      val names = [["a${{i}}", "b${{i}}"], ["c${{i}}"]]
+      return "${{range(0, 3).flatMap(k => names[k].filter(s => s != ""))}}")),
+    await(async(() =>
+      val names = [["a${{i}}", "b${{i}}"], ["c${{i}}"]]
+      return "${{range(0, 3).flatMap(k => ["x${{k}}", ...names[k]])}}")),
+    await(async(() =>
+      val names = [["a${{i}}", "b${{i}}"], ["c${{i}}"]]
+      return "${{range(0, 3).map(k => ["x${{k}}", "${{names[k]}}"]).flatten()}}"))]
+  outcomes.for(outcome =>
+    failed = failed + if outcome is Error then 1 else 0))
+print("${{failed == {n} * 4}}")
+"#
+            )
+        },
+        "written-flat-map-fault",
+    );
+}
+
+/// The lists read may be stored otherwise than their type says.
+#[test]
+fn a_flat_map_written_in_place_reads_lists_as_they_are_stored() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, flatMap, map, filter } from "std/iter"
+import { push } from "std/array"
+
+val make = (): Int32[] =>
+  val xs: Int32[] = []
+  xs.push(1)
+  xs.push(2)
+  return xs
+
+val loose = make()
+val any: AnyVal = loose
+match any
+  is Int32[] =>
+    print("${range(0, 3).flatMap(i => [...any, i])}")
+    print("${range(0, 3).flatMap(i => any.map(x => x + i))}")
+    print("${range(0, 3).flatMap(i => any.filter(x => x > i))}")
+  else => print("no")
+print("${range(0, 3).flatMap(i => [...loose, i])}")
+"#,
+    );
+    assert_eq!(output, [r#"[1, 2, 0, 1, 2, 1, 1, 2, 2]"#, r#"[1, 2, 2, 3, 3, 4]"#, r#"[1, 2, 2]"#, r#"[1, 2, 0, 1, 2, 1, 1, 2, 2]"#]);
+}
+
+/// The steps of a chain inside a `flatMap` callback still run one at a time where they have effects:
+/// all of the `map`, then all of the `filter`.
+#[test]
+fn a_filter_after_a_map_inside_a_flat_map_runs_after_the_whole_map() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { map, filter, flatMap } from "std/iter"
+
+val xs = [1, 2]
+val a = xs.flatMap(i => [i, i + 1].map(x =>
+  print("map ${x}")
+  return x * 2).filter(y =>
+  print("keep ${y}")
+  return y > 2))
+print("${a}")
+
+var n = 0
+val b = xs.flatMap(i => [i, i, i].map(x =>
+  n = n + 1
+  return x + n).filter(y =>
+  n = n + 10
+  return y < n))
+print("${b} ${n}")
+"#,
+    );
+    assert_eq!(output, ["map 1", "map 2", "keep 2", "keep 4", "map 2", "map 3", "keep 4", "keep 6", "[4, 4, 6]", "[2, 3, 4, 36, 37, 38] 66"]);
+}
+
+/// A list read out of another keeps its own reference where the holder is released inside the arms of
+/// an `if` or `match`, which the elision of a Retain/Release pair steps over.
+#[test]
+fn a_list_read_out_of_a_list_outlives_a_holder_released_in_a_branch() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+
+type Box = { "rows": String[] }
+
+val make = (n: Int32): String[][] => range(0, 3).map(i => range(0, 2).map(k => "s${n}${i}${k}"))
+
+val element = (n: Int32): String =>
+  var seen = ""
+  var turns = 0
+  val all = make(n)
+  val row = all[1]
+  if n > 2 then
+    seen = "a ${all}"
+    turns = turns + 1
+  else
+    seen = "b ${all}"
+    turns = turns + 2
+  return "${row} ${turns}"
+
+val field = (n: Int32): String =>
+  var seen = ""
+  var turns = 0
+  val box: Box = { "rows": make(n)[1] }
+  val rows = box["rows"]
+  if n > 2 then
+    seen = "a ${box}"
+    turns = turns + 1
+  else
+    seen = "b ${box}"
+    turns = turns + 2
+  return "${rows} ${turns}"
+
+val matched = (n: Int32): String =>
+  var seen = ""
+  var turns = 0
+  val all = make(n)
+  val row = all[2]
+  match n
+    is 3 =>
+      seen = "a ${all}"
+      turns = turns + 1
+    else =>
+      seen = "b ${all}"
+      turns = turns + 2
+  return "${row} ${turns}"
+
+var shared = ""
+
+val slot = (n: Int32): String =>
+  var turns = 0
+  val all = make(n)
+  val row = all[0]
+  if n > 2 then
+    shared = "a ${all}"
+    turns = turns + 1
+  else
+    shared = "b ${all}"
+    turns = turns + 2
+  return "${row} ${turns}"
+
+print(element(3))
+print(element(1))
+print(field(3))
+print(field(1))
+print(matched(3))
+print(matched(1))
+print(slot(3))
+print(slot(1))
+"#,
+    );
+    assert_eq!(
+        output,
+        [
+            r#"["s310", "s311"] 1"#,
+            r#"["s110", "s111"] 2"#,
+            r#"["s310", "s311"] 1"#,
+            r#"["s110", "s111"] 2"#,
+            r#"["s320", "s321"] 1"#,
+            r#"["s120", "s121"] 2"#,
+            r#"["s300", "s301"] 1"#,
+            r#"["s100", "s101"] 2"#,
+        ]
+    );
+}
+
+/// Storing a string frees no list, so a list read out of another may be borrowed across it.
+#[test]
+fn a_string_stored_in_a_loop_over_a_borrowed_list_is_accepted_by_the_verifier() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { range, map, filter, flatMap } from "std/iter"
+
+val chains = (n: Int32): String =>
+  var v = 0
+  var s = "q"
+  val lists = range(0, n).map(i => range(0, i + 1).map(k => k))
+  val kept = range(0, n).flatMap(i => lists[i].filter(x =>
+    v = v + 1
+    s = "${s}${v % 10}"
+    return v % 2 == 0))
+  return "${kept} ${v} ${s}"
+
+print(chains(5))
+print("${await(async(() => 1))}")
+"#,
+    );
+    assert_eq!(output, ["[0, 0, 2, 1, 3, 1, 3] 15 q123456789012345", "1"]);
+}
+
+/// The store which lets go of a borrowed value may write a container above the one it was read from,
+/// in an arm or a loop body. (ASan is what tells whether the value was kept.)
+#[test]
+fn a_value_outlives_a_store_above_its_container_in_a_branch() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, for, map } from "std/iter"
+
+type Holder = { "lists": String[][] }
+
+val make = (n: Int32): String[][] => range(0, 3).map(i => range(0, 2).map(k => "s${n}${i}${k}"))
+
+val branch = (n: Int32, deep: String[][][]): String =>
+  var turns = 0
+  val row = deep[0][1]
+  if n > 2 then
+    deep[0] = [["new"]]
+    turns = turns + 1
+  else
+    deep[0] = [["new"]]
+    turns = turns + 2
+  return "${row} ${turns}"
+
+val looped = (n: Int32, deep: String[][][]): String =>
+  val row = deep[0][1]
+  range(0, n).for(i =>
+    deep[0] = [["new ${i}"]])
+  return "${row}"
+
+val element = (n: Int32): String =>
+  var turns = 0
+  val deep: Holder[] = [{ "lists": make(n) }]
+  val row = deep[0]["lists"][1]
+  if n > 2 then
+    deep[0] = { "lists": [["new"]] }
+    turns = turns + 1
+  else
+    deep[0] = { "lists": [["new"]] }
+    turns = turns + 2
+  return "${row} ${turns}"
+
+print(branch(3, [make(3)]))
+print(branch(1, [make(1)]))
+print(looped(3, [make(3)]))
+print(element(3))
+print(element(1))
+"#,
+    );
+    assert_eq!(
+        output,
+        [r#"["s310", "s311"] 1"#, r#"["s110", "s111"] 2"#, r#"["s310", "s311"]"#, r#"["s310", "s311"] 1"#, r#"["s110", "s111"] 2"#]
+    );
 }

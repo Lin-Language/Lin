@@ -242,6 +242,11 @@ fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, live: &OnceCell<Livene
                 if region_clobbers_borrowed_read(func, retain_block_id, release_block_id, *retain_val) {
                     continue;
                 }
+                // The value may be one read out of a list or record, which the pair keeps once that lets go of it.
+                let between = flow.get_or_init(|| Flow::of(func)).between(retain_block_id, release_block_id);
+                if func.blocks.iter().filter(|b| between.blocks.contains(&b.id)).any(|b| b.instructions.iter().any(|i| may_drop_a_holder(func, i))) {
+                    continue;
+                }
                 let (from, to) = ((block_idx, retain_idx), (release_block_idx, release_instr_idx));
                 if flow.get_or_init(|| Flow::of(func)).taken_between(func, from, to, *retain_val, conv_map, named_conv_map) {
                     continue;
@@ -832,6 +837,38 @@ fn region_clobbers_borrowed_read(func: &LinFunction, from: BlockId, to: BlockId,
         }
     }
     false
+}
+
+/// Whether `instr` may drop the reference a list or record is held by, which no use of a name of a value read out of
+/// it shows. [`instr_is_interference`] says so of every release and store, but it is only asked of the blocks on the
+/// post-dominator chain; this is asked of the arms and loop bodies that chain steps over. A store counts whichever
+/// container it writes: it may drop the one the value was read from along with its holder. (A call which may do so is
+/// one of [`VIEW_CALLS`].)
+fn may_drop_a_holder(func: &LinFunction, instr: &Instruction) -> bool {
+    let frees_none = |ty: &Type| crate::rc_insert::frees_no_container(ty);
+    match instr {
+        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } | Instruction::FreeCell { ty, .. } | Instruction::CopyInto { ty, .. } => !frees_none(ty),
+        Instruction::IndexSet { obj_ty, .. } => match obj_ty {
+            Type::Array(element) => !frees_none(element),
+            Type::Map { value, .. } => !frees_none(value),
+            _ => true,
+        },
+        Instruction::FieldSet { .. } => !crate::rc_insert::writes_scalar_field(instr),
+        // (a push replaces nothing)
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::Push | Intrinsic::ArrayPush | Intrinsic::FlatArrayPush(_), .. } => false,
+        Instruction::CallIntrinsic { intrinsic, args, .. } => intrinsic_conventions(intrinsic).is_none_or(|c| {
+            args.iter().enumerate().any(|(k, a)| c.params.get(k).copied().or(c.vararg) == Some(Convention::Inout) && !func.temp_types.get(a).is_some_and(frees_none_within))
+        }),
+        Instruction::Release { val, .. } | Instruction::ReleaseIfDistinct { val, .. } | Instruction::ReleaseRawIfDistinct { val, .. } => {
+            strict_views() && STRICT_TAKEN.with(|t| t.borrow().contains(val)) && !func.temp_types.get(val).is_some_and(frees_none)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a container of this type holds nothing but strings and scalars, so that writing it frees no container.
+fn frees_none_within(ty: &Type) -> bool {
+    matches!(ty, Type::Array(element) if crate::rc_insert::frees_no_container(element))
 }
 
 /// Extract successor BlockIds from a terminator.

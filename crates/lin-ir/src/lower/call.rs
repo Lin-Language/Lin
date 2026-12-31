@@ -273,6 +273,9 @@ pub(crate) fn lower_call(
         }
     }
     if !partial {
+        if let Some(flat) = crate::lower::combinator::lower_mapped_flatten(func, args, result_type, builder, ctx) {
+            return flat;
+        }
         if let Some(rewritten) = crate::lower::from_entries::rewrite_from_entries(func, args, result_type, span, builder, ctx) {
             return lower_expr(&rewritten, builder, ctx);
         }
