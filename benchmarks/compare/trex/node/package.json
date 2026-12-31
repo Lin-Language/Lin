@@ -5,6 +5,11 @@
   "engines": { "node": ">=26" },
   "scripts": {
     "bench": "node src/bench.ts",
-    "test": "node --test 'test/*.test.ts'"
+    "test": "node --test 'test/*.test.ts'",
+    "check": "tsc"
+  },
+  "devDependencies": {
+    "@types/node": "^26",
+    "typescript": "^7"
   }
 }

@@ -2,6 +2,7 @@ export const INF = 2147483647;
 export const DAY = 86400;
 
 export const int32 = (length: number) => new Int32Array(new SharedArrayBuffer(length * 4));
+export const uint32 = (length: number) => new Uint32Array(new SharedArrayBuffer(length * 4));
 export const uint16 = (length: number) => new Uint16Array(new SharedArrayBuffer(length * 2));
 export const uint8 = (length: number) => new Uint8Array(new SharedArrayBuffer(length));
 

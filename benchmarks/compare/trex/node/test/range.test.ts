@@ -1,18 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type { Triple } from '../src/range.ts';
+import type { RangeTripBasedQuery, RangeTrexQuery } from '../src/range.ts';
 import { generated } from './generated.ts';
 import { prepare, seconds } from './fixture.ts';
 
-interface Ranged {
-  run(source: number, target: number, from: number, to: number): void;
-  tripleCount: number;
-  triple(i: number): Triple;
-}
-
-function triples(query: Ranged, source: number, target: number, from: number, to: number) {
+function triples(query: RangeTripBasedQuery | RangeTrexQuery, source: number, target: number, from: number, to: number) {
   query.run(source, target, from, to);
-  return Array.from({ length: query.tripleCount }, (_, i) => query.triple(i));
+  return query.triples;
 }
 
 test('a journey beaten by one leaving after the range is dropped, and a walk sets off as late as it can', async t => {

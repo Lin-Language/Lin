@@ -1,22 +1,12 @@
-import { int32 } from './memory.ts';
+import { int32, uint32 } from './memory.ts';
 import type { Timetable } from './timetable.ts';
 import type { Transfers } from './transfers.ts';
-
-/**
- * The transfers from each event. A target packs the trip boarded above the first position scanned on it, so that
- * following a transfer reads one array; `bits` is the width of the position.
- */
-export interface Overlay {
-  start: Int32Array;
-  target: Uint32Array;
-  bits: number;
-}
 
 export interface Overlays {
   levels: number;
   cell: Int32Array;
   /** `byLevel[l]` holds the transfers of rank `l` or more. */
-  byLevel: Overlay[];
+  byLevel: Transfers[];
   /**
    * `successor[l * events + e]` is the first event after `e` on its trip whose cell on level `l` differs from that of
    * `e`, or the end of the trip.
@@ -24,23 +14,8 @@ export interface Overlays {
   successor: Int32Array;
 }
 
-export function fullOverlay(timetable: Timetable, { start, to }: Transfers): Overlay {
-  const { eventTrip, tripEvent, trips } = timetable;
-  let longest = 0;
-  for (const length of timetable.tripLength) if (length > longest) longest = length;
-  const bits = 32 - Math.clz32(longest);
-  if (trips > 2 ** (32 - bits)) throw new Error('timetable too large to pack a transfer into 32 bits');
-  const target = new Uint32Array(new SharedArrayBuffer(to.length * 4));
-  for (let x = 0; x < to.length; x++) {
-    const boarding = to[x]!;
-    const trip = eventTrip[boarding]!;
-    target[x] = (trip << bits) | (boarding - tripEvent[trip]! + 1);
-  }
-  return { start, target, bits };
-}
-
 /** The transfers of rank `level` or more, and their ranks. */
-function filterOverlay(previous: Overlay, ranks: Uint8Array, level: number) {
+function ranked(previous: Transfers, ranks: Uint8Array, level: number) {
   let count = 0;
   for (let x = 0; x < ranks.length; x++) if (ranks[x]! >= level) count++;
   const start = new Int32Array(previous.start.length);
@@ -56,27 +31,32 @@ function filterOverlay(previous: Overlay, ranks: Uint8Array, level: number) {
     }
     start[e + 1] = next;
   }
-  return { overlay: { start, target, bits: previous.bits }, ranks: kept };
+  return { transfers: { start, target, positionBits: previous.positionBits }, ranks: kept };
 }
 
 export function buildOverlays(
   timetable: Timetable,
-  full: Overlay,
+  transfers: Transfers,
   rank: Uint8Array,
   cell: Int32Array,
   levels: number,
 ): Overlays {
-  const byLevel = [full];
+  // Queries run a few per cent faster over a copy made now than over the array filled during preprocessing.
+  const target = uint32(transfers.target.length);
+  target.set(transfers.target);
+  const byLevel: Transfers[] = [{ start: transfers.start, target, positionBits: transfers.positionBits }];
   let ranks = rank;
   for (let level = 1; level <= levels; level++) {
-    const next = filterOverlay(byLevel[level - 1]!, ranks, level);
-    byLevel.push(next.overlay);
+    const next = ranked(byLevel[level - 1]!, ranks, level);
+    byLevel.push(next.transfers);
     ranks = next.ranks;
   }
 
   const { events } = timetable;
-  const successor = new Int32Array(Math.max(levels, 1) * events);
-  for (let level = 0; level < Math.max(levels, 1); level++) {
+  // With no levels a query still splits, on level 0.
+  const rows = Math.max(levels, 1);
+  const successor = new Int32Array(rows * events);
+  for (let level = 0; level < rows; level++) {
     successor.set(successors(timetable, cell, level), level * events);
   }
   return { levels, cell, byLevel, successor };

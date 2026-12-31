@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { walkArrival } from '../src/timetable.ts';
+import { walkArrival, walkBetween } from '../src/timetable.ts';
 import { prepare } from './fixture.ts';
 import { generated } from './generated.ts';
 
@@ -20,7 +20,7 @@ for (const [seed, levels] of [[1, 2], [2, 3], [3, 4]] as const) {
             tb.pairs.map(p => [p.arrival, p.trips]),
             `${source} to ${target} at ${time}`,
           );
-          journeys += tb.pairCount;
+          journeys += tb.pairs.length;
           for (const query of [tb, trex]) checkLegs(query, source, target, time);
         }
       }
@@ -32,10 +32,8 @@ for (const [seed, levels] of [[1, 2], [2, 3], [3, 4]] as const) {
       const { eventStation, eventArrival, eventDeparture, change } = timetable;
       const walk = (from: number, to: number, at: number) => {
         if (from === to) return at;
-        for (let w = timetable.walkStart[from]!; w < timetable.walkStart[from + 1]!; w++) {
-          if (timetable.walkTo[w] === to) return walkArrival(timetable, w, at);
-        }
-        return Infinity;
+        const w = walkBetween(timetable, from, to);
+        return w < 0 ? Infinity : walkArrival(timetable, w, at);
       };
       query.pairs.forEach(({ arrival, trips }, i) => {
         const legs = query.legs(i);

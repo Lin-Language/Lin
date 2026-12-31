@@ -62,6 +62,31 @@ export function walkArrival(timetable: Timetable, walk: number, time: number): n
   return best;
 }
 
+/** The walk from station `from` to station `to`, or -1. */
+export function walkBetween({ walkStart, walkTo }: Timetable, from: number, to: number): number {
+  for (let w = walkStart[from]!, end = walkStart[from + 1]!; w < end; w++) {
+    if (walkTo[w] === to) return w;
+  }
+  return -1;
+}
+
+/** The latest time to set off on walk `walk` and arrive by `by`; `-INF` if it never does. */
+export function latestWalkStart(timetable: Timetable, walk: number, by: number): number {
+  const { windowOpen, windowClose, windowDuration } = timetable;
+  let latest = -INF;
+  for (let w = timetable.windowStart[walk]!, end = timetable.windowStart[walk + 1]!; w < end; w++) {
+    const duration = windowDuration[w]!;
+    if (windowOpen[w]! + duration <= by) latest = Math.max(latest, Math.min(windowClose[w]!, by - duration));
+  }
+  return latest;
+}
+
+export function longestTrip({ tripLength }: Timetable): number {
+  let longest = 0;
+  for (const length of tripLength) if (length > longest) longest = length;
+  return longest;
+}
+
 /** The first trip of `line` leaving position `position` at or after `ready`, or -1. */
 export function earliestTrip(timetable: Timetable, line: number, position: number, ready: number): number {
   const firstTrip = timetable.lineTrip[line]!;
@@ -129,6 +154,7 @@ function groupLines(feed: Feed): Lines {
     let pattern = patternOf[t];
     if (!pattern) {
       let key = '';
+      // Each call's station above its two pick-up and set-down bits.
       for (let i = first[t]!; i < first[t + 1]!; i++) key += `${station[i]! * 4 + flags[i]!},`;
       pattern = patterns.get(key);
       if (!pattern) patterns.set(key, (pattern = []));
@@ -310,8 +336,7 @@ export function timetableCheck(timetable: Timetable): number {
     hash = mix(hash, timetable.eventStation[e]!);
     hash = mix(hash, timetable.eventArrival[e]!);
     hash = mix(hash, timetable.eventDeparture[e]!);
-    const flags = timetable.eventFlags[e]!;
-    hash = mix(hash, flags);
+    hash = mix(hash, timetable.eventFlags[e]!);
   }
   for (let l = 0; l < timetable.lines; l++) hash = mix(hash, timetable.lineTrip[l]!);
   for (const change of timetable.change) hash = mix(hash, change);

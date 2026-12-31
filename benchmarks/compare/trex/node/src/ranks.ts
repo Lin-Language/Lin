@@ -1,6 +1,6 @@
-import { mix } from './check.ts';
-import { int32, IntList } from './memory.ts';
+import { int32, IntList, uint32 } from './memory.ts';
 import type { Timetable } from './timetable.ts';
+import type { Transfers } from './transfers.ts';
 
 /** The events `(T, i + 1)` entering another cell on `level`, one search for each. */
 export function borderEvents(timetable: Timetable, cell: Int32Array, level: number): Int32Array {
@@ -14,19 +14,16 @@ export function borderEvents(timetable: Timetable, cell: Int32Array, level: numb
   return found.toArray();
 }
 
-/** The transfers a level follows: those of rank `level` or more, with their packed targets and transfer numbers. */
-export interface LevelTransfers {
-  start: Int32Array;
-  target: Int32Array;
+/** The transfers a level follows: those of rank `level` or more, with their transfer numbers. */
+export interface LevelTransfers extends Transfers {
   id: Int32Array;
-  bits: number;
 }
 
 export function levelTransfers(previous: LevelTransfers, rank: Uint8Array, level: number): LevelTransfers {
-  const { start, target, id, bits } = previous;
+  const { start, target, id, positionBits } = previous;
   let count = 0;
   for (let x = 0; x < id.length; x++) if (rank[id[x]!]! >= level) count++;
-  const next: LevelTransfers = { start: int32(start.length), target: int32(count), id: int32(count), bits };
+  const next: LevelTransfers = { start: int32(start.length), target: uint32(count), id: int32(count), positionBits };
   let n = 0;
   for (let e = 0; e + 1 < start.length; e++) {
     for (let x = start[e]!, end = start[e + 1]!; x < end; x++) {
@@ -70,8 +67,8 @@ export class RankSearch {
   run(event: number, level: number, transfers: LevelTransfers, successor: Int32Array): void {
     const { eventStation, eventTrip, tripEvent } = this.timetable;
     const { cell } = this;
-    const { start, target, id, bits } = transfers;
-    const mask = (1 << bits) - 1;
+    const { start, target, id, positionBits } = transfers;
+    const mask = (1 << positionBits) - 1;
     const reached = this.reached;
     const home = cell[eventStation[event]!]! >> level;
     const first = eventTrip[event]!;
@@ -87,7 +84,7 @@ export class RankSearch {
       }
       for (let x = start[begin]!, last = start[end]!; x < last; x++) {
         const packed = target[x]!;
-        const trip = packed >>> bits;
+        const trip = packed >>> positionBits;
         const position = packed & mask;
         if (position < reached[trip]!) this.enqueue(trip, position, segment, id[x]!);
       }
@@ -148,8 +145,3 @@ export class RankSearch {
   }
 }
 
-export function ranksCheck(rank: Uint8Array): number {
-  let hash = 0;
-  for (const value of rank) hash = mix(hash, value);
-  return hash;
-}

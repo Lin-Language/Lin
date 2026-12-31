@@ -1,18 +1,26 @@
 import { mix } from './check.ts';
 import { PICK_UP, SET_DOWN } from './feed.ts';
-import { DAY, INF, int32, IntList } from './memory.ts';
-import { earliestTrip, walkArrival } from './timetable.ts';
+import { DAY, INF, int32, IntList, uint32 } from './memory.ts';
+import { earliestTrip, longestTrip, walkArrival } from './timetable.ts';
 import type { Timetable } from './timetable.ts';
 
-/** Transfers from event `e` are `start[e]` to `start[e + 1]`; each goes to a boarding event `to`. */
+/**
+ * Transfers by the event they leave from: those of event `e` are `start[e]` to `start[e + 1]`. A target packs the trip
+ * boarded above the position after boarding, `positionBits` wide, so that following a transfer reads one array.
+ */
 export interface Transfers {
   start: Int32Array;
-  to: Int32Array;
+  target: Uint32Array;
+  positionBits: number;
 }
 
-/** Candidates are sorted as departure (from `D - 1`) above the order generated, packed into one integer. */
-const TIE_BITS = 12;
-const TIE_BREAKS = 1 << TIE_BITS;
+/**
+ * To sort candidates by departure, keeping their order among equals, each is keyed by its departure (counted from the
+ * start of `D - 1`) above its index. A small integer holds indices of this many bits; more candidates take doubles.
+ */
+const INDEX_BITS = 12;
+const INDEX_LIMIT = 1 << INDEX_BITS;
+const WIDE_INDEX_LIMIT = 2 ** 28;
 
 export class TransferBuilder {
   private readonly timetable: Timetable;
@@ -33,9 +41,7 @@ export class TransferBuilder {
     this.present = new Int32Array(timetable.stations).fill(INF);
     this.ready = new Int32Array(timetable.stations).fill(INF);
     this.touched = new Int32Array(timetable.stations);
-    let longest = 0;
-    for (const length of timetable.tripLength) if (length > longest) longest = length;
-    this.candidateStart = new Int32Array(longest + 1);
+    this.candidateStart = new Int32Array(longestTrip(timetable) + 1);
   }
 
   /** Appends the transfers of trip `a` to `out` and writes the number from each of its events to `counts`. */
@@ -95,35 +101,34 @@ export class TransferBuilder {
     const { keys, unsorted } = this;
     const candidates = this.candidates.data;
     const departure = this.timetable.eventDeparture;
-    if (count > TIE_BREAKS) {
+    if (count > INDEX_LIMIT) {
       this.sortWide(from, count);
       return;
     }
     for (let i = 0; i < count; i++) {
       const boarding = candidates[from + i]!;
       unsorted[i] = boarding;
-      keys[i] = ((departure[boarding]! + DAY) << TIE_BITS) | i;
+      keys[i] = ((departure[boarding]! + DAY) << INDEX_BITS) | i;
     }
     keys.subarray(0, count).sort();
-    for (let i = 0; i < count; i++) candidates[from + i] = unsorted[keys[i]! & (TIE_BREAKS - 1)]!;
+    for (let i = 0; i < count; i++) candidates[from + i] = unsorted[keys[i]! & (INDEX_LIMIT - 1)]!;
   }
 
-  /** The same order for more candidates than the narrow keys can number. */
+  /** The same order for more candidates than a small integer can index. */
   private sortWide(from: number, count: number): void {
     if (this.wide.length < count) this.wide = new Float64Array(count * 2);
     const { wide, unsorted } = this;
     const candidates = this.candidates.data;
     const departure = this.timetable.eventDeparture;
-    const ties = 2 ** 28;
     for (let i = 0; i < count; i++) {
       const boarding = candidates[from + i]!;
       unsorted[i] = boarding;
-      wide[i] = departure[boarding]! * ties + i;
+      wide[i] = departure[boarding]! * WIDE_INDEX_LIMIT + i;
     }
     wide.subarray(0, count).sort();
     for (let i = 0; i < count; i++) {
       const key = wide[i]!;
-      candidates[from + i] = unsorted[key - Math.floor(key / ties) * ties]!;
+      candidates[from + i] = unsorted[key - Math.floor(key / WIDE_INDEX_LIMIT) * WIDE_INDEX_LIMIT]!;
     }
   }
 
@@ -214,26 +219,39 @@ export class TransferBuilder {
   }
 }
 
-/** Joins the chunks, in trip order, into one adjacency array. `counts` holds the transfers from each event. */
-export function joinTransfers(counts: Int32Array, chunks: Int32Array[]): Transfers {
+/**
+ * Joins the chunks of boarding events, in trip order, into one packed adjacency array. `counts` holds the transfers
+ * from each event. The chunks are emptied as they are read.
+ */
+export function joinTransfers(timetable: Timetable, counts: Int32Array, chunks: Int32Array[]): Transfers {
+  const { eventTrip, tripEvent, trips } = timetable;
+  const positionBits = 32 - Math.clz32(longestTrip(timetable));
+  if (trips > 2 ** (32 - positionBits)) throw new Error('timetable too large to pack a transfer into 32 bits');
   const events = counts.length;
   const start = int32(events + 1);
   let total = 0;
   for (let e = 0; e < events; e++) start[e + 1] = total += counts[e]!;
   if (total >= 2 ** 31) throw new Error(`too many transfers: ${total}`);
-  const to = int32(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    to.set(chunk, offset);
-    offset += chunk.length;
+  const target = uint32(total);
+  let x = 0;
+  for (let c = 0; c < chunks.length; c++) {
+    for (const boarding of chunks[c]!) {
+      const trip = eventTrip[boarding]!;
+      target[x++] = (trip << positionBits) | (boarding - tripEvent[trip]! + 1);
+    }
+    chunks[c] = new Int32Array(0);
   }
-  return { start, to };
+  return { start, target, positionBits };
 }
 
-export function transfersCheck({ start, to }: Transfers): number {
+export function transfersCheck({ tripEvent }: Timetable, { start, target, positionBits }: Transfers): number {
+  const mask = (1 << positionBits) - 1;
   let hash = 0;
   for (let e = 0; e + 1 < start.length; e++) {
-    for (let x = start[e]!; x < start[e + 1]!; x++) hash = mix(mix(hash, e), to[x]!);
+    for (let x = start[e]!; x < start[e + 1]!; x++) {
+      const boarding = tripEvent[target[x]! >>> positionBits]! + (target[x]! & mask) - 1;
+      hash = mix(mix(hash, e), boarding);
+    }
   }
   return hash;
 }

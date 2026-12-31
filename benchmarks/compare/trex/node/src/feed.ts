@@ -327,13 +327,12 @@ function assemble(
   const flags = new IntList();
   const used = new Uint8Array(stops.ids.length);
 
-  /** Keeps the dates on which the trip is worth having, and marks its stations as used. */
-  const add = (length: number, mask: number, lastArrival: number): number => {
-    let kept = mask & 0b111;
-    if (length < 2) kept = 0;
-    else if (lastArrival < DAY) kept &= ~1;
-    return kept;
+  /** The dates of `mask` on which a trip is kept: it needs two calls, and on `D - 1` must run on into `D`. */
+  const keptDates = (length: number, mask: number, lastArrival: number): number => {
+    if (length < 2) return 0;
+    return lastArrival < DAY ? mask & 0b110 : mask & 0b111;
   };
+  /** Adds a call to the trip being built, and marks its station as used. */
   const push = (callStation: number, arrives: number, departs: number, callFlags: number) => {
     used[callStation] = 1;
     station.push(callStation);
@@ -345,7 +344,7 @@ function assemble(
   for (let t = 0; t < trips.days.length; t++) {
     const from = calls.first[t]!;
     const to = calls.first[t + 1]!;
-    const mask = add(to - from, trips.days.data[t]!, to > from ? calls.arrival[calls.order[to - 1]!]! : 0);
+    const mask = keptDates(to - from, trips.days.data[t]!, to > from ? calls.arrival[calls.order[to - 1]!]! : 0);
     if (mask === 0) continue;
     first.push(station.length);
     days.push(mask);
@@ -363,7 +362,7 @@ function assemble(
     if (!joined) continue;
     const running = trips.days.data[coupling.from]! & (trips.days.data[coupling.to]! >> (joined.shifted ? 1 : 0));
     const length = joined.calls.length;
-    const mask = add(length, running, length > 0 ? joined.calls[length - 1]!.arrival : 0);
+    const mask = keptDates(length, running, length > 0 ? joined.calls[length - 1]!.arrival : 0);
     if (mask === 0) continue;
     first.push(station.length);
     days.push(mask);

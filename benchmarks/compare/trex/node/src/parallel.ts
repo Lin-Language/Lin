@@ -1,7 +1,7 @@
 import { once } from 'node:events';
 import { Worker } from 'node:worker_threads';
 import { int32, IntList, uint8 } from './memory.ts';
-import { fullOverlay, successors } from './overlays.ts';
+import { successors } from './overlays.ts';
 import { borderEvents, levelTransfers, RankSearch } from './ranks.ts';
 import type { LevelTransfers } from './ranks.ts';
 import type { Timetable } from './timetable.ts';
@@ -98,7 +98,7 @@ export class Pool {
       : [buildTransferChunks(this.timetable, job)];
     const chunks = results.flatMap(result => result.chunks).sort(([a], [b]) => a - b);
     return {
-      transfers: joinTransfers(job.counts, chunks.map(([, to]) => to)),
+      transfers: joinTransfers(this.timetable, job.counts, chunks.map(([, to]) => to)),
       generated: results.reduce((sum, result) => sum + result.generated, 0),
     };
   }
@@ -108,15 +108,10 @@ export class Pool {
     cell: Int32Array,
     levels: number,
   ): Promise<{ rank: Uint8Array; searches: number }> {
-    const { start, target, bits } = fullOverlay(this.timetable, transfers);
-    let followed: LevelTransfers = {
-      start,
-      target: new Int32Array(target.buffer),
-      id: int32(target.length),
-      bits,
-    };
-    for (let x = 0; x < target.length; x++) followed.id[x] = x;
-    const rank = uint8(target.length);
+    const count = transfers.target.length;
+    let followed: LevelTransfers = { ...transfers, id: int32(count) };
+    for (let x = 0; x < count; x++) followed.id[x] = x;
+    const rank = uint8(count);
     const local = this.workers.length ? undefined : new RankSearch(this.timetable, cell, rank);
 
     let searches = 0;

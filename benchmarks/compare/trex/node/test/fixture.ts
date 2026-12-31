@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { TestContext } from 'node:test';
 import { readFeed } from '../src/feed.ts';
-import { buildOverlays, fullOverlay } from '../src/overlays.ts';
+import { buildOverlays } from '../src/overlays.ts';
 import { Pool } from '../src/parallel.ts';
 import { partition } from '../src/partition.ts';
 import { TrexQuery, TripBasedQuery } from '../src/query.ts';
@@ -81,8 +81,7 @@ export async function prepare(context: TestContext, spec: FeedSpec, levels = 2) 
   const { transfers } = await pool.transfers();
   const { cell } = partition(timetable, feed.stations, levels, 25);
   const { rank } = await pool.ranks(transfers, cell, levels);
-  const full = fullOverlay(timetable, transfers);
-  const overlays = buildOverlays(timetable, full, rank, cell, levels);
+  const overlays = buildOverlays(timetable, transfers, rank, cell, levels);
   const station = (id: string) => feed.stations.findIndex(s => s.id === id);
   return {
     feed,
@@ -90,9 +89,9 @@ export async function prepare(context: TestContext, spec: FeedSpec, levels = 2) 
     transfers,
     rank,
     station,
-    tb: new TripBasedQuery(timetable, full),
+    tb: new TripBasedQuery(timetable, transfers),
     trex: new TrexQuery(timetable, overlays),
-    rangeTb: new RangeTripBasedQuery(timetable, full),
+    rangeTb: new RangeTripBasedQuery(timetable, transfers),
     rangeTrex: new RangeTrexQuery(timetable, overlays),
   };
 }
