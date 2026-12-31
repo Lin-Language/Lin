@@ -87,6 +87,104 @@ print(toString(total(table, at)))
     assert_eq!(out, vec!["24016"]);
 }
 
+/// A walk of segments, each boarding the trips its events name: `body` is the turn of the loop over
+/// segments, `helpers` the functions it may call.
+fn segments(helpers: &str, body: &str) -> String {
+    format!(
+        r#"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for, map, while }} from "std/iter"
+import {{ length }} from "std/array"
+
+{helpers}
+val walk = (from: Int32[], starts: Int32[], boarded: Int32[], reached: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, length(from)).for(s =>
+    {body}
+  )
+  return sum
+
+val from = range(0, 4000).map(i => i * 37 % 20000)
+val starts = range(0, 20001).map(i => i * 3)
+val boarded = range(0, 60000).map(i => i * 7 % 100000)
+val reached = range(0, 100000).map(i => i % 13)
+print(toString(walk(from, starts, boarded, reached)))
+"#
+    )
+}
+
+#[test]
+fn test_a_loop_and_its_reads_moved_into_a_helper_are_hinted_the_same() {
+    let written = segments(
+        "",
+        r#"val head = from[s]
+    range(starts[head], starts[head + 1]).for(t => sum = sum + reached[boarded[t]])"#,
+    );
+    let moved = segments(
+        r#"val follow = (sum: Int64, starts: Int32[], boarded: Int32[], reached: Int32[], head: Int32): Int64 =>
+  var total = sum
+  range(starts[head], starts[head + 1]).for(t => total = total + reached[boarded[t]])
+  return total
+"#,
+        "sum = follow(sum, starts, boarded, reached, from[s])",
+    );
+    let (hints, out) = indirect_hints(&written);
+    assert!(hints >= 2, "no hints for the loop written out");
+    assert_eq!(indirect_hints(&moved), (hints, out));
+}
+
+#[test]
+fn test_a_loop_few_turns_run_is_not_hinted_wherever_it_is_written() {
+    // Two tests stand between a turn and the inner loop.
+    let written = segments(
+        "",
+        r#"val trip = boarded[from[s]]
+    if reached[trip] > 6 then
+      if trip % 2 == 0 then
+        range(starts[trip % 100], starts[trip % 100 + 1]).for(t => sum = sum + boarded[t])"#,
+    );
+    let moved = segments(
+        r#"val board = (sum: Int64, starts: Int32[], boarded: Int32[], trip: Int32): Int64 =>
+  var total = sum
+  if trip % 2 == 0 then
+    range(starts[trip % 100], starts[trip % 100 + 1]).for(t => total = total + boarded[t])
+  return total
+"#,
+        r#"val trip = boarded[from[s]]
+    if reached[trip] > 6 then
+      sum = board(sum, starts, boarded, trip)"#,
+    );
+    let (hints, out) = indirect_hints(&written);
+    assert_eq!(hints, 0, "hints in a loop most of whose turns are short");
+    assert_eq!(indirect_hints(&moved), (hints, out));
+}
+
+#[test]
+fn test_a_called_loop_which_stops_at_what_it_finds_does_not_make_a_turn_long() {
+    // Covering later entries stops at the first one covered, which most calls do at once.
+    let source = segments(
+        r#"val cover = (reached: Int32[], trip: Int32, value: Int32): Null =>
+  range(trip, trip + 4).while(later =>
+    if reached[later] <= value then
+      return false
+
+    reached[later] = value
+    return true
+  )
+
+val enqueue = (reached: Int32[], boarded: Int32[], t: Int32): Null =>
+  val trip = boarded[t]
+  if trip < 90000 then
+    cover(reached, trip, t % 13)
+"#,
+        "enqueue(reached, boarded, from[s])\n    sum = sum + reached[boarded[from[s]]]",
+    );
+    let (hints, out) = indirect_hints(&source);
+    assert_eq!(hints, 0, "hints in loops whose turns are short");
+    assert_eq!(out.len(), 1);
+}
+
 #[test]
 fn test_a_hint_changes_nothing_when_the_list_walked_grows() {
     let (hints, out) = indirect_hints(
@@ -559,6 +657,86 @@ print(toString(walk(from, table, out, k => push(table, k))))
         assert!(!ir.contains("%hint_once_len"), "a header of a loop which grows a list was read on the way in: {grows}");
         assert_eq!(run(&grown), vec!["84048"], "{grows}");
     }
+}
+
+// `find` holds its item as a nullable value, which `??`, `!= null` and `match` box and read: none of
+// that writes a list header.
+#[test]
+fn test_a_hint_reads_a_header_on_the_way_in_past_a_call_which_handles_a_nullable_number() {
+    let program = |body: &str| {
+        format!(
+            r#"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for, map, find }} from "std/iter"
+import {{ push }} from "std/array"
+
+val cutAt = (from: Int32[], start: Int32, to: Int32, table: Int32[]): Int32 =>
+  {body}
+
+val walk = (from: Int32[], table: Int32[], out: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, 4000).for(i =>
+    range(0, 3).for(k =>
+      sum = sum + table[from[i]] + k + cutAt(from, i, i + 1, out)
+    )
+  )
+  return sum
+
+val from = range(0, 4000).map(i => i * 37 % 100000)
+val table = range(0, 100000).map(i => i % 13)
+val out: Int32[] = []
+print(toString(walk(from, table, out)))
+"#
+        )
+    };
+    let kept = [
+        "range(start, to).find(e => from[e] >= 0) ?? to",
+        "val found = range(start, to).find(e => from[e] >= 0)\n  return if found != null then found else to",
+        "val found = range(start, to).find(e => from[e] >= 0)\n  return match found\n    is Null => to\n    else => found",
+    ];
+    let expected = vec!["24078048"];
+    for body in kept {
+        let source = program(body);
+        assert!(emitted_ir(&source).contains("%hint_once_len"), "no header read on the way in: {body}");
+        assert_eq!(run(&source), expected, "{body}");
+    }
+    // The predicate grows a list.
+    let source = program("range(start, to).find(e =>\n    push(table, e)\n    return from[e] >= 0\n  ) ?? to");
+    let ir = emitted_ir(&source);
+    assert!(ir.contains("%hint_p"), "no hint");
+    assert!(!ir.contains("%hint_once_len"), "a header of a loop which grows a list was read on the way in");
+    assert_eq!(run(&source), expected);
+}
+
+// A function which keeps headers calls itself: the call is not marked, so what is read again after it
+// is not held across it.
+#[test]
+fn test_a_call_of_a_function_by_itself_is_not_marked_as_keeping_headers() {
+    let source = r#"
+import { print } from "std/io"
+import { toString } from "std/string"
+import { range, find, some } from "std/iter"
+
+val place = (grid: Int32[], from: Int32): Boolean =>
+  val cell = range(from, 16).find(i => grid[i] == 0)
+  if cell == null then return true
+  return range(1, 5).some(digit =>
+    if (digit + cell) % 3 == 0 then return false
+    grid[cell] = digit
+    if grid.place(cell + 1) then return true
+    grid[cell] = 0
+    return false
+  )
+
+val grid: Int32[] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+print(toString(place(grid, 0)))
+print(toString(grid[15]))
+"#;
+    let ir = emitted_ir(source);
+    let marked: Vec<&str> = ir.lines().filter(|l| l.contains("@place(") && l.contains("call") && l.contains("!noalias")).collect();
+    assert!(marked.is_empty(), "{marked:?}");
+    assert_eq!(run(source), vec!["true", "1"]);
 }
 
 // The runtime calls which grow a list in one go are not among the instructions which keep headers.

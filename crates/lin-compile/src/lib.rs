@@ -559,7 +559,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         let replaced = replaced_by_path.get(path).unwrap_or(&empty_replaced);
         staged.push((path, cg.lower_import_ir(path, imp_module, &imported_modules, replaced, &replaced_by_path, &mut callbacks, &effects)));
         if let Some((abs, _)) = import_sources.get(path) {
-            import_errors.extend(lin_ir::take_lowering_errors().into_iter().map(|d| d.with_file(abs.clone())));
+            import_errors.extend(lin_ir::take_lowering_errors().into_iter().map(|d| locate_related(d.with_file(abs.clone()), &import_sources)));
         }
     }
     if !import_errors.is_empty() {
@@ -604,6 +604,7 @@ fn compile_once(opts: &CompileOptions) -> Result<Built, CompileError> {
         // do not stop compilation, since the fallback still produces a correct program.
         let (errors, warnings): (Vec<_>, Vec<_>) = mono_diags
             .into_iter()
+            .map(|d| locate_related(d, &import_sources))
             .partition(|d| matches!(d.severity, lin_common::Severity::Error));
         keep &= warnings.is_empty();
         for w in &warnings {
@@ -1360,6 +1361,20 @@ fn select_link_detail_lines(detail: &str) -> Vec<&str> {
 /// (`scripts/build-asan-runtime.sh`) so heap use-after-frees are visible to ASan's allocator.
 fn sanitize_address_enabled() -> bool {
     matches!(std::env::var("LIN_SANITIZE").as_deref(), Ok("address"))
+}
+
+/// Name the source file of each note `d` carries about an imported module; a note about a module
+/// without one (the stdlib's) is dropped.
+fn locate_related(mut d: lin_common::Diagnostic, sources: &HashMap<String, (String, String)>) -> lin_common::Diagnostic {
+    d.related.retain_mut(|note| match sources.get(&note.file) {
+        Some((path, source)) => {
+            note.file = path.clone();
+            note.source = source.clone();
+            true
+        }
+        None => false,
+    });
+    d
 }
 
 /// Resolve an `import foreign` path declared in a file under `decl_dir`. A relative path is taken

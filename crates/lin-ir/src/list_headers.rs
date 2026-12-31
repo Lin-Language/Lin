@@ -57,6 +57,12 @@ fn is_scalar(ty: &Type) -> bool {
     ty.is_numeric() || matches!(ty, Type::Bool | Type::Null)
 }
 
+/// A value which is a number, boolean or null, boxed or not: converting and comparing one reaches no
+/// list.
+fn is_scalar_or_nullable(ty: &Type) -> bool {
+    is_scalar(ty) || matches!(ty, Type::Union(variants) if variants.iter().all(is_scalar))
+}
+
 fn writes_none(instr: &Instruction, symbol_keeps: &dyn Fn(&str) -> bool) -> bool {
     match instr {
         Instruction::Const { .. }
@@ -79,9 +85,11 @@ fn writes_none(instr: &Instruction, symbol_keeps: &dyn Fn(&str) -> bool) -> bool
         | Instruction::PrefetchChain { .. }
         | Instruction::Call { callee: CallTarget::Direct(_), .. }
         | Instruction::CallIntrinsic { intrinsic: Intrinsic::Length, .. } => true,
-        Instruction::Binary { operand_ty, .. } => is_scalar(operand_ty),
-        // Other coercions may rebuild a list.
-        Instruction::Coerce { from_ty, to_ty, .. } => is_scalar(from_ty) && is_scalar(to_ty),
+        Instruction::Binary { operand_ty, .. } => is_scalar_or_nullable(operand_ty),
+        // Testing for a number, boolean or null reads a tag.
+        Instruction::IsType { ty, .. } => is_scalar_or_nullable(ty),
+        // Other coercions may rebuild a list. Boxing a scalar, or reading one out of a box, cannot.
+        Instruction::Coerce { from_ty, to_ty, .. } => is_scalar_or_nullable(from_ty) || is_scalar_or_nullable(to_ty),
         Instruction::Index { obj_ty, .. } => matches!(obj_ty, Type::Array(_) | Type::Object { .. }),
         Instruction::FieldGet { obj_ty, .. } => matches!(obj_ty, Type::Object { .. }),
         Instruction::SealedArrayFieldGet { .. } => true,

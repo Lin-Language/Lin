@@ -2148,6 +2148,10 @@ impl Checker {
                     ));
                 }
             }
+            // A branch typed on its own may hold a fresh literal which only the expected type can type.
+            if matches!(expr, Expr::If { .. } | Expr::Match { .. } | Expr::Block(..)) && !self.push_lists {
+                return self.check_again(expr, diag, |checker| checker.check_expr(expr, expected), expected);
+            }
             return Err(diag);
         }
 

@@ -862,7 +862,11 @@ pub fn lower_import_module_with_imports(
     // call to them). No-op for a module that neither defines nor uses a generic (byte-identical).
     let mut owned: TypedModule = if crate::monomorphize::module_uses_generic(module, imports) {
         let mut m = module.clone();
-        let _ = crate::monomorphize::monomorphize_import_with_imports(&mut m, imports, all_replaced, replaced_exports);
+        for d in crate::monomorphize::monomorphize_import_with_imports(&mut m, imports, all_replaced, replaced_exports) {
+            if d.severity == lin_common::Severity::Error {
+                push_lowering_error(d);
+            }
+        }
         m
     } else {
         module.clone()
