@@ -14252,6 +14252,59 @@ print(toString(solve(grid, 0)))
     }
 }
 
+/// A function no loop is in computes the clamp once a call. Rewriting up to three compares of it costs no
+/// more instructions than the clamp did; more of them go on sharing it.
+#[test]
+fn test_clamp_outside_loops_is_kept_only_where_enough_compares_share_it() {
+    let few = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { parseInt32 } from "std/number"
+
+type Net = { "stops": Int32[] }
+
+val stop = (net: Net, i: Int32): Int32 => net["stops"][i]
+
+print(toString(stop({ "stops": [1, 2, 3] }, parseInt32("2"))))
+"#;
+    let many = r#"import { print } from "std/io"
+import { toString } from "std/string"
+import { parseInt32 } from "std/number"
+
+type Net = { "stops": Int32[] }
+
+val stop = (net: Net, i: Int32): Int32 =>
+  if i == 0 then return 0
+  val xs = net["stops"]
+  val before = stop(net, i - 1) * 0
+  return xs[i] + xs[i - 1] + xs[i + 1] + xs[i + 2] + xs[i + 3] + xs[i + 4] + before
+
+print(toString(stop({ "stops": [1, 2, 3, 4, 5, 6, 7, 8] }, parseInt32("2"))))
+"#;
+    let ws = workspace_root();
+    for (program, rewritten, printed) in [(few, true, "3"), (many, false, "27")] {
+        let id = TEST_COUNTER.fetch_add(1, Ordering::SeqCst);
+        let src = ws.join(format!("target/lin_test_idx_once_{id}.lin"));
+        let bin = ws.join(format!("target/lin_test_idx_once_{id}"));
+        let ll_path = ws.join(format!("target/lin_test_idx_once_{id}.ll"));
+        fs::write(&src, program).unwrap();
+        let out = lin_cmd()
+            .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .env("LIN_EMIT_IR", "1")
+            .current_dir(&ws)
+            .output()
+            .expect("failed to invoke lin");
+        let ll = fs::read_to_string(&ll_path).unwrap_or_default();
+        let ran = Command::new(&bin).output().expect("failed to run");
+        let _ = fs::remove_file(&src);
+        let _ = fs::remove_file(&bin);
+        let _ = fs::remove_file(&ll_path);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(ll.contains("%idx_in_len"), rewritten, "{program}\n{ll}");
+        assert!(rewritten || ll.contains("@llvm.umin.i64"), "no shared clamp:\n{ll}");
+        assert_eq!(String::from_utf8_lossy(&ran.stdout).trim(), printed);
+    }
+}
+
 #[test]
 fn test_index_edges_fault_with_the_index_as_written() {
     for (index, len, list) in [
