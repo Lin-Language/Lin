@@ -35,6 +35,23 @@ val enqueue = (queue: Queue, size: Int32, reached: Int32[], network: Network, tr
   else
     size
 
+// Queue what the transfers from the events `[first, end)` board. Returns the new size of the queue.
+val follow = (queue: Queue, size: Int32, reached: Int32[], network: Network, transfers: Targets, first: Int32, end: Int32, parent: Int32): Int32 =>
+  val boarded = transfers["to"]
+  var queued = size
+  range(transfers["start"][first], transfers["start"][end]).for(transfer =>
+    queued = enqueue(
+      queue,
+      queued,
+      reached,
+      network,
+      boarded[2 * transfer],
+      boarded[2 * transfer + 1],
+      parent
+    )
+  )
+  return queued
+
 // Board every line at `station` when ready there at `ready`.
 val board = (network: Network, scratch: Scratch, size: Int32, station: Int32, ready: Int32): Int32 =>
   val timetable = network["timetable"]
@@ -102,8 +119,6 @@ export val queryTripBased = (network: Network, targets: Targets, scratch: Scratc
   val reached = scratch["reached"]
   val exit = scratch["exit"]
   val arrival = network["timetable"]["arrival"]
-  val starts = targets["start"]
-  val boarded = targets["to"]
   var size = start(network, scratch, query)
   var best = bestOf(scratch)
   var begin = 0
@@ -127,17 +142,8 @@ export val queryTripBased = (network: Network, targets: Targets, scratch: Scratc
 
     range(begin, end).for(segment =>
       val first = from[segment]
-      range(starts[first], starts[cutAt(arrival, first, to[segment], best)]).for(transfer =>
-        size = enqueue(
-          queue,
-          size,
-          reached,
-          network,
-          boarded[2 * transfer],
-          boarded[2 * transfer + 1],
-          segment
-        )
-      )
+      val cut = cutAt(arrival, first, to[segment], best)
+      size = follow(queue, size, reached, network, targets, first, cut, segment)
     )
     begin = end
     trips = trips + 1
@@ -195,19 +201,7 @@ export val queryTrex = (network: Network, overlays: Overlays, scratch: Scratch, 
       val head = from[segment]
       if arrival[head] < best then
         val transfers = overlay[levels[segment]]
-        val starts = transfers["start"]
-        val boarded = transfers["to"]
-        range(starts[head], starts[to[segment]]).for(transfer =>
-          size = enqueue(
-            found,
-            size,
-            reached,
-            network,
-            boarded[2 * transfer],
-            boarded[2 * transfer + 1],
-            segment
-          )
-        )
+        size = follow(found, size, reached, network, transfers, head, to[segment], segment)
     )
     begin = end
     trips = trips + 1

@@ -2,7 +2,7 @@
 // queries share.
 
 import { arrayAllocateFilled, length } from "std/array"
-import { for, range, while } from "std/iter"
+import { find, for, range, while } from "std/iter"
 import { toUInt8 } from "std/number"
 import { Network } from "./network"
 import { Overlays } from "./overlays"
@@ -96,31 +96,21 @@ export val alighting = (network: Network, exit: Int32[], from: Int32, to: Int32,
   val arrival = network["timetable"]["arrival"]
   var earliest = best
   var left: Int32 = -1
-  var event = from
-  while(() =>
-    if event == to || arrival[event] >= earliest then
+  range(from, to).while(event =>
+    if arrival[event] >= earliest then
       return false
 
     val there = arrivalVia(network, exit, event)
     if there < earliest then
       earliest = there
       left = event
-    event = event + 1
     return true
   )
   return left
 
 // The first event of `[from, to)` arriving at `best` or after, or `to`.
 export val cutAt = (arrival: Int32[], from: Int32, to: Int32, best: Int32): Int32 =>
-  var event = from
-  while(() =>
-    if event == to || arrival[event] >= best then
-      return false
-
-    event = event + 1
-    return true
-  )
-  return event
+  range(from, to).find(event => arrival[event] >= best) ?? to
 
 val bits = (value: Int32): Int32 =>
   var rest = value

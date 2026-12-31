@@ -15,6 +15,10 @@ export type RangeQuery = { "source": Int32, "target": Int32, "from": Int32, "to"
 // Boarding `trip` so as to leave it from `position` on, by leaving the source at `departure`.
 type Boarding = { "departure": Int32, "trip": Int32, "position": Int32 }
 
+// Where a round queues the segments it boards: the queue, and the column of the table, of `rounds`
+// columns, for the number of trips it takes to ride them.
+type Column = { "queue": Queue, "network": Network, "rounds": Int32, "round": Int32 }
+
 // Columns every query starts with; they double when it needs more.
 val ROUNDS: Int32 = 16
 
@@ -87,12 +91,16 @@ val improve = (best: Int32[], round: Int32, arrival: Int32): Null =>
     return true
   )
 
-// Add the segment at `size`, queueing `trip` from `position` on for a journey of `round + 1`
-// trips, and cover its events for that many trips and more on this trip and the later ones of its
+// Add the segment at `size`, queueing `trip` from `position` on for a journey of
+// `column["round"] + 1` trips, and cover its events for that many trips and more on this trip and the later ones of its
 // line. Returns the new size of the queue. The caller has found `position` not yet covered, below
 // `reached[trip * rounds + round]`: the test stands in the loops over boardings and transfers, as
 // most of them add nothing.
-val append = (queue: Queue, size: Int32, reached: Number[], positions: Number[], rounds: Int32, network: Network, trip: Int32, position: Int32, round: Int32, parent: Int32): Int32 =>
+val append = (column: Column, size: Int32, reached: Number[], positions: Number[], trip: Int32, position: Int32, parent: Int32): Int32 =>
+  val network = column["network"]
+  val queue = column["queue"]
+  val rounds = column["rounds"]
+  val round = column["round"]
   val scanned = toInt32(reached[trip * rounds + round])
   val tripLength: Int32 = network["lengths"][trip]
   val stop = if scanned < tripLength then scanned else tripLength
@@ -116,6 +124,20 @@ val append = (queue: Queue, size: Int32, reached: Number[], positions: Number[],
   queue["board"][size] = first + position - 1
   queue["parent"][size] = parent
   return size + 1
+
+// Queue what the transfers from the events `[first, end)` board. Returns the new size of the queue.
+val follow = (column: Column, size: Int32, reached: Number[], positions: Number[], transfers: Targets, first: Int32, end: Int32, parent: Int32): Int32 =>
+  val rounds = column["rounds"]
+  val round = column["round"]
+  val boarded = transfers["to"]
+  var queued = size
+  range(transfers["start"][first], transfers["start"][end]).for(transfer =>
+    val trip = boarded[2 * transfer]
+    val position = boarded[2 * transfer + 1]
+    if position < toInt32(reached[trip * rounds + round]) then
+      queued = append(column, queued, reached, positions, trip, position, parent)
+  )
+  return queued
 
 // Every boarding at `station` departing in `[first, end)`, and the first one after, which counts
 // as leaving the source at `after`. `leave` gives the departure from the source of the others.
@@ -222,6 +244,12 @@ val departures = (network: Network, scratch: Scratch, profile: Profile, reached:
     val departure = boardings[i]["departure"]
     startDeparture(network, profile, query, departure)
     val rounds = profile["rounds"]
+    val column = {
+      "queue": found,
+      "network": network,
+      "rounds": rounds,
+      "round": 0
+    }
     var size = 0
     while(() =>
       if i == length(boardings) || boardings[i]["departure"] != departure then
@@ -231,7 +259,7 @@ val departures = (network: Network, scratch: Scratch, profile: Profile, reached:
       val trip = boarding["trip"]
       val position = boarding["position"]
       if position < toInt32(reached[trip * rounds]) then
-        size = append(found, size, reached, positions, rounds, network, trip, position, 0, -1)
+        size = append(column, size, reached, positions, trip, position, -1)
       i = i + 1
       return true
     )
@@ -246,11 +274,14 @@ val tripBasedOver = (network: Network, targets: Targets, scratch: Scratch, profi
   val to = queue["to"]
   val exit = scratch["exit"]
   val arrival = network["timetable"]["arrival"]
-  val starts = targets["start"]
-  val boarded = targets["to"]
   departures(network, scratch, profile, reached, positions, query, (departure, queued) =>
     eachRound(network, profile, reached, positions, queued, (round, begin, end) =>
-      val rounds = profile["rounds"]
+      val column = {
+        "queue": queue,
+        "network": network,
+        "rounds": profile["rounds"],
+        "round": round + 1
+      }
       var size = end
       var earliest = profile["best"][round]
       range(begin, end).for(segment =>
@@ -262,23 +293,8 @@ val tripBasedOver = (network: Network, targets: Targets, scratch: Scratch, profi
 
       range(begin, end).for(segment =>
         val first = from[segment]
-        range(starts[first], starts[cutAt(arrival, first, to[segment], bound)]).for(transfer =>
-          val trip = boarded[2 * transfer]
-          val position = boarded[2 * transfer + 1]
-          if position < toInt32(reached[trip * rounds + round + 1]) then
-            size = append(
-              queue,
-              size,
-              reached,
-              positions,
-              rounds,
-              network,
-              trip,
-              position,
-              round + 1,
-              segment
-            )
-        )
+        val cut = cutAt(arrival, first, to[segment], bound)
+        size = follow(column, size, reached, positions, targets, first, cut, segment)
       )
       return size
     )
@@ -300,7 +316,12 @@ val trexOver = (network: Network, overlays: Overlays, scratch: Scratch, profile:
     var splitSize = 0
     var nearSize = 0
     eachRound(network, profile, reached, positions, queued, (round, begin, end) =>
-      val rounds = profile["rounds"]
+      val column = {
+        "queue": found,
+        "network": network,
+        "rounds": profile["rounds"],
+        "round": round + 1
+      }
       var size = end
       val first = splitSize
       val firstNear = nearSize
@@ -320,24 +341,15 @@ val trexOver = (network: Network, overlays: Overlays, scratch: Scratch, profile:
         val head = from[segment]
         if arrival[head] < bound then
           val transfers = overlay[levels[segment]]
-          val starts = transfers["start"]
-          val boarded = transfers["to"]
-          range(starts[head], starts[to[segment]]).for(transfer =>
-            val trip = boarded[2 * transfer]
-            val position = boarded[2 * transfer + 1]
-            if position < toInt32(reached[trip * rounds + round + 1]) then
-              size = append(
-                found,
-                size,
-                reached,
-                positions,
-                rounds,
-                network,
-                trip,
-                position,
-                round + 1,
-                segment
-              )
+          size = follow(
+            column,
+            size,
+            reached,
+            positions,
+            transfers,
+            head,
+            to[segment],
+            segment
           )
       )
       return size
