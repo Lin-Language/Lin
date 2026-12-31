@@ -21,8 +21,8 @@ use lin_check::types::Type;
 use std::collections::{HashMap, HashSet};
 
 pub fn run(module: &mut LinModule) {
+    indirect::run(module);
     for func in &mut module.functions {
-        indirect::run_function(func);
         run_function(func);
     }
 }
