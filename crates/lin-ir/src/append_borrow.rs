@@ -175,12 +175,8 @@ impl<'a> Containers<'a> {
             if escapes.iter().any(|&e| self.reaches(e, (db, di))) {
                 return false;
             }
-            match &self.func.blocks[db].instructions[di] {
-                Instruction::Index { object, .. } | Instruction::FieldGet { object, .. } => work.push(*object),
-                Instruction::Copy { src, .. } | Instruction::Bind { src, .. } | Instruction::Coerce { src, .. } => work.push(*src),
-                Instruction::Phi { incomings, .. } => work.extend(incomings.iter().map(|(t, _)| *t)),
-                _ => {}
-            }
+            // whatever an instruction takes, its result may have been read out of
+            work.extend(instr_use_def(&self.func.blocks[db].instructions[di]).0);
         }
         true
     }

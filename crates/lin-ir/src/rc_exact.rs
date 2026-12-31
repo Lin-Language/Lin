@@ -853,6 +853,8 @@ struct Cx<'a> {
     stores: &'a Stores,
     /// Each borrowed read out of a container: (the read, its container).
     views: Vec<(Temp, Temp)>,
+    /// The same by the read's class, to follow a container which is itself a read to the one it came out of.
+    holders: HashMap<Temp, Temp>,
     /// Each read of a mutable module slot that holds a managed value: (the read, the slot). The slot owns the value, so
     /// the read is only valid until something assigns that slot.
     slot_views: Vec<(Temp, usize)>,
@@ -1015,6 +1017,7 @@ fn verify_fn_with(
         func,
         writes,
         stores,
+        holders: views.iter().map(|&(v, c)| (cls0.find(v), c)).collect(),
         views,
         slot_views,
         view_mates,
@@ -1862,13 +1865,19 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
     let passed = |args: &[Temp]| args.iter().any(|a| cx.rep(*a) == rc);
     match instr {
         _ if crate::rc_insert::writes_scalar_field(instr) => false,
+        // A freeze may free the records of any list it can reach, not only of the value it is handed.
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::Freeze, args, .. }
+            if args.iter().any(|a| func.temp_types.get(a).is_none_or(may_hold_record_list)) && may_hold_record_list(&ty_of(func, c)) =>
+        {
+            true
+        }
         Instruction::IndexSet { object, obj_ty, .. } | Instruction::FieldSet { object, obj_ty, .. } => {
             let cty = ty_of(func, c);
             cx.rep(*object) == rc || crate::rc_insert::writes_element(&cty, obj_ty) || (!local && (*obj_ty == cty || loose(obj_ty) || loose(&cty)))
         }
-        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } => !local && !crate::rc_insert::scalar_only_slot(ty),
+        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } => !local && !crate::rc_insert::frees_no_container(ty),
         Instruction::Call { args, .. } => {
-            if cx.writes.call_leaves_heap(&func.temp_types, instr) {
+            if cx.writes.call_leaves_heap(&func.temp_types, instr) || cx.writes.call_only_freezes(instr) {
                 return false;
             }
             !local || passed(args)
@@ -1886,6 +1895,73 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether a value of type `ty` can be, or hold, a list of records. Freezing one which holds its records by pointer
+/// repacks it and frees them. Anything not known to hold none counts.
+pub(crate) fn may_hold_record_list(ty: &Type) -> bool {
+    fn record(t: &Type) -> bool {
+        matches!(t, Type::Object { .. }) || matches!(t, Type::Union(ms) if ms.iter().any(record))
+    }
+    match ty {
+        t if crate::rc_insert::frees_no_container(t) => false,
+        Type::Array(e) => record(e) || may_hold_record_list(e),
+        Type::FixedArray(es) | Type::Union(es) => es.iter().any(may_hold_record_list),
+        Type::Object { fields, sealed: true, .. } => fields.values().any(may_hold_record_list),
+        Type::Map { value, .. } => may_hold_record_list(value),
+        _ => true,
+    }
+}
+
+/// Whether the store or intrinsic `instr` (which may run code it is handed) may replace a list, record or other container something holds: a push, a
+/// number's store and a store among strings and numbers do not. The verifier's own rule, apart from the insertion
+/// pass's, so that a gap in that one is not also a gap here.
+pub(crate) fn may_replace(func: &LinFunction, instr: &Instruction) -> bool {
+    let leaf = |t: &Type| crate::rc_insert::frees_no_container(t);
+    let leaf_list = |t: &Type| matches!(t, Type::Array(e) if leaf(e));
+    match instr {
+        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } | Instruction::FreeCell { ty, .. } | Instruction::CopyInto { ty, .. } => !leaf(ty),
+        Instruction::IndexSet { obj_ty, .. } => !matches!(obj_ty, Type::Array(e) | Type::Map { value: e, .. } if leaf(e)),
+        Instruction::FieldSet { .. } => !crate::rc_insert::writes_scalar_field(instr),
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::Push | Intrinsic::ArrayPush | Intrinsic::FlatArrayPush(_), .. } => false,
+        Instruction::CallIntrinsic { intrinsic, args, .. } => intrinsic_conventions(intrinsic).is_none_or(|c| {
+            args.iter().enumerate().any(|(k, a)| {
+                let ty = func.temp_types.get(a);
+                ty.is_none_or(crate::rc_insert::intrinsic_arg_runs_code) || (c.params.get(k).copied().or(c.vararg) == Some(Convention::Inout) && !ty.is_some_and(leaf_list))
+            })
+        }),
+        _ => false,
+    }
+}
+
+/// The container, on the way from the borrowed read `v` of `c` to whatever holds it all, which `instr` may change or
+/// release while nothing between it and `v` has a reference of its own: `v` then points at a value nothing keeps.
+/// Beyond `c` itself only an instruction which may replace a container counts ([`may_replace`]).
+fn lost_holder(cx: &Cx, st: &State, v: Temp, c: Temp, instr: &Instruction) -> Option<Temp> {
+    let (mut read, mut from) = (v, c);
+    let mut seen = HashSet::new();
+    while seen.insert(cx.rep(from)) {
+        if (read == v || cx.writes.may_replace(cx.func, instr))
+            && container_may_change(cx, from, instr)
+            && !stores_into_view_only(cx, read, instr)
+            && !cx.keeps.get_or_init(|| crate::append_borrow::Keeps::new(cx.func, cx.writes)).keeps(read, instr)
+        {
+            return Some(from);
+        }
+        let class = cx.rep(from);
+        let released = matches!(instr, Instruction::Release { val, .. } if cx.rep(*val) == class);
+        let mut next = cx.holders.get(&class).copied();
+        match st.get(&class).copied() {
+            // its owner: the last Release frees it, and before that it keeps what it holds
+            Some(Acct::Held(n)) if n >= 1 => return (released && n == 1).then_some(from),
+            Some(Acct::View(n)) if n >= 1 && !(released && n == 1) => return None,
+            Some(Acct::Alias(_, n)) if n >= 1 && !(released && n == 1) => return None,
+            Some(Acct::Alias(boxed, _)) => next = Some(boxed),
+            _ => {}
+        }
+        (read, from) = (from, next?);
+    }
+    None
 }
 
 fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> State {
@@ -1915,8 +1991,10 @@ fn run_block(cx: &Cx, block: &BasicBlock, entry: State, sink: &mut Sink) -> Stat
         // the classes the insertion pass took: the lowerer's hand placement of the rest is not held to this rule, and
         // goes once every class is taken.)
         for &(v, c) in &cx.views {
-            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) && container_may_change(cx, c, instr) && !stores_into_view_only(cx, v, instr) && !cx.keeps.get_or_init(|| crate::append_borrow::Keeps::new(func, cx.writes)).keeps(v, instr) {
-                sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change t{}", v.0, c.0, c.0));
+            if (func.rc_taken.contains(&v) || func.rc_taken.contains(&cx.rep(v))) && matches!(st.get(&cx.rep(v)), Some(Acct::View(0))) && cx.view_mates.get(&cx.rep(v)).map_or_else(|| cx.live.is_live_before(block.id, k, v), |ms| ms.iter().any(|m| cx.live.is_live_before(block.id, k, *m))) {
+                if let Some(lost) = lost_holder(cx, &st, v, c, instr) {
+                    sink.push(func, block.id, v, ExactKind::ViewClobbered, format!("t{} is a borrowed read of t{} (no reference of its own) and is still needed at {instr:?}, which may change or release t{}", v.0, c.0, lost.0));
+                }
             }
         }
         // A read of a mutable module slot holds no reference of its own either: assigning that slot (here, or in code
@@ -2542,6 +2620,100 @@ pub(crate) mod tests {
         let into_t1_and_t3 = clobbered(call(2, 1, 3));
         assert!(into_t1 < into_both, "a store into the container the view came from was not reported: {into_t1} {into_both}");
         assert!(into_t1 < into_t1_and_t3, "a store into a second container was not reported: {into_t1} {into_t1_and_t3}");
+    }
+
+    #[test]
+    fn a_view_of_a_view_is_reported_when_the_outer_container_is_stored_into() {
+        let cell = arr_ty();
+        let row = Type::Array(Box::new(cell.clone()));
+        let grid = Type::Array(Box::new(row.clone()));
+        let read = |dst: u32, from: u32, obj: &Type, of: &Type| Instruction::Index {
+            dst: Temp(dst), object: Temp(from), key: Temp(2), obj_ty: obj.clone(), key_ty: Type::Int32,
+            result_ty: of.clone(), nonneg: true, proven_inbounds: true,
+        };
+        let push = |dst: u32, list: u32, value: u32| Instruction::CallIntrinsic {
+            dst: Temp(dst), intrinsic: Intrinsic::Push, args: vec![Temp(list), Temp(value)], ret_ty: Type::Null,
+        };
+        // `t3 = g[0][0]`, then `body`, then a push into `t3`
+        let clobbered = |body: Vec<Instruction>| {
+            let mut instrs = vec![read(1, 0, &grid, &row), read(3, 1, &row, &cell)];
+            instrs.extend(body);
+            instrs.push(push(9, 3, 4));
+            let mut f = func(
+                vec![blk(0, instrs, Terminator::Return(None))],
+                vec![(Temp(0), grid.clone()), (Temp(2), Type::Int32), (Temp(4), Type::Str), (Temp(6), row.clone())],
+                vec![(Temp(1), row.clone()), (Temp(3), cell.clone()), (Temp(8), Type::Null), (Temp(9), Type::Null)],
+                Type::Null,
+            );
+            f.rc_taken = [Temp(1), Temp(3)].into_iter().collect();
+            run(&f).iter().filter(|v| v.kind == ExactKind::ViewClobbered && v.detail.contains("t3 is a borrowed read")).count()
+        };
+        assert_eq!(clobbered(vec![]), 0);
+        let replace = Instruction::IndexSet {
+            object: Temp(0), key: Temp(2), value: Temp(6), obj_ty: grid.clone(), key_ty: Type::Int32, val_ty: row.clone(), nonneg: true, proven_inbounds: true,
+        };
+        assert_eq!(clobbered(vec![replace]), 1, "a store two containers up was not reported");
+        assert_eq!(clobbered(vec![push(8, 0, 6)]), 0, "a push two containers up replaces nothing");
+    }
+
+    /// `t1 = g[0]`, a call of a function which freezes `t1`, then a push into `t1`.
+    fn clobbered_by_a_freezing_call(element: Type) -> usize {
+        let row = Type::Array(Box::new(element));
+        let grid = Type::Array(Box::new(row.clone()));
+        let read = Instruction::Index {
+            dst: Temp(1), object: Temp(0), key: Temp(2), obj_ty: grid.clone(), key_ty: Type::Int32,
+            result_ty: row.clone(), nonneg: true, proven_inbounds: true,
+        };
+        let call = Instruction::Call { dst: Temp(5), callee: CallTarget::Direct(FuncId(1)), args: vec![Temp(1)], ret_ty: row.clone() };
+        let push = Instruction::CallIntrinsic { dst: Temp(8), intrinsic: Intrinsic::Push, args: vec![Temp(1), Temp(4)], ret_ty: Type::Null };
+        let mut caller = func(
+            vec![blk(0, vec![read, call, push], Terminator::Return(None))],
+            vec![(Temp(0), grid), (Temp(2), Type::Int32), (Temp(4), Type::Str)],
+            vec![(Temp(1), row.clone()), (Temp(5), row.clone()), (Temp(8), Type::Null)],
+            Type::Null,
+        );
+        caller.rc_taken = [Temp(1)].into_iter().collect();
+        let freeze = Instruction::CallIntrinsic { dst: Temp(1), intrinsic: Intrinsic::Freeze, args: vec![Temp(0)], ret_ty: row.clone() };
+        let mut callee = func(vec![blk(0, vec![freeze], Terminator::Return(Some(Temp(1))))], vec![(Temp(0), row.clone())], vec![(Temp(1), row.clone())], row);
+        callee.id = FuncId(1);
+        callee.name = Some("f1".into());
+        let m = LinModule { functions: vec![caller.clone(), callee], global_fn_slots: HashMap::new(), intrinsics: HashMap::new(), default_descriptors: HashMap::new(), heap_facts: None, immutable: None, imported: false, initialises: Default::default(), reading_params: Default::default(), foreign_symbols: Default::default() };
+        let writes = crate::rc_elide::Writes::build(&m);
+        let (mut out, mut cov) = (Vec::new(), Coverage::default());
+        verify_fn(&caller, &writes, &Stores::build(&m, &writes), &mut out, &mut cov);
+        out.iter().filter(|v| v.kind == ExactKind::ViewClobbered && v.detail.contains("Call {")).count()
+    }
+
+    #[test]
+    fn only_a_freeze_of_what_holds_no_record_list_keeps_a_borrow() {
+        let record = Type::Object { fields: Default::default(), sealed: true, name: None };
+        assert_eq!(clobbered_by_a_freezing_call(Type::Int32), 0);
+        assert_eq!(clobbered_by_a_freezing_call(record), 1, "freezing a list of records frees them");
+    }
+
+    #[test]
+    fn freezing_another_value_loses_a_borrowed_record_list_read() {
+        let record = Type::Object { fields: Default::default(), sealed: true, name: None };
+        let clobbered = |element: Type| {
+            let row = Type::Array(Box::new(element));
+            let grid = Type::Array(Box::new(row.clone()));
+            let read = Instruction::Index {
+                dst: Temp(1), object: Temp(0), key: Temp(2), obj_ty: grid.clone(), key_ty: Type::Int32,
+                result_ty: row.clone(), nonneg: true, proven_inbounds: true,
+            };
+            let freeze = Instruction::CallIntrinsic { dst: Temp(5), intrinsic: Intrinsic::Freeze, args: vec![Temp(6)], ret_ty: grid.clone() };
+            let push = Instruction::CallIntrinsic { dst: Temp(8), intrinsic: Intrinsic::Push, args: vec![Temp(1), Temp(4)], ret_ty: Type::Null };
+            let mut f = func(
+                vec![blk(0, vec![read, freeze, push], Terminator::Return(None))],
+                vec![(Temp(0), grid.clone()), (Temp(2), Type::Int32), (Temp(4), Type::Str), (Temp(6), grid.clone())],
+                vec![(Temp(1), row.clone()), (Temp(5), grid), (Temp(8), Type::Null)],
+                Type::Null,
+            );
+            f.rc_taken = [Temp(1)].into_iter().collect();
+            run(&f).iter().filter(|v| v.kind == ExactKind::ViewClobbered && v.detail.contains("Freeze")).count()
+        };
+        assert_eq!(clobbered(Type::Int32), 0);
+        assert_eq!(clobbered(record), 1);
     }
 
     fn make(dst: u32) -> Instruction {

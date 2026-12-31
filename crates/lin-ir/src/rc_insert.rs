@@ -1219,6 +1219,16 @@ pub(crate) fn scalar_only_slot(ty: &Type) -> bool {
     }
 }
 
+/// Whether dropping a reference to a value of this type can free only strings: never a list, record or other container a
+/// borrowed read points into. (`rc_exact` shares this predicate, as it does [`scalar_only_slot`].)
+pub(crate) fn frees_no_container(ty: &Type) -> bool {
+    match ty {
+        Type::Union(ms) => ms.iter().all(frees_no_container),
+        Type::Str | Type::StrLit(_) => true,
+        t => scalar_only_slot(t),
+    }
+}
+
 /// Whether `instr` writes a record field declared as a number or a Boolean. Such a field is held by value, so the write
 /// releases no reference and changes no box a borrowed read points at, through whichever name of the record it is made.
 /// (A union field is excluded even when its members are scalars: a read of it can borrow its box.)

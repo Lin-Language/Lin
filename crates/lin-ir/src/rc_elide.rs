@@ -242,6 +242,11 @@ fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, live: &OnceCell<Livene
                 if region_clobbers_borrowed_read(func, retain_block_id, release_block_id, *retain_val) {
                     continue;
                 }
+                // The value may be one read out of a list or record, which the pair keeps once that lets go of it.
+                let between = flow.get_or_init(|| Flow::of(func)).between(retain_block_id, release_block_id);
+                if func.blocks.iter().filter(|b| between.blocks.contains(&b.id)).any(|b| b.instructions.iter().any(|i| may_drop_a_holder(func, i))) {
+                    continue;
+                }
                 let (from, to) = ((block_idx, retain_idx), (release_block_idx, release_instr_idx));
                 if flow.get_or_init(|| Flow::of(func)).taken_between(func, from, to, *retain_val, conv_map, named_conv_map) {
                     continue;
@@ -834,6 +839,38 @@ fn region_clobbers_borrowed_read(func: &LinFunction, from: BlockId, to: BlockId,
     false
 }
 
+/// Whether `instr` may drop the reference a list or record is held by, which no use of a name of a value read out of
+/// it shows. [`instr_is_interference`] says so of every release and store, but it is only asked of the blocks on the
+/// post-dominator chain; this is asked of the arms and loop bodies that chain steps over. A store counts whichever
+/// container it writes: it may drop the one the value was read from along with its holder. (A call which may do so is
+/// one of [`VIEW_CALLS`].)
+fn may_drop_a_holder(func: &LinFunction, instr: &Instruction) -> bool {
+    let frees_none = |ty: &Type| crate::rc_insert::frees_no_container(ty);
+    match instr {
+        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } | Instruction::FreeCell { ty, .. } | Instruction::CopyInto { ty, .. } => !frees_none(ty),
+        Instruction::IndexSet { obj_ty, .. } => match obj_ty {
+            Type::Array(element) => !frees_none(element),
+            Type::Map { value, .. } => !frees_none(value),
+            _ => true,
+        },
+        Instruction::FieldSet { .. } => !crate::rc_insert::writes_scalar_field(instr),
+        // (a push replaces nothing)
+        Instruction::CallIntrinsic { intrinsic: Intrinsic::Push | Intrinsic::ArrayPush | Intrinsic::FlatArrayPush(_), .. } => false,
+        Instruction::CallIntrinsic { intrinsic, args, .. } => intrinsic_conventions(intrinsic).is_none_or(|c| {
+            args.iter().enumerate().any(|(k, a)| c.params.get(k).copied().or(c.vararg) == Some(Convention::Inout) && !func.temp_types.get(a).is_some_and(frees_none_within))
+        }),
+        Instruction::Release { val, .. } | Instruction::ReleaseIfDistinct { val, .. } | Instruction::ReleaseRawIfDistinct { val, .. } => {
+            strict_views() && STRICT_TAKEN.with(|t| t.borrow().contains(val)) && !func.temp_types.get(val).is_some_and(frees_none)
+        }
+        _ => false,
+    }
+}
+
+/// Whether a container of this type holds nothing but strings and scalars, so that writing it frees no container.
+fn frees_none_within(ty: &Type) -> bool {
+    matches!(ty, Type::Array(element) if crate::rc_insert::frees_no_container(element))
+}
+
 /// Extract successor BlockIds from a terminator.
 /// True when `release_block` is reachable from the function entry along a path that does NOT pass
 /// through `retain_block` (and the two blocks differ). Eliding a cross-block Retain/Release pair is
@@ -1127,6 +1164,12 @@ pub(crate) struct Writes {
     /// the mutators that do nothing to the heap but store into the containers of some of their parameters, and
     /// which parameters those are
     stores_into: HashMap<FuncId, BTreeSet<usize>>,
+    /// the functions which may replace what a list or record holds ([`crate::rc_exact::may_replace`]), or call code
+    /// this module does not show, closed over callers
+    holder_droppers: HashSet<FuncId>,
+    /// the mutators whose only effect on the heap is to freeze values which can hold no list of records
+    /// ([`crate::rc_exact::may_hold_record_list`]): freezing such a list repacks it and frees its records
+    only_freeze: HashSet<FuncId>,
     /// the functions of the module the analysis ran over
     known: HashSet<FuncId>,
     /// symbols of OTHER modules (imports) the whole-program analysis found unable to mutate the heap; empty unless the
@@ -1187,8 +1230,14 @@ impl Writes {
         // another module can call a function of this one, but only a function value reaches a cell of an earlier call
         let function_values = module.function_values();
         let mut heap_seed: HashSet<FuncId> = HashSet::new();
+        let mut drop_seed: HashSet<FuncId> = HashSet::new();
+        let mut unfrozen_seed: HashSet<FuncId> = HashSet::new();
         for f in &module.functions {
             for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
+                let unknown = matches!(i, Instruction::Call { callee, .. } if resolve(callee).is_none() && !matches!(callee, CallTarget::Named(n) if imported_pure.contains(n.as_str())) && !crate::rc_insert::leaf_runtime_call(&f.temp_types, i));
+                if unknown || crate::rc_exact::may_replace(f, i) {
+                    drop_seed.insert(f.id);
+                }
                 match i {
                     Instruction::FieldSet { .. } | Instruction::IndexSet { .. } | Instruction::GlobalValSet { .. } | Instruction::CellSet { .. } => {
                         heap_seed.insert(f.id);
@@ -1201,6 +1250,16 @@ impl Writes {
                         heap_seed.insert(f.id);
                     }
                     _ => {}
+                }
+                let harmless_freeze = matches!(i, Instruction::CallIntrinsic { intrinsic: Intrinsic::Freeze, args, .. }
+                    if !args.iter().any(|a| f.temp_types.get(a).is_none_or(crate::rc_exact::may_hold_record_list)));
+                if !harmless_freeze {
+                    let writes = matches!(i, Instruction::FieldSet { .. } | Instruction::IndexSet { .. } | Instruction::GlobalValSet { .. } | Instruction::CellSet { .. });
+                    let clobbers = matches!(i, Instruction::CallIntrinsic { .. }) && crate::rc_insert::clobbers(&f.temp_types, i);
+                    let unknown = matches!(i, Instruction::Call { callee, .. } if resolve(callee).is_none() && !matches!(callee, CallTarget::Named(n) if imported_pure.contains(n.as_str())) && !crate::rc_insert::leaf_runtime_call(&f.temp_types, i));
+                    if writes || clobbers || unknown {
+                        unfrozen_seed.insert(f.id);
+                    }
                 }
                 match i {
                     Instruction::GlobalValSet { slot, .. } => {
@@ -1244,7 +1303,10 @@ impl Writes {
             }
             set
         };
+        let holder_droppers = close(drop_seed);
+        let unfrozen = close(unfrozen_seed);
         let heap_mutators = close(heap_seed);
+        let only_freeze = heap_mutators.difference(&unfrozen).copied().collect();
         let stores_into = Self::param_stores(module, &resolve, &heap_mutators, &imported_pure);
         let mut may_write = HashMap::new();
         let mut outside_writer = HashMap::new();
@@ -1257,7 +1319,7 @@ impl Writes {
             may_write.insert(key, set);
             outside_writer.insert(key, flag);
         }
-        Writes { by_name, may_write, outside_writer, heap_mutators, stores_into, known: module.functions.iter().map(|f| f.id).collect(), imported_pure, immutable: module.immutable.clone() }
+        Writes { by_name, may_write, outside_writer, heap_mutators, stores_into, holder_droppers, only_freeze, known: module.functions.iter().map(|f| f.id).collect(), imported_pure, immutable: module.immutable.clone() }
     }
 
     /// The functions among `mutators` whose every effect on the heap is a store into a parameter's container
@@ -1345,6 +1407,32 @@ impl Writes {
                 target.is_some_and(|g| self.known.contains(&g) && !self.heap_mutators.contains(&g))
             }
             _ => false,
+        }
+    }
+
+    /// Is this a call of a function which changes the heap only by freezing values with no list of records?
+    pub(crate) fn call_only_freezes(&self, instr: &Instruction) -> bool {
+        let Instruction::Call { callee, .. } = instr else { return false };
+        let target = match callee {
+            CallTarget::Direct(id) => Some(*id),
+            CallTarget::Named(n) => self.by_name.get(n).copied(),
+            CallTarget::Indirect(_) => None,
+        };
+        target.is_some_and(|g| self.only_freeze.contains(&g))
+    }
+
+    /// May `instr` drop the reference a list or record is held by, whichever container that is?
+    pub(crate) fn may_replace(&self, func: &LinFunction, instr: &Instruction) -> bool {
+        match instr {
+            Instruction::Call { callee, .. } => {
+                let target = match callee {
+                    CallTarget::Direct(id) => Some(*id),
+                    CallTarget::Named(n) => self.by_name.get(n).copied(),
+                    CallTarget::Indirect(_) => None,
+                };
+                !self.call_leaves_heap(&func.temp_types, instr) && !target.is_some_and(|g| self.known.contains(&g) && !self.holder_droppers.contains(&g))
+            }
+            _ => crate::rc_exact::may_replace(func, instr),
         }
     }
 
