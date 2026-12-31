@@ -3,6 +3,57 @@
 All notable changes to Lin are documented here.
 ## [2.3.0](https://github.com/Lin-Language/Lin/compare/v2.2.1...v2.3.0) - 2026-12-31
 
+2.3.0 fixes a bug that could give a program wrong values, makes `frozen` values truly read-only, and speeds up loops over short lists, `flatMap` and programs that follow numbers from one list into another. Please upgrade.
+
+**Wrong values**
+
+**A value read from a list inside a list, map or record could be freed while still in use.** It could happen when the outer list was last used inside the branches of an `if`, and the value read from it was used afterwards:
+
+```
+val make = (n: Int32): String[][] =>
+  range(0, 3).map(i => range(0, 2).map(k => "row ${n} ${i} ${k}"))
+
+val report = (n: Int32): String =>
+  var seen = ""
+  var turns = 0
+  val all = make(n)
+  val row = all[1]
+  if n > 2 then
+    seen = "a ${all}"
+    turns = turns + 1
+  else
+    seen = "b ${all}"
+    turns = turns + 2
+  return "${row} ${turns}"
+
+print(report(3))    // ["row 3 1 0", "row 3 1 1"] 1, was [null, null] 1
+```
+
+Usually nothing reported an error: the program carried on with the wrong value.
+
+**Changes to know about**
+
+- Writing to a frozen value now fails. It used to succeed, and threads could then see different values. Where the compiler can tell that the value is frozen, it is a compile error:
+
+  ```
+  val config = frozen({ "retries": 3 })
+  config["retries"] = 5    // cannot write to `config`: it is frozen, and this write would fail
+  ```
+
+  Elsewhere the program stops at the write with `cannot write to a frozen value`. Write to a copy instead: `{ ...config, "retries": 5 }`, or `deepClone(config)` from `std/object` when the value holds lists or records you want to change too. A list made from a frozen list can be written, but the records in it are still the frozen ones.
+- Threads share frozen records instead of copying them.
+
+**Faster**
+
+- Loops over short lists, such as the few neighbours of each node in a graph: 2.0 to 2.4 ns a loop instead of 6.4 to 15.
+- `flatMap` whose callback makes a small list, and `map(...).flatten()`: 0.3 to 1.0 ns an element instead of 2.6 to 4.5.
+- Loops that use a number from one list to look something up in another, as graph searches do. On lists too large for the processor's caches, the next items are fetched early.
+- Counted loops check the range of a list index once, before the loop, instead of on every turn.
+- Joining lists with `concat`, spread or a loop of `push` copies the items in one go.
+- Passing frozen records to a thread.
+
+Two sudoku solvers in our benchmarks are 3 to 4% slower than in 2.2.1. The other benchmarks are level or faster.
+
 ### Bug Fixes
 
 - Repack frozen record lists as before, and mark the records read out of them
