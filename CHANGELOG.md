@@ -1,6 +1,22 @@
 # Changelog
 
 All notable changes to Lin are documented here.
+## [2.3.1](https://github.com/Lin-Language/Lin/compare/v2.3.0...v2.3.1) - 2026-12-31
+
+### Bug Fixes
+
+- Report the specialisation errors of an imported module
+- Box a literal stored by an unspecialised generic body
+- Judge a thread's constant only by the calls it can reach
+- Give a list literal in a branch its declared type beside a call
+- Refuse misleading indentation and keep comments on method-chain steps
+
+### Performance
+
+- Keep list headers across code which boxes, tests and reads a nullable number
+- Do not hoist list headers past a function's calls of itself
+- Give a read of a record's field its own alias class
+- Place hints for reads at loaded addresses the same wherever a loop is written
 ## [2.3.0](https://github.com/Lin-Language/Lin/compare/v2.2.1...v2.3.0) - 2026-12-31
 
 2.3.0 fixes a bug that could give a program wrong values, makes `frozen` values truly read-only, and speeds up loops over short lists, `flatMap` and programs that follow numbers from one list into another. Please upgrade.
