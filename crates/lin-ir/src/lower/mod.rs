@@ -48,6 +48,7 @@ mod block_search;
 mod joined_ranges;
 mod windows;
 mod written;
+mod named_callback;
 mod arg_by;
 mod bulk_append;
 mod slice_view;
@@ -169,6 +170,7 @@ pub fn lower_entry_module_with_imports(
 
     let mut ctx = LowerCtx::new();
     ctx.splice_helpers = inline_named_reducers;
+    named_callback::note(module, &mut ctx);
     ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(replaced);
     // A mocked export is not the body the module declares.
@@ -873,6 +875,7 @@ pub fn lower_import_module_with_imports(
 
     let mut ctx = LowerCtx::new();
     ctx.splice_helpers = inline_named_reducers;
+    named_callback::note(module, &mut ctx);
     ctx.thread_visible = module.thread_visible.iter().copied().collect();
     ctx.replaced_syms = replaced_symbols(all_replaced);
     if all_replaced.is_empty() {
@@ -1319,6 +1322,10 @@ pub(crate) struct LowerCtx {
     /// The `reverse(list)` calls, by span, that a walk reads backwards out of `list` without making
     /// the copy.
     reversed_walks: std::collections::HashSet<lin_common::Span>,
+    /// The functions a `flatMap` callback may be read through ([`named_callback`]), and the slots
+    /// given to their copies.
+    expandable: std::collections::HashMap<usize, named_callback::Expandable>,
+    copy_slots: std::cell::Cell<usize>,
     /// Parameters and body of each specialisation [`inline_spec`] may copy into its callers.
     inlined_spec_bodies: std::collections::HashMap<usize, (Vec<TypedParam>, TypedExpr)>,
     /// Whether helpers may be spliced into their callers: not in a build that keeps each function's own body.
@@ -1428,6 +1435,12 @@ impl LowerCtx {
 }
 
 impl LowerCtx {
+    /// A slot for a binding of a copied function.
+    pub(crate) fn fresh_copy_slot(&self) -> usize {
+        self.copy_slots.set(self.copy_slots.get() + 1);
+        (1 << 49) + self.copy_slots.get()
+    }
+
     pub(crate) fn fresh_slot(&mut self) -> usize {
         self.synthetic_slots += 1;
         (1 << 48) + self.synthetic_slots
@@ -1496,6 +1509,8 @@ impl LowerCtx {
             push_spec_slots: Default::default(),
             plain_concat: false,
             reversed_walks: Default::default(),
+            expandable: Default::default(),
+            copy_slots: Default::default(),
             inlined_spec_bodies: Default::default(),
             splice_helpers: true,
             map_walks: Default::default(),
