@@ -87,6 +87,104 @@ print(toString(total(table, at)))
     assert_eq!(out, vec!["24016"]);
 }
 
+/// A walk of segments, each boarding the trips its events name: `body` is the turn of the loop over
+/// segments, `helpers` the functions it may call.
+fn segments(helpers: &str, body: &str) -> String {
+    format!(
+        r#"
+import {{ print }} from "std/io"
+import {{ toString }} from "std/string"
+import {{ range, for, map, while }} from "std/iter"
+import {{ length }} from "std/array"
+
+{helpers}
+val walk = (from: Int32[], starts: Int32[], boarded: Int32[], reached: Int32[]): Int64 =>
+  var sum = 0i64
+  range(0, length(from)).for(s =>
+    {body}
+  )
+  return sum
+
+val from = range(0, 4000).map(i => i * 37 % 20000)
+val starts = range(0, 20001).map(i => i * 3)
+val boarded = range(0, 60000).map(i => i * 7 % 100000)
+val reached = range(0, 100000).map(i => i % 13)
+print(toString(walk(from, starts, boarded, reached)))
+"#
+    )
+}
+
+#[test]
+fn test_a_loop_and_its_reads_moved_into_a_helper_are_hinted_the_same() {
+    let written = segments(
+        "",
+        r#"val head = from[s]
+    range(starts[head], starts[head + 1]).for(t => sum = sum + reached[boarded[t]])"#,
+    );
+    let moved = segments(
+        r#"val follow = (sum: Int64, starts: Int32[], boarded: Int32[], reached: Int32[], head: Int32): Int64 =>
+  var total = sum
+  range(starts[head], starts[head + 1]).for(t => total = total + reached[boarded[t]])
+  return total
+"#,
+        "sum = follow(sum, starts, boarded, reached, from[s])",
+    );
+    let (hints, out) = indirect_hints(&written);
+    assert!(hints >= 2, "no hints for the loop written out");
+    assert_eq!(indirect_hints(&moved), (hints, out));
+}
+
+#[test]
+fn test_a_loop_few_turns_run_is_not_hinted_wherever_it_is_written() {
+    // Two tests stand between a turn and the inner loop.
+    let written = segments(
+        "",
+        r#"val trip = boarded[from[s]]
+    if reached[trip] > 6 then
+      if trip % 2 == 0 then
+        range(starts[trip % 100], starts[trip % 100 + 1]).for(t => sum = sum + boarded[t])"#,
+    );
+    let moved = segments(
+        r#"val board = (sum: Int64, starts: Int32[], boarded: Int32[], trip: Int32): Int64 =>
+  var total = sum
+  if trip % 2 == 0 then
+    range(starts[trip % 100], starts[trip % 100 + 1]).for(t => total = total + boarded[t])
+  return total
+"#,
+        r#"val trip = boarded[from[s]]
+    if reached[trip] > 6 then
+      sum = board(sum, starts, boarded, trip)"#,
+    );
+    let (hints, out) = indirect_hints(&written);
+    assert_eq!(hints, 0, "hints in a loop most of whose turns are short");
+    assert_eq!(indirect_hints(&moved), (hints, out));
+}
+
+#[test]
+fn test_a_called_loop_which_stops_at_what_it_finds_does_not_make_a_turn_long() {
+    // Covering later entries stops at the first one covered, which most calls do at once.
+    let source = segments(
+        r#"val cover = (reached: Int32[], trip: Int32, value: Int32): Null =>
+  range(trip, trip + 4).while(later =>
+    if reached[later] <= value then
+      return false
+
+    reached[later] = value
+    return true
+  )
+
+val enqueue = (reached: Int32[], boarded: Int32[], t: Int32): Null =>
+  val trip = boarded[t]
+  if trip < 90000 then
+    cover(reached, trip, t % 13)
+"#,
+        "enqueue(reached, boarded, from[s])\n    sum = sum + reached[boarded[from[s]]]",
+    );
+    let (hints, out) = indirect_hints(&source);
+    assert_eq!(hints, 0, "hints in loops whose turns are short");
+    assert_eq!(out.len(), 1);
+}
+
 #[test]
 fn test_a_hint_changes_nothing_when_the_list_walked_grows() {
     let (hints, out) = indirect_hints(
