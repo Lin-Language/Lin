@@ -542,6 +542,13 @@ arithmetic, flat scalar array reads and writes, and calls to leaves. A function 
 most three sites, is inlined with them. nbody's pair loops written with `range.for` and `range.reduce`: 1358 -> 802 ms
 (the tail-recursive form: 784 ms).
 
+**Hot call sites.** A call which by the static block frequencies runs at least 60 times as often as its function is
+entered, which in practice is one inside nested loops, is inlined up to a cost of 525 where other calls stop at 225
+(`-locally-hot-callsite-threshold`, which LLVM sets itself only above O2). `.text` over benchmarks/compare and the
+examples grows by 0.01% at most and build CPU time by about 1-2%. Instructions: particles -17% (975 to 756 ms
+a run), lists -0.8%, dijkstra -0.6%, no other compare benchmark's code changes. The trip-based range query of
+`compare/trex` does not gain: 5% fewer instructions, the same time on `de` and 3-4% more on `gb`.
+
 **Scan loops.** A flat scalar array read is emitted with its data-pointer load *before* the bounds check
 (`flat_array_get`/`flat_array_set`), so the load sits in a block every iteration runs and LICM hoists it whenever
 nothing in the loop can write a header field (a push, any call) and the array is the same loaded value. The header is
