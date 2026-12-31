@@ -4742,6 +4742,10 @@ fn instantiation_error(state: &MonoState<'_>, key: &SpecKey, local: bool, v: cra
     if local && v.span != site {
         d = d.with_note(v.span, format!("here: {message}"));
     }
+    let origin = state.specs.get(key).and_then(|info| state.generics.get(&info.generic_slot)).and_then(|g| g.origin.clone());
+    if let Some(file) = origin {
+        d.related.push(lin_common::RelatedNote { file, source: String::new(), span: v.span, message: format!("here: {message}") });
+    }
     d
 }
 

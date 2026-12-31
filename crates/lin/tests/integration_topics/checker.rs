@@ -8072,3 +8072,98 @@ fn test_bare_lambda_as_a_field_is_reported_once() {
     assert!(output.contains("`(x) => ...`"), "{output}");
     assert_eq!(output.matches("Error").count(), 1, "{output}");
 }
+
+fn build_of(files: &[(&str, &str)]) -> (bool, String) {
+    let proj = TempProject::new("generic_import", files);
+    let out = lin_cmd().args(["build", &proj.path("main.lin"), "-o", &proj.path("bin")]).output().unwrap();
+    let mut text = String::from_utf8_lossy(&out.stderr).into_owned();
+    // ariadne colours each character of the source it quotes
+    while let Some(start) = text.find('\x1b') {
+        let end = start + text[start..].find('m').unwrap();
+        text.replace_range(start..=end, "");
+    }
+    (out.status.success(), text)
+}
+
+const NUMBER_GROW: &str = r#"import { push } from "std/array"
+
+val grow = (values: Number[]): Null =>
+  val item: Int32 = 7
+  values.push(item)
+
+export val growBytes = (values: UInt8[]): Null => grow(values)
+"#;
+
+#[test]
+fn test_a_body_an_imported_module_instantiates_is_checked_at_that_type() {
+    let main = r#"import { arrayAllocateFilled } from "std/array"
+import { growBytes } from "./grow"
+
+val bytes: UInt8[] = arrayAllocateFilled(1, 0u8)
+growBytes(bytes)
+"#;
+    let (ok, output) = build_of(&[("main.lin", main), ("grow.lin", NUMBER_GROW)]);
+    assert!(!ok, "a push onto a widened copy was built");
+    for text in ["instantiates `grow` with type arguments [UInt8]", "expected Int32[]", "grow.lin:7:", "values.push(item)"] {
+        assert!(output.contains(text), "missing {text:?} in:\n{output}");
+    }
+}
+
+const NUMBER_PUT: &str = r#"import { toUInt16, toUInt8 } from "std/number"
+
+val fit = (like: UInt8, v: Int32): UInt8 => toUInt8(v)
+val fit = (like: UInt16, v: Int32): UInt16 => toUInt16(v)
+
+export val put = (t: Number[], v: Int32): Null =>
+  t[0] = fit(t[0], v)
+"#;
+
+#[test]
+fn test_an_overload_of_the_wrong_width_is_refused_through_imports_at_the_caller_and_the_body() {
+    let mid = r#"import { put } from "./m"
+
+export val putShort = (t: UInt16[]): Null => put(t, 60000)
+"#;
+    let main = r#"import { arrayAllocateFilled } from "std/array"
+import { putShort } from "./mid"
+
+val b: UInt16[] = arrayAllocateFilled(1, 0u16)
+putShort(b)
+"#;
+    let (ok, output) = build_of(&[("main.lin", main), ("mid.lin", mid), ("m.lin", NUMBER_PUT)]);
+    assert!(!ok, "60000 was stored through the UInt8 overload");
+    for text in ["argument 1 has type UInt16, expected UInt8", "mid.lin:3:", "m.lin:7:", "t[0] = fit(t[0], v)"] {
+        assert!(output.contains(text), "missing {text:?} in:\n{output}");
+    }
+
+    let direct = r#"import { arrayAllocateFilled } from "std/array"
+import { put } from "./m"
+
+val b: UInt16[] = arrayAllocateFilled(1, 0u16)
+put(b, 60000)
+"#;
+    let (ok, output) = build_of(&[("main.lin", direct), ("m.lin", NUMBER_PUT)]);
+    assert!(!ok);
+    for text in ["main.lin:5:", "m.lin:7:"] {
+        assert!(output.contains(text), "missing {text:?} in:\n{output}");
+    }
+}
+
+#[test]
+fn test_an_imported_body_which_checks_at_its_types_still_builds() {
+    let mid = r#"import { put } from "./m"
+
+export val putByte = (t: UInt8[]): Null => put(t, 200)
+"#;
+    let main = r#"import { arrayAllocateFilled } from "std/array"
+import { print } from "std/io"
+import { putByte } from "./mid"
+
+val a: UInt8[] = arrayAllocateFilled(1, 0u8)
+putByte(a)
+print("${a[0]}")
+"#;
+    let proj = TempProject::new("generic_import_ok", &[("main.lin", main), ("mid.lin", mid), ("m.lin", NUMBER_PUT)]);
+    let out = lin_cmd().args(["run", &proj.path("main.lin")]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "200\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
