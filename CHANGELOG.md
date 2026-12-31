@@ -1,6 +1,100 @@
 # Changelog
 
 All notable changes to Lin are documented here.
+## [2.3.0](https://github.com/Lin-Language/Lin/compare/v2.2.1...v2.3.0) - 2026-12-31
+
+### Bug Fixes
+
+- Repack frozen record lists as before, and mark the records read out of them
+- Give a list sliced from a frozen packed record list writable records
+- Name the map store helpers apart and regenerate the std/async page
+- Let an is test repack a frozen list as before, and update tests that wrote to frozen values
+- Copy a range of a packed frozen list whose records are written
+- Leave functions marked noinline out of guard inlining
+- The records in a list made from a frozen list are the frozen records
+- Find a loop's writes anew for each function, and test the loop shapes on frozen lists
+- Keep the checks across a call whose name is a foreign symbol's too
+- Judge a call by name by the symbol it resolves to when keeping list headers
+- Check a range only for a loop with a turn, and read nothing through a null
+- Keep a borrowed list's reference where its holder is released in a branch
+- Keep a borrowed value across a store above the container it was read from
+- Report a borrowed read when a container further out is stored into or released
+- Report no lost borrow for a push or a number's store further out
+- Report no lost borrow across a call which only freezes what it is handed
+- Keep the freeze exemption to values which can hold no list of records
+
+### Documentation
+
+- Describe what a write to a frozen value does
+- Describe frozen values in the concurrency reference
+- Record the loop range checks
+- Record why a loop which may leave early is not checked in front
+- Record the hot call site threshold and why it is 300
+- Record the hot call site threshold as a negative result
+
+### Features
+
+- Writing to a frozen value fails, and threads share frozen records
+- Check every write to a frozen value
+
+### Other
+
+- Merge #1468
+- Merge origin/master into perf/trex-batch
+- Merge commit 'b85510cb9' into perf/short-loops
+
+# Conflicts:
+#	crates/lin-ir/src/frozen_flow.rs
+#	crates/lin-ir/src/ir.rs
+#	crates/lin-ir/src/unroll_hint.rs
+- Merge commit '79fbd5ddcd974d5ebfc628bb5f59a19cb89cd3c4' into perf/transfers
+
+# Conflicts:
+#	benchmarks/ir-snapshots/compare__lists__lists.txt
+- Merge commit '27c08f848' into perf/cheaper-hints
+- Merge commit '2fc13125b10b6727ac88b00093692236d1c9e5c2' into batch/hints-lists
+- Merge commit '5b66519c9910b2d764f7318c5fb945ff686fcfeb' into batch/hints-lists
+- Merge commit 'd842ef408ccbb1582a8e0ba34936da23f857dda9' into batch/hints-lists
+- Merge commit 'b7601df90' into batch/flatmap
+- Merge commit 'da48d41c8cd3318bfcbbf82c33d50a09d7ccd2db' into batch/flatmap
+- Merge commit '2c2f2a099dcc871d8398f7a402701dfb95ad3369' into perf/hot-inline
+- Merge commit '02d4d21ef0794a759d391b1cc45799c4fa062919' into fix/verifier-holders
+- Revert "Merge branch 'perf/hot-inline' into batch/flatmap-clamp"
+
+This reverts commit 4e977dc5d8346d7b9b9b0572f28585eebcbd0f95, reversing
+changes made to e80620c3f8fbc2b49cb0d6f6fb2ce36792443f7d.
+- Merge commit '0854f7036d9def0eca72e52608a0c2cf26330363' into fix/verifier-holders
+
+### Performance
+
+- Hand a frozen record to a thread without copying it
+- Keep the string and integer map stores free of a frame
+- Leave out the frozen checks that cost an unfrozen write more than 2%
+- Inline a guard before its worker can be inlined into it
+- Keep a loop's writes vectorised where number lists may be frozen
+- Drop the frozen check from stores to values no frozen can reach
+- Run a counted loop without bounds checks when its whole range is in bounds
+- Call the runtime on rare push paths through stubs which keep the registers
+- Borrow a field of an unwritten record across calls which write
+- Pop a Boolean list in line
+- Leave fault calls and cold stubs out of the inliner's estimate
+- Keep a loop over one row of a table of offsets whole
+- Keep list headers across calls which write none
+- Call the growth of a sum-node list directly
+- Prefetch reads at loaded addresses in loops of loops
+- Keep lists static and calls header-keeping across a range check
+- Retain strings inline when copying tagged list slots
+- Copy the elements of an append loop in one go
+- Concat record lists by copying their pointers
+- Read the header of a hinted list once where the loop keeps headers
+- Copy the pointers of a generic concat of record lists
+- Splice a flatMap callback block that ends in a literal
+- Flatten a map of new lists as one flatMap
+- Write a flatMap callback's list straight to the result
+- Compare a lone Int32 index with its length without the clamp
+- Inline calls in nested loops up to a cost of 525
+- Lower the hot call site threshold to 300
+- Read a named flatMap callback as the function's body written at the call
 ## [2.2.1](https://github.com/Lin-Language/Lin/compare/v2.2.0...v2.2.1) - 2026-12-26
 
 ### Documentation
