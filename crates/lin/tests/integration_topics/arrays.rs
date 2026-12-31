@@ -18744,3 +18744,119 @@ print("${range(0, 3).flatMap(i => [...loose, i])}")
     );
     assert_eq!(output, [r#"[1, 2, 0, 1, 2, 1, 1, 2, 2]"#, r#"[1, 2, 2, 3, 3, 4]"#, r#"[1, 2, 2]"#, r#"[1, 2, 0, 1, 2, 1, 1, 2, 2]"#]);
 }
+
+/// A list read out of another keeps its own reference where the holder is released inside the arms of
+/// an `if` or `match`, which the elision of a Retain/Release pair steps over.
+#[test]
+fn a_list_read_out_of_a_list_outlives_a_holder_released_in_a_branch() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+
+type Box = { "rows": String[] }
+
+val make = (n: Int32): String[][] => range(0, 3).map(i => range(0, 2).map(k => "s${n}${i}${k}"))
+
+val element = (n: Int32): String =>
+  var seen = ""
+  var turns = 0
+  val all = make(n)
+  val row = all[1]
+  if n > 2 then
+    seen = "a ${all}"
+    turns = turns + 1
+  else
+    seen = "b ${all}"
+    turns = turns + 2
+  return "${row} ${turns}"
+
+val field = (n: Int32): String =>
+  var seen = ""
+  var turns = 0
+  val box: Box = { "rows": make(n)[1] }
+  val rows = box["rows"]
+  if n > 2 then
+    seen = "a ${box}"
+    turns = turns + 1
+  else
+    seen = "b ${box}"
+    turns = turns + 2
+  return "${rows} ${turns}"
+
+val matched = (n: Int32): String =>
+  var seen = ""
+  var turns = 0
+  val all = make(n)
+  val row = all[2]
+  match n
+    is 3 =>
+      seen = "a ${all}"
+      turns = turns + 1
+    else =>
+      seen = "b ${all}"
+      turns = turns + 2
+  return "${row} ${turns}"
+
+var shared = ""
+
+val slot = (n: Int32): String =>
+  var turns = 0
+  val all = make(n)
+  val row = all[0]
+  if n > 2 then
+    shared = "a ${all}"
+    turns = turns + 1
+  else
+    shared = "b ${all}"
+    turns = turns + 2
+  return "${row} ${turns}"
+
+print(element(3))
+print(element(1))
+print(field(3))
+print(field(1))
+print(matched(3))
+print(matched(1))
+print(slot(3))
+print(slot(1))
+"#,
+    );
+    assert_eq!(
+        output,
+        [
+            r#"["s310", "s311"] 1"#,
+            r#"["s110", "s111"] 2"#,
+            r#"["s310", "s311"] 1"#,
+            r#"["s110", "s111"] 2"#,
+            r#"["s320", "s321"] 1"#,
+            r#"["s120", "s121"] 2"#,
+            r#"["s300", "s301"] 1"#,
+            r#"["s100", "s101"] 2"#,
+        ]
+    );
+}
+
+/// Storing a string frees no list, so a list read out of another may be borrowed across it.
+#[test]
+fn a_string_stored_in_a_loop_over_a_borrowed_list_is_accepted_by_the_verifier() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { async, await } from "std/async"
+import { range, map, filter, flatMap } from "std/iter"
+
+val chains = (n: Int32): String =>
+  var v = 0
+  var s = "q"
+  val lists = range(0, n).map(i => range(0, i + 1).map(k => k))
+  val kept = range(0, n).flatMap(i => lists[i].filter(x =>
+    v = v + 1
+    s = "${s}${v % 10}"
+    return v % 2 == 0))
+  return "${kept} ${v} ${s}"
+
+print(chains(5))
+print("${await(async(() => 1))}")
+"#,
+    );
+    assert_eq!(output, ["[0, 0, 2, 1, 3, 1, 3] 15 q123456789012345", "1"]);
+}

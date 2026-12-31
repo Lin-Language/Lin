@@ -242,6 +242,11 @@ fn elide_rc_fn(func: &mut LinFunction, postdom: &PostDom, live: &OnceCell<Livene
                 if region_clobbers_borrowed_read(func, retain_block_id, release_block_id, *retain_val) {
                     continue;
                 }
+                // The value may be one read out of a list or record, which the pair keeps once that lets go of it.
+                let between = flow.get_or_init(|| Flow::of(func)).between(retain_block_id, release_block_id);
+                if func.blocks.iter().filter(|b| between.blocks.contains(&b.id)).any(|b| b.instructions.iter().any(|i| may_drop_a_holder(func, i))) {
+                    continue;
+                }
                 let (from, to) = ((block_idx, retain_idx), (release_block_idx, release_instr_idx));
                 if flow.get_or_init(|| Flow::of(func)).taken_between(func, from, to, *retain_val, conv_map, named_conv_map) {
                     continue;
@@ -832,6 +837,20 @@ fn region_clobbers_borrowed_read(func: &LinFunction, from: BlockId, to: BlockId,
         }
     }
     false
+}
+
+/// Whether `instr` may drop the reference a list or record is held by, which no use of a name of a value read out of
+/// it shows. [`instr_is_interference`] says so of every release and store, but it is only asked of the blocks on the
+/// post-dominator chain; this is asked of the arms and loop bodies that chain steps over.
+fn may_drop_a_holder(func: &LinFunction, instr: &Instruction) -> bool {
+    let frees_none = |ty: &Type| crate::rc_insert::frees_no_container(ty);
+    match instr {
+        Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } | Instruction::FreeCell { ty, .. } => !frees_none(ty),
+        Instruction::Release { val, .. } | Instruction::ReleaseIfDistinct { val, .. } | Instruction::ReleaseRawIfDistinct { val, .. } => {
+            strict_views() && STRICT_TAKEN.with(|t| t.borrow().contains(val)) && !func.temp_types.get(val).is_some_and(frees_none)
+        }
+        _ => false,
+    }
 }
 
 /// Extract successor BlockIds from a terminator.
