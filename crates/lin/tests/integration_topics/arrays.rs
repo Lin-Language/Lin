@@ -18745,6 +18745,34 @@ print("${range(0, 3).flatMap(i => [...loose, i])}")
     assert_eq!(output, [r#"[1, 2, 0, 1, 2, 1, 1, 2, 2]"#, r#"[1, 2, 2, 3, 3, 4]"#, r#"[1, 2, 2]"#, r#"[1, 2, 0, 1, 2, 1, 1, 2, 2]"#]);
 }
 
+/// The steps of a chain inside a `flatMap` callback still run one at a time where they have effects:
+/// all of the `map`, then all of the `filter`.
+#[test]
+fn a_filter_after_a_map_inside_a_flat_map_runs_after_the_whole_map() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { map, filter, flatMap } from "std/iter"
+
+val xs = [1, 2]
+val a = xs.flatMap(i => [i, i + 1].map(x =>
+  print("map ${x}")
+  return x * 2).filter(y =>
+  print("keep ${y}")
+  return y > 2))
+print("${a}")
+
+var n = 0
+val b = xs.flatMap(i => [i, i, i].map(x =>
+  n = n + 1
+  return x + n).filter(y =>
+  n = n + 10
+  return y < n))
+print("${b} ${n}")
+"#,
+    );
+    assert_eq!(output, ["map 1", "map 2", "keep 2", "keep 4", "map 2", "map 3", "keep 4", "keep 6", "[4, 4, 6]", "[2, 3, 4, 36, 37, 38] 66"]);
+}
+
 /// A list read out of another keeps its own reference where the holder is released inside the arms of
 /// an `if` or `match`, which the elision of a Retain/Release pair steps over.
 #[test]
