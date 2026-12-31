@@ -230,6 +230,8 @@ fn enqueue<P: Position>(
     if position >= end {
         return;
     }
+    // Read ahead of the marking, so that its cache miss overlaps that work.
+    let first = network.t.trip_first[trip];
     let value = P::new(position);
     let last = network.line_end[trip] as usize;
     for row in reached.value[trip * rounds..last * rounds].chunks_exact_mut(rounds) {
@@ -243,7 +245,6 @@ fn enqueue<P: Position>(
             *later = value;
         }
     }
-    let first = network.t.trip_first[trip];
     let on = first + position;
     push(Segment {
         from: on,

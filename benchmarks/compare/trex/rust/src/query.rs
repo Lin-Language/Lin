@@ -214,13 +214,14 @@ fn enqueue(
     if position >= end {
         return;
     }
+    // Read ahead of the marking, so that its cache miss overlaps that work.
+    let first = network.t.trip_first[trip];
     for later in &mut reached[trip..network.line_end[trip] as usize] {
         if *later <= value {
             break;
         }
         *later = value;
     }
-    let first = network.t.trip_first[trip];
     let on = first + position;
     push(Segment {
         from: on,
