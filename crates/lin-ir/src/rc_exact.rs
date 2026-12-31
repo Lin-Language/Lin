@@ -1871,7 +1871,7 @@ fn container_may_change(cx: &Cx, c: Temp, instr: &Instruction) -> bool {
         }
         Instruction::CellSet { ty, .. } | Instruction::GlobalValSet { ty, .. } => !local && !crate::rc_insert::frees_no_container(ty),
         Instruction::Call { args, .. } => {
-            if cx.writes.call_leaves_heap(&func.temp_types, instr) {
+            if cx.writes.call_leaves_heap(&func.temp_types, instr) || cx.writes.call_only_freezes(instr) {
                 return false;
             }
             !local || passed(args)

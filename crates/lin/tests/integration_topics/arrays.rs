@@ -18995,3 +18995,23 @@ print(element(1))
         [r#"["s310", "s311"] 1"#, r#"["s110", "s111"] 2"#, r#"["s310", "s311"]"#, r#"["s310", "s311"] 1"#, r#"["s110", "s111"] 2"#]
     );
 }
+
+#[test]
+fn test_freezing_an_element_of_a_list_parameter_is_no_lost_borrow() {
+    let out = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, map } from "std/iter"
+import { length } from "std/array"
+import { frozen } from "std/async"
+
+val sizes = (sets: Int32[][]): Int32[] =>
+  return range(0, length(sets) * 2).map(job =>
+    val members = frozen(sets[job / 2])
+    return length(members)
+  )
+
+print(sizes([[1, 2], [3]]))
+"#,
+    );
+    assert_eq!(out, ["[2, 2, 1, 1]"]);
+}

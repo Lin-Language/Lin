@@ -1167,6 +1167,8 @@ pub(crate) struct Writes {
     /// the functions which may replace what a list or record holds ([`crate::rc_exact::may_replace`]), or call code
     /// this module does not show, closed over callers
     holder_droppers: HashSet<FuncId>,
+    /// the mutators whose only effect on the heap is to freeze what they are handed, which releases nothing
+    only_freeze: HashSet<FuncId>,
     /// the functions of the module the analysis ran over
     known: HashSet<FuncId>,
     /// symbols of OTHER modules (imports) the whole-program analysis found unable to mutate the heap; empty unless the
@@ -1228,6 +1230,7 @@ impl Writes {
         let function_values = module.function_values();
         let mut heap_seed: HashSet<FuncId> = HashSet::new();
         let mut drop_seed: HashSet<FuncId> = HashSet::new();
+        let mut unfrozen_seed: HashSet<FuncId> = HashSet::new();
         for f in &module.functions {
             for i in f.blocks.iter().flat_map(|b| b.instructions.iter()) {
                 let unknown = matches!(i, Instruction::Call { callee, .. } if resolve(callee).is_none() && !matches!(callee, CallTarget::Named(n) if imported_pure.contains(n.as_str())) && !crate::rc_insert::leaf_runtime_call(&f.temp_types, i));
@@ -1246,6 +1249,14 @@ impl Writes {
                         heap_seed.insert(f.id);
                     }
                     _ => {}
+                }
+                if !matches!(i, Instruction::CallIntrinsic { intrinsic: Intrinsic::Freeze, .. }) {
+                    let writes = matches!(i, Instruction::FieldSet { .. } | Instruction::IndexSet { .. } | Instruction::GlobalValSet { .. } | Instruction::CellSet { .. });
+                    let clobbers = matches!(i, Instruction::CallIntrinsic { .. }) && crate::rc_insert::clobbers(&f.temp_types, i);
+                    let unknown = matches!(i, Instruction::Call { callee, .. } if resolve(callee).is_none() && !matches!(callee, CallTarget::Named(n) if imported_pure.contains(n.as_str())) && !crate::rc_insert::leaf_runtime_call(&f.temp_types, i));
+                    if writes || clobbers || unknown {
+                        unfrozen_seed.insert(f.id);
+                    }
                 }
                 match i {
                     Instruction::GlobalValSet { slot, .. } => {
@@ -1290,7 +1301,9 @@ impl Writes {
             set
         };
         let holder_droppers = close(drop_seed);
+        let unfrozen = close(unfrozen_seed);
         let heap_mutators = close(heap_seed);
+        let only_freeze = heap_mutators.difference(&unfrozen).copied().collect();
         let stores_into = Self::param_stores(module, &resolve, &heap_mutators, &imported_pure);
         let mut may_write = HashMap::new();
         let mut outside_writer = HashMap::new();
@@ -1303,7 +1316,7 @@ impl Writes {
             may_write.insert(key, set);
             outside_writer.insert(key, flag);
         }
-        Writes { by_name, may_write, outside_writer, heap_mutators, stores_into, holder_droppers, known: module.functions.iter().map(|f| f.id).collect(), imported_pure, immutable: module.immutable.clone() }
+        Writes { by_name, may_write, outside_writer, heap_mutators, stores_into, holder_droppers, only_freeze, known: module.functions.iter().map(|f| f.id).collect(), imported_pure, immutable: module.immutable.clone() }
     }
 
     /// The functions among `mutators` whose every effect on the heap is a store into a parameter's container
@@ -1392,6 +1405,17 @@ impl Writes {
             }
             _ => false,
         }
+    }
+
+    /// Is this a call of a function which changes the heap only by freezing?
+    pub(crate) fn call_only_freezes(&self, instr: &Instruction) -> bool {
+        let Instruction::Call { callee, .. } = instr else { return false };
+        let target = match callee {
+            CallTarget::Direct(id) => Some(*id),
+            CallTarget::Named(n) => self.by_name.get(n).copied(),
+            CallTarget::Indirect(_) => None,
+        };
+        target.is_some_and(|g| self.only_freeze.contains(&g))
     }
 
     /// May `instr` drop the reference a list or record is held by, whichever container that is?
