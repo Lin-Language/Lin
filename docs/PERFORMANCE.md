@@ -542,14 +542,6 @@ arithmetic, flat scalar array reads and writes, and calls to leaves. A function 
 most three sites, is inlined with them. nbody's pair loops written with `range.for` and `range.reduce`: 1358 -> 802 ms
 (the tail-recursive form: 784 ms).
 
-**Hot call sites.** A call which by the static block frequencies runs at least 60 times as often as its function is
-entered, which in practice is one inside nested loops, is inlined up to a cost of 300 where other calls stop at 225
-(`-locally-hot-callsite-threshold`, which LLVM sets itself only above O2). `.text` over benchmarks/compare and the
-examples grows by 0.03% at most and build CPU time by under 0.5%. Instructions: particles -17% (975 to 756 ms a
-run), lists -0.3%. LLVM's own value of 525 was tried: the trip-based range query of `compare/trex` then executes 5%
-fewer instructions but takes 3-4% more time on `gb` and the same on `de`, its time following cache misses there
-rather than instructions.
-
 **Scan loops.** A flat scalar array read is emitted with its data-pointer load *before* the bounds check
 (`flat_array_get`/`flat_array_set`), so the load sits in a block every iteration runs and LICM hoists it whenever
 nothing in the loop can write a header field (a push, any call) and the array is the same loaded value. The header is
@@ -1149,6 +1141,7 @@ Tried, measured, and not adopted. Re-open one only with new evidence.
 | Splicing a stdlib function into the call so that a literal callback's captured `var` stays in a register | Not built | Every literal callback given to a stdlib list function is already inlined or called directly (no closure, no indirect call). Left: `takeWhile`, `dropWhile`, `partition`, `minBy`, `maxBy`, `scan`, `dedupBy`, `countBy`, `groupBy`, `sortBy`, `lowerBound` and `binarySearch` call a specialisation, so a `var` the callback writes is one heap cell per call and a load and store per element. Too narrow for another pass. |
 | Packing a recursive union with a literal-union field as a sum node in a program that never writes a field its variants hold (the whole program's typed writes decide) | A rule interpreter 3,677M to 667M instructions, 161 to 42 ms; an AST evaluator 7,724M to 383M, 333 to 18 ms. **Unsound**, so not merged | A variant held boxed can be written through a map view: `val a: AnyVal = t`, then `a is { String: AnyVal }` and `m["a"] = v`. The write changed the value and now faulted, and no static type says the map is a variant; counting every computed-key map write instead turns the gain off for any program using `std/object`. A representation that never copies a variant needs no such rule. Branch `perf/literal-union-sum-nodes`, whose `scripts/union-write-routes.py` holds the routes a replacement must pass |
 | A cheaper retain over a run of list elements when appending (one copy, then a signed test and increment per element; or an unconditional increment) | Not built: the loop alone 1.3-1.9x, a whole append about 1.1-1.2x, and slower at 4 elements | The retain is a third of an append's instructions, beside the release at drop and the copy on growth. The immortal test is free; the cost is loading and storing each object's count. |
+| Inlining calls in nested loops past the usual limit (LLVM's locally hot call site threshold, at 300 and 525) | `particles` 565 to 740 ms (+31%) although it executes 17% fewer instructions; T-REX on a large feed 3–4% slower at 525 | Judge an inlining rule by the time of a default build: instruction counts, and a build without AVX-512, pointed the other way. |
 | Tracing GC instead of RC | No speedup: making the whole allocator and RC no-ops (`LIN_NO_RC` ceiling) left RAPTOR unchanged | No workload is allocation-bound; the cost is work per operation. |
 | Flow-sensitive packed-vs-boxed representation | Typed RAPTOR 1.8–3.5x slower; each fix created another boundary bug | Boundary materialisation, not field reads, was the cost. Replaced by type-determined representation (§ Representation is determined by the type). |
 | Value semantics for all records | Premise falsified: records are observably mutable references | Value semantics would be a breaking change; Copy records (§ Copy records) get the benefit only where it is unobservable. |

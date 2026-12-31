@@ -2971,8 +2971,6 @@ mod sum_bindings;
 mod thread_var_closures;
 #[path = "integration_topics/sum_child_reads.rs"]
 mod sum_child_reads;
-#[path = "integration_topics/inlining.rs"]
-mod inlining;
 #[path = "integration_topics/int_tagged_literals.rs"]
 mod int_tagged_literals;
 #[path = "integration_topics/union_shares.rs"]
