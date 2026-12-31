@@ -362,10 +362,10 @@ jobs:
           LIN_VERIFY_IMMUT: 1
         run: cargo run -p lin --quiet -- test stdlib/ examples/ crates/lin/tests/ --timeout 120
 
-      - name: Run RAPTOR benchmark unit tests (exact ownership verifier)
-        # #338: the exact verifier over the RAPTOR port. Unit tests only; the full workload
-        # (bench.sh) stays out of CI.
-        run: LIN_VERIFY_RC=exact LIN_VERIFY_IMMUT=1 cargo run -p lin --quiet -- test benchmarks/compare/raptor/lin-manually-typed/ --timeout 60
+      - name: Run RAPTOR and T-REX benchmark unit tests (exact ownership verifier)
+        # #338: the exact verifier over the RAPTOR port and T-REX. Unit tests only; the full
+        # workloads stay out of CI.
+        run: LIN_VERIFY_RC=exact LIN_VERIFY_IMMUT=1 cargo run -p lin --quiet -- test benchmarks/compare/raptor/lin-manually-typed/ benchmarks/compare/trex/lin/ --timeout 60
 
   rc-untaken:
     name: Gate - no ownership class left unmodelled by rc_insert (Linux)
