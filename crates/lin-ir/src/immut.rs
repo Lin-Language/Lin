@@ -1369,6 +1369,10 @@ pub fn analyze(mods: &[ModuleInput], opts: &Options) -> Analysis {
                                 }
                             }
                             let arg_refs: Vec<TRef> = args.iter().map(&tr).collect();
+                            // Each does what the code beside it does: the loop of pushes, and the converted `concat`.
+                            if matches!(unresolved, Some("lin_list_append_range" | "lin_record_list_concat")) {
+                                unresolved = None;
+                            }
                             if let Some(n) = unresolved {
                                 if !opts.user_foreign.contains(n) && crate::rc_insert::runtime_symbol_borrows_args(n) && st.borrow_call(&arg_refs, &d) {
                                     unresolved = None;

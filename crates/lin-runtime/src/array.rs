@@ -609,6 +609,136 @@ pub unsafe extern "C-unwind" fn lin_list_insert_index(arr: *mut LinArray, idx: i
     at
 }
 
+/// Append `src[start..end]` to `dst` in one go, growing it once, with the capacity pushes would leave.
+/// False where nothing was done: the caller then pushes one element at a time, which raises any fault
+/// and converts any element. That is so unless both lists store the same kind of element, `dst` is an
+/// ordinary writable list and the range lies within `src`.
+#[no_mangle]
+pub unsafe extern "C" fn lin_list_append_range(dst: *mut LinArray, src: *const LinArray, start: i64, end: i64) -> bool {
+    if dst.is_null() || src.is_null() || start < 0 || end <= start || end as u64 > (*src).len {
+        return false;
+    }
+    let tag = (*dst).elem_tag;
+    if tag != (*src).elem_tag
+        || (*dst)._pad3 != [0; 3]
+        || (*dst).refcount >= crate::string::IMMORTAL_RC
+        || (*src)._pad3[2] & LIST_VIEW != 0
+    {
+        return false;
+    }
+    let (start, count) = (start as usize, (end - start) as usize);
+    match tag {
+        0xFF => {
+            // Only strings are read from a tagged slot and pushed back as they are. A map or a record
+            // of other fields may be converted by the read, and an empty slot is filled by it.
+            let slots = std::slice::from_raw_parts((*src).data.add(start) as *const crate::tagged::TaggedVal, count);
+            if needs_conforming(dst)
+                || (*dst).elem_drop != (*src).elem_drop
+                || slots.iter().any(|slot| slot.tag != crate::tagged::TAG_STR || slot.payload == 0)
+                || !reserve_more(dst, count)
+            {
+                return false;
+            }
+            append_tagged_slots(dst, (*src).data.add(start), count);
+        }
+        SEALED_PTR_ARRAY_TAG => {
+            if !crate::sealed::named_desc_same((*dst).elem_named_desc, (*src).elem_named_desc)
+                || (*dst).elem_drop != (*src).elem_drop
+            {
+                return false;
+            }
+            // An empty slot is filled by the read which finds it, so it takes the loop.
+            let records = std::slice::from_raw_parts(((*src).data as *const *mut u8).add(start), count);
+            if records.iter().any(|record| record.is_null()) || !reserve_more(dst, count) {
+                return false;
+            }
+            let from = ((*src).data as *const *mut u8).add(start);
+            let to = ((*dst).data as *mut *mut u8).add((*dst).len as usize);
+            crate::memory::retain_run(from, to, count);
+            (*dst).len += count as u64;
+        }
+        SEALED_ARRAY_TAG => return false,
+        _ => {
+            if !reserve_more(dst, count) {
+                return false;
+            }
+            let size = flat_elem_size_align(tag).0;
+            std::ptr::copy_nonoverlapping(
+                ((*src).data as *const u8).add(start * size),
+                ((*dst).data as *mut u8).add((*dst).len as usize * size),
+                count * size,
+            );
+            (*dst).len += count as u64;
+        }
+    }
+    true
+}
+
+/// Fill the new record list `dst` with the records of `a` then `b`, taking a reference to each and
+/// copying none. False where nothing was done: unless both lists are empty or hold pointers to records
+/// of exactly the type of `dst`, the caller concatenates and converts them.
+#[no_mangle]
+pub unsafe extern "C" fn lin_record_list_concat(dst: *mut LinArray, a: *const LinArray, b: *const LinArray) -> bool {
+    if dst.is_null() || (*dst).elem_tag != SEALED_PTR_ARRAY_TAG || (*dst).len != 0 || a.is_null() || b.is_null() {
+        return false;
+    }
+    let of_one_type = |src: *const LinArray| {
+        if (*src).len == 0 {
+            return true;
+        }
+        if (*src).elem_tag != SEALED_PTR_ARRAY_TAG {
+            return false;
+        }
+        let records = std::slice::from_raw_parts((*src).data as *const *const u8, (*src).len as usize);
+        records.iter().all(|&record| {
+            !record.is_null() && crate::sealed::named_desc_same(*(record.add(16) as *const *const u8), (*dst).elem_named_desc)
+        })
+    };
+    let total = ((*a).len + (*b).len) as usize;
+    if !of_one_type(a) || !of_one_type(b) {
+        return false;
+    }
+    if total > (*dst).cap as usize {
+        set_capacity(dst, total);
+        if total > (*dst).cap as usize {
+            return false;
+        }
+    }
+    for src in [a, b] {
+        let len = (*src).len as usize;
+        if len > 0 {
+            let to = ((*dst).data as *mut *mut u8).add((*dst).len as usize);
+            crate::memory::retain_run((*src).data as *const *mut u8, to, len);
+            (*dst).len += len as u64;
+        }
+    }
+    true
+}
+
+/// Make room for `count` more elements, doubling as pushes do. False where there is no memory for it.
+unsafe fn reserve_more(arr: *mut LinArray, count: usize) -> bool {
+    let needed = (*arr).len as usize + count;
+    if needed <= (*arr).cap as usize {
+        return true;
+    }
+    rebase(arr);
+    let mut cap = ((*arr).cap as usize).max(4);
+    while cap < needed {
+        cap *= 2;
+    }
+    if cap > (*arr).cap as usize {
+        let tag = (*arr).elem_tag;
+        if tag == 0xFF {
+            let layout = array_elem_layout((*arr).cap);
+            (*arr).data = realloc((*arr).data as *mut u8, layout, array_elem_layout(cap as u64).size()) as *mut LinArrayElem;
+            (*arr).cap = cap as u64;
+        } else {
+            set_capacity(arr, cap);
+        }
+    }
+    needed <= (*arr).cap as usize
+}
+
 /// `a[i]` and `a[j]` exchange their slots, whatever the list holds: no reference count changes. The
 /// compiled code has checked both indices.
 #[no_mangle]
@@ -2806,10 +2936,17 @@ unsafe fn alloc_flat(tag: u8, cap: u64) -> *mut LinArray {
 unsafe fn append_tagged_slots(out: *mut LinArray, src: *const LinArrayElem, count: usize) {
     let len = (*out).len as usize;
     debug_assert!(len + count <= (*out).cap as usize);
+    let to = (*out).data.add(len);
     for i in 0..count {
-        crate::tagged::retain_tagged_payload_pub(&*(src.add(i) as *const crate::tagged::TaggedVal));
+        let slot = &*(src.add(i) as *const crate::tagged::TaggedVal);
+        // Strings, the usual payload of such a list, are retained without a call.
+        if slot.tag == crate::tagged::TAG_STR {
+            crate::string::lin_string_inc_ref(slot.payload as *mut crate::string::LinString);
+        } else {
+            crate::tagged::retain_tagged_payload_pub(slot);
+        }
+        std::ptr::copy_nonoverlapping(src.add(i), to.add(i), 1);
     }
-    std::ptr::copy_nonoverlapping(src, (*out).data.add(len), count);
     (*out).len = (len + count) as u64;
 }
 

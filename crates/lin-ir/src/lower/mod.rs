@@ -48,6 +48,7 @@ mod block_search;
 mod joined_ranges;
 mod windows;
 mod arg_by;
+mod bulk_append;
 mod slice_view;
 pub use func::cell_content_kind;
 pub use expr::index_set_source_stays_owned;
@@ -230,6 +231,9 @@ pub fn lower_entry_module_with_imports(
                 }
                 if is_std_spec(n, "std/array", "reverse", module.spec_origins.get(slot)) {
                     ctx.reverse_spec_slots.insert(*slot);
+                }
+                if is_std_spec(n, "std/array", "push", module.spec_origins.get(slot)) {
+                    ctx.push_spec_slots.insert(*slot);
                 }
                 if is_std_spec(n, "std/array", "at", module.spec_origins.get(slot)) {
                     ctx.at_spec_slots.insert(*slot);
@@ -953,6 +957,9 @@ pub fn lower_import_module_with_imports(
             if is_std_spec(name, "std/array", "reverse", module.spec_origins.get(slot)) {
                 ctx.reverse_spec_slots.insert(*slot);
             }
+            if is_std_spec(name, "std/array", "push", module.spec_origins.get(slot)) {
+                ctx.push_spec_slots.insert(*slot);
+            }
             if is_std_spec(name, "std/array", "at", module.spec_origins.get(slot)) {
                 ctx.at_spec_slots.insert(*slot);
             }
@@ -1304,6 +1311,10 @@ pub(crate) struct LowerCtx {
     iter_of_spec_slots: std::collections::HashSet<usize>,
     at_spec_slots: std::collections::HashSet<usize>,
     reverse_spec_slots: std::collections::HashSet<usize>,
+    /// Slots of the specialisations of `std/array`'s `push`.
+    push_spec_slots: std::collections::HashSet<usize>,
+    /// Set while lowering the `concat` which `bulk_append::lower_record_concat` falls back to.
+    plain_concat: bool,
     /// The `reverse(list)` calls, by span, that a walk reads backwards out of `list` without making
     /// the copy.
     reversed_walks: std::collections::HashSet<lin_common::Span>,
@@ -1481,6 +1492,8 @@ impl LowerCtx {
             iter_of_spec_slots: Default::default(),
             at_spec_slots: Default::default(),
             reverse_spec_slots: Default::default(),
+            push_spec_slots: Default::default(),
+            plain_concat: false,
             reversed_walks: Default::default(),
             inlined_spec_bodies: Default::default(),
             splice_helpers: true,

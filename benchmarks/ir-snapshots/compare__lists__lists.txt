@@ -34,9 +34,9 @@ editWords: lin_array_get=3 lin_array_release=1 lin_list_range=1 lin_panic=5 lin_
 expandWords: lin_array_alloc=1 lin_array_get=2 lin_array_push=3 lin_array_release=1 lin_panic=3 lin_string_alloc_parts=1 lin_string_length=1 lin_string_release=1
 extremes: lin_panic=2 lin_sealed_alloc=4 lin_sealed_array_elem_ptr=4 lin_sealed_drop_at_zero=4 lin_sealed_free=4 lin_sealed_ptr_array_get_ptr=8
 filterIndexed: lin_array_borrow_value=1 lin_flat_array_oob_at=1 lin_panic=6 lin_tagged_drop_value=2 lin_unbox_int32=2
-flatMap$Arr_Int32_Int32: lin_array_borrow_value=1 lin_array_get=1 lin_array_release=3 lin_flat_array_alloc_i32=1 lin_flat_array_oob_at=1 lin_tagged_drop_value=1 lin_unbox_int32=1
-flatMap$SObj_id_Int32_x_Int32_y_Int32_weight_Int32_score_Int32_alive_Bool_SObj_id_Int32_x_Int32_y_Int32_weight_Int32_score_Int32_alive_Bool: lin_anyval_expect=1 lin_array_get_tagged=1 lin_array_release=2 lin_box_array=1 lin_get_tag=1 lin_iterable_length=1 lin_sealed_alloc=3 lin_sealed_array_elem_ptr=3 lin_sealed_drop_at_zero=2 lin_sealed_free=2 lin_sealed_ptr_array_alloc_d=2 lin_sealed_ptr_array_get_ptr=3 lin_tagged_free_box=1 lin_tagged_release=1 lin_unbox_ptr=2
-flatMap$String_String: lin_array_alloc=1 lin_array_get=2 lin_array_push=1 lin_array_release=1 lin_string_release=1
+flatMap$Arr_Int32_Int32: lin_array_borrow_value=1 lin_array_get=1 lin_array_release=5 lin_flat_array_alloc_i32=1 lin_flat_array_oob_at=1 lin_list_append_range=2 lin_tagged_drop_value=1 lin_unbox_int32=1
+flatMap$SObj_id_Int32_x_Int32_y_Int32_weight_Int32_score_Int32_alive_Bool_SObj_id_Int32_x_Int32_y_Int32_weight_Int32_score_Int32_alive_Bool: lin_anyval_expect=1 lin_array_get_tagged=1 lin_array_release=4 lin_box_array=1 lin_get_tag=1 lin_iterable_length=1 lin_list_append_range=2 lin_sealed_alloc=3 lin_sealed_array_elem_ptr=3 lin_sealed_drop_at_zero=2 lin_sealed_free=2 lin_sealed_ptr_array_alloc_d=2 lin_sealed_ptr_array_get_ptr=3 lin_tagged_free_box=1 lin_tagged_release=1 lin_unbox_ptr=2
+flatMap$String_String: lin_array_alloc=1 lin_array_get=2 lin_array_push=1 lin_array_release=2 lin_list_append_range=1 lin_string_release=1
 foldShorts: lin_array_get=1 lin_array_release=1
 foldShorts$__cb129: lin_array_get=1 lin_array_release=1
 foldShorts$__cb131: lin_array_get=1 lin_array_release=1

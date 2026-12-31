@@ -723,6 +723,8 @@ impl<'a> Flow<'a> {
     /// A call of a runtime routine by name.
     fn runtime(&mut self, name: &str, args: &[Node], dst: Node) {
         match name {
+            // Each does what the code beside it does: the loop of pushes, and the converted `concat`.
+            "lin_list_append_range" | "lin_record_list_concat" => {}
             "lin_array_fix_length" | "lin_type_fault" | "lin_iterable_length" | "lin_map_raw_len" => {
                 for &a in args {
                     self.edge(a, dst);

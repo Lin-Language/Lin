@@ -17801,3 +17801,492 @@ print("${add(tokens, 1)} ${add(tokens, 2)} ${add(tokens, 3)}")
     let _ = std::fs::remove_file(&bin);
     let _ = std::fs::remove_file(format!("{}.ll", bin.display()));
 }
+
+/// A loop which only pushes the elements of a list onto another copies them in one go. What it
+/// leaves is what one push at a time leaves, also where a list is appended to itself.
+#[test]
+fn a_loop_which_only_appends_copies_in_one_go() {
+    let src = r#"
+import { print } from "std/io"
+import { range, for, map, flatMap, flatten } from "std/iter"
+import { push, length, slice } from "std/array"
+
+type Stop = { "id": Int32, "name": String }
+
+val ints = (n: Int32): Int32[] => range(0, n).map(i => i)
+val words = (n: Int32): String[] => range(0, n).map(i => "w${i}")
+val stops = (n: Int32): Stop[] => range(0, n).map(i => { "id": i, "name": "s${i}" })
+
+val all = <T>(dst: T[], xs: T[]): Null =>
+  xs.for(x => dst.push(x))
+
+val part = <T>(dst: T[], xs: T[], from: Int32, to: Int32): Null =>
+  range(from, to).for(i => dst.push(xs[i]))
+
+val bytes: UInt8[] = []
+val small: UInt8[] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 250]
+all(bytes, small)
+part(bytes, small, 1, 10)
+print("${bytes}")
+
+val reals: Float64[] = [0.5]
+val flags: Boolean[] = []
+all(reals, ints(10).map((i): Float64 => i))
+all(flags, ints(11).map(i => i % 3 == 0))
+print("${reals} ${flags}")
+
+val ns = ints(3)
+all(ns, ints(20))
+part(ns, ints(20), 5, 15)
+print("${ns}")
+
+val ws = words(2)
+val from = words(12)
+all(ws, from)
+part(ws, from, 2, 12)
+print("${ws} ${from}")
+
+val ss = stops(1)
+val kept = stops(10)
+all(ss, kept)
+part(ss, kept, 1, 10)
+print("${ss.length()} ${ss[1]["name"]} ${ss[19]["id"]}")
+ss[1]["name"] = "changed"
+print("${kept[0]["name"]}")
+
+val twice = ints(12)
+all(twice, twice)
+twice.for(x => twice.push(x))
+part(twice, twice, 40, 50)
+print("${twice.length()} ${twice.slice(40, 58)}")
+
+val texts = words(9)
+texts.for(x => texts.push(x))
+part(texts, texts, 0, 18)
+print("${texts.length()} ${texts.slice(17, 19)}")
+
+var total = 0
+range(0, 2000).for(n =>
+  val into: String[] = []
+  val records: Stop[] = []
+  all(into, words(n % 14))
+  all(records, stops(n % 13))
+  all(records, records)
+  total = total + into.length() + records.length())
+print("${total}")
+
+val joined = flatten([words(10), words(0), words(2), words(11)])
+val doubled = (s: Int32): Int32[] => ints(s)
+val runs = [9, 0, 12].flatMap(doubled)
+val each = [1, 2].flatMap(_ => words(9))
+val stopsTwice = flatten([kept, kept])
+print("${joined.length()} ${joined.slice(8, 14)} ${runs} ${each.length()} ${each[17]} ${stopsTwice.length()} ${stopsTwice[10]["name"]}")
+"#;
+    let out = run(src);
+    assert_eq!(out[0], "[1, 2, 3, 4, 5, 6, 7, 8, 9, 250, 2, 3, 4, 5, 6, 7, 8, 9, 250]");
+    let list = |v: Vec<String>| format!("[{}]", v.join(", "));
+    let ns: Vec<String> = (0..3).chain(0..20).chain(5..15).map(|i| i.to_string()).collect();
+    assert_eq!(out[2], list(ns));
+    let w = |i: i32| format!("\"w{i}\"");
+    let ws = list((0..2).chain(0..12).chain(2..12).map(w).collect());
+    assert_eq!(out[3], format!("{ws} {}", list((0..12).map(w).collect())));
+    assert_eq!(out[4], "20 s0 9");
+    // the records are shared, not copied
+    assert_eq!(out[5], "changed");
+    let runs = list((0..9).chain(0..12).map(|i| i.to_string()).collect());
+    let joined = list([8, 9, 0, 1, 0, 1].into_iter().map(w).collect());
+    assert_eq!(out[9], format!("23 {joined} {runs} 18 w8 20 changed"));
+    assert_eq!(out.len(), 10, "{out:?}");
+    if let Some(sanitized) = run_asan_case(src, true, true) {
+        assert_eq!(sanitized, out);
+    }
+    assert_eq!(run_rc_exact(src), out);
+    let ir = build_ir(src);
+    assert!(ir.contains("call i1 @lin_list_append_range("), "nothing is copied in one go");
+}
+
+/// Faults and refusals are those of the pushes: the runtime copies all of a run or none of it.
+#[test]
+fn an_append_loop_which_cannot_be_copied_pushes_one_at_a_time() {
+    let src = r#"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length, slice } from "std/array"
+import { async, await, frozen } from "std/async"
+
+val ints = (n: Int32): Int32[] => range(0, n).map(i => i)
+
+val failed = await(async(() =>
+  val xs = ints(20)
+  val dst: Int32[] = []
+  range(5, 30).for(i => dst.push(xs[i]))
+  return dst.length()))
+print("${failed}")
+
+val all = (dst: Int32[], xs: Int32[]): Null =>
+  xs.for(x => dst.push(x))
+val nothing = (dst: Int32[], xs: Int32[]): Null =>
+  range(3, 3).for(i => dst.push(xs[i]))
+
+val none: Int32[] = []
+val still = frozen([1, 2])
+all(still, none)
+nothing(still, none)
+print("${still}")
+
+val refused = await(async(() =>
+  val f = frozen([1, 2])
+  all(f, ints(20))
+  return f.length()))
+print("${refused}")
+
+val wide: Int64[] = []
+val mixed: (Int32 | String)[] = ["a"]
+ints(10).for(x => wide.push(x))
+ints(10).for(x => mixed.push(x))
+print("${wide} ${mixed}")
+"#;
+    let out = run(src);
+    assert!(out[0].contains("out of bounds"), "{out:?}");
+    assert_eq!(out[1], "[1, 2]");
+    assert!(out[2].contains("cannot write to a frozen value"), "{out:?}");
+    assert_eq!(out[3], r#"[0, 1, 2, 3, 4, 5, 6, 7, 8, 9] ["a", 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]"#);
+}
+
+/// Records from a wider list, AnyVal, maps and JSON are shared or copied as one push at a time does.
+#[test]
+fn an_append_loop_over_converted_lists_shares_what_the_pushes_would() {
+    let src = r##"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length } from "std/array"
+import { fromJson } from "std/json"
+import { parse } from "std/yaml"
+
+type Stops = { "id": Int32 }[]
+type Words = String[]
+
+type Stop = { "id": Int32 }
+
+val all = (dst: Stop[], xs: Stop[]): Null =>
+  xs.for(x => dst.push(x))
+val words = (dst: String[], xs: String[]): Null =>
+  xs.for(x => dst.push(x))
+val part = (dst: Stop[], xs: Stop[]): Null =>
+  range(0, xs.length()).for(i => dst.push(xs[i]))
+
+val made = (): Stop[] => range(0, 10).map(i => { "id": i })
+
+val wide = range(0, 10).map(i => { "id": i, "name": "n${i}" })
+val narrow: Stop[] = made()
+all(narrow, wide)
+narrow[10]["id"] = 100
+print("${wide[0]} ${narrow[10]} ${narrow.length()}")
+
+val any: AnyVal = wide
+val cast: Stop[] = made()
+match any
+  is Stop[] =>
+    all(cast, any)
+    part(cast, any)
+  else => print("not stops")
+print("${wide} ${cast}")
+
+val maps: AnyVal = range(0, 10).map(i => { ["id"]: i, ["other"]: i })
+val fromMaps: Stop[] = made()
+match maps
+  is Stop[] => all(fromMaps, maps)
+  else => print("not stops")
+print("${maps} ${fromMaps}")
+
+val parsed = Stops.fromJson(parse("[{\"id\":0,\"x\":1},{\"id\":1},{\"id\":2},{\"id\":3},{\"id\":4},{\"id\":5},{\"id\":6},{\"id\":7},{\"id\":8},{\"id\":9}]"))
+match parsed
+  is Error => print("bad")
+  else =>
+    val into = made()
+    all(into, parsed)
+    part(into, parsed)
+    into[10]["id"] = 400
+    into[21]["id"] = 401
+    print("${parsed} ${into}")
+
+val strings = Words.fromJson(parse("[\"a\",\"b\",\"c\",\"d\",\"e\",\"f\",\"g\",\"h\",\"i\",\"j\"]"))
+match strings
+  is Error => print("bad")
+  else =>
+    val out: String[] = []
+    words(out, strings)
+    print("${out}")
+
+"##;
+    let expected = [
+        r##"{"id": 0, "name": "n0"} {"id": 100} 20"##,
+        r##"[{"id": 0, "name": "n0"}, {"id": 1, "name": "n1"}, {"id": 2, "name": "n2"}, {"id": 3, "name": "n3"}, {"id": 4, "name": "n4"}, {"id": 5, "name": "n5"}, {"id": 6, "name": "n6"}, {"id": 7, "name": "n7"}, {"id": 8, "name": "n8"}, {"id": 9, "name": "n9"}] [{"id": 0}, {"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}, {"id": 7}, {"id": 8}, {"id": 9}, {"id": 0}, {"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}, {"id": 7}, {"id": 8}, {"id": 9}, {"id": 0}, {"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}, {"id": 7}, {"id": 8}, {"id": 9}]"##,
+        r##"[{"id": 0, "other": 0}, {"id": 1, "other": 1}, {"id": 2, "other": 2}, {"id": 3, "other": 3}, {"id": 4, "other": 4}, {"id": 5, "other": 5}, {"id": 6, "other": 6}, {"id": 7, "other": 7}, {"id": 8, "other": 8}, {"id": 9, "other": 9}] [{"id": 0}, {"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}, {"id": 7}, {"id": 8}, {"id": 9}, {"id": 0}, {"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}, {"id": 7}, {"id": 8}, {"id": 9}]"##,
+        r##"[{"id": 400}, {"id": 401}, {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}, {"id": 7}, {"id": 8}, {"id": 9}] [{"id": 0}, {"id": 1}, {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}, {"id": 7}, {"id": 8}, {"id": 9}, {"id": 400}, {"id": 401}, {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}, {"id": 7}, {"id": 8}, {"id": 9}, {"id": 400}, {"id": 401}, {"id": 2}, {"id": 3}, {"id": 4}, {"id": 5}, {"id": 6}, {"id": 7}, {"id": 8}, {"id": 9}]"##,
+        r##"["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]"##,
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(sanitized) = run_asan_case(src, true, true) {
+        assert_eq!(sanitized, expected);
+    }
+}
+
+/// Empty slots, views of the target, a frozen target with a short source, and a loop of no turns
+/// over a module `val` which has no value yet.
+#[test]
+fn an_append_loop_keeps_faults_and_reads_of_the_loop() {
+    let src = r##"
+import { print } from "std/io"
+import { range, for } from "std/iter"
+import { push, length, slice, arrayAllocate } from "std/array"
+import { frozen, async, await } from "std/async"
+
+val words = (dst: String[], xs: String[]): Null =>
+  xs.for(x => dst.push(x))
+
+val holed = await(async(() =>
+  val holes: String[] = arrayAllocate(12)
+  holes[0] = "a"
+  val out: String[] = []
+  words(out, holes)
+  return out.length()))
+print("${holed}")
+
+val d = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"]
+words(d, d.slice(1, 11))
+words(d, slice(d, 0, 10))
+print("${d}")
+
+val ints = (into: Int32[], xs: Int32[]): Null =>
+  xs.for(x => into.push(x))
+val refused = await(async(() =>
+  val f = frozen([1, 2])
+  ints(f, [3, 4, 5])
+  return f.length()))
+print("${refused}")
+
+print("${early(0)}")
+
+val later = { "xs": [1, 2] }
+val early = (n: Int32): Int32 =>
+  val seen: Int32[] = []
+  val none: Int32[] = []
+  range(0, n).for(i => seen.push(later["xs"][i]))
+  none.for(x => later["xs"].push(x))
+  return seen.length()
+"##;
+    let expected = [
+        r##"["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]"##,
+        r##"{"type": "error", "message": "Runtime error: cannot write to a frozen value: `frozen(...)` makes a value read-only. Write to a copy of your own instead (`deepClone(value)` from std/object; `[...list]` and `{ ...value }` copy only the list or record itself)"}"##,
+        r##"0"##,
+    ];
+    let check = |out: Vec<String>| {
+        assert!(out[0].contains("expected String at $[0]"), "{out:?}");
+        assert_eq!(out[1..], expected);
+    };
+    check(run(src));
+    if let Some(sanitized) = run_asan_case(src, true, true) {
+        check(sanitized);
+    }
+}
+
+/// The length and elements read around an append are those of the grown list.
+#[test]
+fn a_list_grown_by_an_append_loop_is_read_at_its_new_length() {
+    let src = r##"
+import { print } from "std/io"
+import { range, for, map } from "std/iter"
+import { push, length, slice } from "std/array"
+
+val grows = (dst: Int32[], xs: Int32[]): Int32 =>
+  var sum = 0
+  range(0, 40).for(k =>
+    val before = dst.length()
+    val first = dst[k]
+    xs.for(x => dst.push(x))
+    range(1, xs.length()).for(i => dst.push(xs[i]))
+    sum = sum + first + dst[k] + dst[before] + dst[dst.length() - 1] + (dst.length() - before))
+  return sum
+
+val ints = (n: Int32): Int32[] => range(0, n).map(i => i * 3)
+val a = ints(5)
+val b = ints(11)
+print("${grows(a, b)} ${a.length()} ${a[400]}")
+
+val doubles = (dst: Int32[]): Int32 =>
+  var sum = 0
+  range(0, 8).for(k =>
+    val first = dst[k]
+    dst.for(x => dst.push(x))
+    sum = sum + first + dst[k] + dst[dst.length() - 1] + dst.length())
+  return sum
+
+val c = ints(10)
+print("${doubles(c)} ${c.length()}")
+"##;
+    let expected = [
+        r##"3126 845 21"##,
+        r##"5484 2560"##,
+    ];
+    assert_eq!(run(src), expected);
+    if let Some(sanitized) = run_asan_case(src, true, true) {
+        assert_eq!(sanitized, expected);
+    }
+}
+
+/// A user's own `push`, in a module spelt like the library's, is called for each element, and the
+/// library's cannot be replaced by a mock.
+#[test]
+fn an_append_loop_of_another_push_calls_it() {
+    let own = "export val push = (dst: Int32[], x: Int32): Null =>\n  dst[0] = dst[0] + x\n";
+    for module in ["std/array", "std_array"] {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let path = tmp.path().join(format!("{module}.lin"));
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(&path, own).expect("write");
+        let main = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ range, map, for }} from \"std/iter\"\nimport {{ push }} from \"./{module}\"\n\nval xs = range(0, 20).map(i => i)\nval a = [0]\nxs.for(x => a.push(x))\nprint(\"${{a}}\")\n"
+        );
+        let main_path = tmp.path().join("main.lin");
+        std::fs::write(&main_path, main).expect("write");
+        let bin = tmp.path().join("main");
+        let built = lin_cmd().args(["build", main_path.to_str().unwrap(), "-o", bin.to_str().unwrap()]).output().expect("lin");
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let run = std::process::Command::new(&bin).output().expect("run");
+        assert_eq!(String::from_utf8_lossy(&run.stdout), "[190]\n", "{module}");
+    }
+    let (ok, out) = check_test_lin(
+        "import { push } from \"std/array\"\nreplace push = (dst: Int32[], x: Int32): Null => null\n",
+    );
+    assert!(!ok && out.contains("cannot be mocked"), "got:\n{out}");
+}
+
+/// The `concat` of two lists of one record type is the new list of the same records that converting a
+/// tagged list gave, and a list whose records are wider or converted, or with empty slots, is still
+/// converted one record at a time.
+#[test]
+fn a_concat_of_record_lists_shares_the_records() {
+    let output = run_rc_exact(
+        r#"import { print } from "std/io"
+import { range, for, map, concat, reduce } from "std/iter"
+import { push, length, arrayAllocate } from "std/array"
+import { frozen, async, await } from "std/async"
+import { fromJson } from "std/json"
+import { parse } from "std/yaml"
+
+type P = { "id": Int32 }
+type Ps = { "id": Int32 }[]
+
+var made = 0
+val list = (from: Int32, n: Int32): P[] =>
+  made = made + 1
+  return range(from, from + n).map(i => { "id": i })
+
+val join = (a: P[], b: P[]): P[] => concat(a, b)
+
+val a = list(0, 3)
+val b = list(10, 2)
+val c = join(a, b)
+c[0]["id"] = 100
+c[3]["id"] = 110
+c.push({ "id": 7 })
+print("${a} ${b} ${c}")
+val twice = join(c, c)
+twice[0]["id"] = 101
+print("${twice.length()} ${twice[6]} ${c[0]}")
+
+val one: P[] = concat(list(20, 1), list(30, 1))
+print("${one} ${made}")
+
+val none: P[] = []
+print("${join(none, a)} ${join(a, none)} ${join(none, none)}")
+val grown = join(none, none)
+grown.push({ "id": 1 })
+print("${grown}")
+
+val parts: P[][] = [a, b, none, a]
+val folded = parts.reduce(none, (acc: P[], p: P[]): P[] => acc.concat(p))
+folded[0]["id"] = 200
+print("${folded} ${a}")
+
+val wide = range(0, 2).map(i => { "id": i, "name": "n${i}" })
+val mixed = join(wide, b)
+mixed[0]["id"] = 300
+mixed.push({ "id": 9 })
+print("${wide} ${mixed}")
+
+val any: AnyVal = wide
+match any
+  is P[] => print("${join(any, a)} ${join(a, any)}")
+  else => print("no")
+
+val parsed = Ps.fromJson(parse("[{\"id\":1,\"x\":2},{\"id\":3}]"))
+match parsed
+  is Error => print("bad")
+  else =>
+    val j = join(parsed, a)
+    j[0]["id"] = 400
+    print("${parsed} ${j}")
+
+val onThread = (): String =>
+  val ice = frozen(list(40, 2))
+  val thawed = join(ice, ice)
+  thawed.push({ "id": 5 })
+  val writes = await(async(() =>
+    val mine = join(ice, ice)
+    mine[0]["id"] = 1
+    return "${mine}"))
+  return "${thawed} ${writes}"
+print(onThread())
+
+val holed = await(async(() =>
+  val holes: P[] = arrayAllocate(3)
+  holes[0] = { "id": 1 }
+  val some: P[] = [{ "id": 2 }]
+  val h = join(holes, some)
+  return "${h}"))
+print("${holed}")
+
+var total = 0
+range(0, 500).for(n =>
+  val d = join(list(0, n % 7), list(0, n % 5))
+  total = total + d.length())
+print("${total}")
+"#,
+    );
+    assert_eq!(output[..output.len() - 2], [r#"[{"id": 100}, {"id": 1}, {"id": 2}] [{"id": 110}, {"id": 11}] [{"id": 100}, {"id": 1}, {"id": 2}, {"id": 110}, {"id": 11}, {"id": 7}]"#, r#"12 {"id": 101} {"id": 101}"#, r#"[{"id": 20}, {"id": 30}] 4"#, r#"[{"id": 101}, {"id": 1}, {"id": 2}] [{"id": 101}, {"id": 1}, {"id": 2}] []"#, r#"[{"id": 1}]"#, r#"[{"id": 200}, {"id": 1}, {"id": 2}, {"id": 110}, {"id": 11}, {"id": 200}, {"id": 1}, {"id": 2}] [{"id": 200}, {"id": 1}, {"id": 2}]"#, r#"[{"id": 0, "name": "n0"}, {"id": 1, "name": "n1"}] [{"id": 300}, {"id": 1}, {"id": 110}, {"id": 11}, {"id": 9}]"#, r#"[{"id": 0}, {"id": 1}, {"id": 200}, {"id": 1}, {"id": 2}] [{"id": 200}, {"id": 1}, {"id": 2}, {"id": 0}, {"id": 1}]"#, r#"[{"id": 400}, {"id": 3}] [{"id": 400}, {"id": 3}, {"id": 200}, {"id": 1}, {"id": 2}]"#, r#"[{"id": 40}, {"id": 41}, {"id": 40}, {"id": 41}, {"id": 5}] {"type": "error", "message": "Runtime error: cannot write to a frozen value: `frozen(...)` makes a value read-only. Write to a copy of your own instead (`deepClone(value)` from std/object; `[...list]` and `{ ...value }` copy only the list or record itself)"}"#]);
+    assert!(output[output.len() - 2].contains("an AnyVal value used as P[] is wrong"), "{output:?}");
+    assert_eq!(output[output.len() - 1], "2494");
+}
+
+/// Where both lists hold records of the type asked for, the pointers are copied in one call; a
+/// `concat` of other lists, or one kept as a union, is left alone.
+#[test]
+fn only_a_concat_of_one_record_type_copies_the_pointers() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let calls = |ty: &str, other: &str, item: &str, others: &str| {
+        let src = dir.path().join("main.lin");
+        let text = format!(
+            "import {{ print }} from \"std/io\"\nimport {{ concat, range, map }} from \"std/iter\"\n\nval join = (a: {ty}[], b: {other}[]): ({ty} | {other})[] => concat(a, b)\n\nval xs = range(0, 3).map(i => {item})\nval ys = range(0, 3).map(i => {others})\nprint(\"${{join(xs, ys)}}\")\n"
+        );
+        fs::write(&src, text).expect("write");
+        let bin = dir.path().join("main");
+        let built = lin_cmd()
+            .args(["build", src.to_str().unwrap(), "-o", bin.to_str().unwrap()])
+            .env("LIN_EMIT_IR", "1")
+            .env("LIN_NO_OPT", "1")
+            .output()
+            .expect("lin");
+        assert!(built.status.success(), "{}", String::from_utf8_lossy(&built.stderr));
+        let ir = fs::read_to_string(dir.path().join("main.ll")).expect("ir");
+        ir.contains("call i1 @lin_record_list_concat")
+    };
+    let stop = "{ \"id\": Int32 }";
+    let named = "{ \"id\": Int32, \"n\": Int32 }";
+    let at = "{ \"id\": i }";
+    assert!(calls(stop, stop, at, at));
+    assert!(!calls("Int32", "Int32", "i", "i"));
+    assert!(!calls("String", "String", "\"${i}\"", "\"${i}\""));
+    assert!(!calls(stop, named, at, "{ \"id\": i, \"n\": i }"));
+}

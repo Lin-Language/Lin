@@ -1768,7 +1768,14 @@ pub(crate) enum FuseStage {
     /// once per inner element. `inner_elem_ty` is `U` (the inner array's element type). A chain that
     /// contains a FlatMap stage lowers via the CPS engine `emit_flatmap_chain` (single-ownership), NOT
     /// the linear `apply_fuse_stages` path — see `chain_has_flatmap`.
-    FlatMap { params: Vec<TypedParam>, body: TypedExpr, inner_elem_ty: Type },
+    FlatMap {
+        params: Vec<TypedParam>,
+        body: TypedExpr,
+        inner_elem_ty: Type,
+        /// The list and element type the inner elements are pushed onto, where that is all the
+        /// rest of the chain does with them.
+        append_to: Option<(Temp, Type)>,
+    },
 }
 
 /// Whether folding a float after `stages` inside their loop is slower than folding the built list:
@@ -1986,7 +1993,7 @@ pub(crate) fn extract_fuse_chain<'a>(
             if !matches!(inner_elem_ty, Type::Never) && !fuse_elem_repr_reclaimable(&inner_elem_ty) {
                 break;
             }
-            FuseStage::FlatMap { params: params.to_vec(), body: body.clone(), inner_elem_ty }
+            FuseStage::FlatMap { params: params.to_vec(), body: body.clone(), inner_elem_ty, append_to: None }
         } else if is_map {
             let (_, ret) = callback_signature(&args[1]);
             // A map's OUTPUT must be an inline scalar: it becomes the carried value into the next
@@ -2322,11 +2329,11 @@ pub(crate) fn fm_process(
             let next_idx = fm_next_index(counters, pos + 1, builder);
             fm_process(&stages[1..], mapped, next_ty, next_idx, counters, pos + 1, skip_block, terminal, builder, ctx);
         }
-        FuseStage::FlatMap { params, body, inner_elem_ty } if splices_first(stages) => {
+        FuseStage::FlatMap { params, body, inner_elem_ty, .. } if splices_first(stages) => {
             bind_inline_params(params, &[(elem, elem_ty), (idx, Type::Int32)], builder);
             fm_splice(body, inner_elem_ty, &stages[1..], counters, pos + 1, terminal, builder, ctx);
         }
-        FuseStage::FlatMap { params, body, inner_elem_ty } => {
+        FuseStage::FlatMap { params, body, inner_elem_ty, append_to } => {
             if let Some(view) = crate::lower::joined_ranges::list_view(body, builder, ctx) {
                 bind_inline_params(params, &[(elem, elem_ty), (idx, Type::Int32)], builder);
                 let inner_pos = pos + 1;
@@ -2346,6 +2353,7 @@ pub(crate) fn fm_process(
             let _ = inner_elem_ty; // the gate type; `inner_read_ty` is the read/reclaim repr.
             let rest = &stages[1..];
             let inner_pos = pos + 1;
+            let done = append_to.as_ref().and_then(|(out, into)| bulk_append::offer_whole(into, inner, &inner_arr_ty, builder, ctx, |_, _| *out));
             // INNER LOOP over `inner`: run the downstream stages + terminal once per inner element.
             emit_index_loop(LoopSource::Values(inner), &inner_arr_ty, &inner_read_ty, builder, ctx, |_j, ielem, b, c| {
                 // A per-inner-element continuation: a downstream filter drop jumps HERE (the inner
@@ -2358,6 +2366,10 @@ pub(crate) fn fm_process(
                 }
                 b.switch_to(cont);
             });
+            if let Some(done) = done {
+                builder.terminate(Terminator::Jump(done));
+                builder.switch_to(done);
+            }
             // The inner array is fully consumed — release the fresh +1 owned `U[]`.
         }
     }
@@ -2537,6 +2549,19 @@ fn lower_for_step(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut Lower
         });
         return dst;
     }
+    if range_for_bounds(&args[0], builder, ctx).is_none() {
+        if let Some(append) = bulk_append::match_append(Some(&args[0]), &args[1], ctx, builder) {
+            return bulk_append::lower_list_append(append, builder, ctx, |b, c| {
+                lower_for_each(args, b, c);
+            });
+        }
+    }
+    lower_for_each(args, builder, ctx)
+}
+
+/// `lower_for` over anything but a stream, pushing one element at a time where it pushes.
+fn lower_for_each(args: &[TypedExpr], builder: &mut FuncBuilder, ctx: &mut LowerCtx) -> Temp {
+    let iterable_ty = args[0].ty();
     let (param_tys, _) = callback_signature(&args[1]);
     // FUSED `range(a, b).for(f)`: when the receiver is a direct `range` call, drive a native i32
     // counter `i` in `[a, b)` and call the callback with `i` as the element — skipping the
@@ -2750,6 +2775,17 @@ pub(crate) fn lower_range_for(
     let end_raw = lower_expr(end_e, builder, ctx);
     let start = coerce_scalar_exact(start_raw, &start_e.ty(), &Type::Int32, builder);
     let end = coerce_scalar_exact(end_raw, &end_e.ty(), &Type::Int32, builder);
+    // A loop which only pushes a part of a list is first offered to the runtime.
+    let appended = match bulk_append::match_append(None, callback, ctx, builder) {
+        Some(append) if step_e.is_none() => {
+            let from = coerce_scalar_exact(start, &Type::Int32, &Type::Int64, builder);
+            let to = coerce_scalar_exact(end, &Type::Int32, &Type::Int64, builder);
+            Some(bulk_append::emit_guard(from, to, builder, ctx, |b, c| {
+                (lower_expr(append.target, b, c), lower_expr(append.source, b, c))
+            }))
+        }
+        _ => None,
+    };
     let step = step_e.map(|se| {
         let step_raw = lower_expr(se, builder, ctx);
         coerce_scalar_exact(step_raw, &se.ty(), &Type::Int32, builder)
@@ -2921,6 +2957,10 @@ pub(crate) fn lower_range_for(
     }
 
     builder.switch_to(exit);
+    if let Some(done) = appended {
+        builder.terminate(Terminator::Jump(done));
+        builder.switch_to(done);
+    }
     builder.const_temp(Const::Null)
 }
 
@@ -4007,11 +4047,12 @@ pub(crate) fn lower_flatmap_terminal(
             let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
             let json = Type::TypeVar(u32::MAX);
             // Outer loop: for each element of the source, call fn(elem) -> inner[].
-            emit_index_loop(LoopSource::Values(source), &source_ty, &read_elem_ty, builder, ctx, |i, elem, b, _| {
+            emit_index_loop(LoopSource::Values(source), &source_ty, &read_elem_ty, builder, ctx, |i, elem, b, c| {
                 let idx = narrow_loop_index(i, b);
                 let inner = call_body_direct(
                     target.clone(), &[(elem, read_elem_ty.clone()), (idx, Type::Int32)],
                     &native_params, &fm_ret, b);
+                let done = bulk_append::offer_whole(&out_elem_ty, inner, &fm_ret, b, c, |_, _| out);
                 // Inner loop: iterate the produced inner array and push each element.
                 let inner_len = emit_iterable_len(inner, &fm_ret, b);
                 let zero = b.const_temp(Const::Int(0, Type::Int64));
@@ -4051,6 +4092,10 @@ pub(crate) fn lower_flatmap_terminal(
                 });
                 b.terminate(Terminator::Jump(inner_header));
                 b.switch_to(inner_exit);
+                if let Some(done) = done {
+                    b.terminate(Terminator::Jump(done));
+                    b.switch_to(done);
+                }
                 // Release the inner array (we borrowed its elements; now done).
             });
             return Some(out);
@@ -4077,7 +4122,7 @@ pub(crate) fn lower_flatmap_terminal(
     }
     let literal = literal_list_elements(&fm_body);
     if literal.is_none() {
-        stages.push(FuseStage::FlatMap { params: fm_params.clone(), body: fm_body.clone(), inner_elem_ty });
+        stages.push(FuseStage::FlatMap { params: fm_params.clone(), body: fm_body.clone(), inner_elem_ty, append_to: None });
     }
     let base_ty = base.ty();
     let read_elem_ty = combinator_read_elem_ty(base, builder, ctx);
@@ -4088,6 +4133,11 @@ pub(crate) fn lower_flatmap_terminal(
         _ => Type::TypeVar(u32::MAX),
     };
     let (out, flat) = alloc_output_array(&out_elem_ty, result_type, builder);
+    if literal.is_none() {
+        if let Some(FuseStage::FlatMap { append_to, .. }) = stages.last_mut() {
+            *append_to = Some((out, out_elem_ty.clone()));
+        }
+    }
     let iterable = lower_expr(base, builder, ctx);
     // A push terminal reads no output index; a literal body does when it declares one.
     let terminal_params = if literal.is_some() { fm_params.len() } else { 1 };
