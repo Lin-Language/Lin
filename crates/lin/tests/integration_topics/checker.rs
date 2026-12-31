@@ -8167,3 +8167,36 @@ print("${a[0]}")
     let out = lin_cmd().args(["run", &proj.path("main.lin")]).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&out.stdout), "200\n", "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+#[test]
+fn test_a_literal_stored_by_an_uninstantiated_imported_generic_builds() {
+    let m = r#"export val first = (values: Number[], i: Int32): Null =>
+  values[i] = 300
+
+export val nested = (values: Number[][]): Null =>
+  values[0][0] = -2
+
+export val field = (slot: { "v": Number }): Null =>
+  slot["v"] = 300
+
+export val assigned = (values: Number[]): Number =>
+  return values[0] = 3.5
+
+export val w = (values: UInt16[]): Null => first(values, 1)
+"#;
+    let main = r#"import { print } from "std/io"
+import { arrayAllocateFilled } from "std/array"
+import { w, first } from "./m"
+
+val a: UInt16[] = arrayAllocateFilled(2, 1u16)
+w(a)
+print(a)
+val f = first
+val b: Int32[] = [1, 2]
+f(b, 0)
+print(b)
+"#;
+    let proj = TempProject::new("generic_import_literal", &[("main.lin", main), ("m.lin", m)]);
+    let out = lin_cmd().env("LIN_VERIFY_RC", "exact").args(["run", &proj.path("main.lin")]).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "[1, 300]\n[300, 2]\n", "{}", String::from_utf8_lossy(&out.stderr));
+}
