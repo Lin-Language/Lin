@@ -7,6 +7,7 @@ mod expr;
 mod function;
 mod pattern;
 mod types;
+mod layout;
 
 pub struct Parser {
     tokens: Vec<Token>,
@@ -49,6 +50,9 @@ pub struct Parser {
     /// Original source as chars (token spans are char offsets). Optional: only used to quote
     /// the exact source text of a token in diagnostic hints. Set via `with_source`.
     source: Option<std::rc::Rc<Vec<char>>>,
+    /// The column of each column-delimited block being parsed, outermost first.
+    block_columns: Vec<u32>,
+    closed_ifs: Vec<layout::ClosedIf>,
 }
 
 impl Parser {
@@ -61,7 +65,7 @@ impl Parser {
                 token.kind = TokenKind::IntLit(0, None);
             }
         }
-        Self { tokens, pos: 0, diagnostics, warnings: Vec::new(), ignored_keywords: Vec::new(), error_count_at_stmt_start: 0, suppress_is_has: false, match_arm_floor: None, in_return_type: false, produced_unparenthesized_logical: false, source: None }
+        Self { tokens, pos: 0, diagnostics, warnings: Vec::new(), ignored_keywords: Vec::new(), error_count_at_stmt_start: 0, suppress_is_has: false, match_arm_floor: None, in_return_type: false, produced_unparenthesized_logical: false, source: None, block_columns: Vec::new(), closed_ifs: Vec::new() }
     }
 
     /// Attach the source text so diagnostics can quote tokens verbatim (e.g. `is 1.0 =>`).
@@ -87,6 +91,10 @@ impl Parser {
         self.skip_newlines();
         while !self.is_at_end() {
             self.error_count_at_stmt_start = self.diagnostics.len();
+            if self.diagnostics.is_empty() {
+                self.reject_indent();
+                self.check_statement_column(1);
+            }
             if let Some(stmt) = self.parse_statement() {
                 statements.push(stmt);
             }

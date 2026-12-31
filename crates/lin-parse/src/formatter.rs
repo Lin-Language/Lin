@@ -37,6 +37,10 @@ struct CommentCtx {
     /// keyed by the body's opening-`{` offset. Type fields carry no spans of their own, so these
     /// are placed by scanning the source rather than via anchors.
     type_fields: HashMap<u32, TypeFieldComments>,
+    /// Own-line comments above a `.step` of a method chain, keyed by the offset of its `.`.
+    step_leading: HashMap<u32, Vec<Comment>>,
+    /// The trailing comment of a line that starts with a `.step`, keyed likewise.
+    step_trailing: HashMap<u32, Comment>,
 }
 
 /// Comments of a `type` object body, indexed by field.
@@ -60,6 +64,8 @@ thread_local! {
     /// Start offsets of object-literal field anchors of the current module (#288). A path that
     /// renders an expression via `fmt_inline` must skip inlining when such a field carries a
     /// comment, since the inline form has nowhere to put it.
+    /// `.` offset and end of every method-chain step of the current module.
+    static CHAIN_STEPS: RefCell<Vec<(u32, u32)>> = const { RefCell::new(Vec::new()) };
     static FIELD_ANCHORS: RefCell<std::collections::HashSet<u32>> =
         RefCell::new(std::collections::HashSet::new());
     static FORCE_ML: RefCell<bool> = const { RefCell::new(false) };
@@ -177,9 +183,12 @@ fn in_arg_position() -> bool {
 /// comment of the first declaration, and a doc comment stay separated from its `val`/`type` when
 /// the author wrote it that way (it still hugs the declaration when there's no blank).
 fn take_leading(anchor_start: u32, ind: &str) -> String {
-    CTX.with(|c| {
-        let c = c.borrow();
-        match c.leading.get(&anchor_start) {
+    CTX.with(|c| render_leading(c.borrow().leading.get(&anchor_start), ind))
+}
+
+/// Own-line comments at `ind`, each ending in a newline, or empty.
+fn render_leading(comments: Option<&Vec<Comment>>, ind: &str) -> String {
+        match comments {
             Some(cs) if !cs.is_empty() => {
                 let line_of_pos = |pos: u32| -> usize {
                     LINE_STARTS.with(|ls_c| {
@@ -207,6 +216,13 @@ fn take_leading(anchor_start: u32, ind: &str) -> String {
             }
             _ => String::new(),
         }
+}
+
+/// True when a comment is attached to the chain step whose `.` is at `dot`.
+fn step_has_comment(dot: u32) -> bool {
+    CTX.with(|c| {
+        let c = c.borrow();
+        c.step_leading.contains_key(&dot) || c.step_trailing.contains_key(&dot)
     })
 }
 
@@ -541,6 +557,7 @@ impl Formatter {
         LINE_STARTS.with(|c| *c.borrow_mut() = self.line_starts.clone());
         SOURCE_CHARS.with(|c| *c.borrow_mut() = self.source_chars.clone());
         FIELD_ANCHORS.with(|a| a.borrow_mut().clear());
+        CHAIN_STEPS.with(|s| s.borrow_mut().clear());
         let ctx = build_comment_ctx(&self.comments, &self.line_starts, &self.source_chars, module);
         CTX.with(|c| *c.borrow_mut() = ctx);
         // Hoist targets: last-arg lambda array/object bodies of statement-level calls. For
@@ -620,6 +637,7 @@ impl Formatter {
         LINE_STARTS.with(|c| c.borrow_mut().clear());
         SOURCE_CHARS.with(|c| c.borrow_mut().clear());
         HOIST_BODIES.with(|c| c.borrow_mut().clear());
+        CHAIN_STEPS.with(|s| s.borrow_mut().clear());
         FORCE_NEXT_LAMBDA_BODY_ML.with(|c| *c.borrow_mut() = false);
         out
     }
@@ -643,6 +661,8 @@ struct Anchor {
     start: u32,
     end: u32,
     trailing_ok: bool,
+    /// Where the anchored statement's first token is, when `start` is an operator inside it.
+    lead: u32,
 }
 
 /// Collect every comment anchor in the module, in source order: each statement in a
@@ -671,7 +691,11 @@ fn trailing_comment_ok(e: &Expr) -> bool {
 fn collect_anchors_stmt(stmt: &Stmt, out: &mut Vec<Anchor>) {
     let sp = stmt.span();
     let trailing_ok = !matches!(stmt, Stmt::Expr(e) if !trailing_comment_ok(e));
-    out.push(Anchor { start: sp.start, end: sp.end, trailing_ok });
+    let lead = match stmt {
+        Stmt::Expr(e) => expr_leftmost_start(e),
+        _ => sp.start,
+    };
+    out.push(Anchor { start: sp.start, end: sp.end, trailing_ok, lead });
     match stmt {
         Stmt::Val { value, .. } | Stmt::Var { value, .. } | Stmt::Replace { value, .. } => {
             collect_anchors_expr(value, out)
@@ -682,7 +706,7 @@ fn collect_anchors_stmt(stmt: &Stmt, out: &mut Vec<Anchor>) {
         // rather than drifting to the next module-level statement.
         Stmt::ForeignImport { bindings, .. } => {
             for b in bindings {
-                out.push(Anchor { start: b.span.start, end: b.span.end, trailing_ok: true });
+                out.push(Anchor { start: b.span.start, end: b.span.end, trailing_ok: true, lead: b.span.start });
             }
         }
         _ => {}
@@ -696,7 +720,7 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
                 collect_anchors_stmt(s, out);
             }
             let t = tail.span();
-            out.push(Anchor { start: t.start, end: t.end, trailing_ok: trailing_comment_ok(tail) });
+            out.push(Anchor { start: t.start, end: t.end, trailing_ok: trailing_comment_ok(tail), lead: expr_leftmost_start(tail) });
             collect_anchors_expr(tail, out);
         }
         Expr::Function { body, .. } => {
@@ -708,7 +732,7 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
             if !matches!(**body, Expr::Block(..)) {
                 let b = body.span();
                 let trailing_ok = !matches!(**body, Expr::If { .. } | Expr::Match { .. });
-                out.push(Anchor { start: b.start, end: b.end, trailing_ok });
+                out.push(Anchor { start: b.start, end: b.end, trailing_ok, lead: b.start });
             }
             collect_anchors_expr(body, out);
         }
@@ -722,24 +746,24 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
             // non-atomic body) would swallow a demoted comment and drop it.
             if renders_single_line(then_branch) {
                 let tb = then_branch.span();
-                out.push(Anchor { start: tb.start, end: tb.end, trailing_ok: true });
+                out.push(Anchor { start: tb.start, end: tb.end, trailing_ok: true, lead: tb.start });
             }
             collect_anchors_expr(then_branch, out);
             // A chained `else if` recurses into the nested `If` (adding its own branch
             // anchors). A terminal `else` with a single-line body gets its own anchor.
             if !matches!(**else_branch, Expr::If { .. }) && renders_single_line(else_branch) {
                 let eb = else_branch.span();
-                out.push(Anchor { start: eb.start, end: eb.end, trailing_ok: true });
+                out.push(Anchor { start: eb.start, end: eb.end, trailing_ok: true, lead: eb.start });
             }
             collect_anchors_expr(else_branch, out);
         }
         Expr::Match { scrutinee, arms, .. } => {
             collect_anchors_expr(scrutinee, out);
             for arm in arms {
-                out.push(Anchor { start: arm.span.start, end: arm.span.end, trailing_ok: false });
+                out.push(Anchor { start: arm.span.start, end: arm.span.end, trailing_ok: false, lead: arm.span.start });
                 if !matches!(arm.body, Expr::Block(..)) {
                     let b = arm.body.span();
-                    out.push(Anchor { start: b.start, end: b.end, trailing_ok: false });
+                    out.push(Anchor { start: b.start, end: b.end, trailing_ok: false, lead: b.start });
                 }
                 collect_anchors_expr(&arm.body, out);
             }
@@ -750,7 +774,8 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
                 collect_anchors_expr(a, out);
             }
         }
-        Expr::DotCall { receiver, args, .. } => {
+        Expr::DotCall { receiver, args, span, full_span, .. } => {
+            CHAIN_STEPS.with(|s| s.borrow_mut().push((span.start, full_span.end)));
             collect_anchors_expr(receiver, out);
             if let Some(args) = args {
                 for a in args {
@@ -779,7 +804,7 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
         Expr::Assign { value, .. } => collect_anchors_expr(value, out),
         Expr::Return(Some(value), _) => {
             let v = value.span();
-            out.push(Anchor { start: v.start, end: v.end, trailing_ok: trailing_comment_ok(value) });
+            out.push(Anchor { start: v.start, end: v.end, trailing_ok: trailing_comment_ok(value), lead: v.start });
             collect_anchors_expr(value, out)
         }
         Expr::Array(items, _, _) => {
@@ -790,7 +815,7 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
             for it in items {
                 let inner = it.inner_expr();
                 let sp = inner.span();
-                out.push(Anchor { start: sp.start, end: sp.end, trailing_ok: renders_single_line(inner) });
+                out.push(Anchor { start: sp.start, end: sp.end, trailing_ok: renders_single_line(inner), lead: sp.start });
                 collect_anchors_expr(inner, out);
             }
         }
@@ -813,7 +838,7 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
                 if multiline {
                     let (start, end, single) = object_field_extent(f);
                     FIELD_ANCHORS.with(|a| a.borrow_mut().insert(start));
-                    out.push(Anchor { start, end, trailing_ok: single });
+                    out.push(Anchor { start, end, trailing_ok: single, lead: start });
                 }
                 match f {
                     ObjectField::Pair(k, v) => {
@@ -836,9 +861,9 @@ fn collect_anchors_expr(expr: &Expr, out: &mut Vec<Anchor>) {
     }
 }
 
-/// True when some multi-line object literal inside `expr` has a field carrying a comment. Such an
-/// expression cannot render via `fmt_inline` (the comment would be dropped).
-fn expr_has_field_comment(expr: &Expr) -> bool {
+/// True when a comment is attached inside `expr`, to a field of a multi-line object literal or to a
+/// step of a method chain. Such an expression cannot render via `fmt_inline` (the comment would be dropped).
+fn expr_has_inner_comment(expr: &Expr) -> bool {
     // `expr_extent`'s right edge is unreliable for calls/lambdas, so take the deepest child end.
     fn deep_end(e: &Expr) -> u32 {
         let own = expr_extent(e).1;
@@ -880,6 +905,8 @@ fn expr_has_field_comment(expr: &Expr) -> bool {
     let end = deep_end(expr);
     FIELD_ANCHORS.with(|a| {
         a.borrow().iter().any(|&p| p >= start && p < end && anchor_has_comment(p))
+    }) || CHAIN_STEPS.with(|s| {
+        s.borrow().iter().any(|&(dot, _)| dot >= start && dot < end && step_has_comment(dot))
     })
 }
 
@@ -989,10 +1016,24 @@ fn build_comment_ctx(comments: &[Comment], line_starts: &[usize], source: &[char
     // enclosing statement / array element.
     let redirect = |start: u32| -> u32 { redirects.get(&start).copied().unwrap_or(start) };
 
+    let steps = CHAIN_STEPS.with(|s| s.borrow().clone());
+    let step_dots: std::collections::HashSet<u32> = steps.iter().map(|&(dot, _)| dot).collect();
+
     for cm in comments {
         if cm.own_line {
+            if let Some(dot) = next_code_offset(source, cm.span.start).filter(|p| step_dots.contains(p)) {
+                ctx.step_leading.entry(dot).or_default().push(cm.clone());
+                continue;
+            }
             // Leading: attach to the first anchor that starts strictly after the comment.
-            match anchors.iter().find(|a| a.start > cm.span.start) {
+            // Above a statement that opens with an operand (`xs.map(..)`), the comment is that
+            // statement's, not that of an expression further into it.
+            let next = next_code_offset(source, cm.span.start);
+            let statement = anchors.iter().find(|a| Some(a.lead) == next && a.lead != a.start);
+            // An anchor before any code is an empty body that the comment stands for.
+            let first = anchors.iter().find(|a| a.start > cm.span.start);
+            let empty_body = first.filter(|a| next.is_some_and(|n| a.start < n));
+            match empty_body.or(statement).or(first) {
                 Some(a) => {
                     ctx.leading.entry(redirect(a.start)).or_default().push(cm.clone())
                 }
@@ -1009,6 +1050,26 @@ fn build_comment_ctx(comments: &[Comment], line_starts: &[usize], source: &[char
             // would re-attach it differently. Comments with no single-line anchor are demoted
             // to a leading own-line comment of the next anchor (lossless, deterministic).
             let cm_line = line_of(line_starts, cm.span.start as usize);
+            // A line that starts with a `.step` keeps its comment on that step: the last step
+            // ending on the line, when the line holds more than one.
+            let dot = line_starts
+                .get(cm_line)
+                .and_then(|&start| next_code_offset(source, start as u32))
+                .filter(|p| step_dots.contains(p) && line_of(line_starts, *p as usize) == cm_line);
+            if dot.is_some() {
+                let step = steps
+                    .iter()
+                    .filter(|&&(d, end)| {
+                        d < cm.span.start
+                            && line_of(line_starts, d as usize) == cm_line
+                            && line_of(line_starts, end.saturating_sub(1) as usize) == cm_line
+                    })
+                    .max_by_key(|&&(d, end)| (end, d));
+                if let Some(&(d, _)) = step {
+                    ctx.step_trailing.entry(d).or_insert_with(|| cm.clone());
+                    continue;
+                }
+            }
             // Among same-line trailing-ok anchors ending before the comment, prefer the
             // OUTERMOST (smallest start) — a trailing comment belongs to the whole statement/
             // line, not a nested sub-expression. E.g. `val a = [96]   // c` must attach to the
@@ -1040,6 +1101,23 @@ fn build_comment_ctx(comments: &[Comment], line_starts: &[usize], source: &[char
         }
     }
     ctx
+}
+
+/// Offset of the first code at or after `from`, past whitespace and `//` comments.
+fn next_code_offset(source: &[char], from: u32) -> Option<u32> {
+    let mut i = from as usize;
+    while i < source.len() {
+        if source[i].is_whitespace() {
+            i += 1;
+        } else if source[i] == '/' && source.get(i + 1) == Some(&'/') {
+            while i < source.len() && source[i] != '\n' {
+                i += 1;
+            }
+        } else {
+            return Some(i as u32);
+        }
+    }
+    None
 }
 
 /// Scan a `{ ... }` type body at `open` (a `{` char offset). Returns the offset of each field's
@@ -1837,7 +1915,9 @@ fn is_atomic(expr: &Expr) -> bool {
             is_atomic(func) && args.iter().all(is_atomic)
         }
         Expr::DotCall { receiver, args, .. } => {
-            is_atomic(receiver) && args.as_ref().is_none_or(|a| a.iter().all(is_atomic))
+            is_atomic(receiver)
+                && args.as_ref().is_none_or(|a| a.iter().all(is_atomic))
+                && !expr_has_inner_comment(expr)
         }
         Expr::Assign { value, .. } => is_atomic(value),
         Expr::Return(value, _) => value.as_deref().is_none_or(is_atomic),
@@ -2294,6 +2374,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
             // inline path can't render element comments, so inlining would DROP them.
             let any_element_comment = items.iter().any(|it| anchor_has_comment(it.span().start));
             if inline_ok && !author_ml && !hard_break && !any_element_comment
+                && !expr_has_inner_comment(expr)
                 && (!force_ml() || source_available())
             {
                 let inline = fmt_inline(expr);
@@ -2370,6 +2451,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
             // place for it) — #288.
             let any_field_comment = fields.iter().any(|f| anchor_has_comment(object_field_extent(f).0));
             if all_atomic && fields.len() <= 2 && !author_ml && !hard_break && !any_field_comment
+                && !expr_has_inner_comment(expr)
                 && (!force_ml() || source_available())
             {
                 let inline = fmt_inline(expr);
@@ -2449,7 +2531,7 @@ fn fmt_expr(expr: &Expr, is_stmt: bool, ind: &str) -> String {
                 && is_atomic(then_branch)
                 && is_atomic(else_branch)
                 && !if_has_branch_comment(expr)
-                && !expr_has_field_comment(expr)
+                && !expr_has_inner_comment(expr)
             {
                 let t = fmt_then_inline(then_branch);
                 let inline = if omit_else {
@@ -2660,7 +2742,7 @@ fn fmt_param(p: &Param) -> String {
     if let Some(d) = &p.default {
         // A default holding a commented object field renders block-style so the comment survives.
         let d = with_arg_position(false, || {
-            if expr_has_field_comment(d) { fmt_expr(d, false, "") } else { fmt_inline(d) }
+            if expr_has_inner_comment(d) { fmt_expr(d, false, "") } else { fmt_inline(d) }
         });
         s = format!("{} = {}", s, d);
     }
@@ -3186,18 +3268,18 @@ fn fmt_call_arglist_inner(args: &[Expr], partial: bool, ind: &str) -> String {
 
 // ── dot chain ─────────────────────────────────────────────────────────────────
 
-type ChainLink<'a> = (&'a str, &'a Option<Vec<Expr>>, bool, u32);
+type ChainLink<'a> = (&'a str, &'a Option<Vec<Expr>>, bool, u32, u32);
 
 fn collect_chain(expr: &Expr) -> (&Expr, Vec<ChainLink<'_>>) {
     let mut chain = Vec::new();
     let mut cur = expr;
     loop {
-        if let Expr::DotCall { receiver, method, args, partial, .. } = cur {
+        if let Expr::DotCall { receiver, method, args, partial, span, .. } = cur {
             // The link's source position: the receiver's span end is where `.method`
             // begins, which is the offset that tells us whether the author broke the
             // chain across lines (the `.` sits just after the receiver). `partial` is the
             // trailing-comma flag (`x.f(a,)`) — must be re-emitted (see fmt_call_arglist).
-            chain.push((method.as_str(), args, *partial, receiver.span().end));
+            chain.push((method.as_str(), args, *partial, receiver.span().end, span.start));
             cur = receiver;
         } else {
             break;
@@ -3219,7 +3301,7 @@ fn fmt_chain(expr: &Expr, ind: &str) -> String {
     let author_multiline = {
         let mut prev = root.span().end;
         let mut broke = false;
-        for (_, _, _, link_pos) in &chain {
+        for (_, _, _, link_pos, _) in &chain {
             if spans_on_different_source_lines(prev, *link_pos) {
                 broke = true;
             }
@@ -3231,7 +3313,7 @@ fn fmt_chain(expr: &Expr, ind: &str) -> String {
     // Don't take the inline path if a lambda arg has an author-newline body (Rule B): the
     // inline form would collapse it. Route through the per-link rendering instead.
     if chain.len() <= CHAIN_INLINE_MAX && !author_multiline && !has_author_newline_lambda(expr)
-        && !expr_has_field_comment(expr)
+        && !expr_has_inner_comment(expr)
     {
         let inline = fmt_inline(expr);
         // Only use inline if it truly fits on one line (no newlines and fits in budget).
@@ -3245,8 +3327,9 @@ fn fmt_chain(expr: &Expr, ind: &str) -> String {
     // `receiver.method(<arglist>)` — and the multi-line argument flows via `fmt_call_arglist`,
     // rather than splitting the receiver onto its own `.method` line (which would be wrong for
     // a 1-call chain whose only multi-line-ness comes from its argument).
-    if chain.len() == 1 && !author_multiline {
-        let (method, args, partial, _) = &chain[0];
+    let step_comments = chain.iter().any(|link| step_has_comment(link.4));
+    if chain.len() == 1 && !author_multiline && !step_comments {
+        let (method, args, partial, _, _) = &chain[0];
         let r = fmt_postfix_base(root, |e| fmt_expr(e, false, ind));
         if let Some(a) = args {
             return format!("{}.{}{}", r, method, fmt_call_arglist(a, *partial, ind));
@@ -3258,10 +3341,17 @@ fn fmt_chain(expr: &Expr, ind: &str) -> String {
     let root_str = fmt_postfix_base(root, |e| fmt_expr(e, false, ind));
     let call_strs: Vec<String> = chain
         .iter()
-        .map(|(method, args, partial, _)| match args {
-            None => format!("{}.{}", child_ind, method),
-            Some(a) => {
-                format!("{}.{}{}", child_ind, method, fmt_call_arglist(a, *partial, &child_ind))
+        .map(|(method, args, partial, _, dot)| {
+            let leading = CTX.with(|c| render_leading(c.borrow().step_leading.get(dot), &child_ind));
+            let step = match args {
+                None => format!("{}.{}", child_ind, method),
+                Some(a) => {
+                    format!("{}.{}{}", child_ind, method, fmt_call_arglist(a, *partial, &child_ind))
+                }
+            };
+            match CTX.with(|c| c.borrow().step_trailing.get(dot).map(|cm| cm.text.clone())) {
+                Some(trailing) => format!("{}{} {}", leading, step, trailing),
+                None => format!("{}{}", leading, step),
             }
         })
         .collect();
@@ -3285,6 +3375,35 @@ mod tests {
             parser.diagnostics
         );
         Formatter::new().format_module(&module)
+    }
+
+    #[track_caller]
+    fn assert_formats_to(src: &str, expected: &str) {
+        let out = crate::format_source(src).expect("should parse");
+        assert_eq!(out, expected);
+        assert_eq!(crate::format_source(&out).expect("output should parse"), expected, "not stable");
+    }
+
+    #[test]
+    fn comment_above_a_chain_step_stays_above_it() {
+        let src = "val b = xs\n  .map(x => x + 1)\n  // only the large ones\n  .filter(x => x > 5)\n";
+        assert_formats_to(src, src);
+        let src = "val b = xs\n  // first\n  .map(x => x + 1) // add one\n  // second\n  .filter(x => x > 5) // large\n";
+        assert_formats_to(src, src);
+        let src = "val f = (xs) =>\n  // above the statement\n  xs.map(x => x + 1).for(x => x)\n";
+        assert_formats_to(src, src);
+        let src = "val a = [\n  xs\n    // in an array\n    .map(x => x)\n]\n";
+        assert_formats_to(src, src);
+        let src = "val a = if c then\n  xs\n    // in a branch\n    .length\nelse\n  0\n";
+        assert_formats_to(src, src);
+    }
+
+    #[test]
+    fn comment_inside_a_chain_keeps_the_outer_chain_multiline() {
+        assert_formats_to(
+            "val a = xs.filter(y => ys\n  // nested\n  .map(x => x))\n",
+            "val a = xs.filter(y =>\n  ys\n    // nested\n    .map(x => x)\n)\n",
+        );
     }
 
     #[test]

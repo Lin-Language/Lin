@@ -253,6 +253,7 @@ impl Parser {
         // The exclusive column floor. For a branch block this is the `if` column. For a plain
         // inline lambda body it is (first-statement-column - 1), established lazily below.
         let mut floor: Option<u32> = min_col;
+        let mut has_statement = false;
 
         loop {
             if self.check(TokenKind::Newline)
@@ -281,6 +282,11 @@ impl Parser {
                 floor = Some(self.current_column().saturating_sub(1));
             }
 
+            if !has_statement {
+                has_statement = true;
+                self.block_columns.push(self.current_column());
+            }
+
             match self.peek_kind() {
                 TokenKind::Val => {
                     if let Some(e) = last_expr.take() {
@@ -303,7 +309,14 @@ impl Parser {
             }
         }
 
-        let final_expr = last_expr.unwrap_or(Expr::NullLit(span));
+        let mut comment = None;
+        if has_statement {
+            self.block_columns.pop();
+        } else if let Some(column) = min_col {
+            comment = self.check_empty_branch(column, self.match_arm_floor == min_col);
+        }
+
+        let final_expr = last_expr.unwrap_or(Expr::NullLit(comment.unwrap_or(span)));
         if stmts.is_empty() {
             final_expr
         } else {

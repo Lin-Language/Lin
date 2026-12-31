@@ -12,6 +12,7 @@ impl Parser {
     /// arms are an Indent/Dedent block (top-level), where the body uses the existing logic.
     pub(crate) fn parse_match_arm(&mut self, arm_col: Option<u32>) -> MatchArm {
         let span = self.current_span();
+        let column = self.current_column();
         let pattern = match self.peek_kind() {
             TokenKind::Is => {
                 self.advance();
@@ -94,6 +95,13 @@ impl Parser {
             let body = self.parse_branch_block(ac);
             self.match_arm_floor = prev_floor;
             body
+        } else if let Some(comment) = self.comment_as_body(column).filter(|_| {
+            matches!(
+                self.peek_kind(),
+                TokenKind::Is | TokenKind::Has | TokenKind::Else | TokenKind::Dedent | TokenKind::Eof
+            )
+        }) {
+            Expr::NullLit(comment)
         } else {
             self.parse_expr()
         };

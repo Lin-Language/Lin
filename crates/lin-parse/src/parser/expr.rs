@@ -1,6 +1,7 @@
 use lin_common::{Diagnostic, Span};
 use lin_lex::TokenKind;
 use crate::ast::*;
+use super::layout::ClosedIf;
 use super::Parser;
 
 /// True when `LIN_FMT_ALLOW_TRAILING_COMMA` is set — an escape hatch so `lin fmt` can parse
@@ -157,11 +158,17 @@ impl Parser {
         self.advance(); // consume Indent
         let mut stmts = Vec::new();
         let mut last_expr: Option<Expr> = None;
+        let mut block_column = None;
 
         loop {
             self.skip_newlines();
+            self.reject_indent();
             if self.check(TokenKind::Dedent) || self.is_at_end() {
                 break;
+            }
+            match block_column {
+                Some(column) => self.check_statement_column(column),
+                None => block_column = Some(self.current_column()),
             }
 
             // Try to parse a statement
@@ -692,6 +699,8 @@ impl Parser {
             TokenKind::Match => self.parse_match_expr(),
             TokenKind::Return => {
                 let span = self.current_span();
+                let starts_line = self.newline_before_current();
+                let column = self.current_column();
                 self.advance();
                 let has_value = !(self.is_at_end()
                     || self.check(TokenKind::Newline)
@@ -703,6 +712,9 @@ impl Parser {
                     || self.check(TokenKind::Else)
                     || self.check(TokenKind::When)
                     || self.newline_before_current());
+                if !has_value && starts_line {
+                    self.check_line_under_return(column);
+                }
                 let value = if has_value { Some(Box::new(self.parse_expr())) } else { None };
                 Expr::Return(value, span)
             }
@@ -937,6 +949,8 @@ impl Parser {
     /// parsed with the SAME `branch_col` so the whole chain shares one offside anchor.
     fn parse_if_expr_with_col(&mut self, branch_col: u32) -> Expr {
         let span = self.current_span();
+        let if_column = self.current_column();
+        let if_position = self.pos;
         self.advance(); // if
         self.skip_newlines();
         let condition = self.parse_expr();
@@ -970,7 +984,9 @@ impl Parser {
         // block (Dedent-delimited) case a Dedent already sits between the inner branch and the
         // outer `else`, so `self.check(Else)` is false here for a foreign `else` and the guard is
         // a no-op; for this chain's own `else` the column equals `branch_col`, so it still binds.
-        let else_branch = if self.check(TokenKind::Else) && self.line_start_column() >= branch_col {
+        let has_else = self.check(TokenKind::Else) && self.line_start_column() >= branch_col;
+        let else_branch = if has_else {
+            self.check_else_column(if_position, if_column);
             self.advance();
             self.skip_newlines();
             if self.check(TokenKind::Indent) {
@@ -990,6 +1006,7 @@ impl Parser {
         let full_span = span
             .to(then_branch.full_span())
             .to(else_branch.full_span());
+        self.closed_ifs.push(ClosedIf { position: if_position, column: branch_col, has_else });
         Expr::If {
             condition: Box::new(condition),
             then_branch: Box::new(then_branch),
@@ -1025,6 +1042,7 @@ impl Parser {
             self.advance();
             loop {
                 self.skip_newlines();
+                self.reject_indent();
                 if self.check(TokenKind::Dedent) || self.is_at_end() {
                     break;
                 }

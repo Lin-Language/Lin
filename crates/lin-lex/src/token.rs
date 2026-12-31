@@ -27,6 +27,11 @@ pub struct Token {
     /// inside `()`/`[]`/`{}` where ADR-001 suppresses Indent/Dedent/Newline — it does not add
     /// any tokens, so all ADR-001-dependent behaviour is unchanged. Defaults to 0.
     pub column: u32,
+    /// Column of the furthest-indented comment standing on its own line between the previous
+    /// token and this one, or 0. Not set on Indent, Dedent or Newline tokens.
+    pub comment_column: u32,
+    /// Char offset at which the last comment in that column ends.
+    pub comment_end: u32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -154,6 +159,6 @@ pub enum InterpPart {
 
 impl Token {
     pub fn new(kind: TokenKind, span: Span) -> Self {
-        Self { kind, span, newline_before: false, column: 0 }
+        Self { kind, span, newline_before: false, column: 0, comment_column: 0, comment_end: 0 }
     }
 }
